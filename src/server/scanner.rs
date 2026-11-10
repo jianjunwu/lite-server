@@ -319,13 +319,29 @@ pub(super) async fn scan_repo_models(repo_path: &Path) -> Vec<RepoModel> {
                 let config_yaml = version_dir.join("config.yaml");
 
                 let mut is_ensemble = false;
+                let mut backend = crate::domain::BackendKind::Python;
+                let mut backend_executable: Option<String> = None;
                 if config_yaml.exists() {
                     if let Ok(content) = tokio::fs::read_to_string(&config_yaml).await {
                         is_ensemble = crate::config::config_content_is_ensemble(&content);
+                        let probe = crate::config::probe_model_backend(&content);
+                        backend = probe.backend;
+                        backend_executable = probe.backend_executable;
                     }
                 }
 
-                if model_py.exists() || is_ensemble {
+                // `model.py` is a Python-adapter detail. A declared non-Python
+                // backend is discovered from its executable instead, so a
+                // Rust model directory without model.py is still a model.
+                let has_backend_program = match backend {
+                    crate::domain::BackendKind::Python => model_py.exists(),
+                    _ => backend_executable
+                        .as_deref()
+                        .map(|rel| version_dir.join(rel).is_file())
+                        .unwrap_or(false),
+                };
+
+                if has_backend_program || is_ensemble {
                     versions.push(RepoModel {
                         name: model_name.clone(),
                         version,
@@ -605,6 +621,69 @@ max_batch_size: 4
             "directory with 'ensemble:' only in a comment must NOT be \
              discovered as a model. Got {} model(s).",
             result.len()
+        );
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    // ===== backend-aware discovery =====
+
+    /// A Rust-backed version has no model.py; discovery must key off the
+    /// declared backend executable instead of the Python adapter detail.
+    #[tokio::test]
+    async fn test_scan_repo_models_discovers_rust_backend_without_model_py() {
+        let tmp =
+            std::env::temp_dir().join(format!("lite-server-scan-rust-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        let version_dir = tmp.join("rust_echo").join("1");
+        tokio::fs::create_dir_all(version_dir.join("bin"))
+            .await
+            .unwrap();
+
+        tokio::fs::write(
+            version_dir.join("config.yaml"),
+            "backend: rust\nbackend_manifest: worker.toml\nbackend_executable: bin/echo-worker\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(version_dir.join("bin/echo-worker"), "#!/bin/sh\n")
+            .await
+            .unwrap();
+
+        let result = scan_repo_models(&tmp).await;
+        assert_eq!(
+            result.len(),
+            1,
+            "a Rust version with an executable is a model"
+        );
+        assert_eq!(result[0].name, "rust_echo");
+        assert_eq!(result[0].version, "1");
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    /// Declaring a backend is not enough: the executable must exist, or the
+    /// directory is not a loadable model.
+    #[tokio::test]
+    async fn test_scan_repo_models_skips_rust_backend_without_executable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lite-server-scan-rust-missing-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        let version_dir = tmp.join("broken_rust").join("1");
+        tokio::fs::create_dir_all(&version_dir).await.unwrap();
+        tokio::fs::write(
+            version_dir.join("config.yaml"),
+            "backend: rust\nbackend_manifest: worker.toml\nbackend_executable: bin/missing\n",
+        )
+        .await
+        .unwrap();
+
+        let result = scan_repo_models(&tmp).await;
+        assert!(
+            result.is_empty(),
+            "a missing backend executable is not a model"
         );
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;

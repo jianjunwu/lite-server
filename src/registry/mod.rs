@@ -298,11 +298,13 @@ impl ModelRegistry {
             ));
         }
 
+        let backend = config.backend;
         let mv = ModelVersion {
             version: version.to_string(),
             status: VersionStatus::Pending,
             config,
             model_type,
+            backend,
             model_dir,
             workers: vec![],
             loaded_at: None,

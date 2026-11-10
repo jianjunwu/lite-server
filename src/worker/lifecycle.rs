@@ -537,9 +537,52 @@ impl WorkerManager {
             }
         }
 
-        if !model_py.exists() && !is_ensemble {
+        // `model.py` is the Python adapter's entry point. A declared
+        // non-Python backend is validated against its own manifest and
+        // executable instead.
+        if config.backend == crate::domain::BackendKind::Python
+            && !model_py.exists()
+            && !is_ensemble
+        {
             return Err(AppError::ModelNotFound(format!(
                 "Neither model.py nor ensemble config found for {} version {}",
+                model_name, version
+            )));
+        }
+        if config.backend == crate::domain::BackendKind::Rust {
+            let executable = model_dir.join(
+                config
+                    .backend_executable
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim(),
+            );
+            let manifest = model_dir.join(
+                config
+                    .backend_manifest
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim(),
+            );
+            if !executable.is_file() {
+                return Err(AppError::Config(format!(
+                    "backend executable {} not found for {} version {}",
+                    executable.display(),
+                    model_name,
+                    version
+                )));
+            }
+            if !manifest.is_file() {
+                return Err(AppError::Config(format!(
+                    "backend manifest {} not found for {} version {}",
+                    manifest.display(),
+                    model_name,
+                    version
+                )));
+            }
+            return Err(AppError::Config(format!(
+                "backend \"rust\" is configured for {} version {}, but this build \
+                 does not include the Rust worker runtime",
                 model_name, version
             )));
         }

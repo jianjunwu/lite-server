@@ -112,6 +112,9 @@ pub struct ModelVersion {
     pub status: VersionStatus,
     pub config: crate::config::ModelConfig,
     pub model_type: ModelType,
+    /// Runtime that executes this version, kept in sync with
+    /// `config.backend` at registration.
+    pub backend: crate::domain::BackendKind,
     pub model_dir: PathBuf,
     pub workers: Vec<WorkerInfo>,
     /// When the version first entered `Ready` (handshake completed). `None`

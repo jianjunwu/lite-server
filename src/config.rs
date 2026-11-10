@@ -1378,6 +1378,16 @@ pub enum QueueTimeoutAction {
 #[serde(default)]
 pub struct ModelConfig {
     pub name: String,
+    /// Runtime that executes this model version. Orthogonal to
+    /// [`ModelType`](crate::registry::types::ModelType), which describes model
+    /// shape (model vs ensemble).
+    pub backend: crate::domain::BackendKind,
+    /// Backend manifest path, relative to the version directory. Required for
+    /// non-Python backends; ignored for Python.
+    pub backend_manifest: Option<String>,
+    /// Worker executable path, relative to the version directory. Required for
+    /// the Rust backend; ignored for Python.
+    pub backend_executable: Option<String>,
     pub max_batch_size: usize,
     pub batch_timeout: f32,
     pub stream: bool,
@@ -1469,6 +1479,9 @@ impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             name: "".to_string(),
+            backend: crate::domain::BackendKind::Python,
+            backend_manifest: None,
+            backend_executable: None,
             max_batch_size: 1,
             batch_timeout: 0.0,
             stream: false,
@@ -1526,6 +1539,7 @@ impl ModelConfig {
     /// override fails fast here instead of panicking later at
     /// `Duration::from_secs_f*` when the inference queue / worker is built.
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.validate_backend()?;
         check_duration_secs("batch_timeout", self.batch_timeout)?;
         check_duration_secs("min_batch_timeout", self.min_batch_timeout)?;
         check_duration_secs("request_timeout", self.request_timeout)?;
@@ -1560,6 +1574,27 @@ impl ModelConfig {
             w.validate()?;
         }
         Ok(())
+    }
+
+    /// Reject backend combinations the core cannot honor: the external runtime
+    /// is reserved, and a Rust backend must name both a manifest and an
+    /// executable inside the version directory.
+    fn validate_backend(&self) -> anyhow::Result<()> {
+        match self.backend {
+            crate::domain::BackendKind::Python => Ok(()),
+            crate::domain::BackendKind::External => anyhow::bail!(
+                "config field `backend` = \"external\" is reserved and not supported; \
+                 use \"python\" or \"rust\""
+            ),
+            crate::domain::BackendKind::Rust => {
+                check_backend_relative_path("backend_manifest", self.backend_manifest.as_deref())?;
+                check_backend_relative_path(
+                    "backend_executable",
+                    self.backend_executable.as_deref(),
+                )?;
+                Ok(())
+            }
+        }
     }
 
     /// Normalize `devices` + `workers_per_device` (+ `continuous_batching`)
@@ -1796,6 +1831,46 @@ pub fn config_content_is_ensemble(content: &str) -> bool {
         .ok()
         .and_then(|v| v.get("ensemble").map(|_| ()))
         .is_some()
+}
+
+/// The backend fields discovery needs before the full model config is loaded.
+///
+/// `model.py` is a Python-adapter detail: a version whose config declares a
+/// non-Python backend is discoverable from its manifest/executable instead.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ModelBackendProbe {
+    pub backend: crate::domain::BackendKind,
+    pub backend_executable: Option<String>,
+}
+
+/// Parse only the backend declaration out of a `config.yaml`. Unreadable or
+/// malformed content degrades to the Python default, matching the discovery
+/// behavior for a config the loader will later reject.
+pub fn probe_model_backend(content: &str) -> ModelBackendProbe {
+    serde_yaml::from_str(content).unwrap_or_default()
+}
+
+/// Require a backend path to stay inside the version directory. Absolute paths
+/// and `..` traversal would escape the repository root that the model loader
+/// is allowed to read.
+fn check_backend_relative_path(field: &str, value: Option<&str>) -> anyhow::Result<()> {
+    let value = value.unwrap_or("").trim();
+    if value.is_empty() {
+        anyhow::bail!("config field `{field}` is required when `backend` is \"rust\"");
+    }
+    let path = Path::new(value);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!(
+            "config field `{field}` must be a relative path inside the version \
+             directory, got \"{value}\""
+        );
+    }
+    Ok(())
 }
 
 /// CLI 参数覆盖集。None/bool 默认值 = 不覆盖（保持 YAML 或内置默认值）。
@@ -4080,5 +4155,86 @@ policies:
         assert_eq!(s.key_path, "/k.pem");
         assert_eq!(s.mtls_ca_path.as_deref(), Some("/ca.pem"));
         assert_eq!(s.min_version, "1.2", "default min version");
+    }
+
+    // ===== Backend selection =====
+
+    #[test]
+    fn backend_defaults_to_python() {
+        let cfg: ModelConfig = serde_yaml::from_str("name: echo\n").unwrap();
+        assert_eq!(cfg.backend, crate::domain::BackendKind::Python);
+        assert!(cfg.backend_manifest.is_none());
+        assert!(cfg.backend_executable.is_none());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn rust_backend_parses_and_validates_relative_paths() {
+        let cfg: ModelConfig = serde_yaml::from_str(
+            "backend: rust\nbackend_manifest: worker.toml\nbackend_executable: bin/echo-worker\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.backend, crate::domain::BackendKind::Rust);
+        assert_eq!(cfg.backend_manifest.as_deref(), Some("worker.toml"));
+        assert_eq!(cfg.backend_executable.as_deref(), Some("bin/echo-worker"));
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn rust_backend_requires_manifest_and_executable() {
+        let mut cfg = ModelConfig {
+            backend: crate::domain::BackendKind::Rust,
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("backend_manifest"), "{err}");
+
+        cfg.backend_manifest = Some("worker.toml".to_string());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("backend_executable"), "{err}");
+    }
+
+    #[test]
+    fn rust_backend_paths_must_stay_inside_the_version_dir() {
+        for bad in ["/etc/model.toml", "../escape.toml", "bin/../../escape"] {
+            let cfg = ModelConfig {
+                backend: crate::domain::BackendKind::Rust,
+                backend_manifest: Some(bad.to_string()),
+                backend_executable: Some("bin/worker".to_string()),
+                ..Default::default()
+            };
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("relative path"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn external_backend_is_rejected() {
+        let cfg = ModelConfig {
+            backend: crate::domain::BackendKind::External,
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("external"), "{err}");
+    }
+
+    #[test]
+    fn probe_reads_only_backend_fields() {
+        let probe = probe_model_backend(
+            "backend: rust\nbackend_executable: bin/echo-worker\nmax_batch_size: 8\n",
+        );
+        assert_eq!(probe.backend, crate::domain::BackendKind::Rust);
+        assert_eq!(probe.backend_executable.as_deref(), Some("bin/echo-worker"));
+
+        assert_eq!(
+            probe_model_backend("name: echo\n").backend,
+            crate::domain::BackendKind::Python,
+            "missing backend key defaults to Python"
+        );
+        assert_eq!(
+            probe_model_backend("not: [valid").backend,
+            crate::domain::BackendKind::Python,
+            "malformed YAML degrades to the Python default"
+        );
     }
 }
