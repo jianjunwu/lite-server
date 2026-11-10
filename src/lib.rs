@@ -5,6 +5,7 @@ pub mod callback;
 pub mod client_ip;
 pub mod config;
 pub mod deadline;
+pub mod domain;
 pub mod ensemble;
 pub mod error;
 pub mod grpc;
