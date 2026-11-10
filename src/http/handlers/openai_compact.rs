@@ -258,13 +258,22 @@ pub async fn v1_models_handler(
         .registry
         .list_loaded()
         .into_iter()
-        .map(|(name, version, _)| {
+        .map(|(name, version, mv)| {
+            let created = mv
+                .loaded_at
+                .and_then(|loaded| loaded.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
             json!({
                 "id": name,
                 "object": "model",
-                "created": 0,
+                "created": created,
                 "owned_by": "lite-server",
                 "version": version,
+                "metadata": {
+                    "backend": mv.backend.as_str(),
+                    "capabilities": mv.capabilities,
+                },
             })
         })
         .collect();
@@ -289,12 +298,23 @@ pub async fn v1_model_retrieve_handler(
             protocol,
         });
     }
+    let active = state.registry.get(&model, None);
+    let created = active
+        .as_ref()
+        .and_then(|mv| mv.loaded_at)
+        .and_then(|loaded| loaded.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
     Ok(Json(json!({
         "id": model,
         "object": "model",
-        "created": 0,
+        "created": created,
         "owned_by": "lite-server",
         "versions": versions.iter().map(|mv| mv.version.clone()).collect::<Vec<_>>(),
+        "metadata": {
+            "backend": active.as_ref().map(|mv| mv.backend.as_str()),
+            "capabilities": active.and_then(|mv| mv.capabilities),
+        },
     })))
 }
 
@@ -867,6 +887,27 @@ mod audit_tests {
         assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
         let resp = app.oneshot(models_req_with("sk-secret")).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_v1_models_reports_backend_and_capabilities() {
+        let state = make_state();
+        register_ready(&state, "m", ModelConfig::default());
+        state
+            .registry
+            .set_capabilities("m", "1", chat_capabilities());
+        let app = v1_router(state);
+
+        let resp = app.oneshot(models_req()).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let model = &value["data"][0];
+        assert_eq!(model["id"], "m");
+        assert_eq!(model["metadata"]["backend"], "python");
+        assert_eq!(model["metadata"]["capabilities"]["openai"]["chat"], true);
     }
 
     /// Without configured auth the gate is a passthrough (unchanged behavior).
