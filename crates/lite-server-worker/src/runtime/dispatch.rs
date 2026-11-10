@@ -66,14 +66,14 @@ impl<B: Backend> RuntimeState<B> {
             Some(pb::request::Payload::Stream(stream)) => {
                 self.handle_stream(stream, outbound).await
             }
-            Some(pb::request::Payload::RouteCall(_route)) => Outcome::Reply(error_response(
-                uid,
-                &BackendError::unsupported("custom routes"),
-            )),
+            Some(pb::request::Payload::RouteCall(route)) => {
+                self.handle_route(uid, request_meta.as_ref(), route, outbound)
+                    .await
+            }
             Some(pb::request::Payload::CbAdd(_)) | Some(pb::request::Payload::CbRemove(_)) => {
                 Outcome::Reply(error_response(
                     uid,
-                    &BackendError::unsupported("callback registration"),
+                    &BackendError::unsupported("continuous batching"),
                 ))
             }
             None => Outcome::Reply(error_response(
@@ -176,6 +176,79 @@ impl<B: Backend> RuntimeState<B> {
                 items,
                 headers: HashMap::new(),
             })),
+        }
+    }
+
+    /// Handle a custom-route call.
+    ///
+    /// A unary reply goes back as one `SingleResponse`; a streaming reply is
+    /// rendered as `StreamStart` (metadata from the first encoded response),
+    /// chunk frames, and a terminal `StreamDone`. The core keys stream frames
+    /// by `stream_id`, which the route path sets to the request uid.
+    async fn handle_route(
+        &self,
+        uid: String,
+        meta: Option<&pb::RequestMeta>,
+        route: pb::SingleRequest,
+        outbound: &Outbound,
+    ) -> Outcome {
+        use futures::StreamExt;
+
+        let meta = request_meta(&self.config, meta);
+        let request = crate::routes::RouteRequest {
+            method: meta.method,
+            path: meta.route.clone(),
+            path_params: meta.path_params.clone(),
+            query: meta.query.clone(),
+            headers: meta.headers.clone(),
+            body: route.data,
+            meta: meta.clone(),
+        };
+        let ctx = crate::routes::RouteContext {
+            meta: meta.clone(),
+            path_params: request.path_params.clone(),
+            query: request.query.clone(),
+            headers: request.headers.clone(),
+            server: crate::routes::ServerProxy::new(
+                self.config.server_http_base.clone().unwrap_or_default(),
+            )
+            .for_model(self.config.model.clone(), self.config.version.clone()),
+            metrics: self.metrics.clone(),
+            cancellation: Cancellation::default(),
+        };
+
+        let backend = self.backend.read().await;
+        match backend.handle_route(request, &ctx).await {
+            Ok(crate::routes::RouteResponse::Unary(response)) => {
+                Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
+            }
+            Ok(crate::routes::RouteResponse::Stream(mut stream)) => {
+                let mut started = false;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(response) => {
+                            if !started {
+                                outbound.send(route_start_frame(&uid, &response).encode_to_vec());
+                                started = true;
+                            }
+                            outbound.send(stream_chunk_frame(&uid, response).encode_to_vec());
+                        }
+                        Err(error) => {
+                            outbound
+                                .send(stream_error_response(uid.clone(), &error).encode_to_vec());
+                            return Outcome::Consumed;
+                        }
+                    }
+                }
+                // An empty stream still needs a start frame so the server can
+                // build a response instead of waiting for the first chunk.
+                if !started {
+                    outbound.send(default_route_start_frame(&uid).encode_to_vec());
+                }
+                outbound.send(stream_done_frame(&uid, pb_metrics(&self.metrics)).encode_to_vec());
+                Outcome::Consumed
+            }
+            Err(error) => Outcome::Reply(error_response(uid, &error)),
         }
     }
 
@@ -588,6 +661,40 @@ fn batch_item_error(uid: String, error: &BackendError) -> pb::BatchItemResponse 
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
+    }
+}
+
+fn route_start_frame(stream_id: &str, response: &crate::wire::WorkerResponse) -> pb::Response {
+    pb::Response {
+        uid: format!("stream-start-{stream_id}"),
+        metrics: None,
+        payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::stream_response::Payload::Start(pb::StreamStart {
+                status_code: i32::from(response.status_code),
+                media_type: response.media_type.clone().unwrap_or_default(),
+                headers: response
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            })),
+        })),
+    }
+}
+
+fn default_route_start_frame(stream_id: &str) -> pb::Response {
+    pb::Response {
+        uid: format!("stream-start-{stream_id}"),
+        metrics: None,
+        payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::stream_response::Payload::Start(pb::StreamStart {
+                status_code: 200,
+                media_type: "text/event-stream".to_string(),
+                headers: HashMap::new(),
+            })),
+        })),
     }
 }
 

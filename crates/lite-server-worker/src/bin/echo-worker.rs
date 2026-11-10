@@ -6,7 +6,8 @@
 
 use futures::stream::BoxStream;
 use lite_server_worker::{
-    Backend, BackendError, InboundPayload, InboundRequest, RequestContext, WorkerResponse,
+    Backend, BackendError, InboundPayload, InboundRequest, Method, RequestContext, RouteContext,
+    RouteRequest, RouteResponse, RouteSpec, WorkerResponse,
 };
 use lite_server_worker_protocol::{CapabilitySet, WorkerMetadata};
 use serde_json::{json, Value};
@@ -24,11 +25,15 @@ impl Backend for Echo {
     type BatchedInput = Vec<Value>;
     type BatchedOutput = Vec<Value>;
 
-    // W7-W10 advertise unary, batch, stream, and the lifecycle surface.
+    // W7-W10 advertise unary, batch, stream, and the lifecycle surface; W13
+    // adds bidi/decoupled and W15 adds custom routes.
     const CAPABILITIES: CapabilitySet = CapabilitySet {
         unary: true,
         batch: true,
         stream: true,
+        bidi: true,
+        decoupled: true,
+        custom_routes: true,
         protocols: lite_server_worker_protocol::ProtocolCapabilities {
             native: true,
             kserve: true,
@@ -156,6 +161,73 @@ impl Backend for Echo {
         _ctx: &lite_server_worker::BatchContext<'_>,
     ) -> Result<Vec<Self::Output>, BackendError> {
         Ok(output)
+    }
+
+    fn routes(&self) -> Vec<RouteSpec> {
+        vec![
+            RouteSpec {
+                method: Method::Get,
+                path: "/echo/status",
+            },
+            RouteSpec {
+                method: Method::Post,
+                path: "/echo/proxy",
+            },
+            RouteSpec {
+                method: Method::Get,
+                path: "/echo/stream",
+            },
+        ]
+    }
+
+    async fn handle_route(
+        &self,
+        request: RouteRequest,
+        ctx: &RouteContext,
+    ) -> Result<RouteResponse, BackendError> {
+        match (request.method, request.path.as_str()) {
+            (Method::Get, "/echo/status") => {
+                let response = WorkerResponse::json(&json!({"status": "ok"}))
+                    .map_err(|error| BackendError::internal(error.to_string()))?;
+                Ok(RouteResponse::Unary(response))
+            }
+            (Method::Get, "/echo/stream") => {
+                let stream = futures::stream::iter(
+                    (0..3)
+                        .map(|index| {
+                            WorkerResponse::json(&json!({"chunk": index}))
+                                .map(|mut response| {
+                                    response.media_type = Some("text/event-stream".to_string());
+                                    response
+                                })
+                                .map_err(|error| BackendError::internal(error.to_string()))
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                Ok(RouteResponse::Stream(Box::pin(stream)))
+            }
+            (Method::Post, "/echo/proxy") => {
+                // Prove `ctx.server` reaches the hosting core: proxy the body
+                // to whatever model the caller names.
+                let body: Value = serde_json::from_slice(&request.body)
+                    .map_err(|error| BackendError::invalid_request(error.to_string()))?;
+                let model = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BackendError::invalid_request("proxy requires a model"))?;
+                let version = body.get("version").and_then(Value::as_str);
+                let payload = body.get("input").cloned().unwrap_or(Value::Null);
+                let payload = serde_json::to_vec(&payload)
+                    .map_err(|error| BackendError::internal(error.to_string()))?;
+                let response = ctx.server.infer(model, version, payload.into()).await?;
+                Ok(RouteResponse::Unary(response))
+            }
+            _ => Err(BackendError::not_found(format!(
+                "route {} {} is not handled",
+                request.method.as_str(),
+                request.path
+            ))),
+        }
     }
 }
 

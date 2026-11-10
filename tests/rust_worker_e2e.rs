@@ -92,6 +92,29 @@ fn unique_repo(model: &str, extra_config: &str) -> PathBuf {
     repo
 }
 
+/// Add a second Rust model to an existing repository (cross-model `ctx.server`
+/// inference needs a target other than the route's own model/version).
+fn add_rust_model(repo: &PathBuf, model: &str) {
+    let version_dir = repo.join(model).join("1");
+    std::fs::create_dir_all(version_dir.join("bin")).unwrap();
+    let config = "backend: rust\n\
+         backend_manifest: worker.toml\n\
+         backend_executable: bin/echo-worker\n\
+         accelerator: cpu\n\
+         devices: 1\n\
+         workers_per_device: 1\n\
+         max_batch_size: 1\n\
+         batch_timeout: 0.0\n\
+         stream: false\n";
+    std::fs::write(version_dir.join("config.yaml"), config).unwrap();
+    std::fs::write(version_dir.join("worker.toml"), "name = \"echo\"\n").unwrap();
+    let destination = version_dir.join("bin/echo-worker");
+    std::fs::copy(echo_worker_bin(), &destination).unwrap();
+    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&destination, permissions).unwrap();
+}
+
 struct ServerGuard(Option<Child>);
 
 impl ServerGuard {
@@ -334,6 +357,101 @@ async fn infer_json(base: &str, model: &str, body: Value) -> (reqwest::StatusCod
     let status = resp.status();
     let body = resp.json::<Value>().await.unwrap_or(Value::Null);
     (status, body)
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_serves_custom_routes_and_ctx_server() {
+    let (server, base, repo) = boot_with("rust_routes", "").await;
+    add_rust_model(&repo, "rust_routes_target");
+    let client = reqwest::Client::new();
+
+    // Load the proxy target through the same repository.
+    let resp = client
+        .post(format!(
+            "{base}/v2/repository/models/rust_routes_target/versions/1/load"
+        ))
+        .send()
+        .await
+        .expect("load proxy target");
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    wait_model_ready(&base, "rust_routes_target").await;
+
+    // Unary custom route.
+    let resp = client
+        .get(format!("{base}/v2/models/rust_routes/echo/status"))
+        .send()
+        .await
+        .expect("custom route");
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body, json!({"status": "ok"}));
+
+    // Streaming custom route: start + chunks + done.
+    let resp = client
+        .get(format!("{base}/v2/models/rust_routes/echo/stream"))
+        .send()
+        .await
+        .expect("streaming custom route");
+    assert_eq!(resp.status(), 200);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.contains("text/event-stream"),
+        "expected SSE, got {content_type}"
+    );
+    let body = tokio::time::timeout(Duration::from_secs(15), resp.text())
+        .await
+        .expect("route stream did not close")
+        .unwrap();
+    let chunks: Vec<&str> = body
+        .lines()
+        .filter(|line| line.starts_with("data: "))
+        .collect();
+    assert_eq!(chunks.len(), 3, "3 route chunks; body: {body}");
+    for (index, line) in chunks.iter().enumerate() {
+        let chunk: Value =
+            serde_json::from_str(line.strip_prefix("data: ").unwrap()).expect("chunk JSON");
+        assert_eq!(chunk["chunk"], json!(index));
+    }
+
+    // `ctx.server` cross-model inference.
+    let resp = client
+        .post(format!("{base}/v2/models/rust_routes/echo/proxy"))
+        .json(&json!({
+            "model": "rust_routes_target",
+            "input": {"input": 21}
+        }))
+        .send()
+        .await
+        .expect("proxy route");
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body, json!({"output": 42}), "{body}");
+
+    // Self-inference is rejected instead of deadlocking the single worker.
+    let resp = client
+        .post(format!("{base}/v2/models/rust_routes/echo/proxy"))
+        .json(&json!({
+            "model": "rust_routes",
+            "input": {"input": 1}
+        }))
+        .send()
+        .await
+        .expect("self proxy route");
+    assert_eq!(resp.status(), 400, "self-inference is a client error");
+    let body: Value = resp.json().await.unwrap();
+    let message = body["error"]["message"]
+        .as_str()
+        .or_else(|| body["error"].as_str())
+        .unwrap_or_default();
+    assert!(message.contains("must not infer its own model"), "{body}");
+
+    drop(server);
 }
 
 #[tokio::test]
