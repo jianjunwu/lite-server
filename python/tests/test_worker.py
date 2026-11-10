@@ -1183,6 +1183,68 @@ class TestAsyncLoop:
         assert body["choices"][0]["message"]["content"] == "ok"
         assert body["usage"]["total_tokens"] == 3
 
+    def test_typed_completion_and_embedding_dispatch(self):
+        from lite_server.chat import (
+            CompletionAPI,
+            CompletionChoice,
+            CompletionResponse,
+            ChatUsage,
+            EmbeddingAPI,
+            EmbeddingObject,
+            EmbeddingResponse,
+            EmbeddingUsage,
+        )
+
+        class FullModel(CompletionAPI, EmbeddingAPI, LitAPI):
+            async def completion(self, request, ctx=None):
+                return CompletionResponse(
+                    id="cmpl-1",
+                    created=1,
+                    model=request.model,
+                    choices=[CompletionChoice(
+                        index=0, text=request.prompt, finish_reason="stop"
+                    )],
+                    usage=ChatUsage.of(1, 1),
+                )
+
+            async def embeddings(self, request, ctx=None):
+                return EmbeddingResponse(
+                    model=request.model,
+                    data=[EmbeddingObject(index=0, embedding=[1.0])],
+                    usage=EmbeddingUsage(prompt_tokens=1, total_tokens=1),
+                )
+
+        socket = AsyncMockSocket()
+        completion = Request(
+            uid="cmpl",
+            single=SingleRequest(data=json.dumps({
+                "model": "echo", "prompt": "hi",
+            }).encode()),
+        )
+        completion.meta.operation = "completions"
+        socket.inject(completion.SerializeToString())
+
+        embedding = Request(
+            uid="emb",
+            single=SingleRequest(data=json.dumps({
+                "model": "echo", "input": ["a"],
+            }).encode()),
+        )
+        embedding.meta.operation = "embeddings"
+        socket.inject(embedding.SerializeToString())
+
+        drive_loop(FullModel(), socket)
+
+        bodies = {}
+        for raw in socket._msgs:
+            resp = Response()
+            resp.ParseFromString(raw)
+            bodies[resp.uid] = json.loads(resp.single.data)
+        assert bodies["cmpl"]["object"] == "text_completion"
+        assert bodies["cmpl"]["choices"][0]["text"] == "hi"
+        assert bodies["emb"]["object"] == "list"
+        assert bodies["emb"]["data"][0]["embedding"] == [1.0]
+
     def test_sync_model_on_unified_loop(self):
         """Fully-sync models run on the same asyncio loop (fast path)."""
 

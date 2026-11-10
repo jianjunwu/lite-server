@@ -82,7 +82,10 @@ impl ProtocolCodec for NativeCodec {
             OutputPayload::Native(OutputBody::Json(value)) => (ProtocolBody::Json(value), None),
             // A protocol mismatch is a programming error; render an empty
             // response rather than panicking on the request path.
-            OutputPayload::Kserve(_) | OutputPayload::OpenAiChat(_) => (ProtocolBody::Empty, None),
+            OutputPayload::Kserve(_)
+            | OutputPayload::OpenAiChat(_)
+            | OutputPayload::OpenAiCompletion(_)
+            | OutputPayload::OpenAiEmbedding(_) => (ProtocolBody::Empty, None),
         };
         ProtocolResponse {
             status: output.status,

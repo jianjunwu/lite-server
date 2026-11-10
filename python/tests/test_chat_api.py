@@ -8,6 +8,16 @@ from lite_server.chat import (
     ChatChunkChoice,
     ChatDelta,
     ChatUsage,
+    CompletionAPI,
+    CompletionChoice,
+    CompletionChunk,
+    CompletionRequest,
+    CompletionResponse,
+    EmbeddingAPI,
+    EmbeddingObject,
+    EmbeddingRequest,
+    EmbeddingResponse,
+    EmbeddingUsage,
     as_wire_messages,
     implements_chat,
     openai_capabilities,
@@ -73,6 +83,16 @@ class StreamingChatModel(ChatAPI, LitAPI):
         return None
 
 
+class CompletionModel(CompletionAPI, LitAPI):
+    async def completion(self, request, ctx=None):
+        return None
+
+
+class EmbeddingModel(EmbeddingAPI, LitAPI):
+    async def embeddings(self, request, ctx=None):
+        return None
+
+
 def test_implements_chat_only_counts_real_overrides():
     assert implements_chat(LegacyModel()) is False
     assert implements_chat(ChatModel()) is True
@@ -98,6 +118,17 @@ def test_capabilities_are_derived_not_unconditional():
     assert stream["chat"] is False
     assert stream["stream"] is True
     assert stream["usage_reporting"] is True
+
+    completion = openai_capabilities(CompletionModel())
+    assert completion["completions"] is True
+    assert completion["chat"] is False
+    assert completion["embeddings"] is False
+    assert completion["usage_reporting"] is True
+
+    embedding = openai_capabilities(EmbeddingModel())
+    assert embedding["embeddings"] is True
+    assert embedding["completions"] is False
+    assert embedding["usage_reporting"] is False
 
 
 def test_response_and_chunk_serialize_the_openai_shape():
@@ -176,6 +207,59 @@ def test_chat_stubs_raise():
         asyncio.run(api.chat(ChatRequest(model="m", messages=[])))
     with pytest.raises(NotImplementedError):
         list(api.chat_stream(ChatRequest(model="m", messages=[])))
+
+
+def test_completion_and_embedding_serialize_the_openai_shapes():
+    completion = CompletionResponse(
+        id="cmpl-1",
+        created=1,
+        model="echo",
+        choices=[CompletionChoice(index=0, text="hi", finish_reason="stop")],
+        usage=ChatUsage.of(1, 2),
+    )
+    wire = completion.to_wire()
+    assert wire["object"] == "text_completion"
+    assert wire["choices"][0]["text"] == "hi"
+    assert wire["usage"]["total_tokens"] == 3
+
+    chunk = CompletionChunk(
+        id="cmpl-1",
+        created=1,
+        model="echo",
+        choices=[CompletionChoice(index=0, text="h")],
+    )
+    assert chunk.to_wire()["choices"][0]["text"] == "h"
+
+    embedding = EmbeddingResponse(
+        model="echo",
+        data=[EmbeddingObject(index=0, embedding=[0.1, 0.2])],
+        usage=EmbeddingUsage(prompt_tokens=2, total_tokens=2),
+    )
+    wire = embedding.to_wire()
+    assert wire["object"] == "list"
+    assert wire["data"][0]["object"] == "embedding"
+    assert wire["data"][0]["embedding"] == [0.1, 0.2]
+    assert wire["usage"]["prompt_tokens"] == 2
+
+
+def test_completion_and_embedding_requests_split_known_fields():
+    completion = CompletionRequest.from_wire({
+        "model": "echo",
+        "prompt": "hi",
+        "max_tokens": 4,
+        "logprobs": 2,
+    })
+    assert completion.prompt == "hi"
+    assert completion.max_tokens == 4
+    assert completion.extra == {"logprobs": 2}
+
+    embedding = EmbeddingRequest.from_wire({
+        "model": "echo",
+        "input": ["a"],
+        "encoding_format": "float",
+    })
+    assert embedding.input == ["a"]
+    assert embedding.extra == {"encoding_format": "float"}
 
 
 def test_chunk_types_default_to_empty_choices():

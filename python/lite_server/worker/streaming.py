@@ -560,6 +560,51 @@ async def _consume_chat_stream(
         await socket.send(_make_stream_done(stream_id).SerializeToString())
 
 
+async def _consume_completion_stream(
+    lit_api: LitAPI,
+    stream_id: str,
+    data: bytes,
+    meta: RequestMeta,
+    socket,
+    log: logging.Logger,
+):
+    """Drive ``CompletionAPI.completion_stream`` and emit one frame per chunk."""
+    from lite_server.chat import CompletionRequest
+
+    try:
+        request = CompletionRequest.from_wire(_parse_json_payload(data))
+        ctx = RequestContext(meta=meta, mode="stream")
+        stream = lit_api.completion_stream(request, ctx)
+        if inspect.isawaitable(stream):
+            stream = await stream
+        async for chunk in stream:
+            await socket.send(
+                _make_stream_chunk(
+                    stream_id, _json.dumps(chunk.to_wire()), is_final=False
+                ).SerializeToString()
+            )
+        await socket.send(_make_stream_done(stream_id).SerializeToString())
+    except asyncio.CancelledError:
+        raise
+    except HTTPException as e:
+        log.warning("completion stream %s rejected: %s", stream_id, e.detail)
+        await socket.send(
+            _make_stream_error(
+                stream_id, e.detail, error_type=e.error_type, code=e.code,
+                param=e.param,
+            ).SerializeToString()
+        )
+        await socket.send(_make_stream_done(stream_id).SerializeToString())
+    except Exception as e:
+        log.error("completion stream %s failed: %s", stream_id, _format_exc_brief(e))
+        await socket.send(
+            _make_stream_error(
+                stream_id, f"{type(e).__name__}: {e}"
+            ).SerializeToString()
+        )
+        await socket.send(_make_stream_done(stream_id).SerializeToString())
+
+
 async def _handle_stream_open_async(
     lit_api: LitAPI,
     stream_req: StreamRequest,
@@ -581,14 +626,20 @@ async def _handle_stream_open_async(
     # --- Typed OpenAI chat streaming --------------------------------------
     # The server sets the `chat` operation when the model advertises
     # `openai.stream`; it owns the SSE framing and the terminal marker.
-    if (
-        open_req is not None
+    operation = (
+        open_req.meta.operation
+        if open_req is not None
         and open_req.HasField("meta")
         and open_req.meta.HasField("operation")
-        and open_req.meta.operation == "chat"
-    ):
+        else ""
+    )
+    if operation in ("chat", "completions"):
+        consumer = (
+            _consume_chat_stream if operation == "chat"
+            else _consume_completion_stream
+        )
         task = asyncio.create_task(
-            _consume_chat_stream(lit_api, stream_id, data, meta, socket, log)
+            consumer(lit_api, stream_id, data, meta, socket, log)
         )
         active_streams[stream_id] = task
         return

@@ -12,7 +12,7 @@ from typing import Any
 
 from lite_server import _json
 from lite_server.api import LitAPI
-from lite_server.chat import ChatRequest
+from lite_server.chat import ChatRequest, CompletionRequest, EmbeddingRequest
 from lite_server.context import Headers, RequestContext, RequestMeta
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import (
@@ -157,6 +157,31 @@ async def _handle_chat(
     )
 
 
+async def _handle_openai_typed(
+    lit_api: LitAPI,
+    uid: str,
+    data: bytes,
+    meta: RequestMeta,
+    request_type,
+    method: str,
+) -> Response:
+    """Dispatch one typed OpenAI request whose surface takes a single result.
+
+    ``request_type`` is the wire contract (completion/embedding) and
+    ``method`` is the model method; both halves are serialized by the server.
+    """
+    request = request_type.from_wire(_parse_json_payload(data))
+    ctx = RequestContext(meta=meta)
+    response = await getattr(lit_api, method)(request, ctx)
+    return Response(
+        uid=uid,
+        single=SingleResponse(
+            data=_json.dumps(response.to_wire()),
+            status=_make_status(True),
+        ),
+    )
+
+
 async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: logging.Logger):
     """Process a single request (single / batch) asynchronously."""
     uid = request.uid
@@ -183,6 +208,16 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
                 # to the shared HTTPException/Exception mapping below.
                 response = await _handle_chat(
                     lit_api, uid, request.single.data, meta
+                )
+            elif operation == "completions":
+                response = await _handle_openai_typed(
+                    lit_api, uid, request.single.data, meta,
+                    CompletionRequest, "completion",
+                )
+            elif operation == "embeddings":
+                response = await _handle_openai_typed(
+                    lit_api, uid, request.single.data, meta,
+                    EmbeddingRequest, "embeddings",
                 )
             # Health check: explicit probe marker (N5) → skip predict
             # pipeline. An empty body alone is NOT a probe signal — real

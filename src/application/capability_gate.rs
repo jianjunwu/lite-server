@@ -26,6 +26,8 @@ pub enum RequestCapability {
     OpenAiTools,
     OpenAiStructuredOutputs,
     OpenAiLogprobs,
+    OpenAiCompletions,
+    OpenAiEmbeddings,
 }
 
 impl RequestCapability {
@@ -47,6 +49,8 @@ impl RequestCapability {
             Self::OpenAiTools => set.openai.tools = true,
             Self::OpenAiStructuredOutputs => set.openai.structured_outputs = true,
             Self::OpenAiLogprobs => set.openai.logprobs = true,
+            Self::OpenAiCompletions => set.openai.completions = true,
+            Self::OpenAiEmbeddings => set.openai.embeddings = true,
         }
         set
     }
@@ -67,6 +71,8 @@ impl RequestCapability {
             Self::OpenAiTools => "OpenAI tool calling",
             Self::OpenAiStructuredOutputs => "OpenAI structured outputs",
             Self::OpenAiLogprobs => "OpenAI logprobs",
+            Self::OpenAiCompletions => "OpenAI text completions",
+            Self::OpenAiEmbeddings => "OpenAI embeddings",
         }
     }
 }

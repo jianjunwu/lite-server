@@ -234,6 +234,99 @@ impl ChatStreamState {
     }
 }
 
+/// Server-owned identity and framing state for one typed text-completion
+/// stream.
+struct CompletionStreamState {
+    id: String,
+    created: u64,
+    model: String,
+    include_usage: bool,
+    usage: Option<crate::application::ir::ChatUsage>,
+    finish_seen: bool,
+}
+
+impl CompletionStreamState {
+    fn new(request: &crate::application::ir::CompletionRequest, model: &str) -> Self {
+        Self {
+            id: format!("cmpl-{}", uuid::Uuid::new_v4().simple()),
+            created: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            model: model.to_string(),
+            include_usage: request
+                .stream_options
+                .is_some_and(|options| options.include_usage),
+            usage: None,
+            finish_seen: false,
+        }
+    }
+
+    fn chunk(
+        &self,
+        choices: Vec<crate::application::ir::CompletionChoice>,
+        usage: Option<crate::application::ir::ChatUsage>,
+    ) -> Vec<u8> {
+        let chunk = crate::application::ir::CompletionChunk {
+            id: self.id.clone(),
+            object: "text_completion".to_string(),
+            created: self.created,
+            model: self.model.clone(),
+            choices,
+            usage,
+        };
+        serde_json::to_vec(&chunk).unwrap_or_default()
+    }
+
+    fn transform(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, serde_json::Error> {
+        let mut chunk: crate::application::ir::CompletionChunk = serde_json::from_slice(data)?;
+        chunk.id = self.id.clone();
+        chunk.object = "text_completion".to_string();
+        chunk.created = self.created;
+        chunk.model = self.model.clone();
+        if let Some(usage) = chunk.usage.take() {
+            self.usage = Some(usage);
+        }
+        for choice in &mut chunk.choices {
+            choice.finish_reason =
+                crate::protocol::openai_codec::normalize_finish_reason(choice.finish_reason.take());
+            if choice.finish_reason.is_some() {
+                self.finish_seen = true;
+            }
+        }
+        if chunk.choices.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_vec(&chunk)?))
+    }
+
+    fn finish_frames(&mut self) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        if !self.finish_seen {
+            frames.push(self.chunk(
+                vec![crate::application::ir::CompletionChoice {
+                    index: 0,
+                    text: String::new(),
+                    finish_reason: Some("stop".to_string()),
+                    logprobs: None,
+                }],
+                None,
+            ));
+            self.finish_seen = true;
+        }
+        if self.include_usage {
+            match self.usage.take() {
+                Some(usage) => frames.push(self.chunk(Vec::new(), Some(usage))),
+                None => tracing::warn!(
+                    model = %self.model,
+                    "completion stream requested include_usage but the backend reported no usage"
+                ),
+            }
+        }
+        frames
+    }
+}
+
 /// Detect and decode a first-class streaming chat request.
 ///
 /// Returns `None` for every model that does not advertise `openai.chat`, which
@@ -273,6 +366,40 @@ fn first_class_chat_request(
     }
     for required in chat_request_requirements(&request) {
         ensure_capability(model_name, resolved_version, &capabilities, required)?;
+    }
+    Ok(Some(request))
+}
+
+/// Detect and decode a first-class streaming completion request.
+fn first_class_completion_request(
+    state: &AppState,
+    model_name: &str,
+    resolved_version: &str,
+    body: &RequestBody,
+) -> Result<Option<crate::application::ir::CompletionRequest>, AppError> {
+    let Some(mv) = state.registry.get(model_name, Some(resolved_version)) else {
+        return Ok(None);
+    };
+    let Some(capabilities) = mv.capabilities else {
+        return Ok(None);
+    };
+    if !capabilities.openai.completions {
+        return Ok(None);
+    }
+    use crate::application::capability_gate::{ensure_capability, RequestCapability};
+    for required in [
+        RequestCapability::OpenAiProtocol,
+        RequestCapability::OpenAiCompletions,
+    ] {
+        ensure_capability(model_name, resolved_version, &capabilities, required)?;
+    }
+    let bytes = super::openai_compact::json_body_bytes(body)?;
+    let request = crate::protocol::openai_codec::parse_completion_request(bytes)
+        .map_err(super::openai_compact::validation_app_error)?;
+    if !request.stream {
+        return Err(AppError::InvalidRequestBody(
+            "stream must be true on the streaming endpoint".to_string(),
+        ));
     }
     Ok(Some(request))
 }
@@ -370,7 +497,8 @@ pub async fn sse_decoupled_version_handler(
 enum SseFrameStyle {
     Legacy,
     Generate,
-    Openai,
+    OpenaiChat,
+    OpenaiCompletions,
 }
 
 /// generate_stream 入口(批次 4,D9):与 [`sse_infer_entry`] 同包裹(早期拒绝
@@ -452,18 +580,29 @@ pub async fn generate_stream_version_handler(
         .map_err(|error| ProtocolError { error, protocol })
 }
 
-/// openai-compact 流式入口(批次 5 审计修复 B1/B2/B7/B8):/v1 流式与 /events
-/// 同一管线——validate/auth/限流/binary-flag 400/worker 流 cancel/指标/回调
-/// 全部随管线继承,帧封装 = Openai 风格。早期拒绝同样计数(同 /events 的
-/// S1(b)/D7 语义)。
+/// Streaming entry for the `/v1` endpoints.
+///
+/// Shares the `/events` pipeline (validation, auth, rate limit, binary-flag
+/// rejection, worker-stream cancel, metrics, callbacks) and selects the
+/// OpenAI frame style; early rejections are counted the same way.
 pub(crate) async fn openai_stream_entry(
     state: &Arc<AppState>,
     model_name: &str,
+    endpoint: crate::application::ir::OpenAiEndpoint,
     headers: HeaderMap,
     body: RequestBody,
     cx: RequestContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Result<Response, AppError> {
+    let frame_style = match endpoint {
+        crate::application::ir::OpenAiEndpoint::ChatCompletions => SseFrameStyle::OpenaiChat,
+        crate::application::ir::OpenAiEndpoint::Completions => SseFrameStyle::OpenaiCompletions,
+        crate::application::ir::OpenAiEndpoint::Embeddings => {
+            return Err(AppError::InvalidRequestBody(
+                "embeddings do not support streaming".to_string(),
+            ))
+        }
+    };
     let start = std::time::Instant::now();
     let mut label_version = String::new();
     let result = sse_infer_entry_impl(
@@ -476,7 +615,7 @@ pub(crate) async fn openai_stream_entry(
         slot,
         false,
         &mut label_version,
-        SseFrameStyle::Openai,
+        frame_style,
     )
     .await;
     if let Err(e) = &result {
@@ -611,7 +750,9 @@ async fn sse_infer_entry_impl(
     {
         use crate::application::capability_gate::{ensure_capability, RequestCapability};
         let protocol = match frame {
-            SseFrameStyle::Openai => RequestCapability::OpenAiProtocol,
+            SseFrameStyle::OpenaiChat | SseFrameStyle::OpenaiCompletions => {
+                RequestCapability::OpenAiProtocol
+            }
             SseFrameStyle::Legacy | SseFrameStyle::Generate => RequestCapability::NativeProtocol,
         };
         let mode = if decoupled {
@@ -657,7 +798,7 @@ async fn sse_infer_impl(
     let sse_protocol = match frame {
         SseFrameStyle::Legacy => ClientProtocol::Native,
         SseFrameStyle::Generate => ClientProtocol::Kserve,
-        SseFrameStyle::Openai => ClientProtocol::OpenAi,
+        SseFrameStyle::OpenaiChat | SseFrameStyle::OpenaiCompletions => ClientProtocol::OpenAi,
     };
     let protocol_registry = state.protocols.clone();
     // Task B: inference span (parity with gRPC + unary HTTP). Created before
@@ -698,18 +839,34 @@ async fn sse_infer_impl(
     // A model that advertises `openai.chat` receives the serialized typed
     // request under the `chat` operation; every other model keeps the raw
     // body and the legacy stream pipeline.
-    let chat_request = if frame == SseFrameStyle::Openai {
+    let chat_request = if frame == SseFrameStyle::OpenaiChat {
         first_class_chat_request(state.as_ref(), &model_name, &resolved_version, &body)?
     } else {
         None
     };
-    let payload_bytes = match &chat_request {
-        Some(request) => bytes::Bytes::from(
-            serde_json::to_vec(request)
-                .map_err(|error| AppError::Internal(format!("serialize chat request: {error}")))?,
-        ),
-        None => body_bytes.clone(),
+    let completion_request = if frame == SseFrameStyle::OpenaiCompletions {
+        first_class_completion_request(state.as_ref(), &model_name, &resolved_version, &body)?
+    } else {
+        None
     };
+    let (payload_bytes, operation) =
+        if let Some(request) = &chat_request {
+            (
+                bytes::Bytes::from(serde_json::to_vec(request).map_err(|error| {
+                    AppError::Internal(format!("serialize chat request: {error}"))
+                })?),
+                Some("chat"),
+            )
+        } else if let Some(request) = &completion_request {
+            (
+                bytes::Bytes::from(serde_json::to_vec(request).map_err(|error| {
+                    AppError::Internal(format!("serialize completion request: {error}"))
+                })?),
+                Some("completions"),
+            )
+        } else {
+            (body_bytes.clone(), None)
+        };
 
     // B1 (cluster A): only a client-specified deadline rides the stream meta
     // — the server.timeout fallback must not truncate streams worker-side.
@@ -722,12 +879,15 @@ async fn sse_infer_impl(
             deadline.stream_meta_unix_ns(),
         )
     });
-    if chat_request.is_some() {
-        meta.operation = Some("chat".to_string());
+    if let Some(operation) = operation {
+        meta.operation = Some(operation.to_string());
     }
     let chat_stream = chat_request
         .as_ref()
         .map(|request| ChatStreamState::new(request, &model_name));
+    let completion_stream = completion_request
+        .as_ref()
+        .map(|request| CompletionStreamState::new(request, &model_name));
     // P-DEADLINE (方案 C): overall deadline only when the CLIENT specified one;
     // chunk-idle reclaim is ALWAYS on (decoupled parity) so a stuck stream is
     // recovered instead of hanging unbounded. Long streams keep flowing untouched.
@@ -893,6 +1053,7 @@ async fn sse_infer_impl(
         // RN-13 (D9-A): the admission slot is held for the stream's lifetime.
         let _admission_guard = admission_guard;
         let mut chat_stream = chat_stream;
+        let mut completion_stream = completion_stream;
         let sse_codec: &dyn ProtocolCodec = protocol_registry
             .get(sse_protocol)
             .unwrap_or(&crate::protocol::native::NATIVE_CODEC);
@@ -1025,10 +1186,31 @@ async fn sse_infer_impl(
                         last_chunk_time = std::time::Instant::now();
                         prometheus::record_stream_chunk(&model_name, &resolved_version, "sse");
                     }
-                    // A typed chat stream carries serialized ChatChunk frames;
-                    // the server normalizes identity, role, and usage before
+                    // Typed OpenAI streams carry serialized chunk frames; the
+                    // server normalizes identity, role, and usage before
                     // framing them.
-                    if let Some(chat) = chat_stream.as_mut() {
+                    if let Some(completion) = completion_stream.as_mut() {
+                        match completion.transform(&c.data) {
+                            Ok(Some(data)) => render_sse_frame(
+                                sse_protocol,
+                                sse_codec.stream_frames().chunk(bytes::Bytes::from(data)),
+                            ),
+                            Ok(None) => None,
+                            Err(error) => {
+                                tracing::error!(
+                                    stream_id = %stream_id,
+                                    error = %error,
+                                    "backend returned an invalid completion chunk"
+                                );
+                                type_mismatch = true;
+                                Some(sse_error_event(
+                                    sse_protocol,
+                                    None,
+                                    "backend returned an invalid completion chunk",
+                                ))
+                            }
+                        }
+                    } else if let Some(chat) = chat_stream.as_mut() {
                         match chat.transform(&c.data) {
                             Ok(Some(data)) => render_sse_frame(
                                 sse_protocol,
@@ -1123,21 +1305,24 @@ async fn sse_infer_impl(
                                 "ensemble stream ended with an incomplete UTF-8 tail; bytes dropped"
                             );
                         }
-                        if let Some(chat) = chat_stream.as_mut() {
-                            for data in chat.finish_frames() {
-                                let Some(event) = render_sse_frame(
-                                    sse_protocol,
-                                    sse_codec.stream_frames().chunk(bytes::Bytes::from(data)),
-                                ) else {
-                                    continue;
-                                };
-                                let _ = streaming::send_bounded(
-                                    stream_deadline,
-                                    stream_idle,
-                                    event_tx.send(Ok(event)),
-                                )
-                                .await;
-                            }
+                        let finish_frames = match (chat_stream.as_mut(), completion_stream.as_mut()) {
+                            (Some(chat), _) => chat.finish_frames(),
+                            (_, Some(completion)) => completion.finish_frames(),
+                            (None, None) => Vec::new(),
+                        };
+                        for data in finish_frames {
+                            let Some(event) = render_sse_frame(
+                                sse_protocol,
+                                sse_codec.stream_frames().chunk(bytes::Bytes::from(data)),
+                            ) else {
+                                continue;
+                            };
+                            let _ = streaming::send_bounded(
+                                stream_deadline,
+                                stream_idle,
+                                event_tx.send(Ok(event)),
+                            )
+                            .await;
                         }
                         render_sse_frame(sse_protocol, sse_codec.stream_frames().end())
                     }

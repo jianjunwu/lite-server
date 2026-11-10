@@ -119,7 +119,9 @@ impl crate::application::ir::ProtocolCodec for KserveCodec {
                     .or_else(|| Some("application/json".to_string())),
                 body: ProtocolBody::Json(value),
             },
-            OutputPayload::OpenAiChat(_) => ProtocolResponse {
+            OutputPayload::OpenAiChat(_)
+            | OutputPayload::OpenAiCompletion(_)
+            | OutputPayload::OpenAiEmbedding(_) => ProtocolResponse {
                 status: output.status,
                 headers: output.headers,
                 media_type: output.media_type,

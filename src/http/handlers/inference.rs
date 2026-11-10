@@ -42,7 +42,7 @@ fn build_infer_envelope(
     protocol: crate::protocol::ApiProtocol,
     body: &RequestBody,
     headers: &HeaderMap,
-    route: &str,
+    path: &str,
     model: &str,
     version: &str,
 ) -> crate::application::ir::InferEnvelope {
@@ -52,7 +52,7 @@ fn build_infer_envelope(
     };
     let protocol = client_protocol(protocol);
     let meta = EnvelopeMeta {
-        path: route.to_string(),
+        path: path.to_string(),
         protocol,
         model: Some(model.to_string()),
         version: Some(version.to_string()),
@@ -89,9 +89,22 @@ fn build_infer_envelope(
                 tail,
             })
         }
-        ClientProtocol::OpenAi => EnvelopePayload::OpenAiChat(
-            serde_json::from_slice::<ChatRequest>(&body.bytes()).unwrap_or_default(),
-        ),
+        ClientProtocol::OpenAi => {
+            let bytes = body.bytes();
+            if meta.path.ends_with("chat/completions") {
+                EnvelopePayload::OpenAiChat(
+                    serde_json::from_slice::<ChatRequest>(&bytes).unwrap_or_default(),
+                )
+            } else if meta.path.ends_with("/completions") {
+                EnvelopePayload::OpenAiCompletion(
+                    serde_json::from_slice(&bytes).unwrap_or_default(),
+                )
+            } else if meta.path.ends_with("/embeddings") {
+                EnvelopePayload::OpenAiEmbedding(serde_json::from_slice(&bytes).unwrap_or_default())
+            } else {
+                EnvelopePayload::OpenAiChat(ChatRequest::default())
+            }
+        }
     };
     InferEnvelope::new(meta, payload)
 }
@@ -268,7 +281,7 @@ pub async fn run_infer(
         None
     };
     let resp = do_infer(
-        state, model_name, version, route, headers, body, cx, protocol,
+        state, model_name, version, route, headers, body, cx, protocol, None,
     )
     .await
     .map_err(|error| ProtocolError { error, protocol })?;
@@ -279,6 +292,38 @@ pub async fn run_infer(
     }
     Ok(resp)
 }
+/// Typed OpenAI unary entry point.
+///
+/// The endpoint (not the body shape) selects the codec contract, and the
+/// capability-gated dispatch in [`do_infer`] decides whether this model is
+/// served by the typed path or by the legacy forwarder.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_openai_infer(
+    state: Arc<AppState>,
+    endpoint: crate::application::ir::OpenAiEndpoint,
+    model_name: String,
+    headers: HeaderMap,
+    body: RequestBody,
+    cx: RequestContext,
+) -> Result<Response, ProtocolError> {
+    let protocol = crate::protocol::ApiProtocol::OpenaiCompact;
+    crate::validation::validate_identifier(&model_name)
+        .map_err(|error| ProtocolError { error, protocol })?;
+    do_infer(
+        state,
+        model_name,
+        None,
+        "/predict".to_string(),
+        headers,
+        body,
+        cx,
+        protocol,
+        Some(endpoint),
+    )
+    .await
+    .map_err(|error| ProtocolError { error, protocol })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn do_infer(
     state: Arc<AppState>,
@@ -289,6 +334,7 @@ async fn do_infer(
     body: RequestBody,
     cx: RequestContext,
     protocol: crate::protocol::ApiProtocol,
+    openai_endpoint: Option<crate::application::ir::OpenAiEndpoint>,
 ) -> Result<Response, AppError> {
     let request_id = cx.request_id.clone();
     let span = tracing::info_span!(
@@ -413,7 +459,9 @@ async fn do_infer(
                     protocol,
                     &body,
                     &headers,
-                    &route,
+                    openai_endpoint
+                        .map(|endpoint| endpoint.path())
+                        .unwrap_or(route.as_str()),
                     &model_name,
                     &resolved_version,
                 ),
@@ -444,6 +492,22 @@ async fn do_infer(
             }
             _ => None,
         };
+        let completion_request = match &resolved.envelope.payload {
+            crate::application::ir::EnvelopePayload::OpenAiCompletion(request)
+                if resolved.capabilities.openai.completions && !request.stream =>
+            {
+                Some(request.clone())
+            }
+            _ => None,
+        };
+        let embedding_request = match &resolved.envelope.payload {
+            crate::application::ir::EnvelopePayload::OpenAiEmbedding(request)
+                if resolved.capabilities.openai.embeddings =>
+            {
+                Some(request.clone())
+            }
+            _ => None,
+        };
 
         // A backend that declared its capabilities must advertise the protocol and
         // the unary operation, or the request would fail inside the worker. No
@@ -458,6 +522,15 @@ async fn do_infer(
                 required.extend(
                     crate::application::capability_gate::chat_request_requirements(request),
                 );
+            }
+            if completion_request.is_some() {
+                required.push(
+                    crate::application::capability_gate::RequestCapability::OpenAiCompletions,
+                );
+            }
+            if embedding_request.is_some() {
+                required
+                    .push(crate::application::capability_gate::RequestCapability::OpenAiEmbeddings);
             }
             for required in required {
                 if let Err(e) = crate::application::capability_gate::ensure_capability(
@@ -556,9 +629,15 @@ async fn do_infer(
         };
         crate::callback::fire_inference_request(&state.callback_runner, &req_ctx);
 
-        if let Some(chat_request) = chat_request {
-            return run_chat_dispatch(&state, &resolved, &exec, &cx, chat_request, &req_ctx, start)
-                .await;
+        let openai_unary = chat_request
+            .map(OpenAiUnaryRequest::Chat)
+            .or_else(|| completion_request.map(OpenAiUnaryRequest::Completion))
+            .or_else(|| embedding_request.map(OpenAiUnaryRequest::Embedding));
+        if let Some(request) = openai_unary {
+            return run_openai_unary_dispatch(
+                &state, &resolved, &exec, &cx, request, &req_ctx, start,
+            )
+            .await;
         }
 
         // H8a: queue submission and the deadline/cancellation wait live in the
@@ -731,26 +810,65 @@ async fn do_infer(
 /// rejected (`openai.chat` implies `usage_reporting`), missing `id`/`created`
 /// are filled, and `model` is pinned to the resolved routing name so the wire
 /// cannot advertise a model the client did not address.
+/// The typed OpenAI unary request selected by the capability-gated path.
+enum OpenAiUnaryRequest {
+    Chat(crate::application::ir::ChatRequest),
+    Completion(crate::application::ir::CompletionRequest),
+    Embedding(crate::application::ir::EmbeddingRequest),
+}
+
+impl OpenAiUnaryRequest {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Chat(_) => "chat",
+            Self::Completion(_) => "completions",
+            Self::Embedding(_) => "embeddings",
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Chat(_) => "chat",
+            Self::Completion(_) => "completion",
+            Self::Embedding(_) => "embedding",
+        }
+    }
+
+    fn payload(&self) -> Result<bytes::Bytes, AppError> {
+        let bytes = match self {
+            Self::Chat(request) => serde_json::to_vec(request),
+            Self::Completion(request) => serde_json::to_vec(request),
+            Self::Embedding(request) => serde_json::to_vec(request),
+        }
+        .map_err(|error| AppError::Internal(format!("serialize OpenAI request: {error}")))?;
+        Ok(bytes::Bytes::from(bytes))
+    }
+}
+
+/// Execute a typed OpenAI unary request and render it through the OpenAI codec.
 #[allow(clippy::too_many_arguments)]
-async fn run_chat_dispatch(
+async fn run_openai_unary_dispatch(
     state: &Arc<AppState>,
     resolved: &crate::application::resolved_request::ResolvedRequest,
     exec: &crate::application::execution_context::ExecutionContext,
     cx: &RequestContext,
-    chat_request: crate::application::ir::ChatRequest,
+    request: OpenAiUnaryRequest,
     req_ctx: &crate::callback::InferenceContext,
     started_at: Instant,
 ) -> Result<Response, AppError> {
+    let operation = request.operation();
+    let label = request.label();
+    let payload = request.payload()?;
     let response = crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
-        .execute_chat(cx, resolved, exec, &chat_request, started_at)
+        .execute_operation(cx, resolved, exec, operation, payload, started_at)
         .await?;
     let duration = started_at.elapsed().as_secs_f64();
 
     let Some(pb::response::Payload::Single(single)) = response.payload else {
         prometheus::record_request_end(&resolved.model, &resolved.version, "5xx", duration);
-        return Err(AppError::WorkerCrashed(
-            "unexpected response type for chat request".to_string(),
-        ));
+        return Err(AppError::WorkerCrashed(format!(
+            "unexpected response type for OpenAI {label} request"
+        )));
     };
     let code = single
         .status
@@ -766,43 +884,56 @@ async fn run_chat_dispatch(
         ));
     }
 
-    let mut chat: crate::application::ir::ChatResponse = serde_json::from_slice(&single.data)
-        .map_err(|error| {
-            tracing::error!(
-                model = %resolved.model,
-                version = %resolved.version,
-                error = %error,
-                first_bytes = ?&single.data[..single.data.len().min(32)],
-                "worker returned an invalid chat response"
-            );
-            prometheus::record_request_end(&resolved.model, &resolved.version, "5xx", duration);
-            AppError::BadGateway(format!(
-                "{} version {} returned an invalid chat response",
-                resolved.model, resolved.version
-            ))
-        })?;
-    if chat.usage.is_none() {
-        tracing::error!(
-            model = %resolved.model,
-            version = %resolved.version,
-            "chat backend returned no usage; openai.chat requires usage_reporting"
-        );
-        prometheus::record_request_end(&resolved.model, &resolved.version, "5xx", duration);
-        return Err(AppError::BadGateway(format!(
-            "{} version {} did not report chat usage",
-            resolved.model, resolved.version
-        )));
-    }
-    if chat.id.is_empty() {
-        chat.id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
-    }
-    if chat.created == 0 {
-        chat.created = std::time::SystemTime::now()
+    let created_now = || {
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs();
-    }
-    chat.model = resolved.model.clone();
+            .as_secs()
+    };
+    let output_payload = match request {
+        OpenAiUnaryRequest::Chat(_) => {
+            let mut chat: crate::application::ir::ChatResponse =
+                decode_typed_response(&single, resolved, duration, label)?;
+            if chat.usage.is_none() {
+                return Err(missing_usage(resolved, duration, "chat"));
+            }
+            if chat.id.is_empty() {
+                chat.id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
+            }
+            if chat.created == 0 {
+                chat.created = created_now();
+            }
+            chat.model = resolved.model.clone();
+            crate::application::ir::OutputPayload::OpenAiChat(chat)
+        }
+        OpenAiUnaryRequest::Completion(_) => {
+            let mut completion: crate::application::ir::CompletionResponse =
+                decode_typed_response(&single, resolved, duration, label)?;
+            if completion.usage.is_none() {
+                return Err(missing_usage(resolved, duration, "completion"));
+            }
+            if completion.id.is_empty() {
+                completion.id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());
+            }
+            if completion.created == 0 {
+                completion.created = created_now();
+            }
+            completion.model = resolved.model.clone();
+            crate::application::ir::OutputPayload::OpenAiCompletion(completion)
+        }
+        OpenAiUnaryRequest::Embedding(_) => {
+            let mut embedding: crate::application::ir::EmbeddingResponse =
+                decode_typed_response(&single, resolved, duration, label)?;
+            embedding.object = "list".to_string();
+            for object in &mut embedding.data {
+                if object.object.is_empty() {
+                    object.object = "embedding".to_string();
+                }
+            }
+            embedding.model = resolved.model.clone();
+            crate::application::ir::OutputPayload::OpenAiEmbedding(embedding)
+        }
+    };
 
     let status = if single.status_code > 0 {
         u16::try_from(single.status_code)
@@ -830,7 +961,7 @@ async fn run_chat_dispatch(
                 .map(|(name, value)| (name.clone(), value.clone())),
         ),
         media_type: Some("application/json".to_string()),
-        payload: crate::application::ir::OutputPayload::OpenAiChat(chat),
+        payload: output_payload,
     };
     let encoded = match state
         .protocols
@@ -841,6 +972,45 @@ async fn run_chat_dispatch(
     };
     Ok(crate::http::protocol_adapter::render_protocol_response(
         encoded,
+    ))
+}
+
+fn decode_typed_response<T: serde::de::DeserializeOwned>(
+    single: &pb::SingleResponse,
+    resolved: &crate::application::resolved_request::ResolvedRequest,
+    duration: f64,
+    label: &str,
+) -> Result<T, AppError> {
+    serde_json::from_slice(&single.data).map_err(|error| {
+        tracing::error!(
+            model = %resolved.model,
+            version = %resolved.version,
+            error = %error,
+            first_bytes = ?&single.data[..single.data.len().min(32)],
+            "worker returned an invalid OpenAI response"
+        );
+        prometheus::record_request_end(&resolved.model, &resolved.version, "5xx", duration);
+        AppError::BadGateway(format!(
+            "{} version {} returned an invalid {label} response",
+            resolved.model, resolved.version
+        ))
+    })
+}
+
+fn missing_usage(
+    resolved: &crate::application::resolved_request::ResolvedRequest,
+    duration: f64,
+    label: &str,
+) -> AppError {
+    tracing::error!(
+        model = %resolved.model,
+        version = %resolved.version,
+        "OpenAI backend returned no usage; openai.chat requires usage_reporting"
+    );
+    prometheus::record_request_end(&resolved.model, &resolved.version, "5xx", duration);
+    AppError::BadGateway(format!(
+        "{} version {} did not report {label} usage",
+        resolved.model, resolved.version
     ))
 }
 
@@ -1244,6 +1414,7 @@ mod rejection_metrics_tests {
             json_body(),
             test_cx(),
             crate::protocol::ApiProtocol::Legacy,
+            None,
         )
         .await;
         assert!(result.is_err());
@@ -1284,6 +1455,7 @@ mod rejection_metrics_tests {
                 json_body(),
                 test_cx(),
                 crate::protocol::ApiProtocol::Legacy,
+                None,
             )
             .await;
         }
@@ -1320,6 +1492,7 @@ mod rejection_metrics_tests {
             json_body(),
             test_cx(),
             crate::protocol::ApiProtocol::Legacy,
+            None,
         )
         .await;
         assert!(result.is_err());
@@ -1362,6 +1535,7 @@ mod rejection_metrics_tests {
             json_body(),
             test_cx(),
             ApiProtocol::Kserve,
+            None,
         )
         .await
         .unwrap_err();
@@ -1388,6 +1562,7 @@ mod rejection_metrics_tests {
             json_body(),
             test_cx(),
             ApiProtocol::Legacy,
+            None,
         )
         .await
         .unwrap_err();
@@ -1431,6 +1606,7 @@ mod rejection_metrics_tests {
             json_body(),
             test_cx(),
             crate::protocol::ApiProtocol::Legacy,
+            None,
         )
         .await;
         assert!(result.is_err());

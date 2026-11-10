@@ -228,6 +228,172 @@ class ChatChunk:
         return wire
 
 
+@dataclass(slots=True)
+class CompletionRequest:
+    """A validated ``/v1/completions`` request."""
+
+    model: str
+    prompt: Any
+    stream: bool = False
+    stream_options: dict[str, Any] = field(default_factory=dict)
+    max_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    stop: Any = None
+    seed: int | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, value: dict[str, Any]) -> "CompletionRequest":
+        known = {
+            "model",
+            "prompt",
+            "stream",
+            "stream_options",
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "stop",
+            "seed",
+        }
+        return cls(
+            model=value.get("model", ""),
+            prompt=value.get("prompt"),
+            stream=bool(value.get("stream", False)),
+            stream_options=value.get("stream_options") or {},
+            max_tokens=value.get("max_tokens"),
+            temperature=value.get("temperature"),
+            top_p=value.get("top_p"),
+            stop=value.get("stop"),
+            seed=value.get("seed"),
+            extra={k: v for k, v in value.items() if k not in known},
+        )
+
+
+@dataclass(slots=True)
+class CompletionChoice:
+    index: int
+    text: str
+    finish_reason: str | None = None
+    logprobs: Any = None
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "index": self.index,
+            "text": self.text,
+            "finish_reason": self.finish_reason,
+        }
+        if self.logprobs is not None:
+            wire["logprobs"] = self.logprobs
+        return wire
+
+
+@dataclass(slots=True)
+class CompletionResponse:
+    id: str
+    created: int
+    model: str
+    choices: list[CompletionChoice]
+    usage: ChatUsage | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "id": self.id,
+            "object": "text_completion",
+            "created": self.created,
+            "model": self.model,
+            "choices": [choice.to_wire() for choice in self.choices],
+        }
+        if self.usage is not None:
+            wire["usage"] = self.usage.to_wire()
+        wire.update(self.extra)
+        return wire
+
+
+@dataclass(slots=True)
+class CompletionChunk:
+    id: str
+    created: int
+    model: str
+    choices: list[CompletionChoice] = field(default_factory=list)
+    usage: ChatUsage | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "id": self.id,
+            "object": "text_completion",
+            "created": self.created,
+            "model": self.model,
+            "choices": [choice.to_wire() for choice in self.choices],
+        }
+        if self.usage is not None:
+            wire["usage"] = self.usage.to_wire()
+        return wire
+
+
+@dataclass(slots=True)
+class EmbeddingUsage:
+    prompt_tokens: int
+    total_tokens: int
+
+    def to_wire(self) -> dict[str, int]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "total_tokens": self.total_tokens,
+        }
+
+
+@dataclass(slots=True)
+class EmbeddingRequest:
+    """A validated ``/v1/embeddings`` request."""
+
+    model: str
+    input: Any
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, value: dict[str, Any]) -> "EmbeddingRequest":
+        return cls(
+            model=value.get("model", ""),
+            input=value.get("input"),
+            extra={
+                k: v for k, v in value.items() if k not in {"model", "input"}
+            },
+        )
+
+
+@dataclass(slots=True)
+class EmbeddingObject:
+    index: int
+    embedding: Any
+
+    def to_wire(self) -> dict[str, Any]:
+        embedding = self.embedding
+        if hasattr(embedding, "tolist"):
+            embedding = embedding.tolist()
+        return {"object": "embedding", "index": self.index, "embedding": embedding}
+
+
+@dataclass(slots=True)
+class EmbeddingResponse:
+    model: str
+    data: list[EmbeddingObject]
+    usage: EmbeddingUsage | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "object": "list",
+            "data": [item.to_wire() for item in self.data],
+            "model": self.model,
+        }
+        if self.usage is not None:
+            wire["usage"] = self.usage.to_wire()
+        wire.update(self.extra)
+        return wire
+
+
 class ChatAPI:
     """Optional mixin for models that implement the first-class OpenAI path.
 
@@ -267,14 +433,43 @@ class ChatAPI:
         raise NotImplementedError("chat_stream is not implemented by this model")
 
 
-def _overrides(lit_api: object, method: str) -> bool:
-    """Whether ``lit_api``'s class overrides ``method``.
+class CompletionAPI:
+    """Optional mixin for models that implement ``/v1/completions``."""
+
+    async def completion(
+        self,
+        request: CompletionRequest,
+        ctx: RequestContext | None = None,
+    ) -> CompletionResponse:
+        raise NotImplementedError("completion is not implemented by this model")
+
+    def completion_stream(
+        self,
+        request: CompletionRequest,
+        ctx: RequestContext | None = None,
+    ) -> AsyncIterator[CompletionChunk]:
+        raise NotImplementedError("completion_stream is not implemented by this model")
+
+
+class EmbeddingAPI:
+    """Optional mixin for models that implement ``/v1/embeddings``."""
+
+    async def embeddings(
+        self,
+        request: EmbeddingRequest,
+        ctx: RequestContext | None = None,
+    ) -> EmbeddingResponse:
+        raise NotImplementedError("embeddings is not implemented by this model")
+
+
+def _overrides(lit_api: object, method: str, base: type = ChatAPI) -> bool:
+    """Whether ``lit_api``'s class overrides ``method`` past ``base``.
 
     Mirrors ``pipeline._overrides`` without importing the pipeline: walk the
-    MRO until :class:`ChatAPI` (or the root) and look for the method.
+    MRO until the mixin that declares the stub and look for the method.
     """
     for klass in type(lit_api).__mro__:
-        if klass is ChatAPI:
+        if klass is base:
             return False
         if method in klass.__dict__:
             return True
@@ -310,14 +505,19 @@ def openai_capabilities(lit_api: object) -> dict[str, bool]:
     }
     chat = _overrides(lit_api, "chat")
     chat_stream = _overrides(lit_api, "chat_stream")
-    if not (chat or chat_stream):
+    completion = _overrides(lit_api, "completion", CompletionAPI)
+    completion_stream = _overrides(lit_api, "completion_stream", CompletionAPI)
+    embeddings = _overrides(lit_api, "embeddings", EmbeddingAPI)
+    if not (chat or chat_stream or completion or completion_stream or embeddings):
         return flags
-    # Claim only the methods the model actually overrides. Both surfaces report
-    # token counts, so either one requires usage_reporting.
+    # Claim only the methods the model actually overrides. Generation surfaces
+    # report token counts, so any of them requires usage_reporting.
     flags.update({
         "chat": chat,
         "stream": chat_stream,
-        "usage_reporting": True,
+        "completions": completion or completion_stream,
+        "embeddings": embeddings,
+        "usage_reporting": chat or chat_stream or completion or completion_stream,
     })
     declared = getattr(type(lit_api), "CHAT_CAPABILITIES", None) or {}
     for name in flags:

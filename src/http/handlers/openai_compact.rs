@@ -5,11 +5,12 @@
 //! `data: {json}` frames plus a terminal `data: [DONE]` over the shared SSE
 //! pipeline.
 //!
-//! A model that advertises `openai.chat` is served by the first-class typed
-//! path: the body decodes into `ChatRequest`, the worker's `ChatAPI` returns a
-//! `ChatResponse`, and the server renders the wire shape. Every other model
-//! keeps the thin-forward path where `lite_server/helpers/openai.py` builds
-//! the response inside the worker.
+//! A model that advertises the typed OpenAI surfaces is served by the
+//! first-class path: the body decodes into `ChatRequest`, `CompletionRequest`,
+//! or `EmbeddingRequest`, the backend returns the matching typed response, and
+//! the server renders the wire shape. Every other model keeps the thin-forward
+//! path where `lite_server/helpers/openai.py` builds the response inside the
+//! worker.
 //!
 //! The dedicated `openai_compact.auth` gate is checked at each handler entry,
 //! so it covers all `/v1` endpoints without leaking onto `/v2`, gRPC, custom
@@ -20,7 +21,7 @@
 //! assembly after the system routes exist, so a route layer would cover
 //! `/health` and `/v2` too.
 
-use super::inference::run_infer;
+use super::inference::{run_infer, run_openai_infer};
 use super::{ApiBody, RequestBody};
 use crate::error::{AppError, ProtocolError};
 use crate::http::state::AppState;
@@ -43,8 +44,8 @@ pub fn mount(router: axum::Router<Arc<AppState>>) -> axum::Router<Arc<AppState>>
             "/v1/chat/completions",
             axum::routing::post(chat_completions_handler),
         )
-        .route("/v1/completions", axum::routing::post(openai_infer_handler))
-        .route("/v1/embeddings", axum::routing::post(openai_infer_handler))
+        .route("/v1/completions", axum::routing::post(completions_handler))
+        .route("/v1/embeddings", axum::routing::post(embeddings_handler))
         .route("/v1/models", axum::routing::get(v1_models_handler))
         .route(
             "/v1/models/:model",
@@ -147,13 +148,43 @@ fn validation_error(error: crate::protocol::CanonicalError) -> ProtocolError {
     }
 }
 
-/// Whether the active version serves the first-class typed chat surface.
-fn advertises_chat(state: &AppState, model: &str) -> bool {
+fn capabilities_for(state: &AppState, model: &str) -> Option<crate::domain::CapabilitySet> {
     state
         .registry
         .get(model, None)
         .and_then(|mv| mv.capabilities)
-        .is_some_and(|capabilities| capabilities.openai.chat)
+}
+
+/// Whether the active version serves the first-class typed chat surface.
+fn advertises_chat(state: &AppState, model: &str) -> bool {
+    capabilities_for(state, model).is_some_and(|capabilities| capabilities.openai.chat)
+}
+
+fn advertises_completions(state: &AppState, model: &str) -> bool {
+    capabilities_for(state, model).is_some_and(|capabilities| capabilities.openai.completions)
+}
+
+fn advertises_embeddings(state: &AppState, model: &str) -> bool {
+    capabilities_for(state, model).is_some_and(|capabilities| capabilities.openai.embeddings)
+}
+
+/// Authenticate a typed request before validation so a probe cannot use
+/// validation errors to learn that a model exists.
+fn authenticate(state: &AppState, model: &str, headers: &HeaderMap) -> Result<(), ProtocolError> {
+    if let Some(mv) = state.registry.get(model, None) {
+        super::enforce_auth(mv.policies.auth.as_ref(), headers).map_err(|error| ProtocolError {
+            error,
+            protocol: crate::protocol::ApiProtocol::OpenaiCompact,
+        })?;
+    }
+    Ok(())
+}
+
+fn openai_protocol_error(error: AppError) -> ProtocolError {
+    ProtocolError {
+        error,
+        protocol: crate::protocol::ApiProtocol::OpenaiCompact,
+    }
 }
 
 /// `/v1/chat/completions` entry point.
@@ -170,61 +201,155 @@ pub async fn chat_completions_handler(
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    check_openai_gate(&state, &headers).map_err(|error| ProtocolError {
-        error,
-        protocol: crate::protocol::ApiProtocol::OpenaiCompact,
-    })?;
-    let route = parse_route(&body).map_err(|error| ProtocolError {
-        error,
-        protocol: crate::protocol::ApiProtocol::OpenaiCompact,
-    })?;
-    if !route.stream && advertises_chat(&state, &route.model) {
-        if let Some(mv) = state.registry.get(&route.model, None) {
-            super::enforce_auth(mv.policies.auth.as_ref(), &headers).map_err(|error| {
-                ProtocolError {
-                    error,
-                    protocol: crate::protocol::ApiProtocol::OpenaiCompact,
-                }
-            })?;
+    check_openai_gate(&state, &headers).map_err(openai_protocol_error)?;
+    let route = parse_route(&body).map_err(openai_protocol_error)?;
+    if advertises_chat(&state, &route.model) {
+        authenticate(&state, &route.model, &headers)?;
+        let bytes = json_body_bytes(&body).map_err(openai_protocol_error)?;
+        let request =
+            crate::protocol::openai_codec::parse_chat_request(bytes).map_err(validation_error)?;
+        if request.stream {
+            return crate::http::handlers::stream::openai_stream_entry(
+                &state,
+                &route.model,
+                crate::application::ir::OpenAiEndpoint::ChatCompletions,
+                headers,
+                body,
+                cx,
+                slot,
+            )
+            .await
+            .map_err(openai_protocol_error);
         }
-        let bytes = json_body_bytes(&body).map_err(|error| ProtocolError {
-            error,
-            protocol: crate::protocol::ApiProtocol::OpenaiCompact,
-        })?;
-        crate::protocol::openai_codec::parse_chat_request(bytes).map_err(validation_error)?;
+        return run_openai_infer(
+            state,
+            crate::application::ir::OpenAiEndpoint::ChatCompletions,
+            route.model,
+            headers,
+            body,
+            cx,
+        )
+        .await;
     }
-    openai_infer_impl(state, headers, cx, slot, body).await
+    forward_legacy(
+        state,
+        route,
+        crate::application::ir::OpenAiEndpoint::ChatCompletions,
+        headers,
+        body,
+        cx,
+        slot,
+    )
+    .await
 }
 
-/// Shared forwarder for `/v1/completions` and `/v1/embeddings` (the legacy
-/// worker-side translation). `stream: true` selects SSE; unary reuses
-/// `run_infer`.
-pub async fn openai_infer_handler(
+/// `/v1/completions` entry point.
+pub async fn completions_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     cx: RequestContext,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    openai_infer_impl(state, headers, cx, slot, body).await
+    check_openai_gate(&state, &headers).map_err(openai_protocol_error)?;
+    let route = parse_route(&body).map_err(openai_protocol_error)?;
+    if advertises_completions(&state, &route.model) {
+        authenticate(&state, &route.model, &headers)?;
+        let bytes = json_body_bytes(&body).map_err(openai_protocol_error)?;
+        let request = crate::protocol::openai_codec::parse_completion_request(bytes)
+            .map_err(validation_error)?;
+        if request.stream {
+            return crate::http::handlers::stream::openai_stream_entry(
+                &state,
+                &route.model,
+                crate::application::ir::OpenAiEndpoint::Completions,
+                headers,
+                body,
+                cx,
+                slot,
+            )
+            .await
+            .map_err(openai_protocol_error);
+        }
+        return run_openai_infer(
+            state,
+            crate::application::ir::OpenAiEndpoint::Completions,
+            route.model,
+            headers,
+            body,
+            cx,
+        )
+        .await;
+    }
+    forward_legacy(
+        state,
+        route,
+        crate::application::ir::OpenAiEndpoint::Completions,
+        headers,
+        body,
+        cx,
+        slot,
+    )
+    .await
 }
 
-async fn openai_infer_impl(
-    state: Arc<AppState>,
+/// `/v1/embeddings` entry point.
+pub async fn embeddings_handler(
+    State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     cx: RequestContext,
     slot: crate::admission::AdmissionSlot,
-    body: RequestBody,
+    ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    // The `/v1` entry points own the gate check; the impl is shared by the
-    // legacy and first-class handlers.
+    check_openai_gate(&state, &headers).map_err(openai_protocol_error)?;
+    let route = parse_route(&body).map_err(openai_protocol_error)?;
+    if advertises_embeddings(&state, &route.model) {
+        authenticate(&state, &route.model, &headers)?;
+        if route.stream {
+            return Err(openai_protocol_error(AppError::InvalidRequestBody(
+                "embeddings do not support streaming".to_string(),
+            )));
+        }
+        let bytes = json_body_bytes(&body).map_err(openai_protocol_error)?;
+        crate::protocol::openai_codec::parse_embedding_request(bytes).map_err(validation_error)?;
+        return run_openai_infer(
+            state,
+            crate::application::ir::OpenAiEndpoint::Embeddings,
+            route.model,
+            headers,
+            body,
+            cx,
+        )
+        .await;
+    }
+    forward_legacy(
+        state,
+        route,
+        crate::application::ir::OpenAiEndpoint::Embeddings,
+        headers,
+        body,
+        cx,
+        slot,
+    )
+    .await
+}
+
+/// Legacy thin-forward path (models that do not advertise the typed surface).
+async fn forward_legacy(
+    state: Arc<AppState>,
+    route: OpenAiRoute,
+    endpoint: crate::application::ir::OpenAiEndpoint,
+    headers: HeaderMap,
+    body: RequestBody,
+    cx: RequestContext,
+    slot: crate::admission::AdmissionSlot,
+) -> Result<Response, ProtocolError> {
     let protocol = crate::protocol::ApiProtocol::OpenaiCompact;
-    check_openai_gate(&state, &headers).map_err(|error| ProtocolError { error, protocol })?;
-    let route = parse_route(&body).map_err(|error| ProtocolError { error, protocol })?;
     if route.stream {
         crate::http::handlers::stream::openai_stream_entry(
             &state,
             &route.model,
+            endpoint,
             headers,
             body,
             cx,
@@ -742,6 +867,57 @@ mod audit_tests {
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["error"]["type"], "invalid_request_error");
         assert_eq!(value["error"]["param"], "messages");
+    }
+
+    #[tokio::test]
+    async fn test_first_class_completions_and_embeddings_validate_before_dispatch() {
+        let state = make_state();
+        register_ready(&state, "m", ModelConfig::default());
+        state.registry.set_capabilities(
+            "m",
+            "1",
+            crate::domain::CapabilitySet {
+                openai: crate::domain::OpenAiCapabilities {
+                    completions: true,
+                    embeddings: true,
+                    ..crate::domain::OpenAiCapabilities::none()
+                },
+                ..crate::domain::CapabilitySet::none()
+            },
+        );
+        let app = v1_router(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/completions")
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model":"m"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["param"], "prompt");
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/embeddings")
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model":"m","input":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

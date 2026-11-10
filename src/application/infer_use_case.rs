@@ -51,25 +51,21 @@ impl InferUseCase {
             .await
     }
 
-    /// Submit one typed OpenAI chat request.
+    /// Submit one typed OpenAI request under an explicit operation selector.
     ///
-    /// The worker receives the serialized [`ChatRequest`] under the `chat`
-    /// operation selector and answers through the same unary response frame;
-    /// scheduling, deadline, and cancellation behavior are identical to the
-    /// native path.
-    pub async fn execute_chat(
+    /// The worker receives the serialized typed request and answers through
+    /// the same unary response frame; scheduling, deadline, and cancellation
+    /// behavior are identical to the native path.
+    pub async fn execute_operation(
         &self,
         t1: &RequestContext,
         t2: &ResolvedRequest,
         t3: &ExecutionContext,
-        request: &crate::application::ir::ChatRequest,
+        operation: &str,
+        payload: Bytes,
         started_at: Instant,
     ) -> Result<pb::Response, AppError> {
-        let payload = Bytes::from(
-            serde_json::to_vec(request)
-                .map_err(|error| AppError::Internal(format!("serialize chat request: {error}")))?,
-        );
-        self.execute_inner(t1, t2, t3, payload, started_at, Some("chat"))
+        self.execute_inner(t1, t2, t3, payload, started_at, Some(operation))
             .await
     }
 

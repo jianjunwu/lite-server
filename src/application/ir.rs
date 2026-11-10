@@ -130,8 +130,30 @@ pub struct KserveEnvelope {
 // and every backend SDK share one definition of the wire contract.
 pub use lite_server_worker_protocol::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
-    ChatUsage, StreamOptions,
+    ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse,
+    EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, StreamOptions,
 };
+
+/// OpenAI endpoint carried by one request.
+///
+/// The transport handler supplies it so the codec can decode the body into the
+/// right typed contract; it is never inferred from the body shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiEndpoint {
+    ChatCompletions,
+    Completions,
+    Embeddings,
+}
+
+impl OpenAiEndpoint {
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "/v1/chat/completions",
+            Self::Completions => "/v1/completions",
+            Self::Embeddings => "/v1/embeddings",
+        }
+    }
+}
 
 /// Protocol-specific request payload.
 #[derive(Debug, Clone, PartialEq)]
@@ -139,6 +161,8 @@ pub enum EnvelopePayload {
     Native(NativeEnvelope),
     Kserve(KserveEnvelope),
     OpenAiChat(ChatRequest),
+    OpenAiCompletion(CompletionRequest),
+    OpenAiEmbedding(EmbeddingRequest),
 }
 
 /// Transport-decoded inference request.
@@ -165,6 +189,8 @@ pub enum OutputPayload {
     Native(OutputBody),
     Kserve(KserveOutput),
     OpenAiChat(ChatResponse),
+    OpenAiCompletion(CompletionResponse),
+    OpenAiEmbedding(EmbeddingResponse),
 }
 
 /// Native/KServe output body: raw bytes or an already-parsed JSON value.

@@ -2,8 +2,9 @@
 //!
 //! The server owns the OpenAI wire semantics: request validation, response
 //! shape, usage formatting, finish-reason mapping, error envelopes, and SSE
-//! framing. A backend receives the typed [`ChatRequest`] and returns a
-//! [`ChatResponse`]; it never builds the wire response itself.
+//! framing. A backend receives the typed [`ChatRequest`], [`CompletionRequest`],
+//! or [`EmbeddingRequest`] and returns the matching response; it never builds
+//! the wire response itself.
 //!
 //! The codec is pure: transport handlers decide when the first-class path
 //! applies (the `openai.chat` capability) and render the neutral values this
@@ -15,9 +16,10 @@
 #![allow(clippy::result_large_err)]
 
 use crate::application::ir::{
-    ChatRequest, ChatResponse, ClientProtocol, EnvelopeMeta, EnvelopePayload, InferEnvelope,
-    InferOutput, OutputPayload, ProtocolBody, ProtocolCodec, ProtocolErrorResponse, ProtocolFrame,
-    ProtocolHeaders, ProtocolResponse, ProtocolStart, RouteSpec, StreamCodec,
+    ChatRequest, ChatResponse, ClientProtocol, CompletionRequest, CompletionResponse,
+    EmbeddingRequest, EnvelopeMeta, EnvelopePayload, InferEnvelope, InferOutput, OutputPayload,
+    ProtocolBody, ProtocolCodec, ProtocolErrorResponse, ProtocolFrame, ProtocolHeaders,
+    ProtocolResponse, ProtocolStart, RouteSpec, StreamCodec,
 };
 use crate::domain::CapabilitySet;
 use crate::protocol::CanonicalError;
@@ -49,33 +51,50 @@ impl ProtocolCodec for OpenAiCodec {
     }
 
     fn decode(&self, body: Bytes, meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError> {
-        let request = parse_chat_request(&body)?;
-        Ok(InferEnvelope::new(
-            meta,
-            EnvelopePayload::OpenAiChat(request),
-        ))
+        let payload = if meta.path.ends_with("chat/completions") {
+            EnvelopePayload::OpenAiChat(parse_chat_request(&body)?)
+        } else if meta.path.ends_with("/completions") {
+            EnvelopePayload::OpenAiCompletion(parse_completion_request(&body)?)
+        } else if meta.path.ends_with("/embeddings") {
+            EnvelopePayload::OpenAiEmbedding(parse_embedding_request(&body)?)
+        } else {
+            return Err(invalid_param(
+                None,
+                format!("unsupported OpenAI endpoint {}", meta.path),
+            ));
+        };
+        Ok(InferEnvelope::new(meta, payload))
     }
 
     fn encode(&self, output: InferOutput) -> ProtocolResponse {
-        match output.payload {
+        let value = match output.payload {
             OutputPayload::OpenAiChat(mut response) => {
                 normalize_chat_response(&mut response);
-                let value = serde_json::to_value(&response).unwrap_or(Value::Null);
-                ProtocolResponse {
-                    status: output.status,
-                    headers: output.headers,
-                    media_type: Some("application/json".to_string()),
-                    body: ProtocolBody::Json(value),
-                }
+                serde_json::to_value(&response).unwrap_or(Value::Null)
+            }
+            OutputPayload::OpenAiCompletion(mut response) => {
+                normalize_completion_response(&mut response);
+                serde_json::to_value(&response).unwrap_or(Value::Null)
+            }
+            OutputPayload::OpenAiEmbedding(response) => {
+                serde_json::to_value(&response).unwrap_or(Value::Null)
             }
             // A protocol mismatch is a programming error; render an empty
             // response rather than panicking on the request path.
-            OutputPayload::Native(_) | OutputPayload::Kserve(_) => ProtocolResponse {
-                status: output.status,
-                headers: output.headers,
-                media_type: output.media_type,
-                body: ProtocolBody::Empty,
-            },
+            OutputPayload::Native(_) | OutputPayload::Kserve(_) => {
+                return ProtocolResponse {
+                    status: output.status,
+                    headers: output.headers,
+                    media_type: output.media_type,
+                    body: ProtocolBody::Empty,
+                }
+            }
+        };
+        ProtocolResponse {
+            status: output.status,
+            headers: output.headers,
+            media_type: Some("application/json".to_string()),
+            body: ProtocolBody::Json(value),
         }
     }
 
@@ -140,6 +159,132 @@ pub(crate) fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, CanonicalEr
         request.max_tokens = max_completion_tokens;
     }
     Ok(request)
+}
+
+/// Parse and validate one `/v1/completions` body.
+pub(crate) fn parse_completion_request(body: &[u8]) -> Result<CompletionRequest, CanonicalError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|error| invalid_param(None, format!("request body is not valid JSON: {error}")))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_param(None, "request body must be a JSON object".to_string()))?;
+    validate_model(object)?;
+    let prompt = object
+        .get("prompt")
+        .ok_or_else(|| invalid_param(Some("prompt"), "prompt is required".into()))?;
+    match prompt {
+        Value::String(_) | Value::Array(_) => {}
+        _ => {
+            return Err(invalid_param(
+                Some("prompt"),
+                "prompt must be a string or an array".into(),
+            ))
+        }
+    }
+    if let Some(stream) = object.get("stream") {
+        if !stream.is_boolean() {
+            return Err(invalid_param(
+                Some("stream"),
+                "stream must be a boolean".into(),
+            ));
+        }
+    }
+    if let Some(n) = object.get("n") {
+        if n.as_u64() != Some(1) {
+            return Err(invalid_param(
+                Some("n"),
+                "n > 1 is not supported; request one completion per call".into(),
+            ));
+        }
+    }
+    if let Some(tokens) = object.get("max_tokens") {
+        if tokens
+            .as_u64()
+            .and_then(|tokens| u32::try_from(tokens).ok())
+            .is_none()
+        {
+            return Err(invalid_param(
+                Some("max_tokens"),
+                "max_tokens must be a non-negative integer".into(),
+            ));
+        }
+    }
+    for field in ["temperature", "top_p"] {
+        if let Some(value) = object.get(field) {
+            if !value.is_number() {
+                return Err(invalid_param(
+                    Some(field),
+                    format!("{field} must be a number"),
+                ));
+            }
+        }
+    }
+    if let Some(stop) = object.get("stop") {
+        validate_string_or_string_array("stop", stop, Some(4))?;
+    }
+    serde_json::from_value(value)
+        .map_err(|error| invalid_param(None, format!("invalid completion request: {error}")))
+}
+
+/// Parse and validate one `/v1/embeddings` body.
+pub(crate) fn parse_embedding_request(body: &[u8]) -> Result<EmbeddingRequest, CanonicalError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|error| invalid_param(None, format!("request body is not valid JSON: {error}")))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_param(None, "request body must be a JSON object".to_string()))?;
+    validate_model(object)?;
+    match object.get("input") {
+        Some(Value::String(_)) => {}
+        Some(Value::Array(items)) if !items.is_empty() => {}
+        Some(Value::Array(_)) => {
+            return Err(invalid_param(
+                Some("input"),
+                "input must not be empty".into(),
+            ))
+        }
+        Some(_) => {
+            return Err(invalid_param(
+                Some("input"),
+                "input must be a string or an array".into(),
+            ))
+        }
+        None => return Err(invalid_param(Some("input"), "input is required".into())),
+    }
+    if let Some(format) = object.get("encoding_format") {
+        if !matches!(format.as_str(), Some("float" | "base64")) {
+            return Err(invalid_param(
+                Some("encoding_format"),
+                "encoding_format must be \"float\" or \"base64\"".into(),
+            ));
+        }
+    }
+    if let Some(dimensions) = object.get("dimensions") {
+        if dimensions
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .is_none()
+        {
+            return Err(invalid_param(
+                Some("dimensions"),
+                "dimensions must be a positive integer".into(),
+            ));
+        }
+    }
+    serde_json::from_value(value)
+        .map_err(|error| invalid_param(None, format!("invalid embedding request: {error}")))
+}
+
+fn validate_model(object: &Map<String, Value>) -> Result<(), CanonicalError> {
+    match object.get("model") {
+        Some(Value::String(model)) if !model.trim().is_empty() => Ok(()),
+        Some(_) => Err(invalid_param(
+            Some("model"),
+            "model must be a string".into(),
+        )),
+        None => Err(invalid_param(Some("model"), "model is required".into())),
+    }
 }
 
 fn validate_request(object: &Map<String, Value>) -> Result<(), CanonicalError> {
@@ -545,6 +690,16 @@ pub(crate) fn normalize_chat_response(response: &mut ChatResponse) {
     }
 }
 
+/// Normalize the response the server owns for `/v1/completions`.
+pub(crate) fn normalize_completion_response(response: &mut CompletionResponse) {
+    if response.object.is_empty() {
+        response.object = "text_completion".to_string();
+    }
+    for choice in &mut response.choices {
+        choice.finish_reason = normalize_finish_reason(choice.finish_reason.take());
+    }
+}
+
 /// Closed `finish_reason` mapping shared by unary and streamed responses.
 pub(crate) fn normalize_finish_reason(reason: Option<String>) -> Option<String> {
     match reason.as_deref() {
@@ -834,6 +989,70 @@ mod tests {
         assert_eq!(value["error"]["type"], "invalid_request_error");
         assert_eq!(value["error"]["param"], "messages");
         assert_eq!(value["error"]["code"], "invalid_request");
+    }
+
+    #[test]
+    fn decodes_by_endpoint_path() {
+        let meta = |path: &str| EnvelopeMeta {
+            path: path.to_string(),
+            protocol: ClientProtocol::OpenAi,
+            ..EnvelopeMeta::default()
+        };
+
+        let envelope = OpenAiCodec
+            .decode(
+                Bytes::from_static(br#"{"model":"m","prompt":"hi"}"#),
+                meta("/v1/completions"),
+            )
+            .unwrap();
+        assert!(matches!(
+            envelope.payload,
+            EnvelopePayload::OpenAiCompletion(_)
+        ));
+
+        let envelope = OpenAiCodec
+            .decode(
+                Bytes::from_static(br#"{"model":"m","input":["a"]}"#),
+                meta("/v1/embeddings"),
+            )
+            .unwrap();
+        assert!(matches!(
+            envelope.payload,
+            EnvelopePayload::OpenAiEmbedding(_)
+        ));
+
+        let envelope = OpenAiCodec
+            .decode(
+                Bytes::from_static(br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#),
+                meta("/v1/chat/completions"),
+            )
+            .unwrap();
+        assert!(matches!(envelope.payload, EnvelopePayload::OpenAiChat(_)));
+
+        let error = OpenAiCodec
+            .decode(Bytes::from_static(b"{}"), meta("/v1/audio"))
+            .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn completion_and_embedding_validation() {
+        let error = parse_completion_request(br#"{"model":"m"}"#).unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("prompt"));
+
+        let error = parse_completion_request(br#"{"model":"m","prompt":"hi","n":2}"#).unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("n"));
+
+        let error = parse_embedding_request(br#"{"model":"m","input":[]}"#).unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("input"));
+
+        let error =
+            parse_embedding_request(br#"{"model":"m","input":"a","encoding_format":"hex"}"#)
+                .unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("encoding_format"));
+
+        let request = parse_embedding_request(br#"{"model":"m","input":["a","b"]}"#).unwrap();
+        assert_eq!(request.input, json!(["a", "b"]));
     }
 
     #[test]

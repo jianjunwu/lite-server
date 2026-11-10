@@ -8,6 +8,8 @@
 pub mod backend;
 pub mod capability;
 pub mod chat;
+pub mod completion;
+pub mod embedding;
 pub mod handshake;
 
 pub use backend::BackendKind;
@@ -16,6 +18,8 @@ pub use chat::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
     ChatUsage, StreamOptions,
 };
+pub use completion::{CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse};
+pub use embedding::{EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage};
 pub use handshake::{
     supports_worker_protocol_version, MetricSpec, RouteDecl, TensorMetadata, WorkerHandshakeV2,
     WorkerMetadata, MAX_SUPPORTED_WORKER_PROTOCOL_VERSION, MIN_SUPPORTED_WORKER_PROTOCOL_VERSION,
