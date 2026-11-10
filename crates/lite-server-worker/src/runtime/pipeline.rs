@@ -459,3 +459,258 @@ fn merge_ctx_headers(mut response: WorkerResponse, ctx: &RequestContext) -> Work
     }
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use futures::stream::BoxStream;
+    use lite_server_worker_protocol::CapabilitySet;
+    use serde_json::{json, Value};
+
+    use crate::callback::CallbackFlow;
+    use crate::context::RequestContext;
+    use crate::metrics::MetricsHandle;
+    use crate::wire::{InboundPayload, InboundRequest, RequestMeta, WorkerResponse};
+
+    #[derive(Default)]
+    struct Echo;
+
+    impl Backend for Echo {
+        type Input = Value;
+        type Output = Value;
+        type BatchedInput = ();
+        type BatchedOutput = ();
+        const CAPABILITIES: CapabilitySet = CapabilitySet::none();
+
+        async fn decode_request(
+            &self,
+            request: InboundRequest,
+            _ctx: &RequestContext,
+        ) -> Result<Self::Input, BackendError> {
+            Ok(match request.payload {
+                InboundPayload::Json(value) => value,
+                _ => Value::Null,
+            })
+        }
+
+        async fn predict(
+            &self,
+            input: Self::Input,
+            _ctx: &RequestContext,
+        ) -> Result<Self::Output, BackendError> {
+            if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(BackendError::model_error(
+                    422,
+                    "rejected",
+                    "rejected by model",
+                    Default::default(),
+                ));
+            }
+            Ok(input)
+        }
+
+        async fn encode_response(
+            &self,
+            output: Self::Output,
+            _ctx: &RequestContext,
+        ) -> Result<WorkerResponse, BackendError> {
+            WorkerResponse::json(&output).map_err(|error| BackendError::internal(error.to_string()))
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _input: Self::Input,
+            _ctx: &'a RequestContext,
+        ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
+            Box::pin(futures::stream::iter([Ok(json!({"chunk": 1}))]))
+        }
+    }
+
+    /// Records hook order and mutates data hooks.
+    struct Recorder {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        short_circuit: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl Callback<Echo> for Recorder {
+        async fn before_decode_request(
+            &self,
+            _request: &mut InboundRequest,
+            _ctx: &mut RequestContext,
+        ) -> Result<CallbackFlow, BackendError> {
+            self.events.lock().unwrap().push("before_decode_request");
+            if self.short_circuit == Some("before_decode_request") {
+                let response = WorkerResponse::json(&json!({"short": "circuit"}))
+                    .map_err(|error| BackendError::internal(error.to_string()))?;
+                return Ok(CallbackFlow::Respond(response));
+            }
+            Ok(CallbackFlow::Continue)
+        }
+
+        async fn after_decode_request(
+            &self,
+            input: &mut Value,
+            _ctx: &mut RequestContext,
+        ) -> Result<CallbackFlow, BackendError> {
+            self.events.lock().unwrap().push("after_decode_request");
+            if let Some(object) = input.as_object_mut() {
+                object.insert("decoded_by".to_string(), json!("callback"));
+            }
+            Ok(CallbackFlow::Continue)
+        }
+
+        async fn after_predict(
+            &self,
+            output: &mut Value,
+            ctx: &mut RequestContext,
+        ) -> Result<CallbackFlow, BackendError> {
+            self.events.lock().unwrap().push("after_predict");
+            if let Some(object) = output.as_object_mut() {
+                object.insert("predicted_by".to_string(), json!("callback"));
+            }
+            ctx.response_headers
+                .insert("x-callback".to_string(), "1".to_string());
+            Ok(CallbackFlow::Continue)
+        }
+
+        async fn after_encode_response(
+            &self,
+            response: &mut WorkerResponse,
+            _ctx: &RequestContext,
+        ) -> Result<(), BackendError> {
+            self.events.lock().unwrap().push("after_encode_response");
+            response.headers.insert("x-encoded", "1");
+            Ok(())
+        }
+
+        async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
+            self.events.lock().unwrap().push("on_error");
+        }
+
+        async fn on_stream_close(&self, _ctx: &RequestContext, _reason: StreamCloseReason) {
+            self.events.lock().unwrap().push("on_stream_close");
+        }
+    }
+
+    fn request(payload: Value) -> InboundRequest {
+        InboundRequest {
+            payload: InboundPayload::Json(payload),
+            meta: RequestMeta::default(),
+        }
+    }
+
+    fn recorder(
+        events: &Arc<Mutex<Vec<&'static str>>>,
+        short: Option<&'static str>,
+    ) -> Arc<Recorder> {
+        Arc::new(Recorder {
+            events: Arc::clone(events),
+            short_circuit: short,
+        })
+    }
+
+    #[tokio::test]
+    async fn unary_runs_hooks_in_order_and_merges_their_outputs() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![recorder(&events, None)];
+        let backend = Echo;
+        let metrics = MetricsHandle::new();
+        let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+        let mut ctx = RequestContext::default();
+
+        let response = pipeline
+            .run_unary(request(json!({"input": 21})), &mut ctx)
+            .await
+            .expect("unary");
+        let body: Value = serde_json::from_slice(&response.data).unwrap();
+        assert_eq!(body["input"], json!(21));
+        assert_eq!(body["decoded_by"], json!("callback"));
+        assert_eq!(body["predicted_by"], json!("callback"));
+        assert_eq!(response.headers.get("x-encoded"), Some("1"));
+        assert_eq!(
+            response.headers.get("x-callback"),
+            Some("1"),
+            "ctx headers merge into the response"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "before_decode_request",
+                "after_decode_request",
+                "after_predict",
+                "after_encode_response"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_respond_hook_short_circuits_the_pipeline() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callbacks: Vec<Arc<dyn Callback<Echo>>> =
+            vec![recorder(&events, Some("before_decode_request"))];
+        let backend = Echo;
+        let metrics = MetricsHandle::new();
+        let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+        let mut ctx = RequestContext::default();
+
+        let response = pipeline
+            .run_unary(request(json!({"input": 1})), &mut ctx)
+            .await
+            .expect("short circuit");
+        let body: Value = serde_json::from_slice(&response.data).unwrap();
+        assert_eq!(body, json!({"short": "circuit"}));
+        assert_eq!(*events.lock().unwrap(), vec!["before_decode_request"]);
+    }
+
+    #[tokio::test]
+    async fn a_predict_error_fires_on_error_and_no_encode_hook() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![recorder(&events, None)];
+        let backend = Echo;
+        let metrics = MetricsHandle::new();
+        let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+        let mut ctx = RequestContext::default();
+
+        let error = pipeline
+            .run_unary(request(json!({"fail": true})), &mut ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), Some(422));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["before_decode_request", "after_decode_request", "on_error"]
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_fires_on_stream_close_exactly_once() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![recorder(&events, None)];
+        let backend = Echo;
+        let metrics = MetricsHandle::new();
+        let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+        let mut ctx = RequestContext::default();
+        let mut chunks = Vec::new();
+
+        pipeline
+            .run_stream(request(json!({"input": 1})), &mut ctx, |response| {
+                chunks.push(response)
+            })
+            .await
+            .expect("stream");
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| **event == "on_stream_close")
+                .count(),
+            1
+        );
+    }
+}
