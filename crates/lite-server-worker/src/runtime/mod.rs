@@ -56,6 +56,7 @@ pub struct WorkerBuilder<B: Backend> {
     backend: B,
     callbacks: Vec<Arc<dyn Callback<B>>>,
     metadata: Option<WorkerMetadata>,
+    openai: Option<Arc<dyn crate::chat::ChatBackend>>,
 }
 
 impl<B: Backend> WorkerBuilder<B> {
@@ -64,7 +65,17 @@ impl<B: Backend> WorkerBuilder<B> {
             backend,
             callbacks: Vec::new(),
             metadata: None,
+            openai: None,
         }
+    }
+
+    /// Register the typed OpenAI surface.
+    ///
+    /// The adapter's declared capabilities are merged into the handshake, so
+    /// the core only routes requests the adapter can actually serve.
+    pub fn openai(mut self, backend: Arc<dyn crate::chat::ChatBackend>) -> Self {
+        self.openai = Some(backend);
+        self
     }
 
     /// Register callbacks; they run in registration order.
@@ -111,7 +122,13 @@ impl<B: Backend> WorkerBuilder<B> {
             .map_err(WorkerError::Setup)?;
 
         let metadata = self.metadata.unwrap_or_else(B::metadata);
-        let handshake = build_handshake(&self.backend, args.worker_id, metadata, &metrics);
+        let handshake = build_handshake(
+            &self.backend,
+            self.openai.as_deref(),
+            args.worker_id,
+            metadata,
+            &metrics,
+        );
         println!("{}", serde_json::to_string(&handshake)?);
         std::io::stdout().flush()?;
 
@@ -123,6 +140,7 @@ impl<B: Backend> WorkerBuilder<B> {
             streams: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_commands: std::sync::Mutex::new(std::collections::HashMap::new()),
             cb: tokio::sync::Mutex::new(config.continuous_batching.then(CbState::default)),
+            openai: self.openai,
         });
 
         let endpoint = args.endpoint.clone();
@@ -188,6 +206,7 @@ async fn setup_backend<B: Backend>(
 
 fn build_handshake<B: Backend>(
     backend: &B,
+    openai: Option<&dyn crate::chat::ChatBackend>,
     worker_id: u32,
     metadata: WorkerMetadata,
     metrics: &MetricsHandle,
@@ -205,13 +224,17 @@ fn build_handshake<B: Backend>(
             methods: vec![route.method.as_str().to_string()],
         })
         .collect();
+    let mut capabilities = B::CAPABILITIES;
+    if let Some(openai) = openai {
+        capabilities.openai = openai.capabilities();
+    }
     WorkerHandshakeV2 {
         protocol_version: WORKER_PROTOCOL_VERSION_V2,
         backend_kind: BackendKind::Rust,
         status: "ready".to_string(),
         worker_id,
         message: None,
-        capabilities: B::CAPABILITIES,
+        capabilities,
         metadata,
         metric_specs: (!metric_specs.is_empty()).then_some(metric_specs),
         custom_routes,

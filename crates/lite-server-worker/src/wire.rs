@@ -120,6 +120,10 @@ pub struct RequestMeta {
     pub path_params: BTreeMap<String, String>,
     pub deadline_unix_ns: Option<i64>,
     pub sequence_id: Option<String>,
+    /// Typed dispatch selector (`chat`, `completions`, `embeddings`); absent
+    /// means the ordinary inference pipeline.
+    #[serde(default)]
+    pub operation: Option<String>,
 }
 
 impl RequestMeta {

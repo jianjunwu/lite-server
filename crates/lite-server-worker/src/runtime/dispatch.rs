@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use futures::StreamExt;
+use lite_server_worker_protocol::{ChatRequest, CompletionRequest, EmbeddingRequest};
 use prost::Message;
 use tokio::sync::mpsc;
 
@@ -90,6 +92,8 @@ pub(crate) struct RuntimeState<B: Backend> {
     pub(crate) pending_commands: Mutex<HashMap<String, Vec<BidiCommand>>>,
     /// `None` unless the worker was launched in continuous-batching mode.
     pub(crate) cb: tokio::sync::Mutex<Option<CbState<B::Input>>>,
+    /// Typed OpenAI adapter; `None` when the worker serves inference only.
+    pub(crate) openai: Option<Arc<dyn crate::chat::ChatBackend>>,
 }
 
 /// Outcome of one worker-protocol frame.
@@ -176,6 +180,14 @@ impl<B: Backend> RuntimeState<B> {
             );
         }
 
+        if let Some(operation) = meta.operation.clone() {
+            if matches!(operation.as_str(), "chat" | "completions" | "embeddings") {
+                return self
+                    .handle_openai_unary(uid, &operation, single.data, meta)
+                    .await;
+            }
+        }
+
         let payload = match inbound_payload(single.data, &meta.headers) {
             Ok(payload) => payload,
             Err(error) => return error_response(uid, &error),
@@ -187,6 +199,66 @@ impl<B: Backend> RuntimeState<B> {
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         match pipeline.run_unary(request, &mut ctx).await {
             Ok(response) => ok_response(uid, response, pb_metrics(&self.metrics)),
+            Err(error) => error_response(uid, &error),
+        }
+    }
+
+    /// Dispatch one typed OpenAI unary request through the registered adapter.
+    async fn handle_openai_unary(
+        &self,
+        uid: String,
+        operation: &str,
+        data: Bytes,
+        meta: RequestMeta,
+    ) -> pb::Response {
+        let Some(adapter) = self.openai.as_ref() else {
+            return error_response(uid, &BackendError::unsupported("the OpenAI surface"));
+        };
+        let ctx = RequestContext::new(meta);
+        let invalid = |error: serde_json::Error| {
+            BackendError::invalid_request(format!("invalid {operation} request: {error}"))
+        };
+        let response = match operation {
+            "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
+                Ok(request) => adapter.chat(request, &ctx).await.and_then(|response| {
+                    serde_json::to_vec(&response).map_err(|error| {
+                        BackendError::internal(format!("serialize chat response: {error}"))
+                    })
+                }),
+                Err(error) => Err(invalid(error)),
+            },
+            "completions" => match serde_json::from_slice::<CompletionRequest>(&data) {
+                Ok(request) => adapter
+                    .completion(request, &ctx)
+                    .await
+                    .and_then(|response| {
+                        serde_json::to_vec(&response).map_err(|error| {
+                            BackendError::internal(format!(
+                                "serialize completion response: {error}"
+                            ))
+                        })
+                    }),
+                Err(error) => Err(invalid(error)),
+            },
+            "embeddings" => match serde_json::from_slice::<EmbeddingRequest>(&data) {
+                Ok(request) => adapter
+                    .embeddings(request, &ctx)
+                    .await
+                    .and_then(|response| {
+                        serde_json::to_vec(&response).map_err(|error| {
+                            BackendError::internal(format!("serialize embedding response: {error}"))
+                        })
+                    }),
+                Err(error) => Err(invalid(error)),
+            },
+            other => Err(BackendError::unsupported(other)),
+        };
+        match response {
+            Ok(bytes) => ok_response(
+                uid,
+                crate::wire::WorkerResponse::new(Bytes::from(bytes), 200),
+                None,
+            ),
             Err(error) => error_response(uid, &error),
         }
     }
@@ -457,6 +529,13 @@ impl<B: Backend> RuntimeState<B> {
         outbound: &Outbound,
     ) {
         let meta = request_meta(&self.config, open.meta.as_ref());
+        if let Some(operation) = meta.operation.clone() {
+            if matches!(operation.as_str(), "chat" | "completions") {
+                self.open_openai_stream(stream_id, operation, open.data, meta, outbound)
+                    .await;
+                return;
+            }
+        }
         let payload = match inbound_payload(open.data, &meta.headers) {
             Ok(payload) => payload,
             Err(error) => {
@@ -515,6 +594,128 @@ impl<B: Backend> RuntimeState<B> {
             Err(error) => {
                 outbound.send(stream_error_response(stream_id.clone(), &error).encode_to_vec());
             }
+        }
+        self.remove_stream(&stream_id);
+    }
+
+    /// Open a typed OpenAI stream (`chat_stream` or `completion_stream`).
+    async fn open_openai_stream(
+        self: &Arc<Self>,
+        stream_id: String,
+        operation: String,
+        data: Bytes,
+        meta: RequestMeta,
+        outbound: &Outbound,
+    ) {
+        let Some(adapter) = self.openai.clone() else {
+            outbound.send(
+                stream_error_response(stream_id, &BackendError::unsupported("the OpenAI surface"))
+                    .encode_to_vec(),
+            );
+            return;
+        };
+        let cancellation = Cancellation::default();
+        self.streams.lock().expect("stream table poisoned").insert(
+            stream_id.clone(),
+            ActiveStream::Uni {
+                cancellation: cancellation.clone(),
+            },
+        );
+        let mut ctx = RequestContext::new(meta);
+        ctx.cancellation = cancellation.clone();
+        let out = outbound.clone();
+        let sid = stream_id.clone();
+
+        match operation.as_str() {
+            "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
+                Ok(request) => {
+                    let mut stream = adapter.chat_stream(request, &ctx);
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(chunk) => match serde_json::to_vec(&chunk) {
+                                Ok(bytes) => {
+                                    out.send(stream_chunk_bytes(&sid, bytes).encode_to_vec())
+                                }
+                                Err(error) => {
+                                    out.send(
+                                        stream_error_response(
+                                            sid.clone(),
+                                            &BackendError::internal(format!(
+                                                "serialize chat chunk: {error}"
+                                            )),
+                                        )
+                                        .encode_to_vec(),
+                                    );
+                                    break;
+                                }
+                            },
+                            Err(error) => {
+                                out.send(
+                                    stream_error_response(sid.clone(), &error).encode_to_vec(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => out.send(
+                    stream_error_response(
+                        sid.clone(),
+                        &BackendError::invalid_request(format!("invalid chat request: {error}")),
+                    )
+                    .encode_to_vec(),
+                ),
+            },
+            "completions" => match serde_json::from_slice::<CompletionRequest>(&data) {
+                Ok(request) => {
+                    let mut stream = adapter.completion_stream(request, &ctx);
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(chunk) => match serde_json::to_vec(&chunk) {
+                                Ok(bytes) => {
+                                    out.send(stream_chunk_bytes(&sid, bytes).encode_to_vec())
+                                }
+                                Err(error) => {
+                                    out.send(
+                                        stream_error_response(
+                                            sid.clone(),
+                                            &BackendError::internal(format!(
+                                                "serialize completion chunk: {error}"
+                                            )),
+                                        )
+                                        .encode_to_vec(),
+                                    );
+                                    break;
+                                }
+                            },
+                            Err(error) => {
+                                out.send(
+                                    stream_error_response(sid.clone(), &error).encode_to_vec(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => out.send(
+                    stream_error_response(
+                        sid.clone(),
+                        &BackendError::invalid_request(format!(
+                            "invalid completion request: {error}"
+                        )),
+                    )
+                    .encode_to_vec(),
+                ),
+            },
+            other => out.send(
+                stream_error_response(sid.clone(), &BackendError::unsupported(other))
+                    .encode_to_vec(),
+            ),
+        }
+
+        if !cancellation.is_cancelled() {
+            let metrics = pb_metrics(&self.metrics);
+            outbound.send(stream_done_frame(&stream_id, metrics).encode_to_vec());
         }
         self.remove_stream(&stream_id);
     }
@@ -1172,6 +1373,7 @@ fn request_meta(
             .unwrap_or_default(),
         deadline_unix_ns: meta.and_then(|m| m.deadline_unix_ns),
         sequence_id: meta.and_then(|m| m.sequence_id.clone()),
+        operation: meta.and_then(|m| m.operation.clone()),
     }
 }
 
@@ -1457,6 +1659,23 @@ fn default_route_start_frame(stream_id: &str) -> pb::Response {
     }
 }
 
+/// One already-serialized stream chunk (typed OpenAI frames).
+fn stream_chunk_bytes(stream_id: &str, data: Vec<u8>) -> pb::Response {
+    pb::Response {
+        uid: format!("stream-chunk-{stream_id}"),
+        metrics: None,
+        payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::stream_response::Payload::Chunk(
+                pb::StreamChunkResponse {
+                    data: Bytes::from(data),
+                    is_final: false,
+                },
+            )),
+        })),
+    }
+}
+
 fn stream_chunk_frame(stream_id: &str, response: crate::wire::WorkerResponse) -> pb::Response {
     pb::Response {
         uid: format!("stream-chunk-{stream_id}"),
@@ -1572,6 +1791,7 @@ mod tests {
             path_params,
             sequence_id: Some("seq-7".to_string()),
             deadline_unix_ns: Some(1234),
+            operation: Some("chat".to_string()),
             ..Default::default()
         };
         let config = crate::context::WorkerConfig {
@@ -1598,6 +1818,7 @@ mod tests {
         );
         assert_eq!(meta.sequence_id.as_deref(), Some("seq-7"));
         assert_eq!(meta.deadline_unix_ns, Some(1234));
+        assert_eq!(meta.operation.as_deref(), Some("chat"));
     }
 
     #[test]
