@@ -200,7 +200,7 @@ struct WorkerReady {
     device: String,
     endpoint: String,
     child: tokio::process::Child,
-    startup: WorkerStartup,
+    startup: WorkerHandshake,
 }
 
 impl WorkerManager {
@@ -310,10 +310,30 @@ impl WorkerManager {
         exited_check?;
         let stdout = reader.into_inner();
 
-        let startup: WorkerStartup = serde_json::from_str(ready_line.trim())
-            .map_err(|e| AppError::Internal(format!("worker startup JSON parse error: {}", e)))?;
+        let startup = WorkerHandshake::parse(ready_line.trim()).map_err(|e| match e {
+            HandshakeParseError::UnsupportedVersion(version) => AppError::Config(format!(
+                "worker {} for {} v{}: {}",
+                worker_id, model_name, version, e
+            )),
+            HandshakeParseError::Json(_) => AppError::Internal(e.to_string()),
+        })?;
+        if startup.legacy {
+            warn!(
+                model = %model_name,
+                version = %version,
+                worker_id,
+                "worker uses the legacy v1 handshake without capabilities; \
+                 upgrade the worker to protocol v2 (v1 support is removed in 0.10)"
+            );
+        }
+        if startup.backend_kind != model_config.backend {
+            return Err(AppError::Config(format!(
+                "worker {} for {} v{} declared backend {:?}, but the model config selects {:?}",
+                worker_id, model_name, version, startup.backend_kind, model_config.backend
+            )));
+        }
 
-        let not_ready: Result<(), AppError> = if startup.status != "ready" {
+        let not_ready: Result<(), AppError> = if !startup.is_ready() {
             Err(AppError::WorkerCrashed(format!(
                 "worker {} startup failed: {:?}",
                 worker_id, startup.message
@@ -782,6 +802,19 @@ impl WorkerManager {
                 ready[worker_id] = Some(r);
             }
             drop(handshakes);
+
+            // Capability folding happens before registration so a request that
+            // arrives as soon as the version turns ready sees the version's
+            // final set. Intersection: a capability is available only when
+            // every worker of this version advertises it.
+            let capabilities = ready
+                .iter()
+                .flatten()
+                .map(|r| r.startup.capabilities)
+                .reduce(|acc, caps| acc.intersection(&caps))
+                .unwrap_or_default();
+            self.registry
+                .set_capabilities(model_name, version, capabilities);
 
             // Phase 2 — registration in worker_id order (worker_infos and
             // zmq_clients are index-aligned; routing pins by Vec index).

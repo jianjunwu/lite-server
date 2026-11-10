@@ -930,14 +930,37 @@ impl WorkerManager {
         }
         let stdout = reader.into_inner();
 
-        let startup: WorkerStartup = serde_json::from_str(ready_line.trim())
-            .map_err(|e| AppError::Internal(format!("worker startup JSON parse error: {}", e)))
+        let startup = WorkerHandshake::parse(ready_line.trim())
+            .map_err(|e| match e {
+                HandshakeParseError::UnsupportedVersion(_) => AppError::Config(format!(
+                    "worker {} for {} v{}: {}",
+                    worker_id, model_name, version, e
+                )),
+                HandshakeParseError::Json(_) => AppError::Internal(e.to_string()),
+            })
             .inspect_err(|_| {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
                 self.set_version_status(model_name, version, status);
             })?;
+        if startup.legacy {
+            warn!(
+                model = %model_name,
+                version = %version,
+                worker_id,
+                "worker uses the legacy v1 handshake without capabilities; \
+                 upgrade the worker to protocol v2 (v1 support is removed in 0.10)"
+            );
+        }
+        if startup.backend_kind != model_config.backend {
+            let status = self.derive_spawn_failure_status(model_name, version, worker_id);
+            self.set_version_status(model_name, version, status);
+            return Err(AppError::Config(format!(
+                "worker {} for {} v{} declared backend {:?}, but the model config selects {:?}",
+                worker_id, model_name, version, startup.backend_kind, model_config.backend
+            )));
+        }
 
-        if startup.status != "ready" {
+        if !startup.is_ready() {
             let status = self.derive_spawn_failure_status(model_name, version, worker_id);
             self.set_version_status(model_name, version, status);
             return Err(AppError::WorkerCrashed(format!(
@@ -945,6 +968,9 @@ impl WorkerManager {
                 worker_id, startup.message
             )));
         }
+
+        self.registry
+            .set_capabilities(model_name, version, startup.capabilities);
 
         // B7 (leak-gap-audit-0821): an unload landing mid-respawn already
         // tore this version down (registry entry gone, metrics purged,

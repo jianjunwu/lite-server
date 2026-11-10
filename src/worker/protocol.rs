@@ -197,6 +197,119 @@ impl WorkerHandshakeV2 {
     }
 }
 
+/// One ready/failure handshake normalized across protocol versions.
+///
+/// The core consumes this type and never branches on the wire version again.
+/// `legacy` is true for a v1 worker that declared no version or capabilities.
+#[derive(Debug, Clone)]
+pub struct WorkerHandshake {
+    pub protocol_version: u32,
+    pub backend_kind: BackendKind,
+    pub status: String,
+    pub worker_id: u32,
+    pub message: Option<String>,
+    pub capabilities: CapabilitySet,
+    pub metadata: WorkerMetadata,
+    pub metric_specs: Option<Vec<MetricSpec>>,
+    pub custom_routes: Vec<RouteDecl>,
+    pub legacy: bool,
+}
+
+impl WorkerHandshake {
+    pub fn is_ready(&self) -> bool {
+        self.status == "ready"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeParseError {
+    /// The worker declared a protocol version outside the supported range.
+    UnsupportedVersion(u32),
+    /// The line is not a handshake the core can parse.
+    Json(String),
+}
+
+impl std::fmt::Display for HandshakeParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedVersion(version) => write!(
+                f,
+                "unsupported worker protocol version {version} \
+                 (core supports {MIN_SUPPORTED_WORKER_PROTOCOL_VERSION}..={MAX_SUPPORTED_WORKER_PROTOCOL_VERSION})"
+            ),
+            Self::Json(message) => write!(f, "worker handshake JSON parse error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for HandshakeParseError {}
+
+/// Minimal probe used to select the handshake schema before full parsing.
+#[derive(Deserialize)]
+struct HandshakeVersionProbe {
+    #[serde(default)]
+    protocol_version: Option<u32>,
+}
+
+impl WorkerHandshake {
+    /// Parse a ready/failure line, accepting v2 and the legacy v1 shape.
+    pub fn parse(line: &str) -> Result<Self, HandshakeParseError> {
+        let probe: HandshakeVersionProbe =
+            serde_json::from_str(line).map_err(|e| HandshakeParseError::Json(e.to_string()))?;
+        match probe.protocol_version {
+            Some(version) if version != WORKER_PROTOCOL_VERSION_V1 => {
+                if !supports_worker_protocol_version(version) {
+                    return Err(HandshakeParseError::UnsupportedVersion(version));
+                }
+                let v2: WorkerHandshakeV2 = serde_json::from_str(line)
+                    .map_err(|e| HandshakeParseError::Json(e.to_string()))?;
+                Ok(Self::from_v2(v2))
+            }
+            _ => {
+                let v1: WorkerStartup = serde_json::from_str(line)
+                    .map_err(|e| HandshakeParseError::Json(e.to_string()))?;
+                Ok(Self::from_legacy(v1))
+            }
+        }
+    }
+
+    fn from_v2(v2: WorkerHandshakeV2) -> Self {
+        Self {
+            protocol_version: v2.protocol_version,
+            backend_kind: v2.backend_kind,
+            status: v2.status,
+            worker_id: v2.worker_id,
+            message: v2.message,
+            capabilities: v2.capabilities,
+            metadata: v2.metadata,
+            metric_specs: v2.metric_specs,
+            custom_routes: v2.custom_routes,
+            legacy: false,
+        }
+    }
+
+    fn from_legacy(v1: WorkerStartup) -> Self {
+        let mut capabilities = CapabilitySet::python_legacy();
+        capabilities.custom_routes = !v1.custom_routes.is_empty();
+        capabilities.custom_metrics = v1
+            .metric_specs
+            .as_ref()
+            .is_some_and(|specs| !specs.is_empty());
+        Self {
+            protocol_version: WORKER_PROTOCOL_VERSION_V1,
+            backend_kind: BackendKind::Python,
+            status: v1.status,
+            worker_id: v1.worker_id,
+            message: v1.message,
+            capabilities,
+            metadata: WorkerMetadata::default(),
+            metric_specs: v1.metric_specs,
+            custom_routes: v1.custom_routes,
+            legacy: true,
+        }
+    }
+}
+
 // ===== Route declarations =====
 // Route declaration shared between the Rust HTTP layer and the Python
 // model-worker route integration (phase 2).
@@ -583,5 +696,71 @@ mod tests {
         let mut handshake = sample_handshake();
         handshake.protocol_version = WORKER_PROTOCOL_VERSION_V1;
         assert!(!handshake.is_current());
+    }
+
+    // ===== Version-dispatching handshake parser =====
+
+    #[test]
+    fn parses_v2_handshake_with_capabilities() {
+        let encoded = serde_json::to_string(&sample_handshake()).unwrap();
+        let handshake = WorkerHandshake::parse(&encoded).unwrap();
+
+        assert!(!handshake.legacy);
+        assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V2);
+        assert_eq!(handshake.backend_kind, BackendKind::Rust);
+        assert_eq!(handshake.capabilities, sample_handshake().capabilities);
+        assert_eq!(handshake.metadata.inputs.len(), 1);
+        assert!(handshake.is_ready());
+    }
+
+    #[test]
+    fn legacy_handshake_infers_python_capabilities() {
+        let line = r#"{
+            "status": "ready",
+            "worker_id": 4,
+            "metric_specs": [{"name": "hits", "metric_type": "counter"}],
+            "custom_routes": [{"route": "/status", "methods": ["GET"]}]
+        }"#;
+        let handshake = WorkerHandshake::parse(line).unwrap();
+
+        assert!(handshake.legacy);
+        assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V1);
+        assert_eq!(handshake.backend_kind, BackendKind::Python);
+        assert!(handshake.capabilities.unary);
+        assert!(handshake.capabilities.stream);
+        assert!(handshake.capabilities.custom_routes);
+        assert!(handshake.capabilities.custom_metrics);
+        assert!(handshake.capabilities.protocols.kserve);
+        assert!(handshake.metadata.inputs.is_empty());
+    }
+
+    #[test]
+    fn legacy_handshake_without_routes_or_metrics_is_narrower() {
+        let handshake = WorkerHandshake::parse(r#"{"status":"ready","worker_id":0}"#).unwrap();
+        assert!(handshake.legacy);
+        assert!(!handshake.capabilities.custom_routes);
+        assert!(!handshake.capabilities.custom_metrics);
+    }
+
+    #[test]
+    fn unsupported_version_is_an_actionable_error() {
+        let line =
+            r#"{"protocol_version": 3, "backend_kind": "rust", "status": "ready", "worker_id": 0}"#;
+        let err = WorkerHandshake::parse(line).unwrap_err();
+        assert_eq!(err, HandshakeParseError::UnsupportedVersion(3));
+        assert!(err.to_string().contains("supports 1..=2"));
+    }
+
+    #[test]
+    fn malformed_handshake_is_a_parse_error() {
+        assert!(matches!(
+            WorkerHandshake::parse("not json"),
+            Err(HandshakeParseError::Json(_))
+        ));
+        let line = r#"{"protocol_version": 2, "backend_kind": "python", "status": "ready", "worker_id": 0, "capabilities": {"vision": true}}"#;
+        assert!(matches!(
+            WorkerHandshake::parse(line),
+            Err(HandshakeParseError::Json(_))
+        ));
     }
 }

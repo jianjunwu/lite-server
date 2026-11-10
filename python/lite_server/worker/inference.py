@@ -555,7 +555,13 @@ def worker_main():
         log.info("Model loaded successfully")
     except Exception as e:
         log.error(f"Failed to load model: {e}")
-        print(json.dumps({"status": "error", "worker_id": args.worker_id, "message": str(e)}), flush=True)
+        print(json.dumps({
+            "protocol_version": 2,
+            "backend_kind": "python",
+            "status": "error",
+            "worker_id": args.worker_id,
+            "message": str(e),
+        }), flush=True)
         sys.exit(1)
 
     # One ServerProxy per worker, shared by all @route calls (cheap: no I/O
@@ -572,9 +578,39 @@ def worker_main():
         {"route": path, "methods": methods}
         for path, (_handler, methods) in getattr(lit_api, "_route_handlers", {}).items()
     ]
+    # Versioned ready handshake. The core gates requests from this declaration,
+    # so the closed schema must stay in sync with src/worker/protocol.rs.
+    capabilities = {
+        "unary": True,
+        "batch": True,
+        "stream": True,
+        "bidi": True,
+        "decoupled": True,
+        "continuous_batching": True,
+        "custom_routes": bool(custom_routes),
+        "callbacks": pipeline is not None,
+        "custom_metrics": bool(specs),
+        "accelerator_metrics": True,
+        "file_changed": True,
+        "protocols": {"native": True, "kserve": True, "openai": True},
+        "openai": {
+            "chat": True,
+            "completions": True,
+            "embeddings": True,
+            "stream": True,
+            "tools": True,
+            "structured_outputs": True,
+            "logprobs": True,
+            "usage_reporting": True,
+        },
+    }
     ready_payload = json.dumps({
+        "protocol_version": 2,
+        "backend_kind": "python",
         "status": "ready",
         "worker_id": args.worker_id,
+        "capabilities": capabilities,
+        "metadata": {"inputs": [], "outputs": []},
         "metric_specs": specs,
         "custom_routes": custom_routes,
     })

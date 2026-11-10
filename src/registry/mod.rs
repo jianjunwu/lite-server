@@ -305,6 +305,7 @@ impl ModelRegistry {
             config,
             model_type,
             backend,
+            capabilities: Default::default(),
             model_dir,
             workers: vec![],
             loaded_at: None,
@@ -625,6 +626,20 @@ impl ModelRegistry {
                     mv.cors = p.cors.clone().map(Arc::new);
                     mv.policies = p;
                 }
+            }
+        }
+    }
+
+    /// Record the capability set advertised by a version's workers.
+    pub fn set_capabilities(
+        &self,
+        model_name: &str,
+        version: &str,
+        capabilities: crate::domain::CapabilitySet,
+    ) {
+        if let Some(mut entry) = self.models.get_mut(model_name) {
+            if let Some(mv) = entry.versions.get_mut(version) {
+                mv.capabilities = capabilities;
             }
         }
     }

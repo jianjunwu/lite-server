@@ -47,6 +47,14 @@ impl ProtocolCapabilities {
             openai: self.openai || other.openai,
         }
     }
+
+    pub const fn intersection(&self, other: &Self) -> Self {
+        Self {
+            native: self.native && other.native,
+            kserve: self.kserve && other.kserve,
+            openai: self.openai && other.openai,
+        }
+    }
 }
 
 /// OpenAI sub-capabilities. `chat` implies `usage_reporting`; load-time
@@ -100,6 +108,19 @@ impl OpenAiCapabilities {
             && (!other.structured_outputs || self.structured_outputs)
             && (!other.logprobs || self.logprobs)
             && (!other.usage_reporting || self.usage_reporting)
+    }
+
+    pub const fn intersection(&self, other: &Self) -> Self {
+        Self {
+            chat: self.chat && other.chat,
+            completions: self.completions && other.completions,
+            embeddings: self.embeddings && other.embeddings,
+            stream: self.stream && other.stream,
+            tools: self.tools && other.tools,
+            structured_outputs: self.structured_outputs && other.structured_outputs,
+            logprobs: self.logprobs && other.logprobs,
+            usage_reporting: self.usage_reporting && other.usage_reporting,
+        }
     }
 
     pub const fn union(&self, other: &Self) -> Self {
@@ -215,6 +236,49 @@ impl CapabilitySet {
         }
     }
 
+    /// Set-intersection used to fold per-worker declarations into one version
+    /// capability: a capability is available only when every worker of the
+    /// version advertises it.
+    pub const fn intersection(&self, other: &Self) -> Self {
+        Self {
+            unary: self.unary && other.unary,
+            batch: self.batch && other.batch,
+            stream: self.stream && other.stream,
+            bidi: self.bidi && other.bidi,
+            decoupled: self.decoupled && other.decoupled,
+            continuous_batching: self.continuous_batching && other.continuous_batching,
+            custom_routes: self.custom_routes && other.custom_routes,
+            callbacks: self.callbacks && other.callbacks,
+            custom_metrics: self.custom_metrics && other.custom_metrics,
+            accelerator_metrics: self.accelerator_metrics && other.accelerator_metrics,
+            file_changed: self.file_changed && other.file_changed,
+            protocols: self.protocols.intersection(&other.protocols),
+            openai: self.openai.intersection(&other.openai),
+        }
+    }
+
+    /// Capabilities inferred for a legacy (v1) Python worker, which cannot
+    /// declare them. Per-model flags are narrowed by the handshake payload
+    /// (declared routes and metric specs); the runtime itself supports the
+    /// full Python surface.
+    pub const fn python_legacy() -> Self {
+        Self {
+            unary: true,
+            batch: true,
+            stream: true,
+            bidi: true,
+            decoupled: true,
+            continuous_batching: true,
+            custom_routes: false,
+            callbacks: true,
+            custom_metrics: false,
+            accelerator_metrics: true,
+            file_changed: true,
+            protocols: ProtocolCapabilities::all(),
+            openai: OpenAiCapabilities::all(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::none()
     }
@@ -326,6 +390,17 @@ mod tests {
             ..CapabilitySet::none()
         };
         assert!(!unary_stream.contains(&openai_chat));
+    }
+
+    #[test]
+    fn intersection_keeps_only_shared_capabilities() {
+        let unary = CapabilitySet::from_flag("UNARY").unwrap();
+        let batch = CapabilitySet::from_flag("BATCH").unwrap();
+        let both = unary.union(&batch);
+
+        assert_eq!(unary.intersection(&batch), CapabilitySet::none());
+        assert_eq!(both.intersection(&unary), unary);
+        assert!(CapabilitySet::python_legacy().contains(&both));
     }
 
     #[test]
