@@ -35,6 +35,10 @@ impl CapabilitySet {
         self.0
     }
 
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -45,6 +49,24 @@ impl CapabilitySet {
 
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// Parse the `flag` spelling used by `worker-parity.toml` and fixtures.
+    pub fn from_flag(flag: &str) -> Option<Self> {
+        Some(match flag {
+            "UNARY" => Self::UNARY,
+            "BATCH" => Self::BATCH,
+            "STREAM" => Self::STREAM,
+            "DECOUPLED" => Self::DECOUPLED,
+            "BIDI" => Self::BIDI,
+            "CONTINUOUS_BATCHING" => Self::CONTINUOUS_BATCHING,
+            "CUSTOM_ROUTES" => Self::CUSTOM_ROUTES,
+            "CALLBACKS" => Self::CALLBACKS,
+            "CUSTOM_METRICS" => Self::CUSTOM_METRICS,
+            "ACCELERATOR_METRICS" => Self::ACCELERATOR_METRICS,
+            "FILE_CHANGED" => Self::FILE_CHANGED,
+            _ => return None,
+        })
     }
 }
 
@@ -73,5 +95,14 @@ mod tests {
         assert!(caps.contains(CapabilitySet::UNARY | CapabilitySet::STREAM));
         assert!(!caps.contains(CapabilitySet::BATCH));
         assert!(CapabilitySet::empty().is_empty());
+    }
+
+    #[test]
+    fn parity_flags_parse() {
+        assert_eq!(
+            CapabilitySet::from_flag("CONTINUOUS_BATCHING"),
+            Some(CapabilitySet::CONTINUOUS_BATCHING)
+        );
+        assert_eq!(CapabilitySet::from_flag("NOT_A_FLAG"), None);
     }
 }
