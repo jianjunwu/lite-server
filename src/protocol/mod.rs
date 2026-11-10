@@ -36,6 +36,7 @@ pub enum ApiProtocol {
 /// 与协议无关的错误值表——wire 输出的唯一来源。值由
 /// [`crate::error::AppError::into_canonical`] 按现状映射原样迁移
 /// (P2.0 零行为变化)。
+#[derive(Debug)]
 pub struct CanonicalError {
     pub status: StatusCode,
     /// OpenAI 风格 type 字段(如 `not_found_error`);Kserve 形状不使用。

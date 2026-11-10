@@ -18,6 +18,14 @@
       "http"
     ],
     [
+      "application",
+      "domain"
+    ],
+    [
+      "application",
+      "protocol"
+    ],
+    [
       "audit",
       "access_control"
     ],

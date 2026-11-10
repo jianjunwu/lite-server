@@ -1,0 +1,9 @@
+//! Application layer: use cases, the boundary IR, ports, and dependency
+//! handles.
+//!
+//! This module is transport-pure: `tools/check_architecture.py` forbids
+//! `axum`/`tonic`/`zmq`/`tower`/`hyper`/`http` and the `http`/`grpc`/
+//! `transport` modules here. Codecs and transport adapters depend downward on
+//! the types defined here; the composition root (`app`) wires them together.
+
+pub mod ir;
