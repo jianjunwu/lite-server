@@ -3053,6 +3053,39 @@ mod tests {
     }
 
     #[test]
+    fn chat_stream_golden_frames_are_frozen() {
+        let mut state = ChatStreamState {
+            id: "chatcmpl-1".to_string(),
+            created: 1,
+            model: "echo".to_string(),
+            include_usage: true,
+            usage: None,
+            finish_seen: false,
+        };
+        assert_eq!(
+            String::from_utf8(state.initial_chunk()).unwrap(),
+            r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"echo","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#
+        );
+
+        let worker = br#"{"id":"backend","created":9,"model":"other","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#;
+        let frame = state
+            .transform(worker)
+            .unwrap()
+            .expect("content frame forwards");
+        assert_eq!(
+            String::from_utf8(frame).unwrap(),
+            r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"echo","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#
+        );
+
+        let frames = state.finish_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            String::from_utf8(frames[0].clone()).unwrap(),
+            r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"echo","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#
+        );
+    }
+
+    #[test]
     fn chat_stream_state_synthesizes_a_finish_reason() {
         let request = crate::application::ir::ChatRequest {
             stream: true,

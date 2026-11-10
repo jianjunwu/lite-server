@@ -1059,6 +1059,31 @@ mod tests {
     }
 
     #[test]
+    fn parser_never_panics_on_truncated_or_mutated_input() {
+        let bodies: &[&[u8]] = &[
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"tools":[{"type":"function","function":{"name":"f"}}]}"#,
+            br#"{"model":"m","prompt":"hi","max_tokens":8}"#,
+            br#"{"model":"m","input":["a","b"],"encoding_format":"float"}"#,
+        ];
+        for body in bodies {
+            for length in 0..=body.len() {
+                let _ = parse_chat_request(&body[..length]);
+                let _ = parse_completion_request(&body[..length]);
+                let _ = parse_embedding_request(&body[..length]);
+            }
+            for index in 0..body.len() {
+                for byte in [0_u8, b'{', b'}', b'"', b'0', 0xff] {
+                    let mut mutated = body.to_vec();
+                    mutated[index] = byte;
+                    let _ = parse_chat_request(&mutated);
+                    let _ = parse_completion_request(&mutated);
+                    let _ = parse_embedding_request(&mutated);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn detects_the_v1_surface_only() {
         let headers = ProtocolHeaders::default();
         assert_eq!(
