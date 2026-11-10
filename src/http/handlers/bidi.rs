@@ -7,7 +7,9 @@
 
 use super::inference::{build_request_meta, resolve_version};
 use super::{enforce_auth, enforce_rate_limit, is_json_content_type};
+use crate::application::ir::{ClientProtocol, ProtocolCodec};
 use crate::error::{AppError, ProtocolError};
+use crate::http::protocol_adapter::{h2_error_frame, render_h2_frame};
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
@@ -621,13 +623,11 @@ async fn h2_bidi_entry_impl(
                 match lpm::try_decode_frame(&mut late_buf) {
                     Ok(Some(chunk)) => {
                         if matches!(chunk.payload, Some(pb::bidi_chunk::Payload::Data(_))) {
-                            let frame = lpm::encode_frame(&pb::BidiChunk {
-                                stream_id: stream_id_violation.clone(),
-                                payload: Some(pb::bidi_chunk::Payload::Error(pb::BidiError {
-                                    message: "frames after the aggregation trigger are rejected (multi-round)".to_string(),
-                                    error_type: String::new(),
-                                })),
-                            });
+                            let frame = h2_error_frame(
+                                &stream_id_violation,
+                                "frames after the aggregation trigger are rejected (multi-round)",
+                                "",
+                            );
                             let _ = tx_violation.send(frame).await;
                             break;
                         }
@@ -679,6 +679,11 @@ async fn h2_bidi_entry_impl(
     // reclaim. None when the path did not carry one — cap 0 / unit tests.
     let admission_guard = slot.take();
 
+    // h2 bidi carries the native protocol; the codec supplies the neutral
+    // chunk/end frames and the adapter writes the LPM envelope.
+    let bidi_protocol = ClientProtocol::Native;
+    let bidi_registry = Arc::clone(&state.protocols);
+
     // Panic收口 (detached spawn 无人 join):catch_forward_panic 保证 panic 时
     // 仍记 Panic 终态指标 + 取消 worker 流(对齐 WS 适配器的 join 臂)。
     let panic_model = metrics_model.clone();
@@ -704,6 +709,10 @@ async fn h2_bidi_entry_impl(
                     // RN-13 (D9-A, O1): the admission slot is held for the session's
                     // lifetime.
                     let _admission_guard = admission_guard;
+                    let bidi_codec: &dyn ProtocolCodec = match bidi_registry.get(bidi_protocol) {
+                        Some(codec) => codec,
+                        None => &crate::protocol::native::NATIVE_CODEC,
+                    };
                     // Outgoing loop: worker chunks → LPM frames → tx.
                     let open_time = std::time::Instant::now();
                     let mut first_chunk = true;
@@ -737,13 +746,8 @@ async fn h2_bidi_entry_impl(
                                 // Error arm), so a killed worker is
                                 // distinguishable from the worker's normal EOF.
                                 reason = prometheus::StreamCloseReason::WorkerEof;
-                                let frame = lpm::encode_frame(&pb::BidiChunk {
-                                    stream_id: stream_id_out.clone(),
-                                    payload: Some(pb::bidi_chunk::Payload::Error(pb::BidiError {
-                                        message: "worker exited mid-stream".to_string(),
-                                        error_type: String::new(),
-                                    })),
-                                });
+                                let frame =
+                                    h2_error_frame(&stream_id_out, "worker exited mid-stream", "");
                                 // Bounded, same as the D35 reclaim path.
                                 let _ = send_frame_bounded(
                                     &tx,
@@ -777,13 +781,7 @@ async fn h2_bidi_entry_impl(
                                         "stream closed: idle timeout"
                                     }
                                 };
-                                let frame = lpm::encode_frame(&pb::BidiChunk {
-                                    stream_id: stream_id_out.clone(),
-                                    payload: Some(pb::bidi_chunk::Payload::Error(pb::BidiError {
-                                        message: msg.to_string(),
-                                        error_type: String::new(),
-                                    })),
-                                });
+                                let frame = h2_error_frame(&stream_id_out, msg, "");
                                 // H2B-1: bounded — a wedged reader must not block
                                 // the terminal path; the frame is best-effort.
                                 let _ = send_frame_bounded(
@@ -827,12 +825,20 @@ async fn h2_bidi_entry_impl(
                                         "http2",
                                     );
                                 }
-                                let frame = lpm::encode_frame(&pb::BidiChunk {
-                                    stream_id: stream_id_out.clone(),
-                                    payload: Some(pb::bidi_chunk::Payload::Data(pb::BidiData {
-                                        data: c.data.clone(),
-                                    })),
-                                });
+                                let frame = match render_h2_frame(
+                                    bidi_protocol,
+                                    &stream_id_out,
+                                    bidi_codec.stream_frames().chunk(c.data.clone()),
+                                ) {
+                                    Some(frame) => frame,
+                                    // Chunk frames are mandatory for a
+                                    // registered codec; treat a missing one
+                                    // as a framing contract break and close.
+                                    None => {
+                                        reason = prometheus::StreamCloseReason::Protocol;
+                                        break;
+                                    }
+                                };
                                 // H2B-1: bounded send — a stalled reader times out
                                 // into the same terminal path as a client disconnect.
                                 if !send_frame_bounded(&tx, frame, stream_deadline, send_idle).await
@@ -843,13 +849,7 @@ async fn h2_bidi_entry_impl(
                             }
                             Some(pb::stream_response::Payload::Error(e)) => {
                                 reason = prometheus::StreamCloseReason::Error;
-                                let frame = lpm::encode_frame(&pb::BidiChunk {
-                                    stream_id: stream_id_out.clone(),
-                                    payload: Some(pb::bidi_chunk::Payload::Error(pb::BidiError {
-                                        message: e.message.clone(),
-                                        error_type: String::new(),
-                                    })),
-                                });
+                                let frame = h2_error_frame(&stream_id_out, &e.message, "");
                                 // H2B-1: bounded — best-effort terminal frame.
                                 let _ = send_frame_bounded(
                                     &tx,
@@ -864,16 +864,23 @@ async fn h2_bidi_entry_impl(
                                 break;
                             }
                             Some(pb::stream_response::Payload::Done(done)) => {
-                                reason = prometheus::StreamCloseReason::Done;
                                 prometheus::record_worker_metrics(
                                     &metrics_model,
                                     &metrics_version,
                                     done.metrics.as_ref(),
                                 );
-                                let frame = lpm::encode_frame(&pb::BidiChunk {
-                                    stream_id: stream_id_out.clone(),
-                                    payload: Some(pb::bidi_chunk::Payload::Close(pb::BidiClose {})),
-                                });
+                                let frame = match render_h2_frame(
+                                    bidi_protocol,
+                                    &stream_id_out,
+                                    bidi_codec.stream_frames().end(),
+                                ) {
+                                    Some(frame) => frame,
+                                    None => {
+                                        reason = prometheus::StreamCloseReason::Protocol;
+                                        break;
+                                    }
+                                };
+                                reason = prometheus::StreamCloseReason::Done;
                                 // H2B-1: bounded — best-effort terminal frame.
                                 let _ = send_frame_bounded(
                                     &tx,

@@ -20,6 +20,9 @@ use crate::application::ir::{
     ClientProtocol, ProtocolBody, ProtocolErrorResponse, ProtocolFrame, ProtocolHeaders,
     ProtocolResponse,
 };
+use crate::proto::liteserver as pb;
+use crate::streaming::lpm;
+use bytes::Bytes;
 
 /// Render a neutral codec response as an HTTP response.
 pub(crate) fn render_protocol_response(response: ProtocolResponse) -> Response {
@@ -130,6 +133,44 @@ pub(crate) fn ws_error_frame(
 /// the transport closes the connection with a close code.
 pub(crate) fn ws_coded_error_frame(code: &str, message: &str) -> Message {
     Message::Text(json!({"error": {"code": code, "message": message}}).to_string())
+}
+
+/// Render one codec stream frame as an LPM/BidiChunk response frame.
+///
+/// The h2 bidi transport carries the native protocol. The codec still owns
+/// the neutral chunk/end frames; this adapter only writes the LPM envelope
+/// (stream id + protobuf payload) the client decodes.
+pub(crate) fn render_h2_frame(
+    _protocol: ClientProtocol,
+    stream_id: &str,
+    frame: ProtocolFrame,
+) -> Option<Bytes> {
+    match frame {
+        ProtocolFrame::Start(_) => None,
+        ProtocolFrame::Chunk(bytes) => Some(lpm::encode_frame(&pb::BidiChunk {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::bidi_chunk::Payload::Data(pb::BidiData { data: bytes })),
+        })),
+        ProtocolFrame::End => Some(lpm::encode_frame(&pb::BidiChunk {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::bidi_chunk::Payload::Close(pb::BidiClose {})),
+        })),
+        // Codec error frames carry the already-rendered protocol body; the
+        // h2 bidi contract has its own message/error_type fields, so callers
+        // build those through [`h2_error_frame`] instead.
+        ProtocolFrame::Error(_) => None,
+    }
+}
+
+/// Build the terminal in-band h2 bidi error frame.
+pub(crate) fn h2_error_frame(stream_id: &str, message: &str, error_type: &str) -> Bytes {
+    lpm::encode_frame(&pb::BidiChunk {
+        stream_id: stream_id.to_string(),
+        payload: Some(pb::bidi_chunk::Payload::Error(pb::BidiError {
+            message: message.to_string(),
+            error_type: error_type.to_string(),
+        })),
+    })
 }
 
 fn apply_headers(
@@ -317,5 +358,65 @@ mod tests {
             ws_text(message),
             r#"{"error":{"code":"model_not_found","message":"no such model"}}"#
         );
+    }
+
+    fn decode_h2(frame: Bytes) -> pb::BidiChunk {
+        let mut buf = bytes::BytesMut::from(frame.as_ref());
+        lpm::try_decode_frame(&mut buf)
+            .expect("frame decodes")
+            .expect("one complete frame")
+    }
+
+    #[test]
+    fn h2_chunk_is_a_data_frame() {
+        let frame = render_h2_frame(
+            ClientProtocol::Native,
+            "s1",
+            ProtocolFrame::Chunk(Bytes::from_static(b"hi")),
+        )
+        .expect("chunk renders");
+        let chunk = decode_h2(frame);
+        assert_eq!(chunk.stream_id, "s1");
+        match chunk.payload {
+            Some(pb::bidi_chunk::Payload::Data(data)) => {
+                assert_eq!(data.data, Bytes::from_static(b"hi"));
+            }
+            other => panic!("expected a data frame, got {other:?}"),
+        }
+        assert!(render_h2_frame(
+            ClientProtocol::Native,
+            "s1",
+            ProtocolFrame::Start(crate::application::ir::ProtocolStart {
+                status: 200,
+                headers: ProtocolHeaders::default(),
+                media_type: None,
+            })
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn h2_end_is_a_close_frame() {
+        let frame =
+            render_h2_frame(ClientProtocol::Native, "s1", ProtocolFrame::End).expect("end renders");
+        let chunk = decode_h2(frame);
+        assert_eq!(chunk.stream_id, "s1");
+        assert!(matches!(
+            chunk.payload,
+            Some(pb::bidi_chunk::Payload::Close(_))
+        ));
+    }
+
+    #[test]
+    fn h2_error_carries_message_and_type() {
+        let chunk = decode_h2(h2_error_frame("s1", "boom", "server_error"));
+        assert_eq!(chunk.stream_id, "s1");
+        match chunk.payload {
+            Some(pb::bidi_chunk::Payload::Error(error)) => {
+                assert_eq!(error.message, "boom");
+                assert_eq!(error.error_type, "server_error");
+            }
+            other => panic!("expected an error frame, got {other:?}"),
+        }
     }
 }
