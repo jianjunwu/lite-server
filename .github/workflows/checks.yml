@@ -27,6 +27,24 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+  # Agent Notes: path/format gate + frozen archive seals. Rules live in
+  # .agents/notes/README.md; the gate checks structure and hashes, not prose.
+  agent-notes:
+    name: Agent Notes structure + archive seals
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Resolve the PR base manifest so the append-only seal check can run.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Verify notes
+        env:
+          AGENT_NOTES_ARCHIVE_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python tools/verify_agent_notes.py
+
   # 蓝图 §6.7 评审 2.4：依赖安全公告扫描（RUSTSEC）。
   cargo-audit:
     name: cargo audit (RUSTSEC advisories)
