@@ -657,7 +657,7 @@ fn codec_registry_owns_detection_precedence() {
     use crate::application::ir::{ClientProtocol, ProtocolHeaders};
 
     let registry = super::codec_registry();
-    assert_eq!(registry.len(), 2, "native + kserve");
+    assert_eq!(registry.len(), 3, "native + kserve + openai");
 
     let headers = ProtocolHeaders::default();
     let native = registry
@@ -678,8 +678,12 @@ fn codec_registry_owns_detection_precedence() {
         .expect("kserve header signal");
     assert_eq!(binary.protocol(), ClientProtocol::Kserve);
 
+    let openai = registry
+        .detect("/v1/chat/completions", &headers, br#"{"model":"m"}"#)
+        .expect("openai path signal");
+    assert_eq!(openai.protocol(), ClientProtocol::OpenAi);
     assert!(
-        registry.get(ClientProtocol::OpenAi).is_none(),
+        registry.get(ClientProtocol::OpenAi).is_some(),
         "the OpenAI codec is registered with its first-class surface"
     );
 }

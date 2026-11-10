@@ -14,6 +14,7 @@ pub mod kserve;
 pub mod kserve_codec;
 pub mod native;
 pub mod openai;
+pub mod openai_codec;
 #[cfg(test)]
 mod tests;
 
@@ -67,6 +68,7 @@ pub struct CanonicalError {
 pub(crate) fn codec_registry() -> crate::application::ir::CodecRegistry {
     let mut registry = crate::application::ir::CodecRegistry::new();
     registry.register(Box::new(kserve_codec::KserveCodec));
+    registry.register(Box::new(openai_codec::OpenAiCodec));
     registry.register(Box::new(native::NativeCodec));
     registry
 }
