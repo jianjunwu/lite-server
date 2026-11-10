@@ -19,6 +19,7 @@ pub mod openai_codec;
 #[cfg(test)]
 mod tests;
 
+use crate::application::ir::ProtocolCodec;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use std::collections::HashMap;
@@ -137,20 +138,50 @@ pub fn render(err: CanonicalError, protocol: ApiProtocol) -> Response {
         }
     }
 
-    let body = match protocol {
-        ApiProtocol::Legacy => openai::render_body(&err),
-        ApiProtocol::Kserve => kserve::render_body(&err),
-        ApiProtocol::OpenaiCompact => openai::render_body(&err),
+    // Every protocol renders its error body through its codec; the codecs are
+    // the single owner of the wire shape and the frozen status/code/body
+    // snapshots in the tests.
+    let encoded = match protocol {
+        ApiProtocol::Legacy => native::NATIVE_CODEC.encode_error(err),
+        ApiProtocol::Kserve => kserve_codec::KSERVE_CODEC.encode_error(err),
+        ApiProtocol::OpenaiCompact => openai_codec::OPENAI_CODEC.encode_error(err),
     };
-    let mut response = (err.status, body).into_response();
+    render_protocol_error(encoded)
+}
 
-    // Model-author headers (Retry-After, ...) and queue/rate-limit
-    // retry-after are injected here, skipping hop-by-hop and library-managed
-    // headers.
-    if let Some(hdrs) = err.headers {
-        inject_response_headers_into(response.headers_mut(), &hdrs);
+/// Turn a codec's neutral error response into an HTTP response.
+fn render_protocol_error(error: crate::application::ir::ProtocolErrorResponse) -> Response {
+    use crate::application::ir::ProtocolBody;
+
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let (mut builder, body) = match error.body {
+        ProtocolBody::Empty => (
+            Response::builder().status(status),
+            axum::body::Body::empty(),
+        ),
+        ProtocolBody::Bytes { bytes, media_type } => {
+            let mut builder = Response::builder().status(status);
+            if let Some(media_type) = media_type {
+                builder = builder.header(axum::http::header::CONTENT_TYPE, media_type);
+            }
+            (builder, axum::body::Body::from(bytes))
+        }
+        ProtocolBody::Json(value) => (
+            Response::builder()
+                .status(status)
+                .header(axum::http::header::CONTENT_TYPE, "application/json"),
+            axum::body::Body::from(serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec())),
+        ),
+    };
+    for (name, value) in error.headers.iter() {
+        if BLOCKED_RESPONSE_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        builder = builder.header(name, value);
     }
-    response
+    builder
+        .body(body)
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response())
 }
 
 /// Headers managed by the HTTP library or transport layer; user code must not

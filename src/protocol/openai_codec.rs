@@ -26,6 +26,9 @@ use crate::protocol::CanonicalError;
 use bytes::Bytes;
 use serde_json::{Map, Value};
 
+/// The single OpenAI codec instance; it is stateless.
+pub(crate) static OPENAI_CODEC: OpenAiCodec = OpenAiCodec;
+
 /// OpenAI-compatible codec for the `/v1` surface.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct OpenAiCodec;
