@@ -126,71 +126,12 @@ pub struct KserveEnvelope {
     pub tail: Option<Bytes>,
 }
 
-/// Typed OpenAI chat completion request.
-///
-/// The top-level fields the server validates are typed; everything else is
-/// passed through in `extra` so a backend still receives non-semantic fields
-/// (temperature, tools, response_format, ...). O2-O3 own the full schema and
-/// the Python adapter.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ChatRequest {
-    pub model: Option<String>,
-    #[serde(default)]
-    pub messages: Vec<ChatMessage>,
-    #[serde(default)]
-    pub stream: bool,
-    #[serde(default)]
-    pub stream_options: Option<StreamOptions>,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChatMessage {
-    pub role: String,
-    #[serde(default)]
-    pub content: Value,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, Value>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamOptions {
-    #[serde(default)]
-    pub include_usage: bool,
-}
-
-/// Typed OpenAI chat completion response.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChatResponse {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    #[serde(default)]
-    pub choices: Vec<ChatChoice>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<ChatUsage>,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChatChoice {
-    pub index: u32,
-    pub message: ChatMessage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<Value>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatUsage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub total_tokens: u32,
-}
+// Typed OpenAI chat values live in the worker-protocol crate so the core IR
+// and every backend SDK share one definition of the wire contract.
+pub use lite_server_worker_protocol::{
+    ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
+    ChatUsage, StreamOptions,
+};
 
 /// Protocol-specific request payload.
 #[derive(Debug, Clone, PartialEq)]
@@ -650,11 +591,12 @@ mod tests {
         assert_eq!(request.model.as_deref(), Some("echo"));
         assert!(request.stream);
         assert_eq!(request.messages[0].role, "user");
-        assert_eq!(request.extra["temperature"], 0.2);
+        assert_eq!(request.temperature, Some(0.2));
 
         let roundtrip = serde_json::to_value(&request).unwrap();
         assert_eq!(roundtrip["tools"], body["tools"]);
         assert_eq!(roundtrip["messages"][0]["content"], "hi");
+        assert_eq!(roundtrip["temperature"], 0.2);
     }
 
     #[test]

@@ -39,6 +39,17 @@ def __getattr__(name):
 
 from lite_server.api import BidiStreamHandler, LitAPI
 from lite_server.callbacks import Callback
+from lite_server.chat import (
+    ChatAPI,
+    ChatChoice,
+    ChatChunk,
+    ChatChunkChoice,
+    ChatDelta,
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    ChatUsage,
+)
 from lite_server.context import CBSequence, Headers, RequestContext, RequestMeta
 from lite_server.route import RouteRequest, route
 from lite_server.response import (
@@ -69,6 +80,15 @@ __all__ = [
     "LitAPI",
     "BidiStreamHandler",
     "Callback",
+    "ChatAPI",
+    "ChatRequest",
+    "ChatResponse",
+    "ChatMessage",
+    "ChatChoice",
+    "ChatChunk",
+    "ChatChunkChoice",
+    "ChatDelta",
+    "ChatUsage",
     "RequestContext",
     "RequestMeta",
     "CBSequence",

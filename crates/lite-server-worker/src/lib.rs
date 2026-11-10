@@ -42,6 +42,7 @@
 
 pub mod backend;
 pub mod callback;
+pub mod chat;
 pub mod context;
 pub mod error;
 pub mod metrics;
@@ -53,11 +54,16 @@ pub mod wire;
 
 pub use backend::Backend;
 pub use callback::{Callback, CallbackFlow, StreamCloseReason};
+pub use chat::ChatBackend;
 pub use context::{
     BatchContext, Cancellation, ChangeContext, ChangeOutcome, RequestContext, SetupContext,
     TeardownContext, WorkerConfig,
 };
 pub use error::{BackendError, ErrorKind};
+pub use lite_server_worker_protocol::{
+    ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
+    ChatUsage, StreamOptions,
+};
 pub use metrics::{AcceleratorReading, MetricId, MetricKind, MetricsHandle, MetricsSnapshot};
 pub use routes::{ModelInfo, RouteContext, RouteRequest, RouteResponse, RouteSpec, ServerProxy};
 pub use runtime::{run, WorkerBuilder, WorkerError};

@@ -25,6 +25,7 @@ import zmq
 
 from lite_server.api import LitAPI
 from lite_server.callbacks import load_callbacks
+from lite_server.chat import openai_capabilities
 from lite_server.context import Headers, RequestContext, RequestMeta
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import (
@@ -593,16 +594,9 @@ def worker_main():
         "accelerator_metrics": True,
         "file_changed": True,
         "protocols": {"native": True, "kserve": True, "openai": True},
-        "openai": {
-            "chat": True,
-            "completions": True,
-            "embeddings": True,
-            "stream": True,
-            "tools": True,
-            "structured_outputs": True,
-            "logprobs": True,
-            "usage_reporting": True,
-        },
+        # Derived, never unconditional: a model without a chat surface keeps
+        # the legacy /v1 helper path and must not advertise typed chat.
+        "openai": openai_capabilities(lit_api),
     }
     ready_payload = json.dumps({
         "protocol_version": 2,
