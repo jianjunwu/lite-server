@@ -102,6 +102,27 @@ impl GrpcService {
             ))));
         }
 
+        if let Some(mv) = self.registry.get(model_name, Some(&resolved_version)) {
+            if mv.model_type != ModelType::Ensemble {
+                use crate::application::capability_gate::{ensure_capability, RequestCapability};
+                ensure_capability(
+                    model_name,
+                    &resolved_version,
+                    &mv.capabilities,
+                    RequestCapability::NativeProtocol,
+                )
+                .and_then(|()| {
+                    ensure_capability(
+                        model_name,
+                        &resolved_version,
+                        &mv.capabilities,
+                        RequestCapability::Unary,
+                    )
+                })
+                .map_err(|e| err(app_error_to_grpc_status(&e)))?;
+            }
+        }
+
         // P-ENSEMBLE-GRPC (蓝图 §4.1, D23): ensemble models have no workers —
         // dispatch through the DAG executor instead of the worker queue,
         // mirroring HTTP `do_infer` (inference.rs). Thin translation layer:

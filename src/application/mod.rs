@@ -6,6 +6,7 @@
 //! `transport` modules here. Codecs and transport adapters depend downward on
 //! the types defined here; the composition root (`app`) wires them together.
 
+pub mod capability_gate;
 pub mod deps;
 pub mod ir;
 

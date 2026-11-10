@@ -56,6 +56,12 @@ pub enum AppError {
     #[error("config error: {0}")]
     Config(String),
 
+    /// The resolved backend does not advertise the capability the request
+    /// needs (HTTP 501, gRPC Unimplemented). The detail is server-generated
+    /// and names only the model, version, and capability.
+    #[error("capability not implemented: {0}")]
+    NotImplemented(String),
+
     #[error("transport error: {0}")]
     Transport(String),
 
@@ -179,6 +185,7 @@ impl AppError {
             AppError::Validation(_) => "validation error",
             AppError::Conflict(_) => "conflict with current state",
             AppError::Config(_) => "invalid configuration",
+            AppError::NotImplemented(_) => "capability not implemented",
             AppError::Transport(_) => "transport error",
             AppError::Python(_) => "internal server error",
             AppError::Io(_) => "internal server error",
@@ -236,6 +243,8 @@ impl AppError {
                 )
             }
             AppError::Unauthorized(detail) => detail.clone(),
+            // Server-generated, names only model/version/capability.
+            AppError::NotImplemented(detail) => detail.clone(),
             // Server-generated, names only model/version/slot — safe like Conflict.
             AppError::WorkerRecycling(detail) => detail.clone(),
             _ => self.pub_error_message().to_string(),
@@ -258,6 +267,7 @@ impl AppError {
             AppError::Validation(_) => "invalid_parameter_value",
             AppError::Conflict(_) => "conflict",
             AppError::Config(_) => "invalid_configuration",
+            AppError::NotImplemented(_) => "not_implemented",
             AppError::Serialization(_) => "parse_error",
             AppError::FrameTooLarge => "content_size_limit_exceeded",
             AppError::Transport(_) => "internal_error",
@@ -310,6 +320,7 @@ impl AppError {
             AppError::Validation(_) => StatusCode::BAD_REQUEST,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Config(_) => StatusCode::BAD_REQUEST,
+            AppError::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             AppError::Transport(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::Python(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -416,6 +427,7 @@ impl AppError {
             AppError::BadGateway(_) => "server_error",
             AppError::Validation(_) => "invalid_request_error",
             AppError::Config(_) => "invalid_request_error",
+            AppError::NotImplemented(_) => "not_implemented",
             AppError::Transport(_) => "server_error",
             AppError::Python(_) => "server_error",
             AppError::Io(_) => "server_error",

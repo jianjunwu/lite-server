@@ -202,6 +202,27 @@ impl GrpcService {
             ))));
         }
 
+        if let Some(mv) = &mv {
+            if mv.model_type != ModelType::Ensemble {
+                use crate::application::capability_gate::{ensure_capability, RequestCapability};
+                ensure_capability(
+                    model_name,
+                    &resolved_version,
+                    &mv.capabilities,
+                    RequestCapability::NativeProtocol,
+                )
+                .and_then(|()| {
+                    ensure_capability(
+                        model_name,
+                        &resolved_version,
+                        &mv.capabilities,
+                        RequestCapability::Batch,
+                    )
+                })
+                .map_err(|e| err(app_error_to_grpc_status(&e)))?;
+            }
+        }
+
         // Fire InferenceRequest callback — batch_infer now mirrors unary
         // infer_impl (previously it fired no callback at all). Built before
         // `meta` below moves request_id / client_ip.

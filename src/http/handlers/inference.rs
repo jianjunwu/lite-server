@@ -187,9 +187,11 @@ pub async fn run_infer(
     } else {
         None
     };
-    let resp = do_infer(state, model_name, version, route, headers, body, cx)
-        .await
-        .map_err(|error| ProtocolError { error, protocol })?;
+    let resp = do_infer(
+        state, model_name, version, route, headers, body, cx, protocol,
+    )
+    .await
+    .map_err(|error| ProtocolError { error, protocol })?;
     if let Some(req) = binary_output {
         return crate::http::kserve::convert_response(resp, &req)
             .await
@@ -197,6 +199,7 @@ pub async fn run_infer(
     }
     Ok(resp)
 }
+#[allow(clippy::too_many_arguments)]
 async fn do_infer(
     state: Arc<AppState>,
     model_name: String,
@@ -205,6 +208,7 @@ async fn do_infer(
     headers: HeaderMap,
     body: RequestBody,
     cx: RequestContext,
+    protocol: crate::protocol::ApiProtocol,
 ) -> Result<Response, AppError> {
     let request_id = cx.request_id.clone();
     let span = tracing::info_span!(
@@ -296,6 +300,26 @@ async fn do_infer(
         ));
         record_reject(true, &resolved_version, &e);
         return Err(e);
+    }
+
+    // Ensembles have no backend of their own; their steps are gated when they
+    // execute. A model backend must advertise the protocol and the unary
+    // operation, or the request would fail inside the worker.
+    if mv.model_type != ModelType::Ensemble {
+        for required in [
+            super::protocol_capability(protocol),
+            crate::application::capability_gate::RequestCapability::Unary,
+        ] {
+            if let Err(e) = crate::application::capability_gate::ensure_capability(
+                &model_name,
+                &resolved_version,
+                &mv.capabilities,
+                required,
+            ) {
+                record_reject(true, &resolved_version, &e);
+                return Err(e);
+            }
+        }
     }
 
     // Handle ensemble
@@ -980,6 +1004,7 @@ mod rejection_metrics_tests {
             HeaderMap::new(),
             json_body(),
             test_cx(),
+            crate::protocol::ApiProtocol::Legacy,
         )
         .await;
         assert!(result.is_err());
@@ -1019,6 +1044,7 @@ mod rejection_metrics_tests {
                 HeaderMap::new(),
                 json_body(),
                 test_cx(),
+                crate::protocol::ApiProtocol::Legacy,
             )
             .await;
         }
@@ -1054,10 +1080,79 @@ mod rejection_metrics_tests {
             HeaderMap::new(),
             json_body(),
             test_cx(),
+            crate::protocol::ApiProtocol::Legacy,
         )
         .await;
         assert!(result.is_err());
         assert_eq!(requests_total("a1_notready", "1", "5xx"), before + 1.0);
+    }
+
+    /// A ready backend that did not advertise the request's protocol or
+    /// operation is rejected with an explicit 501 before dispatch.
+    #[tokio::test]
+    async fn unary_rejects_unadvertised_protocol_and_operation() {
+        use crate::protocol::ApiProtocol;
+        use axum::http::StatusCode;
+
+        let _ = prometheus::register_metrics();
+        let state = test_state();
+        state
+            .registry
+            .register(
+                "a1_caps",
+                "1",
+                Default::default(),
+                ModelType::LitAPI,
+                std::path::PathBuf::new(),
+            )
+            .unwrap();
+        let mut capabilities = crate::domain::CapabilitySet::from_flag("UNARY").unwrap();
+        capabilities.protocols.native = true;
+        state
+            .registry
+            .set_capabilities("a1_caps", "1", capabilities);
+        state.registry.mark_ready("a1_caps", "1").unwrap();
+
+        // Unadvertised protocol (KServe) is rejected even though unary is on.
+        let err = do_infer(
+            state.clone(),
+            "a1_caps".to_string(),
+            Some("1".to_string()),
+            "/predict".to_string(),
+            HeaderMap::new(),
+            json_body(),
+            test_cx(),
+            ApiProtocol::Kserve,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.http_status(), StatusCode::NOT_IMPLEMENTED);
+
+        // Native protocol advertised, but unary is not.
+        state.registry.set_capabilities(
+            "a1_caps",
+            "1",
+            crate::domain::CapabilitySet {
+                protocols: crate::domain::ProtocolCapabilities {
+                    native: true,
+                    ..crate::domain::ProtocolCapabilities::none()
+                },
+                ..crate::domain::CapabilitySet::none()
+            },
+        );
+        let err = do_infer(
+            state,
+            "a1_caps".to_string(),
+            Some("1".to_string()),
+            "/predict".to_string(),
+            HeaderMap::new(),
+            json_body(),
+            test_cx(),
+            ApiProtocol::Legacy,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.http_status(), StatusCode::NOT_IMPLEMENTED);
     }
 
     /// Auth declared but no credential header → 401 must record requests_total.
@@ -1096,6 +1191,7 @@ mod rejection_metrics_tests {
             HeaderMap::new(),
             json_body(),
             test_cx(),
+            crate::protocol::ApiProtocol::Legacy,
         )
         .await;
         assert!(result.is_err());

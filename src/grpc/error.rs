@@ -18,6 +18,9 @@ pub(super) fn http_status_to_grpc_code(http_status: u16) -> tonic::Code {
         // test_server_fault_codes_log_at_error).
         405 => tonic::Code::Unimplemented,
         409 => tonic::Code::AlreadyExists,
+        // A backend that did not advertise the requested capability: the
+        // operation shape is unsupported, not an internal fault.
+        501 => tonic::Code::Unimplemented,
         // F11b: upload size cap — align with tonic's own oversized-decode
         // behavior (ResourceExhausted) rather than falling through to Internal.
         413 => tonic::Code::ResourceExhausted,
@@ -67,6 +70,7 @@ pub(crate) fn app_error_to_grpc_status(e: &AppError) -> Status {
         AppError::StreamingCapacityExceeded(_) => 429,
         AppError::Unauthorized(_) => 401,
         AppError::MethodNotAllowed => 405,
+        AppError::NotImplemented(_) => 501,
         _ => 500,
     };
     // client_message, not pub_error_message: the passthrough variants
@@ -623,5 +627,13 @@ mod audit_tests {
             tonic::Code::Unavailable,
             "worker_recycling is a retryable transient eviction (Q3 parity), not Internal"
         );
+    }
+
+    #[test]
+    fn capability_gate_maps_to_unimplemented() {
+        let status = super::app_error_to_grpc_status(&AppError::NotImplemented(
+            "backend does not support streaming".to_string(),
+        ));
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 }

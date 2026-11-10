@@ -274,6 +274,18 @@ where
     }
 }
 
+/// Capability a client protocol needs from the resolved backend.
+pub(crate) fn protocol_capability(
+    protocol: ApiProtocol,
+) -> crate::application::capability_gate::RequestCapability {
+    use crate::application::capability_gate::RequestCapability;
+    match protocol {
+        ApiProtocol::Legacy => RequestCapability::NativeProtocol,
+        ApiProtocol::Kserve => RequestCapability::KserveProtocol,
+        ApiProtocol::OpenaiCompact => RequestCapability::OpenAiProtocol,
+    }
+}
+
 /// C9 (P2.1):拒绝路径的协议 = T1 预筛值(middleware 填充;无 middleware
 /// 的直挂单测 → Legacy,byte-identical)。
 pub(crate) fn rejection_protocol(req: &axum::extract::Request) -> ApiProtocol {

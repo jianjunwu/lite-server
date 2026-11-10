@@ -1,0 +1,174 @@
+//! Backend capability gates.
+//!
+//! The worker handshake is the single declaration of what a backend can do.
+//! Requests are checked against it before dispatch so an unsupported feature
+//! returns an explicit `501` / gRPC `Unimplemented` instead of hanging or
+//! failing as an opaque runtime error.
+
+use crate::config::ModelConfig;
+use crate::domain::CapabilitySet;
+use crate::error::AppError;
+
+/// A feature a request can require from the resolved backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestCapability {
+    Unary,
+    Batch,
+    Stream,
+    Bidi,
+    Decoupled,
+    CustomRoutes,
+    NativeProtocol,
+    KserveProtocol,
+    OpenAiProtocol,
+}
+
+impl RequestCapability {
+    /// One-flag capability set this requirement maps to.
+    pub const fn requirement(self) -> CapabilitySet {
+        let mut set = CapabilitySet::none();
+        match self {
+            Self::Unary => set.unary = true,
+            Self::Batch => set.batch = true,
+            Self::Stream => set.stream = true,
+            Self::Bidi => set.bidi = true,
+            Self::Decoupled => set.decoupled = true,
+            Self::CustomRoutes => set.custom_routes = true,
+            Self::NativeProtocol => set.protocols.native = true,
+            Self::KserveProtocol => set.protocols.kserve = true,
+            Self::OpenAiProtocol => set.protocols.openai = true,
+        }
+        set
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unary => "unary inference",
+            Self::Batch => "batch inference",
+            Self::Stream => "streaming",
+            Self::Bidi => "bidirectional streaming",
+            Self::Decoupled => "decoupled streaming",
+            Self::CustomRoutes => "custom routes",
+            Self::NativeProtocol => "the native protocol",
+            Self::KserveProtocol => "the KServe protocol",
+            Self::OpenAiProtocol => "the OpenAI protocol",
+        }
+    }
+}
+
+/// Reject a request the resolved version's backend cannot serve.
+///
+/// `advertised` is the version-level capability set folded from the worker
+/// handshakes, so the gate and the handshake cannot disagree.
+pub fn ensure_capability(
+    model_name: &str,
+    version: &str,
+    advertised: &CapabilitySet,
+    required: RequestCapability,
+) -> Result<(), AppError> {
+    if advertised.contains(&required.requirement()) {
+        return Ok(());
+    }
+    Err(AppError::NotImplemented(format!(
+        "backend for model {} version {} does not support {}",
+        model_name,
+        version,
+        required.label()
+    )))
+}
+
+/// Load-time matrix: reject model configurations the advertised backend
+/// cannot honor, so an operator sees the mismatch at load instead of on the
+/// first request.
+pub fn validate_load_capabilities(
+    model_name: &str,
+    version: &str,
+    config: &ModelConfig,
+    advertised: &CapabilitySet,
+) -> Result<(), AppError> {
+    if config.stream && !advertised.stream {
+        return Err(AppError::Config(format!(
+            "model {} version {} sets `stream: true`, but backend {:?} does not advertise streaming",
+            model_name, version, config.backend
+        )));
+    }
+    if config.continuous_batching && !advertised.continuous_batching {
+        return Err(AppError::Config(format!(
+            "model {} version {} enables continuous batching, but backend {:?} does not advertise it",
+            model_name, version, config.backend
+        )));
+    }
+    if advertised.openai.chat && !advertised.openai.usage_reporting {
+        return Err(AppError::Config(format!(
+            "backend for model {} version {} advertises OpenAI chat without usage reporting",
+            model_name, version
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requirement_maps_to_one_flag() {
+        assert!(RequestCapability::Unary.requirement().unary);
+        assert!(
+            RequestCapability::KserveProtocol
+                .requirement()
+                .protocols
+                .kserve
+        );
+        assert_eq!(
+            RequestCapability::Batch.requirement(),
+            CapabilitySet::from_flag("BATCH").unwrap()
+        );
+    }
+
+    #[test]
+    fn gate_rejects_unadvertised_capability() {
+        let unary = CapabilitySet::from_flag("UNARY").unwrap();
+        assert!(ensure_capability("m", "1", &unary, RequestCapability::Unary).is_ok());
+
+        let err = ensure_capability("m", "1", &unary, RequestCapability::Stream).unwrap_err();
+        assert_eq!(err.http_status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert!(err.error_code() == "not_implemented");
+        assert!(err.client_message().contains("streaming"), "{err}");
+    }
+
+    #[test]
+    fn load_matrix_rejects_config_the_backend_cannot_honor() {
+        let caps = CapabilitySet::all();
+
+        let cfg = ModelConfig::default();
+        assert!(validate_load_capabilities("m", "1", &cfg, &caps).is_ok());
+
+        let cfg = ModelConfig {
+            stream: true,
+            ..Default::default()
+        };
+        let unary = CapabilitySet::from_flag("UNARY").unwrap();
+        assert!(validate_load_capabilities("m", "1", &cfg, &unary).is_err());
+
+        let cfg = ModelConfig {
+            continuous_batching: true,
+            ..Default::default()
+        };
+        assert!(validate_load_capabilities("m", "1", &cfg, &unary).is_err());
+    }
+
+    #[test]
+    fn openai_chat_requires_usage_reporting() {
+        let caps = CapabilitySet {
+            openai: crate::domain::OpenAiCapabilities {
+                chat: true,
+                usage_reporting: false,
+                ..crate::domain::OpenAiCapabilities::none()
+            },
+            ..CapabilitySet::none()
+        };
+        let err = validate_load_capabilities("m", "1", &ModelConfig::default(), &caps).unwrap_err();
+        assert!(err.to_string().contains("usage reporting"), "{err}");
+    }
+}

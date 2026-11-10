@@ -813,6 +813,12 @@ impl WorkerManager {
                 .map(|r| r.startup.capabilities)
                 .reduce(|acc, caps| acc.intersection(&caps))
                 .unwrap_or_default();
+            crate::application::capability_gate::validate_load_capabilities(
+                model_name,
+                version,
+                &model_config,
+                &capabilities,
+            )?;
             self.registry
                 .set_capabilities(model_name, version, capabilities);
 

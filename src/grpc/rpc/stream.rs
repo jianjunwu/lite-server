@@ -108,6 +108,27 @@ impl GrpcService {
             ))));
         }
 
+        if let Some(mv) = self.registry.get(model_name, Some(&resolved_version)) {
+            if mv.model_type != ModelType::Ensemble {
+                use crate::application::capability_gate::{ensure_capability, RequestCapability};
+                ensure_capability(
+                    model_name,
+                    &resolved_version,
+                    &mv.capabilities,
+                    RequestCapability::NativeProtocol,
+                )
+                .and_then(|()| {
+                    ensure_capability(
+                        model_name,
+                        &resolved_version,
+                        &mv.capabilities,
+                        RequestCapability::Stream,
+                    )
+                })
+                .map_err(|e| err(app_error_to_grpc_status(&e)))?;
+            }
+        }
+
         // FD-1: gateway-side JSON validation (HTTP ApiBody/B1 parity) —
         // malformed JSON under a JSON content-type is rejected before a
         // worker stream is opened; raw content-types pass through opaque.
