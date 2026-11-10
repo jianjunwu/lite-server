@@ -455,6 +455,10 @@
     ],
     [
       "protocol",
+      "error"
+    ],
+    [
+      "protocol",
       "http"
     ],
     [

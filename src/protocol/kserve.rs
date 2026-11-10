@@ -9,5 +9,11 @@ use serde_json::{json, Value};
 /// KServe 扁平错误体;extra(如 max_size/actual_size)按规范丢弃——KServe
 /// 错误体只有 error 字符串。
 pub(crate) fn render_body(err: &CanonicalError) -> Json<Value> {
-    Json(json!({ "error": err.message }))
+    Json(render_value(err))
+}
+
+/// Transport-neutral form used by the codec layer; the HTTP renderer wraps
+/// the same value so both paths stay byte-identical.
+pub(crate) fn render_value(err: &CanonicalError) -> Value {
+    json!({ "error": err.message })
 }

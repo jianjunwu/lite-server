@@ -25,40 +25,13 @@ pub(crate) fn t1_prefilter(path: &str, headers: &HeaderMap) -> Option<ApiProtoco
     None
 }
 
-/// T2 信封双条件判定(D5):顶层 `inputs` 非空数组 + 每元素有
-/// name/shape/datatype——防自有 schema 撞名(项目现有 JSON 是自由 schema,
-/// 单条件会误触发)。解析失败 → false。
+/// T2 envelope probe (D5): owned by the KServe codec; kept here as the
+/// detection entry point used by the T1/T2 resolver.
 ///
-/// 部分反序列化(近零分配):仅取 inputs 的结构探针,不物化 DOM
-/// (bench_t2_envelope_check 门禁 < 2× RawValue)。
+/// Partial deserialization (near-zero allocation): only the `inputs` shape is
+/// inspected, no DOM is materialized.
 pub(crate) fn t2_kserve_envelope(body: &[u8]) -> bool {
-    let Ok(head) = serde_json::from_slice::<EnvelopeProbe>(body) else {
-        return false;
-    };
-    !head.inputs.is_empty() && head.inputs.iter().all(|i| i.is_complete())
-}
-
-/// T2 探针:只关心 inputs 非空 + 每元素三字段存在。
-#[derive(serde::Deserialize)]
-struct EnvelopeProbe<'a> {
-    #[serde(borrow, default)]
-    inputs: Vec<EnvelopeInputProbe<'a>>,
-}
-
-#[derive(serde::Deserialize)]
-struct EnvelopeInputProbe<'a> {
-    #[serde(borrow, default)]
-    name: Option<&'a serde_json::value::RawValue>,
-    #[serde(default)]
-    shape: Option<&'a serde_json::value::RawValue>,
-    #[serde(default)]
-    datatype: Option<&'a serde_json::value::RawValue>,
-}
-
-impl<'a> EnvelopeInputProbe<'a> {
-    fn is_complete(&self) -> bool {
-        self.name.is_some() && self.shape.is_some() && self.datatype.is_some()
-    }
+    crate::protocol::kserve_codec::KSERVE_CODEC.detect_body(body)
 }
 
 /// resolve:T1 有 → T1(强信号,T2 天然同意);T1 无 → T2 命中 → Kserve;

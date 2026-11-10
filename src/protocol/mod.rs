@@ -11,6 +11,7 @@
 
 pub mod detect;
 pub mod kserve;
+pub mod kserve_codec;
 pub mod native;
 pub mod openai;
 #[cfg(test)]

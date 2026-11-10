@@ -1,114 +1,62 @@
-//! KServe V2 信封 codec(阶段 2,D5/D6/D7)。
+//! KServe V2 response adapter.
 //!
-//! - 请求特征检测(D5):`binary_data_output` / `outputs[].binary_data` flag +
-//!   双条件防御(信封形状,防自有 schema 撞名);
-//! - 响应转换(D6):worker JSON 信封 → JSON 头 + 二进制尾 +
-//!   `Inference-Header-Content-Length`(datatype 表 D7)。
-//!
-//! 仅 KServe-mode 请求(T1/T2 定 `ApiProtocol::Kserve`)触发,默认关——非
-//! KServe 请求零成本、byte-identical。
+//! The pure codec (detection, Triton-binary de-framing, binary-tensor
+//! encoding) lives in `protocol::kserve_codec`; this module keeps the HTTP
+//! side: it extracts the JSON head from `RequestBody`, reads the worker
+//! response, and renders the codec's neutral response through the HTTP
+//! adapter.
 
 use crate::error::AppError;
-use crate::http::handlers::{RequestBody, INFERENCE_HEADER_CONTENT_LENGTH};
+use crate::http::handlers::RequestBody;
+use crate::http::protocol_adapter::render_protocol_response;
+use crate::protocol::kserve_codec::{
+    encode_binary_output, parse_binary_output_request_head, BinaryOutputRequest,
+};
 use axum::response::Response;
-use serde_json::{json, Value};
+use serde_json::Value;
 
-/// 响应转换的 body 读取上限(worker 输出已受 proto 层限制,此值仅护栏)。
+/// Response conversion body read cap (worker output is already bounded by the
+/// proto layer; this is a guardrail only).
 const CONVERT_BODY_LIMIT: usize = 512 * 1024 * 1024;
 
-/// 请求特征(D5):binary_data_output 请求。
-#[derive(Debug)]
-pub(crate) struct BinaryOutputRequest {
-    /// 请求 id 回显(无则省略)。
-    pub id: Option<String>,
-    pub model_name: String,
-    /// 有版本路由时填、无则省略(规范允许)。
-    pub model_version: Option<String>,
-    /// None = 全部输出二进制化(顶层 `binary_data_output: true`);
-    /// Some = 按名覆盖(`outputs[].parameters.binary_data: true`)。
-    pub binary_outputs: Option<Vec<String>>,
-}
-
-/// 解析请求特征(D5):信封双条件(顶层 inputs 非空数组 + 每元素
-/// name/shape/datatype——与 `detect::t2_kserve_envelope` 同源)+ flag。
-/// - TritonBinary 请求解析 JSON 头(Triton 客户端 flag 在头内);
-/// - Raw(无 header 的裸二进制)→ None;
-/// - 非信封(自有 schema 撞名)→ None(双条件防御)。
+/// Parse the `binary_data_output` feature out of a request body.
 pub(crate) fn parse_binary_output_request(
     body: &RequestBody,
     model_name: &str,
     model_version: Option<String>,
 ) -> Option<BinaryOutputRequest> {
-    let json_head: &[u8] = match body {
-        RequestBody::Json(b) => b.as_ref(),
+    let head: Option<&[u8]> = match body {
+        RequestBody::Json(bytes) => Some(bytes.as_ref()),
         RequestBody::TritonBinary {
             body,
             json_head_len,
-        } => &body[..*json_head_len],
-        RequestBody::Raw(..) => return None,
+        } => Some(&body[..*json_head_len]),
+        RequestBody::Raw(..) => None,
     };
-    // 双条件防御:非信封形状(含解析失败)一律不启用(D5)。
-    if !crate::protocol::detect::t2_kserve_envelope(json_head) {
-        return None;
-    }
-    let Ok(v) = serde_json::from_slice::<Value>(json_head) else {
-        return None;
-    };
-    // 顶层 flag:parameters.binary_data_output == true → 全部输出二进制化。
-    let top_flag = v
-        .get("parameters")
-        .and_then(|p| p.get("binary_data_output"))
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false);
-    // 按名覆盖:outputs[].parameters.binary_data == true。
-    let per_output: Vec<String> = v
-        .get("outputs")
-        .and_then(|o| o.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|o| {
-                    let name = o.get("name")?.as_str()?;
-                    let bin = o.get("parameters")?.get("binary_data")?.as_bool()?;
-                    bin.then(|| name.to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if !top_flag && per_output.is_empty() {
-        return None;
-    }
-    let id = v.get("id").and_then(|i| i.as_str()).map(String::from);
-    Some(BinaryOutputRequest {
-        id,
-        model_name: model_name.to_string(),
-        model_version,
-        binary_outputs: if top_flag { None } else { Some(per_output) },
-    })
+    parse_binary_output_request_head(head, model_name, model_version)
 }
 
-/// SSE 边界(D10):仅判定请求是否带 binary 输出 flag(双条件)——SSE 是
-/// 文本通道,该组合 400;WS/h2 bidi 自有协议承载二进制流式。
+/// Whether the request carries a binary-output flag (SSE rejects the combo).
 pub(crate) fn request_binary_output_flag(body: &RequestBody) -> bool {
     parse_binary_output_request(body, "", None).is_some()
 }
 
-/// 响应转换(D6):worker JSON 信封 + 请求 flag → JSON 头 + 二进制尾 +
-/// `Inference-Header-Content-Length`。非 JSON worker 输出(G21:media_type
-/// 优先)与非 2xx(worker 错误响应)原样返回。
+/// Convert a worker response into the binary-tensor response shape (D6).
+///
+/// Non-JSON worker media types and non-2xx responses pass through untouched
+/// (G21: the worker's explicit media type wins).
 pub(crate) async fn convert_response(
     resp: Response,
     req: &BinaryOutputRequest,
 ) -> Result<Response, AppError> {
-    // G21:worker 显式非 JSON media_type 优先于请求 flag(此句即上游 §9.2
-    // 「media_type 优先级届时定义」的裁定)。
     let saved_headers = resp.headers().clone();
     let status = resp.status();
-    let ct = saved_headers
+    let content_type = saved_headers
         .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    if !ct.starts_with("application/json") || !status.is_success() {
+    if !content_type.starts_with("application/json") || !status.is_success() {
         return Ok(resp);
     }
     let body = axum::body::to_bytes(resp.into_body(), CONVERT_BODY_LIMIT)
@@ -119,275 +67,26 @@ pub(crate) async fn convert_response(
             "binary_data_output requested but response is not a KServe envelope".to_string(),
         )
     })?;
-    let Some(outputs) = value.get("outputs").and_then(|o| o.as_array()) else {
-        return Err(AppError::InvalidRequestBody(
-            "binary_data_output requested but response is not a KServe envelope".to_string(),
-        ));
-    };
 
-    let mut new_outputs = Vec::with_capacity(outputs.len());
-    let mut binary_tail: Vec<u8> = Vec::new();
-    for out in outputs {
-        let name = out.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        let hit = match &req.binary_outputs {
-            None => true,
-            Some(names) => names.iter().any(|n| n == name),
-        };
-        if !hit {
-            new_outputs.push(out.clone());
-            continue;
-        }
-        // 转换必需信息,不猜:缺 datatype/shape/data → 400(D6)。
-        let datatype = out
-            .get("datatype")
-            .and_then(|d| d.as_str())
-            .ok_or_else(|| {
-                AppError::InvalidRequestBody(format!(
-                    "binary_data_output: output {name} is missing datatype"
-                ))
-            })?;
-        if out.get("shape").is_none() {
-            return Err(AppError::InvalidRequestBody(format!(
-                "binary_data_output: output {name} is missing shape"
-            )));
-        }
-        let data = out.get("data").and_then(|d| d.as_array()).ok_or_else(|| {
-            AppError::InvalidRequestBody(format!(
-                "binary_data_output: output {name} is missing a JSON data array"
-            ))
-        })?;
-        let mut block = Vec::new();
-        for el in data {
-            block.extend(encode_value(datatype, el)?);
-        }
-        binary_tail.extend_from_slice(&block);
-        // JSON 头重写:删 data + parameters.binary_data_size(混合输出时
-        // 未命中者保留原 data——tail 顺序 = outputs[] 声明顺序中命中者)。
-        let mut new_out = out.clone();
-        if let Value::Object(m) = &mut new_out {
-            m.remove("data");
-            let params = m.entry("parameters").or_insert_with(|| json!({}));
-            // 审计修复(B9):parameters 已存在但非对象时 binary_data_size
-            // 写不进去——删了 data 又不给 size 等于产出损坏响应 → 400(不猜)。
-            let Value::Object(p) = params else {
-                return Err(AppError::InvalidRequestBody(format!(
-                    "binary_data_output: output {name} has a non-object parameters field"
-                )));
-            };
-            p.insert("binary_data_size".into(), json!(block.len()));
-        }
-        new_outputs.push(new_out);
-    }
-
-    // 响应 JSON 头:model_name 从路由解析;model_version 有则填;id 回显。
-    let mut head = serde_json::Map::new();
-    head.insert("model_name".into(), json!(req.model_name));
-    if let Some(v) = &req.model_version {
-        head.insert("model_version".into(), json!(v));
-    }
-    if let Some(id) = &req.id {
-        head.insert("id".into(), json!(id));
-    }
-    head.insert("outputs".into(), json!(new_outputs));
-    let head_bytes = serde_json::to_vec(&Value::Object(head)).map_err(AppError::Serialization)?;
-    let head_len = head_bytes.len();
-
-    let mut full = head_bytes;
-    full.extend_from_slice(&binary_tail);
-
-    let mut builder = Response::builder()
-        .status(status)
-        .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
-        .header(INFERENCE_HEADER_CONTENT_LENGTH, head_len);
-    // 保留 worker 注入的响应 header(除被重写的 content-type/length)。
-    for (k, v) in saved_headers.iter() {
-        let lower = k.as_str().to_ascii_lowercase();
-        if lower == "content-type" || lower == "content-length" {
-            continue;
-        }
-        builder = builder.header(k.clone(), v.clone());
-    }
-    builder
-        .body(axum::body::Body::from(full))
-        .map_err(|e| AppError::Internal(format!("build response: {e}")))
-}
-
-/// 单元素编码(D6/D7):数值类型按 datatype itemsize 小端;BYTES = 4B LE
-/// 长度前缀 + UTF-8;BOOL = 1 字节。JSON 侧对 BYTES 的元素是字符串。
-fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, AppError> {
-    match datatype {
-        "BOOL" => Ok(vec![if boolish(v) { 1 } else { 0 }]),
-        "INT8" => int_le::<1>(v),
-        "UINT8" => uint_le::<1>(v),
-        "INT16" => int_le::<2>(v),
-        "UINT16" => uint_le::<2>(v),
-        "INT32" => int_le::<4>(v),
-        "UINT32" => uint_le::<4>(v),
-        "INT64" => int_le::<8>(v),
-        "UINT64" => uint_le::<8>(v),
-        "FP16" => Ok(f64_to_f16_bits(float_of(v)?.into()).to_le_bytes().to_vec()),
-        "FP32" => Ok(float_of(v)?.to_le_bytes().to_vec()),
-        "FP64" => Ok(float_of64(v)?.to_le_bytes().to_vec()),
-        "BF16" => Ok(f64_to_bf16_bits(float_of(v)?.into()).to_le_bytes().to_vec()),
-        "BYTES" => {
-            let s = v.as_str().ok_or_else(|| {
-                AppError::InvalidRequestBody(
-                    "binary_data_output: BYTES data elements must be JSON strings".to_string(),
-                )
-            })?;
-            let content = s.as_bytes();
-            let mut out = Vec::with_capacity(4 + content.len());
-            out.extend_from_slice(&(content.len() as u32).to_le_bytes());
-            out.extend_from_slice(content);
-            Ok(out)
-        }
-        other => Err(AppError::InvalidRequestBody(format!(
-            "binary_data_output: unknown datatype {other}"
-        ))),
-    }
-}
-
-fn boolish(v: &Value) -> bool {
-    match v {
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
-        _ => false,
-    }
-}
-
-fn float_of(v: &Value) -> Result<f32, AppError> {
-    v.as_f64().map(|f| f as f32).ok_or_else(|| {
-        AppError::InvalidRequestBody(
-            "binary_data_output: data element is not a JSON number".to_string(),
-        )
-    })
-}
-
-fn float_of64(v: &Value) -> Result<f64, AppError> {
-    v.as_f64().ok_or_else(|| {
-        AppError::InvalidRequestBody(
-            "binary_data_output: data element is not a JSON number".to_string(),
-        )
-    })
-}
-
-fn int_le<const N: usize>(v: &Value) -> Result<Vec<u8>, AppError> {
-    let i = v.as_i64().ok_or_else(|| {
-        AppError::InvalidRequestBody(
-            "binary_data_output: data element is not a JSON integer".to_string(),
-        )
-    })?;
-    // 审计修复(B4):越界 → 400(numpy/KServe parity:np.array(300, int8)
-    // 抛 OverflowError),不得静默截断为低 N 字节。N=8 时 i64 全域合法。
-    if N < 8 {
-        let bits = N * 8;
-        let min = -(1i64 << (bits - 1));
-        let max = (1i64 << (bits - 1)) - 1;
-        if i < min || i > max {
-            return Err(AppError::InvalidRequestBody(format!(
-                "binary_data_output: value {i} out of range for {bits}-bit signed integer"
-            )));
-        }
-    }
-    Ok(i.to_le_bytes()[..N].to_vec())
-}
-
-fn uint_le<const N: usize>(v: &Value) -> Result<Vec<u8>, AppError> {
-    let u = v.as_u64().ok_or_else(|| {
-        AppError::InvalidRequestBody(
-            "binary_data_output: data element is not a JSON unsigned integer".to_string(),
-        )
-    })?;
-    // 审计修复(B4):同上有符号——越界 → 400。N=8 时 u64 全域合法。
-    if N < 8 {
-        let bits = N * 8;
-        let max = (1u64 << bits) - 1;
-        if u > max {
-            return Err(AppError::InvalidRequestBody(format!(
-                "binary_data_output: value {u} out of range for {bits}-bit unsigned integer"
-            )));
-        }
-    }
-    Ok(u.to_le_bytes()[..N].to_vec())
-}
-
-/// f64 → IEEE 754 half-precision bits(FP16,round-to-nearest-even)。
-/// FP16/BF16 在 dataplane 中无 JSON 表示(D7)——此转换是防御性完备
-/// (worker 若声明 FP16 datatype + JSON data,仍正确编码)。
-fn f64_to_f16_bits(v: f64) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 48) & 0x8000) as u16;
-    let exp = ((bits >> 52) & 0x7FF) as i32;
-    let mant = bits & 0xF_FFFF_FFFF_FFFF;
-    if exp == 0x7FF {
-        // inf / nan → half 的 inf / quiet nan
-        let mant_q = if mant != 0 { 0x200 } else { 0 };
-        return sign | 0x7C00 | mant_q;
-    }
-    if exp == 0 {
-        return sign; // ±0(及极小 f64 denormal → 0,防御路径)
-    }
-    let new_exp = exp - 1023 + 15;
-    if new_exp >= 0x1F {
-        return sign | 0x7C00; // 溢出 → inf
-    }
-    if new_exp <= 0 {
-        // half denormal:RNE 于 2^-24 粒度。实际指数 = new_exp - 15,
-        // fraction = m × 2^(new_exp - 15 + 24) / 2^52 = m >> (43 - new_exp)。
-        let shift = 43 - new_exp;
-        // 审计修复(B3):|v| < 2^-25(tie 以下)时 RNE 必归零——且 shift ≥ 128
-        // 会 u128 移位溢出(f32 denormal 输入最低 2^-149 → shift 高达 177,
-        // debug panic / release 掩码错值)。shift ≥ 54 即 new_exp ≤ -11,
-        // 值 < 2^-26,远低于 tie 点。
-        if shift >= 54 {
-            return sign;
-        }
-        let m = (mant | 0x10_0000_0000_0000) as u128; // 隐式 1
-        let shift = shift as u32;
-        let round = (m >> (shift - 1)) & 1;
-        let sticky = if shift >= 2 {
-            m & ((1u128 << (shift - 1)) - 1)
-        } else {
-            0
-        };
-        let mut hm = (m >> shift) as u32;
-        if round == 1 && (sticky != 0 || hm & 1 == 1) {
-            hm += 1;
-        }
-        return sign | hm as u16;
-    }
-    // normal:mantissa 截断 42 位 + RNE
-    let hm = (mant >> 42) as u32;
-    let round = (mant >> 41) & 1;
-    let sticky = mant & ((1 << 41) - 1);
-    if round == 1 && (sticky != 0 || hm & 1 == 1) {
-        if hm + 1 == 0x400 {
-            // mantissa 进位 → exp+1(半精度 65504+ 进位到 inf 由上方
-            // new_exp 检查覆盖;此处正常进到下一指数)
-            return sign | (((new_exp + 1) as u16) << 10);
-        }
-        return sign | (((new_exp as u16) << 10) | (hm + 1) as u16);
-    }
-    sign | (((new_exp as u16) << 10) | hm as u16)
-}
-
-/// f64 → BF16 bits(round-to-nearest-even,经 f32 舍入)。
-fn f64_to_bf16_bits(v: f64) -> u16 {
-    let bits = (v as f32).to_bits();
-    let round = (bits >> 16) & 1;
-    let sticky = bits & 0xFFFF;
-    let mut out = bits >> 16;
-    if round == 1 && (sticky != 0 || out & 1 == 1) {
-        out += 1;
-    }
-    out as u16
+    let headers =
+        crate::application::ir::ProtocolHeaders::new(saved_headers.iter().map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                value.to_str().unwrap_or("").to_string(),
+            )
+        }));
+    let neutral = encode_binary_output(&value, req, status.as_u16(), headers)?;
+    Ok(render_protocol_response(neutral))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::handlers::INFERENCE_HEADER_CONTENT_LENGTH;
+    use crate::protocol::kserve_codec::{encode_value, f64_to_bf16_bits, f64_to_f16_bits};
     use axum::body::Body;
     use bytes::Bytes;
+    use serde_json::json;
 
     fn envelope_response(body_json: &str, ct: &str) -> Response {
         Response::builder()

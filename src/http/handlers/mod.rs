@@ -239,7 +239,8 @@ where
                         )),
                     ));
                 }
-                let total = triton_binary_tail_sum(&bytes[..n]).map_err(|e| pe(protocol, e))?;
+                let total = crate::protocol::kserve_codec::triton_binary_tail_sum(&bytes[..n])
+                    .map_err(|message| pe(protocol, AppError::InvalidRequestBody(message)))?;
                 let tail_len = bytes.len() - n;
                 if total as usize != tail_len {
                     return Err(pe(
@@ -301,70 +302,10 @@ fn pe(protocol: ApiProtocol, error: AppError) -> ProtocolError {
     ProtocolError { error, protocol }
 }
 
-/// Triton Binary Tensor Data Extension 的切分 header(KServe V2 dataplane,
-/// constants.py:108 实证,键名小写)。
-pub(crate) const INFERENCE_HEADER_CONTENT_LENGTH: &str = "inference-header-content-length";
-
-/// Triton Binary JSON 头(0..N)的部分反序列化:仅取 `inputs[].name /
-/// data / parameters.binary_data_size`,借用 head 引用,近零分配(D3/C11)。
-#[derive(serde::Deserialize)]
-struct TritonBinaryHead<'a> {
-    #[serde(borrow, default)]
-    inputs: Vec<TritonBinaryInput<'a>>,
-}
-
-#[derive(serde::Deserialize)]
-struct TritonBinaryInput<'a> {
-    #[serde(borrow, default)]
-    name: Option<&'a str>,
-    /// 是否存在 JSON data(混合输入合法:未声明 size 者走 JSON data)。
-    #[serde(default)]
-    data: Option<&'a serde_json::value::RawValue>,
-    #[serde(default)]
-    parameters: Option<TritonBinaryParams>,
-}
-
-#[derive(serde::Deserialize)]
-struct TritonBinaryParams {
-    #[serde(rename = "binary_data_size", default)]
-    binary_data_size: Option<u64>,
-}
-
-/// Σ `inputs[].parameters.binary_data_size` 的结构校验(D2/G19):
-/// - 混合输入合法:只加声明了 size 的 input;tail 切分顺序 = 声明顺序
-/// - 负数/浮点/非数字 size → serde u64 解析失败 → 400(不 wrap 不 panic)
-/// - `checked_add` 溢出 → 400
-/// - 重名 input → 400(Python 侧按 name 建 dict,静默覆盖是隐患)
-/// - 声明 size 的 input 缺 name → 400;每个 input 必须有 data 或 size → 400
-fn triton_binary_tail_sum(json_head: &[u8]) -> Result<u64, AppError> {
-    let head: TritonBinaryHead = serde_json::from_slice(json_head)
-        .map_err(|e| AppError::InvalidRequestBody(format!("invalid JSON head: {e}")))?;
-    let mut seen = std::collections::HashSet::new();
-    let mut total: u64 = 0;
-    for input in &head.inputs {
-        let size = input.parameters.as_ref().and_then(|p| p.binary_data_size);
-        if input.data.is_none() && size.is_none() {
-            return Err(AppError::InvalidRequestBody(
-                "input must declare data or binary_data_size".to_string(),
-            ));
-        }
-        let Some(size) = size else { continue };
-        let Some(name) = input.name else {
-            return Err(AppError::InvalidRequestBody(
-                "input with binary_data_size must declare name".to_string(),
-            ));
-        };
-        if !seen.insert(name) {
-            return Err(AppError::InvalidRequestBody(format!(
-                "duplicate input name: {name}"
-            )));
-        }
-        total = total.checked_add(size).ok_or_else(|| {
-            AppError::InvalidRequestBody("binary_data_size sum overflow".to_string())
-        })?;
-    }
-    Ok(total)
-}
+/// Triton Binary Tensor Data Extension split header (KServe V2 dataplane,
+/// constants.py:108; lowercase). The validation and de-framing rules live in
+/// the KServe codec; the extractor keeps only the transport split.
+pub(crate) use crate::protocol::kserve_codec::INFERENCE_HEADER_CONTENT_LENGTH;
 
 /// axum `Json` extractor's own JSON content-type predicate (D1):
 /// `application/json` and `application/*+json`, case-insensitive, ignores
