@@ -9,6 +9,12 @@ use serde_json::{json, Map, Value};
 /// 逐字节不变(键排序由 serde_json 保证,与迁移前一致)。extra 仅
 /// PayloadTooLarge 携带(max_size/actual_size),合入 error 对象。
 pub(crate) fn render_body(err: &CanonicalError) -> Json<Value> {
+    Json(render_value(err))
+}
+
+/// Transport-neutral form used by the codec layer (P3+); the HTTP renderer
+/// above wraps the same value so both paths stay byte-identical.
+pub(crate) fn render_value(err: &CanonicalError) -> Value {
     let mut error_obj = Map::new();
     error_obj.insert("type".into(), Value::String(err.error_type.clone()));
     error_obj.insert("message".into(), Value::String(err.message.clone()));
@@ -25,5 +31,5 @@ pub(crate) fn render_body(err: &CanonicalError) -> Json<Value> {
             error_obj.insert(k.clone(), v.clone());
         }
     }
-    Json(json!({ "error": error_obj }))
+    json!({ "error": error_obj })
 }

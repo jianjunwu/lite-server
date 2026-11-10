@@ -243,10 +243,29 @@ pub struct KserveOutput {
 }
 
 /// Unary inference result handed to a codec for encoding.
+///
+/// `status`, `headers`, and `media_type` are the T4 response facts a codec
+/// needs to render the transport-neutral response; they are produced by the
+/// worker response path, never patched by the codec.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InferOutput {
     pub meta: EnvelopeMeta,
+    pub status: u16,
+    pub headers: ProtocolHeaders,
+    pub media_type: Option<String>,
     pub payload: OutputPayload,
+}
+
+impl InferOutput {
+    pub fn new(meta: EnvelopeMeta, payload: OutputPayload) -> Self {
+        Self {
+            meta,
+            status: 200,
+            headers: ProtocolHeaders::default(),
+            media_type: None,
+            payload,
+        }
+    }
 }
 
 /// Transport-neutral response body.
@@ -266,6 +285,10 @@ pub enum ProtocolBody {
 pub struct ProtocolResponse {
     pub status: u16,
     pub headers: ProtocolHeaders,
+    /// Content type for the body. Transport adapters set it directly rather
+    /// than routing it through `headers` (worker-authored `content-type` is
+    /// a reserved hop-by-hop header).
+    pub media_type: Option<String>,
     pub body: ProtocolBody,
 }
 
@@ -274,6 +297,7 @@ impl ProtocolResponse {
         Self {
             status,
             headers: ProtocolHeaders::default(),
+            media_type: None,
             body,
         }
     }
@@ -358,11 +382,13 @@ pub trait ProtocolCodec: Send + Sync {
 
     fn routes(&self) -> Vec<RouteSpec>;
 
+    // Takes `Bytes` (not `&[u8]`) so the native/KServe codecs keep the
+    // request body zero-copy; a slice would force a copy into the envelope.
     // CanonicalError is the single protocol-neutral error value; boxing it
     // only to satisfy the lint would add noise to every codec and transport
     // adapter on a path that is cold by definition.
     #[allow(clippy::result_large_err)]
-    fn decode(&self, body: &[u8], meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError>;
+    fn decode(&self, body: Bytes, meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError>;
 
     fn encode(&self, output: InferOutput) -> ProtocolResponse;
 
@@ -516,11 +542,11 @@ mod tests {
             }]
         }
 
-        fn decode(&self, body: &[u8], meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError> {
+        fn decode(&self, body: Bytes, meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError> {
             Ok(InferEnvelope::new(
                 meta,
                 EnvelopePayload::Native(NativeEnvelope {
-                    payload: Bytes::copy_from_slice(body),
+                    payload: body,
                     content_type: Some("application/json".to_string()),
                 }),
             ))
@@ -647,7 +673,9 @@ mod tests {
         assert!(registry.detect("/health", &headers, b"").is_none());
 
         let codec = registry.get(ClientProtocol::Native).expect("registered");
-        let envelope = codec.decode(b"{}", meta(ClientProtocol::Native)).unwrap();
+        let envelope = codec
+            .decode(Bytes::from_static(b"{}"), meta(ClientProtocol::Native))
+            .unwrap();
         assert_eq!(envelope.schema_version, IR_SCHEMA_VERSION);
         assert_eq!(codec.routes()[0].path, "/v2/models/:model/infer");
 

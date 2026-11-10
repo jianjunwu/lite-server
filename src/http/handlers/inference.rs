@@ -1,4 +1,5 @@
 use super::*;
+use crate::application::ir::ProtocolCodec;
 use crate::error::{AppError, ProtocolError};
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
@@ -67,10 +68,20 @@ fn build_infer_envelope(
         })),
     };
     let payload = match protocol {
-        ClientProtocol::Native => EnvelopePayload::Native(NativeEnvelope {
-            payload: body.bytes(),
-            content_type: body.content_type(),
-        }),
+        // P3: native decoding is owned by the codec; it cannot fail, so the
+        // fallback only protects the "request paths never panic" rule.
+        ClientProtocol::Native => {
+            return match crate::protocol::native::NATIVE_CODEC.decode(body.bytes(), meta.clone()) {
+                Ok(envelope) => envelope,
+                Err(_) => InferEnvelope::new(
+                    meta,
+                    EnvelopePayload::Native(NativeEnvelope {
+                        payload: body.bytes(),
+                        content_type: body.content_type(),
+                    }),
+                ),
+            };
+        }
         ClientProtocol::Kserve => {
             let bytes = body.bytes();
             let tail = body.json_head_len().map(|head_len| bytes.slice(head_len..));
@@ -613,14 +624,26 @@ async fn do_infer(
                     // verbatim (no parse, no re-encode). The JSON path
                     // (media_type empty or application/json) keeps the
                     // parse/re-encode, byte-identical to before.
+                    //
+                    // P3: the response is rendered through the native codec
+                    // and the HTTP adapter, so the handler only translates
+                    // the worker frame into the neutral IR + T4 facts.
                     let passthrough = !single.media_type.is_empty()
                         && !single.media_type.starts_with("application/json");
-                    let (body, content_type) = if passthrough {
-                        (axum::body::Body::from(single.data), single.media_type)
+                    let (payload, media_type) = if passthrough {
+                        (
+                            crate::application::ir::OutputBody::Bytes {
+                                bytes: single.data.clone(),
+                                content_type: Some(single.media_type.clone()),
+                            },
+                            None,
+                        )
                     } else if single.data.is_empty() {
                         (
-                            axum::body::Body::from(bytes::Bytes::from_static(b"{}")),
-                            "application/json; charset=utf-8".to_string(),
+                            crate::application::ir::OutputBody::Json(
+                                serde_json::Value::Object(Default::default()),
+                            ),
+                            Some("application/json; charset=utf-8".to_string()),
                         )
                     } else {
                         // F-02: the JSON path (declared application/json, or
@@ -630,13 +653,10 @@ async fn do_infer(
                         // is an upstream failure (502), never a fabricated
                         // `{}` (was: unwrap_or(json!({}))).
                         match serde_json::from_slice::<serde_json::Value>(&single.data) {
-                            Ok(data) => {
-                                let json_body = serde_json::to_string(&data).unwrap_or_default();
-                                (
-                                    axum::body::Body::from(json_body),
-                                    "application/json; charset=utf-8".to_string(),
-                                )
-                            }
+                            Ok(data) => (
+                                crate::application::ir::OutputBody::Json(data),
+                                Some("application/json; charset=utf-8".to_string()),
+                            ),
                             Err(e) => {
                                 tracing::error!(
                                     model = %model_name,
@@ -651,18 +671,31 @@ async fn do_infer(
                             }
                         }
                     };
-                    let mut builder = Response::builder()
-                        .header("content-type", content_type);
-                    if single.status_code > 0 {
-                        use axum::http::StatusCode;
-                        if let Ok(sc) = StatusCode::from_u16(single.status_code as u16) {
-                            builder = builder.status(sc);
-                        }
-                    }
-                    let builder = inject_response_headers(builder, &single.headers);
-                    builder
-                        .body(body)
-                        .map_err(|e| AppError::Internal(format!("build response: {}", e)))
+                    let status = if single.status_code > 0 {
+                        u16::try_from(single.status_code)
+                            .ok()
+                            .filter(|status| {
+                                axum::http::StatusCode::from_u16(*status).is_ok()
+                            })
+                            .unwrap_or(200)
+                    } else {
+                        200
+                    };
+                    let output = crate::application::ir::InferOutput {
+                        meta: resolved.envelope.meta.clone(),
+                        status,
+                        headers: crate::application::ir::ProtocolHeaders::new(
+                            single
+                                .headers
+                                .iter()
+                                .map(|(name, value)| (name.clone(), value.clone())),
+                        ),
+                        media_type,
+                        payload: crate::application::ir::OutputPayload::Native(payload),
+                    };
+                    Ok(crate::http::protocol_adapter::render_protocol_response(
+                        crate::protocol::native::NATIVE_CODEC.encode(output),
+                    ))
                 }
                 "Error" => {
                     // Only the error arm needs the parsed JSON value (to

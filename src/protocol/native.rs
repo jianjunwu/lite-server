@@ -1,0 +1,341 @@
+//! Native client-protocol codec (LiteServer JSON/raw surface).
+//!
+//! Native keeps the request payload as `Bytes`; it never parses or copies the
+//! body on the ingress side. Detection is the registry fallback: KServe claims
+//! its header/envelope shapes and OpenAI claims `/v1/*`, everything else is
+//! native.
+
+use crate::application::ir::ProtocolCodec;
+use crate::application::ir::{
+    ClientProtocol, EnvelopeMeta, EnvelopePayload, InferEnvelope, InferOutput, NativeEnvelope,
+    OutputBody, OutputPayload, ProtocolBody, ProtocolErrorResponse, ProtocolFrame, ProtocolHeaders,
+    ProtocolResponse, ProtocolStart, RouteSpec, StreamCodec,
+};
+use crate::domain::CapabilitySet;
+use crate::protocol::CanonicalError;
+use bytes::Bytes;
+
+/// The single native codec instance; it is stateless.
+pub(crate) static NATIVE_CODEC: NativeCodec = NativeCodec;
+
+/// Native JSON/raw codec.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NativeCodec;
+
+impl ProtocolCodec for NativeCodec {
+    fn protocol(&self) -> ClientProtocol {
+        ClientProtocol::Native
+    }
+
+    fn detect(&self, path: &str, headers: &ProtocolHeaders, body: &[u8]) -> Option<ClientProtocol> {
+        // Stronger signals belong to the KServe/OpenAI codecs registered
+        // before this one; the native codec is the fallback for everything
+        // else.
+        if path.starts_with("/v1/") {
+            return None;
+        }
+        if headers.get("inference-header-content-length").is_some() {
+            return None;
+        }
+        if crate::protocol::detect::t2_kserve_envelope(body) {
+            return None;
+        }
+        Some(ClientProtocol::Native)
+    }
+
+    fn routes(&self) -> Vec<RouteSpec> {
+        // The core's static routes remain owned by `create_routes` until the
+        // app-owned registry (P9) mounts codec routes.
+        Vec::new()
+    }
+
+    fn decode(&self, body: Bytes, meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError> {
+        // A JSON (or missing) content type carries no explicit media type —
+        // matching `RequestBody::content_type()`. Non-JSON bodies keep the
+        // declared type for a worker-side raw path.
+        let content_type = meta
+            .headers
+            .get("content-type")
+            .filter(|value| !is_json_content_type(value))
+            .map(str::to_string);
+        Ok(InferEnvelope::new(
+            meta,
+            EnvelopePayload::Native(NativeEnvelope {
+                payload: body,
+                content_type,
+            }),
+        ))
+    }
+
+    fn encode(&self, output: InferOutput) -> ProtocolResponse {
+        let (body, payload_media_type) = match output.payload {
+            OutputPayload::Native(OutputBody::Bytes {
+                bytes,
+                content_type,
+            }) => (
+                ProtocolBody::Bytes {
+                    bytes,
+                    media_type: content_type.clone(),
+                },
+                content_type,
+            ),
+            OutputPayload::Native(OutputBody::Json(value)) => (ProtocolBody::Json(value), None),
+            // A protocol mismatch is a programming error; render an empty
+            // response rather than panicking on the request path.
+            OutputPayload::Kserve(_) | OutputPayload::OpenAiChat(_) => (ProtocolBody::Empty, None),
+        };
+        ProtocolResponse {
+            status: output.status,
+            headers: output.headers,
+            media_type: output.media_type.or(payload_media_type),
+            body,
+        }
+    }
+
+    fn encode_error(&self, error: CanonicalError) -> ProtocolErrorResponse {
+        let headers = error
+            .headers
+            .as_ref()
+            .map(|headers| {
+                ProtocolHeaders::new(
+                    headers
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.clone())),
+                )
+            })
+            .unwrap_or_default();
+        ProtocolErrorResponse {
+            status: error.status.as_u16(),
+            headers,
+            body: ProtocolBody::Json(crate::protocol::openai::render_value(&error)),
+        }
+    }
+
+    fn stream_frames(&self) -> &dyn StreamCodec {
+        &NATIVE_STREAM_CODEC
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet {
+            unary: true,
+            batch: true,
+            stream: true,
+            protocols: crate::domain::ProtocolCapabilities {
+                native: true,
+                kserve: false,
+                openai: false,
+            },
+            ..CapabilitySet::none()
+        }
+    }
+}
+
+/// Mirror of the core's JSON content-type rule: `application/json` and
+/// `application/*+json`, case-insensitive, parameters ignored.
+pub(crate) fn is_json_content_type(value: &str) -> bool {
+    value
+        .parse::<mime::Mime>()
+        .map(|mime| {
+            mime.type_() == mime::APPLICATION
+                && (mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON))
+        })
+        .unwrap_or(false)
+}
+
+/// Neutral native SSE framing: `data: <chunk>` with a terminal `[DONE]`.
+pub(crate) static NATIVE_STREAM_CODEC: NativeStreamCodec = NativeStreamCodec;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NativeStreamCodec;
+
+impl StreamCodec for NativeStreamCodec {
+    fn start(&self, _meta: &EnvelopeMeta) -> ProtocolFrame {
+        ProtocolFrame::Start(ProtocolStart {
+            status: 200,
+            headers: ProtocolHeaders::default(),
+            media_type: Some("text/event-stream".to_string()),
+        })
+    }
+
+    fn chunk(&self, data: Bytes) -> ProtocolFrame {
+        ProtocolFrame::Chunk(data)
+    }
+
+    fn end(&self) -> ProtocolFrame {
+        ProtocolFrame::End
+    }
+
+    fn error(&self, error: CanonicalError) -> ProtocolFrame {
+        ProtocolFrame::Error(ProtocolErrorResponse {
+            status: error.status.as_u16(),
+            headers: ProtocolHeaders::default(),
+            body: ProtocolBody::Json(crate::protocol::openai::render_value(&error)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::ir::OutputBody;
+    use axum::http::StatusCode;
+
+    fn canonical(status: u16, code: &str, message: &str) -> CanonicalError {
+        CanonicalError {
+            status: StatusCode::from_u16(status).unwrap(),
+            error_type: "invalid_request_error".to_string(),
+            code: Some(code.to_string()),
+            message: message.to_string(),
+            param: None,
+            extra: None,
+            headers: None,
+            from_model: false,
+            log_detail: message.to_string(),
+        }
+    }
+
+    fn meta(headers: ProtocolHeaders) -> EnvelopeMeta {
+        EnvelopeMeta {
+            path: "/v2/models/echo/infer".to_string(),
+            protocol: ClientProtocol::Native,
+            model: Some("echo".to_string()),
+            version: Some("1".to_string()),
+            headers,
+            ..EnvelopeMeta::default()
+        }
+    }
+
+    #[test]
+    fn decode_borrows_bytes_and_keeps_raw_media_type() {
+        let mut headers = ProtocolHeaders::default();
+        headers.insert("content-type", "application/octet-stream");
+        let payload = Bytes::from_static(b"\x00\x01");
+        let envelope = NativeCodec.decode(payload.clone(), meta(headers)).unwrap();
+        let EnvelopePayload::Native(native) = envelope.payload else {
+            panic!("expected native payload");
+        };
+        assert_eq!(
+            native.content_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        // The codec takes `Bytes`, so the envelope is a view, not a copy.
+        assert_eq!(native.payload.as_ptr(), payload.as_ptr());
+    }
+
+    #[test]
+    fn decode_maps_json_content_type_to_none() {
+        for header in [
+            None,
+            Some("application/json"),
+            Some("application/vnd.x+json"),
+        ] {
+            let mut headers = ProtocolHeaders::default();
+            if let Some(value) = header {
+                headers.insert("content-type", value);
+            }
+            let envelope = NativeCodec
+                .decode(Bytes::from_static(b"{}"), meta(headers))
+                .unwrap();
+            let EnvelopePayload::Native(native) = envelope.payload else {
+                panic!("expected native payload");
+            };
+            assert_eq!(native.content_type, None, "header {header:?}");
+        }
+    }
+
+    #[test]
+    fn detect_is_the_fallback_but_yields_strong_signals() {
+        assert_eq!(
+            NativeCodec.detect("/v2/models/m/infer", &ProtocolHeaders::default(), b"{}"),
+            Some(ClientProtocol::Native)
+        );
+        assert_eq!(
+            NativeCodec.detect("/v1/chat/completions", &ProtocolHeaders::default(), b"{}"),
+            None
+        );
+
+        let mut headers = ProtocolHeaders::default();
+        headers.insert("inference-header-content-length", "2");
+        assert_eq!(
+            NativeCodec.detect("/v2/models/m/infer", &headers, b"{}"),
+            None
+        );
+
+        let kserve_body = br#"{"inputs":[{"name":"x","shape":[1],"datatype":"FP32"}]}"#;
+        assert_eq!(
+            NativeCodec.detect(
+                "/v2/models/m/infer",
+                &ProtocolHeaders::default(),
+                kserve_body
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn encode_json_is_byte_identical() {
+        let output = InferOutput {
+            meta: meta(ProtocolHeaders::default()),
+            status: 201,
+            headers: ProtocolHeaders::new([("x-worker".to_string(), "1".to_string())]),
+            media_type: Some("application/json; charset=utf-8".to_string()),
+            payload: OutputPayload::Native(OutputBody::Json(serde_json::json!({
+                "output": 42,
+                "input": 21
+            }))),
+        };
+        let response = NativeCodec.encode(output);
+        assert_eq!(response.status, 201);
+        assert_eq!(
+            response.media_type.as_deref(),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(response.headers.get("x-worker"), Some("1"));
+        let ProtocolBody::Json(value) = response.body else {
+            panic!("expected JSON body");
+        };
+        // Sorted-key compact serialization, byte-identical to the legacy path.
+        assert_eq!(
+            serde_json::to_vec(&value).unwrap(),
+            br#"{"input":21,"output":42}"#
+        );
+    }
+
+    #[test]
+    fn encode_raw_forwards_bytes_verbatim() {
+        let bytes = Bytes::from_static(&[0xff, 0x00, 0x01]);
+        let output = InferOutput {
+            meta: meta(ProtocolHeaders::default()),
+            status: 200,
+            headers: ProtocolHeaders::default(),
+            media_type: None,
+            payload: OutputPayload::Native(OutputBody::Bytes {
+                bytes: bytes.clone(),
+                content_type: Some("application/octet-stream".to_string()),
+            }),
+        };
+        let response = NativeCodec.encode(output);
+        assert_eq!(
+            response.media_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        let ProtocolBody::Bytes { bytes: encoded, .. } = response.body else {
+            panic!("expected bytes body");
+        };
+        assert_eq!(encoded, bytes);
+    }
+
+    #[test]
+    fn encode_error_matches_the_legacy_wire_body() {
+        let error = canonical(400, "invalid_input", "input must not be null");
+        let response = NativeCodec.encode_error(error);
+        assert_eq!(response.status, 400);
+        let ProtocolBody::Json(value) = response.body else {
+            panic!("expected JSON error body");
+        };
+        assert_eq!(
+            serde_json::to_vec(&value).unwrap(),
+            br#"{"error":{"code":"invalid_input","message":"input must not be null","param":null,"type":"invalid_request_error"}}"#
+        );
+    }
+}

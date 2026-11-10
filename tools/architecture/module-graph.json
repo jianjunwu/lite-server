@@ -447,6 +447,14 @@
     ],
     [
       "protocol",
+      "application"
+    ],
+    [
+      "protocol",
+      "domain"
+    ],
+    [
+      "protocol",
       "http"
     ],
     [

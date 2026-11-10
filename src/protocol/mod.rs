@@ -11,6 +11,7 @@
 
 pub mod detect;
 pub mod kserve;
+pub mod native;
 pub mod openai;
 #[cfg(test)]
 mod tests;
@@ -117,7 +118,7 @@ pub fn render(err: CanonicalError, protocol: ApiProtocol) -> Response {
 
 /// 必须由 HTTP 库/传输层管理的 header,用户代码不得覆盖
 /// (RFC 7230 §6.1 hop-by-hop)。自 http/handlers 迁入(P2.0:render 需要)。
-const BLOCKED_RESPONSE_HEADERS: &[&str] = &[
+pub(crate) const BLOCKED_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
     "content-length",
     "transfer-encoding",
