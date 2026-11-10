@@ -93,6 +93,17 @@ class EmbeddingModel(EmbeddingAPI, LitAPI):
         return None
 
 
+class FullOpenAiModel(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
+    async def chat(self, request, ctx=None):
+        return None
+
+    async def completion(self, request, ctx=None):
+        return None
+
+    async def embeddings(self, request, ctx=None):
+        return None
+
+
 def test_implements_chat_only_counts_real_overrides():
     assert implements_chat(LegacyModel()) is False
     assert implements_chat(ChatModel()) is True
@@ -129,6 +140,12 @@ def test_capabilities_are_derived_not_unconditional():
     assert embedding["embeddings"] is True
     assert embedding["completions"] is False
     assert embedding["usage_reporting"] is False
+
+    # The mixin's all-off default must not mask implemented surfaces.
+    full = openai_capabilities(FullOpenAiModel())
+    assert full["chat"] is True
+    assert full["completions"] is True
+    assert full["embeddings"] is True
 
 
 def test_response_and_chunk_serialize_the_openai_shape():

@@ -486,6 +486,21 @@ def as_wire_messages(messages: Iterable[ChatMessage]) -> list[dict[str, Any]]:
     return [message.to_wire() for message in messages]
 
 
+def _declared_capabilities(lit_api: object) -> dict[str, bool]:
+    """The model's own ``CHAT_CAPABILITIES`` declaration.
+
+    The mixins carry an all-off default; walking past them avoids reading that
+    default as an explicit "off" that would override a derived, implemented
+    surface.
+    """
+    for klass in type(lit_api).__mro__:
+        if klass in (ChatAPI, CompletionAPI, EmbeddingAPI):
+            break
+        if "CHAT_CAPABILITIES" in klass.__dict__:
+            return klass.__dict__["CHAT_CAPABILITIES"]
+    return {}
+
+
 def openai_capabilities(lit_api: object) -> dict[str, bool]:
     """Derive the handshake's ``openai`` block from the model's surface.
 
@@ -519,7 +534,7 @@ def openai_capabilities(lit_api: object) -> dict[str, bool]:
         "embeddings": embeddings,
         "usage_reporting": chat or chat_stream or completion or completion_stream,
     })
-    declared = getattr(type(lit_api), "CHAT_CAPABILITIES", None) or {}
+    declared = _declared_capabilities(lit_api)
     for name in flags:
         if name in declared:
             flags[name] = bool(declared[name])
