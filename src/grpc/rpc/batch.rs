@@ -2,6 +2,7 @@
 //! already explicit in the request), with the response wait bounded by the
 //! resolved deadline (B2 audit fix).
 
+use super::worker_request_meta;
 use crate::error::AppError;
 use crate::grpc::auth::{enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc};
 use crate::grpc::canary::canary_pin;
@@ -274,24 +275,15 @@ impl GrpcService {
                 .await;
         }
 
-        let mut header_map: HashMap<String, String> = req.headers.clone();
-        // P-TRACE: inject the active inference span's trace context into the
-        // worker RequestMeta.headers (overwrites any client-supplied traceparent
-        // so the worker is a child of THIS span; D8 Rust-only).
-        crate::telemetry::inject(&mut header_map);
-        let meta = pb::RequestMeta {
-            route: "/predict".to_string(),
-            headers: header_map,
-            client_ip,
-            request_id,
-            timestamp_ns: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as i64,
-            payload: Default::default(),
-            deadline_unix_ns: deadline.unix_ns,
-            ..Default::default()
-        };
+        let meta = worker_request_meta(
+            "/predict",
+            &req.headers,
+            &client_ip,
+            &request_id,
+            None,
+            deadline.unix_ns,
+            Default::default(),
+        );
 
         let batch_item_count = req.items.len();
         let items: Vec<pb::BatchItem> = req

@@ -5,6 +5,7 @@
 //! chunks; only the idle-timeout wrapper and the DecoupledResponse mapping
 //! differ from stream_infer.
 
+use super::worker_request_meta;
 use crate::grpc::auth::{enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc};
 use crate::grpc::canary::canary_pin;
 use crate::grpc::error::{
@@ -16,7 +17,6 @@ use crate::grpc::GrpcService;
 use crate::proto::liteserver as pb;
 use crate::request_context::RequestContext;
 use crate::streaming;
-use std::collections::HashMap;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -134,32 +134,22 @@ impl GrpcService {
         // worker stream is opened; raw content-types pass through opaque.
         crate::grpc::payload::validate_json_payload(&req.headers, &req.data).map_err(err)?;
 
-        let mut header_map: HashMap<String, String> = req.headers.clone();
-        // P-TRACE: inject the active inference span's trace context into the
-        // worker RequestMeta.headers (overwrites any client-supplied traceparent
-        // so the worker is a child of THIS span; D8 Rust-only).
-        crate::telemetry::inject(&mut header_map);
         // P-DEADLINE (§4.0.10): carry to worker; the always-on decoupled idle
         // reclaim stays, with an overall deadline layered on when the CLIENT
         // specifies one.
         let deadline =
             crate::deadline::resolve_from_grpc(&grpc_metadata, self.server_timeout.as_secs_f32());
-        let meta = pb::RequestMeta {
-            route: "/predict".to_string(),
-            headers: header_map,
-            client_ip: client_ip.clone(),
-            request_id: request_id.clone(),
-            timestamp_ns: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as i64,
-            payload: req.data.clone(),
-            sequence_id: req.sequence_id.clone(),
-            // B1 (cluster A): only a client-specified deadline rides the
-            // stream meta — no server.timeout fallback truncation.
-            deadline_unix_ns: deadline.stream_meta_unix_ns(),
-            ..Default::default()
-        };
+        // B1 (cluster A): only a client-specified deadline rides the stream
+        // meta — no server.timeout fallback truncation.
+        let meta = worker_request_meta(
+            "/predict",
+            &req.headers,
+            &client_ip,
+            &request_id,
+            req.sequence_id.as_deref(),
+            deadline.stream_meta_unix_ns(),
+            req.data.clone(),
+        );
         let stream_id = format!("grpc-decoupled-{}", Uuid::new_v4());
         // G3:补记 stream_id,转发 spawn 在 span 内执行(单 span 覆盖全流)。
         span.record("stream_id", stream_id.as_str());
@@ -502,6 +492,7 @@ mod tests {
     use bytes::Bytes;
     use futures::StreamExt;
     use prost::Message;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 

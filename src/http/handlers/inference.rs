@@ -12,13 +12,10 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::oneshot;
 use tracing::error;
 use tracing::Instrument;
-use uuid::Uuid;
 
 // ===== Inference =====
 
@@ -387,6 +384,7 @@ async fn do_infer(
     let resolved = crate::application::resolved_request::ResolvedRequest::resolve(
         crate::application::resolved_request::ResolvedRequestParts {
             request_id: request_id.clone(),
+            client_ip: cx.client_ip.clone(),
             protocol: client_protocol(protocol),
             model: model_name.clone(),
             version: resolved_version.clone(),
@@ -493,17 +491,13 @@ async fn do_infer(
         return Err(e);
     }
 
-    let uid = format!("{}_{}-{}-{}", model_name, resolved_version, Uuid::new_v4(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-
     let start = Instant::now();
-
     let payload_bytes = body.bytes();
     if !resolved.hints.is_empty() {
         tracing::debug!(hints = ?resolved.hints, "envelope hints received");
     }
 
-    // Fire InferenceRequest callback (before values are moved into meta)
+    // Fire InferenceRequest callback (before the payload is moved).
     let req_ctx = crate::callback::InferenceContext {
         model_name: resolved.model.clone(),
         version: resolved.version.clone(),
@@ -515,100 +509,14 @@ async fn do_infer(
     };
     crate::callback::fire_inference_request(&state.callback_runner, &req_ctx);
 
-    // Single worker-metadata builder shared by every request path.
-    let meta = crate::application::request_meta::build_request_meta(
-        &cx,
-        &resolved,
-        &exec,
-        payload_bytes,
-    );
-
-    // All requests go through the unified inference queue
-    let (response_tx, response_rx) = oneshot::channel();
-
-    let item = crate::inference_queue::QueueItem {
-        uid: uid.clone(),
-        data: meta.payload.clone(),
-        meta: Some(std::sync::Arc::new(meta)),
-        response_tx,
-        inflight_guard: None,
-        enqueued_at: std::time::Instant::now(),
-        is_warmup: false,
-        queue_depth_guard: None,
-    };
-
-    match state.inference_queue.try_submit(&model_name, &resolved_version, item) {
-        Ok(()) => {}
-        Err(crate::inference_queue::QueueError::Full) => {
-            let e = AppError::QueueFull(format!(
-                "Queue full for {} {}", model_name, resolved_version
-            ));
-            record_reject(true, &resolved_version, &e);
-            return Err(e);
-        }
-        Err(crate::inference_queue::QueueError::InvalidWorker(msg)) => {
-            // B3 direct-mode: x-lite-worker-id 不存在/已剔除 → 400（客户端错误）。
-            let e = AppError::Validation(msg);
-            record_reject(true, &resolved_version, &e);
-            return Err(e);
-        }
-        Err(crate::inference_queue::QueueError::NoLiveWorkers(msg)) => {
-            // Crash-death gate: every worker process has exited → 503
-            // fail-fast（而非挂到 request_timeout）。
-            let e = AppError::ModelNotReady(msg);
-            record_reject(true, &resolved_version, &e);
-            return Err(e);
-        }
-        Err(_) => {
-            let e = AppError::ModelNotReady(format!(
-                "Queue not available for {} {}", model_name, resolved_version
-            ));
-            record_reject(true, &resolved_version, &e);
-            return Err(e);
-        }
-    }
-
-    // P-DEADLINE (§4.0.10): bound the worker wait by the attempt's deadline;
-    // no deadline (no client spec AND server.timeout<=0) → unbounded. The T3
-    // cancellation token races the wait so a cancelled attempt stops promptly.
-    let remaining = crate::deadline::remaining(exec.deadline_unix_ns());
-    let wait = async {
-        match remaining {
-            Some(timeout_duration) => tokio::time::timeout(timeout_duration, response_rx).await,
-            None => Ok(response_rx.await),
-        }
-    };
-    tokio::pin!(wait);
-    let response = tokio::select! {
-        biased;
-        _ = exec.cancellation().cancelled() => {
-            error!("Inference request cancelled");
-            prometheus::record_request_end(&model_name, &resolved_version, "5xx", start.elapsed().as_secs_f64());
-            return Err(AppError::InferenceTimeout("request cancelled".to_string()));
-        }
-        result = &mut wait => result,
-    };
-    let response = match response {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(_)) => {
-            // F-18: response channel closed (worker crash/recycle) is
-            // "upstream unavailable" — 502, matching gRPC Unavailable
-            // (was 504 InferenceTimeout, which mislabels an upstream
-            // death as a timeout).
-            error!("Response channel closed");
-            prometheus::record_request_end(&model_name, &resolved_version, "5xx", start.elapsed().as_secs_f64());
-            return Err(AppError::BadGateway("response channel closed".to_string()));
-        }
-        Err(_) => {
-            let timeout_duration = remaining.unwrap_or_default();
-            error!(timeout_secs = %timeout_duration.as_secs(), elapsed_ms = %start.elapsed().as_millis(), "Inference request timed out");
-            prometheus::record_request_end(&model_name, &resolved_version, "5xx", start.elapsed().as_secs_f64());
-            return Err(AppError::InferenceTimeout("request timeout".to_string()));
-        }
-    };
+    // H8a: queue submission and the deadline/cancellation wait live in the
+    // use case; the handler only translates transport and renders the reply.
+    let response = crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
+        .execute(&cx, &resolved, &exec, payload_bytes, start)
+        .await?;
 
     let duration = start.elapsed().as_secs_f64();
-    prometheus::record_worker_metrics(&model_name, &resolved_version, response.metrics.as_ref());
+
 
     // Parse protobuf response
     match response.payload {
@@ -968,6 +876,10 @@ pub(super) async fn resolve_version(
     Ok((resolved, honored_pin))
 }
 
+/// HTTP transport adapter over the single worker-meta builder.
+///
+/// Header projection and sequence-affinity extraction are the only transport
+/// concerns here; wire assembly lives in `application::request_meta`.
 pub(super) fn build_request_meta(
     headers: &HeaderMap,
     payload_bytes: Bytes,
@@ -975,35 +887,23 @@ pub(super) fn build_request_meta(
     cx: &RequestContext,
     deadline_unix_ns: Option<i64>,
 ) -> pb::RequestMeta {
-    let mut header_map: HashMap<String, String> = headers
-        .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
-        .collect();
-    // P-TRACE: inject the active span's trace context (overwrites any client
-    // traceparent → worker is a child of the server span; D8 Rust-only).
-    crate::telemetry::inject(&mut header_map);
-    let timestamp_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64;
-    // P8-1: sequence_id affinity hint.
-    let sequence_id = headers
-        .get("x-sequence-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-
-    pb::RequestMeta {
-        route: route.to_string(),
-        headers: header_map,
-        client_ip: cx.client_ip.clone(),
-        request_id: cx.request_id.clone(),
-        timestamp_ns,
-        payload: payload_bytes,
-        sequence_id,
-        deadline_unix_ns,
-        ..Default::default()
-    }
+    let protocol_headers = crate::application::ir::ProtocolHeaders::new(
+        headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string()))),
+    );
+    let sequence_id = crate::application::request_meta::sequence_id_from_headers(&protocol_headers);
+    crate::application::request_meta::build_request_meta(
+        crate::application::request_meta::RequestMetaInput {
+            route,
+            headers: &protocol_headers,
+            client_ip: &cx.client_ip,
+            request_id: &cx.request_id,
+            deadline_unix_ns,
+            sequence_id: sequence_id.as_deref(),
+            payload: payload_bytes,
+        },
+    )
 }
 #[cfg(test)]
 mod streaming_tests {

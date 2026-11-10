@@ -14,6 +14,8 @@ use crate::domain::{CapabilitySet, RequestHints};
 pub struct ResolvedRequest {
     /// Transport identity carried forward from T1.
     pub request_id: String,
+    /// Client IP carried forward from T1 (worker meta / callbacks).
+    pub client_ip: String,
     /// Semantic client protocol selected for this request.
     pub protocol: ClientProtocol,
     pub model: String,
@@ -37,6 +39,7 @@ pub struct ResolvedRequest {
 #[derive(Debug)]
 pub struct ResolvedRequestParts {
     pub request_id: String,
+    pub client_ip: String,
     pub protocol: ClientProtocol,
     pub model: String,
     pub version: String,
@@ -53,6 +56,7 @@ impl ResolvedRequest {
     pub fn resolve(parts: ResolvedRequestParts) -> Self {
         Self {
             request_id: parts.request_id,
+            client_ip: parts.client_ip,
             protocol: parts.protocol,
             model: parts.model,
             version: parts.version,
@@ -75,6 +79,7 @@ mod tests {
     fn parts() -> ResolvedRequestParts {
         ResolvedRequestParts {
             request_id: "rid".to_string(),
+            client_ip: "10.0.0.1".to_string(),
             protocol: ClientProtocol::Native,
             model: "m".to_string(),
             version: "1".to_string(),

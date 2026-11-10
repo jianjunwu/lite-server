@@ -3,6 +3,7 @@
 //! ejection / retry / max_requests recycling), plus the P-ENSEMBLE-GRPC
 //! DAG-executor dispatch for ensemble models.
 
+use super::worker_request_meta;
 use crate::error::AppError;
 use crate::grpc::auth::{enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc};
 use crate::grpc::canary::canary_pin;
@@ -16,7 +17,6 @@ use crate::grpc::GrpcService;
 use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
 use crate::request_context::RequestContext;
-use std::collections::HashMap;
 use std::time::Instant;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
@@ -243,11 +243,6 @@ impl GrpcService {
         // `data` as opaque bytes (B3/E6) and keeps that semantic.
         crate::grpc::payload::validate_json_payload(&req.headers, &req.data).map_err(err)?;
 
-        let mut header_map: HashMap<String, String> = req.headers.clone();
-        // P-TRACE: inject the active inference span's trace context into the
-        // worker RequestMeta.headers (overwrites any client-supplied traceparent
-        // so the worker is a child of THIS span; D8 Rust-only).
-        crate::telemetry::inject(&mut header_map);
         // P8-1 (B3): envelope hints — debug 记录；消费点在队列（priority/affinity_key/direct_worker_id）。
         let hints = crate::request_context::RequestHints::from_grpc(&req.headers);
         if !hints.is_empty() {
@@ -257,20 +252,15 @@ impl GrpcService {
         // client's `grpc-timeout` metadata, falling back to `server.timeout`.
         let deadline =
             crate::deadline::resolve_from_grpc(&grpc_metadata, self.server_timeout.as_secs_f32());
-        let meta = pb::RequestMeta {
-            route: "/predict".to_string(),
-            headers: header_map,
-            client_ip: client_ip.clone(),
-            request_id: request_id.clone(),
-            timestamp_ns: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as i64,
-            payload: req.data.clone(),
-            sequence_id: req.sequence_id.clone(),
-            deadline_unix_ns: deadline.unix_ns,
-            ..Default::default()
-        };
+        let meta = worker_request_meta(
+            "/predict",
+            &req.headers,
+            &client_ip,
+            &request_id,
+            req.sequence_id.as_deref(),
+            deadline.unix_ns,
+            req.data.clone(),
+        );
 
         let uid = format!("grpc-{}-{}", model_name, Uuid::new_v4());
 

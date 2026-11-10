@@ -67,6 +67,10 @@
     ],
     [
       "application",
+      "deadline"
+    ],
+    [
+      "application",
       "domain"
     ],
     [
@@ -76,6 +80,10 @@
     [
       "application",
       "inference_queue"
+    ],
+    [
+      "application",
+      "metrics"
     ],
     [
       "application",

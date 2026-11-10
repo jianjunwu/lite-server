@@ -3,6 +3,7 @@
 //! forward back through the stream's registered channel. The inference span
 //! covers the whole handler (model/version known only after BidiOpen).
 
+use super::worker_request_meta;
 use crate::grpc::auth::{enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc};
 use crate::grpc::canary::{canary_pin, resolve_bidi_version};
 use crate::grpc::error::{
@@ -256,26 +257,19 @@ impl GrpcService {
         let tail_span = span.clone();
         async move {
         // P-TRACE: seed the worker meta with BidiOpen.headers (task C: canary /
-        // auth / B3 hints forwarded to the worker) + inject the bidi inference
-        // span's trace context (worker child).
-        let mut bidi_headers = headers;
-        crate::telemetry::inject(&mut bidi_headers);
-        let meta = pb::RequestMeta {
-            route: "/predict".to_string(),
-            headers: bidi_headers,
-            client_ip: client_ip.clone(),
-            request_id: request_id.clone(),
-            timestamp_ns: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as i64,
-            payload: initial_data.clone(),
-            sequence_id: sequence_id.clone(),
-            // B1 (cluster A): only a client-specified deadline rides the
-            // stream meta — no server.timeout fallback truncation.
-            deadline_unix_ns: deadline.stream_meta_unix_ns(),
-            ..Default::default()
-        };
+        // auth / B3 hints forwarded to the worker); the shared builder injects
+        // the bidi inference span's trace context (worker child).
+        // B1 (cluster A): only a client-specified deadline rides the stream
+        // meta — no server.timeout fallback truncation.
+        let meta = worker_request_meta(
+            "/predict",
+            &headers,
+            &client_ip,
+            &request_id,
+            sequence_id.as_deref(),
+            deadline.stream_meta_unix_ns(),
+            initial_data.clone(),
+        );
 
         // §4.3 endpoint adaptation: ensemble models have no workers — the
         // upstream is AGGREGATED into one root input (D17), the trigger is

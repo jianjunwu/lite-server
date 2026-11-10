@@ -9,6 +9,7 @@
 pub mod capability_gate;
 pub mod deps;
 pub mod execution_context;
+pub mod infer_use_case;
 pub mod ir;
 pub mod request_meta;
 pub mod resolved_request;

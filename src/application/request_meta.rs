@@ -1,28 +1,38 @@
 //! The single worker `RequestMeta` builder.
 //!
-//! Converts the layered contexts into the protobuf wire message the worker
-//! consumes: T1 contributes transport identity, T2 the semantic route and
-//! decoded headers, T3 the attempt deadline. Keeping one builder prevents
-//! handlers and stream loops from re-deriving headers, timestamps, trace
-//! injection, and sequence affinity independently.
+//! Every request path (HTTP unary/stream/bidi/custom routes and gRPC
+//! infer/stream/bidi/decoupled/batch) assembles the worker wire message here:
+//! header projection, trace injection, timestamp, and sequence affinity have
+//! exactly one implementation. The layered-context constructor is a thin
+//! adapter over the same wire assembly.
 
 use crate::application::execution_context::ExecutionContext;
+use crate::application::ir::ProtocolHeaders;
 use crate::application::resolved_request::ResolvedRequest;
 use crate::proto::liteserver as pb;
 use crate::request_context::RequestContext;
 use bytes::Bytes;
 use std::collections::HashMap;
 
-/// Build the worker wire metadata from T1 + T2 + T3.
-pub fn build_request_meta(
-    t1: &RequestContext,
-    t2: &ResolvedRequest,
-    t3: &ExecutionContext,
-    payload: Bytes,
-) -> pb::RequestMeta {
-    let mut headers: HashMap<String, String> = t2
-        .envelope
-        .meta
+/// Everything the worker wire metadata needs, independent of transport.
+#[derive(Debug)]
+pub struct RequestMetaInput<'a> {
+    pub route: &'a str,
+    pub headers: &'a ProtocolHeaders,
+    pub client_ip: &'a str,
+    pub request_id: &'a str,
+    /// Only a client-specified deadline (or a non-stream fallback) belongs
+    /// here; streaming paths pass `stream_meta_unix_ns` semantics.
+    pub deadline_unix_ns: Option<i64>,
+    /// Explicit sequence affinity (gRPC carries it as a field; HTTP reads the
+    /// `x-sequence-id` header).
+    pub sequence_id: Option<&'a str>,
+    pub payload: Bytes,
+}
+
+/// The one wire builder.
+pub fn build_request_meta(input: RequestMetaInput<'_>) -> pb::RequestMeta {
+    let mut headers: HashMap<String, String> = input
         .headers
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -31,29 +41,50 @@ pub fn build_request_meta(
     // traceparent so the worker is a child of the server span.
     crate::telemetry::inject(&mut headers);
 
-    let sequence_id = t2
-        .envelope
-        .meta
-        .headers
-        .get("x-sequence-id")
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
     let timestamp_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as i64;
 
     pb::RequestMeta {
-        route: t2.route.clone(),
+        route: input.route.to_string(),
         headers,
-        client_ip: t1.client_ip.clone(),
-        request_id: t1.request_id.clone(),
+        client_ip: input.client_ip.to_string(),
+        request_id: input.request_id.to_string(),
         timestamp_ns,
-        payload,
-        sequence_id,
-        deadline_unix_ns: t3.deadline_unix_ns(),
+        payload: input.payload,
+        sequence_id: input.sequence_id.map(str::to_string),
+        deadline_unix_ns: input.deadline_unix_ns,
         ..Default::default()
     }
+}
+
+/// Sequence affinity from the HTTP `x-sequence-id` header (empty = absent).
+pub fn sequence_id_from_headers(headers: &ProtocolHeaders) -> Option<String> {
+    headers
+        .get("x-sequence-id")
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Build the wire metadata from T1 + T2 + T3.
+pub fn build_request_meta_resolved(
+    t1: &RequestContext,
+    t2: &ResolvedRequest,
+    t3: &ExecutionContext,
+    payload: Bytes,
+) -> pb::RequestMeta {
+    let headers = &t2.envelope.meta.headers;
+    let sequence_id = sequence_id_from_headers(headers);
+    build_request_meta(RequestMetaInput {
+        route: &t2.route,
+        headers,
+        client_ip: &t1.client_ip,
+        request_id: &t1.request_id,
+        deadline_unix_ns: t3.deadline_unix_ns(),
+        sequence_id: sequence_id.as_deref(),
+        payload,
+    })
 }
 
 #[cfg(test)]
@@ -85,6 +116,7 @@ mod tests {
         headers.insert("x-custom", "value");
         ResolvedRequest::resolve(ResolvedRequestParts {
             request_id: "rid-1".to_string(),
+            client_ip: "10.0.0.7".to_string(),
             protocol: ClientProtocol::Native,
             model: "m".to_string(),
             version: "1".to_string(),
@@ -122,7 +154,7 @@ mod tests {
 
     #[test]
     fn builder_maps_layers_to_wire_fields() {
-        let meta = build_request_meta(&t1(), &t2(), &t3(), Bytes::from_static(b"body"));
+        let meta = build_request_meta_resolved(&t1(), &t2(), &t3(), Bytes::from_static(b"body"));
 
         assert_eq!(meta.route, "/predict");
         assert_eq!(meta.request_id, "rid-1");
@@ -141,7 +173,7 @@ mod tests {
     fn missing_sequence_header_is_absent() {
         let mut t2 = t2();
         t2.envelope.meta.headers = ProtocolHeaders::default();
-        let meta = build_request_meta(&t1(), &t2, &t3(), Bytes::new());
+        let meta = build_request_meta_resolved(&t1(), &t2, &t3(), Bytes::new());
         assert!(meta.sequence_id.is_none());
     }
 }
