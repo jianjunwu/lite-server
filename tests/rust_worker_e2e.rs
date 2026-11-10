@@ -391,6 +391,62 @@ async fn infer_json(base: &str, model: &str, body: Value) -> (reqwest::StatusCod
 
 #[tokio::test]
 #[serial]
+async fn rust_worker_serves_continuous_batching() {
+    let (server, base, _repo) = boot_with("rust_cb", "continuous_batching: true\n").await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("{base}/v2/models/rust_cb/infer"))
+        .json(&json!({"max_tokens": 4}))
+        .send();
+    let second = client
+        .post(format!("{base}/v2/models/rust_cb/infer"))
+        .json(&json!({"max_tokens": 2}))
+        .send();
+    let (first, second) = tokio::join!(first, second);
+    let first = first.expect("first cb request");
+    let second = second.expect("second cb request");
+    assert_eq!(first.status(), 200);
+    assert_eq!(second.status(), 200);
+    let first: Value = first.json().await.unwrap();
+    let second: Value = second.json().await.unwrap();
+
+    let mut counts = vec![
+        first["count"].as_u64().unwrap(),
+        second["count"].as_u64().unwrap(),
+    ];
+    counts.sort_unstable();
+    assert_eq!(counts, vec![2, 4], "{first} {second}");
+    assert_eq!(
+        first["tokens"].as_array().unwrap().len() as u64,
+        first["count"].as_u64().unwrap()
+    );
+
+    // A streaming open on a CB worker is rejected instead of hanging.
+    let resp = client
+        .post(format!("{base}/v2/models/rust_cb/events"))
+        .json(&json!({"max_tokens": 2}))
+        .send()
+        .await
+        .expect("cb stream request");
+    let status = resp.status();
+    let body = tokio::time::timeout(Duration::from_secs(15), resp.text())
+        .await
+        .expect("cb stream error did not close")
+        .unwrap();
+    assert!(
+        status.is_client_error()
+            || status.is_server_error()
+            || body.contains("continuous-batching")
+            || body.contains("not implemented"),
+        "CB workers reject streams: {status} {body}"
+    );
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
 async fn rust_worker_pushes_decoupled_chunks_then_done() {
     let (server, base) = boot("rust_decoupled").await;
     let client = reqwest::Client::new();

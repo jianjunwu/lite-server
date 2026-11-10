@@ -32,7 +32,7 @@ use crate::metrics::MetricsHandle;
 use crate::pb::liteserver as pb;
 use crate::wire::Method;
 
-use dispatch::{Outcome, RuntimeState};
+use dispatch::{CbState, Outcome, RuntimeState};
 
 /// Errors that stop the worker process.
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +121,8 @@ impl<B: Backend> WorkerBuilder<B> {
             metrics: metrics.clone(),
             config: config.clone(),
             streams: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_commands: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cb: tokio::sync::Mutex::new(config.continuous_batching.then(CbState::default)),
         });
 
         let endpoint = args.endpoint.clone();
@@ -296,6 +298,12 @@ fn socket_loop<B: Backend>(
         wake: Arc::new(std::sync::Mutex::new(wake_tx)),
     };
 
+    if state.config.continuous_batching {
+        let cb_state = state.clone();
+        let cb_out = outbound.clone();
+        handle.spawn(dispatch::run_cb_loop(cb_state, cb_out));
+    }
+
     let mut pending: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let result = (|| -> Result<(), WorkerError> {
         loop {
@@ -334,6 +342,11 @@ fn socket_loop<B: Backend>(
             if matches!(request.payload, Some(pb::request::Payload::Stop(_)) | None) {
                 break;
             }
+
+            // Chunk/close frames are queued here, on the socket thread, so
+            // they keep receive order even though each frame runs in its own
+            // task.
+            state.enqueue_stream_action(&request);
 
             let state = state.clone();
             let outbound = outbound.clone();

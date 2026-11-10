@@ -4,11 +4,13 @@
 //! `{"output": 42}`); every other JSON value is echoed under `output`. Raw
 //! payloads are JSON-encoded as a byte array so they round-trip losslessly.
 
+use std::collections::HashMap;
+
 use futures::stream::BoxStream;
 use lite_server_worker::{
-    Backend, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession, DecoupledSender,
-    InboundPayload, InboundRequest, Method, RequestContext, RouteContext, RouteRequest,
-    RouteResponse, RouteSpec, WorkerResponse,
+    ActiveSequence, Backend, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession,
+    DecoupledSender, InboundPayload, InboundRequest, Method, RequestContext, RouteContext,
+    RouteRequest, RouteResponse, RouteSpec, SequenceId, WorkerResponse,
 };
 use lite_server_worker_protocol::{CapabilitySet, WorkerMetadata};
 use serde_json::{json, Value};
@@ -18,6 +20,8 @@ struct Echo {
     /// Incremented by `on_file_changed`; requests opt into reporting it so
     /// tests can observe a weight/config hot-swap without a restart.
     generation: u64,
+    /// Per-sequence generation limit for the continuous-batching demo.
+    cb_limits: HashMap<SequenceId, usize>,
 }
 
 impl Backend for Echo {
@@ -33,6 +37,7 @@ impl Backend for Echo {
         stream: true,
         bidi: true,
         decoupled: true,
+        continuous_batching: true,
         custom_routes: true,
         protocols: lite_server_worker_protocol::ProtocolCapabilities {
             native: true,
@@ -186,6 +191,51 @@ impl Backend for Echo {
         _ctx: &RequestContext,
     ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
         Ok(Box::new(EchoBidi))
+    }
+
+    async fn prefill(
+        &mut self,
+        seq: SequenceId,
+        input: &Self::Input,
+        _ctx: &RequestContext,
+    ) -> Result<(), BackendError> {
+        let limit = input.get("max_tokens").and_then(Value::as_u64).unwrap_or(3) as usize;
+        self.cb_limits.insert(seq, limit);
+        Ok(())
+    }
+
+    async fn step(
+        &mut self,
+        active: &mut [ActiveSequence<Self::Input>],
+        _ctx: &RequestContext,
+    ) -> Result<Vec<bytes::Bytes>, BackendError> {
+        Ok(active
+            .iter()
+            .map(|sequence| bytes::Bytes::from(format!("tok-{}", sequence.id.0)))
+            .collect())
+    }
+
+    fn has_finished(
+        &self,
+        seq: &SequenceId,
+        _token: Option<&bytes::Bytes>,
+        generated: &[bytes::Bytes],
+        _ctx: &RequestContext,
+    ) -> bool {
+        generated.len() >= self.cb_limits.get(seq).copied().unwrap_or(3)
+    }
+
+    async fn encode_sequence(
+        &self,
+        tokens: Vec<bytes::Bytes>,
+        _ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        let tokens: Vec<String> = tokens
+            .iter()
+            .map(|token| String::from_utf8_lossy(token).into_owned())
+            .collect();
+        WorkerResponse::json(&json!({"count": tokens.len(), "tokens": tokens}))
+            .map_err(|error| BackendError::internal(error.to_string()))
     }
 
     fn routes(&self) -> Vec<RouteSpec> {

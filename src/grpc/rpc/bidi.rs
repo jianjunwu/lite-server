@@ -751,7 +751,8 @@ impl GrpcService {
                         // past the armed deadline nor defeat the recv-side
                         // idle reclaim (P0-2; see streaming::send_bounded).
                         match streaming::send_bounded(stream_deadline, stream_idle, tx.send(Ok(bidi_chunk))).await {
-                            streaming::SendOutcome::Sent(Ok(())) => {}
+                            streaming::SendOutcome::Sent(Ok(())) => {
+                            }
                             streaming::SendOutcome::Sent(Err(_)) => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Cancel;
                                 break;

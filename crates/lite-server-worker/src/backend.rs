@@ -25,7 +25,9 @@ use crate::wire::{InboundRequest, WorkerResponse};
 ///
 /// Not object-safe by design; the runtime is generic over `B`.
 pub trait Backend: Send + Sync + 'static {
-    type Input: Send + 'static;
+    /// `Sync` is required because continuous batching holds `&Input` across
+    /// the `prefill` await inside a spawned step-loop task.
+    type Input: Send + Sync + 'static;
     type Output: Send + 'static;
     /// `()` when batching is unsupported.
     type BatchedInput: Send + 'static;
@@ -137,20 +139,24 @@ pub trait Backend: Send + Sync + 'static {
 
     // Continuous batching.
 
+    /// Initialize a sequence. The input is borrowed because the runtime keeps
+    /// it for every subsequent `step` call.
     fn prefill(
         &mut self,
         _seq: SequenceId,
-        _input: Self::Input,
+        _input: &Self::Input,
         _ctx: &RequestContext,
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
         async { Err(BackendError::unsupported("prefill")) }
     }
 
+    /// Generate one token per active sequence. Tokens are raw bytes because
+    /// continuous batching appends them to the sequence's generated list.
     fn step(
         &mut self,
         _active: &mut [ActiveSequence<Self::Input>],
         _ctx: &RequestContext,
-    ) -> impl Future<Output = Result<Vec<Self::Output>, BackendError>> + Send {
+    ) -> impl Future<Output = Result<Vec<Bytes>, BackendError>> + Send {
         async { Err(BackendError::unsupported("step")) }
     }
 
@@ -162,6 +168,17 @@ pub trait Backend: Send + Sync + 'static {
         _ctx: &RequestContext,
     ) -> bool {
         true
+    }
+
+    /// Encode a completed continuous-batching sequence. The counterpart of
+    /// `encode_response` for CB: it receives the whole generated token list,
+    /// mirroring Python's `encode_response(output)` on the accumulated list.
+    fn encode_sequence(
+        &self,
+        _tokens: Vec<Bytes>,
+        _ctx: &RequestContext,
+    ) -> impl Future<Output = Result<WorkerResponse, BackendError>> + Send {
+        async { Err(BackendError::unsupported("encode_sequence")) }
     }
 
     // Custom routes.

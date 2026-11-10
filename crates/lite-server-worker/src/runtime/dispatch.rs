@@ -19,7 +19,8 @@ use crate::error::BackendError;
 use crate::metrics::{AcceleratorReading, MetricsHandle};
 use crate::pb::liteserver as pb;
 use crate::sender::{
-    BidiChunk, BidiCommand, BidiOpen, BidiSender, DecoupledEvent, DecoupledSender,
+    ActiveSequence, BidiChunk, BidiCommand, BidiOpen, BidiSender, DecoupledEvent, DecoupledSender,
+    SequenceId,
 };
 use crate::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
 
@@ -49,6 +50,30 @@ impl ActiveStream {
     }
 }
 
+/// One active continuous-batching sequence.
+pub(crate) struct CbSequence<Input> {
+    pub(crate) seq: crate::sender::SequenceId,
+    pub(crate) ctx: RequestContext,
+    pub(crate) output: Vec<Bytes>,
+    pub(crate) prefilled: bool,
+    pub(crate) active: Option<crate::sender::ActiveSequence<Input>>,
+}
+
+/// Continuous-batching state owned by the step loop.
+pub(crate) struct CbState<Input> {
+    pub(crate) active: HashMap<String, CbSequence<Input>>,
+    pub(crate) next_seq: u64,
+}
+
+impl<Input> Default for CbState<Input> {
+    fn default() -> Self {
+        Self {
+            active: HashMap::new(),
+            next_seq: 0,
+        }
+    }
+}
+
 /// Runtime state shared by every in-flight request.
 pub(crate) struct RuntimeState<B: Backend> {
     /// Request paths take a read guard; lifecycle edges (`on_file_changed`,
@@ -59,6 +84,12 @@ pub(crate) struct RuntimeState<B: Backend> {
     pub(crate) config: crate::context::WorkerConfig,
     /// Open stream state; a cancel/close frame finds the session here.
     pub(crate) streams: Mutex<HashMap<String, ActiveStream>>,
+    /// Chunk/close frames that beat their open frame. The socket loop spawns
+    /// each frame independently, so a fast client can deliver data before the
+    /// open task registered its session; the open drains this queue.
+    pub(crate) pending_commands: Mutex<HashMap<String, Vec<BidiCommand>>>,
+    /// `None` unless the worker was launched in continuous-batching mode.
+    pub(crate) cb: tokio::sync::Mutex<Option<CbState<B::Input>>>,
 }
 
 /// Outcome of one worker-protocol frame.
@@ -82,6 +113,9 @@ impl<B: Backend> RuntimeState<B> {
         let uid = request.uid.clone();
         let request_meta = request.meta;
         match request.payload {
+            Some(pb::request::Payload::Single(single)) if self.config.continuous_batching => {
+                self.handle_cb_add(uid, request_meta.as_ref(), single).await
+            }
             Some(pb::request::Payload::Single(single)) => {
                 let reply = self.handle_single(uid, request_meta.as_ref(), single).await;
                 Outcome::Reply(reply)
@@ -93,6 +127,9 @@ impl<B: Backend> RuntimeState<B> {
             Some(pb::request::Payload::Batch(batch)) => {
                 Outcome::Reply(self.handle_batch(uid, request_meta.as_ref(), batch).await)
             }
+            Some(pb::request::Payload::Stream(stream)) if self.config.continuous_batching => {
+                self.handle_cb_stream(stream)
+            }
             Some(pb::request::Payload::Stream(stream)) => {
                 self.handle_stream(stream, outbound).await
             }
@@ -100,12 +137,19 @@ impl<B: Backend> RuntimeState<B> {
                 self.handle_route(uid, request_meta.as_ref(), route, outbound)
                     .await
             }
-            Some(pb::request::Payload::CbAdd(_)) | Some(pb::request::Payload::CbRemove(_)) => {
-                Outcome::Reply(error_response(
-                    uid,
-                    &BackendError::unsupported("continuous batching"),
-                ))
+            Some(pb::request::Payload::CbAdd(add)) if self.config.continuous_batching => {
+                let uid = if add.uid.is_empty() { uid } else { add.uid };
+                self.handle_cb_add(uid, add.meta.as_ref(), pb::SingleRequest { data: add.data })
+                    .await
             }
+            Some(pb::request::Payload::CbRemove(remove)) => {
+                self.handle_cb_remove(&remove.uid).await;
+                Outcome::Consumed
+            }
+            Some(pb::request::Payload::CbAdd(_)) => Outcome::Reply(error_response(
+                uid,
+                &BackendError::unsupported("continuous batching"),
+            )),
             None => Outcome::Reply(error_response(
                 uid,
                 &BackendError::invalid_request("request has no payload"),
@@ -298,53 +342,29 @@ impl<B: Backend> RuntimeState<B> {
                 Outcome::Consumed
             }
             Some(pb::stream_request::Action::Close(_)) => {
-                // A bidi session ends cleanly (on_close + Done); every other
-                // stream shape treats close as a cancel.
-                let commands = {
+                // The socket thread already queued this close in stream order.
+                // A bidi session consumes it; every other stream shape treats
+                // close as a cancel. An absent session means the open is still
+                // in flight, so the queue keeps the close for it.
+                let bidi_or_opening = {
                     let streams = self.streams.lock().expect("stream table poisoned");
-                    match streams.get(&stream_id) {
-                        Some(ActiveStream::Bidi { commands, .. }) => Some(commands.clone()),
-                        Some(_) => None,
-                        None => return Outcome::Consumed,
-                    }
+                    matches!(
+                        streams.get(&stream_id),
+                        Some(ActiveStream::Bidi { .. }) | None
+                    )
                 };
-                match commands {
-                    Some(commands) => {
-                        if commands.send(BidiCommand::Close).await.is_err() {
-                            self.cancel_stream(&stream_id);
-                        }
-                    }
-                    None => self.cancel_stream(&stream_id),
+                if bidi_or_opening {
+                    self.flush_pending_commands(&stream_id);
+                } else {
+                    self.cancel_stream(&stream_id);
                 }
                 Outcome::Consumed
             }
-            Some(pb::stream_request::Action::Chunk(chunk)) => {
-                let commands = {
-                    let streams = self.streams.lock().expect("stream table poisoned");
-                    match streams.get(&stream_id) {
-                        Some(ActiveStream::Bidi { commands, .. }) => Some(commands.clone()),
-                        _ => None,
-                    }
-                };
-                match commands {
-                    Some(commands)
-                        if commands
-                            .send(BidiCommand::Chunk(BidiChunk { data: chunk.data }))
-                            .await
-                            .is_ok() =>
-                    {
-                        Outcome::Consumed
-                    }
-                    Some(_) => {
-                        // The session ended between the lookup and the send;
-                        // there is nothing left to error into.
-                        Outcome::Consumed
-                    }
-                    None => Outcome::Reply(stream_error_response(
-                        stream_id,
-                        &BackendError::invalid_request("no open bidi session for this chunk"),
-                    )),
-                }
+            Some(pb::stream_request::Action::Chunk(_)) => {
+                // Queued in receive order by the socket thread; deliver it to
+                // a live session now, or let a still-opening session drain it.
+                self.flush_pending_commands(&stream_id);
+                Outcome::Consumed
             }
             None => Outcome::Reply(stream_error_response(
                 stream_id,
@@ -362,6 +382,65 @@ impl<B: Backend> RuntimeState<B> {
         {
             stream.cancellation().cancel();
         }
+        self.pending_commands
+            .lock()
+            .expect("pending stream table poisoned")
+            .remove(stream_id);
+    }
+
+    /// Append one chunk/close frame to a stream's ordered queue.
+    ///
+    /// This runs on the socket thread, before any per-frame task is spawned,
+    /// so frames keep the order the worker received them in. The open drains
+    /// the queue once its session exists; later frames are flushed by their
+    /// own handler.
+    pub(crate) fn enqueue_stream_action(&self, request: &pb::Request) {
+        let Some(pb::request::Payload::Stream(stream)) = &request.payload else {
+            return;
+        };
+        let command = match &stream.action {
+            Some(pb::stream_request::Action::Chunk(chunk)) => BidiCommand::Chunk(BidiChunk {
+                data: chunk.data.clone(),
+            }),
+            Some(pb::stream_request::Action::Close(_)) => BidiCommand::Close,
+            _ => return,
+        };
+        let mut pending = self
+            .pending_commands
+            .lock()
+            .expect("pending stream table poisoned");
+        let queue = pending.entry(stream.stream_id.clone()).or_default();
+        // A buffered frame is only a reordering artifact; cap the queue so a
+        // malformed client cannot grow it without bound.
+        if queue.len() < 64 {
+            queue.push(command);
+        }
+    }
+
+    /// Deliver buffered frames to a session that registered after they were
+    /// queued (no-op while no session exists yet).
+    fn flush_pending_commands(&self, stream_id: &str) {
+        let commands = {
+            let streams = self.streams.lock().expect("stream table poisoned");
+            match streams.get(stream_id) {
+                Some(ActiveStream::Bidi { commands, .. }) => Some(commands.clone()),
+                _ => None,
+            }
+        };
+        let Some(commands) = commands else {
+            return;
+        };
+        for command in self.take_pending_commands(stream_id) {
+            let _ = commands.try_send(command);
+        }
+    }
+
+    fn take_pending_commands(&self, stream_id: &str) -> Vec<BidiCommand> {
+        self.pending_commands
+            .lock()
+            .expect("pending stream table poisoned")
+            .remove(stream_id)
+            .unwrap_or_default()
     }
 
     fn remove_stream(&self, stream_id: &str) {
@@ -387,6 +466,11 @@ impl<B: Backend> RuntimeState<B> {
         };
         let request = InboundRequest { payload, meta };
 
+        if !open.bidi.unwrap_or(false) {
+            // Chunk frames are only meaningful for a bidi session; anything
+            // buffered for a uni or decoupled open is dropped.
+            self.take_pending_commands(&stream_id);
+        }
         if open.decoupled.unwrap_or(false) {
             self.open_decoupled(stream_id, request, outbound).await;
             return;
@@ -583,6 +667,22 @@ impl<B: Backend> RuntimeState<B> {
         let mut ctx = RequestContext::new(request.meta.clone());
         ctx.cancellation = cancellation.clone();
 
+        // Register before awaiting the backend so chunk/close frames that
+        // overtook the open can find (and enqueue behind) this session.
+        let (commands_tx, mut commands_rx) = mpsc::channel::<BidiCommand>(16);
+        self.streams.lock().expect("stream table poisoned").insert(
+            stream_id.clone(),
+            ActiveStream::Bidi {
+                cancellation: cancellation.clone(),
+                commands: commands_tx.clone(),
+            },
+        );
+        let pending = self.take_pending_commands(&stream_id);
+        tracing::debug!(stream_id = %stream_id, pending = pending.len(), "bidi session registered");
+        for command in pending {
+            let _ = commands_tx.try_send(command);
+        }
+
         let session = {
             let backend = self.backend.read().await;
             backend.bidi(&ctx)
@@ -590,19 +690,11 @@ impl<B: Backend> RuntimeState<B> {
         let mut session = match session {
             Ok(session) => session,
             Err(error) => {
+                self.remove_stream(&stream_id);
                 outbound.send(stream_error_response(stream_id, &error).encode_to_vec());
                 return;
             }
         };
-
-        let (commands_tx, mut commands_rx) = mpsc::channel::<BidiCommand>(16);
-        self.streams.lock().expect("stream table poisoned").insert(
-            stream_id.clone(),
-            ActiveStream::Bidi {
-                cancellation: cancellation.clone(),
-                commands: commands_tx,
-            },
-        );
 
         let (output_tx, mut output_rx) = mpsc::channel::<B::Output>(16);
         let sender = BidiSender::new(output_tx, cancellation.clone());
@@ -638,7 +730,9 @@ impl<B: Backend> RuntimeState<B> {
                 None
             });
 
+            tracing::debug!(stream_id = %sid, "bidi on_open");
             if let Err(open_error) = session.on_open(initial, &sender).await {
+                tracing::debug!(stream_id = %sid, error = %open_error, "bidi on_open failed");
                 error = Some(open_error);
                 reason = StreamCloseReason::Error;
             } else {
@@ -705,6 +799,111 @@ impl<B: Backend> RuntimeState<B> {
         });
     }
 
+    /// Continuous-batching add: decode + prefill, then leave the sequence to
+    /// the step loop. Only an early response or a decode/prefill failure emits
+    /// a frame now; the completion frame arrives from the step loop.
+    async fn handle_cb_add(
+        &self,
+        uid: String,
+        meta: Option<&pb::RequestMeta>,
+        single: pb::SingleRequest,
+    ) -> Outcome {
+        let meta = request_meta(&self.config, meta);
+        // An already-expired request is dropped without a frame: the server's
+        // own deadline wait produces the client-facing timeout.
+        if deadline_passed(&meta) {
+            return Outcome::Consumed;
+        }
+        if meta.is_health_probe() {
+            let response = crate::wire::WorkerResponse::json(&serde_json::json!({}))
+                .unwrap_or_else(|_| {
+                    crate::wire::WorkerResponse::new(Bytes::from_static(b"{}"), 200)
+                });
+            return Outcome::Reply(ok_response(uid, response, None));
+        }
+        let payload = match inbound_payload(single.data, &meta.headers) {
+            Ok(payload) => payload,
+            Err(error) => return Outcome::Reply(error_response(uid, &error)),
+        };
+        let request = InboundRequest { payload, meta };
+        let mut ctx = RequestContext::new(request.meta.clone());
+
+        let decoded = {
+            let backend = self.backend.read().await;
+            let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+            pipeline.decode_stream(request, &mut ctx).await
+        };
+        let input = match decoded {
+            Ok(DecodedStream::Input(input)) => input,
+            Ok(DecodedStream::Early(response)) => {
+                return Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
+            }
+            Err(error) => return Outcome::Reply(error_response(uid, &error)),
+        };
+
+        let mut guard = self.cb.lock().await;
+        let Some(cb) = guard.as_mut() else {
+            return Outcome::Reply(error_response(
+                uid,
+                &BackendError::unsupported("continuous batching"),
+            ));
+        };
+        let seq = SequenceId(cb.next_seq);
+        cb.next_seq += 1;
+        cb.active.insert(
+            uid.clone(),
+            CbSequence {
+                seq,
+                ctx,
+                output: Vec::new(),
+                prefilled: false,
+                active: Some(ActiveSequence { id: seq, input }),
+            },
+        );
+
+        let prefill = {
+            let sequence = cb.active.get(&uid).expect("sequence was just inserted");
+            let input = &sequence
+                .active
+                .as_ref()
+                .expect("sequence input was just inserted")
+                .input;
+            let mut backend = self.backend.write().await;
+            backend.prefill(sequence.seq, input, &sequence.ctx).await
+        };
+        match prefill {
+            Ok(()) => {
+                if let Some(sequence) = cb.active.get_mut(&uid) {
+                    sequence.prefilled = true;
+                }
+                Outcome::Consumed
+            }
+            Err(error) => {
+                cb.active.remove(&uid);
+                Outcome::Reply(error_response(uid, &error))
+            }
+        }
+    }
+
+    async fn handle_cb_remove(&self, uid: &str) {
+        let mut guard = self.cb.lock().await;
+        if let Some(cb) = guard.as_mut() {
+            cb.active.remove(uid);
+        }
+    }
+
+    /// Continuous-batching workers do not serve streams; answer the open with
+    /// an explicit terminal error so the client does not wait for its deadline.
+    fn handle_cb_stream(&self, stream: pb::StreamRequest) -> Outcome {
+        if matches!(stream.action, Some(pb::stream_request::Action::Open(_))) {
+            return Outcome::Reply(stream_error_response(
+                stream.stream_id,
+                &BackendError::unsupported("streaming on a continuous-batching model"),
+            ));
+        }
+        Outcome::Consumed
+    }
+
     async fn handle_file_changed(
         &self,
         uid: String,
@@ -750,6 +949,181 @@ pub(crate) async fn teardown<B: Backend>(
     for callback in callbacks {
         callback.after_teardown(backend).await;
     }
+}
+
+/// Continuous-batching step loop.
+///
+/// One step per idle tick over every prefilled sequence. Sequences are moved
+/// out of the shared map for the duration of `step` so the backend can see a
+/// contiguous slice; removal/add frames block on the same lock until the step
+/// returns, so a completed sequence can never be resurrected.
+pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outbound: Outbound) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        let mut guard = state.cb.lock().await;
+        let Some(cb) = guard.as_mut() else {
+            return;
+        };
+
+        let expired: Vec<String> = cb
+            .active
+            .iter()
+            .filter(|(_, sequence)| deadline_passed(&sequence.ctx.meta))
+            .map(|(uid, _)| uid.clone())
+            .collect();
+        for uid in expired {
+            cb.active.remove(&uid);
+        }
+
+        let ready: Vec<String> = cb
+            .active
+            .iter()
+            .filter(|(_, sequence)| sequence.prefilled)
+            .map(|(uid, _)| uid.clone())
+            .collect();
+        if ready.is_empty() {
+            continue;
+        }
+
+        let mut taken: Vec<(String, CbSequence<B::Input>)> = Vec::with_capacity(ready.len());
+        for uid in ready {
+            if let Some(sequence) = cb.active.remove(&uid) {
+                taken.push((uid, sequence));
+            }
+        }
+        let mut active: Vec<ActiveSequence<B::Input>> = taken
+            .iter_mut()
+            .filter_map(|(_, sequence)| sequence.active.take())
+            .collect();
+        let step_ctx = taken
+            .first()
+            .map(|(_, sequence)| sequence.ctx.clone())
+            .unwrap_or_default();
+
+        let step_result = {
+            let mut backend = state.backend.write().await;
+            backend.step(&mut active, &step_ctx).await
+        };
+        let tokens = match step_result {
+            Ok(tokens) if tokens.len() == active.len() => tokens,
+            Ok(tokens) => {
+                let error = BackendError::internal(format!(
+                    "step returned {} tokens for {} sequences",
+                    tokens.len(),
+                    active.len()
+                ));
+                fail_cb(&state, &outbound, cb, taken, error).await;
+                continue;
+            }
+            Err(error) => {
+                fail_cb(&state, &outbound, cb, taken, error).await;
+                continue;
+            }
+        };
+
+        let mut tokens = tokens.into_iter();
+        let mut completed: Vec<(String, CbSequence<B::Input>)> = Vec::new();
+        for ((uid, mut sequence), active_sequence) in taken.into_iter().zip(active) {
+            let Some(token) = tokens.next() else {
+                continue;
+            };
+            sequence.output.push(token.clone());
+            sequence.active = Some(active_sequence);
+
+            let finished = {
+                let backend = state.backend.read().await;
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    backend.has_finished(
+                        &sequence.seq,
+                        Some(&token),
+                        &sequence.output,
+                        &sequence.ctx,
+                    )
+                }))
+            };
+            match finished {
+                Ok(true) => completed.push((uid, sequence)),
+                Ok(false) => {
+                    cb.active.insert(uid, sequence);
+                }
+                Err(_) => {
+                    let error = BackendError::internal("has_finished panicked");
+                    notify_error(&state, &sequence.ctx, &error).await;
+                    outbound.send(error_response(uid, &error).encode_to_vec());
+                }
+            }
+        }
+
+        for (uid, sequence) in completed {
+            let encoded = {
+                let backend = state.backend.read().await;
+                backend
+                    .encode_sequence(sequence.output.clone(), &sequence.ctx)
+                    .await
+            };
+            match encoded {
+                Ok(response) => {
+                    outbound.send(
+                        ok_response(uid, response, pb_metrics(&state.metrics)).encode_to_vec(),
+                    );
+                }
+                Err(error) => {
+                    notify_error(&state, &sequence.ctx, &error).await;
+                    outbound.send(error_response(uid, &error).encode_to_vec());
+                }
+            }
+        }
+    }
+}
+
+/// Fail every sequence that reached a step, plus every remaining active one,
+/// and clear the batch (Python parity: one bad step fails the whole batch).
+async fn fail_cb<B: Backend>(
+    state: &Arc<RuntimeState<B>>,
+    outbound: &Outbound,
+    cb: &mut CbState<B::Input>,
+    taken: Vec<(String, CbSequence<B::Input>)>,
+    error: BackendError,
+) {
+    for (uid, sequence) in taken {
+        notify_error(state, &sequence.ctx, &error).await;
+        outbound.send(error_response(uid, &error).encode_to_vec());
+    }
+    let remaining: Vec<(String, RequestContext)> = cb
+        .active
+        .iter()
+        .map(|(uid, sequence)| (uid.clone(), sequence.ctx.clone()))
+        .collect();
+    for (uid, ctx) in remaining {
+        notify_error(state, &ctx, &error).await;
+        outbound.send(error_response(uid, &error).encode_to_vec());
+    }
+    cb.active.clear();
+}
+
+/// Fire `on_error` for a continuous-batching sequence.
+async fn notify_error<B: Backend>(
+    state: &Arc<RuntimeState<B>>,
+    ctx: &RequestContext,
+    error: &BackendError,
+) {
+    let backend = state.backend.read().await;
+    let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
+    pipeline.notify_error(ctx, error).await;
+}
+
+fn deadline_passed(meta: &RequestMeta) -> bool {
+    match meta.deadline_unix_ns {
+        Some(deadline) => now_ns() >= deadline,
+        None => false,
+    }
+}
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as i64)
+        .unwrap_or_default()
 }
 
 // ===== Request decoding =====
