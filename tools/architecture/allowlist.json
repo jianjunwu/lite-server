@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "edges": [
+    {
+      "from": "ensemble",
+      "to": "http::state::AppState",
+      "reason": "AppState moves to app (H2); ensemble receives InferenceDeps instead of the HTTP composition type (H3).",
+      "owner": "H2/H3",
+      "expires": "0.9.0"
+    },
+    {
+      "from": "inference_queue",
+      "to": "transport::zmq::WorkerZmqClient",
+      "reason": "Documented 0.10 exception: InferenceQueue keeps the concrete ZMQ client until the WorkerTransport port lands.",
+      "owner": "W/H9",
+      "expires": "0.10.0"
+    },
+    {
+      "from": "protocol",
+      "to": "axum::Json",
+      "reason": "Codec rendering still lives in src/protocol; P3-P5 move encode/decode to neutral ProtocolResponse and render it in the HTTP adapter.",
+      "owner": "P3-P5",
+      "expires": "0.9.0"
+    },
+    {
+      "from": "protocol",
+      "to": "axum::http::HeaderMap",
+      "reason": "Codec rendering still lives in src/protocol; P3-P5 move encode/decode to neutral ProtocolResponse and render it in the HTTP adapter.",
+      "owner": "P3-P5",
+      "expires": "0.9.0"
+    },
+    {
+      "from": "protocol",
+      "to": "axum::http::StatusCode",
+      "reason": "Codec rendering still lives in src/protocol; P3-P5 move encode/decode to neutral ProtocolResponse and render it in the HTTP adapter.",
+      "owner": "P3-P5",
+      "expires": "0.9.0"
+    },
+    {
+      "from": "protocol",
+      "to": "axum::response::IntoResponse",
+      "reason": "Codec rendering still lives in src/protocol; P3-P5 move encode/decode to neutral ProtocolResponse and render it in the HTTP adapter.",
+      "owner": "P3-P5",
+      "expires": "0.9.0"
+    },
+    {
+      "from": "protocol",
+      "to": "axum::response::Response",
+      "reason": "Codec rendering still lives in src/protocol; P3-P5 move encode/decode to neutral ProtocolResponse and render it in the HTTP adapter.",
+      "owner": "P3-P5",
+      "expires": "0.9.0"
+    },
+    {
+      "from": "protocol",
+      "to": "http::handlers::INFERENCE_HEADER_CONTENT_LENGTH",
+      "reason": "P4 moves T1/T2 request-shape detection and the content-length constant into the codec.",
+      "owner": "P4",
+      "expires": "0.9.0"
+    },
+    {
+      "from": "registry",
+      "to": "server::pick_latest_version",
+      "reason": "H9 ModelRepository owns version discovery and ordering; registry stops calling the server helper.",
+      "owner": "H9",
+      "expires": "0.9.0"
+    }
+  ]
+}
