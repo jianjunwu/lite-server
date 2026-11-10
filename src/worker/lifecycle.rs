@@ -2,9 +2,10 @@
 //! max_requests auto-recycle listener, and FILE_CHANGED hot-reload notify.
 
 use super::hooks::{execute_hook, policies_from_config};
+use super::launch::{python_launch_spec, PythonWorkerParams};
 use super::process::{
-    classify_stderr_line, drain_worker_stderr, emit_stderr_line, new_worker_command,
-    spawn_worker_monitor, strip_level_prefix, worker_endpoint,
+    classify_stderr_line, drain_worker_stderr, emit_stderr_line, spawn_worker_monitor,
+    strip_level_prefix, worker_endpoint,
 };
 use super::{WorkerManager, WorkerProcess};
 use crate::callback::ModelLifecycleContext;
@@ -238,39 +239,23 @@ impl WorkerManager {
             }
         }
 
-        // Find python module path
-        let mut cmd = new_worker_command(&Self::find_python_module_path().unwrap_or_default());
-        cmd.current_dir(model_dir);
+        let python_module_dir = Self::find_python_module_path();
+        let spec = python_launch_spec(&PythonWorkerParams {
+            model_name,
+            version,
+            model_dir,
+            device: &device,
+            worker_id,
+            endpoint: &endpoint,
+            log_level: &self.log_level,
+            continuous_batching: model_config.continuous_batching,
+            server_http: self.server_http.as_deref(),
+            startup_timeout: model_config.startup_timeout,
+            python_module_dir: python_module_dir.as_deref(),
+        });
 
-        let mut child = cmd
-            .arg("-m")
-            .arg("lite_server.worker.inference")
-            .arg("--model-name")
-            .arg(model_name)
-            .arg("--version")
-            .arg(version)
-            .arg("--model-py")
-            .arg(model_dir.join("model.py"))
-            .arg("--config")
-            .arg(model_dir.join("config.yaml"))
-            .arg("--device")
-            .arg(&device)
-            .arg("--worker-id")
-            .arg(worker_id.to_string())
-            .arg("--endpoint")
-            .arg(&endpoint)
-            .arg("--log-level")
-            .arg(&self.log_level);
-
-        if model_config.continuous_batching {
-            child = child.arg("--continuous-batching");
-        }
-
-        if let Some(ref server_http) = self.server_http {
-            child = child.arg("--server-http").arg(server_http);
-        }
-
-        let mut child = child
+        let mut child = spec
+            .to_command()
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -304,7 +289,7 @@ impl WorkerManager {
                 "load cancelled: server shutting down".to_string(),
             )),
             result = timeout(
-                Duration::from_secs_f32(model_config.startup_timeout),
+                spec.startup_timeout,
                 reader.read_line(&mut ready_line),
             ) => result
                 .map_err(|_| AppError::InferenceTimeout("worker startup timeout".to_string()))

@@ -9679,8 +9679,9 @@ async fn test_grpc_port_conflict_fails_fast_not_wedge() {
 
 /// Worker spawn must not depend on a `python` alias on PATH: Debian/Ubuntu
 /// installs and many container base images ship only `python3` (no
-/// `python-is-python3`). The worker command is hardcoded to `python`
-/// (worker/process.rs::new_worker_command), so models fail to load there.
+/// `python-is-python3`). The interpreter is resolved by
+/// `worker/launch.rs::python_launch_spec` via `resolve_python_interpreter`,
+/// which prefers `python3`; a hardcoded `python` makes models fail to load.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]

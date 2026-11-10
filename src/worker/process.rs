@@ -2,6 +2,7 @@
 //! construction, and stderr capture/classification for crash diagnostics.
 
 use super::hooks::{execute_hook, policies_from_config};
+use super::launch::{python_launch_spec, PythonWorkerParams};
 use super::{HookTasks, WorkerManager, WorkerProcess};
 use crate::error::AppError;
 use crate::inference_queue::model_version_key;
@@ -78,7 +79,7 @@ fn worker_already_reaped(proc: &mut WorkerProcess) -> bool {
 }
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
@@ -504,48 +505,6 @@ pub(super) fn spawn_worker_monitor(
     done_rx
 }
 
-/// Build the Command for spawning a Python worker process, wiring PYTHONPATH
-/// to the bundled lite_server module.
-///
-/// kill_on_drop(true) is the orphan safety net for paths that bypass graceful
-/// shutdown (panic, runtime drop): the child is killed when the Child handle
-/// is dropped instead of outliving the server and stealing the re-bound
-/// ZMQ socket.
-pub(super) fn new_worker_command(python_module_dir: &str) -> Command {
-    let mut cmd = Command::new(crate::python::resolve_python_interpreter());
-    if !python_module_dir.is_empty() {
-        let current_pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
-        let new_pythonpath = if current_pythonpath.is_empty() {
-            python_module_dir.to_string()
-        } else {
-            #[cfg(windows)]
-            {
-                format!("{};{}", current_pythonpath, python_module_dir)
-            }
-            #[cfg(not(windows))]
-            {
-                format!("{}:{}", current_pythonpath, python_module_dir)
-            }
-        };
-        cmd.env("PYTHONPATH", new_pythonpath);
-    }
-    #[cfg(unix)]
-    {
-        // Detach this worker from the terminal's process group so Ctrl+C (SIGINT)
-        // only reaches the server — not the workers. Without this the workers
-        // catch KeyboardInterrupt and start their own teardown, racing with the
-        // server's graceful shutdown and producing spurious errors:
-        //   • "exited unexpectedly" (worker already killed by signal)
-        //   • "ZMQ raw send error" (socket closed before the server's stop msg).
-        // SIGKILL (kill_on_drop) works across process groups, so orphan protection
-        // is intact. tokio::process::Command exposes process_group() directly (no
-        // need for std::os::unix::process::CommandExt).
-        cmd.process_group(0);
-    }
-    cmd.kill_on_drop(true);
-    cmd
-}
-
 /// Build a platform-appropriate ZMQ endpoint for a worker.
 /// - Unix: IPC socket in the system temp directory
 /// - Windows: TCP on localhost (IPC not supported)
@@ -775,8 +734,6 @@ impl WorkerManager {
         };
 
         let model_dir = crate::validation::resolve_model_dir(&self.repo_path, model_name, version)?;
-        let model_py = model_dir.join("model.py");
-        let config_yaml = model_dir.join("config.yaml");
 
         // Terminate the old (possibly hung) worker BEFORE respawning: signal
         // its monitor to kill it, then await the reap so no orphaned process
@@ -903,42 +860,26 @@ impl WorkerManager {
         // Resolved and bounds-checked at the top of this function.
         let device = format!("{}:{}", accelerator, device_index);
 
-        let mut cmd = new_worker_command(&Self::find_python_module_path().unwrap_or_default());
-        // Parity with the load-time spawn: the worker's CWD is its model
-        // dir — a model reading relative-path weights/configs must see the
-        // same layout after a respawn (found via leak-gap-audit-0821's B7
-        // test: the replacement silently ran with the server's CWD).
-        cmd.current_dir(&model_dir);
+        // The factory is the single source of truth for argv/CWD/env, so a
+        // respawn cannot drift from the load-time spawn (B7: a replacement
+        // silently ran with the server's CWD before they were unified).
+        let python_module_dir = Self::find_python_module_path();
+        let spec = python_launch_spec(&PythonWorkerParams {
+            model_name,
+            version,
+            model_dir: &model_dir,
+            device: &device,
+            worker_id: worker_id as usize,
+            endpoint: &endpoint,
+            log_level: &self.log_level,
+            continuous_batching: model_config.continuous_batching,
+            server_http: self.server_http.as_deref(),
+            startup_timeout: model_config.startup_timeout,
+            python_module_dir: python_module_dir.as_deref(),
+        });
 
-        let mut child = cmd
-            .arg("-m")
-            .arg("lite_server.worker.inference")
-            .arg("--model-name")
-            .arg(model_name)
-            .arg("--version")
-            .arg(version)
-            .arg("--model-py")
-            .arg(&model_py)
-            .arg("--config")
-            .arg(&config_yaml)
-            .arg("--device")
-            .arg(&device)
-            .arg("--worker-id")
-            .arg(worker_id.to_string())
-            .arg("--endpoint")
-            .arg(&endpoint)
-            .arg("--log-level")
-            .arg(&self.log_level);
-
-        if model_config.continuous_batching {
-            child = child.arg("--continuous-batching");
-        }
-
-        if let Some(ref server_http) = self.server_http {
-            child = child.arg("--server-http").arg(server_http);
-        }
-
-        let mut child = child
+        let mut child = spec
+            .to_command()
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -968,17 +909,14 @@ impl WorkerManager {
         // Wait for "ready" signal
         let mut reader = BufReader::new(stdout);
         let mut ready_line = String::new();
-        let n = timeout(
-            Duration::from_secs_f32(model_config.startup_timeout),
-            reader.read_line(&mut ready_line),
-        )
-        .await
-        .map_err(|_| AppError::InferenceTimeout("worker startup timeout".to_string()))
-        .and_then(|r| r.map_err(AppError::Io))
-        .inspect_err(|_| {
-            let status = self.derive_spawn_failure_status(model_name, version, worker_id);
-            self.set_version_status(model_name, version, status);
-        })?;
+        let n = timeout(spec.startup_timeout, reader.read_line(&mut ready_line))
+            .await
+            .map_err(|_| AppError::InferenceTimeout("worker startup timeout".to_string()))
+            .and_then(|r| r.map_err(AppError::Io))
+            .inspect_err(|_| {
+                let status = self.derive_spawn_failure_status(model_name, version, worker_id);
+                self.set_version_status(model_name, version, status);
+            })?;
         if n == 0 {
             let status = self.derive_spawn_failure_status(model_name, version, worker_id);
             self.set_version_status(model_name, version, status);
@@ -1346,7 +1284,23 @@ impl WorkerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::launch::WorkerLaunchSpec;
+    use std::ffi::OsString;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::process::Command;
+
+    /// Command built through the launch spec, so the process-group and
+    /// kill_on_drop guards below exercise the production `to_command`.
+    fn test_command(script: &str) -> Command {
+        WorkerLaunchSpec {
+            program: OsString::from(crate::python::resolve_python_interpreter()),
+            args: vec![OsString::from("-c"), OsString::from(script)],
+            env: Vec::new(),
+            cwd: None,
+            startup_timeout: Duration::from_secs(1),
+        }
+        .to_command()
+    }
 
     // ===== H2 guard tests (stale-stop replay) =====
 
@@ -3300,9 +3254,7 @@ class TestAPI(LitAPI):
     #[cfg(unix)]
     #[tokio::test]
     async fn test_worker_command_kills_child_on_drop() {
-        let child = new_worker_command("")
-            .arg("-c")
-            .arg("import time; time.sleep(60)")
+        let child = test_command("import time; time.sleep(60)")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -3336,9 +3288,7 @@ class TestAPI(LitAPI):
     #[cfg(unix)]
     #[tokio::test]
     async fn test_worker_command_uses_own_process_group() {
-        let child = new_worker_command("")
-            .arg("-c")
-            .arg("import time; time.sleep(10)")
+        let child = test_command("import time; time.sleep(10)")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
