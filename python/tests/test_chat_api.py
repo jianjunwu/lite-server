@@ -131,6 +131,42 @@ def test_response_and_chunk_serialize_the_openai_shape():
     assert chunk.to_wire()["object"] == "chat.completion.chunk"
     assert chunk.to_wire()["choices"][0]["delta"] == {"content": "ok"}
 
+    tool_calls = [{
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{}"},
+    }]
+    tool_response = ChatResponse(
+        id="chatcmpl-2",
+        created=8,
+        model="echo",
+        choices=[ChatChoice(
+            index=0,
+            message=ChatMessage(
+                role="assistant", content=None, tool_calls=tool_calls
+            ),
+            finish_reason="tool_calls",
+        )],
+    )
+    assert (
+        tool_response.to_wire()["choices"][0]["message"]["tool_calls"]
+        == tool_calls
+    )
+
+    tool_chunk = ChatChunk(
+        id="chatcmpl-2",
+        created=8,
+        model="echo",
+        choices=[ChatChunkChoice(
+            index=0,
+            delta=ChatDelta(tool_calls=[{"index": 0, "function": {"arguments": "{}"}}]),
+        )],
+    )
+    assert (
+        tool_chunk.to_wire()["choices"][0]["delta"]["tool_calls"]
+        == [{"index": 0, "function": {"arguments": "{}"}}]
+    )
+
 
 def test_chat_stubs_raise():
     api = ChatAPI()

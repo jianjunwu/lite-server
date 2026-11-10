@@ -247,6 +247,17 @@ fn validate_request(object: &Map<String, Value>) -> Result<(), CanonicalError> {
     }
     if let Some(choice) = object.get("tool_choice") {
         validate_tool_choice(choice)?;
+        let model_may_call = !choice.is_null() && choice.as_str() != Some("none");
+        let has_tools = object
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty());
+        if model_may_call && !has_tools {
+            return Err(invalid_param(
+                Some("tool_choice"),
+                "tool_choice requires at least one tool".into(),
+            ));
+        }
     }
     if let Some(parallel) = object.get("parallel_tool_calls") {
         if !parallel.is_boolean() {
@@ -713,6 +724,11 @@ mod tests {
         let mut body = valid_body();
         body["tool_choice"] = json!({"type": "function", "function": {}});
         assert_invalid(body, "tool_choice.function.name", "name is required");
+
+        // A choice that lets the model call a function requires tools.
+        let mut body = valid_body();
+        body["tool_choice"] = json!("auto");
+        assert_invalid(body, "tool_choice", "at least one tool");
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub enum RequestCapability {
     OpenAiProtocol,
     OpenAiChat,
     OpenAiStream,
+    OpenAiTools,
+    OpenAiStructuredOutputs,
+    OpenAiLogprobs,
 }
 
 impl RequestCapability {
@@ -41,6 +44,9 @@ impl RequestCapability {
             Self::OpenAiProtocol => set.protocols.openai = true,
             Self::OpenAiChat => set.openai.chat = true,
             Self::OpenAiStream => set.openai.stream = true,
+            Self::OpenAiTools => set.openai.tools = true,
+            Self::OpenAiStructuredOutputs => set.openai.structured_outputs = true,
+            Self::OpenAiLogprobs => set.openai.logprobs = true,
         }
         set
     }
@@ -58,6 +64,9 @@ impl RequestCapability {
             Self::OpenAiProtocol => "the OpenAI protocol",
             Self::OpenAiChat => "OpenAI chat completions",
             Self::OpenAiStream => "OpenAI streaming chat",
+            Self::OpenAiTools => "OpenAI tool calling",
+            Self::OpenAiStructuredOutputs => "OpenAI structured outputs",
+            Self::OpenAiLogprobs => "OpenAI logprobs",
         }
     }
 }
@@ -81,6 +90,50 @@ pub fn ensure_capability(
         version,
         required.label()
     )))
+}
+
+/// Capabilities one typed chat request actually exercises.
+///
+/// The surface itself (`openai.chat`) plus every requested sub-feature; a
+/// backend that declares chat without tools must reject a tools request with
+/// an explicit `501` rather than ignoring the tools.
+pub fn chat_request_requirements(
+    request: &crate::application::ir::ChatRequest,
+) -> Vec<RequestCapability> {
+    let mut required = vec![RequestCapability::OpenAiChat];
+    if request.stream {
+        required.push(RequestCapability::OpenAiStream);
+    }
+    let has_tools = request
+        .extra
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    let tool_choice = request
+        .extra
+        .get("tool_choice")
+        .filter(|choice| choice.as_str() != Some("none"));
+    if has_tools || tool_choice.is_some_and(|choice| !choice.is_null()) {
+        required.push(RequestCapability::OpenAiTools);
+    }
+    let structured = request
+        .extra
+        .get("response_format")
+        .and_then(|format| format.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind == "json_object" || kind == "json_schema");
+    if structured {
+        required.push(RequestCapability::OpenAiStructuredOutputs);
+    }
+    if request
+        .extra
+        .get("logprobs")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        required.push(RequestCapability::OpenAiLogprobs);
+    }
+    required
 }
 
 /// Load-time matrix: reject model configurations the advertised backend
@@ -186,6 +239,41 @@ mod tests {
         let requirement = RequestCapability::OpenAiStream.requirement();
         assert!(requirement.openai.stream);
         assert!(!requirement.openai.chat);
+    }
+
+    #[test]
+    fn chat_requirements_track_the_requested_sub_features() {
+        let mut request = crate::application::ir::ChatRequest {
+            stream: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            chat_request_requirements(&request),
+            vec![
+                RequestCapability::OpenAiChat,
+                RequestCapability::OpenAiStream
+            ]
+        );
+
+        request.extra.insert(
+            "tools".to_string(),
+            serde_json::json!([{"type": "function"}]),
+        );
+        request.extra.insert(
+            "response_format".to_string(),
+            serde_json::json!({"type": "json_schema"}),
+        );
+        request
+            .extra
+            .insert("logprobs".to_string(), serde_json::json!(true));
+        let requirements = chat_request_requirements(&request);
+        for required in [
+            RequestCapability::OpenAiTools,
+            RequestCapability::OpenAiStructuredOutputs,
+            RequestCapability::OpenAiLogprobs,
+        ] {
+            assert!(requirements.contains(&required), "{required:?} missing");
+        }
     }
 
     #[test]

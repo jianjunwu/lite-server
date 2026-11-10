@@ -254,14 +254,15 @@ fn first_class_chat_request(
     if !capabilities.openai.chat {
         return Ok(None);
     }
-    use crate::application::capability_gate::{ensure_capability, RequestCapability};
-    for required in [
+    use crate::application::capability_gate::{
+        chat_request_requirements, ensure_capability, RequestCapability,
+    };
+    ensure_capability(
+        model_name,
+        resolved_version,
+        &capabilities,
         RequestCapability::OpenAiProtocol,
-        RequestCapability::OpenAiChat,
-        RequestCapability::OpenAiStream,
-    ] {
-        ensure_capability(model_name, resolved_version, &capabilities, required)?;
-    }
+    )?;
     let bytes = super::openai_compact::json_body_bytes(body)?;
     let request = crate::protocol::openai_codec::parse_chat_request(bytes)
         .map_err(super::openai_compact::validation_app_error)?;
@@ -269,6 +270,9 @@ fn first_class_chat_request(
         return Err(AppError::InvalidRequestBody(
             "stream must be true on the streaming endpoint".to_string(),
         ));
+    }
+    for required in chat_request_requirements(&request) {
+        ensure_capability(model_name, resolved_version, &capabilities, required)?;
     }
     Ok(Some(request))
 }

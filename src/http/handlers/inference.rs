@@ -454,8 +454,10 @@ async fn do_infer(
                 super::protocol_capability(protocol),
                 crate::application::capability_gate::RequestCapability::Unary,
             ];
-            if chat_request.is_some() {
-                required.push(crate::application::capability_gate::RequestCapability::OpenAiChat);
+            if let Some(request) = &chat_request {
+                required.extend(
+                    crate::application::capability_gate::chat_request_requirements(request),
+                );
             }
             for required in required {
                 if let Err(e) = crate::application::capability_gate::ensure_capability(
