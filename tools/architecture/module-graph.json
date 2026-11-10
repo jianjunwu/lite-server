@@ -259,6 +259,10 @@
     ],
     [
       "grpc",
+      "protocol"
+    ],
+    [
+      "grpc",
       "rate_limit"
     ],
     [

@@ -4,6 +4,9 @@
 //! DAG-executor dispatch for ensemble models.
 
 use super::worker_request_meta;
+use crate::application::ir::{
+    ClientProtocol, EnvelopeMeta, InferOutput, OutputBody, OutputPayload, ProtocolHeaders,
+};
 use crate::error::AppError;
 use crate::grpc::auth::{enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc};
 use crate::grpc::canary::canary_pin;
@@ -411,13 +414,44 @@ impl GrpcService {
                         // the ensemble egress (previously this was injected as
                         // response metadata instead, so the two paths carried
                         // the same data in different places).
-                        let response = Response::new(pb::InferResponse {
-                            data: single.data,
-                            status: grpc_status,
-                            metrics: resp.metrics,
-                            headers: response_headers_for_grpc(&single.headers),
-                            status_code: single.status_code,
-                        });
+                        // The success payload is rendered through the native
+                        // codec and the gRPC adapter; the envelope-only
+                        // status/metrics facts pass through unchanged.
+                        let status_code = single.status_code;
+                        let output = InferOutput {
+                            meta: EnvelopeMeta {
+                                protocol: ClientProtocol::Native,
+                                path: "/predict".to_string(),
+                                ..EnvelopeMeta::default()
+                            },
+                            status: u16::try_from(status_code)
+                                .ok()
+                                .filter(|status| axum::http::StatusCode::from_u16(*status).is_ok())
+                                .unwrap_or(200),
+                            headers: ProtocolHeaders::new(
+                                single
+                                    .headers
+                                    .iter()
+                                    .map(|(name, value)| (name.clone(), value.clone())),
+                            ),
+                            media_type: None,
+                            payload: OutputPayload::Native(OutputBody::Bytes {
+                                bytes: single.data,
+                                content_type: None,
+                            }),
+                        };
+                        let codec = self
+                            .app_state
+                            .protocols
+                            .get(ClientProtocol::Native)
+                            .unwrap_or(&crate::protocol::native::NATIVE_CODEC);
+                        let response =
+                            Response::new(crate::grpc::protocol_adapter::infer_response(
+                                codec.encode(output),
+                                grpc_status,
+                                resp.metrics,
+                                status_code,
+                            ));
 
                         // Fire InferenceResponse callback
                         crate::callback::fire_inference_response(

@@ -3,6 +3,7 @@
 //! (overall/idle) deadline bound when the client specifies one.
 
 use super::worker_request_meta;
+use crate::application::ir::{ClientProtocol, ProtocolCodec};
 use crate::grpc::auth::{enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc};
 use crate::grpc::canary::canary_pin;
 use crate::grpc::error::{
@@ -366,11 +367,19 @@ impl GrpcService {
         let panic_stream_id = stream_id.clone();
         let panic_cancel_client = cancel_client.clone();
         let panic_start = start;
+        // gRPC carries the native protocol; `self` is not captured by the
+        // spawn, so the registry is cloned here.
+        let grpc_protocol = ClientProtocol::Native;
+        let grpc_registry = self.app_state.protocols.clone();
         tokio::spawn(async move {
             crate::streaming::catch_forward_panic("grpc", async move {
             // G1/G3: per-slot in-flight stream count, held for the stream's
             // lifetime; dropped when this forward task ends (any exit).
             let _inflight_guard = inflight_guard;
+            let grpc_codec: &dyn ProtocolCodec = match grpc_registry.get(grpc_protocol) {
+                Some(codec) => codec,
+                None => &crate::protocol::native::NATIVE_CODEC,
+            };
             // P10 (D40): held for the forward task's lifetime — released on
             // drop (terminal frame / idle / disconnect; D18 teardown path).
             let _ensemble_permit = ensemble_permit;
@@ -456,8 +465,18 @@ impl GrpcService {
                             last_chunk_time = std::time::Instant::now();
                             crate::metrics::prometheus::record_stream_chunk(&metrics_model, &metrics_version, "grpc");
                         }
-                        let grpc_chunk = pb::StreamChunk {
-                            data: c.data.clone(),
+                        let grpc_chunk = match crate::grpc::protocol_adapter::stream_chunk(
+                            grpc_codec.stream_frames().chunk(c.data.clone()),
+                        ) {
+                            Some(chunk) => chunk,
+                            // Chunk frames are mandatory for a registered
+                            // codec; a missing one is a framing contract
+                            // break and ends the stream as an error.
+                            None => {
+                                reason = crate::metrics::prometheus::StreamCloseReason::Protocol;
+                                stream_family = "5xx";
+                                break;
+                            }
                         };
                         // L1 (resource-leak-plan): deadline + idle-bounded
                         // send — a stopped reader must not pin the stream

@@ -4,6 +4,7 @@
 //! covers the whole handler (model/version known only after BidiOpen).
 
 use super::worker_request_meta;
+use crate::application::ir::{ClientProtocol, ProtocolCodec};
 use crate::grpc::auth::{enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc};
 use crate::grpc::canary::{canary_pin, resolve_bidi_version};
 use crate::grpc::error::{
@@ -586,11 +587,19 @@ impl GrpcService {
         > = std::sync::Arc::new(tokio::sync::Mutex::new(None));
         let incoming_slot_body = incoming_slot.clone();
         let incoming_slot_panic = incoming_slot.clone();
+        // gRPC carries the native protocol; `self` is not captured by the
+        // spawn, so the registry is cloned here.
+        let bidi_protocol = ClientProtocol::Native;
+        let bidi_registry = self.app_state.protocols.clone();
         tokio::spawn(async move {
             crate::streaming::catch_forward_panic("grpc_bidi", async move {
             // G1/G3: per-slot in-flight stream count, held for the session's
             // lifetime; dropped when this forward task ends (any exit).
             let _inflight_guard = inflight_guard;
+            let bidi_codec: &dyn ProtocolCodec = match bidi_registry.get(bidi_protocol) {
+                Some(codec) => codec,
+                None => &crate::protocol::native::NATIVE_CODEC,
+            };
             // P10 (D40): held for the forward task's lifetime — released on
             // drop (terminal frame / idle / disconnect; D18 teardown path).
             let _ensemble_permit = ensemble_permit;
@@ -740,11 +749,16 @@ impl GrpcService {
                             last_chunk_time = std::time::Instant::now();
                             crate::metrics::prometheus::record_stream_chunk(&metrics_model, &metrics_version, "grpc");
                         }
-                        let bidi_chunk = pb::BidiChunk {
-                            stream_id: stream_id.clone(),
-                            payload: Some(pb::bidi_chunk::Payload::Data(pb::BidiData {
-                                data: c.data.clone(),
-                            })),
+                        let bidi_chunk = match crate::grpc::protocol_adapter::bidi_chunk(
+                            &stream_id,
+                            bidi_codec.stream_frames().chunk(c.data.clone()),
+                        ) {
+                            Some(chunk) => chunk,
+                            None => {
+                                reason = crate::metrics::prometheus::StreamCloseReason::Protocol;
+                                stream_family = "5xx";
+                                break;
+                            }
                         };
                         // L1 (resource-leak-plan): deadline + idle-bounded
                         // send — a stopped reader must not pin the stream
@@ -796,17 +810,24 @@ impl GrpcService {
                         break;
                     }
                     Some(pb::stream_response::Payload::Done(done)) => {
-                        reason = crate::metrics::prometheus::StreamCloseReason::Done;
                         // Task A: record worker-reported metrics (HTTP parity).
                         crate::metrics::prometheus::record_worker_metrics(
                             &metrics_model,
                             &metrics_version,
                             done.metrics.as_ref(),
                         );
-                        let bidi_chunk = pb::BidiChunk {
-                            stream_id: stream_id.clone(),
-                            payload: Some(pb::bidi_chunk::Payload::Close(pb::BidiClose {})),
+                        let bidi_chunk = match crate::grpc::protocol_adapter::bidi_chunk(
+                            &stream_id,
+                            bidi_codec.stream_frames().end(),
+                        ) {
+                            Some(chunk) => chunk,
+                            None => {
+                                reason = crate::metrics::prometheus::StreamCloseReason::Protocol;
+                                stream_family = "5xx";
+                                break;
+                            }
                         };
+                        reason = crate::metrics::prometheus::StreamCloseReason::Done;
                         // L1: bounded terminal send — see TERMINAL_SEND_TIMEOUT.
                         let _ = tokio::time::timeout(
                             streaming::TERMINAL_SEND_TIMEOUT,

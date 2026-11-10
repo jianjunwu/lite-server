@@ -26,6 +26,7 @@ mod canary;
 mod error;
 mod metadata;
 mod payload;
+mod protocol_adapter;
 mod reflection;
 mod rpc;
 
