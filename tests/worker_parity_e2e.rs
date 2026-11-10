@@ -7,6 +7,7 @@
 
 #![cfg(unix)]
 
+use lite_server::proto::liteserver::{lite_server_client::LiteServerClient, BatchInferRequest};
 use serde_json::{json, Value};
 use serial_test::serial;
 use std::path::PathBuf;
@@ -33,6 +34,11 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
     }
 
     def predict(self, x, ctx=None):
+        if isinstance(x, list):
+            return [
+                {"output": item["input"] * 2, "batch_size": len(x)}
+                for item in x
+            ]
         if x.get("reject"):
             raise HTTPException(400, "rejected", error_type="invalid_request_error")
         output = {"output": x["input"] * 2}
@@ -44,6 +50,12 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
     @route.get("/echo/status")
     def status(self, ctx):
         return {"status": "ok"}
+
+    def batch(self, inputs):
+        return inputs
+
+    def unbatch(self, outputs):
+        return outputs
 
     async def stream_predict(self, x, ctx=None):
         for index in range(3):
@@ -309,15 +321,17 @@ async fn wait_ready(base: &str, model: &str) {
     panic!("model {model} did not become ready");
 }
 
-async fn boot() -> (Server, String) {
+async fn boot() -> (Server, String, u16) {
     let port = next_port();
+    let grpc_port = next_port();
     let repo = unique_repo();
     let mut command = Command::new(core_binary());
     command
         .arg("serve")
         .args(["--port", &port.to_string()])
+        .args(["--grpc-port", &grpc_port.to_string()])
         .args(["--model-repo", &repo.to_string_lossy()])
-        .args(["--no-metrics", "--no-grpc", "--log-level", "warn"])
+        .args(["--no-metrics", "--log-level", "warn"])
         .current_dir(project_root())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -360,7 +374,41 @@ async fn boot() -> (Server, String) {
         );
         wait_ready(&base, model).await;
     }
-    (Server(Some(child)), base)
+    (Server(Some(child)), base, grpc_port)
+}
+
+async fn grpc_batch(port: u16, model: &str) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match LiteServerClient::connect(format!("http://127.0.0.1:{port}")).await {
+            Ok(client) => break client,
+            Err(error) if tokio::time::Instant::now() < deadline => {
+                let _ = error;
+                sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("connect gRPC: {error}"),
+        }
+    };
+    let request = tonic::Request::new(BatchInferRequest {
+        model_name: model.to_string(),
+        version: "1".to_string(),
+        items: vec![
+            bytes::Bytes::from_static(br#"{"input":1}"#),
+            bytes::Bytes::from_static(br#"{"input":2}"#),
+            bytes::Bytes::from_static(br#"{"input":3}"#),
+        ],
+        headers: Default::default(),
+    });
+    let response = client
+        .batch_infer(request)
+        .await
+        .expect("batch infer")
+        .into_inner();
+    response
+        .items
+        .into_iter()
+        .map(|item| serde_json::from_slice(&item.data).expect("batch item JSON"))
+        .collect()
 }
 
 /// Strip server-owned, runtime-specific fields before comparison.
@@ -420,7 +468,7 @@ async fn stream(client: &reqwest::Client, base: &str, path: &str, body: Value) -
 #[tokio::test]
 #[serial]
 async fn python_and_rust_workers_produce_the_same_openai_wire() {
-    let (server, base) = boot().await;
+    let (server, base, grpc_port) = boot().await;
     let client = reqwest::Client::new();
 
     // Native unary: both runtimes double the input.
@@ -741,6 +789,13 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     assert_eq!(python, rust, "continuous-batching wire diverged");
     assert_eq!(python["count"], 3);
     assert_eq!(python["text"], "tok tok tok");
+
+    // gRPC batch: one request, per-item typed results.
+    let python = grpc_batch(grpc_port, "py_echo").await;
+    let rust = grpc_batch(grpc_port, "rust_echo").await;
+    assert_eq!(python, rust, "gRPC batch wire diverged");
+    assert_eq!(python[0]["output"], 2);
+    assert_eq!(python[2]["output"], 6);
 
     drop(server);
 }
