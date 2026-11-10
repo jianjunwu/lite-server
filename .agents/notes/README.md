@@ -186,6 +186,20 @@ description rather than fabricating history.
 Markdown headings inside fenced code blocks are ignored by the gate, so examples
 may show the skeletons above.
 
+### Relative links
+
+Active notes are checked for relative Markdown links. Inline links
+`[text](target)` and reference definitions `[id]: target` must resolve on disk,
+relative to the note's directory. Fragments (`#...`) and queries (`?...`) are
+stripped before the check, and percent-escapes are decoded.
+
+The gate ignores images, absolute URLs, `mailto:`/other schemes, root-relative
+(`/...`) and protocol-relative (`//...`) targets, and anything inside fenced
+code blocks or inline code spans. Archived notes are not checked, so frozen
+history is never rewritten; active notes may link into `archived/`.
+
+A broken link fails with `link: <note>:<line> — broken relative link: <target>`.
+
 ## Moving between lifecycles
 
 Moving a file means updating its `Status:` line and satisfying the destination
@@ -275,6 +289,6 @@ rg -l 'symbol-or-topic' .agents/notes
 ## CI
 
 The `agent-notes` job in `.github/workflows/checks.yml` runs
-`python tools/verify_agent_notes.py`. It checks structure and archive seals, not
-prose quality. The verifier's own tests live in
+`python tools/verify_agent_notes.py`. It checks structure, relative links, and
+archive seals, not prose quality. The verifier's own tests live in
 `python/tests/test_agent_notes.py` and run with the normal pytest suite.
