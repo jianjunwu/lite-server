@@ -223,5 +223,5 @@ python = "ctx.meta sequence_id / traceparent"
 rust = "RequestMeta sequence_id / traceparent"
 flag = "NONE"
 fixtures = ["unary_json"]
-levels = ["C0", "C1", "C3"]
+levels = ["C0", "C1", "C3", "C4"]
 exceptions = []

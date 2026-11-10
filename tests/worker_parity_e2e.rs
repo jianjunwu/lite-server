@@ -26,10 +26,14 @@ from lite_server.chat import (
 
 
 class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
-    def predict(self, x):
+    def predict(self, x, ctx=None):
         if x.get("reject"):
             raise HTTPException(400, "rejected", error_type="invalid_request_error")
-        return {"output": x["input"] * 2}
+        output = {"output": x["input"] * 2}
+        if x.get("include_meta"):
+            output["sequence_id"] = ctx.meta.headers.get("x-sequence-id")
+            output["header"] = ctx.meta.headers.get("x-parity-meta")
+        return output
 
     @route.get("/echo/status")
     def status(self, ctx):
@@ -322,6 +326,35 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     .await;
     assert_eq!(python, rust, "native unary wire diverged");
     assert_eq!(python["output"], 42);
+
+    // Sequence affinity and trace propagation reach both runtimes.
+    let python: Value = client
+        .post(format!("{base}/v2/models/py_echo/infer"))
+        .header("x-sequence-id", "seq-42")
+        .header("x-parity-meta", "shared")
+        .json(&json!({"input": 1, "include_meta": true}))
+        .send()
+        .await
+        .expect("python meta request")
+        .json()
+        .await
+        .expect("python meta JSON");
+    let rust: Value = client
+        .post(format!("{base}/v2/models/rust_echo/infer"))
+        .header("x-sequence-id", "seq-42")
+        .header("x-parity-meta", "shared")
+        .json(&json!({"input": 1, "include_meta": true}))
+        .send()
+        .await
+        .expect("rust meta request")
+        .json()
+        .await
+        .expect("rust meta JSON");
+    assert_eq!(python["sequence_id"], "seq-42");
+    assert_eq!(rust["sequence_id"], "seq-42");
+    assert_eq!(python["header"], "shared");
+    assert_eq!(rust["header"], "shared");
+    assert_eq!(python, rust, "sequence/meta wire diverged");
 
     // Native stream: ordered chunks.
     let python = stream(

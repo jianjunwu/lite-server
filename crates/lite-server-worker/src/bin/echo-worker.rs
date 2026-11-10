@@ -74,7 +74,7 @@ impl Backend for Echo {
     async fn predict(
         &self,
         input: Self::Input,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<Self::Output, BackendError> {
         if input.get("panic").and_then(Value::as_bool).unwrap_or(false) {
             // Deliberate failure-isolation probe: the runtime must contain
@@ -100,6 +100,22 @@ impl Backend for Echo {
         {
             if let Some(object) = output.as_object_mut() {
                 object.insert("generation".to_string(), json!(self.generation));
+            }
+        }
+        if input
+            .get("include_meta")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Some(object) = output.as_object_mut() {
+                object.insert(
+                    "sequence_id".to_string(),
+                    json!(ctx.meta.sequence_id.clone()),
+                );
+                object.insert(
+                    "header".to_string(),
+                    json!(ctx.meta.headers.get("x-parity-meta")),
+                );
             }
         }
         Ok(output)
