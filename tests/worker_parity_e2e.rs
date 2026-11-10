@@ -26,6 +26,12 @@ from lite_server.chat import (
 
 
 class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
+    CHAT_CAPABILITIES = {
+        "tools": True,
+        "structured_outputs": True,
+        "logprobs": True,
+    }
+
     def predict(self, x, ctx=None):
         if x.get("reject"):
             raise HTTPException(400, "rejected", error_type="invalid_request_error")
@@ -50,23 +56,75 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
 
     async def chat(self, request, ctx=None):
         text = request.messages[-1].content
+        tool_calls = None
+        logprobs = None
+        if request.extra.get("logprobs"):
+            logprobs = {"content": [{"token": "hi", "logprob": -0.1}]}
+        if request.extra.get("tools"):
+            content = None
+            finish = "tool_calls"
+            tool_calls = [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": '{"q":"hi"}'},
+            }]
+        elif (request.extra.get("response_format") or {}).get("type") == "json_object":
+            content = '{"answer":"hi"}'
+            finish = "stop"
+        else:
+            content = f"echo:{text}"
+            finish = "stop"
         return ChatResponse(
             id="", created=0, model="",
             choices=[ChatChoice(
                 index=0,
-                message=ChatMessage(role="assistant", content=f"echo:{text}"),
-                finish_reason="stop",
+                message=ChatMessage(
+                    role="assistant", content=content, tool_calls=tool_calls
+                ),
+                finish_reason=finish,
+                logprobs=logprobs,
             )],
             usage=ChatUsage.of(1, 1),
         )
 
     async def chat_stream(self, request, ctx=None):
-        yield ChatChunk(id="", created=0, model="", choices=[
-            ChatChunkChoice(index=0, delta=ChatDelta(content="a"))])
-        yield ChatChunk(id="", created=0, model="", choices=[
-            ChatChunkChoice(index=0, delta=ChatDelta(content="b"),
-                            finish_reason="stop")],
-            usage=ChatUsage.of(1, 2))
+        logprobs = None
+        if request.extra.get("logprobs"):
+            logprobs = {"content": [{"token": "hi", "logprob": -0.1}]}
+        if request.extra.get("tools"):
+            yield ChatChunk(id="", created=0, model="", choices=[ChatChunkChoice(
+                index=0,
+                delta=ChatDelta(tool_calls=[{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": ""},
+                }]),
+                logprobs=logprobs,
+            )])
+            yield ChatChunk(id="", created=0, model="", choices=[ChatChunkChoice(
+                index=0,
+                delta=ChatDelta(tool_calls=[{
+                    "index": 0,
+                    "function": {"arguments": '{"q":"hi"}'},
+                }]),
+                finish_reason="tool_calls",
+                logprobs=logprobs,
+            )], usage=ChatUsage.of(1, 2))
+            return
+        structured = (
+            (request.extra.get("response_format") or {}).get("type")
+            == "json_object"
+        )
+        for index, content in enumerate(
+            ['{"answer":"hi"}', ""] if structured else ["a", "b"]
+        ):
+            yield ChatChunk(id="", created=0, model="", choices=[ChatChunkChoice(
+                index=0,
+                delta=ChatDelta(content=content),
+                finish_reason="stop" if index == 1 else None,
+                logprobs=logprobs,
+            )], usage=ChatUsage.of(1, 2) if index == 1 else None)
 
     async def completion(self, request, ctx=None):
         return CompletionResponse(
@@ -413,6 +471,60 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     );
     assert_eq!(python, rust, "unary chat wire diverged");
     assert_eq!(python["choices"][0]["message"]["content"], "echo:hi");
+
+    // Tool calls, structured outputs, and logprobs pass through identically.
+    for extra in [
+        json!({"tools": [{"type": "function", "function": {"name": "lookup"}}]}),
+        json!({"response_format": {"type": "json_object"}}),
+        json!({"logprobs": true}),
+    ] {
+        let mut python_body = json!({
+            "model": "py_echo",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let mut rust_body = json!({
+            "model": "rust_echo",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            python_body[key] = value.clone();
+            rust_body[key] = value.clone();
+        }
+        let python = normalize(unary(&client, &base, "/v1/chat/completions", python_body).await);
+        let rust = normalize(unary(&client, &base, "/v1/chat/completions", rust_body).await);
+        assert_eq!(python, rust, "chat extra {extra} diverged");
+    }
+
+    // Streamed tool-call deltas.
+    let python = stream(
+        &client,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": "py_echo", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        }),
+    )
+    .await
+    .into_iter()
+    .map(normalize)
+    .collect::<Vec<_>>();
+    let rust = stream(
+        &client,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": "rust_echo", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        }),
+    )
+    .await
+    .into_iter()
+    .map(normalize)
+    .collect::<Vec<_>>();
+    assert_eq!(python, rust, "tool-call stream diverged");
 
     // Streamed chat, including the usage-only chunk.
     let python = stream(

@@ -160,7 +160,7 @@ python = "ChatAPI tool_call parsing"
 rust = "ChatBackend tool_call parsing"
 flag = "OPENAI.TOOLS"
 fixtures = ["chat_completion"]
-levels = ["C0", "C1", "C3"]
+levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
 
 [[capability]]
@@ -169,7 +169,7 @@ python = "ChatAPI response_format enforcement"
 rust = "ChatBackend response_format enforcement"
 flag = "OPENAI.STRUCTURED_OUTPUTS"
 fixtures = ["chat_completion"]
-levels = ["C0", "C1", "C3"]
+levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
 
 [[capability]]
@@ -178,7 +178,7 @@ python = "ChatAPI logprobs pass-through"
 rust = "ChatBackend logprobs pass-through"
 flag = "OPENAI.LOGPROBS"
 fixtures = ["chat_completion"]
-levels = ["C0", "C1", "C3"]
+levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
 
 [[capability]]

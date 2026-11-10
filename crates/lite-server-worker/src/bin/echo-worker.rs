@@ -376,6 +376,43 @@ fn last_content(request: &ChatRequest) -> String {
         .to_string()
 }
 
+fn has_tools(request: &ChatRequest) -> bool {
+    request
+        .extra
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+}
+
+fn wants_logprobs(request: &ChatRequest) -> bool {
+    request
+        .extra
+        .get("logprobs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn wants_json_object(request: &ChatRequest) -> bool {
+    request
+        .extra
+        .get("response_format")
+        .and_then(|format| format.get("type"))
+        .and_then(Value::as_str)
+        == Some("json_object")
+}
+
+fn logprobs() -> Value {
+    json!({"content": [{"token": "hi", "logprob": -0.1}]})
+}
+
+fn tool_call() -> Value {
+    json!({
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{\"q\":\"hi\"}"}
+    })
+}
+
 impl ChatBackend for EchoOpenAi {
     fn capabilities(&self) -> OpenAiCapabilities {
         OpenAiCapabilities {
@@ -383,8 +420,10 @@ impl ChatBackend for EchoOpenAi {
             completions: true,
             embeddings: true,
             stream: true,
+            tools: true,
+            structured_outputs: true,
+            logprobs: true,
             usage_reporting: true,
-            ..OpenAiCapabilities::none()
         }
     }
 
@@ -393,7 +432,22 @@ impl ChatBackend for EchoOpenAi {
         request: ChatRequest,
         _ctx: &'a RequestContext,
     ) -> OpenAiFuture<'a, ChatResponse> {
-        let content = format!("echo:{}", last_content(&request));
+        let logprobs = wants_logprobs(&request).then(logprobs);
+        let (content, tool_calls, finish) = if has_tools(&request) {
+            (Value::Null, Some(vec![tool_call()]), "tool_calls")
+        } else if wants_json_object(&request) {
+            (
+                Value::String("{\"answer\":\"hi\"}".to_string()),
+                None,
+                "stop",
+            )
+        } else {
+            (
+                Value::String(format!("echo:{}", last_content(&request))),
+                None,
+                "stop",
+            )
+        };
         let response = ChatResponse {
             id: "chatcmpl-echo".to_string(),
             object: "chat.completion".to_string(),
@@ -403,14 +457,14 @@ impl ChatBackend for EchoOpenAi {
                 index: 0,
                 message: ChatMessage {
                     role: "assistant".to_string(),
-                    content: Value::String(content),
+                    content,
                     name: None,
-                    tool_calls: None,
+                    tool_calls,
                     tool_call_id: None,
                     extra: Default::default(),
                 },
-                finish_reason: Some("stop".to_string()),
-                logprobs: None,
+                finish_reason: Some(finish.to_string()),
+                logprobs,
             }],
             usage: Some(ChatUsage::new(1, 1)),
             extra: Default::default(),
@@ -420,10 +474,11 @@ impl ChatBackend for EchoOpenAi {
 
     fn chat_stream<'a>(
         &'a self,
-        _request: ChatRequest,
+        request: ChatRequest,
         _ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<ChatChunk, BackendError>> {
-        let chunk = |content: &str, finish: Option<&str>, usage: Option<ChatUsage>| {
+        let logprobs = wants_logprobs(&request).then(logprobs);
+        let chunk = |delta: ChatDelta, finish: Option<&str>, usage: Option<ChatUsage>| {
             Ok(ChatChunk {
                 id: "chatcmpl-echo".to_string(),
                 object: "chat.completion.chunk".to_string(),
@@ -431,21 +486,65 @@ impl ChatBackend for EchoOpenAi {
                 model: "echo".to_string(),
                 choices: vec![ChatChunkChoice {
                     index: 0,
-                    delta: ChatDelta {
-                        role: None,
-                        content: Some(content.to_string()),
-                        tool_calls: None,
-                    },
+                    delta,
                     finish_reason: finish.map(str::to_string),
-                    logprobs: None,
+                    logprobs: logprobs.clone(),
                 }],
                 usage,
             })
         };
-        Box::pin(futures::stream::iter(vec![
-            chunk("a", None, None),
-            chunk("b", Some("stop"), Some(ChatUsage::new(1, 2))),
-        ]))
+        let chunks = if has_tools(&request) {
+            vec![
+                chunk(
+                    ChatDelta {
+                        role: None,
+                        content: None,
+                        tool_calls: Some(vec![json!({
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": ""}
+                        })]),
+                    },
+                    None,
+                    None,
+                ),
+                chunk(
+                    ChatDelta {
+                        role: None,
+                        content: None,
+                        tool_calls: Some(vec![json!({
+                            "index": 0,
+                            "function": {"arguments": "{\"q\":\"hi\"}"}
+                        })]),
+                    },
+                    Some("tool_calls"),
+                    Some(ChatUsage::new(1, 2)),
+                ),
+            ]
+        } else {
+            let chunks = if wants_json_object(&request) {
+                vec!["{\"answer\":\"hi\"}", ""]
+            } else {
+                vec!["a", "b"]
+            };
+            chunks
+                .into_iter()
+                .enumerate()
+                .map(|(index, content)| {
+                    chunk(
+                        ChatDelta {
+                            role: None,
+                            content: Some(content.to_string()),
+                            tool_calls: None,
+                        },
+                        (index == 1).then_some("stop"),
+                        (index == 1).then(|| ChatUsage::new(1, 2)),
+                    )
+                })
+                .collect()
+        };
+        Box::pin(futures::stream::iter(chunks))
     }
 
     fn completion<'a>(

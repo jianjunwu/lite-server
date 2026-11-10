@@ -19,10 +19,10 @@ Generated from `tests/parity/worker-parity.toml` by
 | `openai_chat` | ChatAPI.chat | ChatBackend::chat | `OPENAI.CHAT` | C0, C1, C2, C3, C4 | - |
 | `openai_completions` | CompletionAPI.completion / completion_stream | ChatBackend::completion / completion_stream | `OPENAI.COMPLETIONS` | C0, C1, C2, C3, C4 | - |
 | `openai_embeddings` | EmbeddingAPI.embeddings | ChatBackend::embeddings | `OPENAI.EMBEDDINGS` | C0, C1, C2, C3, C4 | - |
-| `openai_logprobs` | ChatAPI logprobs pass-through | ChatBackend logprobs pass-through | `OPENAI.LOGPROBS` | C0, C1, C3 | - |
+| `openai_logprobs` | ChatAPI logprobs pass-through | ChatBackend logprobs pass-through | `OPENAI.LOGPROBS` | C0, C1, C3, C4 | - |
 | `openai_stream` | ChatAPI.chat_stream | ChatBackend::chat_stream | `OPENAI.STREAM` | C0, C1, C2, C3, C4 | - |
-| `openai_structured_outputs` | ChatAPI response_format enforcement | ChatBackend response_format enforcement | `OPENAI.STRUCTURED_OUTPUTS` | C0, C1, C3 | - |
-| `openai_tools` | ChatAPI tool_call parsing | ChatBackend tool_call parsing | `OPENAI.TOOLS` | C0, C1, C3 | - |
+| `openai_structured_outputs` | ChatAPI response_format enforcement | ChatBackend response_format enforcement | `OPENAI.STRUCTURED_OUTPUTS` | C0, C1, C3, C4 | - |
+| `openai_tools` | ChatAPI tool_call parsing | ChatBackend tool_call parsing | `OPENAI.TOOLS` | C0, C1, C3, C4 | - |
 | `protocol_kserve` | KServe V2 dataplane | core KServe codec | `PROTOCOLS.KSERVE` | C0, C3 | - |
 | `protocol_native` | native /v2 HTTP surface | core native codec | `PROTOCOLS.NATIVE` | C0, C3 | - |
 | `protocol_openai` | /v1 OpenAI surface | core OpenAI codec | `PROTOCOLS.OPENAI` | C0, C3 | - |
