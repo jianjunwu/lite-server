@@ -47,6 +47,7 @@ dev = [
     "h2>=4.1",
 ]
 conformance = [
+    "openai>=1.40",
     "tritonclient[http]>=2.40",
 ]
 benchmark = [

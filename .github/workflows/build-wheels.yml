@@ -152,15 +152,20 @@ jobs:
       - name: Install Python dependencies
         run: pip install -e ".[dev,benchmark,validation]"
 
-      # KServe V2 / Triton conformance through the official client. Linux only:
-      # the client's gevent wheel set is not part of the macOS dependency set.
-      - name: Install Triton conformance client (Linux)
+      # Official-client conformance (KServe/Triton + OpenAI). Linux only: the
+      # Triton client's gevent wheel set is not part of the macOS dependency
+      # set, and the OpenAI SDK path does not need a second OS matrix entry.
+      - name: Install conformance clients (Linux)
         if: runner.os == 'Linux'
-        run: pip install "tritonclient[http]>=2.40"
+        run: pip install "tritonclient[http]>=2.40" "openai>=1.40"
 
-      - name: Run KServe V2 conformance (Linux)
+      - name: Run official-client conformance (Linux)
         if: runner.os == 'Linux'
-        run: pytest python/tests/test_triton_conformance.py -q
+        run: >
+          pytest
+          python/tests/test_triton_conformance.py
+          python/tests/test_openai_conformance.py
+          -q
 
       - name: Run Python tests
         run: pytest
