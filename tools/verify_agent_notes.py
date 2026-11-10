@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Verify the Agent Note tree and the frozen archive.
 
-This gate checks structure, headers, required sections, and archive hashes. It
-does not judge prose. The rules are authoritative in
+This gate checks structure, headers, required sections, relative links, and
+archive hashes. It does not judge prose. The rules are authoritative in
 ``.agents/notes/README.md``.
 
 Usage:
@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 LIFECYCLES = ("proposed", "implemented", "rejected")
@@ -84,22 +85,112 @@ BANNED_IMPLEMENTED = re.compile(
     re.IGNORECASE,
 )
 
+INLINE_LINK_RE = re.compile(
+    r"(?<!!)\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^)\s]+)"
+    r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)"
+)
+REF_DEF_RE = re.compile(r"^\s{0,3}\[([^\]\n]+)\]:\s*(<[^>\n]*>|\S+)")
+EXTERNAL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
 
 def _line(lines: list[str], index: int) -> str:
     return lines[index] if index < len(lines) else ""
 
 
-def _prose_lines(lines: list[str]) -> list[str]:
-    """Return lines outside fenced code blocks."""
-    prose: list[str] = []
+def _iter_prose_numbered(lines: list[str]):
+    """Yield (1-based line number, line) outside fenced code blocks."""
     in_fence = False
-    for line in lines:
-        if line.lstrip().startswith("```"):
+    for index, line in enumerate(lines, start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
             in_fence = not in_fence
             continue
         if not in_fence:
-            prose.append(line)
-    return prose
+            yield index, line
+
+
+def _prose_lines(lines: list[str]) -> list[str]:
+    """Return lines outside fenced code blocks."""
+    return [line for _, line in _iter_prose_numbered(lines)]
+
+
+def _strip_inline_code(line: str) -> str:
+    """Replace `code spans` with a space so examples are not mistaken for links."""
+    result: list[str] = []
+    index = 0
+    length = len(line)
+    while index < length:
+        character = line[index]
+        if character != "`" or (index > 0 and line[index - 1] == "\\"):
+            result.append(character)
+            index += 1
+            continue
+        run_end = index
+        while run_end < length and line[run_end] == "`":
+            run_end += 1
+        ticks = line[index:run_end]
+        close = line.find(ticks, run_end)
+        if close == -1:
+            # An unmatched backtick makes the rest of the line ambiguous;
+            # dropping it is safer than reporting a false broken link.
+            break
+        result.append(" ")
+        index = close + len(ticks)
+    return "".join(result)
+
+
+def _clean_link_target(raw: str) -> str:
+    target = raw.strip()
+    if target.startswith("<") and target.endswith(">"):
+        target = target[1:-1].strip()
+    return target
+
+
+def _checkable_target(target: str) -> bool:
+    if not target or target.startswith("#"):
+        return False
+    # Root-relative, protocol-relative, and external URLs are not local files.
+    if target.startswith("/") or target.startswith("//"):
+        return False
+    if EXTERNAL_SCHEME_RE.match(target):
+        return False
+    return True
+
+
+def _check_link_target(
+    note_path: Path, rel: str, line_number: int, target: str, errors: list[str]
+) -> None:
+    path_part = target.split("#", 1)[0].split("?", 1)[0]
+    path_part = urllib.parse.unquote(path_part)
+    if not path_part:
+        return
+    if not (note_path.parent / path_part).resolve().exists():
+        errors.append(
+            f"link: {rel}:{line_number} — broken relative link: {target}"
+        )
+
+
+def _check_links(path: Path, rel: str, errors: list[str]) -> None:
+    """Check inline links and reference definitions in one active note."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    numbered = list(_iter_prose_numbered(lines))
+
+    # Reference definitions are verified where they are declared.
+    for line_number, line in numbered:
+        stripped = _strip_inline_code(line)
+        for match in REF_DEF_RE.finditer(stripped):
+            target = _clean_link_target(match.group(2))
+            if _checkable_target(target):
+                _check_link_target(path, rel, line_number, target, errors)
+
+    # Inline links, including image syntax? Images are excluded by the ``!``
+    # lookbehind in INLINE_LINK_RE.
+    for line_number, line in numbered:
+        stripped = _strip_inline_code(line)
+        for match in INLINE_LINK_RE.finditer(stripped):
+            target = _clean_link_target(match.group(1))
+            if _checkable_target(target):
+                _check_link_target(path, rel, line_number, target, errors)
 
 
 def _h2s(lines: list[str]) -> list[str]:
@@ -191,6 +282,8 @@ def _check_active_note(path: Path, lifecycle: str, rel: str, errors: list[str]) 
                     "an implemented note states what is "
                     "(fold it into Decision/Consequences/Verification)"
                 )
+
+    _check_links(path, rel, errors)
 
 
 def _check_archived_note(path: Path, rel: str, errors: list[str]) -> None:

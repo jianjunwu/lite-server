@@ -295,6 +295,71 @@ def test_archived_note_requires_archive_date_line(tmp_path: Path) -> None:
     assert "line 4 must be `Archived: yyyy-mm-dd`" in result.stderr
 
 
+def test_broken_relative_link_fails(tmp_path: Path) -> None:
+    root = scaffold(tmp_path)
+    note = PROPOSED.replace(
+        "The problem.", "See [missing](missing.md)."
+    )
+    write_note(root, "proposed/architecture/2026-01-01-test.md", note)
+
+    result = run_verifier(root)
+
+    assert result.returncode == 1
+    assert "broken relative link: missing.md" in result.stderr
+    assert "2026-01-01-test.md:" in result.stderr
+
+
+def test_link_forms_that_must_not_fail(tmp_path: Path) -> None:
+    root = scaffold(tmp_path)
+    (tmp_path / "target.md").write_text("target\n", encoding="utf-8")
+    note = PROPOSED.replace(
+        "The problem.",
+        "Links: [ok](../../../../target.md), "
+        "[frag](../../../../target.md#section), "
+        "[query](../../../../target.md?x=1), "
+        "[anchor](#problem), "
+        "[external](https://example.com), "
+        "[mail](mailto:test@example.com).\n\n"
+        "`[inline](missing-inline.md)`\n\n"
+        "```\n[fenced](missing-fenced.md)\n```\n\n"
+        "![image](missing-image.png)\n\n"
+        "Ref: [target]\n\n[target]: ../../../../target.md",
+    )
+    write_note(root, "proposed/architecture/2026-01-01-test.md", note)
+
+    result = run_verifier(root)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_link_into_archive_passes_when_target_exists(tmp_path: Path) -> None:
+    root = scaffold(tmp_path)
+    write_note(
+        root, "archived/architecture/2026-01-01-archived-test.md", ARCHIVED
+    )
+    assert run_verifier(root, "--seal-archive").returncode == 0
+    note = PROPOSED.replace(
+        "The problem.",
+        "See [old](../../archived/architecture/2026-01-01-archived-test.md).",
+    )
+    write_note(root, "proposed/architecture/2026-01-01-test.md", note)
+
+    result = run_verifier(root)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_broken_reference_definition_fails(tmp_path: Path) -> None:
+    root = scaffold(tmp_path)
+    note = PROPOSED + "\n[missing]: ../../../../missing.md\n"
+    write_note(root, "proposed/architecture/2026-01-01-test.md", note)
+
+    result = run_verifier(root)
+
+    assert result.returncode == 1
+    assert "broken relative link: ../../../../missing.md" in result.stderr
+
+
 def test_ci_baseline_prevents_resealing_an_archived_note(tmp_path: Path) -> None:
     root = scaffold(tmp_path)
     note = write_note(
