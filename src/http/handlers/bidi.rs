@@ -1064,12 +1064,8 @@ async fn open_worker_stream_bidi(
     prometheus::record_worker_inference(model_name, resolved_version, worker_id, 1);
 
     let client = &clients[worker_id];
-    let open_req = streaming::build_stream_open(
-        stream_id.to_string(),
-        meta.payload.clone(),
-        Some(meta),
-        false,
-    );
+    let open_req =
+        streaming::build_bidi_open(stream_id.to_string(), meta.payload.clone(), Some(meta));
 
     let chunk_rx = client.send_stream(open_req, stream_id.to_string()).await?;
     // G3: count the stream toward the slot's max_requests budget.

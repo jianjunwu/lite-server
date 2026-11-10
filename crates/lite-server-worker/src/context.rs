@@ -27,15 +27,41 @@ pub struct WorkerConfig {
 
 /// Cancellation shared between the runtime and the backend.
 #[derive(Clone, Debug, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
 
 impl Cancellation {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.flag.store(true, Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+        // `notify_waiters` does not store a permit; the one-slot permit covers
+        // the race where a waiter checks the flag just before the flip.
+        self.0.notify.notify_one();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.flag.load(Ordering::SeqCst)
+    }
+
+    /// Resolve once the token flips; returns immediately when already
+    /// cancelled. Model-controlled streams select on this so a cancel reclaims
+    /// an idle session without waiting for the next pushed chunk.
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.0.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+            if self.is_cancelled() {
+                return;
+            }
+        }
     }
 }
 

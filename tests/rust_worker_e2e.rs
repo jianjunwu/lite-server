@@ -1,4 +1,4 @@
-//! End-to-end coverage for the Rust worker backend (W7-W10).
+//! End-to-end coverage for the Rust worker backend.
 //!
 //! Boots the real core with `backend: rust`, loads the `echo-worker` reference
 //! backend built from `crates/lite-server-worker`, and exercises the same HTTP
@@ -94,7 +94,7 @@ fn unique_repo(model: &str, extra_config: &str) -> PathBuf {
 
 /// Add a second Rust model to an existing repository (cross-model `ctx.server`
 /// inference needs a target other than the route's own model/version).
-fn add_rust_model(repo: &PathBuf, model: &str) {
+fn add_rust_model(repo: &std::path::Path, model: &str) {
     let version_dir = repo.join(model).join("1");
     std::fs::create_dir_all(version_dir.join("bin")).unwrap();
     let config = "backend: rust\n\
@@ -217,6 +217,36 @@ async fn boot_with(model: &str, extra_config: &str) -> (ServerGuard, String, Pat
 async fn boot(model: &str) -> (ServerGuard, String) {
     let (server, base, _repo) = boot_with(model, "").await;
     (server, base)
+}
+
+async fn boot_with_grpc(model: &str, extra_config: &str) -> (ServerGuard, String, u16) {
+    let port = next_test_port();
+    let grpc_port = next_test_port();
+    let repo = unique_repo(model, extra_config);
+    let server = ServerGuard::start(&[
+        "--port",
+        &port.to_string(),
+        "--grpc-port",
+        &grpc_port.to_string(),
+        "--model-repo",
+        &repo.to_string_lossy(),
+        "--no-metrics",
+        "--log-level",
+        "warn",
+    ]);
+    wait_for_server(port).await;
+    let base = format!("http://127.0.0.1:{port}");
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{base}/v2/repository/models/{model}/versions/1/load"
+        ))
+        .send()
+        .await
+        .expect("load request");
+    assert_eq!(resp.status(), 200, "load failed: {:?}", resp.text().await);
+    wait_model_ready(&base, model).await;
+    (server, base, grpc_port)
 }
 
 #[tokio::test]
@@ -357,6 +387,110 @@ async fn infer_json(base: &str, model: &str, body: Value) -> (reqwest::StatusCod
     let status = resp.status();
     let body = resp.json::<Value>().await.unwrap_or(Value::Null);
     (status, body)
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_pushes_decoupled_chunks_then_done() {
+    let (server, base) = boot("rust_decoupled").await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{base}/v2/models/rust_decoupled/decoupled"))
+        .json(&json!({"decoupled": 3}))
+        .send()
+        .await
+        .expect("decoupled request");
+    assert_eq!(resp.status(), 200);
+    let body = tokio::time::timeout(Duration::from_secs(15), resp.text())
+        .await
+        .expect("decoupled stream did not close")
+        .unwrap();
+    let chunks: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .collect();
+    assert_eq!(chunks.len(), 3, "3 pushed chunks; body: {body}");
+    for (index, chunk) in chunks.iter().enumerate() {
+        assert_eq!(chunk["chunk"], json!(index));
+    }
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_serves_bidi_sessions_over_grpc() {
+    use lite_server::proto::liteserver as pb;
+    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (server, _base, grpc_port) = boot_with_grpc("rust_bidi", "").await;
+    let mut client = LiteServerClient::connect(format!("http://127.0.0.1:{grpc_port}"))
+        .await
+        .expect("grpc connect");
+
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let stream_id = "rust-bidi-1".to_string();
+    tx.send(pb::BidiChunk {
+        stream_id: stream_id.clone(),
+        payload: Some(pb::bidi_chunk::Payload::Open(pb::BidiOpen {
+            model_name: "rust_bidi".to_string(),
+            version: "1".to_string(),
+            initial_data: bytes::Bytes::from_static(br#"{"hello":1}"#),
+            sequence_id: None,
+            headers: Default::default(),
+        })),
+    })
+    .await
+    .unwrap();
+    tx.send(pb::BidiChunk {
+        stream_id: stream_id.clone(),
+        payload: Some(pb::bidi_chunk::Payload::Data(pb::BidiData {
+            data: bytes::Bytes::from_static(b"hi"),
+        })),
+    })
+    .await
+    .unwrap();
+    tx.send(pb::BidiChunk {
+        stream_id: stream_id.clone(),
+        payload: Some(pb::bidi_chunk::Payload::Close(pb::BidiClose {})),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+
+    let response = client
+        .bidi_stream(ReceiverStream::new(rx))
+        .await
+        .expect("bidi stream");
+    let mut response = response.into_inner();
+    let mut data = Vec::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(15), response.message())
+        .await
+        .expect("bidi frame timeout")
+        .expect("bidi stream error")
+    {
+        match frame.payload {
+            Some(pb::bidi_chunk::Payload::Data(chunk)) => {
+                data.push(serde_json::from_slice::<Value>(&chunk.data).unwrap())
+            }
+            Some(pb::bidi_chunk::Payload::Close(_)) | None => break,
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        data.len(),
+        3,
+        "open echo, chunk echo, close marker: {data:?}"
+    );
+    assert_eq!(data[0]["open"]["hello"], json!(1));
+    assert_eq!(data[1]["chunk"], json!("hi"));
+    assert_eq!(data[2]["closed"], json!(true));
+
+    drop(server);
 }
 
 #[tokio::test]

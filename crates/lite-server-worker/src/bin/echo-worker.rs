@@ -6,8 +6,9 @@
 
 use futures::stream::BoxStream;
 use lite_server_worker::{
-    Backend, BackendError, InboundPayload, InboundRequest, Method, RequestContext, RouteContext,
-    RouteRequest, RouteResponse, RouteSpec, WorkerResponse,
+    Backend, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession, DecoupledSender,
+    InboundPayload, InboundRequest, Method, RequestContext, RouteContext, RouteRequest,
+    RouteResponse, RouteSpec, WorkerResponse,
 };
 use lite_server_worker_protocol::{CapabilitySet, WorkerMetadata};
 use serde_json::{json, Value};
@@ -25,8 +26,7 @@ impl Backend for Echo {
     type BatchedInput = Vec<Value>;
     type BatchedOutput = Vec<Value>;
 
-    // W7-W10 advertise unary, batch, stream, and the lifecycle surface; W13
-    // adds bidi/decoupled and W15 adds custom routes.
+    // The reference backend serves every transport shape the SDK supports.
     const CAPABILITIES: CapabilitySet = CapabilitySet {
         unary: true,
         batch: true,
@@ -163,6 +163,31 @@ impl Backend for Echo {
         Ok(output)
     }
 
+    async fn predict_decoupled(
+        &self,
+        input: Self::Input,
+        _ctx: &RequestContext,
+        sender: DecoupledSender<Self::Output>,
+    ) -> Result<(), BackendError> {
+        // `{"decoupled": n}` controls the pushed chunk count.
+        let count = input
+            .get("decoupled")
+            .and_then(Value::as_u64)
+            .unwrap_or(3)
+            .min(64) as usize;
+        for index in 0..count {
+            sender.send(json!({ "chunk": index })).await?;
+        }
+        sender.close().await
+    }
+
+    fn bidi(
+        &self,
+        _ctx: &RequestContext,
+    ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
+        Ok(Box::new(EchoBidi))
+    }
+
     fn routes(&self) -> Vec<RouteSpec> {
         vec![
             RouteSpec {
@@ -228,6 +253,34 @@ impl Backend for Echo {
                 request.path
             ))),
         }
+    }
+}
+
+/// Bidi session used by the e2e tests: echoes the open payload, every client
+/// chunk, and a final marker on close.
+struct EchoBidi;
+
+#[async_trait::async_trait]
+impl BidiSession<Value> for EchoBidi {
+    async fn on_open(
+        &mut self,
+        initial: BidiOpen,
+        out: &BidiSender<Value>,
+    ) -> Result<(), BackendError> {
+        out.send(json!({ "open": initial.payload })).await
+    }
+
+    async fn on_chunk(
+        &mut self,
+        chunk: BidiChunk,
+        out: &BidiSender<Value>,
+    ) -> Result<(), BackendError> {
+        out.send(json!({ "chunk": String::from_utf8_lossy(&chunk.data) }))
+            .await
+    }
+
+    async fn on_close(&mut self, out: &BidiSender<Value>) -> Result<(), BackendError> {
+        out.send(json!({ "closed": true })).await
     }
 }
 

@@ -509,7 +509,7 @@ impl GrpcService {
         );
         worker_client = Some(client.clone());
 
-        let open_req = streaming::build_stream_open(stream_id.clone(), initial_data, Some(meta), false);
+        let open_req = streaming::build_bidi_open(stream_id.clone(), initial_data, Some(meta));
 
         let chunk_rx = client
             .send_stream(open_req, stream_id.clone())

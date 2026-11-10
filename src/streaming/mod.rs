@@ -25,6 +25,33 @@ pub fn build_stream_open(
                 data,
                 meta,
                 decoupled: if decoupled { Some(true) } else { None },
+                bidi: None,
+            })),
+        })),
+    }
+}
+
+/// Build a bidirectional session open.
+///
+/// The additive `StreamOpen.bidi` flag tells a Rust worker to route the open to
+/// `Backend::bidi` instead of `Backend::stream`; chunk frames then carry client
+/// data and close ends the session. Python workers ignore the flag (they select
+/// bidi by method override).
+pub fn build_bidi_open(
+    stream_id: String,
+    data: bytes::Bytes,
+    meta: Option<pb::RequestMeta>,
+) -> pb::Request {
+    pb::Request {
+        uid: format!("stream-open-{}", stream_id),
+        meta: meta.clone(),
+        payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
+            stream_id,
+            action: Some(pb::stream_request::Action::Open(pb::StreamOpen {
+                data,
+                meta,
+                decoupled: None,
+                bidi: Some(true),
             })),
         })),
     }

@@ -12,6 +12,13 @@ use crate::error::BackendError;
 use crate::metrics::MetricsHandle;
 use crate::wire::{InboundRequest, WorkerResponse};
 
+/// Result of decoding a model-controlled stream request.
+pub(crate) enum DecodedStream<B: Backend> {
+    Input(B::Input),
+    /// A callback short-circuited with a ready response.
+    Early(WorkerResponse),
+}
+
 /// Runs one request through the backend pipeline and callback chain.
 pub(crate) struct Pipeline<'a, B: Backend> {
     backend: &'a B,
@@ -32,10 +39,77 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         }
     }
 
-    async fn notify_error(&self, ctx: &RequestContext, error: &BackendError) {
+    pub(crate) async fn notify_error(&self, ctx: &RequestContext, error: &BackendError) {
         for callback in self.callbacks {
             callback.on_error(ctx, error).await;
         }
+    }
+
+    /// Encode one already-produced output through the same tail as unary
+    /// (`encode_response` + `after_encode_response` + ctx headers). Model-
+    /// controlled streams (bidi/decoupled) call this per pushed output.
+    pub(crate) async fn encode_output(
+        &self,
+        output: B::Output,
+        ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        let response = match self.backend.encode_response(output, ctx).await {
+            Ok(response) => merge_ctx_headers(response, ctx),
+            Err(error) => {
+                self.notify_error(ctx, &error).await;
+                return Err(error);
+            }
+        };
+        let mut response = response;
+        for callback in self.callbacks {
+            if let Err(error) = callback.after_encode_response(&mut response, ctx).await {
+                self.notify_error(ctx, &error).await;
+                return Err(error);
+            }
+        }
+        Ok(response)
+    }
+
+    /// Decode one inbound request for a model-controlled stream, running the
+    /// same `before/after_decode_request` callbacks as `run_stream`. An early
+    /// `Respond` short-circuits with an encoded response.
+    pub(crate) async fn decode_stream(
+        &self,
+        mut request: InboundRequest,
+        ctx: &mut RequestContext,
+    ) -> Result<DecodedStream<B>, BackendError> {
+        for callback in self.callbacks {
+            match callback.before_decode_request(&mut request, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => {
+                    return Ok(DecodedStream::Early(merge_ctx_headers(response, ctx)))
+                }
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    return Err(error);
+                }
+            }
+        }
+        let mut input = match self.backend.decode_request(request, ctx).await {
+            Ok(input) => input,
+            Err(error) => {
+                self.notify_error(ctx, &error).await;
+                return Err(error);
+            }
+        };
+        for callback in self.callbacks {
+            match callback.after_decode_request(&mut input, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => {
+                    return Ok(DecodedStream::Early(merge_ctx_headers(response, ctx)))
+                }
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(DecodedStream::Input(input))
     }
 
     /// Decode → predict → encode for one request.
@@ -196,7 +270,11 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         Ok(())
     }
 
-    async fn notify_stream_close(&self, ctx: &RequestContext, reason: StreamCloseReason) {
+    pub(crate) async fn notify_stream_close(
+        &self,
+        ctx: &RequestContext,
+        reason: StreamCloseReason,
+    ) {
         for callback in self.callbacks {
             callback.on_stream_close(ctx, reason).await;
         }

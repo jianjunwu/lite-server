@@ -10,17 +10,44 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use prost::Message;
+use tokio::sync::mpsc;
 
 use crate::backend::Backend;
-use crate::callback::Callback;
+use crate::callback::{Callback, StreamCloseReason};
 use crate::context::{Cancellation, ChangeContext, ChangeOutcome, RequestContext, TeardownContext};
 use crate::error::BackendError;
 use crate::metrics::{AcceleratorReading, MetricsHandle};
 use crate::pb::liteserver as pb;
+use crate::sender::{
+    BidiChunk, BidiCommand, BidiOpen, BidiSender, DecoupledEvent, DecoupledSender,
+};
 use crate::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
 
-use super::pipeline::Pipeline;
+use super::pipeline::{DecodedStream, Pipeline};
 use super::Outbound;
+
+/// One open stream, keyed by the core's stream id.
+pub(crate) enum ActiveStream {
+    /// Uni-directional `stream_predict`; a cancel flips the token.
+    Uni { cancellation: Cancellation },
+    /// Bidirectional session driven by chunk/close frames.
+    Bidi {
+        cancellation: Cancellation,
+        commands: mpsc::Sender<BidiCommand>,
+    },
+    /// Model-controlled `predict_decoupled`; a cancel flips the token.
+    Decoupled { cancellation: Cancellation },
+}
+
+impl ActiveStream {
+    fn cancellation(&self) -> &Cancellation {
+        match self {
+            Self::Uni { cancellation }
+            | Self::Bidi { cancellation, .. }
+            | Self::Decoupled { cancellation } => cancellation,
+        }
+    }
+}
 
 /// Runtime state shared by every in-flight request.
 pub(crate) struct RuntimeState<B: Backend> {
@@ -30,9 +57,8 @@ pub(crate) struct RuntimeState<B: Backend> {
     pub(crate) callbacks: Arc<Vec<Arc<dyn Callback<B>>>>,
     pub(crate) metrics: MetricsHandle,
     pub(crate) config: crate::context::WorkerConfig,
-    /// Cancellation handle per open stream; a cancel/close frame flips it and
-    /// the consume loop stops emitting.
-    pub(crate) streams: Mutex<HashMap<String, Cancellation>>,
+    /// Open stream state; a cancel/close frame finds the session here.
+    pub(crate) streams: Mutex<HashMap<String, ActiveStream>>,
 }
 
 /// Outcome of one worker-protocol frame.
@@ -48,7 +74,11 @@ pub(crate) enum Outcome {
 }
 
 impl<B: Backend> RuntimeState<B> {
-    pub(crate) async fn handle(&self, outbound: &Outbound, request: pb::Request) -> Outcome {
+    pub(crate) async fn handle(
+        self: &Arc<Self>,
+        outbound: &Outbound,
+        request: pb::Request,
+    ) -> Outcome {
         let uid = request.uid.clone();
         let request_meta = request.meta;
         match request.payload {
@@ -252,7 +282,11 @@ impl<B: Backend> RuntimeState<B> {
         }
     }
 
-    async fn handle_stream(&self, stream: pb::StreamRequest, outbound: &Outbound) -> Outcome {
+    async fn handle_stream(
+        self: &Arc<Self>,
+        stream: pb::StreamRequest,
+        outbound: &Outbound,
+    ) -> Outcome {
         let stream_id = stream.stream_id.clone();
         match stream.action {
             Some(pb::stream_request::Action::Open(open)) => {
@@ -264,15 +298,54 @@ impl<B: Backend> RuntimeState<B> {
                 Outcome::Consumed
             }
             Some(pb::stream_request::Action::Close(_)) => {
-                // Uni-directional streams: the client closed its side; stop
-                // emitting. Bidi sessions use the same table in W13.
-                self.cancel_stream(&stream_id);
+                // A bidi session ends cleanly (on_close + Done); every other
+                // stream shape treats close as a cancel.
+                let commands = {
+                    let streams = self.streams.lock().expect("stream table poisoned");
+                    match streams.get(&stream_id) {
+                        Some(ActiveStream::Bidi { commands, .. }) => Some(commands.clone()),
+                        Some(_) => None,
+                        None => return Outcome::Consumed,
+                    }
+                };
+                match commands {
+                    Some(commands) => {
+                        if commands.send(BidiCommand::Close).await.is_err() {
+                            self.cancel_stream(&stream_id);
+                        }
+                    }
+                    None => self.cancel_stream(&stream_id),
+                }
                 Outcome::Consumed
             }
-            Some(pb::stream_request::Action::Chunk(_)) => Outcome::Reply(stream_error_response(
-                stream_id,
-                &BackendError::unsupported("bidi stream"),
-            )),
+            Some(pb::stream_request::Action::Chunk(chunk)) => {
+                let commands = {
+                    let streams = self.streams.lock().expect("stream table poisoned");
+                    match streams.get(&stream_id) {
+                        Some(ActiveStream::Bidi { commands, .. }) => Some(commands.clone()),
+                        _ => None,
+                    }
+                };
+                match commands {
+                    Some(commands)
+                        if commands
+                            .send(BidiCommand::Chunk(BidiChunk { data: chunk.data }))
+                            .await
+                            .is_ok() =>
+                    {
+                        Outcome::Consumed
+                    }
+                    Some(_) => {
+                        // The session ended between the lookup and the send;
+                        // there is nothing left to error into.
+                        Outcome::Consumed
+                    }
+                    None => Outcome::Reply(stream_error_response(
+                        stream_id,
+                        &BackendError::invalid_request("no open bidi session for this chunk"),
+                    )),
+                }
+            }
             None => Outcome::Reply(stream_error_response(
                 stream_id,
                 &BackendError::invalid_request("empty stream frame"),
@@ -281,17 +354,29 @@ impl<B: Backend> RuntimeState<B> {
     }
 
     fn cancel_stream(&self, stream_id: &str) {
-        if let Some(cancellation) = self
+        if let Some(stream) = self
             .streams
             .lock()
             .expect("stream table poisoned")
             .remove(stream_id)
         {
-            cancellation.cancel();
+            stream.cancellation().cancel();
         }
     }
 
-    async fn open_stream(&self, stream_id: String, open: pb::StreamOpen, outbound: &Outbound) {
+    fn remove_stream(&self, stream_id: &str) {
+        self.streams
+            .lock()
+            .expect("stream table poisoned")
+            .remove(stream_id);
+    }
+
+    async fn open_stream(
+        self: &Arc<Self>,
+        stream_id: String,
+        open: pb::StreamOpen,
+        outbound: &Outbound,
+    ) {
         let meta = request_meta(&self.config, open.meta.as_ref());
         let payload = match inbound_payload(open.data, &meta.headers) {
             Ok(payload) => payload,
@@ -302,11 +387,22 @@ impl<B: Backend> RuntimeState<B> {
         };
         let request = InboundRequest { payload, meta };
 
+        if open.decoupled.unwrap_or(false) {
+            self.open_decoupled(stream_id, request, outbound).await;
+            return;
+        }
+        if open.bidi.unwrap_or(false) {
+            self.open_bidi(stream_id, request, outbound).await;
+            return;
+        }
+
         let cancellation = Cancellation::default();
-        self.streams
-            .lock()
-            .expect("stream table poisoned")
-            .insert(stream_id.clone(), cancellation.clone());
+        self.streams.lock().expect("stream table poisoned").insert(
+            stream_id.clone(),
+            ActiveStream::Uni {
+                cancellation: cancellation.clone(),
+            },
+        );
 
         let mut ctx = RequestContext::new(request.meta.clone());
         ctx.cancellation = cancellation.clone();
@@ -336,10 +432,277 @@ impl<B: Backend> RuntimeState<B> {
                 outbound.send(stream_error_response(stream_id.clone(), &error).encode_to_vec());
             }
         }
-        self.streams
-            .lock()
-            .expect("stream table poisoned")
-            .remove(&stream_id);
+        self.remove_stream(&stream_id);
+    }
+
+    /// Open a model-controlled 1:N stream (`predict_decoupled`).
+    ///
+    /// The model pushes through [`DecoupledSender`]; the runtime encodes every
+    /// pushed output and emits it as a chunk. `close()` ends the stream with
+    /// Done; returning without closing leaves it open for background pushing
+    /// until the server reclaims it.
+    async fn open_decoupled(
+        self: &Arc<Self>,
+        stream_id: String,
+        request: InboundRequest,
+        outbound: &Outbound,
+    ) {
+        let cancellation = Cancellation::default();
+        self.streams.lock().expect("stream table poisoned").insert(
+            stream_id.clone(),
+            ActiveStream::Decoupled {
+                cancellation: cancellation.clone(),
+            },
+        );
+
+        let state = Arc::clone(self);
+        let out = outbound.clone();
+        tokio::spawn(async move {
+            let sid = stream_id.clone();
+            let mut ctx = RequestContext::new(request.meta.clone());
+            ctx.cancellation = cancellation.clone();
+
+            let decoded = {
+                let backend = state.backend.read().await;
+                let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
+                pipeline.decode_stream(request, &mut ctx).await
+            };
+            let input = match decoded {
+                Ok(DecodedStream::Input(input)) => input,
+                Ok(DecodedStream::Early(response)) => {
+                    out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                    out.send(stream_done_frame(&sid, pb_metrics(&state.metrics)).encode_to_vec());
+                    notify_stream_close(&state, &ctx, StreamCloseReason::Done).await;
+                    state.remove_stream(&sid);
+                    return;
+                }
+                Err(error) => {
+                    out.send(stream_error_response(sid.clone(), &error).encode_to_vec());
+                    notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
+                    state.remove_stream(&sid);
+                    return;
+                }
+            };
+
+            let (tx, mut rx) = mpsc::channel::<DecoupledEvent<B::Output>>(16);
+            let sender = DecoupledSender::new(tx, cancellation.clone());
+
+            let predict_state = Arc::clone(&state);
+            let predict_ctx = ctx.clone();
+            let mut predict = tokio::spawn(async move {
+                let backend = predict_state.backend.read().await;
+                backend.predict_decoupled(input, &predict_ctx, sender).await
+            });
+
+            let mut reason = StreamCloseReason::Done;
+            let mut error: Option<BackendError> = None;
+            let mut predict_done = false;
+            loop {
+                if cancellation.is_cancelled() {
+                    reason = StreamCloseReason::Cancel;
+                    break;
+                }
+                tokio::select! {
+                    _ = cancellation.cancelled() => {
+                        reason = StreamCloseReason::Cancel;
+                        break;
+                    }
+                    result = &mut predict, if !predict_done => {
+                        predict_done = true;
+                        match result {
+                            Ok(Err(predict_error)) => {
+                                error = Some(predict_error);
+                                reason = StreamCloseReason::Error;
+                                break;
+                            }
+                            Ok(Ok(())) => {
+                                // Keep draining: the model may still hold a
+                                // clone of the sender for background pushing.
+                            }
+                            Err(join_error) => {
+                                error = Some(BackendError::internal(format!(
+                                    "predict_decoupled task failed: {join_error}"
+                                )));
+                                reason = StreamCloseReason::Error;
+                                break;
+                            }
+                        }
+                    }
+                    event = rx.recv() => {
+                        match event {
+                            Some(DecoupledEvent::Item(output)) => {
+                                if cancellation.is_cancelled() {
+                                    reason = StreamCloseReason::Cancel;
+                                    break;
+                                }
+                                match encode_stream_output(&state, output, &ctx).await {
+                                    Ok(response) => {
+                                        out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                    }
+                                    Err(encode_error) => {
+                                        error = Some(encode_error);
+                                        reason = StreamCloseReason::Error;
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(DecoupledEvent::Close) => break,
+                            Some(DecoupledEvent::Error(event_error)) => {
+                                error = Some(event_error);
+                                reason = StreamCloseReason::Error;
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            // The model must not keep streaming after a terminal decision.
+            predict.abort();
+            if reason == StreamCloseReason::Cancel {
+                // A cancelled stream emits no terminal frame.
+            } else if let Some(error) = &error {
+                out.send(stream_error_response(sid.clone(), error).encode_to_vec());
+            } else {
+                out.send(stream_done_frame(&sid, pb_metrics(&state.metrics)).encode_to_vec());
+            }
+            notify_stream_close(&state, &ctx, reason).await;
+            state.remove_stream(&sid);
+        });
+    }
+
+    /// Open a bidirectional session (`Backend::bidi`).
+    async fn open_bidi(
+        self: &Arc<Self>,
+        stream_id: String,
+        request: InboundRequest,
+        outbound: &Outbound,
+    ) {
+        let cancellation = Cancellation::default();
+        let mut ctx = RequestContext::new(request.meta.clone());
+        ctx.cancellation = cancellation.clone();
+
+        let session = {
+            let backend = self.backend.read().await;
+            backend.bidi(&ctx)
+        };
+        let mut session = match session {
+            Ok(session) => session,
+            Err(error) => {
+                outbound.send(stream_error_response(stream_id, &error).encode_to_vec());
+                return;
+            }
+        };
+
+        let (commands_tx, mut commands_rx) = mpsc::channel::<BidiCommand>(16);
+        self.streams.lock().expect("stream table poisoned").insert(
+            stream_id.clone(),
+            ActiveStream::Bidi {
+                cancellation: cancellation.clone(),
+                commands: commands_tx,
+            },
+        );
+
+        let (output_tx, mut output_rx) = mpsc::channel::<B::Output>(16);
+        let sender = BidiSender::new(output_tx, cancellation.clone());
+        let state = Arc::clone(self);
+        let out = outbound.clone();
+        let initial = BidiOpen {
+            meta: request.meta.clone(),
+            payload: request.payload,
+        };
+
+        tokio::spawn(async move {
+            let sid = stream_id.clone();
+            let mut reason = StreamCloseReason::Done;
+            let mut error: Option<BackendError> = None;
+
+            let drain_state = Arc::clone(&state);
+            let drain_ctx = ctx.clone();
+            let drain_out = out.clone();
+            let drain_cancel = cancellation.clone();
+            let drain_sid = sid.clone();
+            let drain = tokio::spawn(async move {
+                while let Some(output) = output_rx.recv().await {
+                    if drain_cancel.is_cancelled() {
+                        return None;
+                    }
+                    match encode_stream_output(&drain_state, output, &drain_ctx).await {
+                        Ok(response) => {
+                            drain_out.send(stream_chunk_frame(&drain_sid, response).encode_to_vec())
+                        }
+                        Err(encode_error) => return Some(encode_error),
+                    }
+                }
+                None
+            });
+
+            if let Err(open_error) = session.on_open(initial, &sender).await {
+                error = Some(open_error);
+                reason = StreamCloseReason::Error;
+            } else {
+                loop {
+                    let command = if cancellation.is_cancelled() {
+                        // The session was removed from the table: the core
+                        // cancelled it. Balance on_close without a terminal
+                        // frame.
+                        None
+                    } else {
+                        commands_rx.recv().await
+                    };
+                    match command {
+                        Some(BidiCommand::Chunk(chunk)) => {
+                            if let Err(chunk_error) = session.on_chunk(chunk, &sender).await {
+                                error = Some(chunk_error);
+                                reason = StreamCloseReason::Error;
+                                break;
+                            }
+                        }
+                        Some(BidiCommand::Close) => {
+                            if let Err(close_error) = session.on_close(&sender).await {
+                                error = Some(close_error);
+                                reason = StreamCloseReason::Error;
+                            }
+                            break;
+                        }
+                        None => {
+                            let _ = session.on_close(&sender).await;
+                            if cancellation.is_cancelled() {
+                                reason = StreamCloseReason::Cancel;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Drop the sender so the encoder task can finish flushing.
+            drop(sender);
+            let drain_error = match drain.await {
+                Ok(error) => error,
+                Err(join_error) => Some(BackendError::internal(format!(
+                    "bidi encoder task failed: {join_error}"
+                ))),
+            };
+            if let Some(drain_error) = drain_error {
+                error = Some(drain_error);
+                reason = StreamCloseReason::Error;
+            }
+            if cancellation.is_cancelled() {
+                reason = StreamCloseReason::Cancel;
+            }
+
+            if reason == StreamCloseReason::Cancel {
+                // A cancelled session emits no terminal frame.
+            } else if let Some(error) = &error {
+                out.send(stream_error_response(sid.clone(), error).encode_to_vec());
+            } else {
+                out.send(stream_done_frame(&sid, pb_metrics(&state.metrics)).encode_to_vec());
+            }
+            notify_stream_close(&state, &ctx, reason).await;
+            state.remove_stream(&sid);
+        });
     }
 
     async fn handle_file_changed(
@@ -557,6 +920,28 @@ fn split_binary_inputs(
         offset += size;
     }
     Ok(result)
+}
+
+/// Encode one output produced by a model-controlled stream.
+async fn encode_stream_output<B: Backend>(
+    state: &Arc<RuntimeState<B>>,
+    output: B::Output,
+    ctx: &RequestContext,
+) -> Result<crate::wire::WorkerResponse, BackendError> {
+    let backend = state.backend.read().await;
+    let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
+    pipeline.encode_output(output, ctx).await
+}
+
+/// Fire `on_stream_close` exactly once for a model-controlled stream.
+async fn notify_stream_close<B: Backend>(
+    state: &Arc<RuntimeState<B>>,
+    ctx: &RequestContext,
+    reason: StreamCloseReason,
+) {
+    let backend = state.backend.read().await;
+    let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
+    pipeline.notify_stream_close(ctx, reason).await;
 }
 
 // ===== Response encoding =====

@@ -1203,6 +1203,7 @@ mod tests {
                     data: bytes::Bytes::from_static(b"{}"),
                     meta: None,
                     decoupled: None,
+                    bidi: None,
                 })),
             })),
         };
@@ -1291,6 +1292,7 @@ mod tests {
                     data: bytes::Bytes::from_static(b"{}"),
                     meta: None,
                     decoupled: None,
+                    bidi: None,
                 })),
             })),
         };
@@ -1413,6 +1415,7 @@ mod tests {
                     data: bytes::Bytes::from_static(b"{}"),
                     meta: None,
                     decoupled: None,
+                    bidi: None,
                 })),
             })),
         };
@@ -1738,6 +1741,7 @@ mod tests {
                     data: bytes::Bytes::from_static(b"{}"),
                     meta: None,
                     decoupled: None,
+                    bidi: None,
                 })),
             })),
         };
@@ -1850,6 +1854,7 @@ mod tests {
                     data: bytes::Bytes::from_static(b"{}"),
                     meta: None,
                     decoupled: None,
+                    bidi: None,
                 })),
             })),
         };

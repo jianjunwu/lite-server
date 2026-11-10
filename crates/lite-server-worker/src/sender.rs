@@ -18,18 +18,39 @@ pub struct ActiveSequence<Input> {
     pub input: Input,
 }
 
+/// One event from a decoupled model to the runtime.
+///
+/// `Close` and `Error` are protocol signals, not payloads: the runtime emits
+/// the terminal Done/Error frame when it sees them.
+pub(crate) enum DecoupledEvent<O> {
+    Item(O),
+    Close,
+    Error(BackendError),
+}
+
 /// Sender handed to `Backend::predict_decoupled`.
 ///
 /// The runtime owns the bounded channel; `send().await` provides backpressure
-/// and a cancelled stream makes further sends fail.
+/// and a cancelled stream makes further sends fail. The sender is cloneable so
+/// a model can hand it to a background task and return (the channel stays open
+/// until `close()` or the server's idle reclaim).
 #[derive(Debug)]
 pub struct DecoupledSender<O> {
-    tx: mpsc::Sender<O>,
+    tx: mpsc::Sender<DecoupledEvent<O>>,
     cancellation: Cancellation,
 }
 
+impl<O> Clone for DecoupledSender<O> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            cancellation: self.cancellation.clone(),
+        }
+    }
+}
+
 impl<O> DecoupledSender<O> {
-    pub fn new(tx: mpsc::Sender<O>, cancellation: Cancellation) -> Self {
+    pub(crate) fn new(tx: mpsc::Sender<DecoupledEvent<O>>, cancellation: Cancellation) -> Self {
         Self { tx, cancellation }
     }
 
@@ -38,15 +59,26 @@ impl<O> DecoupledSender<O> {
             return Err(BackendError::invalid_request("stream cancelled"));
         }
         self.tx
-            .send(output)
+            .send(DecoupledEvent::Item(output))
             .await
             .map_err(|_| BackendError::invalid_request("stream closed by runtime"))
     }
 
-    /// Closing is the runtime's job: it drops the receiver when the handler
-    /// returns. The SDK-level call is a no-op so the model does not need to
-    /// distinguish "done" from "dropped".
+    /// End the stream: the runtime emits the terminal Done frame after the
+    /// chunks already sent.
     pub async fn close(&self) -> Result<(), BackendError> {
+        if self.cancellation.is_cancelled() {
+            return Err(BackendError::invalid_request("stream cancelled"));
+        }
+        self.tx
+            .send(DecoupledEvent::Close)
+            .await
+            .map_err(|_| BackendError::invalid_request("stream closed by runtime"))
+    }
+
+    /// Fail the stream: the runtime emits an error frame and closes it.
+    pub async fn error(&self, error: BackendError) -> Result<(), BackendError> {
+        let _ = self.tx.send(DecoupledEvent::Error(error)).await;
         Ok(())
     }
 
@@ -72,6 +104,12 @@ pub struct BidiChunk {
     pub data: Bytes,
 }
 
+/// Commands the runtime delivers to an open bidi session.
+pub(crate) enum BidiCommand {
+    Chunk(BidiChunk),
+    Close,
+}
+
 /// Sender handed to a [`BidiSession`].
 #[derive(Debug)]
 pub struct BidiSender<O> {
@@ -79,8 +117,17 @@ pub struct BidiSender<O> {
     cancellation: Cancellation,
 }
 
+impl<O> Clone for BidiSender<O> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            cancellation: self.cancellation.clone(),
+        }
+    }
+}
+
 impl<O> BidiSender<O> {
-    pub fn new(tx: mpsc::Sender<O>, cancellation: Cancellation) -> Self {
+    pub(crate) fn new(tx: mpsc::Sender<O>, cancellation: Cancellation) -> Self {
         Self { tx, cancellation }
     }
 

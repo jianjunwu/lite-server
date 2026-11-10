@@ -113,6 +113,12 @@ message StreamOpen {
   // close() (or the server reclaims it via idle timeout / client cancel).
   // Additive: absent/false = existing stream_predict semantics (unchanged).
   optional bool decoupled = 3;
+  // This open starts a bidirectional session (chunk frames follow) rather
+  // than a uni-directional stream_predict. Set by the bidi transport adapters;
+  // absent/false = uni-directional. Python ignores it (it selects bidi by
+  // method override); the Rust runtime uses it to serve both capabilities from
+  // one backend.
+  optional bool bidi = 4;
 }
 
 message StreamChunk {

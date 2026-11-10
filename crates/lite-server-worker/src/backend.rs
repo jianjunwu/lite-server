@@ -4,7 +4,7 @@
 //! implementations. This keeps the hot path monomorphized (no boxed future per
 //! call) while giving the runtime a `Send` future it can spawn. The `Sync`
 //! bound is required so a shared `Arc<B>` can be moved into spawned request
-//! tasks (verified by the W7 risk spike).
+//! tasks (verified by the SDK risk spike).
 
 use std::future::Future;
 use std::path::PathBuf;
