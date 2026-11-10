@@ -109,6 +109,18 @@ pub(crate) enum Outcome {
 }
 
 impl<B: Backend> RuntimeState<B> {
+    /// Build a request context wired to the worker's metric registry.
+    ///
+    /// `RequestContext::new` starts with an empty handle; a backend that
+    /// reports metrics would otherwise write into a private registry that
+    /// never reaches the response. Every runtime entry point goes through
+    /// this constructor (Python parity: `ctx.metrics` is always live).
+    fn request_context(&self, meta: RequestMeta) -> RequestContext {
+        let mut ctx = RequestContext::new(meta);
+        ctx.metrics = self.metrics.clone();
+        ctx
+    }
+
     pub(crate) async fn handle(
         self: &Arc<Self>,
         outbound: &Outbound,
@@ -194,7 +206,7 @@ impl<B: Backend> RuntimeState<B> {
         };
         let request = InboundRequest { payload, meta };
 
-        let mut ctx = RequestContext::new(ctx_meta);
+        let mut ctx = self.request_context(ctx_meta);
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         match pipeline.run_unary(request, &mut ctx).await {
@@ -214,7 +226,7 @@ impl<B: Backend> RuntimeState<B> {
         let Some(adapter) = self.openai.as_ref() else {
             return error_response(uid, &BackendError::unsupported("the OpenAI surface"));
         };
-        let ctx = RequestContext::new(meta);
+        let ctx = self.request_context(meta);
         let invalid = |error: serde_json::Error| {
             BackendError::invalid_request(format!("invalid {operation} request: {error}"))
         };
@@ -288,7 +300,7 @@ impl<B: Backend> RuntimeState<B> {
                         payload,
                         meta: meta.clone(),
                     });
-                    ctxs.push(RequestContext::new(meta));
+                    ctxs.push(self.request_context(meta));
                 }
                 // A malformed item is a per-item error, not a batch-wide one.
                 Err(error) => item_results[index] = Some(Err(error)),
@@ -567,7 +579,7 @@ impl<B: Backend> RuntimeState<B> {
             },
         );
 
-        let mut ctx = RequestContext::new(request.meta.clone());
+        let mut ctx = self.request_context(request.meta.clone());
         ctx.cancellation = cancellation.clone();
 
         // The stream borrows the backend for its lifetime, so it holds the
@@ -621,7 +633,7 @@ impl<B: Backend> RuntimeState<B> {
                 cancellation: cancellation.clone(),
             },
         );
-        let mut ctx = RequestContext::new(meta);
+        let mut ctx = self.request_context(meta);
         ctx.cancellation = cancellation.clone();
         let out = outbound.clone();
         let sid = stream_id.clone();
@@ -744,7 +756,7 @@ impl<B: Backend> RuntimeState<B> {
         let out = outbound.clone();
         tokio::spawn(async move {
             let sid = stream_id.clone();
-            let mut ctx = RequestContext::new(request.meta.clone());
+            let mut ctx = state.request_context(request.meta.clone());
             ctx.cancellation = cancellation.clone();
 
             let decoded = {
@@ -865,7 +877,7 @@ impl<B: Backend> RuntimeState<B> {
         outbound: &Outbound,
     ) {
         let cancellation = Cancellation::default();
-        let mut ctx = RequestContext::new(request.meta.clone());
+        let mut ctx = self.request_context(request.meta.clone());
         ctx.cancellation = cancellation.clone();
 
         // Register before awaiting the backend so chunk/close frames that
@@ -1027,7 +1039,7 @@ impl<B: Backend> RuntimeState<B> {
             Err(error) => return Outcome::Reply(error_response(uid, &error)),
         };
         let request = InboundRequest { payload, meta };
-        let mut ctx = RequestContext::new(request.meta.clone());
+        let mut ctx = self.request_context(request.meta.clone());
 
         let decoded = {
             let backend = self.backend.read().await;

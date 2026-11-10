@@ -9,7 +9,9 @@
 
 use futures::StreamExt;
 use lite_server::proto::liteserver as pb;
-use lite_server::proto::liteserver::{lite_server_client::LiteServerClient, BatchInferRequest};
+use lite_server::proto::liteserver::{
+    lite_server_client::LiteServerClient, BatchInferRequest, InferRequest,
+};
 use lite_server::streaming::lpm;
 use serde_json::{json, Value};
 use serial_test::serial;
@@ -56,7 +58,21 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
         "logprobs": True,
     }
 
+    def setup(self, device):
+        self._hits = self.register_metric("parity_hits", "counter")
+
+    def _report(self):
+        self.report_metric(self._hits, 1)
+        self.report_accelerator_metrics(
+            "cpu:0",
+            "cpu",
+            utilization_percent=50.0,
+            memory_used_bytes=1024,
+            memory_total_bytes=2048,
+        )
+
     def predict(self, x, ctx=None):
+        self._report()
         if isinstance(x, list):
             return [
                 {"output": item["input"] * 2, "batch_size": len(x)}
@@ -531,6 +547,38 @@ async fn grpc_batch(port: u16, model: &str) -> Vec<Value> {
         .into_iter()
         .map(|item| serde_json::from_slice(&item.data).expect("batch item JSON"))
         .collect()
+}
+
+async fn grpc_metrics(port: u16, model: &str) -> pb::Metrics {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match LiteServerClient::connect(format!("http://127.0.0.1:{port}")).await {
+            Ok(client) => break client,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("connect gRPC: {error}"),
+        }
+    };
+    let request = tonic::Request::new(InferRequest {
+        model_name: model.to_string(),
+        version: "1".to_string(),
+        data: bytes::Bytes::from_static(br#"{"input":1}"#),
+        headers: Default::default(),
+        sequence_id: None,
+    });
+    let response = client
+        .infer(request)
+        .await
+        .expect("gRPC infer")
+        .into_inner();
+    if response.metrics.is_none() {
+        eprintln!(
+            "grpc {model}: status={:?} data={:?} metrics={:?}",
+            response.status, response.data, response.metrics
+        );
+    }
+    response.metrics.expect("response metrics")
 }
 
 /// Drive one h2 bidi session and return the JSON worker frames.
@@ -1021,6 +1069,15 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     assert_eq!(python, rust, "gRPC batch wire diverged");
     assert_eq!(python[0]["output"], 2);
     assert_eq!(python[2]["output"], 6);
+
+    // Custom metric and accelerator reading ride the response metrics.
+    let python = grpc_metrics(grpc_port, "py_echo").await;
+    let rust = grpc_metrics(grpc_port, "rust_echo").await;
+    assert_eq!(python.counters, rust.counters, "custom metric diverged");
+    assert_eq!(python.accelerator, rust.accelerator, "accelerator diverged");
+    assert_eq!(python.counters[0].value, 1.0);
+    assert_eq!(python.accelerator[0].utilization_percent, Some(50.0));
+    assert_eq!(python.accelerator[0].memory_total_bytes, Some(2048.0));
 
     // h2 bidi: open/chunk/close worker frames.
     let python = tokio::time::timeout(Duration::from_secs(15), h2_bidi(&base, "py_bidi"))

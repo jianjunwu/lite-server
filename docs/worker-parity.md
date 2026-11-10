@@ -5,12 +5,12 @@ Generated from `tests/parity/worker-parity.toml` by
 
 | Capability | Python | Rust | Flag | Levels | Exceptions |
 |---|---|---|---|---|---|
-| `accelerator_metrics` | LitAPI.get_accelerator_metrics | Backend::accelerator_metrics | `ACCELERATOR_METRICS` | C0, C1, C3 | - |
+| `accelerator_metrics` | LitAPI.get_accelerator_metrics | Backend::accelerator_metrics | `ACCELERATOR_METRICS` | C0, C1, C3, C4 | - |
 | `batch` | LitAPI.batch / predict_batch / unbatch | Backend::batch / predict_batch / unbatch | `BATCH` | C0, C1, C2, C3, C4 | - |
 | `bidi` | BidiStreamHandler.on_open / on_chunk / on_close | Backend::bidi | `BIDI` | C1, C2, C3, C4 | - |
 | `callbacks` | LitAPI data/lifecycle callbacks | Backend callbacks through Callback | `CALLBACKS` | C0, C1, C2, C3, C4 | - |
 | `continuous_batching` | LitAPI.prefill / step / has_finished | Backend::prefill / step / has_finished | `CONTINUOUS_BATCHING` | C1, C2, C3, C4 | - |
-| `custom_metrics` | LitAPI.metrics / custom metric specs | MetricsHandle custom metrics | `CUSTOM_METRICS` | C0, C1, C3 | - |
+| `custom_metrics` | LitAPI.metrics / custom metric specs | MetricsHandle custom metrics | `CUSTOM_METRICS` | C0, C1, C3, C4 | - |
 | `custom_routes` | @route handlers + ctx.server | Backend::routes / handle_route + ServerProxy | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
 | `decoupled` | LitAPI.predict_decoupled + DecoupledSender | Backend::predict_decoupled + DecoupledSender | `DECOUPLED` | C1, C2, C3, C4 | - |
 | `error_status` | HTTPException status/code/headers mapping | BackendError status/code/headers mapping | `NONE` | C0, C1, C2, C3, C4 | - |

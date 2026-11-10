@@ -88,7 +88,7 @@ python = "LitAPI.metrics / custom metric specs"
 rust = "MetricsHandle custom metrics"
 flag = "CUSTOM_METRICS"
 fixtures = ["callback_audit"]
-levels = ["C0", "C1", "C3"]
+levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
 
 [[capability]]
@@ -97,7 +97,7 @@ python = "LitAPI.get_accelerator_metrics"
 rust = "Backend::accelerator_metrics"
 flag = "ACCELERATOR_METRICS"
 fixtures = ["callback_audit"]
-levels = ["C0", "C1", "C3"]
+levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
 
 [[capability]]

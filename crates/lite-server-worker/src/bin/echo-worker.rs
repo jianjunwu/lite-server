@@ -11,12 +11,13 @@ use futures::stream::BoxStream;
 use futures::FutureExt;
 use lite_server_worker::chat::OpenAiFuture;
 use lite_server_worker::{
-    ActiveSequence, Backend, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession, Callback,
-    CallbackFlow, ChatBackend, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage,
-    ChatRequest, ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
-    CompletionResponse, DecoupledSender, EmbeddingObject, EmbeddingRequest, EmbeddingResponse,
-    EmbeddingUsage, InboundPayload, InboundRequest, Method, RequestContext, RouteContext,
-    RouteRequest, RouteResponse, RouteSpec, SequenceId, WorkerResponse,
+    AcceleratorReading, ActiveSequence, Backend, BackendError, BidiChunk, BidiOpen, BidiSender,
+    BidiSession, Callback, CallbackFlow, ChatBackend, ChatChoice, ChatChunk, ChatChunkChoice,
+    ChatDelta, ChatMessage, ChatRequest, ChatResponse, ChatUsage, CompletionChoice,
+    CompletionChunk, CompletionRequest, CompletionResponse, DecoupledSender, EmbeddingObject,
+    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, InboundPayload, InboundRequest, Method,
+    MetricId, MetricKind, RequestContext, RouteContext, RouteRequest, RouteResponse, RouteSpec,
+    SequenceId, SetupContext, WorkerResponse,
 };
 use lite_server_worker_protocol::{CapabilitySet, OpenAiCapabilities, WorkerMetadata};
 use serde_json::{json, Value};
@@ -28,6 +29,8 @@ struct Echo {
     generation: u64,
     /// Per-sequence generation limit for the continuous-batching demo.
     cb_limits: HashMap<SequenceId, usize>,
+    /// Custom counter registered in setup and reported per prediction.
+    hits: Option<MetricId>,
 }
 
 impl Backend for Echo {
@@ -55,6 +58,11 @@ impl Backend for Echo {
 
     fn metadata() -> WorkerMetadata {
         WorkerMetadata::default()
+    }
+
+    async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
+        self.hits = Some(ctx.metrics.register("parity_hits", MetricKind::Counter));
+        Ok(())
     }
 
     async fn decode_request(
@@ -89,6 +97,17 @@ impl Backend for Echo {
             // Deterministic typed error used by the runtime parity suite.
             return Err(BackendError::invalid_request("rejected"));
         }
+        if let Some(hits) = self.hits {
+            ctx.metrics.report(hits, 1.0);
+        }
+        ctx.metrics.report_accelerator(AcceleratorReading {
+            device: "cpu:0".to_string(),
+            accel: "cpu".to_string(),
+            utilization_percent: Some(50.0),
+            memory_used_bytes: Some(1024.0),
+            memory_total_bytes: Some(2048.0),
+            temperature_celsius: None,
+        });
         let mut output = match input.get("input").and_then(Value::as_i64) {
             Some(value) => json!({ "output": value.saturating_mul(2) }),
             None => json!({ "output": input }),
