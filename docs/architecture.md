@@ -631,3 +631,24 @@ Run outside the request path, exception-isolated (failures are logged, never pro
 Driven when a request fails; exception-isolated, never masks the original error.
 
 > `middleware.py` has been deprecated since 0.7.0, replaced by the Callback system. Built-in policy callbacks (RequireApiKey / RateLimit / Cors / LogRequests) were retired in 0.7.6 in favor of declarative `policies` in `config.yaml`, enforced by the Rust core.
+
+## Layering Gate
+
+`tools/check_architecture.py` enforces the 0.9.0 dependency rule on every PR.
+Domain and application code, when those modules land, must not depend on
+`axum`/`tonic`/`zmq` or the `http`/`grpc`/`transport` modules; the client
+protocol codecs in `src/protocol` stay transport-free; `worker` and `ensemble`
+must not import `http`; `registry` must not import `server`; and
+`InferenceQueue` may use the concrete ZMQ client only through its documented
+0.10 exception.
+
+The checker parses `use` trees and inline `crate::` paths, ignores comments,
+strings, and `#[cfg(test)]` modules, and compares the top-level module graph
+with `tools/architecture/module-graph.json`. Allowed inversions are
+path-precise entries in `tools/architecture/allowlist.json`; an entry is a
+failure as soon as its violation disappears, so the exception list cannot
+outlive the debt. Regenerate the graph with
+`python tools/check_architecture.py --update-graph`.
+
+The target layer table and the rationale for each rule are in
+`.agents/notes/proposed/architecture/2026-11-10-layered-request-context-and-seams.md`.

@@ -588,3 +588,21 @@ before_decode_request → [decode_request] → after_decode_request → [predict
 请求失败时驱动，异常隔离，不掩盖原始错误。
 
 > `middleware.py` 自 0.7.0 起已废弃，被 Callback 系统取代。内置策略回调（RequireApiKey / RateLimit / Cors / LogRequests）自 0.7.6 起改为 `config.yaml` 中的声明式 `policies` 配置，由 Rust 内核执行。
+
+## 分层门禁
+
+`tools/check_architecture.py` 在每个 PR 上执行 0.9.0 依赖规则。domain /
+application（模块落地后）不得依赖 `axum`/`tonic`/`zmq` 或
+`http`/`grpc`/`transport` 模块；`src/protocol` 中的客户端协议 codec 保持与
+传输无关；`worker` 与 `ensemble` 不得 import `http`；`registry` 不得 import
+`server`；`InferenceQueue` 只能通过已记录的 0.10 例外使用具体 ZMQ 客户端。
+
+检查器解析 `use` 树与内联 `crate::` 路径，忽略注释、字符串与
+`#[cfg(test)]` 模块，并把顶层模块图与
+`tools/architecture/module-graph.json` 对账。允许的反向依赖以路径级条目
+记录在 `tools/architecture/allowlist.json`；违规一旦消失，对应条目即失败，
+因此例外清单不会比债务活得更久。用
+`python tools/check_architecture.py --update-graph` 重新生成模块图。
+
+目标分层表与每条规则的理由见
+`.agents/notes/proposed/architecture/2026-11-10-layered-request-context-and-seams.md`。

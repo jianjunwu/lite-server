@@ -45,6 +45,22 @@ jobs:
           AGENT_NOTES_ARCHIVE_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python tools/verify_agent_notes.py
 
+  # 0.9.0 分层门禁：禁止的依赖边 + 签入模块图的新鲜度。纯 Python（不装 Rust
+  # 工具链），新反向依赖尽早失败；规则与理由见
+  # .agents/notes/proposed/architecture/2026-11-10-layered-request-context-and-seams.md。
+  architecture:
+    name: architecture layers + module graph
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Self-tests
+        run: python -m unittest discover -s tools/tests -p 'test_*.py'
+      - name: Check layers and graph freshness
+        run: python tools/check_architecture.py
+
   # 蓝图 §6.7 评审 2.4：依赖安全公告扫描（RUSTSEC）。
   cargo-audit:
     name: cargo audit (RUSTSEC advisories)
