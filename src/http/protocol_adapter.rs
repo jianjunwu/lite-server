@@ -10,6 +10,7 @@
 //! type is set explicitly from the codec's `media_type`.
 
 use axum::body::Body;
+use axum::extract::ws::Message;
 use axum::http::{header, StatusCode};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
@@ -87,6 +88,48 @@ pub(crate) fn sse_error_event(
         body: ProtocolBody::Json(sse_error_value(protocol, structured, message)),
     });
     render_sse_frame(protocol, frame).expect("error frames always render")
+}
+
+/// Render one codec stream frame as a WebSocket message.
+///
+/// The codec owns the neutral frame (chunk/end/error); this adapter only
+/// chooses the WS wire representation. Worker chunks are opaque bytes, so a
+/// chunk frame goes out as a Binary message (no UTF-8 validation on the hot
+/// path); WS has no `[DONE]` sentinel, so the native end contract is one
+/// `{"done":true}` text frame.
+pub(crate) fn render_ws_frame(_protocol: ClientProtocol, frame: ProtocolFrame) -> Option<Message> {
+    match frame {
+        ProtocolFrame::Start(_) => None,
+        ProtocolFrame::Chunk(bytes) => Some(Message::Binary(bytes.to_vec())),
+        ProtocolFrame::End => Some(Message::Text(json!({"done": true}).to_string())),
+        ProtocolFrame::Error(error) => match error.body {
+            ProtocolBody::Json(value) => Some(Message::Text(value.to_string())),
+            ProtocolBody::Bytes { bytes, .. } => {
+                Some(Message::Text(String::from_utf8_lossy(&bytes).into_owned()))
+            }
+            ProtocolBody::Empty => None,
+        },
+    }
+}
+
+/// Build an in-band WS error message in the protocol's shape.
+pub(crate) fn ws_error_frame(
+    protocol: ClientProtocol,
+    structured: Option<Value>,
+    message: &str,
+) -> Message {
+    let frame = ProtocolFrame::Error(ProtocolErrorResponse {
+        status: 200,
+        headers: ProtocolHeaders::default(),
+        body: ProtocolBody::Json(sse_error_value(protocol, structured, message)),
+    });
+    render_ws_frame(protocol, frame).expect("error frames always render")
+}
+
+/// Build the coded WS error frame (`{"error":{"code","message"}}`) used when
+/// the transport closes the connection with a close code.
+pub(crate) fn ws_coded_error_frame(code: &str, message: &str) -> Message {
+    Message::Text(json!({"error": {"code": code, "message": message}}).to_string())
 }
 
 fn apply_headers(
@@ -221,5 +264,58 @@ mod tests {
             "application/json"
         );
         assert_eq!(rendered.headers().get("x-worker").unwrap(), "1");
+    }
+
+    fn ws_text(message: Message) -> String {
+        match message {
+            Message::Text(text) => text.to_string(),
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ws_chunk_is_opaque_binary() {
+        let frame = ProtocolFrame::Chunk(Bytes::from_static(b"\xff\x00"));
+        match render_ws_frame(ClientProtocol::Native, frame) {
+            Some(Message::Binary(bytes)) => assert_eq!(bytes, vec![0xff, 0x00]),
+            other => panic!("expected a binary frame, got {other:?}"),
+        }
+        assert!(render_ws_frame(
+            ClientProtocol::Native,
+            ProtocolFrame::Start(crate::application::ir::ProtocolStart {
+                status: 200,
+                headers: ProtocolHeaders::default(),
+                media_type: None,
+            })
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn ws_end_uses_the_done_sentinel() {
+        let message = render_ws_frame(ClientProtocol::Native, ProtocolFrame::End).unwrap();
+        assert_eq!(ws_text(message), r#"{"done":true}"#);
+    }
+
+    #[test]
+    fn ws_error_shape_depends_on_protocol() {
+        let native = ws_error_frame(ClientProtocol::Native, None, "boom");
+        assert_eq!(ws_text(native), r#"{"error":"boom"}"#);
+
+        let structured = serde_json::json!({"type": "invalid_request_error", "message": "bad"});
+        let native = ws_error_frame(ClientProtocol::Native, Some(structured.clone()), "ignored");
+        assert_eq!(ws_text(native), format!(r#"{{"error":{structured}}}"#));
+
+        let openai = ws_error_frame(ClientProtocol::OpenAi, None, "boom");
+        assert_eq!(ws_text(openai), r#"{"error":{"message":"boom"}}"#);
+    }
+
+    #[test]
+    fn ws_coded_error_is_stable() {
+        let message = ws_coded_error_frame("model_not_found", "no such model");
+        assert_eq!(
+            ws_text(message),
+            r#"{"error":{"code":"model_not_found","message":"no such model"}}"#
+        );
     }
 }

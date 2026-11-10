@@ -2,7 +2,9 @@ use super::inference::{build_request_meta, resolve_version};
 use super::*;
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
 use crate::error::{AppError, ProtocolError};
-use crate::http::protocol_adapter::{render_sse_frame, sse_error_event};
+use crate::http::protocol_adapter::{
+    render_sse_frame, render_ws_frame, sse_error_event, ws_coded_error_frame, ws_error_frame,
+};
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
@@ -1284,9 +1286,7 @@ async fn ws_send_error(sink: &mut futures::stream::SplitSink<WebSocket, Message>
         _ => e.error_code(),
     };
     let _ = sink
-        .send(Message::Text(
-            json!({"error": {"code": e.error_code(), "message": e.to_string()}}).to_string(),
-        ))
+        .send(ws_coded_error_frame(e.error_code(), &e.to_string()))
         .await;
     let _ = sink
         .send(Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -1313,9 +1313,7 @@ async fn ws_early_reject(socket: &mut WebSocket, e: &AppError) {
         _ => e.error_code(),
     };
     let _ = socket
-        .send(Message::Text(
-            json!({"error": {"code": e.error_code(), "message": e.to_string()}}).to_string(),
-        ))
+        .send(ws_coded_error_frame(e.error_code(), &e.to_string()))
         .await;
     let _ = socket
         .send(Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -2317,6 +2315,11 @@ async fn handle_ws_stream(
     let stream_id_for_writer = stream_id.clone();
     let cancel_client = Arc::clone(&worker_client);
 
+    // WS carries the native protocol today; the codec supplies the neutral
+    // stream frames and this adapter renders the WebSocket wire messages.
+    let ws_protocol = ClientProtocol::Native;
+    let ws_registry = Arc::clone(&state.protocols);
+
     // S1(b)/S2:ws_start 同时供 writer 收口与 panic 臂使用(Ok/Err 互斥,
     // exactly-once 由两条路径各收口一次保证)。writer 闭包(move)会带走
     // model_name/resolved_version 的所有权——panic 臂需自己的副本。
@@ -2339,6 +2342,12 @@ async fn handle_ws_stream(
         // produced; None when the path did not carry one — cap 0 / unit
         // tests). Early returns above dropped it, releasing the slot.
         let _admission_guard = admission_guard;
+        // The registry owns the native codec; the static instance is the
+        // fallback for tests that build an AppState without one.
+        let ws_codec: &dyn ProtocolCodec = match ws_registry.get(ws_protocol) {
+            Some(codec) => codec,
+            None => &crate::protocol::native::NATIVE_CODEC,
+        };
         let open_time = stream_open_time;
         let mut first_chunk = true;
         let mut last_chunk_time = open_time;
@@ -2414,8 +2423,10 @@ async fn handle_ws_stream(
                     // Bounded, same as the D35 reclaim path.
                     let _ = tokio::time::timeout(
                         streaming::TERMINAL_SEND_TIMEOUT,
-                        ws_sink.send(Message::Text(
-                            json!({"error": "worker exited mid-stream"}).to_string(),
+                        ws_sink.send(ws_error_frame(
+                            ws_protocol,
+                            None,
+                            "worker exited mid-stream",
                         )),
                     )
                     .await;
@@ -2447,7 +2458,7 @@ async fn handle_ws_stream(
                     // reclaim itself; the bound lets a slow client still get it.
                     let _ = tokio::time::timeout(
                         streaming::TERMINAL_SEND_TIMEOUT,
-                        ws_sink.send(Message::Text(json!({"error": msg}).to_string())),
+                        ws_sink.send(ws_error_frame(ws_protocol, None, msg)),
                     )
                     .await;
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
@@ -2468,25 +2479,36 @@ async fn handle_ws_stream(
                         last_chunk_time = std::time::Instant::now();
                         prometheus::record_stream_chunk(&model_name, &resolved_version, "websocket");
                     }
-                    Message::Binary(c.data.to_vec())
+                    match render_ws_frame(
+                        ws_protocol,
+                        ws_codec.stream_frames().chunk(c.data.clone()),
+                    ) {
+                        Some(msg) => msg,
+                        None => continue,
+                    }
                 }
                 Some(pb::stream_response::Payload::Error(e)) => {
-                    // Try to parse as structured error from HTTPException
-                    let event_data = match serde_json::from_str::<serde_json::Value>(&e.message) {
+                    // A structured HTTPException error carries an `error`
+                    // object; plain messages are wrapped by the adapter in the
+                    // protocol's shape.
+                    let structured = match serde_json::from_str::<serde_json::Value>(&e.message) {
                         Ok(val) if val.get("error").and_then(|err| err.get("type")).is_some() => {
-                            json!({"error": val["error"]}).to_string()
+                            Some(val["error"].clone())
                         }
-                        _ => json!({"error": e.message}).to_string(),
+                        _ => None,
                     };
                     // Task D: terminal Error frame → InferenceResponse.
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
-                    Message::Text(event_data)
+                    ws_error_frame(ws_protocol, structured, &e.message)
                 }
                 Some(pb::stream_response::Payload::Done(done)) => {
                     prometheus::record_worker_metrics(&model_name, &resolved_version, done.metrics.as_ref());
                     // Task D: terminal Done frame → InferenceResponse.
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
-                    Message::Text(json!({"done": true}).to_string())
+                    match render_ws_frame(ws_protocol, ws_codec.stream_frames().end()) {
+                        Some(msg) => msg,
+                        None => continue,
+                    }
                 }
                 _ => continue,
             };
