@@ -7,10 +7,18 @@
 //! an `async fn` implementation satisfies the signature.
 
 use std::future::Future;
+use std::path::PathBuf;
+
+use bytes::Bytes;
+use futures::stream::BoxStream;
 
 use crate::capability::CapabilitySet;
-use crate::context::{BatchContext, RequestContext, SetupContext, TeardownContext};
+use crate::context::{
+    BatchContext, ChangeContext, ChangeOutcome, RequestContext, SetupContext, TeardownContext,
+};
 use crate::error::BackendError;
+use crate::routes::{RouteContext, RouteRequest, RouteResponse, RouteSpec};
+use crate::sender::{ActiveSequence, BidiSession, DecoupledSender, SequenceId};
 use crate::wire::{InboundRequest, WorkerResponse};
 
 /// The single worker SDK trait.
@@ -89,5 +97,90 @@ pub trait Backend: Send + Sync + 'static {
         _ctx: &BatchContext<'_>,
     ) -> impl Future<Output = Result<Vec<Self::Output>, BackendError>> + Send {
         async { Err(BackendError::unsupported("unbatch")) }
+    }
+
+    // Regular streaming; the runtime encodes each yielded output.
+
+    fn stream<'a>(
+        &'a self,
+        _input: Self::Input,
+        _ctx: &'a RequestContext,
+    ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
+        Box::pin(futures::stream::once(async {
+            Err::<Self::Output, BackendError>(BackendError::unsupported("stream"))
+        }))
+    }
+
+    // Decoupled 1:N streaming; the model keeps the sender.
+
+    fn predict_decoupled(
+        &self,
+        _input: Self::Input,
+        _ctx: &RequestContext,
+        _sender: DecoupledSender<Self::Output>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::unsupported("predict_decoupled")) }
+    }
+
+    // Bidi streaming; one session per connection.
+
+    fn bidi(
+        &self,
+        _ctx: &RequestContext,
+    ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
+        Err(BackendError::unsupported("bidi"))
+    }
+
+    // Continuous batching.
+
+    fn prefill(
+        &mut self,
+        _seq: SequenceId,
+        _input: Self::Input,
+        _ctx: &RequestContext,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::unsupported("prefill")) }
+    }
+
+    fn step(
+        &mut self,
+        _active: &mut [ActiveSequence<Self::Input>],
+        _ctx: &RequestContext,
+    ) -> impl Future<Output = Result<Vec<Self::Output>, BackendError>> + Send {
+        async { Err(BackendError::unsupported("step")) }
+    }
+
+    fn has_finished(
+        &self,
+        _seq: &SequenceId,
+        _token: Option<&Bytes>,
+        _generated: &[Bytes],
+        _ctx: &RequestContext,
+    ) -> bool {
+        true
+    }
+
+    // Custom routes.
+
+    fn routes(&self) -> Vec<RouteSpec> {
+        Vec::new()
+    }
+
+    fn handle_route(
+        &self,
+        _request: RouteRequest,
+        _ctx: &RouteContext,
+    ) -> impl Future<Output = Result<RouteResponse, BackendError>> + Send {
+        async { Err(BackendError::unsupported("route")) }
+    }
+
+    // Hot reload.
+
+    fn on_file_changed(
+        &mut self,
+        _changed: &[PathBuf],
+        _ctx: &ChangeContext<'_>,
+    ) -> impl Future<Output = Result<ChangeOutcome, BackendError>> + Send {
+        async { Ok(ChangeOutcome::RestartRequired) }
     }
 }

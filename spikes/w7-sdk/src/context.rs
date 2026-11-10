@@ -5,9 +5,11 @@
 //! close to the proposal even where the field set is reduced.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::metrics::MetricsHandle;
 use crate::wire::RequestMeta;
 
 /// Worker-level configuration.
@@ -31,10 +33,6 @@ impl Default for WorkerConfig {
         }
     }
 }
-
-/// Spike stub for the runtime-owned metric handle.
-#[derive(Clone, Debug, Default)]
-pub struct MetricsHandle;
 
 /// Cancellation shared between the runtime and the backend.
 #[derive(Clone, Debug, Default)]
@@ -90,4 +88,20 @@ impl RequestContext {
 pub struct BatchContext<'a> {
     pub requests: &'a [RequestContext],
     pub metrics: &'a MetricsHandle,
+}
+
+/// Context for `Backend::on_file_changed`.
+pub struct ChangeContext<'a> {
+    pub changed: &'a [PathBuf],
+    pub metrics: &'a MetricsHandle,
+}
+
+/// Result of a file-change hook.
+///
+/// `RestartRequired` is the 0.9.0 behavior for source changes; weight/config
+/// hot-swap may return `Reloaded`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChangeOutcome {
+    RestartRequired,
+    Reloaded,
 }

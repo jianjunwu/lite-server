@@ -69,7 +69,7 @@ async fn shared_backend_can_be_spawned() {
 #[tokio::test]
 async fn unsupported_batch_maps_to_501() {
     let backend = EchoBackend;
-    let metrics = MetricsHandle;
+    let metrics = MetricsHandle::new();
     let requests: Vec<RequestContext> = Vec::new();
     let ctx = BatchContext {
         requests: &requests,

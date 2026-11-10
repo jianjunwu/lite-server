@@ -6,18 +6,28 @@
 //! is not a production runtime.
 
 pub mod backend;
+pub mod callback;
 pub mod capability;
 pub mod context;
 pub mod error;
+pub mod metrics;
+pub mod routes;
 pub mod runtime;
+pub mod sender;
 pub mod testkit;
 pub mod wire;
 
 pub use backend::Backend;
+pub use callback::{Callback, CallbackFlow, StreamCloseReason};
 pub use capability::CapabilitySet;
 pub use context::{
-    BatchContext, Cancellation, MetricsHandle, RequestContext, SetupContext, TeardownContext,
-    WorkerConfig,
+    BatchContext, Cancellation, ChangeContext, ChangeOutcome, RequestContext, SetupContext,
+    TeardownContext, WorkerConfig,
 };
 pub use error::BackendError;
+pub use metrics::{AcceleratorReading, MetricId, MetricKind, MetricsHandle};
+pub use routes::{ModelInfo, RouteContext, RouteRequest, RouteResponse, RouteSpec, ServerProxy};
+pub use sender::{
+    ActiveSequence, BidiChunk, BidiOpen, BidiSender, BidiSession, DecoupledSender, SequenceId,
+};
 pub use wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta, WorkerResponse};
