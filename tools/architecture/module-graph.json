@@ -18,6 +18,46 @@
       "http"
     ],
     [
+      "app",
+      "access_control"
+    ],
+    [
+      "app",
+      "admission"
+    ],
+    [
+      "app",
+      "callback"
+    ],
+    [
+      "app",
+      "config"
+    ],
+    [
+      "app",
+      "inference_queue"
+    ],
+    [
+      "app",
+      "metrics"
+    ],
+    [
+      "app",
+      "rate_limit"
+    ],
+    [
+      "app",
+      "registry"
+    ],
+    [
+      "app",
+      "server"
+    ],
+    [
+      "app",
+      "worker"
+    ],
+    [
       "application",
       "domain"
     ],
@@ -208,6 +248,10 @@
     [
       "http",
       "admission"
+    ],
+    [
+      "http",
+      "app"
     ],
     [
       "http",

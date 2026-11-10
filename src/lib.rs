@@ -1,5 +1,6 @@
 pub mod access_control;
 pub mod admission;
+pub mod app;
 pub mod application;
 pub mod audit;
 pub mod callback;

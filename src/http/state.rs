@@ -1,100 +1,11 @@
-use crate::admission::AdmissionCounter;
-use crate::callback::CallbackRunner;
-use crate::config::Config;
-use crate::inference_queue::InferenceQueue;
-use crate::metrics::aggregator::{AlertEngine, AlertThresholds};
-use crate::rate_limit::RateLimiter;
-use crate::registry::ModelRegistry;
-use crate::server::ShutdownState;
-use crate::worker::WorkerManager;
-use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+//! Compatibility re-export for the composition state.
+//!
+//! `AppState` moved to the composition root (`app::state`, H2). Internal code
+//! keeps importing through this module during the transition; new code should
+//! use `crate::app::AppState`. The trait impl stays here because its trait is
+//! an HTTP handler concern and must not pull `http` into the root.
 
-#[derive(Clone)]
-pub struct AppState {
-    pub registry: Arc<ModelRegistry>,
-    pub worker_manager: Arc<WorkerManager>,
-    pub inference_queue: Arc<InferenceQueue>,
-    pub config: Config,
-    /// M5: CLI overrides captured at startup. Drives `/v2/server/config`
-    /// source labels ("cli"); empty when constructed by tests or the embedded
-    /// (non-CLI) entry point. Injected post-`new` like `shutdown_state`.
-    pub cli_overrides: crate::config::CliOverrides,
-    pub repo_path: PathBuf,
-    pub alert_engine: Arc<AlertEngine>,
-    pub shutdown_state: Arc<ShutdownState>,
-    /// C3 (P4-2): set true at the start of graceful shutdown so /livez, /readyz
-    /// fail (LB摘流) and new inference is rejected with 503 while in-flight work
-    /// drains. Defaults false; overridden by start_http_server.
-    pub draining: Arc<AtomicBool>,
-    pub callback_runner: Arc<CallbackRunner>,
-    pub has_hot_reload: Arc<AtomicBool>,
-    pub rate_limiter: Arc<RateLimiter>,
-    /// P-FLOW (§4.0.9): global in-flight admission cap for inference
-    /// requests. Health/admin traffic is exempt (enforced by the HTTP
-    /// middleware / gRPC handler which classify the endpoint).
-    pub admission: AdmissionCounter,
-    /// D27 审计的 key 指纹来源。默认全 Unconfigured（admin fail-closed），
-    /// 启动路径以解析后的实例覆盖（http/mod.rs）——直构 AppState 的单测
-    /// 无需注入也能用（指纹字段为 None）。
-    pub access_control: Arc<crate::access_control::AccessControl>,
-    /// openai-compact(/v1) 专属鉴权门。默认 None（不启用，/v1 现状公开）；
-    /// 启动路径经 OpenaiAuthGate::build 解析后覆盖（http/mod.rs）——单测
-    /// 直构 AppState 后自行注入。只被 openai_compact::mount 的 route_layer
-    /// 消费，其他路由不读。
-    pub openai_auth: Option<Arc<crate::access_control::OpenaiAuthGate>>,
-}
-
-impl AppState {
-    // allow: 构造器参数与字段一一对应(共享状态组装),收参数对象等于再定义
-    // 一个同形 struct,无消歧收益。
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        registry: Arc<ModelRegistry>,
-        worker_manager: Arc<WorkerManager>,
-        inference_queue: Arc<InferenceQueue>,
-        config: Config,
-        repo_path: PathBuf,
-        callback_runner: Arc<CallbackRunner>,
-        has_hot_reload: Arc<AtomicBool>,
-        rate_limiter: Arc<RateLimiter>,
-    ) -> Self {
-        // Canonicalized here, at the boundary where this path becomes an
-        // identity: the H3 config-write suppression ledger keys on
-        // `repo_path.join(model).join(version).join("config.yaml")` while the
-        // watcher looks the entry back up under ITS canonicalized root. Taking
-        // the configured path verbatim (a relative `./model_repo` by default)
-        // made the two spellings differ, so the suppression never fired. See
-        // `config::resolve_repo_path`.
-        let repo_path = crate::config::resolve_repo_path(repo_path);
-        let admission = AdmissionCounter::new(config.server.max_inflight);
-        // Round2 B5: thresholds from config.alerts (defaults = legacy hardcoded).
-        let alert_thresholds = AlertThresholds {
-            queue_depth_warning: config.alerts.queue_depth_warning,
-            queue_depth_critical: config.alerts.queue_depth_critical,
-            p99_ms_warning: config.alerts.p99_ms_warning,
-            p99_ms_critical: config.alerts.p99_ms_critical,
-        };
-        Self {
-            registry,
-            worker_manager,
-            inference_queue,
-            config,
-            cli_overrides: crate::config::CliOverrides::default(),
-            repo_path,
-            alert_engine: Arc::new(AlertEngine::new(alert_thresholds)),
-            shutdown_state: Arc::new(ShutdownState::new()),
-            draining: Arc::new(AtomicBool::new(false)),
-            callback_runner,
-            has_hot_reload,
-            rate_limiter,
-            admission,
-            access_control: Arc::new(crate::access_control::AccessControl::default()),
-            openai_auth: None,
-        }
-    }
-}
+pub use crate::app::state::AppState;
 
 impl crate::http::handlers::HasBodyLimit for std::sync::Arc<AppState> {
     fn max_body_bytes(&self) -> usize {
