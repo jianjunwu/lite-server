@@ -22,6 +22,7 @@ pub enum RequestCapability {
     KserveProtocol,
     OpenAiProtocol,
     OpenAiChat,
+    OpenAiStream,
 }
 
 impl RequestCapability {
@@ -39,6 +40,7 @@ impl RequestCapability {
             Self::KserveProtocol => set.protocols.kserve = true,
             Self::OpenAiProtocol => set.protocols.openai = true,
             Self::OpenAiChat => set.openai.chat = true,
+            Self::OpenAiStream => set.openai.stream = true,
         }
         set
     }
@@ -55,6 +57,7 @@ impl RequestCapability {
             Self::KserveProtocol => "the KServe protocol",
             Self::OpenAiProtocol => "the OpenAI protocol",
             Self::OpenAiChat => "OpenAI chat completions",
+            Self::OpenAiStream => "OpenAI streaming chat",
         }
     }
 }
@@ -176,6 +179,13 @@ mod tests {
                 ..CapabilitySet::none()
             }
         );
+    }
+
+    #[test]
+    fn openai_stream_requirement_maps_to_the_stream_flag() {
+        let requirement = RequestCapability::OpenAiStream.requirement();
+        assert!(requirement.openai.stream);
+        assert!(!requirement.openai.chat);
     }
 
     #[test]

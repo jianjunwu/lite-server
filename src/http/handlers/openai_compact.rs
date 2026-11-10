@@ -85,7 +85,7 @@ struct OpenAiRoute {
     stream: bool,
 }
 
-fn json_body_bytes(body: &RequestBody) -> Result<&[u8], AppError> {
+pub(crate) fn json_body_bytes(body: &RequestBody) -> Result<&[u8], AppError> {
     match body {
         RequestBody::Json(bytes) => Ok(bytes.as_ref()),
         RequestBody::TritonBinary {
@@ -129,16 +129,20 @@ fn parse_route(body: &RequestBody) -> Result<OpenAiRoute, AppError> {
 /// `CanonicalError` is the codec's protocol-neutral form; the transport
 /// boundary only carries `AppError`, so the fields are moved across without
 /// flattening `param`/`code` (SDKs surface them to the caller).
+pub(crate) fn validation_app_error(error: crate::protocol::CanonicalError) -> AppError {
+    AppError::ModelError(Box::new(crate::error::ModelErrorData {
+        status_code: error.status.as_u16(),
+        error_type: error.error_type,
+        detail: error.message,
+        code: error.code,
+        param: error.param,
+        headers: error.headers,
+    }))
+}
+
 fn validation_error(error: crate::protocol::CanonicalError) -> ProtocolError {
     ProtocolError {
-        error: AppError::ModelError(Box::new(crate::error::ModelErrorData {
-            status_code: error.status.as_u16(),
-            error_type: error.error_type,
-            detail: error.message,
-            code: error.code,
-            param: error.param,
-            headers: error.headers,
-        })),
+        error: validation_app_error(error),
         protocol: crate::protocol::ApiProtocol::OpenaiCompact,
     }
 }

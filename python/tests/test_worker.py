@@ -1478,6 +1478,62 @@ class TestAsyncLoop:
         done_resp.ParseFromString(socket._msgs[3])
         assert done_resp.stream.HasField("done")
 
+    def test_typed_chat_stream_dispatches_to_chat_api(self):
+        from lite_server.chat import (
+            ChatAPI,
+            ChatChunk,
+            ChatChunkChoice,
+            ChatDelta,
+        )
+
+        class ChatStreamModel(ChatAPI, LitAPI):
+            async def chat_stream(self, request, ctx=None):
+                assert request.messages[0].content == "hi"
+                yield ChatChunk(
+                    id="backend",
+                    created=1,
+                    model=request.model,
+                    choices=[ChatChunkChoice(
+                        index=0, delta=ChatDelta(content="a")
+                    )],
+                )
+                yield ChatChunk(
+                    id="backend",
+                    created=1,
+                    model=request.model,
+                    choices=[ChatChunkChoice(
+                        index=0, delta=ChatDelta(content="b"),
+                        finish_reason="stop",
+                    )],
+                )
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="chat-stream",
+            stream=StreamRequest(stream_id="cs", open=StreamOpen(data=json.dumps({
+                "model": "echo",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode())),
+        )
+        req.stream.open.meta.operation = "chat"
+        socket.inject(req.SerializeToString())
+        drive_loop(ChatStreamModel(), socket)
+
+        assert len(socket._msgs) == 3, f"Expected 2 chunks + done, got {len(socket._msgs)}"
+        contents = []
+        for i in range(2):
+            resp = Response()
+            resp.ParseFromString(socket._msgs[i])
+            assert resp.stream.stream_id == "cs"
+            data = json.loads(resp.stream.chunk.data)
+            assert data["object"] == "chat.completion.chunk"
+            contents.append(data["choices"][0]["delta"].get("content"))
+        assert contents == ["a", "b"]
+        done = Response()
+        done.ParseFromString(socket._msgs[2])
+        assert done.stream.HasField("done")
+
     def test_async_stream_with_sync_generator(self):
         class SyncStreamModel(LitAPI):
             def predict(self, x):

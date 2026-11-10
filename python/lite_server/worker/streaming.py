@@ -11,6 +11,7 @@ import logging
 import time
 from typing import Any, Callable
 
+from lite_server import _json
 from lite_server.api import LitAPI
 from lite_server.context import Headers, RequestContext, RequestMeta
 from lite_server.exceptions import HTTPException
@@ -510,6 +511,55 @@ async def _handle_stream_async(
             await pipe.run_on_stream_close(entry.ctx, "cancel")
 
 
+async def _consume_chat_stream(
+    lit_api: LitAPI,
+    stream_id: str,
+    data: bytes,
+    meta: RequestMeta,
+    socket,
+    log: logging.Logger,
+):
+    """Drive ``ChatAPI.chat_stream`` and emit one frame per ChatChunk.
+
+    The Rust server owns identity, the role delta, the usage chunk, and the
+    terminal ``[DONE]``; this loop only serializes the backend's typed chunks.
+    """
+    from lite_server.chat import ChatRequest
+
+    try:
+        request = ChatRequest.from_wire(_parse_json_payload(data))
+        ctx = RequestContext(meta=meta, mode="stream")
+        stream = lit_api.chat_stream(request, ctx)
+        if inspect.isawaitable(stream):
+            stream = await stream
+        async for chunk in stream:
+            await socket.send(
+                _make_stream_chunk(
+                    stream_id, _json.dumps(chunk.to_wire()), is_final=False
+                ).SerializeToString()
+            )
+        await socket.send(_make_stream_done(stream_id).SerializeToString())
+    except asyncio.CancelledError:
+        raise
+    except HTTPException as e:
+        log.warning("chat stream %s rejected: %s", stream_id, e.detail)
+        await socket.send(
+            _make_stream_error(
+                stream_id, e.detail, error_type=e.error_type, code=e.code,
+                param=e.param,
+            ).SerializeToString()
+        )
+        await socket.send(_make_stream_done(stream_id).SerializeToString())
+    except Exception as e:
+        log.error("chat stream %s failed: %s", stream_id, _format_exc_brief(e))
+        await socket.send(
+            _make_stream_error(
+                stream_id, f"{type(e).__name__}: {e}"
+            ).SerializeToString()
+        )
+        await socket.send(_make_stream_done(stream_id).SerializeToString())
+
+
 async def _handle_stream_open_async(
     lit_api: LitAPI,
     stream_req: StreamRequest,
@@ -527,6 +577,21 @@ async def _handle_stream_open_async(
         route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
     )
     pipe = _get_pipeline(lit_api)
+
+    # --- Typed OpenAI chat streaming --------------------------------------
+    # The server sets the `chat` operation when the model advertises
+    # `openai.stream`; it owns the SSE framing and the terminal marker.
+    if (
+        open_req is not None
+        and open_req.HasField("meta")
+        and open_req.meta.HasField("operation")
+        and open_req.meta.operation == "chat"
+    ):
+        task = asyncio.create_task(
+            _consume_chat_stream(lit_api, stream_id, data, meta, socket, log)
+        )
+        active_streams[stream_id] = task
+        return
 
     # --- Decoupled streaming (predict_decoupled, P9-1) --------------------
     # The additive StreamOpen.decoupled flag is set by the Rust DecoupledInfer

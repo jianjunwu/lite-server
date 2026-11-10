@@ -108,6 +108,171 @@ impl StreamCancel {
     }
 }
 
+// ===== Typed OpenAI chat streams =====
+
+/// Server-owned identity and framing state for one typed chat stream.
+///
+/// The backend emits content/tool-call deltas and a finish reason; the server
+/// owns the stream `id`/`created`/`model`, the opening role delta, the usage
+/// chunk, and the terminal `[DONE]`.
+struct ChatStreamState {
+    id: String,
+    created: u64,
+    model: String,
+    include_usage: bool,
+    usage: Option<crate::application::ir::ChatUsage>,
+    finish_seen: bool,
+}
+
+impl ChatStreamState {
+    fn new(request: &crate::application::ir::ChatRequest, model: &str) -> Self {
+        Self {
+            id: format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
+            created: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            model: model.to_string(),
+            include_usage: request
+                .stream_options
+                .is_some_and(|options| options.include_usage),
+            usage: None,
+            finish_seen: false,
+        }
+    }
+
+    fn chunk(
+        &self,
+        choices: Vec<crate::application::ir::ChatChunkChoice>,
+        usage: Option<crate::application::ir::ChatUsage>,
+    ) -> Vec<u8> {
+        let chunk = crate::application::ir::ChatChunk {
+            id: self.id.clone(),
+            object: "chat.completion.chunk".to_string(),
+            created: self.created,
+            model: self.model.clone(),
+            choices,
+            usage,
+        };
+        serde_json::to_vec(&chunk).unwrap_or_default()
+    }
+
+    /// The first chunk carries the assistant role; it is emitted before any
+    /// backend delta.
+    fn initial_chunk(&self) -> Vec<u8> {
+        self.chunk(
+            vec![crate::application::ir::ChatChunkChoice {
+                index: 0,
+                delta: crate::application::ir::ChatDelta {
+                    role: Some("assistant".to_string()),
+                    content: Some(String::new()),
+                    tool_calls: None,
+                },
+                finish_reason: None,
+                logprobs: None,
+            }],
+            None,
+        )
+    }
+
+    /// Normalize one backend chunk and return its wire bytes.
+    ///
+    /// Usage is buffered for the trailing usage-only chunk, the role is owned
+    /// by the server, and unknown finish reasons map to `stop`.
+    fn transform(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, serde_json::Error> {
+        let mut chunk: crate::application::ir::ChatChunk = serde_json::from_slice(data)?;
+        chunk.id = self.id.clone();
+        chunk.object = "chat.completion.chunk".to_string();
+        chunk.created = self.created;
+        chunk.model = self.model.clone();
+        if let Some(usage) = chunk.usage.take() {
+            self.usage = Some(usage);
+        }
+        for choice in &mut chunk.choices {
+            choice.delta.role = None;
+            if let Some(reason) = choice.finish_reason.take() {
+                choice.finish_reason =
+                    crate::protocol::openai_codec::normalize_finish_reason(Some(reason));
+                if choice.finish_reason.is_some() {
+                    self.finish_seen = true;
+                }
+            }
+        }
+        if chunk.choices.is_empty() {
+            // Usage-only or content-free backend frame: nothing to forward.
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_vec(&chunk)?))
+    }
+
+    /// Frames emitted after the worker ends, before `[DONE]`: a synthesized
+    /// finish reason when the backend omitted one, then the usage-only chunk.
+    fn finish_frames(&mut self) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        if !self.finish_seen {
+            frames.push(self.chunk(
+                vec![crate::application::ir::ChatChunkChoice {
+                    index: 0,
+                    delta: crate::application::ir::ChatDelta::default(),
+                    finish_reason: Some("stop".to_string()),
+                    logprobs: None,
+                }],
+                None,
+            ));
+            self.finish_seen = true;
+        }
+        if self.include_usage {
+            match self.usage.take() {
+                Some(usage) => frames.push(self.chunk(Vec::new(), Some(usage))),
+                None => tracing::warn!(
+                    model = %self.model,
+                    "chat stream requested include_usage but the backend reported no usage"
+                ),
+            }
+        }
+        frames
+    }
+}
+
+/// Detect and decode a first-class streaming chat request.
+///
+/// Returns `None` for every model that does not advertise `openai.chat`, which
+/// keeps the legacy thin-forward stream unchanged. A model that advertises the
+/// surface but not streaming is rejected by the capability gate.
+fn first_class_chat_request(
+    state: &AppState,
+    model_name: &str,
+    resolved_version: &str,
+    body: &RequestBody,
+) -> Result<Option<crate::application::ir::ChatRequest>, AppError> {
+    let Some(mv) = state.registry.get(model_name, Some(resolved_version)) else {
+        return Ok(None);
+    };
+    let Some(capabilities) = mv.capabilities else {
+        return Ok(None);
+    };
+    if !capabilities.openai.chat {
+        return Ok(None);
+    }
+    use crate::application::capability_gate::{ensure_capability, RequestCapability};
+    for required in [
+        RequestCapability::OpenAiProtocol,
+        RequestCapability::OpenAiChat,
+        RequestCapability::OpenAiStream,
+    ] {
+        ensure_capability(model_name, resolved_version, &capabilities, required)?;
+    }
+    let bytes = super::openai_compact::json_body_bytes(body)?;
+    let request = crate::protocol::openai_codec::parse_chat_request(bytes)
+        .map_err(super::openai_compact::validation_app_error)?;
+    if !request.stream {
+        return Err(AppError::InvalidRequestBody(
+            "stream must be true on the streaming endpoint".to_string(),
+        ));
+    }
+    Ok(Some(request))
+}
+
 // ===== SSE Streaming =====
 
 pub async fn sse_infer_handler(
@@ -516,18 +681,35 @@ async fn sse_infer_impl(
     }
 
     let deadline = crate::deadline::resolve_from_http(&headers, state.config.server.timeout);
-    let payload_bytes = body.bytes();
-    // D11: record body size with content-type label.
-    prometheus::record_request_body_bytes(body.kind(), "/predict", payload_bytes.len());
+    let body_bytes = body.bytes();
+    // D11: record the client body size with the content-type label.
+    prometheus::record_request_body_bytes(body.kind(), "/predict", body_bytes.len());
     // Record onto the inference span explicitly — `Span::current()` here is
     // the ambient (http.server) span since this span is only entered via
     // in_scope below; recording on current() silently dropped the fields
     // (0.8.3 audit B4).
-    span.record("body_bytes", payload_bytes.len() as i64);
+    span.record("body_bytes", body_bytes.len() as i64);
     span.record("body_kind", body.kind());
+
+    // A model that advertises `openai.chat` receives the serialized typed
+    // request under the `chat` operation; every other model keeps the raw
+    // body and the legacy stream pipeline.
+    let chat_request = if frame == SseFrameStyle::Openai {
+        first_class_chat_request(state.as_ref(), &model_name, &resolved_version, &body)?
+    } else {
+        None
+    };
+    let payload_bytes = match &chat_request {
+        Some(request) => bytes::Bytes::from(
+            serde_json::to_vec(request)
+                .map_err(|error| AppError::Internal(format!("serialize chat request: {error}")))?,
+        ),
+        None => body_bytes.clone(),
+    };
+
     // B1 (cluster A): only a client-specified deadline rides the stream meta
     // — the server.timeout fallback must not truncate streams worker-side.
-    let meta = span.in_scope(|| {
+    let mut meta = span.in_scope(|| {
         build_request_meta(
             &headers,
             payload_bytes.clone(),
@@ -536,6 +718,12 @@ async fn sse_infer_impl(
             deadline.stream_meta_unix_ns(),
         )
     });
+    if chat_request.is_some() {
+        meta.operation = Some("chat".to_string());
+    }
+    let chat_stream = chat_request
+        .as_ref()
+        .map(|request| ChatStreamState::new(request, &model_name));
     // P-DEADLINE (方案 C): overall deadline only when the CLIENT specified one;
     // chunk-idle reclaim is ALWAYS on (decoupled parity) so a stuck stream is
     // recovered instead of hanging unbounded. Long streams keep flowing untouched.
@@ -700,6 +888,7 @@ async fn sse_infer_impl(
         let _ensemble_permit = ensemble_permit;
         // RN-13 (D9-A): the admission slot is held for the stream's lifetime.
         let _admission_guard = admission_guard;
+        let mut chat_stream = chat_stream;
         let sse_codec: &dyn ProtocolCodec = protocol_registry
             .get(sse_protocol)
             .unwrap_or(&crate::protocol::native::NATIVE_CODEC);
@@ -722,6 +911,19 @@ async fn sse_infer_impl(
         // None = off (the select arm pends).
         let mut ka_ticker = sse_keepalive_interval
             .map(|d| tokio::time::interval_at(tokio::time::Instant::now() + d, d));
+
+        // The first chat chunk carries the assistant role. The server emits it
+        // before any backend delta so the client can initialize the message.
+        if let Some(chat) = chat_stream.as_ref() {
+            if let Some(event) = render_sse_frame(
+                sse_protocol,
+                sse_codec
+                    .stream_frames()
+                    .chunk(bytes::Bytes::from(chat.initial_chunk())),
+            ) {
+                let _ = event_tx.send(Ok(event)).await;
+            }
+        }
 
         loop {
             let chunk = match tokio::select! {
@@ -816,16 +1018,40 @@ async fn sse_infer_impl(
                         last_chunk_time = std::time::Instant::now();
                         prometheus::record_stream_chunk(&model_name, &resolved_version, "sse");
                     }
-                    // m7 (D20): ensemble streams on text endpoints must be
-                    // UTF-8 — a binary chunk that slipped past the static D7
-                    // 400 (model flag unset) closes with an Error frame +
-                    // type_mismatch (the stream is open; the status code is
-                    // already committed). Validation is stream-level: a
-                    // multi-byte codepoint split across chunk boundaries is
-                    // text, not binary (direct path tolerates it lossily;
-                    // here it is reassembled exactly). Non-ensemble keeps the
-                    // lossy path.
-                    if is_ensemble {
+                    // A typed chat stream carries serialized ChatChunk frames;
+                    // the server normalizes identity, role, and usage before
+                    // framing them.
+                    if let Some(chat) = chat_stream.as_mut() {
+                        match chat.transform(&c.data) {
+                            Ok(Some(data)) => render_sse_frame(
+                                sse_protocol,
+                                sse_codec.stream_frames().chunk(bytes::Bytes::from(data)),
+                            ),
+                            Ok(None) => None,
+                            Err(error) => {
+                                tracing::error!(
+                                    stream_id = %stream_id,
+                                    error = %error,
+                                    "backend returned an invalid chat chunk"
+                                );
+                                type_mismatch = true;
+                                Some(sse_error_event(
+                                    sse_protocol,
+                                    None,
+                                    "backend returned an invalid chat chunk",
+                                ))
+                            }
+                        }
+                    } else if is_ensemble {
+                        // m7 (D20): ensemble streams on text endpoints must be
+                        // UTF-8 — a binary chunk that slipped past the static D7
+                        // 400 (model flag unset) closes with an Error frame +
+                        // type_mismatch (the stream is open; the status code is
+                        // already committed). Validation is stream-level: a
+                        // multi-byte codepoint split across chunk boundaries is
+                        // text, not binary (direct path tolerates it lossily;
+                        // here it is reassembled exactly). Non-ensemble keeps the
+                        // lossy path.
                         match ensemble_chunk_utf8(&mut utf8_pending, &c.data) {
                             Ok(Some(s)) => render_sse_frame(
                                 sse_protocol,
@@ -883,6 +1109,22 @@ async fn sse_infer_impl(
                             stream_id = %stream_id,
                             "ensemble stream ended with an incomplete UTF-8 tail; bytes dropped"
                         );
+                    }
+                    if let Some(chat) = chat_stream.as_mut() {
+                        for data in chat.finish_frames() {
+                            let Some(event) = render_sse_frame(
+                                sse_protocol,
+                                sse_codec.stream_frames().chunk(bytes::Bytes::from(data)),
+                            ) else {
+                                continue;
+                            };
+                            let _ = streaming::send_bounded(
+                                stream_deadline,
+                                stream_idle,
+                                event_tx.send(Ok(event)),
+                            )
+                            .await;
+                        }
                     }
                     render_sse_frame(sse_protocol, sse_codec.stream_frames().end())
                 }
@@ -2555,6 +2797,74 @@ mod tests {
     /// Test helper: wrap a JSON `Value` as `RequestBody::Json(Bytes)`.
     fn json_body(v: serde_json::Value) -> RequestBody {
         RequestBody::Json(bytes::Bytes::from(serde_json::to_vec(&v).unwrap()))
+    }
+
+    #[test]
+    fn chat_stream_state_owns_identity_and_usage() {
+        let request = crate::application::ir::ChatRequest {
+            stream: true,
+            stream_options: Some(crate::application::ir::StreamOptions {
+                include_usage: true,
+            }),
+            ..Default::default()
+        };
+        let mut state = ChatStreamState::new(&request, "echo");
+
+        let initial: serde_json::Value = serde_json::from_slice(&state.initial_chunk()).unwrap();
+        assert_eq!(initial["object"], "chat.completion.chunk");
+        assert_eq!(initial["model"], "echo");
+        assert_eq!(initial["choices"][0]["delta"]["role"], "assistant");
+
+        let worker = serde_json::json!({
+            "id": "backend-id",
+            "created": 1,
+            "model": "backend-model",
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": "hi"},
+                "finish_reason": "mystery"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+        });
+        let transformed = state
+            .transform(&serde_json::to_vec(&worker).unwrap())
+            .unwrap()
+            .expect("content chunk forwards");
+        let value: serde_json::Value = serde_json::from_slice(&transformed).unwrap();
+        assert_eq!(value["id"], initial["id"], "the server owns the stream id");
+        assert_eq!(value["model"], "echo", "the server owns the model name");
+        assert!(
+            value["choices"][0]["delta"].get("role").is_none(),
+            "the server owns the role delta"
+        );
+        assert_eq!(
+            value["choices"][0]["finish_reason"], "stop",
+            "unknown backend reasons map to stop"
+        );
+        assert!(
+            value.get("usage").is_none(),
+            "usage is split into its own trailing chunk"
+        );
+
+        let frames = state.finish_frames();
+        assert_eq!(frames.len(), 1, "only the usage-only chunk remains");
+        let usage: serde_json::Value = serde_json::from_slice(&frames[0]).unwrap();
+        assert_eq!(usage["choices"], serde_json::json!([]));
+        assert_eq!(usage["usage"]["total_tokens"], 3);
+    }
+
+    #[test]
+    fn chat_stream_state_synthesizes_a_finish_reason() {
+        let request = crate::application::ir::ChatRequest {
+            stream: true,
+            ..Default::default()
+        };
+        let mut state = ChatStreamState::new(&request, "echo");
+        let frames = state.finish_frames();
+        assert_eq!(frames.len(), 1);
+        let value: serde_json::Value = serde_json::from_slice(&frames[0]).unwrap();
+        assert_eq!(value["choices"][0]["finish_reason"], "stop");
+        assert!(value.get("usage").is_none());
     }
     use crate::callback::{Callback, CallbackRunner, InferenceContext, Protocol};
     use crate::config::ModelConfig;
