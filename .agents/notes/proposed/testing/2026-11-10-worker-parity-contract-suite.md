@@ -100,6 +100,10 @@ Kinds:
   `{"kind": "error"}`, or `{"kind": "cancelled"}`.
 - `bidi` — ordered open/chunk/close frames and expected output frames.
 - `worker` — a worker-protocol request/response pair for C1/C2 (no HTTP).
+  An `http` fixture may also be consumed at C1/C2 through its worker projection
+  (decoded body and headers); a dedicated `worker` fixture is needed only when
+  the request cannot be derived from the HTTP shape (for example, protocol-level
+  retry/cancel frames).
 - `lifecycle` — setup/warmup/teardown/respawn/file-change actions and expected
   observable state.
 - `metrics` — expected metric names/types and value assertions (ranges or exact).

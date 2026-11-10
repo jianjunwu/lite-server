@@ -52,10 +52,10 @@ sessions, and a single capability declaration. The hard parts are:
    it against config and advertises it in the handshake. Contract tests prove it
    matches behavior; Rust cannot reflect over method implementations, so the
    const plus the suite is the guard.
-4. Native async for `Backend` methods (the exact spelling is `async fn` or
-   `impl Future + Send`, chosen by W7 for spawn safety). `Callback<B>` and
-   `BidiSession<O>` use `#[async_trait]` because they are heterogeneous,
-   dynamically dispatched chains/sessions.
+4. Native async for `Backend` methods: `impl Future<Output = ...> + Send`
+   return types with `async fn` implementations (spike-verified on the pinned
+   toolchain). `Callback<B>` and `BidiSession<O>` use `#[async_trait]` because
+   they are heterogeneous, dynamically dispatched chains/sessions.
 5. Contexts are typed, borrowed values. No task-local or ambient request state;
    no transport types (`axum`, `tonic`) in the SDK. Mutation happens only
    through explicit `&mut` callback contexts or senders.
@@ -68,7 +68,7 @@ sessions, and a single capability declaration. The hard parts are:
 ### Backend trait
 
 ```rust
-pub trait Backend: Send + 'static {
+pub trait Backend: Send + Sync + 'static {
     type Input: Send + 'static;
     type Output: Send + 'static;
     type BatchedInput: Send + 'static;  // () when batching is unsupported
@@ -417,6 +417,26 @@ actionable error, never a request-time surprise.
 or route code at runtime is not supported; Rust callbacks/routes are compiled
 and registered at startup. Same-`model.py` compatibility is not a goal.
 
+### Spike findings (2026-11-10)
+
+A standalone spike (`spikes/w7-sdk`) implemented this surface with an echo
+backend, object-safety probes, and the `unary_json` fixture at C1/C2. It
+resolved the async spelling and exposed four follow-ups:
+
+- `Backend` must be `Send + Sync + 'static`; `Send` alone cannot move a shared
+  `Arc<B>` into a spawned request task. The trait definition above reflects
+  this.
+- `impl Future + Send` with `async fn` implementations compiles on the pinned
+  toolchain and keeps the hot path unboxed; `#[async_trait]` is only needed at
+  the dynamic edges.
+- `CAPABILITIES` being a const means scripted capability variants are types
+  (marker types in the testkit), not instance flags.
+- `stream` borrowing `&self` conflicts with `&mut self` continuous batching;
+  W13/W14 must choose between a `'static` stream, interior mutability, or
+  declaring `STREAM` and `CONTINUOUS_BATCHING` mutually exclusive.
+
+Detailed evidence: `spikes/w7-sdk/FINDINGS.md`.
+
 ## Alternatives considered
 
 **One trait per capability with a runtime capability registry.** Rejected:
@@ -459,6 +479,9 @@ the macro would be brittle and the capability truth would still need tests.
 
 - `Backend` compiles on the pinned toolchain with default methods and an
   `echo` backend implementing the core pipeline.
+- The W7 spike (`spikes/w7-sdk`) compiles the full surface, proves the dynamic
+  edges object-safe, and passes `unary_json` at C1/C2; its findings are folded
+  into this note.
 - Every Python method/feature in the mapping table has a Rust method or context
   equivalent; no row is left as "TBD".
 - A backend can set batched types to `()` and still compile; an unsupported
@@ -482,10 +505,10 @@ the macro would be brittle and the capability truth would still need tests.
   a capability trait only if the default-method ergonomics prove untenable.
 - **Associated-type boilerplate.** Unused batching types still need `()`.
   Mitigation: document the minimum implementation and provide a template.
-- **Send/async spelling.** `async fn` in traits does not expose a `Send` bound;
-  W7 must choose the exact `impl Future + Send`/`async_trait` spelling and
-  verify the runtime can spawn it. This is a compile-time detail, not a semantic
-  contract change.
+- **Send/async spelling (resolved by the spike).** `impl Future + Send` return
+  types with `async fn` implementations compile and spawn; `Backend` also needs
+  `Sync`. The remaining risk is an implementor writing a non-`Send` async body,
+  which the compiler rejects against the signature.
 - **Capability const drift.** A backend can advertise a capability it does not
   implement. Mitigation: contract tests call every advertised capability and
   every `unsupported` path; W20 is the release gate.
@@ -495,6 +518,10 @@ the macro would be brittle and the capability truth would still need tests.
 - **Senders and backpressure.** Decoupled/bidi senders must respect
   cancellation, idle timeout, and backpressure. Mitigation: the runtime owns the
   bounded channel; `send().await` blocks, `cancel()` fails pending sends.
+- **Streaming borrows vs continuous batching.** `stream` borrows `&self` for
+  the stream's lifetime, so `&mut self` `prefill`/`step` cannot run
+  concurrently. Mitigation: choose a `'static` stream, interior mutability, or
+  mutually exclusive capabilities before W13/W14.
 - **Type-erasure between Python and Rust.** Python's `Any` and Rust's
   associated types can produce different observable behavior (dict vs struct,
   None vs Option). Mitigation: fixtures assert wire output, not internal types.
