@@ -2,7 +2,10 @@
 //! construction, and stderr capture/classification for crash diagnostics.
 
 use super::hooks::{execute_hook, policies_from_config};
-use super::launch::{python_launch_spec, PythonWorkerParams};
+use super::launch::{
+    ensure_supported_backend, python_launch_spec, rust_launch_spec, PythonWorkerParams,
+    RustWorkerParams,
+};
 use super::{HookTasks, WorkerManager, WorkerProcess};
 use crate::error::AppError;
 use crate::inference_queue::model_version_key;
@@ -863,20 +866,41 @@ impl WorkerManager {
         // The factory is the single source of truth for argv/CWD/env, so a
         // respawn cannot drift from the load-time spawn (B7: a replacement
         // silently ran with the server's CWD before they were unified).
+        ensure_supported_backend(model_config.backend, model_name, version)
+            .map_err(|error| AppError::Config(error.to_string()))?;
         let python_module_dir = Self::find_python_module_path();
-        let spec = python_launch_spec(&PythonWorkerParams {
-            model_name,
-            version,
-            model_dir: &model_dir,
-            device: &device,
-            worker_id: worker_id as usize,
-            endpoint: &endpoint,
-            log_level: &self.log_level,
-            continuous_batching: model_config.continuous_batching,
-            server_http: self.server_http.as_deref(),
-            startup_timeout: model_config.startup_timeout,
-            python_module_dir: python_module_dir.as_deref(),
-        });
+        let spec = match model_config.backend {
+            crate::domain::BackendKind::Rust => rust_launch_spec(&RustWorkerParams {
+                model_name,
+                version,
+                model_dir: &model_dir,
+                executable: model_config
+                    .backend_executable
+                    .as_deref()
+                    .unwrap_or_default(),
+                manifest: model_config.backend_manifest.as_deref().unwrap_or_default(),
+                device: &device,
+                worker_id: worker_id as usize,
+                endpoint: &endpoint,
+                log_level: &self.log_level,
+                continuous_batching: model_config.continuous_batching,
+                server_http: self.server_http.as_deref(),
+                startup_timeout: model_config.startup_timeout,
+            }),
+            _ => python_launch_spec(&PythonWorkerParams {
+                model_name,
+                version,
+                model_dir: &model_dir,
+                device: &device,
+                worker_id: worker_id as usize,
+                endpoint: &endpoint,
+                log_level: &self.log_level,
+                continuous_batching: model_config.continuous_batching,
+                server_http: self.server_http.as_deref(),
+                startup_timeout: model_config.startup_timeout,
+                python_module_dir: python_module_dir.as_deref(),
+            }),
+        };
 
         let mut child = spec
             .to_command()

@@ -1,0 +1,35 @@
+[package]
+name = "lite-server-worker"
+version = "0.8.13-rc1"
+edition = "2021"
+description = "Rust worker runtime and SDK for lite-server backends"
+license = "Apache-2.0"
+
+[dependencies]
+# Wire contract shared with the core: handshake, capabilities, backend identity.
+lite-server-worker-protocol = { path = "../lite-server-worker-protocol", version = "0.8.13-rc1" }
+
+async-trait = "0.1"
+bytes = { version = "1.8", features = ["serde"] }
+futures = "0.3"
+mime = "0.3"
+prost = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zmq = "0.10"
+
+[build-dependencies]
+prost-build = "0.13"
+
+[dev-dependencies]
+tokio = { version = "1.40", features = ["full"] }
+
+# Reference backend used by the contract kit and the core's Rust-backend e2e
+# test. It is a binary target so `cargo test` builds it alongside the crate.
+[[bin]]
+name = "echo-worker"
+path = "src/bin/echo-worker.rs"

@@ -1,0 +1,289 @@
+//! Request pipeline execution shared by every dispatch shape.
+//!
+//! One implementation owns the order of backend calls and the callback chain,
+//! so unary, batch, and streaming cannot drift in callback semantics.
+
+use std::sync::Arc;
+
+use crate::backend::Backend;
+use crate::callback::{Callback, CallbackFlow};
+use crate::context::{BatchContext, RequestContext};
+use crate::error::BackendError;
+use crate::metrics::MetricsHandle;
+use crate::wire::{InboundRequest, WorkerResponse};
+
+/// Runs one request through the backend pipeline and callback chain.
+pub(crate) struct Pipeline<'a, B: Backend> {
+    backend: &'a B,
+    callbacks: &'a [Arc<dyn Callback<B>>],
+    metrics: &'a MetricsHandle,
+}
+
+impl<'a, B: Backend> Pipeline<'a, B> {
+    pub(crate) fn new(
+        backend: &'a B,
+        callbacks: &'a [Arc<dyn Callback<B>>],
+        metrics: &'a MetricsHandle,
+    ) -> Self {
+        Self {
+            backend,
+            callbacks,
+            metrics,
+        }
+    }
+
+    async fn notify_error(&self, ctx: &RequestContext, error: &BackendError) {
+        for callback in self.callbacks {
+            callback.on_error(ctx, error).await;
+        }
+    }
+
+    /// Decode → predict → encode for one request.
+    pub(crate) async fn run_unary(
+        &self,
+        mut request: InboundRequest,
+        ctx: &mut RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        for callback in self.callbacks {
+            match callback.before_decode_request(&mut request, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => return Ok(merge_ctx_headers(response, ctx)),
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut input = match self.backend.decode_request(request, ctx).await {
+            Ok(input) => input,
+            Err(error) => {
+                self.notify_error(ctx, &error).await;
+                return Err(error);
+            }
+        };
+        for callback in self.callbacks {
+            match callback.after_decode_request(&mut input, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => return Ok(merge_ctx_headers(response, ctx)),
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut output = match self.backend.predict(input, ctx).await {
+            Ok(output) => output,
+            Err(error) => {
+                self.notify_error(ctx, &error).await;
+                return Err(error);
+            }
+        };
+        for callback in self.callbacks {
+            match callback.after_predict(&mut output, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => return Ok(merge_ctx_headers(response, ctx)),
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    return Err(error);
+                }
+            }
+        }
+
+        let response = match self.backend.encode_response(output, ctx).await {
+            Ok(response) => merge_ctx_headers(response, ctx),
+            Err(error) => {
+                self.notify_error(ctx, &error).await;
+                return Err(error);
+            }
+        };
+        let mut response = response;
+        for callback in self.callbacks {
+            if let Err(error) = callback.after_encode_response(&mut response, ctx).await {
+                self.notify_error(ctx, &error).await;
+                return Err(error);
+            }
+        }
+        Ok(response)
+    }
+
+    /// Decode each item, run one batched predict, then unbatch and encode.
+    ///
+    /// A per-item decode/encode failure only fails that item; a batch-level
+    /// failure fails every item that reached it.
+    pub(crate) async fn run_batch(
+        &self,
+        requests: Vec<InboundRequest>,
+        ctxs: &mut [RequestContext],
+    ) -> Vec<Result<WorkerResponse, BackendError>> {
+        debug_assert_eq!(requests.len(), ctxs.len());
+        let mut results: Vec<Option<Result<WorkerResponse, BackendError>>> =
+            (0..requests.len()).map(|_| None).collect();
+        let mut indices: Vec<usize> = Vec::with_capacity(requests.len());
+        let mut inputs: Vec<B::Input> = Vec::with_capacity(requests.len());
+
+        for (index, (mut request, ctx)) in requests.into_iter().zip(ctxs.iter_mut()).enumerate() {
+            let mut short_circuit = None;
+            for callback in self.callbacks {
+                match callback.before_decode_request(&mut request, ctx).await {
+                    Ok(CallbackFlow::Continue) => {}
+                    Ok(CallbackFlow::Respond(response)) => {
+                        short_circuit = Some(Ok(merge_ctx_headers(response, ctx)));
+                        break;
+                    }
+                    Err(error) => {
+                        self.notify_error(ctx, &error).await;
+                        short_circuit = Some(Err(error));
+                        break;
+                    }
+                }
+            }
+            if let Some(result) = short_circuit {
+                results[index] = Some(result);
+                continue;
+            }
+
+            match self.backend.decode_request(request, ctx).await {
+                Ok(mut input) => {
+                    let mut rejected = None;
+                    for callback in self.callbacks {
+                        match callback.after_decode_request(&mut input, ctx).await {
+                            Ok(CallbackFlow::Continue) => {}
+                            Ok(CallbackFlow::Respond(response)) => {
+                                rejected = Some(Ok(merge_ctx_headers(response, ctx)));
+                                break;
+                            }
+                            Err(error) => {
+                                self.notify_error(ctx, &error).await;
+                                rejected = Some(Err(error));
+                                break;
+                            }
+                        }
+                    }
+                    match rejected {
+                        Some(result) => results[index] = Some(result),
+                        None => {
+                            indices.push(index);
+                            inputs.push(input);
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    results[index] = Some(Err(error));
+                }
+            }
+        }
+
+        if inputs.is_empty() {
+            return finish_batch(results);
+        }
+
+        let fallback_cancellation = ctxs
+            .first()
+            .map(|ctx| ctx.cancellation.clone())
+            .unwrap_or_default();
+
+        // A `BatchContext` borrows the per-item contexts immutably, and the
+        // data callbacks take them mutably; build a fresh view per backend
+        // call instead of holding one across the chain.
+        let mut batched = {
+            let batch_ctx = BatchContext {
+                requests: ctxs,
+                metrics: self.metrics,
+                cancellation: &fallback_cancellation,
+            };
+            match self.backend.batch(inputs, &batch_ctx).await {
+                Ok(batched) => batched,
+                Err(error) => return fail_at_indices(results, &indices, error),
+            }
+        };
+        for callback in self.callbacks {
+            if let Err(error) = callback.after_batch(ctxs, &mut batched).await {
+                return fail_at_indices(results, &indices, error);
+            }
+        }
+
+        let batched_output = {
+            let batch_ctx = BatchContext {
+                requests: ctxs,
+                metrics: self.metrics,
+                cancellation: &fallback_cancellation,
+            };
+            match self.backend.predict_batch(batched, &batch_ctx).await {
+                Ok(output) => output,
+                Err(error) => return fail_at_indices(results, &indices, error),
+            }
+        };
+        let mut outputs = {
+            let batch_ctx = BatchContext {
+                requests: ctxs,
+                metrics: self.metrics,
+                cancellation: &fallback_cancellation,
+            };
+            match self.backend.unbatch(batched_output, &batch_ctx).await {
+                Ok(outputs) => outputs,
+                Err(error) => return fail_at_indices(results, &indices, error),
+            }
+        };
+        if outputs.len() != indices.len() {
+            return fail_at_indices(
+                results,
+                &indices,
+                BackendError::internal(format!(
+                    "unbatch returned {} outputs for {} inputs",
+                    outputs.len(),
+                    indices.len()
+                )),
+            );
+        }
+
+        for callback in self.callbacks {
+            if let Err(error) = callback.after_unbatch(ctxs, &mut outputs).await {
+                return fail_at_indices(results, &indices, error);
+            }
+        }
+
+        for (index, output) in indices.into_iter().zip(outputs) {
+            results[index] = Some(self.backend.encode_response(output, &ctxs[index]).await);
+        }
+
+        finish_batch(results)
+    }
+}
+
+fn finish_batch(
+    results: Vec<Option<Result<WorkerResponse, BackendError>>>,
+) -> Vec<Result<WorkerResponse, BackendError>> {
+    results
+        .into_iter()
+        .map(|result| {
+            result.unwrap_or_else(|| Err(BackendError::internal("batch item was not run")))
+        })
+        .collect()
+}
+
+fn fail_at_indices(
+    mut results: Vec<Option<Result<WorkerResponse, BackendError>>>,
+    indices: &[usize],
+    error: BackendError,
+) -> Vec<Result<WorkerResponse, BackendError>> {
+    for index in indices {
+        if results[*index].is_none() {
+            results[*index] = Some(Err(error.clone()));
+        }
+    }
+    finish_batch(results)
+}
+
+fn merge_ctx_headers(mut response: WorkerResponse, ctx: &RequestContext) -> WorkerResponse {
+    // Explicit response headers win over callback-accumulated ones, matching
+    // the Python pipeline's merge order.
+    for (name, value) in &ctx.response_headers {
+        if response.headers.get(name).is_none() {
+            response.headers.insert(name.clone(), value.clone());
+        }
+    }
+    response
+}

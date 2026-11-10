@@ -1,8 +1,13 @@
 [workspace]
-members = ["crates/lite-server-worker-protocol"]
-# Test the wire crate alongside the core by default; it has no process or
-# network fixtures of its own.
-default-members = [".", "crates/lite-server-worker-protocol"]
+members = ["crates/lite-server-worker-protocol", "crates/lite-server-worker"]
+# Test the worker crates alongside the core by default: the reference backend
+# binary is spawned by the core's Rust-backend e2e test, so `cargo test` must
+# build it too.
+default-members = [
+    ".",
+    "crates/lite-server-worker-protocol",
+    "crates/lite-server-worker",
+]
 
 [package]
 name = "lite-server"

@@ -1,0 +1,79 @@
+//! Reference Rust backend used by the contract kit and e2e tests.
+//!
+//! JSON requests with an integer `input` are doubled (`{"input": 21}` →
+//! `{"output": 42}`); every other JSON value is echoed under `output`. Raw
+//! payloads are JSON-encoded as a byte array so they round-trip losslessly.
+
+use lite_server_worker::{
+    Backend, BackendError, InboundPayload, InboundRequest, RequestContext, WorkerResponse,
+};
+use lite_server_worker_protocol::{CapabilitySet, WorkerMetadata};
+use serde_json::{json, Value};
+
+#[derive(Default)]
+struct Echo;
+
+impl Backend for Echo {
+    type Input = Value;
+    type Output = Value;
+    type BatchedInput = ();
+    type BatchedOutput = ();
+
+    // W7 advertises unary only; W8/W9 extend the set with the implemented
+    // batch and stream paths.
+    const CAPABILITIES: CapabilitySet = CapabilitySet {
+        unary: true,
+        protocols: lite_server_worker_protocol::ProtocolCapabilities {
+            native: true,
+            kserve: true,
+            openai: false,
+        },
+        ..CapabilitySet::none()
+    };
+
+    fn metadata() -> WorkerMetadata {
+        WorkerMetadata::default()
+    }
+
+    async fn decode_request(
+        &self,
+        request: InboundRequest,
+        _ctx: &RequestContext,
+    ) -> Result<Self::Input, BackendError> {
+        Ok(match request.payload {
+            InboundPayload::Json(value) => value,
+            InboundPayload::TritonBinary { head, .. } => head,
+            InboundPayload::Raw { bytes, .. } => json!({
+                "raw": bytes.iter().copied().collect::<Vec<u8>>(),
+            }),
+        })
+    }
+
+    async fn predict(
+        &self,
+        input: Self::Input,
+        _ctx: &RequestContext,
+    ) -> Result<Self::Output, BackendError> {
+        let output = match input.get("input").and_then(Value::as_i64) {
+            Some(value) => json!({ "output": value.saturating_mul(2) }),
+            None => json!({ "output": input }),
+        };
+        Ok(output)
+    }
+
+    async fn encode_response(
+        &self,
+        output: Self::Output,
+        _ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        WorkerResponse::json(&output)
+            .map_err(|error| BackendError::internal(format!("encode response: {error}")))
+    }
+}
+
+fn main() {
+    if let Err(error) = lite_server_worker::run(Echo) {
+        eprintln!("[ERROR] echo worker failed: {error}");
+        std::process::exit(1);
+    }
+}

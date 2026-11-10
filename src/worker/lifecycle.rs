@@ -2,7 +2,10 @@
 //! max_requests auto-recycle listener, and FILE_CHANGED hot-reload notify.
 
 use super::hooks::{execute_hook, policies_from_config};
-use super::launch::{python_launch_spec, PythonWorkerParams};
+use super::launch::{
+    ensure_supported_backend, python_launch_spec, rust_launch_spec, PythonWorkerParams,
+    RustWorkerParams,
+};
 use super::process::{
     classify_stderr_line, drain_worker_stderr, emit_stderr_line, spawn_worker_monitor,
     strip_level_prefix, worker_endpoint,
@@ -239,20 +242,40 @@ impl WorkerManager {
             }
         }
 
+        ensure_supported_backend(model_config.backend, model_name, version)?;
         let python_module_dir = Self::find_python_module_path();
-        let spec = python_launch_spec(&PythonWorkerParams {
-            model_name,
-            version,
-            model_dir,
-            device: &device,
-            worker_id,
-            endpoint: &endpoint,
-            log_level: &self.log_level,
-            continuous_batching: model_config.continuous_batching,
-            server_http: self.server_http.as_deref(),
-            startup_timeout: model_config.startup_timeout,
-            python_module_dir: python_module_dir.as_deref(),
-        });
+        let spec = match model_config.backend {
+            crate::domain::BackendKind::Rust => rust_launch_spec(&RustWorkerParams {
+                model_name,
+                version,
+                model_dir,
+                executable: model_config
+                    .backend_executable
+                    .as_deref()
+                    .unwrap_or_default(),
+                manifest: model_config.backend_manifest.as_deref().unwrap_or_default(),
+                device: &device,
+                worker_id,
+                endpoint: &endpoint,
+                log_level: &self.log_level,
+                continuous_batching: model_config.continuous_batching,
+                server_http: self.server_http.as_deref(),
+                startup_timeout: model_config.startup_timeout,
+            }),
+            _ => python_launch_spec(&PythonWorkerParams {
+                model_name,
+                version,
+                model_dir,
+                device: &device,
+                worker_id,
+                endpoint: &endpoint,
+                log_level: &self.log_level,
+                continuous_batching: model_config.continuous_batching,
+                server_http: self.server_http.as_deref(),
+                startup_timeout: model_config.startup_timeout,
+                python_module_dir: python_module_dir.as_deref(),
+            }),
+        };
 
         let mut child = spec
             .to_command()
@@ -600,11 +623,6 @@ impl WorkerManager {
                     version
                 )));
             }
-            return Err(AppError::Config(format!(
-                "backend \"rust\" is configured for {} version {}, but this build \
-                 does not include the Rust worker runtime",
-                model_name, version
-            )));
         }
 
         // Register in registry. The caller owns config construction

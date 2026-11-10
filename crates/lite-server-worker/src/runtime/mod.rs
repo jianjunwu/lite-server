@@ -1,0 +1,416 @@
+//! ZMQ worker runtime: handshake, receive loop, dispatch, and lifecycle.
+//!
+//! The core binds the PAIR endpoint; the worker connects and speaks the
+//! `liteserver` protobuf data plane. Requests are dispatched concurrently on
+//! the tokio runtime; a dedicated thread owns the socket because libzmq's API
+//! is blocking. A wake pair interrupts the socket poll so replies are written
+//! immediately instead of waiting for the next backstop tick.
+
+pub mod args;
+mod dispatch;
+mod pipeline;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lite_server_worker_protocol::{
+    BackendKind, CapabilitySet, MetricSpec, RouteDecl, WorkerHandshakeV2, WorkerMetadata,
+    WORKER_PROTOCOL_VERSION_V2,
+};
+use prost::Message;
+use tokio::sync::mpsc;
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
+use tracing_subscriber::fmt::FmtContext;
+use tracing_subscriber::registry::LookupSpan;
+
+use crate::backend::Backend;
+use crate::callback::Callback;
+use crate::context::{Cancellation, SetupContext, WorkerConfig};
+use crate::metrics::MetricsHandle;
+use crate::pb::liteserver as pb;
+use crate::wire::Method;
+
+use dispatch::{Outcome, RuntimeState};
+
+/// Errors that stop the worker process.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerError {
+    #[error("launch arguments: {0}")]
+    Args(#[from] args::ArgsError),
+    #[error("worker setup failed: {0}")]
+    Setup(String),
+    #[error("worker transport error: {0}")]
+    Transport(String),
+    #[error("worker I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("worker protocol serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+}
+
+/// Composition root for a worker process.
+///
+/// Owns the backend, the callback chain, the worker config, and the handshake.
+pub struct WorkerBuilder<B: Backend> {
+    backend: B,
+    callbacks: Vec<Arc<dyn Callback<B>>>,
+    metadata: Option<WorkerMetadata>,
+}
+
+impl<B: Backend> WorkerBuilder<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            callbacks: Vec::new(),
+            metadata: None,
+        }
+    }
+
+    /// Register callbacks; they run in registration order.
+    pub fn callbacks(mut self, callbacks: Vec<Arc<dyn Callback<B>>>) -> Self {
+        self.callbacks = callbacks;
+        self
+    }
+
+    /// Override the model metadata advertised in the handshake.
+    pub fn metadata(mut self, metadata: WorkerMetadata) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Parse the launch argv from the process environment and run.
+    pub fn run(self) -> Result<(), WorkerError> {
+        let args = args::WorkerArgs::parse(std::env::args_os())?;
+        self.run_with_args(args)
+    }
+
+    /// Run with explicitly supplied launch arguments (tests, embedders).
+    pub fn run_with_args(mut self, args: args::WorkerArgs) -> Result<(), WorkerError> {
+        init_logging(&args.config.log_level);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("lite-worker")
+            .build()
+            .map_err(|e| WorkerError::Transport(format!("tokio runtime: {e}")))?;
+        let handle = runtime.handle().clone();
+
+        let metrics = MetricsHandle::new();
+        let config = args.config.clone();
+        let callbacks = std::mem::take(&mut self.callbacks);
+
+        // Lifecycle setup runs before the handshake: a backend that fails
+        // setup never reports ready.
+        handle
+            .block_on(setup_backend(
+                &mut self.backend,
+                &callbacks,
+                &config,
+                &metrics,
+            ))
+            .map_err(WorkerError::Setup)?;
+
+        let metadata = self.metadata.unwrap_or_else(B::metadata);
+        let handshake = build_handshake(&self.backend, args.worker_id, metadata, &metrics);
+        println!("{}", serde_json::to_string(&handshake)?);
+        std::io::stdout().flush()?;
+
+        let state = Arc::new(RuntimeState {
+            backend: Arc::new(tokio::sync::RwLock::new(self.backend)),
+            callbacks: Arc::new(callbacks),
+            metrics: metrics.clone(),
+            config: config.clone(),
+        });
+
+        let endpoint = args.endpoint.clone();
+        let worker_id = args.worker_id;
+        let socket_state = state.clone();
+        let socket_handle = handle.clone();
+        let socket_thread = std::thread::Builder::new()
+            .name("lite-worker-zmq".to_string())
+            .spawn(move || socket_loop(socket_handle, socket_state, endpoint, worker_id))
+            .map_err(|e| WorkerError::Transport(format!("spawn socket thread: {e}")))?;
+        socket_thread
+            .join()
+            .map_err(|_| WorkerError::Transport("socket thread panicked".to_string()))??;
+
+        // Teardown needs `&mut B`; unwrap the last owners. Streams may still
+        // hold clones; they are cancelled at process exit, so a failed unwrap
+        // only skips teardown.
+        if let Some(state) = Arc::into_inner(state) {
+            if let Some(backend) = Arc::into_inner(state.backend) {
+                let mut backend = backend.into_inner();
+                handle.block_on(dispatch::teardown(
+                    &mut backend,
+                    state.callbacks.as_slice(),
+                    &state.config,
+                    &state.metrics,
+                ));
+            }
+        }
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        Ok(())
+    }
+}
+
+/// Run a backend with the process launch argv.
+pub fn run<B: Backend>(backend: B) -> Result<(), WorkerError> {
+    WorkerBuilder::new(backend).run()
+}
+
+async fn setup_backend<B: Backend>(
+    backend: &mut B,
+    callbacks: &[Arc<dyn Callback<B>>],
+    config: &WorkerConfig,
+    metrics: &MetricsHandle,
+) -> Result<(), String> {
+    let cancellation = Cancellation::default();
+    for callback in callbacks {
+        callback.before_setup(config, &config.device).await;
+    }
+    let mut ctx = SetupContext {
+        config,
+        metrics,
+        cancellation: &cancellation,
+    };
+    backend
+        .setup(&mut ctx)
+        .await
+        .map_err(|error| error.to_string())?;
+    for callback in callbacks {
+        callback.after_setup(backend, &ctx).await;
+    }
+    Ok(())
+}
+
+fn build_handshake<B: Backend>(
+    backend: &B,
+    worker_id: u32,
+    metadata: WorkerMetadata,
+    metrics: &MetricsHandle,
+) -> WorkerHandshakeV2 {
+    let metric_specs: Vec<MetricSpec> = metrics
+        .specs()
+        .into_iter()
+        .map(|(name, metric_type)| MetricSpec { name, metric_type })
+        .collect();
+    let custom_routes: Vec<RouteDecl> = backend
+        .routes()
+        .into_iter()
+        .map(|route| RouteDecl {
+            route: route.path.to_string(),
+            methods: vec![route.method.as_str().to_string()],
+        })
+        .collect();
+    WorkerHandshakeV2 {
+        protocol_version: WORKER_PROTOCOL_VERSION_V2,
+        backend_kind: BackendKind::Rust,
+        status: "ready".to_string(),
+        worker_id,
+        message: None,
+        capabilities: B::CAPABILITIES,
+        metadata,
+        metric_specs: (!metric_specs.is_empty()).then_some(metric_specs),
+        custom_routes,
+    }
+}
+
+// ===== Socket thread =====
+
+#[derive(Clone)]
+struct Outbound {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    wake: Arc<std::sync::Mutex<zmq::Socket>>,
+}
+
+impl Outbound {
+    fn send(&self, bytes: Vec<u8>) {
+        if self.tx.send(bytes).is_err() {
+            return;
+        }
+        if let Ok(socket) = self.wake.lock() {
+            let _ = socket.send(b"\0".as_ref(), zmq::DONTWAIT);
+        }
+    }
+}
+
+fn socket_loop<B: Backend>(
+    handle: tokio::runtime::Handle,
+    state: Arc<RuntimeState<B>>,
+    endpoint: String,
+    worker_id: u32,
+) -> Result<(), WorkerError> {
+    let context = zmq::Context::new();
+    let socket = context
+        .socket(zmq::PAIR)
+        .map_err(|e| WorkerError::Transport(format!("create ZMQ PAIR socket: {e}")))?;
+    socket
+        .set_linger(0)
+        .map_err(|e| WorkerError::Transport(format!("set ZMQ linger: {e}")))?;
+    socket
+        .set_sndtimeo(1000)
+        .map_err(|e| WorkerError::Transport(format!("set ZMQ send timeout: {e}")))?;
+    if endpoint.starts_with("tcp://") {
+        socket
+            .set_tcp_keepalive(1)
+            .and_then(|_| socket.set_tcp_keepalive_idle(60))
+            .and_then(|_| socket.set_tcp_keepalive_intvl(10))
+            .and_then(|_| socket.set_tcp_keepalive_cnt(3))
+            .map_err(|e| WorkerError::Transport(format!("set ZMQ TCP keepalive: {e}")))?;
+    }
+    socket
+        .connect(&endpoint)
+        .map_err(|e| WorkerError::Transport(format!("connect ZMQ PAIR to {endpoint}: {e}")))?;
+    tracing::info!(%endpoint, worker_id, "connected to core");
+
+    // Wake pair: handlers interrupt the socket poll so replies are flushed
+    // immediately (the poll timeout is only a backstop).
+    let wake_endpoint = format!(
+        "inproc://lite-worker-wake-{}-{}",
+        std::process::id(),
+        worker_id
+    );
+    let wake_rx = context
+        .socket(zmq::PAIR)
+        .map_err(|e| WorkerError::Transport(format!("create wake socket: {e}")))?;
+    wake_rx
+        .set_linger(0)
+        .map_err(|e| WorkerError::Transport(format!("set wake linger: {e}")))?;
+    wake_rx
+        .bind(&wake_endpoint)
+        .map_err(|e| WorkerError::Transport(format!("bind wake socket: {e}")))?;
+    let wake_tx = context
+        .socket(zmq::PAIR)
+        .map_err(|e| WorkerError::Transport(format!("create wake sender: {e}")))?;
+    wake_tx
+        .set_linger(0)
+        .map_err(|e| WorkerError::Transport(format!("set wake sender linger: {e}")))?;
+    wake_tx
+        .connect(&wake_endpoint)
+        .map_err(|e| WorkerError::Transport(format!("connect wake sender: {e}")))?;
+
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let outbound = Outbound {
+        tx: outbound_tx,
+        wake: Arc::new(std::sync::Mutex::new(wake_tx)),
+    };
+
+    let mut pending: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let result = (|| -> Result<(), WorkerError> {
+        loop {
+            let socket_item = socket.as_poll_item(zmq::POLLIN);
+            let wake_item = wake_rx.as_poll_item(zmq::POLLIN);
+            let mut items = [socket_item, wake_item];
+            zmq::poll(&mut items, 100)
+                .map_err(|e| WorkerError::Transport(format!("ZMQ poll: {e}")))?;
+
+            if items[1].is_readable() {
+                while wake_rx.recv_bytes(zmq::DONTWAIT).is_ok() {}
+            }
+            while let Ok(bytes) = outbound_rx.try_recv() {
+                socket
+                    .send(&bytes, 0)
+                    .map_err(|e| WorkerError::Transport(format!("ZMQ send: {e}")))?;
+            }
+            if !items[0].is_readable() {
+                continue;
+            }
+
+            let bytes = match socket.recv_bytes(0) {
+                Ok(bytes) => bytes,
+                Err(zmq::Error::EAGAIN) => continue,
+                Err(error) => {
+                    return Err(WorkerError::Transport(format!("ZMQ recv: {error}")));
+                }
+            };
+            let request = match dispatch::decode_frame(&bytes) {
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(%error, "dropping undecodable worker frame");
+                    continue;
+                }
+            };
+            if matches!(request.payload, Some(pb::request::Payload::Stop(_)) | None) {
+                break;
+            }
+
+            let state = state.clone();
+            let outbound = outbound.clone();
+            pending.push(handle.spawn(async move {
+                if let Outcome::Reply(response) = state.handle(request).await {
+                    outbound.send(response.encode_to_vec());
+                }
+            }));
+            pending.retain(|task| !task.is_finished());
+        }
+        Ok(())
+    })();
+
+    // Flush anything the handlers produced while stopping, then let in-flight
+    // work finish briefly before the process exits.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        while let Ok(bytes) = outbound_rx.try_recv() {
+            let _ = socket.send(&bytes, 0);
+        }
+        zmq::poll(&mut [wake_rx.as_poll_item(zmq::POLLIN)], 10).ok();
+        while wake_rx.recv_bytes(zmq::DONTWAIT).is_ok() {}
+        if pending.iter().all(|task| task.is_finished()) {
+            break;
+        }
+    }
+    while let Ok(bytes) = outbound_rx.try_recv() {
+        let _ = socket.send(&bytes, 0);
+    }
+
+    result
+}
+
+// ===== logging =====
+
+/// Initialize a stderr subscriber whose lines carry the `[LEVEL]` prefix the
+/// core's worker stderr forwarder classifies.
+fn init_logging(level: &str) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(format!("warn,{level}")));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .event_format(LevelPrefix)
+        .try_init();
+}
+
+struct LevelPrefix;
+
+impl<S, N> FormatEvent<S, N> for LevelPrefix
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        write!(writer, "[{}] ", event.metadata().level().as_str())?;
+        ctx.field_format().format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
+/// Convenience for the reference backend: translate a method string.
+pub fn parse_method(value: &str) -> Option<Method> {
+    Method::parse(value)
+}
+
+/// Convenience for tests and embedders: the capability set advertised by any
+/// backend implementing the trait.
+pub fn capabilities<B: Backend>() -> CapabilitySet {
+    B::CAPABILITIES
+}
+
+/// Path helper used by tests to build a model version directory.
+pub fn model_version_dir(root: &std::path::Path, model: &str, version: &str) -> PathBuf {
+    root.join(model).join(version)
+}
