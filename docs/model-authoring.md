@@ -262,6 +262,10 @@ Notes:
   falls back to restarting the whole version.
 - Hot reloads of the same model/version are rate-limited by a 3-second
   cooldown (`tunables.hot_reload_cooldown_secs`).
+- Python source changes (`.py`) are **restart-only**: a live interpreter
+  cannot replace loaded code, so the worker reports `handled=false` even when
+  the hook returns a value and the server restarts the version. Weight and
+  config hot-swap through `on_file_changed` is unaffected.
 
 #### `teardown(self)`
 

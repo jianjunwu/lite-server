@@ -279,11 +279,19 @@ def _handle_file_changed(lit_api: LitAPI, uid: str, fc, log: logging.Logger) -> 
     and refreshing weights while requests are in flight is the model
     author's responsibility.
     """
-    try:
-        handled = lit_api.on_file_changed(list(fc.paths)) is not None
-    except Exception as e:
-        log.error("on_file_changed failed: %s", _format_exc_brief(e))
+    # Python source cannot be replaced in a live interpreter. A source change
+    # is restart-only by contract, even if the model hook claims it handled
+    # the change; weight/config reloads keep the in-process path.
+    source_changed = any(path.endswith(".py") for path in fc.paths)
+    if source_changed:
+        log.info("source change detected; restarting the worker instead of hot reload")
         handled = False
+    else:
+        try:
+            handled = lit_api.on_file_changed(list(fc.paths)) is not None
+        except Exception as e:
+            log.error("on_file_changed failed: %s", _format_exc_brief(e))
+            handled = False
     return Response(
         uid=uid,
         single=SingleResponse(

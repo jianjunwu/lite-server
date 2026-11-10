@@ -4043,11 +4043,29 @@ class TestFileChangedDispatch:
                 seen.extend(changed_files)
                 return "handled"
 
-        resp = self._drive(HookAPI(), paths=("/a.py", "/b.yaml"))
-        assert seen == ["/a.py", "/b.yaml"]
+        resp = self._drive(HookAPI(), paths=("/a.bin", "/b.yaml"))
+        assert seen == ["/a.bin", "/b.yaml"]
         assert resp.uid == "fc-1"
         assert resp.single.status.code == "Ok"
         assert json.loads(resp.single.data) == {"handled": True}
+
+    def test_source_change_forces_restart(self):
+        """Loaded Python code cannot be replaced in-process: a .py change is
+        restart-only even when the hook accepts it."""
+        seen = []
+
+        class HookAPI(LitAPI):
+            def predict(self, x):
+                return x
+
+            def on_file_changed(self, changed_files):
+                seen.extend(changed_files)
+                return "handled"
+
+        resp = self._drive(HookAPI(), paths=("/a.py", "/b.yaml"))
+        assert resp.single.status.code == "Ok"
+        assert json.loads(resp.single.data) == {"handled": False}
+        assert seen == []  # the hook is not consulted for a source change
 
     def test_handled_false_when_hook_returns_none(self):
         class DefaultHookAPI(LitAPI):

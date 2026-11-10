@@ -1122,10 +1122,16 @@ impl<B: Backend> RuntimeState<B> {
             cancellation: &cancellation,
         };
         let mut backend = self.backend.write().await;
-        let handled = match backend.on_file_changed(&paths, &ctx).await {
-            Ok(ChangeOutcome::Reloaded) => true,
-            Ok(ChangeOutcome::RestartRequired) | Err(_) => false,
-        };
+        let reloaded = matches!(
+            backend.on_file_changed(&paths, &ctx).await,
+            Ok(ChangeOutcome::Reloaded)
+        );
+        // Compiled code cannot be replaced in a running process: a source
+        // change is restart-only even when the backend claims a reload.
+        let source_changed = paths
+            .iter()
+            .any(|path| path.extension().and_then(|ext| ext.to_str()) == Some("py"));
+        let handled = reloaded && !source_changed;
         let body = serde_json::json!({ "handled": handled });
         let response = crate::wire::WorkerResponse::json(&body)
             .unwrap_or_else(|_| crate::wire::WorkerResponse::new(Bytes::new(), 200));
