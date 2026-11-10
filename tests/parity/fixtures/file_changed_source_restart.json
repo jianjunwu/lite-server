@@ -1,0 +1,13 @@
+{
+  "id": "file_changed_source_restart",
+  "kind": "lifecycle",
+  "capability": "FILE_CHANGED",
+  "request": {
+    "paths": ["/models/echo/1/model.py"]
+  },
+  "expect": {
+    "handled": false,
+    "restarted": true
+  },
+  "normalize": []
+}

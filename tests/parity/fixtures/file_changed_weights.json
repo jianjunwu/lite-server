@@ -1,0 +1,13 @@
+{
+  "id": "file_changed_weights",
+  "kind": "lifecycle",
+  "capability": "FILE_CHANGED",
+  "request": {
+    "paths": ["/models/echo/1/weights.bin"]
+  },
+  "expect": {
+    "handled": true,
+    "restarted": false
+  },
+  "normalize": []
+}

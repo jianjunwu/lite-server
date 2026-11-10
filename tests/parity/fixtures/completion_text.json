@@ -1,0 +1,21 @@
+{
+  "id": "completion_text",
+  "kind": "http",
+  "capability": "OPENAI.COMPLETIONS",
+  "request": {
+    "method": "POST",
+    "path": "/v1/completions",
+    "headers": {"content-type": "application/json"},
+    "body": {"model": "echo", "prompt": "hello"}
+  },
+  "expect": {
+    "status": 200,
+    "body": {
+      "object": "text_completion",
+      "model": "echo",
+      "choices": [{"index": 0, "text": " world", "finish_reason": "stop"}],
+      "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+    }
+  },
+  "normalize": ["id", "created"]
+}

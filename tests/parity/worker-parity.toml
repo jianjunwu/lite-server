@@ -1,0 +1,227 @@
+# Worker parity matrix.
+#
+# This file is the single source of truth for Rust/Python worker parity. The
+# gate (tools/check_worker_parity.py) validates it against the fixture set and
+# the closed exception table, and the generated docs table must stay current.
+#
+# levels: C0 SDK unit, C1 backend contract, C2 worker protocol, C3 server e2e,
+#         C4 Python/Rust normalized wire comparison.
+# exceptions: see the closed table in the parity contract note.
+
+version = 1
+
+[[capability]]
+id = "unary"
+python = "LitAPI.decode_request / predict / encode_response"
+rust = "Backend::decode_request / predict / encode_response"
+flag = "UNARY"
+fixtures = ["unary_json", "unary_raw"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "batch"
+python = "LitAPI.batch / predict_batch / unbatch"
+rust = "Backend::batch / predict_batch / unbatch"
+flag = "BATCH"
+fixtures = ["unary_json"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "stream"
+python = "LitAPI.stream_predict"
+rust = "Backend::stream"
+flag = "STREAM"
+fixtures = ["stream_tokens"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "bidi"
+python = "BidiStreamHandler.on_open / on_chunk / on_close"
+rust = "Backend::bidi"
+flag = "BIDI"
+fixtures = ["stream_tokens"]
+levels = ["C1", "C2", "C3"]
+exceptions = []
+
+[[capability]]
+id = "decoupled"
+python = "LitAPI.predict_decoupled + DecoupledSender"
+rust = "Backend::predict_decoupled + DecoupledSender"
+flag = "DECOUPLED"
+fixtures = ["stream_tokens"]
+levels = ["C1", "C2", "C3"]
+exceptions = []
+
+[[capability]]
+id = "continuous_batching"
+python = "LitAPI.prefill / step / has_finished"
+rust = "Backend::prefill / step / has_finished"
+flag = "CONTINUOUS_BATCHING"
+fixtures = ["stream_tokens"]
+levels = ["C1", "C2", "C3"]
+exceptions = []
+
+[[capability]]
+id = "custom_routes"
+python = "@route handlers + ctx.server"
+rust = "Backend::routes / handle_route + ServerProxy"
+flag = "CUSTOM_ROUTES"
+fixtures = ["route_echo"]
+levels = ["C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "callbacks"
+python = "LitAPI data/lifecycle callbacks"
+rust = "Backend callbacks through Callback"
+flag = "CALLBACKS"
+fixtures = ["callback_audit"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "custom_metrics"
+python = "LitAPI.metrics / custom metric specs"
+rust = "MetricsHandle custom metrics"
+flag = "CUSTOM_METRICS"
+fixtures = ["callback_audit"]
+levels = ["C0", "C1", "C3"]
+exceptions = []
+
+[[capability]]
+id = "accelerator_metrics"
+python = "LitAPI.get_accelerator_metrics"
+rust = "Backend::accelerator_metrics"
+flag = "ACCELERATOR_METRICS"
+fixtures = ["callback_audit"]
+levels = ["C0", "C1", "C3"]
+exceptions = []
+
+[[capability]]
+id = "file_changed"
+python = "LitAPI.on_file_changed"
+rust = "Backend::on_file_changed"
+flag = "FILE_CHANGED"
+fixtures = ["file_changed_weights", "file_changed_source_restart"]
+levels = ["C0", "C1", "C3"]
+exceptions = ["file_changed_source_reload"]
+
+[[capability]]
+id = "protocol_native"
+python = "native /v2 HTTP surface"
+rust = "core native codec"
+flag = "PROTOCOLS.NATIVE"
+fixtures = ["unary_json", "unary_raw"]
+levels = ["C0", "C3"]
+exceptions = []
+
+[[capability]]
+id = "protocol_kserve"
+python = "KServe V2 dataplane"
+rust = "core KServe codec"
+flag = "PROTOCOLS.KSERVE"
+fixtures = ["unary_json"]
+levels = ["C0", "C3"]
+exceptions = []
+
+[[capability]]
+id = "protocol_openai"
+python = "/v1 OpenAI surface"
+rust = "core OpenAI codec"
+flag = "PROTOCOLS.OPENAI"
+fixtures = ["chat_completion"]
+levels = ["C0", "C3"]
+exceptions = []
+
+[[capability]]
+id = "openai_chat"
+python = "ChatAPI.chat"
+rust = "ChatBackend::chat"
+flag = "OPENAI.CHAT"
+fixtures = ["chat_completion"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_stream"
+python = "ChatAPI.chat_stream"
+rust = "ChatBackend::chat_stream"
+flag = "OPENAI.STREAM"
+fixtures = ["chat_stream"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_tools"
+python = "ChatAPI tool_call parsing"
+rust = "ChatBackend tool_call parsing"
+flag = "OPENAI.TOOLS"
+fixtures = ["chat_completion"]
+levels = ["C0", "C1", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_structured_outputs"
+python = "ChatAPI response_format enforcement"
+rust = "ChatBackend response_format enforcement"
+flag = "OPENAI.STRUCTURED_OUTPUTS"
+fixtures = ["chat_completion"]
+levels = ["C0", "C1", "C3"]
+exceptions = []
+
+[[capability]]
+id = "openai_logprobs"
+python = "ChatAPI logprobs pass-through"
+rust = "ChatBackend logprobs pass-through"
+flag = "OPENAI.LOGPROBS"
+fixtures = ["chat_completion"]
+levels = ["C0", "C1", "C3"]
+exceptions = []
+
+[[capability]]
+id = "openai_completions"
+python = "CompletionAPI.completion / completion_stream"
+rust = "ChatBackend::completion / completion_stream"
+flag = "OPENAI.COMPLETIONS"
+fixtures = ["completion_text"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_embeddings"
+python = "EmbeddingAPI.embeddings"
+rust = "ChatBackend::embeddings"
+flag = "OPENAI.EMBEDDINGS"
+fixtures = ["embedding_vector"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "error_status"
+python = "HTTPException status/code/headers mapping"
+rust = "BackendError status/code/headers mapping"
+flag = "NONE"
+fixtures = ["error_status"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "lifecycle"
+python = "LitAPI.setup / teardown / warmup"
+rust = "Backend::setup / teardown / warmup"
+flag = "NONE"
+fixtures = ["callback_audit"]
+levels = ["C0", "C1", "C3"]
+exceptions = []
+
+[[capability]]
+id = "sequence_tracing"
+python = "ctx.meta sequence_id / traceparent"
+rust = "RequestMeta sequence_id / traceparent"
+flag = "NONE"
+fixtures = ["unary_json"]
+levels = ["C0", "C1", "C3"]
+exceptions = []

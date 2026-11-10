@@ -1,0 +1,31 @@
+# Worker Parity Matrix
+
+Generated from `tests/parity/worker-parity.toml` by
+`python tools/check_worker_parity.py --write`. Do not edit by hand.
+
+| Capability | Python | Rust | Flag | Levels | Exceptions |
+|---|---|---|---|---|---|
+| `accelerator_metrics` | LitAPI.get_accelerator_metrics | Backend::accelerator_metrics | `ACCELERATOR_METRICS` | C0, C1, C3 | - |
+| `batch` | LitAPI.batch / predict_batch / unbatch | Backend::batch / predict_batch / unbatch | `BATCH` | C0, C1, C2, C3, C4 | - |
+| `bidi` | BidiStreamHandler.on_open / on_chunk / on_close | Backend::bidi | `BIDI` | C1, C2, C3 | - |
+| `callbacks` | LitAPI data/lifecycle callbacks | Backend callbacks through Callback | `CALLBACKS` | C0, C1, C2, C3, C4 | - |
+| `continuous_batching` | LitAPI.prefill / step / has_finished | Backend::prefill / step / has_finished | `CONTINUOUS_BATCHING` | C1, C2, C3 | - |
+| `custom_metrics` | LitAPI.metrics / custom metric specs | MetricsHandle custom metrics | `CUSTOM_METRICS` | C0, C1, C3 | - |
+| `custom_routes` | @route handlers + ctx.server | Backend::routes / handle_route + ServerProxy | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
+| `decoupled` | LitAPI.predict_decoupled + DecoupledSender | Backend::predict_decoupled + DecoupledSender | `DECOUPLED` | C1, C2, C3 | - |
+| `error_status` | HTTPException status/code/headers mapping | BackendError status/code/headers mapping | `NONE` | C0, C1, C2, C3, C4 | - |
+| `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3 | file_changed_source_reload |
+| `lifecycle` | LitAPI.setup / teardown / warmup | Backend::setup / teardown / warmup | `NONE` | C0, C1, C3 | - |
+| `openai_chat` | ChatAPI.chat | ChatBackend::chat | `OPENAI.CHAT` | C0, C1, C2, C3, C4 | - |
+| `openai_completions` | CompletionAPI.completion / completion_stream | ChatBackend::completion / completion_stream | `OPENAI.COMPLETIONS` | C0, C1, C2, C3, C4 | - |
+| `openai_embeddings` | EmbeddingAPI.embeddings | ChatBackend::embeddings | `OPENAI.EMBEDDINGS` | C0, C1, C2, C3, C4 | - |
+| `openai_logprobs` | ChatAPI logprobs pass-through | ChatBackend logprobs pass-through | `OPENAI.LOGPROBS` | C0, C1, C3 | - |
+| `openai_stream` | ChatAPI.chat_stream | ChatBackend::chat_stream | `OPENAI.STREAM` | C0, C1, C2, C3, C4 | - |
+| `openai_structured_outputs` | ChatAPI response_format enforcement | ChatBackend response_format enforcement | `OPENAI.STRUCTURED_OUTPUTS` | C0, C1, C3 | - |
+| `openai_tools` | ChatAPI tool_call parsing | ChatBackend tool_call parsing | `OPENAI.TOOLS` | C0, C1, C3, C4 | - |
+| `protocol_kserve` | KServe V2 dataplane | core KServe codec | `PROTOCOLS.KSERVE` | C0, C3 | - |
+| `protocol_native` | native /v2 HTTP surface | core native codec | `PROTOCOLS.NATIVE` | C0, C3 | - |
+| `protocol_openai` | /v1 OpenAI surface | core OpenAI codec | `PROTOCOLS.OPENAI` | C0, C3 | - |
+| `sequence_tracing` | ctx.meta sequence_id / traceparent | RequestMeta sequence_id / traceparent | `NONE` | C0, C1, C3 | - |
+| `stream` | LitAPI.stream_predict | Backend::stream | `STREAM` | C0, C1, C2, C3, C4 | - |
+| `unary` | LitAPI.decode_request / predict / encode_response | Backend::decode_request / predict / encode_response | `UNARY` | C0, C1, C2, C3, C4 | - |

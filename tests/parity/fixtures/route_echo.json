@@ -1,0 +1,16 @@
+{
+  "id": "route_echo",
+  "kind": "route",
+  "capability": "CUSTOM_ROUTES",
+  "request": {
+    "method": "POST",
+    "path": "/models/echo/routes/echo",
+    "headers": {"content-type": "application/json"},
+    "body": {"message": "hi"}
+  },
+  "expect": {
+    "status": 200,
+    "body": {"message": "hi"}
+  },
+  "normalize": ["request_id"]
+}
