@@ -10,13 +10,6 @@
     },
     {
       "from": "protocol",
-      "to": "axum::Json",
-      "reason": "Codec rendering still lives in src/protocol; P3-P5 move encode/decode to neutral ProtocolResponse and render it in the HTTP adapter.",
-      "owner": "P3-P5",
-      "expires": "0.9.0"
-    },
-    {
-      "from": "protocol",
       "to": "axum::http::HeaderMap",
       "reason": "Codec rendering still lives in src/protocol; P3-P5 move encode/decode to neutral ProtocolResponse and render it in the HTTP adapter.",
       "owner": "P3-P5",
