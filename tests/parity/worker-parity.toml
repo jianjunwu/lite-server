@@ -106,7 +106,7 @@ python = "LitAPI.on_file_changed"
 rust = "Backend::on_file_changed"
 flag = "FILE_CHANGED"
 fixtures = ["file_changed_weights", "file_changed_source_restart"]
-levels = ["C0", "C1", "C3"]
+levels = ["C0", "C1", "C3", "C4"]
 exceptions = ["file_changed_source_reload"]
 
 [[capability]]
@@ -213,8 +213,8 @@ id = "lifecycle"
 python = "LitAPI.setup / teardown / warmup"
 rust = "Backend::setup / teardown / warmup"
 flag = "NONE"
-fixtures = ["callback_audit"]
-levels = ["C0", "C1", "C3"]
+fixtures = ["callback_audit", "lifecycle_state"]
+levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
 
 [[capability]]

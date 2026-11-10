@@ -31,6 +31,8 @@ struct Echo {
     cb_limits: HashMap<SequenceId, usize>,
     /// Custom counter registered in setup and reported per prediction.
     hits: Option<MetricId>,
+    /// Set by `setup`; exposed on the lifecycle route.
+    ready: bool,
 }
 
 impl Backend for Echo {
@@ -62,6 +64,7 @@ impl Backend for Echo {
 
     async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
         self.hits = Some(ctx.metrics.register("parity_hits", MetricKind::Counter));
+        self.ready = true;
         Ok(())
     }
 
@@ -305,6 +308,10 @@ impl Backend for Echo {
                 method: Method::Get,
                 path: "/echo/stream",
             },
+            RouteSpec {
+                method: Method::Get,
+                path: "/echo/lifecycle",
+            },
         ]
     }
 
@@ -317,6 +324,14 @@ impl Backend for Echo {
             (Method::Get, "/echo/status") => {
                 let response = WorkerResponse::json(&json!({"status": "ok"}))
                     .map_err(|error| BackendError::internal(error.to_string()))?;
+                Ok(RouteResponse::Unary(response))
+            }
+            (Method::Get, "/echo/lifecycle") => {
+                let response = WorkerResponse::json(&json!({
+                    "ready": self.ready,
+                    "generation": self.generation,
+                }))
+                .map_err(|error| BackendError::internal(error.to_string()))?;
                 Ok(RouteResponse::Unary(response))
             }
             (Method::Get, "/echo/stream") => {

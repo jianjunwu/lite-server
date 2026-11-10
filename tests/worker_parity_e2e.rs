@@ -199,12 +199,24 @@ from lite_server import LitAPI, route
 
 
 class Model(LitAPI):
+    def setup(self, device):
+        self.ready = True
+        self.generation = 0
+
+    def on_file_changed(self, changed):
+        self.generation += 1
+        return "handled"
+
     def predict(self, x):
         return {"output": x}
 
     @route.get("/echo/status")
     def status(self, ctx):
         return {"status": "ok"}
+
+    @route.get("/echo/lifecycle")
+    def lifecycle(self, ctx):
+        return {"ready": self.ready, "generation": self.generation}
 "#;
 
 const MODEL_BIDI_PY: &str = r#"
@@ -365,6 +377,11 @@ fn unique_repo() -> PathBuf {
     let python_routes = repo.join("py_routes").join("1");
     std::fs::create_dir_all(&python_routes).unwrap();
     std::fs::write(python_routes.join("model.py"), MODEL_ROUTE_PY).unwrap();
+    std::fs::write(
+        python_routes.join("config.yaml"),
+        "hot_reload: true\nhot_reload_patterns:\n  - \"*\"\n",
+    )
+    .unwrap();
 
     let rust_routes = repo.join("rust_routes").join("1");
     std::fs::create_dir_all(rust_routes.join("bin")).unwrap();
@@ -378,7 +395,9 @@ fn unique_repo() -> PathBuf {
          devices: 1\n\
          workers_per_device: 1\n\
          max_batch_size: 1\n\
-         batch_timeout: 0.0\n",
+         batch_timeout: 0.0\n\
+         hot_reload: true\n\
+         hot_reload_patterns: [\"*\"]\n",
     )
     .unwrap();
     let destination = rust_routes.join("bin/echo-worker");
@@ -450,7 +469,7 @@ async fn wait_ready(base: &str, model: &str) {
     panic!("model {model} did not become ready");
 }
 
-async fn boot() -> (Server, String, u16) {
+async fn boot() -> (Server, String, u16, PathBuf) {
     let port = next_port();
     let grpc_port = next_port();
     let repo = unique_repo();
@@ -512,7 +531,7 @@ async fn boot() -> (Server, String, u16) {
         );
         wait_ready(&base, model).await;
     }
-    (Server(Some(child)), base, grpc_port)
+    (Server(Some(child)), base, grpc_port, repo)
 }
 
 async fn grpc_batch(port: u16, model: &str) -> Vec<Value> {
@@ -579,6 +598,37 @@ async fn grpc_metrics(port: u16, model: &str) -> pb::Metrics {
         );
     }
     response.metrics.expect("response metrics")
+}
+
+async fn lifecycle_state(client: &reqwest::Client, base: &str, model: &str) -> Value {
+    client
+        .get(format!("{base}/v2/models/{model}/echo/lifecycle"))
+        .send()
+        .await
+        .expect("lifecycle request")
+        .json()
+        .await
+        .expect("lifecycle JSON")
+}
+
+async fn wait_lifecycle(
+    client: &reqwest::Client,
+    base: &str,
+    model: &str,
+    predicate: impl Fn(&Value) -> bool,
+    timeout: Duration,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let state = lifecycle_state(client, base, model).await;
+        if predicate(&state) {
+            return state;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("{model} lifecycle did not converge: {state}");
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Drive one h2 bidi session and return the JSON worker frames.
@@ -709,7 +759,7 @@ async fn stream(client: &reqwest::Client, base: &str, path: &str, body: Value) -
 #[tokio::test]
 #[serial]
 async fn python_and_rust_workers_produce_the_same_openai_wire() {
-    let (server, base, grpc_port) = boot().await;
+    let (server, base, grpc_port, repo) = boot().await;
     let client = reqwest::Client::new();
 
     // Native unary: both runtimes double the input.
@@ -1043,6 +1093,51 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
         python,
         "before_decode_request,after_decode_request,after_predict,after_encode_response"
     );
+
+    // Lifecycle: both runtimes completed setup.
+    let python = lifecycle_state(&client, &base, "py_routes").await;
+    let rust = lifecycle_state(&client, &base, "rust_routes").await;
+    assert_eq!(python, rust, "setup state diverged");
+    assert_eq!(python["ready"], true);
+    assert_eq!(python["generation"], 0);
+
+    // Weight changes hot-swap in place in both runtimes.
+    std::fs::write(repo.join("py_routes/1/weights.bin"), b"weights").unwrap();
+    std::fs::write(repo.join("rust_routes/1/weights.bin"), b"weights").unwrap();
+    let python = wait_lifecycle(
+        &client,
+        &base,
+        "py_routes",
+        |state| state["generation"] == 1,
+        Duration::from_secs(20),
+    )
+    .await;
+    let rust = wait_lifecycle(
+        &client,
+        &base,
+        "rust_routes",
+        |state| state["generation"] == 1,
+        Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(python, rust, "hot-swap state diverged");
+
+    // A source change is restart-only: the Python worker restarts and its
+    // setup state resets (the Rust backend has no interpreted source file).
+    sleep(Duration::from_millis(3500)).await;
+    let model_py = repo.join("py_routes/1/model.py");
+    let mut source = std::fs::read_to_string(&model_py).unwrap();
+    source.push_str("\n# source change forces a restart\n");
+    std::fs::write(&model_py, source).unwrap();
+    let python = wait_lifecycle(
+        &client,
+        &base,
+        "py_routes",
+        |state| state["generation"] == 0 && state["ready"] == true,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(python["ready"], true, "restarted worker must re-run setup");
 
     // Continuous batching: same token list and encoded response.
     let python = unary(

@@ -14,8 +14,8 @@ Generated from `tests/parity/worker-parity.toml` by
 | `custom_routes` | @route handlers + ctx.server | Backend::routes / handle_route + ServerProxy | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
 | `decoupled` | LitAPI.predict_decoupled + DecoupledSender | Backend::predict_decoupled + DecoupledSender | `DECOUPLED` | C1, C2, C3, C4 | - |
 | `error_status` | HTTPException status/code/headers mapping | BackendError status/code/headers mapping | `NONE` | C0, C1, C2, C3, C4 | - |
-| `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3 | file_changed_source_reload |
-| `lifecycle` | LitAPI.setup / teardown / warmup | Backend::setup / teardown / warmup | `NONE` | C0, C1, C3 | - |
+| `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3, C4 | file_changed_source_reload |
+| `lifecycle` | LitAPI.setup / teardown / warmup | Backend::setup / teardown / warmup | `NONE` | C0, C1, C3, C4 | - |
 | `openai_chat` | ChatAPI.chat | ChatBackend::chat | `OPENAI.CHAT` | C0, C1, C2, C3, C4 | - |
 | `openai_completions` | CompletionAPI.completion / completion_stream | ChatBackend::completion / completion_stream | `OPENAI.COMPLETIONS` | C0, C1, C2, C3, C4 | - |
 | `openai_embeddings` | EmbeddingAPI.embeddings | ChatBackend::embeddings | `OPENAI.EMBEDDINGS` | C0, C1, C2, C3, C4 | - |
