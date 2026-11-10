@@ -45,7 +45,7 @@ fn next_test_port() -> u16 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn unique_repo(model: &str) -> PathBuf {
+fn unique_repo(model: &str, max_batch_size: u32, batch_timeout: f32) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -59,15 +59,17 @@ fn unique_repo(model: &str) -> PathBuf {
     std::fs::write(version_dir.join("worker.toml"), "name = \"echo\"\n").unwrap();
     std::fs::write(
         version_dir.join("config.yaml"),
-        "backend: rust\n\
-         backend_manifest: worker.toml\n\
-         backend_executable: bin/echo-worker\n\
-         max_batch_size: 1\n\
-         batch_timeout: 0.0\n\
-         stream: false\n\
-         accelerator: cpu\n\
-         devices: 1\n\
-         workers_per_device: 1\n",
+        format!(
+            "backend: rust\n\
+             backend_manifest: worker.toml\n\
+             backend_executable: bin/echo-worker\n\
+             max_batch_size: {max_batch_size}\n\
+             batch_timeout: {batch_timeout}\n\
+             stream: false\n\
+             accelerator: cpu\n\
+             devices: 1\n\
+             workers_per_device: 1\n"
+        ),
     )
     .unwrap();
     let destination = version_dir.join("bin/echo-worker");
@@ -149,9 +151,9 @@ async fn wait_model_ready(base: &str, model: &str) {
     panic!("model {model} did not become ready");
 }
 
-async fn boot(model: &str) -> (ServerGuard, String) {
+async fn boot_with(model: &str, max_batch_size: u32, batch_timeout: f32) -> (ServerGuard, String) {
     let port = next_test_port();
-    let repo = unique_repo(model);
+    let repo = unique_repo(model, max_batch_size, batch_timeout);
     let server = ServerGuard::start(&[
         "--port",
         &port.to_string(),
@@ -175,6 +177,10 @@ async fn boot(model: &str) -> (ServerGuard, String) {
     assert_eq!(resp.status(), 200, "load failed: {:?}", resp.text().await);
     wait_model_ready(&base, model).await;
     (server, base)
+}
+
+async fn boot(model: &str) -> (ServerGuard, String) {
+    boot_with(model, 1, 0.0).await
 }
 
 #[tokio::test]
@@ -212,6 +218,47 @@ async fn rust_worker_serves_unary_and_reports_ready() {
             .contains("invalid JSON"),
         "{body}"
     );
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_serves_aggregated_batch() {
+    let (server, base) = boot_with("rust_batch", 2, 0.2).await;
+    let client = reqwest::Client::new();
+
+    // Fire both requests before the first is dispatched so the queue forms a
+    // two-item batch.
+    let first = client
+        .post(format!("{base}/v2/models/rust_batch/infer"))
+        .json(&json!({"input": 21}))
+        .send();
+    let second = client
+        .post(format!("{base}/v2/models/rust_batch/infer"))
+        .json(&json!({"input": 5}))
+        .send();
+    let (first, second) = tokio::join!(first, second);
+
+    let first = first.expect("first request");
+    let second = second.expect("second request");
+    assert_eq!(first.status(), 200);
+    assert_eq!(second.status(), 200);
+
+    let mut bodies = vec![
+        first.json::<Value>().await.unwrap(),
+        second.json::<Value>().await.unwrap(),
+    ];
+    bodies.sort_by_key(|body| body["output"].as_i64().unwrap_or_default());
+    assert_eq!(bodies[0]["output"], json!(10));
+    assert_eq!(bodies[1]["output"], json!(42));
+    for body in &bodies {
+        assert_eq!(
+            body["batch_size"],
+            json!(2),
+            "both items must reach one predict_batch call: {body}"
+        );
+    }
 
     drop(server);
 }

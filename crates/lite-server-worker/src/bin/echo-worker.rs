@@ -16,13 +16,13 @@ struct Echo;
 impl Backend for Echo {
     type Input = Value;
     type Output = Value;
-    type BatchedInput = ();
-    type BatchedOutput = ();
+    type BatchedInput = Vec<Value>;
+    type BatchedOutput = Vec<Value>;
 
-    // W7 advertises unary only; W8/W9 extend the set with the implemented
-    // batch and stream paths.
+    // W7/W8 advertise unary and batch; W9 extends the set with stream.
     const CAPABILITIES: CapabilitySet = CapabilitySet {
         unary: true,
+        batch: true,
         protocols: lite_server_worker_protocol::ProtocolCapabilities {
             native: true,
             kserve: true,
@@ -68,6 +68,47 @@ impl Backend for Echo {
     ) -> Result<WorkerResponse, BackendError> {
         WorkerResponse::json(&output)
             .map_err(|error| BackendError::internal(format!("encode response: {error}")))
+    }
+
+    async fn batch(
+        &self,
+        inputs: Vec<Self::Input>,
+        _ctx: &lite_server_worker::BatchContext<'_>,
+    ) -> Result<Self::BatchedInput, BackendError> {
+        Ok(inputs)
+    }
+
+    async fn predict_batch(
+        &self,
+        input: Self::BatchedInput,
+        ctx: &lite_server_worker::BatchContext<'_>,
+    ) -> Result<Self::BatchedOutput, BackendError> {
+        let mut outputs = Vec::with_capacity(input.len());
+        for (index, item) in input.into_iter().enumerate() {
+            let request_ctx = ctx
+                .requests
+                .get(index)
+                .or_else(|| ctx.requests.first())
+                .ok_or_else(|| BackendError::internal("batch context is empty"))?;
+            let mut output = self.predict(item, request_ctx).await?;
+            // Prove aggregation reached the same `predict_batch` call.
+            if let Some(object) = output.as_object_mut() {
+                object.insert(
+                    "batch_size".to_string(),
+                    serde_json::json!(ctx.requests.len()),
+                );
+            }
+            outputs.push(output);
+        }
+        Ok(outputs)
+    }
+
+    async fn unbatch(
+        &self,
+        output: Self::BatchedOutput,
+        _ctx: &lite_server_worker::BatchContext<'_>,
+    ) -> Result<Vec<Self::Output>, BackendError> {
+        Ok(output)
     }
 }
 
