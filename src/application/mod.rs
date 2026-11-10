@@ -13,5 +13,7 @@ pub mod infer_use_case;
 pub mod ir;
 pub mod request_meta;
 pub mod resolved_request;
+pub mod stream_port;
+pub mod stream_use_case;
 
 pub use deps::InferenceDeps;

@@ -58,6 +58,9 @@ pub struct AppState {
     /// composition root; handlers resolve detection, decoding, encoding, and
     /// stream framing through it instead of naming a codec directly.
     pub protocols: Arc<CodecRegistry>,
+    /// Direct worker-stream use case. Transport adapters open streams through
+    /// this seam instead of reaching for the worker manager.
+    pub stream_use_case: crate::application::stream_use_case::StreamUseCase,
 }
 
 impl AppState {
@@ -98,6 +101,17 @@ impl AppState {
             repo_path.clone(),
         ));
         let protocols = Arc::new(crate::protocol::codec_registry());
+        // Direct worker streams go through the application use case; the
+        // worker adapter owns selection, permits, and the in-flight guard.
+        let stream_use_case = crate::application::stream_use_case::StreamUseCase::new(Arc::new(
+            crate::worker::stream_port::DirectWorkerStreamPort::new(
+                crate::worker::stream_port::StreamDeps {
+                    registry: registry.clone(),
+                    worker_manager: worker_manager.clone(),
+                    inference_queue: inference_queue.clone(),
+                },
+            ),
+        ));
         Self {
             registry,
             worker_manager,
@@ -116,6 +130,7 @@ impl AppState {
             access_control: Arc::new(crate::access_control::AccessControl::default()),
             openai_auth: None,
             protocols,
+            stream_use_case,
         }
     }
 

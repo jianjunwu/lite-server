@@ -1,0 +1,87 @@
+//! Narrow worker-stream port consumed by the streaming use case.
+//!
+//! The application layer orchestrates stream lifetime but must not name the
+//! ZMQ client, the worker supervisor, or a transport type. This port exposes
+//! exactly what the direct worker path needs: open a stream, receive worker
+//! frames, and cancel it. The ensemble path keeps its own executor (it opens
+//! several streams through the DAG) and does not go through this port.
+//!
+//! The port is consumer-defined and deliberately small: a fake in an
+//! application test implements only these methods.
+
+use crate::error::AppError;
+use crate::proto::liteserver as pb;
+use bytes::Bytes;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Direct worker-stream open request.
+pub struct WorkerStreamOpen {
+    pub model: String,
+    pub version: String,
+    pub payload: Bytes,
+    pub meta: pb::RequestMeta,
+    /// `true` for a decoupled stream (`predict_decoupled` lifetime).
+    pub decoupled: bool,
+}
+
+/// Why a receive call stopped waiting instead of yielding a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRecvElapsed {
+    /// The overall request deadline elapsed.
+    Deadline,
+    /// The chunk-idle budget elapsed.
+    Idle,
+}
+
+/// A live worker stream. Dropping it releases the worker slot's in-flight
+/// guard, so the forward task must own it for the stream's lifetime.
+#[async_trait::async_trait]
+pub trait WorkerStreamSession: Send {
+    fn stream_id(&self) -> &str;
+
+    /// Receive the next worker frame.
+    ///
+    /// `Ok(None)` is a worker EOF; `Err` reports which budget elapsed.
+    async fn recv(
+        &mut self,
+        deadline: Option<Instant>,
+        idle: Option<Duration>,
+    ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed>;
+
+    /// Cloneable cancel handle that outlives the session (teardown / panic).
+    fn handle(&self) -> Arc<dyn WorkerStreamHandle>;
+}
+
+/// Cancellation handle for one opened stream.
+#[async_trait::async_trait]
+pub trait WorkerStreamHandle: Send + Sync {
+    fn stream_id(&self) -> &str;
+
+    /// Forward one client chunk to the worker (WS bidirectional input).
+    async fn send_chunk(&self, data: Bytes);
+
+    /// Gracefully end the worker's input side (WS app-level close).
+    async fn close(&self);
+
+    /// Cancel on the worker that owns the stream (targeted).
+    async fn cancel(&self);
+
+    /// Cancel on every worker of the model/version (best effort).
+    ///
+    /// Coupled SSE uses this legacy broadcast: workers that do not own the
+    /// stream ignore it, and it reaches a stream whose owning worker was
+    /// recycled between open and teardown.
+    async fn cancel_all(&self);
+}
+
+/// Result of opening a direct worker stream.
+pub struct OpenedWorkerStream {
+    pub session: Box<dyn WorkerStreamSession>,
+}
+
+/// Opens direct worker streams. Implemented by the worker outbound adapter.
+#[async_trait::async_trait]
+pub trait WorkerStreamPort: Send + Sync {
+    async fn open(&self, request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError>;
+}

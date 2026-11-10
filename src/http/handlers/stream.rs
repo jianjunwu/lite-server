@@ -1,6 +1,9 @@
 use super::inference::{build_request_meta, resolve_version};
 use super::*;
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
+use crate::application::stream_port::{
+    StreamRecvElapsed, WorkerStreamHandle, WorkerStreamOpen, WorkerStreamSession,
+};
 use crate::error::{AppError, ProtocolError};
 use crate::http::protocol_adapter::{
     render_sse_frame, render_ws_frame, sse_error_event, ws_coded_error_frame, ws_error_frame,
@@ -25,7 +28,6 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
-use uuid::Uuid;
 
 /// Round2 A6: the stream-rejection reason label for an early exit. The
 /// ensemble executor no longer records a rejection itself — one request is
@@ -40,102 +42,70 @@ pub(crate) fn reject_reason(e: &AppError) -> &'static str {
     }
 }
 
-async fn open_worker_stream(
-    state: &Arc<AppState>,
-    model_name: &str,
-    resolved_version: &str,
-    meta: pb::RequestMeta,
-    payload_bytes: bytes::Bytes,
-    decoupled: bool,
-) -> Result<
-    (
-        String,
-        Arc<WorkerZmqClient>,
-        mpsc::Receiver<pb::StreamResponse>,
-        Option<crate::streaming::StreamInflightGuard>,
-    ),
-    AppError,
-> {
-    let mv = state
-        .registry
-        .get(model_name, Some(resolved_version))
-        .ok_or_else(|| {
-            AppError::ModelNotFound(format!("{} version {}", model_name, resolved_version))
-        })?;
+/// One frame source for the SSE/WS forward loops.
+///
+/// The direct worker path is the application's `WorkerStreamSession`; the
+/// ensemble path keeps the DAG executor's receiver. Both yield the same worker
+/// frames, so the rendering loop is unchanged.
+enum StreamSource {
+    Direct(Box<dyn WorkerStreamSession>),
+    Ensemble(mpsc::Receiver<pb::StreamResponse>),
+}
 
-    let num_workers = mv.workers.len();
-    if num_workers == 0 {
-        return Err(AppError::WorkerCrashed(format!(
-            "{} has no workers",
-            model_name
-        )));
+impl StreamSource {
+    async fn recv(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+        idle: Option<std::time::Duration>,
+    ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed> {
+        match self {
+            Self::Direct(session) => session.recv(deadline, idle).await,
+            Self::Ensemble(rx) => {
+                streaming::recv_chunk(rx, deadline, idle)
+                    .await
+                    .map_err(|elapsed| match elapsed {
+                        streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
+                        streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
+                    })
+            }
+        }
     }
+}
 
-    let clients = state
-        .worker_manager
-        .get_zmq_clients(model_name, resolved_version)
-        .await
-        .ok_or_else(|| {
-            AppError::WorkerCrashed(format!(
-                "{} {} has no ZMQ clients",
-                model_name, resolved_version
-            ))
-        })?;
+/// Cancel path for a stream source. The direct variants delegate to the
+/// worker-stream port; the ensemble variant keeps the D18 chain broadcast.
+#[derive(Clone)]
+enum StreamCancel {
+    Direct(Arc<dyn WorkerStreamHandle>),
+    Ensemble {
+        client: Arc<WorkerZmqClient>,
+        chain: Option<Arc<std::sync::Mutex<Vec<crate::ensemble::StreamHandle>>>>,
+        abort: Option<tokio::task::AbortHandle>,
+    },
+}
 
-    // Skip ejected workers for streaming requests. P8-1: when the request
-    // carries a sequence_id already mapped to a registered, non-ejected worker,
-    // connect directly to it (sticky); otherwise the normal pick, then record.
-    let outlier = state
-        .worker_manager
-        .get_outlier_state(model_name, resolved_version)
-        .await;
-    let seq_registry = state.inference_queue.sequence_registry();
-    let worker_id = crate::worker::pick_streaming_worker(
-        &meta,
-        num_workers,
-        outlier.as_deref(),
-        seq_registry,
-        model_name,
-        resolved_version,
-    )
-    .map_err(|e| match e {
-        crate::worker::PickError::InvalidPin(msg) => AppError::Validation(msg),
-        crate::worker::PickError::NoLiveWorkers(msg) => AppError::ModelNotReady(msg),
-        crate::worker::PickError::WorkerRecycling(msg) => AppError::WorkerRecycling(msg),
-    })?;
-
-    // G4: stream concurrency cap — rejected pre-open (429 / ResourceExhausted).
-    // Production invariant: a registered version has both the queue entry and
-    // the outlier state, so the permit always lands inside the guard below.
-    let permit = state
-        .inference_queue
-        .try_acquire_stream_permit(model_name, resolved_version)?;
-    // G1/G3: count the in-flight stream on its slot from open until the
-    // consumer drops the guard — the recycle drain waits on this. The caller
-    // must move the guard into the chunk-consuming task (see the guard's doc).
-    let inflight_guard = outlier
-        .map(|o| crate::streaming::StreamInflightGuard::new(o, worker_id).with_permit(permit));
-
-    if worker_id >= clients.len() {
-        return Err(AppError::WorkerCrashed("invalid worker index".to_string()));
+impl StreamCancel {
+    /// `broadcast` selects the coupled-SSE legacy behavior (cancel on every
+    /// worker); WS and decoupled SSE use the targeted cancel.
+    async fn cancel(&self, stream_id: &str, broadcast: bool) {
+        match self {
+            Self::Direct(handle) => {
+                if broadcast {
+                    handle.cancel_all().await;
+                } else {
+                    handle.cancel().await;
+                }
+            }
+            Self::Ensemble {
+                client,
+                chain,
+                abort,
+            } => {
+                crate::ensemble::cancel_chain(chain.as_ref(), abort.as_ref(), stream_id, client)
+                    .await;
+            }
+        }
     }
-
-    // S8:per-worker dispatch 计数(gRPC 同位先例:pick 成功后立即记;pick/open
-    // 失败不记)。
-    prometheus::record_worker_inference(model_name, resolved_version, worker_id, 1);
-
-    let client = &clients[worker_id];
-    let stream_id = format!("stream-{}", Uuid::new_v4());
-    let open_req =
-        streaming::build_stream_open(stream_id.clone(), payload_bytes, Some(meta), decoupled);
-
-    let chunk_rx = client.send_stream(open_req, stream_id.clone()).await?;
-    // G3: count the stream toward the slot's max_requests budget (no-op when
-    // the escape-hatch flag is off or the budget is disabled).
-    state
-        .inference_queue
-        .record_stream_served(model_name, resolved_version, worker_id);
-    Ok((stream_id, Arc::clone(client), chunk_rx, inflight_guard))
 }
 
 // ===== SSE Streaming =====
@@ -594,15 +564,10 @@ async fn sse_infer_impl(
     // forward task — it is captured by the spawn below and released when the
     // task ends (terminal frame / idle / disconnect), the D18 teardown path.
     let mut ensemble_permit = None;
-    // D18: chain handles + chain-tree abort held for the forward task's
-    // cancellation (pipeline chains broadcast over every streaming step).
-    let mut ensemble_chain: Option<Arc<std::sync::Mutex<Vec<crate::ensemble::StreamHandle>>>> =
-        None;
-    let mut ensemble_abort: Option<tokio::task::AbortHandle> = None;
     // §4.1 指标行: the streaming step's latency is recorded at stream close
     // (record_ensemble_step_latency); the tail labels ride the forward task.
     let mut ensemble_tail: Option<(String, String, String)> = None;
-    let (stream_id, worker_client, mut chunk_rx, inflight_guard) = if is_ensemble {
+    let (stream_id, mut source, cancel, inflight_guard) = if is_ensemble {
         let ensemble_input = super::inference::ensemble_input_from_body(&body)?;
         // E8-1 (D38): the dag selector rides the HTTP request header.
         let opts = crate::ensemble::EnsembleExecOpts {
@@ -632,8 +597,6 @@ async fn sse_infer_impl(
                 // overall bound (min(client overall, step cap)).
                 stream_deadline = crate::deadline::min_instant(stream_deadline, s.step_deadline);
                 ensemble_permit = s.permit.take();
-                ensemble_chain = Some(s.chain.clone());
-                ensemble_abort = Some(s.abort.clone());
                 ensemble_tail = Some((
                     s.tail_step.clone(),
                     s.tail_model.clone(),
@@ -641,7 +604,16 @@ async fn sse_infer_impl(
                 ));
                 // Ensemble streams are counted per DAG node at the worker
                 // open inside the executor; the guard rides EnsembleStream.
-                (s.stream_id, s.cancel_client, s.chunk_rx, s.inflight_guard)
+                (
+                    s.stream_id,
+                    StreamSource::Ensemble(s.chunk_rx),
+                    StreamCancel::Ensemble {
+                        client: s.cancel_client,
+                        chain: Some(s.chain.clone()),
+                        abort: Some(s.abort.clone()),
+                    },
+                    s.inflight_guard,
+                )
             }
             crate::ensemble::EnsembleOutcome::Unary(..) => {
                 return Err(AppError::InvalidRequestBody(
@@ -650,15 +622,24 @@ async fn sse_infer_impl(
             }
         }
     } else {
-        open_worker_stream(
-            &state,
-            &model_name,
-            &resolved_version,
-            meta,
-            payload_bytes,
-            decoupled,
+        let opened = state
+            .stream_use_case
+            .open(WorkerStreamOpen {
+                model: model_name.clone(),
+                version: resolved_version.clone(),
+                payload: payload_bytes,
+                meta,
+                decoupled,
+            })
+            .await?;
+        let stream_id = opened.session.stream_id().to_string();
+        let handle = opened.session.handle();
+        (
+            stream_id,
+            StreamSource::Direct(opened.session),
+            StreamCancel::Direct(handle),
+            None,
         )
-        .await?
     };
 
     // Task D: fire InferenceRequest once the worker stream opened and arm the
@@ -692,18 +673,6 @@ async fn sse_infer_impl(
     // lagging by more than this truncates the stream at the ZMQ hop.
     let (event_tx, event_rx) = mpsc::channel(state.config.server.stream_channel_size.max(1));
 
-    // D4: decoupled path keeps the client for targeted cancel (vs coupled
-    // broadcast). Clone before the spawn so the Arc stays alive. Ensemble
-    // streams ALWAYS use targeted cancel: the stream lives on a sub-model
-    // worker, and broadcasting to the (worker-less) ensemble model name
-    // would be a no-op — the sub-model worker would orphan until idle
-    // reclaim (D18).
-    let cancel_client = if decoupled || is_ensemble {
-        Some(Arc::clone(&worker_client))
-    } else {
-        None
-    };
-
     // RN-13 (D9-A): take the admission guard BEFORE the response is
     // produced. The middleware reclaims the transfer cell immediately after
     // next.run returns, so a take() inside the spawned forward task races
@@ -716,12 +685,10 @@ async fn sse_infer_impl(
     // 仍记 Panic 终态指标 + 取消 worker 流(对齐 WS 适配器的 join 臂)。
     let panic_model = model_name.clone();
     let panic_version = resolved_version.clone();
-    let panic_chain = ensemble_chain.clone();
-    let panic_abort = ensemble_abort.clone();
     let panic_stream_id = stream_id.clone();
-    let panic_worker_client = worker_client.clone();
-    let panic_cancel_client = cancel_client.clone();
-    let panic_state = state.clone();
+    let panic_cancel = cancel.clone();
+    // Coupled SSE cancel is the legacy broadcast; decoupled is targeted.
+    let panic_broadcast = !decoupled;
     let panic_open_time = std::time::Instant::now();
     tokio::spawn(async move {
         streaming::catch_forward_panic("sse", async move {
@@ -758,7 +725,7 @@ async fn sse_infer_impl(
 
         loop {
             let chunk = match tokio::select! {
-                c = streaming::recv_chunk(&mut chunk_rx, stream_deadline, stream_idle) => c,
+                c = source.recv(stream_deadline, stream_idle) => c,
                 _ = async {
                     match &mut ka_ticker {
                         Some(t) => t.tick().await,
@@ -811,11 +778,11 @@ async fn sse_infer_impl(
                     // truncated output is distinguishable from the worker's
                     // normal EOF.
                     let msg = match elapsed {
-                        crate::streaming::RecvElapsed::Deadline => {
+                        StreamRecvElapsed::Deadline => {
                             reason = prometheus::StreamCloseReason::Deadline;
                             "stream closed: deadline exceeded"
                         }
-                        crate::streaming::RecvElapsed::Idle => {
+                        StreamRecvElapsed::Idle => {
                             reason = prometheus::StreamCloseReason::Idle;
                             "stream closed: idle timeout"
                         }
@@ -1001,22 +968,7 @@ async fn sse_infer_impl(
         // D4: decoupled → targeted cancel (parity with WS/gRPC);
         // coupled → broadcast (existing behavior, unchanged). Ensemble
         // streams (incl. pipeline chains) cancel via the D18 chain broadcast.
-        if is_ensemble {
-            crate::ensemble::cancel_chain(
-                ensemble_chain.as_ref(),
-                ensemble_abort.as_ref(),
-                &stream_id,
-                &worker_client,
-            )
-            .await;
-        } else {
-            let cancel_req = streaming::build_stream_cancel(stream_id);
-            if let Some(client) = cancel_client {
-                let _ = client.send_raw(cancel_req).await;
-            } else {
-                open_worker_stream_cancel(&state, &model_name, &resolved_version, cancel_req).await;
-            }
-        }
+        cancel.cancel(&stream_id, !decoupled).await;
         }, move || async move {
             // Panic臂 (WS 1970 同款):补记 Panic 终态 + 取消 worker 流。
             prometheus::record_stream_terminal(
@@ -1031,58 +983,14 @@ async fn sse_infer_impl(
                 0,
                 0,
             );
-            if is_ensemble {
-                crate::ensemble::cancel_chain(
-                    panic_chain.as_ref(),
-                    panic_abort.as_ref(),
-                    &panic_stream_id,
-                    &panic_worker_client,
-                )
+            panic_cancel
+                .cancel(&panic_stream_id, panic_broadcast)
                 .await;
-            } else {
-                let cancel_req = streaming::build_stream_cancel(panic_stream_id);
-                if let Some(client) = panic_cancel_client {
-                    let _ = client.send_raw(cancel_req).await;
-                } else {
-                    open_worker_stream_cancel(&panic_state, &panic_model, &panic_version, cancel_req).await;
-                }
-            }
         }).await;
     }
     .instrument(span.clone()));
 
     Ok(Sse::new(ReceiverStream::new(event_rx)))
-}
-
-/// Send a stream cancel request to all workers for a model version.
-/// Best-effort: workers that don't own the stream will ignore it.
-async fn open_worker_stream_cancel(
-    state: &Arc<AppState>,
-    model_name: &str,
-    version: &str,
-    cancel_req: pb::Request,
-) {
-    let clients = state
-        .worker_manager
-        .get_zmq_clients(model_name, version)
-        .await;
-    match clients {
-        Some(list) => {
-            for client in &list {
-                // Fire-and-forget: a stream Cancel carries no unary reply — the
-                // worker just signals the generator to stop — so send_raw must
-                // be used. client.send would register a pending reply slot and
-                // block up to ZMQ_RESPONSE_TIMEOUT (300s) for a reply that
-                // never comes. Because this runs inline after [DONE] while the
-                // SSE/WS `event_tx`/socket is still held, that 300s wait would
-                // keep the response stream open and hang any client draining it.
-                let _ = client.send_raw(cancel_req.clone()).await;
-            }
-        }
-        None => {
-            // Worker may already be unloaded; nothing to cancel
-        }
-    }
 }
 
 // ===== WebSocket Streaming =====
@@ -1840,14 +1748,9 @@ async fn handle_ws_stream(
 
     // P10 (D40): semaphore permit held for the writer task's lifetime.
     let mut ensemble_permit = None;
-    // D18: chain handles + chain-tree abort held for the writer task's
-    // cancellation (pipeline chains broadcast over every streaming step).
-    let mut ensemble_chain: Option<Arc<std::sync::Mutex<Vec<crate::ensemble::StreamHandle>>>> =
-        None;
-    let mut ensemble_abort: Option<tokio::task::AbortHandle> = None;
     // §4.1 指标行: streaming-step latency is recorded at stream close.
     let mut ensemble_tail: Option<(String, String, String)> = None;
-    let (stream_id, worker_client, mut chunk_rx, inflight_guard) = if is_ensemble {
+    let (stream_id, mut source, cancel, inflight_guard) = if is_ensemble {
         let max_body = state
             .config
             .server
@@ -2112,8 +2015,6 @@ async fn handle_ws_stream(
                 // overall bound (min(client overall, step cap)).
                 stream_deadline = crate::deadline::min_instant(stream_deadline, s.step_deadline);
                 ensemble_permit = s.permit.take();
-                ensemble_chain = Some(s.chain.clone());
-                ensemble_abort = Some(s.abort.clone());
                 ensemble_tail = Some((
                     s.tail_step.clone(),
                     s.tail_model.clone(),
@@ -2121,7 +2022,16 @@ async fn handle_ws_stream(
                 ));
                 // Ensemble streams are counted per DAG node at the worker
                 // open inside the executor; the guard rides EnsembleStream.
-                (s.stream_id, s.cancel_client, s.chunk_rx, s.inflight_guard)
+                (
+                    s.stream_id,
+                    StreamSource::Ensemble(s.chunk_rx),
+                    StreamCancel::Ensemble {
+                        client: s.cancel_client,
+                        chain: Some(s.chain.clone()),
+                        abort: Some(s.abort.clone()),
+                    },
+                    s.inflight_guard,
+                )
             }
             Ok(crate::ensemble::EnsembleOutcome::Unary(..)) => {
                 prometheus::record_stream_rejected(
@@ -2150,17 +2060,27 @@ async fn handle_ws_stream(
             }
         }
     } else {
-        match open_worker_stream(
-            &state,
-            &model_name,
-            &resolved_version,
-            meta,
-            payload_bytes,
-            decoupled,
-        )
-        .await
+        match state
+            .stream_use_case
+            .open(WorkerStreamOpen {
+                model: model_name.clone(),
+                version: resolved_version.clone(),
+                payload: payload_bytes,
+                meta,
+                decoupled,
+            })
+            .await
         {
-            Ok(r) => r,
+            Ok(opened) => {
+                let stream_id = opened.session.stream_id().to_string();
+                let handle = opened.session.handle();
+                (
+                    stream_id,
+                    StreamSource::Direct(opened.session),
+                    StreamCancel::Direct(handle),
+                    None,
+                )
+            }
             Err(e) => {
                 // open 失败 → 5xx。
                 prometheus::record_stream_rejected(
@@ -2225,13 +2145,18 @@ async fn handle_ws_stream(
         // sub-model worker stream and stop the writer, exactly like the
         // non-ensemble decoupled path.
         let reader_stream_id = stream_id.clone();
-        let reader_client = Arc::clone(&worker_client);
         // D18: decoupled cancel/close cancels the WHOLE chain (broadcast over
         // every streaming step's worker + abort the chain task tree) — the
         // quick-access client/id alone target only the head, and a chain's
         // top-level stream_id is synthetic.
-        let reader_chain = ensemble_chain.clone();
-        let reader_abort = ensemble_abort.clone();
+        let (reader_client, reader_chain, reader_abort) = match &cancel {
+            StreamCancel::Ensemble {
+                client,
+                chain,
+                abort,
+            } => (Arc::clone(client), chain.clone(), abort.clone()),
+            StreamCancel::Direct(_) => unreachable!("is_ensemble selects the chain cancel"),
+        };
         tokio::spawn(async move {
             while let Some(msg) = ws_stream.next().await {
                 match msg {
@@ -2263,8 +2188,10 @@ async fn handle_ws_stream(
             }
         })
     } else {
-        let reader_stream_id = stream_id.clone();
-        let reader_client = Arc::clone(&worker_client);
+        let reader_handle = match &cancel {
+            StreamCancel::Direct(handle) => Arc::clone(handle),
+            StreamCancel::Ensemble { .. } => unreachable!("non-ensemble selects the direct cancel"),
+        };
         tokio::spawn(async move {
             while let Some(msg) = ws_stream.next().await {
                 match msg {
@@ -2276,23 +2203,17 @@ async fn handle_ws_stream(
                     }
                     // Coupled: forward Binary as stream chunk (existing behavior).
                     Ok(Message::Binary(bin)) => {
-                        let chunk_req = streaming::build_stream_chunk(
-                            reader_stream_id.clone(),
-                            bytes::Bytes::from(bin),
-                        );
-                        let _ = reader_client.send_raw(chunk_req).await;
+                        reader_handle.send_chunk(bytes::Bytes::from(bin)).await;
                     }
                     // D1: decoupled cancel/close are aliases → cancel worker, signal gone.
                     Ok(Message::Text(t)) if decoupled && is_cancel_or_close_frame(&t) => {
-                        let cancel_req = streaming::build_stream_cancel(reader_stream_id.clone());
-                        let _ = reader_client.send_raw(cancel_req).await;
+                        reader_handle.cancel().await;
                         let _ = gone_tx_reader.send(Some(String::new()));
                         break;
                     }
                     // Coupled: app-level close → send close to worker (existing).
                     Ok(Message::Text(t)) if !decoupled && is_close_frame(&t) => {
-                        let close_req = streaming::build_stream_close(reader_stream_id.clone());
-                        let _ = reader_client.send_raw(close_req).await;
+                        reader_handle.close().await;
                         return; // graceful: don't signal gone, writer continues
                     }
                     Ok(Message::Close(_)) | Err(_) => {
@@ -2313,7 +2234,6 @@ async fn handle_ws_stream(
 
     // Clone before move so cancel can reference them after the tasks complete.
     let stream_id_for_writer = stream_id.clone();
-    let cancel_client = Arc::clone(&worker_client);
 
     // WS carries the native protocol today; the codec supplies the neutral
     // stream frames and this adapter renders the WebSocket wire messages.
@@ -2366,7 +2286,7 @@ async fn handle_ws_stream(
 
         loop {
             let chunk = tokio::select! {
-                c = streaming::recv_chunk(&mut chunk_rx, stream_deadline, stream_idle) => c,
+                c = source.recv(stream_deadline, stream_idle) => c,
                 _ = async {
                     match &mut ping_ticker {
                         Some(t) => t.tick().await,
@@ -2444,11 +2364,11 @@ async fn handle_ws_stream(
                     // 开流后失败 → Error 收口), so truncated output is
                     // distinguishable from the worker's normal EOF.
                     let msg = match elapsed {
-                        crate::streaming::RecvElapsed::Deadline => {
+                        StreamRecvElapsed::Deadline => {
                             reason = prometheus::StreamCloseReason::Deadline;
                             "stream closed: deadline exceeded"
                         }
-                        crate::streaming::RecvElapsed::Idle => {
+                        StreamRecvElapsed::Idle => {
                             reason = prometheus::StreamCloseReason::Idle;
                             "stream closed: idle timeout"
                         }
@@ -2600,20 +2520,10 @@ async fn handle_ws_stream(
                 0,
             );
             drop(gone_tx);
-            if is_ensemble {
-                // D18: chain teardown broadcasts over every streaming step's
-                // worker (the top-level stream_id is synthetic for chains).
-                crate::ensemble::cancel_chain(
-                    ensemble_chain.as_ref(),
-                    ensemble_abort.as_ref(),
-                    &stream_id,
-                    &worker_client,
-                )
-                .await;
-            } else {
-                let cancel_req = streaming::build_stream_cancel(stream_id);
-                let _ = worker_client.send_raw(cancel_req).await;
-            }
+            // D18: chain teardown broadcasts over every streaming step's
+            // worker (the top-level stream_id is synthetic for chains); a
+            // direct stream cancels on its pinned worker.
+            cancel.cancel(&stream_id, false).await;
             streaming::observe_or_abort(reader).await;
             return;
         }
@@ -2625,18 +2535,7 @@ async fn handle_ws_stream(
     // Ensemble streams (incl. pipeline chains) cancel via the D18 chain
     // broadcast — a chain's top-level stream_id is synthetic and every
     // streaming step's worker holds a real sub-stream id in `chain`.
-    if is_ensemble {
-        crate::ensemble::cancel_chain(
-            ensemble_chain.as_ref(),
-            ensemble_abort.as_ref(),
-            &stream_id,
-            &cancel_client,
-        )
-        .await;
-    } else {
-        let cancel_req = streaming::build_stream_cancel(completed_stream_id);
-        let _ = cancel_client.send_raw(cancel_req).await;
-    }
+    cancel.cancel(&completed_stream_id, false).await;
 
     // Observe reader task for panics.
     streaming::observe_or_abort(reader).await;

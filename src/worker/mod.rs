@@ -6,6 +6,7 @@ mod launch;
 mod lifecycle;
 mod process;
 mod routing;
+pub mod stream_port;
 
 pub use hooks::execute_hook;
 pub(crate) use routing::{pick_streaming_worker, PickError};
