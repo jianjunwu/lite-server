@@ -4,6 +4,7 @@
 //! `{"output": 42}`); every other JSON value is echoed under `output`. Raw
 //! payloads are JSON-encoded as a byte array so they round-trip losslessly.
 
+use futures::stream::BoxStream;
 use lite_server_worker::{
     Backend, BackendError, InboundPayload, InboundRequest, RequestContext, WorkerResponse,
 };
@@ -19,10 +20,11 @@ impl Backend for Echo {
     type BatchedInput = Vec<Value>;
     type BatchedOutput = Vec<Value>;
 
-    // W7/W8 advertise unary and batch; W9 extends the set with stream.
+    // W7/W8/W9 advertise unary, batch, and stream.
     const CAPABILITIES: CapabilitySet = CapabilitySet {
         unary: true,
         batch: true,
+        stream: true,
         protocols: lite_server_worker_protocol::ProtocolCapabilities {
             native: true,
             kserve: true,
@@ -68,6 +70,22 @@ impl Backend for Echo {
     ) -> Result<WorkerResponse, BackendError> {
         WorkerResponse::json(&output)
             .map_err(|error| BackendError::internal(format!("encode response: {error}")))
+    }
+
+    fn stream<'a>(
+        &'a self,
+        input: Self::Input,
+        _ctx: &'a RequestContext,
+    ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
+        // `{"chunks": n}` controls the count; the default is 3.
+        let count = input
+            .get("chunks")
+            .and_then(Value::as_u64)
+            .unwrap_or(3)
+            .min(1024) as usize;
+        Box::pin(futures::stream::iter(
+            (0..count).map(move |index| Ok(json!({ "chunk": index }))),
+        ))
     }
 
     async fn batch(

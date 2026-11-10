@@ -120,6 +120,7 @@ impl<B: Backend> WorkerBuilder<B> {
             callbacks: Arc::new(callbacks),
             metrics: metrics.clone(),
             config: config.clone(),
+            streams: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
 
         let endpoint = args.endpoint.clone();
@@ -218,13 +219,13 @@ fn build_handshake<B: Backend>(
 // ===== Socket thread =====
 
 #[derive(Clone)]
-struct Outbound {
+pub(crate) struct Outbound {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     wake: Arc<std::sync::Mutex<zmq::Socket>>,
 }
 
 impl Outbound {
-    fn send(&self, bytes: Vec<u8>) {
+    pub(crate) fn send(&self, bytes: Vec<u8>) {
         if self.tx.send(bytes).is_err() {
             return;
         }
@@ -337,7 +338,7 @@ fn socket_loop<B: Backend>(
             let state = state.clone();
             let outbound = outbound.clone();
             pending.push(handle.spawn(async move {
-                if let Outcome::Reply(response) = state.handle(request).await {
+                if let Outcome::Reply(response) = state.handle(&outbound, request).await {
                     outbound.send(response.encode_to_vec());
                 }
             }));

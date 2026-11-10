@@ -6,7 +6,7 @@
 //! sees protobuf types.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use prost::Message;
@@ -20,6 +20,7 @@ use crate::pb::liteserver as pb;
 use crate::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
 
 use super::pipeline::Pipeline;
+use super::Outbound;
 
 /// Runtime state shared by every in-flight request.
 pub(crate) struct RuntimeState<B: Backend> {
@@ -29,6 +30,9 @@ pub(crate) struct RuntimeState<B: Backend> {
     pub(crate) callbacks: Arc<Vec<Arc<dyn Callback<B>>>>,
     pub(crate) metrics: MetricsHandle,
     pub(crate) config: crate::context::WorkerConfig,
+    /// Cancellation handle per open stream; a cancel/close frame flips it and
+    /// the consume loop stops emitting.
+    pub(crate) streams: Mutex<HashMap<String, Cancellation>>,
 }
 
 /// Outcome of one worker-protocol frame.
@@ -38,10 +42,13 @@ pub(crate) struct RuntimeState<B: Backend> {
 pub(crate) enum Outcome {
     Reply(pb::Response),
     Shutdown,
+    /// The frame (a stream open/cancel/close) was fully handled and any
+    /// replies were written through `Outbound`.
+    Consumed,
 }
 
 impl<B: Backend> RuntimeState<B> {
-    pub(crate) async fn handle(&self, request: pb::Request) -> Outcome {
+    pub(crate) async fn handle(&self, outbound: &Outbound, request: pb::Request) -> Outcome {
         let uid = request.uid.clone();
         let request_meta = request.meta;
         match request.payload {
@@ -57,7 +64,7 @@ impl<B: Backend> RuntimeState<B> {
                 Outcome::Reply(self.handle_batch(uid, request_meta.as_ref(), batch).await)
             }
             Some(pb::request::Payload::Stream(stream)) => {
-                Outcome::Reply(self.handle_stream(uid, stream).await)
+                self.handle_stream(stream, outbound).await
             }
             Some(pb::request::Payload::RouteCall(_route)) => Outcome::Reply(error_response(
                 uid,
@@ -172,22 +179,94 @@ impl<B: Backend> RuntimeState<B> {
         }
     }
 
-    async fn handle_stream(&self, _uid: String, stream: pb::StreamRequest) -> pb::Response {
+    async fn handle_stream(&self, stream: pb::StreamRequest, outbound: &Outbound) -> Outcome {
         let stream_id = stream.stream_id.clone();
         match stream.action {
-            Some(pb::stream_request::Action::Open(_)) => {
-                stream_error_response(stream_id, &BackendError::unsupported("stream"))
+            Some(pb::stream_request::Action::Open(open)) => {
+                self.open_stream(stream_id, open, outbound).await;
+                Outcome::Consumed
             }
-            Some(pb::stream_request::Action::Chunk(_))
-            | Some(pb::stream_request::Action::Close(_))
-            | Some(pb::stream_request::Action::Cancel(_)) => {
-                stream_error_response(stream_id, &BackendError::invalid_request("unknown stream"))
+            Some(pb::stream_request::Action::Cancel(_)) => {
+                self.cancel_stream(&stream_id);
+                Outcome::Consumed
             }
-            None => stream_error_response(
+            Some(pb::stream_request::Action::Close(_)) => {
+                // Uni-directional streams: the client closed its side; stop
+                // emitting. Bidi sessions use the same table in W13.
+                self.cancel_stream(&stream_id);
+                Outcome::Consumed
+            }
+            Some(pb::stream_request::Action::Chunk(_)) => Outcome::Reply(stream_error_response(
+                stream_id,
+                &BackendError::unsupported("bidi stream"),
+            )),
+            None => Outcome::Reply(stream_error_response(
                 stream_id,
                 &BackendError::invalid_request("empty stream frame"),
-            ),
+            )),
         }
+    }
+
+    fn cancel_stream(&self, stream_id: &str) {
+        if let Some(cancellation) = self
+            .streams
+            .lock()
+            .expect("stream table poisoned")
+            .remove(stream_id)
+        {
+            cancellation.cancel();
+        }
+    }
+
+    async fn open_stream(&self, stream_id: String, open: pb::StreamOpen, outbound: &Outbound) {
+        let meta = request_meta(&self.config, open.meta.as_ref());
+        let payload = match inbound_payload(open.data, &meta.headers) {
+            Ok(payload) => payload,
+            Err(error) => {
+                outbound.send(stream_error_response(stream_id, &error).encode_to_vec());
+                return;
+            }
+        };
+        let request = InboundRequest { payload, meta };
+
+        let cancellation = Cancellation::default();
+        self.streams
+            .lock()
+            .expect("stream table poisoned")
+            .insert(stream_id.clone(), cancellation.clone());
+
+        let mut ctx = RequestContext::new(request.meta.clone());
+        ctx.cancellation = cancellation.clone();
+
+        // The stream borrows the backend for its lifetime, so it holds the
+        // read guard until the last chunk is emitted.
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+        let out = outbound.clone();
+        let sid = stream_id.clone();
+        let result = pipeline
+            .run_stream(request, &mut ctx, |response| {
+                out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+            })
+            .await;
+        drop(backend);
+
+        match result {
+            Ok(()) if !cancellation.is_cancelled() => {
+                let metrics = pb_metrics(&self.metrics);
+                outbound.send(stream_done_frame(&stream_id, metrics).encode_to_vec());
+            }
+            // A cancelled stream ends without a terminal frame: the server
+            // already closed its side (python parity).
+            Ok(()) => {}
+            Err(error) => {
+                outbound.send(stream_error_response(stream_id.clone(), &error).encode_to_vec());
+            }
+        }
+        self.streams
+            .lock()
+            .expect("stream table poisoned")
+            .remove(&stream_id);
     }
 
     async fn handle_file_changed(
@@ -509,6 +588,35 @@ fn batch_item_error(uid: String, error: &BackendError) -> pb::BatchItemResponse 
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
+    }
+}
+
+fn stream_chunk_frame(stream_id: &str, response: crate::wire::WorkerResponse) -> pb::Response {
+    pb::Response {
+        uid: format!("stream-chunk-{stream_id}"),
+        metrics: None,
+        payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::stream_response::Payload::Chunk(
+                pb::StreamChunkResponse {
+                    data: response.data,
+                    is_final: false,
+                },
+            )),
+        })),
+    }
+}
+
+fn stream_done_frame(stream_id: &str, metrics: Option<pb::Metrics>) -> pb::Response {
+    pb::Response {
+        uid: format!("stream-done-{stream_id}"),
+        metrics: None,
+        payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::stream_response::Payload::Done(pb::StreamDone {
+                metrics,
+            })),
+        })),
     }
 }
 

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::backend::Backend;
-use crate::callback::{Callback, CallbackFlow};
+use crate::callback::{Callback, CallbackFlow, StreamCloseReason};
 use crate::context::{BatchContext, RequestContext};
 use crate::error::BackendError;
 use crate::metrics::MetricsHandle;
@@ -106,6 +106,100 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
         }
         Ok(response)
+    }
+
+    /// Decode → stream → encode each yielded output.
+    ///
+    /// Every terminal path fires `on_stream_close` exactly once: `Done` after
+    /// the stream is exhausted, `Cancel` when the cancellation token flips,
+    /// and `Error` on a failure. A cancelled stream emits no terminal frame.
+    pub(crate) async fn run_stream<F>(
+        &self,
+        mut request: InboundRequest,
+        ctx: &mut RequestContext,
+        mut emit: F,
+    ) -> Result<(), BackendError>
+    where
+        F: FnMut(WorkerResponse),
+    {
+        for callback in self.callbacks {
+            match callback.before_decode_request(&mut request, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => {
+                    emit(merge_ctx_headers(response, ctx));
+                    self.notify_stream_close(ctx, StreamCloseReason::Done).await;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    self.notify_stream_close(ctx, StreamCloseReason::Error)
+                        .await;
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut input = match self.backend.decode_request(request, ctx).await {
+            Ok(input) => input,
+            Err(error) => {
+                self.notify_error(ctx, &error).await;
+                self.notify_stream_close(ctx, StreamCloseReason::Error)
+                    .await;
+                return Err(error);
+            }
+        };
+        for callback in self.callbacks {
+            match callback.after_decode_request(&mut input, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => {
+                    emit(merge_ctx_headers(response, ctx));
+                    self.notify_stream_close(ctx, StreamCloseReason::Done).await;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    self.notify_stream_close(ctx, StreamCloseReason::Error)
+                        .await;
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut stream = self.backend.stream(input, ctx);
+        use futures::StreamExt;
+        while let Some(item) = stream.next().await {
+            if ctx.is_cancelled() {
+                self.notify_stream_close(ctx, StreamCloseReason::Cancel)
+                    .await;
+                return Ok(());
+            }
+            let output = match item {
+                Ok(output) => output,
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    self.notify_stream_close(ctx, StreamCloseReason::Error)
+                        .await;
+                    return Err(error);
+                }
+            };
+            match self.backend.encode_response(output, ctx).await {
+                Ok(response) => emit(merge_ctx_headers(response, ctx)),
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    self.notify_stream_close(ctx, StreamCloseReason::Error)
+                        .await;
+                    return Err(error);
+                }
+            }
+        }
+        self.notify_stream_close(ctx, StreamCloseReason::Done).await;
+        Ok(())
+    }
+
+    async fn notify_stream_close(&self, ctx: &RequestContext, reason: StreamCloseReason) {
+        for callback in self.callbacks {
+            callback.on_stream_close(ctx, reason).await;
+        }
     }
 
     /// Decode each item, run one batched predict, then unbatch and encode.

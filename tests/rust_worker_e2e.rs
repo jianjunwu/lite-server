@@ -45,7 +45,7 @@ fn next_test_port() -> u16 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn unique_repo(model: &str, max_batch_size: u32, batch_timeout: f32) -> PathBuf {
+fn unique_repo(model: &str, max_batch_size: u32, batch_timeout: f32, stream: bool) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -65,7 +65,7 @@ fn unique_repo(model: &str, max_batch_size: u32, batch_timeout: f32) -> PathBuf 
              backend_executable: bin/echo-worker\n\
              max_batch_size: {max_batch_size}\n\
              batch_timeout: {batch_timeout}\n\
-             stream: false\n\
+             stream: {stream}\n\
              accelerator: cpu\n\
              devices: 1\n\
              workers_per_device: 1\n"
@@ -151,9 +151,14 @@ async fn wait_model_ready(base: &str, model: &str) {
     panic!("model {model} did not become ready");
 }
 
-async fn boot_with(model: &str, max_batch_size: u32, batch_timeout: f32) -> (ServerGuard, String) {
+async fn boot_with(
+    model: &str,
+    max_batch_size: u32,
+    batch_timeout: f32,
+    stream: bool,
+) -> (ServerGuard, String) {
     let port = next_test_port();
-    let repo = unique_repo(model, max_batch_size, batch_timeout);
+    let repo = unique_repo(model, max_batch_size, batch_timeout, stream);
     let server = ServerGuard::start(&[
         "--port",
         &port.to_string(),
@@ -180,7 +185,7 @@ async fn boot_with(model: &str, max_batch_size: u32, batch_timeout: f32) -> (Ser
 }
 
 async fn boot(model: &str) -> (ServerGuard, String) {
-    boot_with(model, 1, 0.0).await
+    boot_with(model, 1, 0.0, false).await
 }
 
 #[tokio::test]
@@ -225,7 +230,7 @@ async fn rust_worker_serves_unary_and_reports_ready() {
 #[tokio::test]
 #[serial]
 async fn rust_worker_serves_aggregated_batch() {
-    let (server, base) = boot_with("rust_batch", 2, 0.2).await;
+    let (server, base) = boot_with("rust_batch", 2, 0.2, false).await;
     let client = reqwest::Client::new();
 
     // Fire both requests before the first is dispatched so the queue forms a
@@ -259,6 +264,53 @@ async fn rust_worker_serves_aggregated_batch() {
             "both items must reach one predict_batch call: {body}"
         );
     }
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_streams_sse_chunks_then_done() {
+    let (server, base) = boot_with("rust_stream", 1, 0.0, true).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{base}/v2/models/rust_stream/events"))
+        .json(&json!({"chunks": 3}))
+        .send()
+        .await
+        .expect("stream request");
+    assert_eq!(resp.status(), 200);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.contains("text/event-stream"),
+        "expected SSE content-type, got {content_type}"
+    );
+
+    let body = tokio::time::timeout(Duration::from_secs(15), resp.text())
+        .await
+        .expect("SSE body did not close")
+        .unwrap();
+    let data_lines: Vec<&str> = body
+        .lines()
+        .filter(|line| line.starts_with("data: "))
+        .collect();
+    assert_eq!(
+        data_lines.len(),
+        4,
+        "expected 3 chunks + [DONE]; body: {body}"
+    );
+    for (index, line) in data_lines.iter().take(3).enumerate() {
+        let chunk: Value =
+            serde_json::from_str(line.strip_prefix("data: ").unwrap()).expect("chunk JSON");
+        assert_eq!(chunk["chunk"], json!(index));
+    }
+    assert_eq!(data_lines[3], "data: [DONE]");
 
     drop(server);
 }
