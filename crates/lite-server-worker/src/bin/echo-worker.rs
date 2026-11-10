@@ -351,7 +351,13 @@ impl BidiSession<Value> for EchoBidi {
         initial: BidiOpen,
         out: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
-        out.send(json!({ "open": initial.payload })).await
+        let value = match initial.payload {
+            InboundPayload::Json(value) => value,
+            InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
+            InboundPayload::TritonBinary { head, .. } => head,
+        };
+        out.send(json!({ "open": value })).await
     }
 
     async fn on_chunk(
@@ -359,8 +365,10 @@ impl BidiSession<Value> for EchoBidi {
         chunk: BidiChunk,
         out: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
-        out.send(json!({ "chunk": String::from_utf8_lossy(&chunk.data) }))
-            .await
+        let value: Value = serde_json::from_slice(&chunk.data)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&chunk.data).into_owned()));
+        let text = value.get("text").cloned().unwrap_or(value);
+        out.send(json!({ "chunk": text })).await
     }
 
     async fn on_close(&mut self, out: &BidiSender<Value>) -> Result<(), BackendError> {

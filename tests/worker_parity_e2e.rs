@@ -7,7 +7,10 @@
 
 #![cfg(unix)]
 
+use futures::StreamExt;
+use lite_server::proto::liteserver as pb;
 use lite_server::proto::liteserver::{lite_server_client::LiteServerClient, BatchInferRequest};
+use lite_server::streaming::lpm;
 use serde_json::{json, Value};
 use serial_test::serial;
 use std::path::PathBuf;
@@ -159,6 +162,31 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
         )
 "#;
 
+const MODEL_BIDI_PY: &str = r#"
+from lite_server import BidiStreamHandler, LitAPI
+
+
+class Handler(BidiStreamHandler):
+    def on_open(self, initial, ctx=None):
+        return {"open": initial}
+
+    def on_chunk(self, chunk, ctx=None):
+        if isinstance(chunk, dict):
+            return {"chunk": chunk.get("text")}
+        return {"chunk": chunk}
+
+    def on_close(self, ctx=None):
+        return {"closed": True}
+
+
+class Model(LitAPI):
+    def predict(self, x):
+        return {"output": x}
+
+    def bidi_stream(self, ctx=None):
+        return Handler()
+"#;
+
 const MODEL_CB_PY: &str = r#"
 from lite_server import LitAPI
 
@@ -285,6 +313,34 @@ fn unique_repo() -> PathBuf {
     let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
     std::fs::set_permissions(&destination, permissions).unwrap();
+
+    // Bidi lives on its own models: in the Python worker, a class that
+    // implements `bidi_stream` routes every stream open through the bidi
+    // session, which would hide the `stream_predict` path on the main model.
+    let python_bidi = repo.join("py_bidi").join("1");
+    std::fs::create_dir_all(&python_bidi).unwrap();
+    std::fs::write(python_bidi.join("model.py"), MODEL_BIDI_PY).unwrap();
+
+    let rust_bidi = repo.join("rust_bidi").join("1");
+    std::fs::create_dir_all(rust_bidi.join("bin")).unwrap();
+    std::fs::write(rust_bidi.join("worker.toml"), "name = \"echo\"\n").unwrap();
+    std::fs::write(
+        rust_bidi.join("config.yaml"),
+        "backend: rust\n\
+         backend_manifest: worker.toml\n\
+         backend_executable: bin/echo-worker\n\
+         accelerator: cpu\n\
+         devices: 1\n\
+         workers_per_device: 1\n\
+         max_batch_size: 1\n\
+         batch_timeout: 0.0\n",
+    )
+    .unwrap();
+    let destination = rust_bidi.join("bin/echo-worker");
+    std::fs::copy(echo_worker_binary(), &destination).unwrap();
+    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&destination, permissions).unwrap();
     repo
 }
 
@@ -358,7 +414,14 @@ async fn boot() -> (Server, String, u16) {
         assert!(tokio::time::Instant::now() < deadline, "core did not start");
         sleep(Duration::from_millis(100)).await;
     }
-    for model in ["py_echo", "rust_echo", "py_cb", "rust_cb"] {
+    for model in [
+        "py_echo",
+        "rust_echo",
+        "py_cb",
+        "rust_cb",
+        "py_bidi",
+        "rust_bidi",
+    ] {
         let resp = client
             .post(format!(
                 "{base}/v2/repository/models/{model}/versions/1/load"
@@ -409,6 +472,77 @@ async fn grpc_batch(port: u16, model: &str) -> Vec<Value> {
         .into_iter()
         .map(|item| serde_json::from_slice(&item.data).expect("batch item JSON"))
         .collect()
+}
+
+/// Drive one h2 bidi session and return the JSON worker frames.
+async fn h2_bidi(base: &str, model: &str) -> Vec<Value> {
+    let client = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .expect("h2 client");
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+    let frame = |payload| pb::BidiChunk {
+        stream_id: "h2-1".to_string(),
+        payload: Some(payload),
+    };
+    let frames = vec![
+        lpm::encode_frame(&frame(pb::bidi_chunk::Payload::Open(pb::BidiOpen {
+            model_name: model.to_string(),
+            version: "1".to_string(),
+            initial_data: bytes::Bytes::from_static(br#"{"hello":"world"}"#),
+            ..Default::default()
+        }))),
+        lpm::encode_frame(&frame(pb::bidi_chunk::Payload::Data(pb::BidiData {
+            data: bytes::Bytes::from_static(br#"{"text":"hi"}"#),
+        }))),
+        lpm::encode_frame(&frame(pb::bidi_chunk::Payload::Close(pb::BidiClose {}))),
+    ];
+    tokio::spawn(async move {
+        for frame in frames {
+            if tx.send(Ok(frame)).await.is_err() {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        client
+            .post(format!("{base}/v2/models/{model}/bidi"))
+            .header("content-type", "application/x-lite-bidi")
+            .body(reqwest::Body::wrap_stream(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            ))
+            .send(),
+    )
+    .await
+    .expect("h2 bidi request timed out")
+    .expect("h2 bidi request");
+    assert_eq!(response.status(), 200);
+
+    let mut stream = response.bytes_stream();
+    let mut buffer = bytes::BytesMut::new();
+    let mut values = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("h2 bidi body timed out")
+    {
+        buffer.extend_from_slice(&chunk.expect("h2 body"));
+        while let Some(frame) = lpm::try_decode_frame(&mut buffer).expect("LPM frame") {
+            match frame.payload {
+                Some(pb::bidi_chunk::Payload::Data(data)) => {
+                    values.push(serde_json::from_slice(&data.data).expect("bidi worker frame JSON"))
+                }
+                Some(pb::bidi_chunk::Payload::Close(_)) => return values,
+                Some(pb::bidi_chunk::Payload::Error(error)) => {
+                    panic!("bidi error frame: {error:?}")
+                }
+                _ => {}
+            }
+        }
+    }
+    panic!("bidi stream ended without a close frame");
 }
 
 /// Strip server-owned, runtime-specific fields before comparison.
@@ -796,6 +930,18 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     assert_eq!(python, rust, "gRPC batch wire diverged");
     assert_eq!(python[0]["output"], 2);
     assert_eq!(python[2]["output"], 6);
+
+    // h2 bidi: open/chunk/close worker frames.
+    let python = tokio::time::timeout(Duration::from_secs(15), h2_bidi(&base, "py_bidi"))
+        .await
+        .expect("python h2 bidi timed out");
+    let rust = tokio::time::timeout(Duration::from_secs(15), h2_bidi(&base, "rust_bidi"))
+        .await
+        .expect("rust h2 bidi timed out");
+    assert_eq!(python, rust, "h2 bidi frames diverged");
+    assert_eq!(python[0]["open"]["hello"], "world");
+    assert_eq!(python[1]["chunk"], "hi");
+    assert_eq!(python[2]["closed"], true);
 
     drop(server);
 }

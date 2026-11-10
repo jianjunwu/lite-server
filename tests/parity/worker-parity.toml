@@ -43,7 +43,7 @@ python = "BidiStreamHandler.on_open / on_chunk / on_close"
 rust = "Backend::bidi"
 flag = "BIDI"
 fixtures = ["stream_tokens"]
-levels = ["C1", "C2", "C3"]
+levels = ["C1", "C2", "C3", "C4"]
 exceptions = []
 
 [[capability]]

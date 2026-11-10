@@ -7,7 +7,7 @@ Generated from `tests/parity/worker-parity.toml` by
 |---|---|---|---|---|---|
 | `accelerator_metrics` | LitAPI.get_accelerator_metrics | Backend::accelerator_metrics | `ACCELERATOR_METRICS` | C0, C1, C3 | - |
 | `batch` | LitAPI.batch / predict_batch / unbatch | Backend::batch / predict_batch / unbatch | `BATCH` | C0, C1, C2, C3, C4 | - |
-| `bidi` | BidiStreamHandler.on_open / on_chunk / on_close | Backend::bidi | `BIDI` | C1, C2, C3 | - |
+| `bidi` | BidiStreamHandler.on_open / on_chunk / on_close | Backend::bidi | `BIDI` | C1, C2, C3, C4 | - |
 | `callbacks` | LitAPI data/lifecycle callbacks | Backend callbacks through Callback | `CALLBACKS` | C0, C1, C2, C3 | - |
 | `continuous_batching` | LitAPI.prefill / step / has_finished | Backend::prefill / step / has_finished | `CONTINUOUS_BATCHING` | C1, C2, C3, C4 | - |
 | `custom_metrics` | LitAPI.metrics / custom metric specs | MetricsHandle custom metrics | `CUSTOM_METRICS` | C0, C1, C3 | - |
