@@ -25,8 +25,8 @@ lifecycle, class, and skeletons defined in [README.md](../../README.md):
 
 `tools/verify_agent_notes.py` is the structural gate; the `agent-notes` job in
 `.github/workflows/checks.yml` runs it. The gate checks paths, headers, required
-sections, and the archive's SHA-256 manifest; it does not review prose.
-`tools/new_agent_note.py` scaffolds a proposed or implemented note.
+sections, relative links, and the archive's SHA-256 manifest; it does not review
+prose. `tools/new_agent_note.py` scaffolds a proposed or implemented note.
 
 Notes are English-only in v1. Archived notes are sealed through
 `archived/manifest.json`; the CI baseline ref makes the manifest append-only.

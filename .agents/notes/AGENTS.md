@@ -9,6 +9,8 @@ Agent Notes are durable design records (RFC/ADR-style). Read the rules in
   cross-link a partial supersession, or consolidate a fully superseded note.
 - Keep `implemented/` notes current with shipped facts (paths, names, defaults)
   in the same change that moves them. Never rewrite the decision itself.
+- Relative links in active notes must resolve on disk; the gate checks inline
+  links and reference definitions and ignores code examples and external URLs.
 - Archived notes are frozen: never edit, move, translate, or delete them, and
   never treat them as current authority.
 
