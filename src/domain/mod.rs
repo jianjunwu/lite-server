@@ -1,13 +1,10 @@
 //! Shared domain vocabulary for the 0.9.0 extension axes.
 //!
-//! The module is pure: it may not depend on the transport layers or on
-//! `axum`/`tonic`/`zmq`/`tower`/`hyper`/`http` (enforced by
-//! `tools/check_architecture.py`). The worker handshake, protocol codecs, and
-//! `/v2`/`/v1` projections reuse these types instead of defining parallel
-//! schemas.
+//! The wire crate [`lite_server_worker_protocol`] owns the definitions so the
+//! core, the worker SDK, and the handshake cannot drift; this module is the
+//! stable `lite_server::domain` re-export surface. It is pure: no transport or
+//! `axum`/`tonic`/`zmq` dependency (enforced by `tools/check_architecture.py`).
 
-pub mod backend;
-pub mod capability;
-
-pub use backend::BackendKind;
-pub use capability::{CapabilitySet, OpenAiCapabilities, ProtocolCapabilities};
+pub use lite_server_worker_protocol::{
+    BackendKind, CapabilitySet, OpenAiCapabilities, ProtocolCapabilities,
+};

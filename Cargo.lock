@@ -1608,6 +1608,7 @@ dependencies = [
  "ipnet",
  "lazy_static",
  "libc",
+ "lite-server-worker-protocol",
  "mime",
  "notify",
  "once_cell",
@@ -1658,6 +1659,14 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zmq",
+]
+
+[[package]]
+name = "lite-server-worker-protocol"
+version = "0.8.13-rc1"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

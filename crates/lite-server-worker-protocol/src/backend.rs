@@ -1,6 +1,6 @@
 //! Backend runtime identity.
 //!
-//! `ModelType` describes model shape (`Model` vs `Ensemble`); this enum is the
+//! `ModelType` describes model shape (model vs ensemble); this enum is the
 //! orthogonal runtime axis used by config, discovery, and the worker
 //! handshake.
 
@@ -13,8 +13,7 @@ pub enum BackendKind {
     #[default]
     Python,
     Rust,
-    /// Reserved for the deferred external HTTP/gRPC backend; not selectable in
-    /// 0.9.0 config.
+    /// Reserved for the deferred external HTTP/gRPC backend; not selectable.
     External,
 }
 

@@ -2,22 +2,14 @@ use crate::domain::{BackendKind, CapabilitySet};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Worker-protocol versions understood by the core.
-///
-/// 0.9.0 accepts v1 (the legacy bare ready line) for one release as a
-/// compatibility window; 0.10.0 requires v2. See the
-/// [worker backend contract](../../.agents/notes/proposed/architecture/2026-11-10-pluggable-worker-backend-contract.md).
-pub const WORKER_PROTOCOL_VERSION_V1: u32 = 1;
-pub const WORKER_PROTOCOL_VERSION_V2: u32 = 2;
-
-pub const MIN_SUPPORTED_WORKER_PROTOCOL_VERSION: u32 = WORKER_PROTOCOL_VERSION_V1;
-pub const MAX_SUPPORTED_WORKER_PROTOCOL_VERSION: u32 = WORKER_PROTOCOL_VERSION_V2;
-
-/// Whether the core may speak `version` to a worker.
-pub const fn supports_worker_protocol_version(version: u32) -> bool {
-    version >= MIN_SUPPORTED_WORKER_PROTOCOL_VERSION
-        && version <= MAX_SUPPORTED_WORKER_PROTOCOL_VERSION
-}
+/// The wire crate owns the handshake schema, protocol versions, and
+/// capability types. Re-exported here so every worker path keeps importing
+/// through one module.
+pub use lite_server_worker_protocol::{
+    supports_worker_protocol_version, MetricSpec, RouteDecl, TensorMetadata, WorkerHandshakeV2,
+    WorkerMetadata, MAX_SUPPORTED_WORKER_PROTOCOL_VERSION, MIN_SUPPORTED_WORKER_PROTOCOL_VERSION,
+    WORKER_PROTOCOL_VERSION_V1, WORKER_PROTOCOL_VERSION_V2,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferenceRequest {
@@ -127,12 +119,6 @@ pub struct BatchResponseItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetricSpec {
-    pub name: String,
-    pub metric_type: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerStartup {
     pub status: String,
     pub worker_id: u32,
@@ -143,58 +129,6 @@ pub struct WorkerStartup {
     /// (phase 2). Empty list when the model declares no routes.
     #[serde(default)]
     pub custom_routes: Vec<RouteDecl>,
-}
-
-// ===== Handshake v2 =====
-
-/// One declared model input/output tensor.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TensorMetadata {
-    pub name: String,
-    pub datatype: String,
-    pub shape: Vec<i64>,
-}
-
-/// Input/output metadata advertised at handshake and reused by the `/v2` and
-/// `/v1/models` projections.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WorkerMetadata {
-    pub inputs: Vec<TensorMetadata>,
-    pub outputs: Vec<TensorMetadata>,
-}
-
-/// Versioned ready handshake emitted on stdout before the worker enters its
-/// receive loop.
-///
-/// The closed v2 schema is intentionally strict (`deny_unknown_fields`): schema
-/// drift requires a new protocol version rather than being silently ignored.
-/// The core validates `protocol_version` before using any other field.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerHandshakeV2 {
-    pub protocol_version: u32,
-    pub backend_kind: BackendKind,
-    pub status: String,
-    pub worker_id: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    #[serde(default)]
-    pub capabilities: CapabilitySet,
-    #[serde(default)]
-    pub metadata: WorkerMetadata,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metric_specs: Option<Vec<MetricSpec>>,
-    #[serde(default)]
-    pub custom_routes: Vec<RouteDecl>,
-}
-
-impl WorkerHandshakeV2 {
-    /// True when this handshake declares the only version this schema models.
-    pub fn is_current(&self) -> bool {
-        self.protocol_version == WORKER_PROTOCOL_VERSION_V2
-    }
 }
 
 /// One ready/failure handshake normalized across protocol versions.
@@ -219,39 +153,7 @@ impl WorkerHandshake {
     pub fn is_ready(&self) -> bool {
         self.status == "ready"
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HandshakeParseError {
-    /// The worker declared a protocol version outside the supported range.
-    UnsupportedVersion(u32),
-    /// The line is not a handshake the core can parse.
-    Json(String),
-}
-
-impl std::fmt::Display for HandshakeParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnsupportedVersion(version) => write!(
-                f,
-                "unsupported worker protocol version {version} \
-                 (core supports {MIN_SUPPORTED_WORKER_PROTOCOL_VERSION}..={MAX_SUPPORTED_WORKER_PROTOCOL_VERSION})"
-            ),
-            Self::Json(message) => write!(f, "worker handshake JSON parse error: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for HandshakeParseError {}
-
-/// Minimal probe used to select the handshake schema before full parsing.
-#[derive(Deserialize)]
-struct HandshakeVersionProbe {
-    #[serde(default)]
-    protocol_version: Option<u32>,
-}
-
-impl WorkerHandshake {
     /// Parse a ready/failure line, accepting v2 and the legacy v1 shape.
     pub fn parse(line: &str) -> Result<Self, HandshakeParseError> {
         let probe: HandshakeVersionProbe =
@@ -310,15 +212,39 @@ impl WorkerHandshake {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeParseError {
+    /// The worker declared a protocol version outside the supported range.
+    UnsupportedVersion(u32),
+    /// The line is not a handshake the core can parse.
+    Json(String),
+}
+
+impl std::fmt::Display for HandshakeParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedVersion(version) => write!(
+                f,
+                "unsupported worker protocol version {version} \
+                 (core supports {MIN_SUPPORTED_WORKER_PROTOCOL_VERSION}..={MAX_SUPPORTED_WORKER_PROTOCOL_VERSION})"
+            ),
+            Self::Json(message) => write!(f, "worker handshake JSON parse error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for HandshakeParseError {}
+
+/// Minimal probe used to select the handshake schema before full parsing.
+#[derive(Deserialize)]
+struct HandshakeVersionProbe {
+    #[serde(default)]
+    protocol_version: Option<u32>,
+}
+
 // ===== Route declarations =====
 // Route declaration shared between the Rust HTTP layer and the Python
 // model-worker route integration (phase 2).
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RouteDecl {
-    pub route: String,
-    pub methods: Vec<String>,
-}
 
 /// Reserved first-segment leaves under `/v2/models/:model_name/` — registered
 /// as exact axum routes (see `src/http/routes.rs`). A `@route` whose tail
@@ -596,120 +522,35 @@ mod tests {
         }
     }
 
-    // ===== Handshake v2 (W3) =====
-
-    #[test]
-    fn supported_protocol_version_range() {
-        assert!(supports_worker_protocol_version(WORKER_PROTOCOL_VERSION_V1));
-        assert!(supports_worker_protocol_version(WORKER_PROTOCOL_VERSION_V2));
-        assert!(!supports_worker_protocol_version(0));
-        assert!(!supports_worker_protocol_version(3));
-    }
-
-    fn sample_handshake() -> WorkerHandshakeV2 {
-        WorkerHandshakeV2 {
-            protocol_version: WORKER_PROTOCOL_VERSION_V2,
-            backend_kind: BackendKind::Rust,
-            status: "ready".to_string(),
-            worker_id: 3,
-            message: None,
-            capabilities: CapabilitySet {
-                unary: true,
-                stream: true,
-                ..CapabilitySet::none()
-            },
-            metadata: WorkerMetadata {
-                inputs: vec![TensorMetadata {
-                    name: "input".to_string(),
-                    datatype: "FP32".to_string(),
-                    shape: vec![-1, 4],
-                }],
-                outputs: Vec::new(),
-            },
-            metric_specs: Some(vec![MetricSpec {
-                name: "requests".to_string(),
-                metric_type: "counter".to_string(),
-            }]),
-            custom_routes: vec![RouteDecl {
-                route: "/status".to_string(),
-                methods: vec!["GET".to_string()],
-            }],
-        }
-    }
-
-    #[test]
-    fn handshake_v2_roundtrip() {
-        let handshake = sample_handshake();
-        let encoded = serde_json::to_string(&handshake).unwrap();
-        let decoded: WorkerHandshakeV2 = serde_json::from_str(&encoded).unwrap();
-
-        assert!(decoded.is_current());
-        assert_eq!(decoded.backend_kind, BackendKind::Rust);
-        assert_eq!(decoded.capabilities, handshake.capabilities);
-        assert_eq!(decoded.metadata, handshake.metadata);
-        assert_eq!(decoded.custom_routes.len(), 1);
-        assert_eq!(decoded.metric_specs.unwrap()[0].name, "requests");
-    }
-
-    #[test]
-    fn handshake_v2_defaults_optional_sections() {
-        let json = r#"{
-            "protocol_version": 2,
-            "backend_kind": "python",
-            "status": "ready",
-            "worker_id": 0
-        }"#;
-        let decoded: WorkerHandshakeV2 = serde_json::from_str(json).unwrap();
-        assert!(decoded.capabilities.is_empty());
-        assert!(decoded.metadata.inputs.is_empty());
-        assert!(decoded.metric_specs.is_none());
-        assert!(decoded.custom_routes.is_empty());
-        assert!(decoded.message.is_none());
-    }
-
-    #[test]
-    fn handshake_v2_rejects_unknown_fields() {
-        // A closed versioned schema turns drift into a load error naming the
-        // worker, instead of silently ignoring a capability the core cannot
-        // enforce.
-        let json = r#"{
-            "protocol_version": 2,
-            "backend_kind": "python",
-            "status": "ready",
-            "worker_id": 0,
-            "capabilities": {"unary": true, "vision": true}
-        }"#;
-        assert!(serde_json::from_str::<WorkerHandshakeV2>(json).is_err());
-
-        let json = r#"{
-            "protocol_version": 2,
-            "backend_kind": "python",
-            "status": "ready",
-            "worker_id": 0,
-            "surprise": true
-        }"#;
-        assert!(serde_json::from_str::<WorkerHandshakeV2>(json).is_err());
-    }
-
-    #[test]
-    fn handshake_v2_protocol_version_is_not_inferred() {
-        let mut handshake = sample_handshake();
-        handshake.protocol_version = WORKER_PROTOCOL_VERSION_V1;
-        assert!(!handshake.is_current());
-    }
-
     // ===== Version-dispatching handshake parser =====
 
     #[test]
     fn parses_v2_handshake_with_capabilities() {
-        let encoded = serde_json::to_string(&sample_handshake()).unwrap();
-        let handshake = WorkerHandshake::parse(&encoded).unwrap();
+        let line = r#"{
+            "protocol_version": 2,
+            "backend_kind": "rust",
+            "status": "ready",
+            "worker_id": 3,
+            "capabilities": {"unary": true, "stream": true},
+            "metadata": {"inputs": [{"name": "input", "datatype": "FP32", "shape": [-1, 4]}]},
+            "metric_specs": [{"name": "requests", "metric_type": "counter"}],
+            "custom_routes": [{"route": "/status", "methods": ["GET"]}]
+        }"#;
+        let handshake = WorkerHandshake::parse(line).unwrap();
 
         assert!(!handshake.legacy);
         assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V2);
         assert_eq!(handshake.backend_kind, BackendKind::Rust);
-        assert_eq!(handshake.capabilities, sample_handshake().capabilities);
+        assert_eq!(
+            handshake.capabilities,
+            CapabilitySet {
+                unary: true,
+                stream: true,
+                ..CapabilitySet::none()
+            }
+        );
         assert_eq!(handshake.metadata.inputs.len(), 1);
+        assert_eq!(handshake.custom_routes.len(), 1);
         assert!(handshake.is_ready());
     }
 

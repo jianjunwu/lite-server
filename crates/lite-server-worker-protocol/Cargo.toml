@@ -1,0 +1,12 @@
+[package]
+name = "lite-server-worker-protocol"
+version = "0.8.13-rc1"
+edition = "2021"
+description = "Worker wire contract shared by the lite-server core and worker runtimes"
+license = "Apache-2.0"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0"

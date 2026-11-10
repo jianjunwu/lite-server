@@ -1,3 +1,9 @@
+[workspace]
+members = ["crates/lite-server-worker-protocol"]
+# Test the wire crate alongside the core by default; it has no process or
+# network fixtures of its own.
+default-members = [".", "crates/lite-server-worker-protocol"]
+
 [package]
 name = "lite-server"
 version = "0.8.13-rc1"
@@ -10,6 +16,11 @@ name = "lite-server-core"
 path = "src/main.rs"
 
 [dependencies]
+# Worker wire contract shared with worker runtimes (handshake, capabilities,
+# backend identity). Kept additive: `lite_server::domain` and
+# `lite_server::worker::protocol` re-export the stable surface.
+lite-server-worker-protocol = { path = "crates/lite-server-worker-protocol", version = "0.8.13-rc1" }
+
 # async runtime
 tokio = { version = "1.40", features = ["full", "process"] }
 
