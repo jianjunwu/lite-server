@@ -1,6 +1,8 @@
 use super::inference::{build_request_meta, resolve_version};
 use super::*;
+use crate::application::ir::{ClientProtocol, ProtocolCodec};
 use crate::error::{AppError, ProtocolError};
+use crate::http::protocol_adapter::{render_sse_frame, sse_error_event};
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
@@ -508,6 +510,23 @@ async fn sse_infer_impl(
     decoupled: bool,
     frame: SseFrameStyle,
 ) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, AppError> {
+    // P6: the SSE frame differences (terminal marker, error shape) are owned
+    // by the client-protocol codec and rendered by the HTTP adapter. OpenAI
+    // shares the native stream framing until its own codec lands (O2-O4).
+    let (sse_codec, sse_protocol): (&'static dyn ProtocolCodec, ClientProtocol) = match frame {
+        SseFrameStyle::Legacy => (
+            &crate::protocol::native::NATIVE_CODEC,
+            ClientProtocol::Native,
+        ),
+        SseFrameStyle::Generate => (
+            &crate::protocol::kserve_codec::KSERVE_CODEC,
+            ClientProtocol::Kserve,
+        ),
+        SseFrameStyle::Openai => (
+            &crate::protocol::native::NATIVE_CODEC,
+            ClientProtocol::OpenAi,
+        ),
+    };
     // Task B: inference span (parity with gRPC + unary HTTP). Created before
     // build_request_meta and entered around it via in_scope so telemetry::inject
     // (Context::current()) picks up THIS span, not the ambient http.server span
@@ -772,17 +791,12 @@ async fn sse_infer_impl(
                     // close (the status is already committed), so a killed
                     // worker is distinguishable from a normal [DONE] end.
                     reason = prometheus::StreamCloseReason::WorkerEof;
-                    let msg = "worker exited mid-stream";
-                    let data = if matches!(frame, SseFrameStyle::Openai) {
-                        json!({"error": {"message": msg}}).to_string()
-                    } else {
-                        json!({"error": msg}).to_string()
-                    };
+                    let event = sse_error_event(sse_protocol, None, "worker exited mid-stream");
                     // Bounded, same as the D35 reclaim path: a stopped client
                     // must not hang the teardown.
                     let _ = tokio::time::timeout(
                         streaming::TERMINAL_SEND_TIMEOUT,
-                        event_tx.send(Ok(Event::default().data(data))),
+                        event_tx.send(Ok(event)),
                     )
                     .await;
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
@@ -809,18 +823,14 @@ async fn sse_infer_impl(
                             "stream closed: idle timeout"
                         }
                     };
-                    let data = if matches!(frame, SseFrameStyle::Openai) {
-                        json!({"error": {"message": msg}}).to_string()
-                    } else {
-                        json!({"error": msg}).to_string()
-                    };
+                    let event = sse_error_event(sse_protocol, None, msg);
                     // L1: bounded — on this reclaim path the client may be
                     // stopped, and an unbounded send into the full event
                     // channel would hang the reclaim itself. The bound lets a
                     // slow (still draining) client receive the terminal frame.
                     let _ = tokio::time::timeout(
                         streaming::TERMINAL_SEND_TIMEOUT,
-                        event_tx.send(Ok(Event::default().data(data))),
+                        event_tx.send(Ok(event)),
                     )
                     .await;
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
@@ -853,43 +863,49 @@ async fn sse_infer_impl(
                     // lossy path.
                     if is_ensemble {
                         match ensemble_chunk_utf8(&mut utf8_pending, &c.data) {
-                            Ok(Some(s)) => Some(Event::default().data(s)),
+                            Ok(Some(s)) => render_sse_frame(
+                                sse_protocol,
+                                sse_codec
+                                    .stream_frames()
+                                    .chunk(bytes::Bytes::from(s)),
+                            ),
                             Ok(None) => None, // incomplete tail held for the next chunk
                             Err(()) => {
                                 type_mismatch = true;
-                                let msg = "ensemble streaming step produced a binary chunk on a text endpoint";
-                                match frame {
-                                    SseFrameStyle::Openai => {
-                                        Some(Event::default().data(json!({"error": {"message": msg}}).to_string()))
-                                    }
-                                    _ => Some(Event::default().data(json!({"error": msg}).to_string())),
-                                }
+                                Some(sse_error_event(
+                                    sse_protocol,
+                                    None,
+                                    "ensemble streaming step produced a binary chunk on a text endpoint",
+                                ))
                             }
                         }
                     } else {
                         // F-10(b)/B16: incremental lossy decode (split
                         // codepoints survive) + CR normalization (a bare \r
                         // would panic axum's Event::data field assert).
-                        direct_chunk_utf8(&mut utf8_pending, &c.data)
-                            .map(|data| Event::default().data(data))
+                        direct_chunk_utf8(&mut utf8_pending, &c.data).and_then(|data| {
+                            render_sse_frame(
+                                sse_protocol,
+                                sse_codec
+                                    .stream_frames()
+                                    .chunk(bytes::Bytes::from(data)),
+                            )
+                        })
                     }
                 }
                 Some(pb::stream_response::Payload::Error(e)) => {
-                    // Try to parse as structured error from HTTPException
-                    let event_data = match serde_json::from_str::<serde_json::Value>(&e.message) {
+                    // A structured HTTPException error carries an `error`
+                    // object; plain messages are wrapped by the adapter in the
+                    // protocol's shape.
+                    let structured = match serde_json::from_str::<serde_json::Value>(&e.message) {
                         Ok(val) if val.get("error").and_then(|err| err.get("type")).is_some() => {
-                            json!({"error": val["error"]}).to_string()
+                            Some(val["error"].clone())
                         }
-                        // Openai 风格(批次 5 审计修复 B10):OpenAI SSE 惯例
-                        // error 是对象,非结构化消息包装为 {"error": {"message"}}。
-                        _ if matches!(frame, SseFrameStyle::Openai) => {
-                            json!({"error": {"message": e.message}}).to_string()
-                        }
-                        _ => json!({"error": e.message}).to_string(),
+                        _ => None,
                     };
                     // Task D: terminal Error frame → InferenceResponse.
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
-                    Some(Event::default().data(event_data))
+                    Some(sse_error_event(sse_protocol, structured, &e.message))
                 }
                 Some(pb::stream_response::Payload::Done(done)) => {
                     prometheus::record_worker_metrics(&model_name, &resolved_version, done.metrics.as_ref());
@@ -904,15 +920,7 @@ async fn sse_infer_impl(
                             "ensemble stream ended with an incomplete UTF-8 tail; bytes dropped"
                         );
                     }
-                    // 帧封装差异(批次 4):Legacy 发 `data: [DONE]`;Generate
-                    // 风格结束即连接关闭,无终止标记(D9/Triton 行为);
-                    // Openai 风格(OpenAI SSE 惯例)发 `data: [DONE]`。
-                    match frame {
-                        SseFrameStyle::Legacy | SseFrameStyle::Openai => {
-                            Some(Event::default().data("[DONE]"))
-                        }
-                        SseFrameStyle::Generate => None,
-                    }
+                    render_sse_frame(sse_protocol, sse_codec.stream_frames().end())
                 }
                 _ => None,
             };

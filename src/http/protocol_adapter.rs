@@ -11,9 +11,14 @@
 
 use axum::body::Body;
 use axum::http::{header, StatusCode};
+use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
+use serde_json::{json, Value};
 
-use crate::application::ir::{ProtocolBody, ProtocolHeaders, ProtocolResponse};
+use crate::application::ir::{
+    ClientProtocol, ProtocolBody, ProtocolErrorResponse, ProtocolFrame, ProtocolHeaders,
+    ProtocolResponse,
+};
 
 /// Render a neutral codec response as an HTTP response.
 pub(crate) fn render_protocol_response(response: ProtocolResponse) -> Response {
@@ -24,6 +29,64 @@ pub(crate) fn render_protocol_response(response: ProtocolResponse) -> Response {
         None => builder,
     };
     finish(builder, response.body, StatusCode::OK)
+}
+
+/// Render one codec stream frame as an SSE event.
+///
+/// Native and OpenAI end with `data: [DONE]`; KServe/Triton generate closes
+/// the connection with no terminal marker (D9). Start frames carry response
+/// metadata and are consumed by the transport before the body begins.
+pub(crate) fn render_sse_frame(protocol: ClientProtocol, frame: ProtocolFrame) -> Option<Event> {
+    match frame {
+        ProtocolFrame::Start(_) => None,
+        ProtocolFrame::Chunk(bytes) => Some(Event::default().data(String::from_utf8_lossy(&bytes))),
+        ProtocolFrame::End => match protocol {
+            ClientProtocol::Kserve => None,
+            ClientProtocol::Native | ClientProtocol::OpenAi => {
+                Some(Event::default().data("[DONE]"))
+            }
+        },
+        ProtocolFrame::Error(error) => match error.body {
+            ProtocolBody::Json(value) => Some(Event::default().data(value.to_string())),
+            ProtocolBody::Bytes { bytes, .. } => {
+                Some(Event::default().data(String::from_utf8_lossy(&bytes)))
+            }
+            ProtocolBody::Empty => None,
+        },
+    }
+}
+
+/// Build an SSE in-band error event in the protocol's shape.
+///
+/// `structured` is the worker's already-structured error object (OpenAI/legacy
+/// `HTTPException`); otherwise the message is wrapped. OpenAI nests the
+/// message under `error.message`; native/KServe use a flat error value.
+pub(crate) fn sse_error_value(
+    protocol: ClientProtocol,
+    structured: Option<Value>,
+    message: &str,
+) -> Value {
+    match structured {
+        Some(error) => json!({ "error": error }),
+        None => match protocol {
+            ClientProtocol::OpenAi => json!({ "error": { "message": message } }),
+            ClientProtocol::Native | ClientProtocol::Kserve => json!({ "error": message }),
+        },
+    }
+}
+
+/// Build the in-band SSE error event from [`sse_error_value`].
+pub(crate) fn sse_error_event(
+    protocol: ClientProtocol,
+    structured: Option<Value>,
+    message: &str,
+) -> Event {
+    let frame = ProtocolFrame::Error(ProtocolErrorResponse {
+        status: 200,
+        headers: ProtocolHeaders::default(),
+        body: ProtocolBody::Json(sse_error_value(protocol, structured, message)),
+    });
+    render_sse_frame(protocol, frame).expect("error frames always render")
 }
 
 fn apply_headers(
@@ -111,6 +174,34 @@ mod tests {
             "application/octet-stream"
         );
         assert_eq!(body_bytes(rendered).await, vec![0xff, 0x00]);
+    }
+
+    #[test]
+    fn sse_terminal_marker_depends_on_protocol() {
+        assert!(render_sse_frame(ClientProtocol::Native, ProtocolFrame::End).is_some());
+        assert!(render_sse_frame(ClientProtocol::OpenAi, ProtocolFrame::End).is_some());
+        assert!(render_sse_frame(ClientProtocol::Kserve, ProtocolFrame::End).is_none());
+
+        let chunk = ProtocolFrame::Chunk(bytes::Bytes::from_static(b"{\"x\":1}"));
+        assert!(render_sse_frame(ClientProtocol::Kserve, chunk).is_some());
+    }
+
+    #[test]
+    fn sse_error_shape_depends_on_protocol() {
+        // The Event is opaque here; the shape is asserted through the same
+        // JSON builder the handler uses.
+        let native = sse_error_value(ClientProtocol::Native, None, "boom");
+        assert_eq!(native, serde_json::json!({"error": "boom"}));
+        let kserve = sse_error_value(ClientProtocol::Kserve, None, "boom");
+        assert_eq!(kserve, serde_json::json!({"error": "boom"}));
+        let openai = sse_error_value(ClientProtocol::OpenAi, None, "boom");
+        assert_eq!(openai, serde_json::json!({"error": {"message": "boom"}}));
+
+        let structured = serde_json::json!({"type": "invalid_request_error", "message": "bad"});
+        assert_eq!(
+            sse_error_value(ClientProtocol::OpenAi, Some(structured.clone()), "ignored"),
+            serde_json::json!({"error": structured})
+        );
     }
 
     #[tokio::test]
