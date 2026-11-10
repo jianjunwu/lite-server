@@ -32,6 +32,15 @@ opening a PR.
 - **Scope**: keep PRs focused — one concern per PR. Don't refactor adjacent
   code that isn't part of your change.
 
+## Design decisions
+
+Substantial design decisions are recorded as **Agent Notes** under
+`.agents/notes/`: the motivation, the alternatives considered, and the
+consequences. Start with a `proposed/` note, move it to `implemented/` when the
+decision ships, and run `python tools/verify_agent_notes.py` before opening a PR.
+The rules live in [.agents/notes/README.md](.agents/notes/README.md). Mechanical
+changes and local UI tweaks do not need a note.
+
 ## Pull requests
 
 1. Fork the repo and create a branch from `main`.
