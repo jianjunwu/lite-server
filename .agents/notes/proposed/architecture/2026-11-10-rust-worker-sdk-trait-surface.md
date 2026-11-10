@@ -36,7 +36,7 @@ sessions, and a single capability declaration. The hard parts are:
   errors, callbacks, routes, metrics, and `WorkerBuilder`.
 - `lite-server-testkit` owns the scripted backend, fake core, fixtures, and
   parity harness used by the [worker parity contract
-  suite](../testing/2026-11-10-worker-parity-contract-suite.md).
+  suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md).
 - The core imports/re-exports `CapabilitySet` from the worker-protocol crate as
   its domain projection. There is one capability schema, not a worker copy and a
   core copy.
@@ -493,7 +493,7 @@ the macro would be brittle and the capability truth would still need tests.
 - `WorkerBuilder` is the only composition root for callbacks, config,
   capabilities, and the handshake.
 - The SDK exposes no `axum`/`tonic`/ZMQ/core-registry types.
-- The [worker parity contract suite](../testing/2026-11-10-worker-parity-contract-suite.md)
+- The [worker parity contract suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md)
   consumes this surface and covers every capability.
 - Documentation includes a reference backend, a reference callback, a reference
   route, and the mapping table.

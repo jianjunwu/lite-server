@@ -164,7 +164,7 @@ compatible. Every row is a 0.9.0 release requirement unless marked otherwise.
   defined in [Rust worker SDK trait
   surface](2026-11-10-rust-worker-sdk-trait-surface.md).
 - The release gate is the [worker parity contract
-  suite](../testing/2026-11-10-worker-parity-contract-suite.md): a
+  suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md): a
   machine-checked capability matrix plus C0-C4 contract levels, not a manual
   checklist.
 - Lifecycle parity is a contract, not a Python detail: setup/teardown, warmup,

@@ -11,7 +11,7 @@ the [protocol codec IR](../architecture/2026-11-10-protocol-adapter-ir.md), the
 [OpenAI surface](../feature/2026-11-10-openai-first-class.md), the [work
 breakdown](2026-11-10-0-9-0-work-breakdown.md), the [Rust worker SDK trait
 surface](../architecture/2026-11-10-rust-worker-sdk-trait-surface.md), and the
-[worker parity contract suite](../testing/2026-11-10-worker-parity-contract-suite.md).
+[worker parity contract suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md).
 
 The work breakdown catalogues slices, but its "first six PRs" predates two
 decisions that changed the critical path:
@@ -21,7 +21,7 @@ decisions that changed the critical path:
    async/Send spelling, callback object safety); starting W13-W19 before
    validating it invites a rewrite.
 2. The [trait surface](../architecture/2026-11-10-rust-worker-sdk-trait-surface.md)
-   and [parity suite](../testing/2026-11-10-worker-parity-contract-suite.md)
+   and [parity suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md)
    now exist and must be validated before they become the contract for P, O,
    and W20.
 

@@ -95,7 +95,7 @@ with `on_file_changed` source reload as the documented restart-only exception.
 | W17 | Rust custom/accelerator/token metrics parity | W7 | opt-in | M |
 | W18 | Rust OpenAI `ChatBackend` + `openai.*` advertisement | W11, O2 | opt-in | L |
 | W19 | Rust sequence/tracing/error parity (request meta, traceparent, status/header/media type) | W7 | opt-in | M |
-| W20 | Capability matrix + full Python-vs-Rust parity contract suite (release gate; [suite note](../testing/2026-11-10-worker-parity-contract-suite.md)) | W13-W19 | testing | L |
+| W20 | Capability matrix + full Python-vs-Rust parity contract suite (release gate; [suite note](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md)) | W13-W19 | testing | L |
 | W21 | `on_file_changed` restart-only hook: weight/config hot-swap; source change restarts; docs | W7 | opt-in | M |
 
 ### P — Client protocol codec and IR
