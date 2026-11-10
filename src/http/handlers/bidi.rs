@@ -12,7 +12,7 @@ use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
-use crate::request_context::RequestContext;
+use crate::request_context::{ProtocolHint, RequestContext};
 use crate::streaming;
 use crate::streaming::lpm;
 use crate::transport::zmq::WorkerZmqClient;
@@ -68,13 +68,12 @@ pub async fn h2_bidi_handler(
     path: Path<String>,
     headers: HeaderMap,
     cx: RequestContext,
+    hint: ProtocolHint,
     slot: crate::admission::AdmissionSlot,
     request: axum::extract::Request,
 ) -> Result<Response, ProtocolError> {
     let model_name = path.0;
-    let protocol = cx
-        .api_protocol
-        .unwrap_or(crate::protocol::ApiProtocol::Legacy);
+    let protocol = hint.unwrap_or_legacy();
     h2_bidi_entry(state, &model_name, None, headers, cx, slot, request)
         .await
         .map_err(|error| ProtocolError { error, protocol })
@@ -85,13 +84,12 @@ pub async fn h2_bidi_version_handler(
     path: Path<(String, String)>,
     headers: HeaderMap,
     cx: RequestContext,
+    hint: ProtocolHint,
     slot: crate::admission::AdmissionSlot,
     request: axum::extract::Request,
 ) -> Result<Response, ProtocolError> {
     let (model_name, version) = path.0;
-    let protocol = cx
-        .api_protocol
-        .unwrap_or(crate::protocol::ApiProtocol::Legacy);
+    let protocol = hint.unwrap_or_legacy();
     h2_bidi_entry(
         state,
         &model_name,
@@ -1525,7 +1523,6 @@ mod tests {
             trace_cx: opentelemetry::Context::new(),
             protocol: crate::callback::Protocol::Http2,
             principal: None,
-            api_protocol: None,
         }
     }
 
@@ -1644,6 +1641,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
+            crate::request_context::ProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             req,
         )
@@ -1834,6 +1832,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
+            crate::request_context::ProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             req,
         )
@@ -2104,6 +2103,7 @@ mod tests {
                 Path(model.to_string()),
                 HeaderMap::new(),
                 test_cx(),
+                crate::request_context::ProtocolHint::default(),
                 crate::admission::AdmissionSlot::default(),
                 req,
             ),
@@ -2220,6 +2220,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
+            crate::request_context::ProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             req,
         )

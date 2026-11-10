@@ -8,6 +8,11 @@
 //! **T1 不可变**：`RequestContext` 一经填充即只读；post-decode 阶段补充的
 //! model/version 属 T2，是独立 extensions 类型，不回写 T1。
 //!
+//! The semantic protocol is not part of T1: the header/path prefilter value is
+//! [`ProtocolHint`], a sibling extensions type. T1 carries transport identity,
+//! authentication, and tracing only; the semantic protocol belongs to the codec
+//! layer.
+//!
 //! **OTel 单一提取（评审 1.11，D21 不变式）**：observability 最外提取 OTel
 //! parent context 并 stash 入 extensions（`OtelParentContext`），
 //! `context_middleware` 读取该 stash 填充 `trace_cx`；任何层禁止二次
@@ -46,10 +51,28 @@ pub struct RequestContext {
     /// mTLS 客户端身份（P5-1：TLS acceptor 经 extension 注入；未启用 TLS 或
     /// 单向 TLS 时为 None）。本期仅供访问日志/审计，access_control 不消费。
     pub principal: Option<String>,
-    /// 语义协议 T1 预筛值(D11 P2.1,批次 2):middleware 填充,extractor 期
-    /// 拒绝与 handler 错误按此渲染错误体。区别于 `protocol`(http/grpc/sse
-    /// **传输**协议)——本字段是**语义**协议。gRPC interceptor 置 None。
-    pub api_protocol: Option<crate::protocol::ApiProtocol>,
+}
+
+/// Semantic-protocol prefilter adjacent to T1: a strong header/path signal
+/// decides the extractor-stage error envelope before the body is decoded. The
+/// transport middleware fills it and the handler refines it after envelope
+/// detection, so it does not belong in the immutable T1 `RequestContext`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProtocolHint(pub Option<crate::protocol::ApiProtocol>);
+
+impl ProtocolHint {
+    pub const fn none() -> Self {
+        Self(None)
+    }
+
+    pub const fn new(protocol: crate::protocol::ApiProtocol) -> Self {
+        Self(Some(protocol))
+    }
+
+    /// Historical default: Legacy (OpenAI-shaped) error envelope.
+    pub fn unwrap_or_legacy(self) -> crate::protocol::ApiProtocol {
+        self.0.unwrap_or(crate::protocol::ApiProtocol::Legacy)
+    }
 }
 
 /// observability 提取的 OTel parent context 的 stash 槽位（D21 单一提取
@@ -128,16 +151,40 @@ impl RequestContext {
             .extensions
             .get::<crate::tls::TlsClientPrincipal>()
             .and_then(|p| p.0.clone());
-        // D11 P2.1:语义协议 T1 预筛(header 强信号,零成本)。
-        let api_protocol = crate::protocol::detect::t1_prefilter(parts.uri.path(), &parts.headers);
         Self {
             request_id,
             client_ip,
             trace_cx,
             protocol: Protocol::Http,
             principal,
-            api_protocol,
         }
+    }
+}
+
+impl ProtocolHint {
+    /// Header/path-only prefilter shared by the middleware and the extractor
+    /// fallback, so a directly mounted handler sees the same hint as the
+    /// production stack.
+    pub(crate) fn from_http_parts(parts: &Parts) -> Self {
+        Self(crate::protocol::detect::t1_prefilter(
+            parts.uri.path(),
+            &parts.headers,
+        ))
+    }
+}
+
+/// Handler/extractor-side hint extractor: prefer the middleware-filled value;
+/// without middleware, derive it from the parts by the same rule.
+#[axum::async_trait]
+impl<S: Send + Sync> FromRequestParts<S> for ProtocolHint {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(parts
+            .extensions
+            .get::<ProtocolHint>()
+            .copied()
+            .unwrap_or_else(|| Self::from_http_parts(parts)))
     }
 }
 
@@ -152,7 +199,9 @@ pub async fn context_middleware(
 ) -> Response {
     let (mut parts, body) = request.into_parts();
     let cx = RequestContext::from_http_parts(&parts, &trusted);
+    let hint = ProtocolHint::from_http_parts(&parts);
     parts.extensions.insert(cx);
+    parts.extensions.insert(hint);
     next.run(Request::from_parts(parts, body)).await
 }
 

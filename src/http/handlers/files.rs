@@ -3743,7 +3743,6 @@ mod upload_download_tests {
                     trace_cx: opentelemetry::Context::new(),
                     protocol: crate::callback::Protocol::Http,
                     principal: None,
-                    api_protocol: None,
                 },
                 axum::http::HeaderMap::new(),
             )

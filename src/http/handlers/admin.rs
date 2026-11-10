@@ -1789,7 +1789,6 @@ pub(super) mod audit_tests {
             trace_cx: opentelemetry::Context::new(),
             protocol: Protocol::Http,
             principal: None,
-            api_protocol: None,
         }
     }
 

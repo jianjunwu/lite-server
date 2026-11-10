@@ -72,9 +72,10 @@ where
     ) -> Result<Self, Self::Rejection> {
         let protocol = parts
             .extensions
-            .get::<crate::request_context::RequestContext>()
-            .and_then(|cx| cx.api_protocol)
-            .unwrap_or(ApiProtocol::Legacy);
+            .get::<crate::request_context::ProtocolHint>()
+            .copied()
+            .unwrap_or_default()
+            .unwrap_or_legacy();
         match Query::<T>::from_request_parts(parts, state).await {
             Ok(Query(value)) => Ok(ApiQuery(value)),
             Err(rejection) => Err(ProtocolError {
@@ -277,9 +278,10 @@ where
 /// 的直挂单测 → Legacy,byte-identical)。
 pub(crate) fn rejection_protocol(req: &axum::extract::Request) -> ApiProtocol {
     req.extensions()
-        .get::<crate::request_context::RequestContext>()
-        .and_then(|cx| cx.api_protocol)
-        .unwrap_or(ApiProtocol::Legacy)
+        .get::<crate::request_context::ProtocolHint>()
+        .copied()
+        .unwrap_or_default()
+        .unwrap_or_legacy()
 }
 
 /// 带协议的错误边界构造(C9)。

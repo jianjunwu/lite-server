@@ -90,7 +90,6 @@ mod tests {
             trace_cx: opentelemetry::Context::new(),
             protocol: Protocol::Http,
             principal: Some("cn=admin".to_string()),
-            api_protocol: None,
         }
     }
 

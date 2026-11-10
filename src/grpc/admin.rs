@@ -2954,7 +2954,6 @@ mod tests {
                     trace_cx: opentelemetry::Context::new(),
                     protocol: Protocol::Grpc,
                     principal: None,
-                    api_protocol: None,
                 });
                 svc.delete_version(req).await.expect("delete must succeed");
                 let _ = tokio::fs::remove_dir_all(&repo2).await;

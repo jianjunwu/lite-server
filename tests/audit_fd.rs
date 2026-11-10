@@ -96,7 +96,6 @@ mod fd_b {
             trace_cx: opentelemetry::Context::new(),
             protocol: lite_server::callback::Protocol::Http,
             principal: None,
-            api_protocol: None,
         }
     }
 
@@ -287,6 +286,7 @@ mod fd_b {
             axum::http::HeaderMap::new(),
             RequestBody::Json(Bytes::from_static(b"{\"input\": 1}")),
             test_cx("f02", "10.0.0.1"),
+            lite_server::request_context::ProtocolHint::default(),
         )
         .await;
         let status = match result {
@@ -326,6 +326,7 @@ mod fd_b {
             axum::http::HeaderMap::new(),
             RequestBody::Json(Bytes::from_static(b"{}")),
             test_cx("f03", "10.0.0.1"),
+            lite_server::request_context::ProtocolHint::default(),
         )
         .await;
 

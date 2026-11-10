@@ -237,9 +237,11 @@ mod tests {
                 .body(Body::from(b"x".to_vec()))
                 .unwrap();
             let (mut parts, body) = req.into_parts();
-            let mut cx = RequestContext::from_http_parts(&parts, &[]);
-            cx.api_protocol = Some(protocol);
+            let cx = RequestContext::from_http_parts(&parts, &[]);
             parts.extensions.insert(cx);
+            parts
+                .extensions
+                .insert(crate::request_context::ProtocolHint::new(protocol));
             let req = Request::from_parts(parts, body);
 
             let resp = app.oneshot(req).await.unwrap();

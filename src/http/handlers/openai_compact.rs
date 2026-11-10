@@ -162,6 +162,7 @@ pub async fn openai_infer_handler(
             headers,
             body,
             cx,
+            crate::request_context::ProtocolHint::new(protocol),
         )
         .await
     }

@@ -4,7 +4,7 @@ use crate::error::{AppError, ProtocolError};
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
-use crate::request_context::RequestContext;
+use crate::request_context::{ProtocolHint, RequestContext};
 use crate::streaming;
 use crate::transport::zmq::WorkerZmqClient;
 use axum::extract::ws::{Message, WebSocket};
@@ -141,14 +141,13 @@ pub async fn sse_infer_handler(
     Path(model_name): Path<String>,
     headers: HeaderMap,
     cx: RequestContext,
+    hint: ProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
     // P-CORS: CORS headers are attached by `cors_middleware` (no longer per-handler).
     // D11 P2.1:错误按 T1 预筛协议渲染(SSE 客户端不发 IHCL → Legacy,byte-identical)。
-    let protocol = cx
-        .api_protocol
-        .unwrap_or(crate::protocol::ApiProtocol::Legacy);
+    let protocol = hint.unwrap_or_legacy();
     sse_infer_entry(&state, &model_name, None, headers, body, cx, slot, false)
         .await
         .map_err(|error| ProtocolError { error, protocol })
@@ -159,12 +158,11 @@ pub async fn sse_infer_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
     cx: RequestContext,
+    hint: ProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    let protocol = cx
-        .api_protocol
-        .unwrap_or(crate::protocol::ApiProtocol::Legacy);
+    let protocol = hint.unwrap_or_legacy();
     sse_infer_entry(
         &state,
         &model_name,
@@ -186,12 +184,11 @@ pub async fn sse_decoupled_handler(
     Path(model_name): Path<String>,
     headers: HeaderMap,
     cx: RequestContext,
+    hint: ProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    let protocol = cx
-        .api_protocol
-        .unwrap_or(crate::protocol::ApiProtocol::Legacy);
+    let protocol = hint.unwrap_or_legacy();
     sse_infer_entry(&state, &model_name, None, headers, body, cx, slot, true)
         .await
         .map_err(|error| ProtocolError { error, protocol })
@@ -202,12 +199,11 @@ pub async fn sse_decoupled_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
     cx: RequestContext,
+    hint: ProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    let protocol = cx
-        .api_protocol
-        .unwrap_or(crate::protocol::ApiProtocol::Legacy);
+    let protocol = hint.unwrap_or_legacy();
     sse_infer_entry(
         &state,
         &model_name,
@@ -288,12 +284,11 @@ pub async fn generate_stream_handler(
     Path(model_name): Path<String>,
     headers: HeaderMap,
     cx: RequestContext,
+    hint: ProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    let protocol = cx
-        .api_protocol
-        .unwrap_or(crate::protocol::ApiProtocol::Legacy);
+    let protocol = hint.unwrap_or_legacy();
     generate_stream_entry(&state, &model_name, None, headers, body, cx, slot)
         .await
         .map_err(|error| ProtocolError { error, protocol })
@@ -304,12 +299,11 @@ pub async fn generate_stream_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
     cx: RequestContext,
+    hint: ProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    let protocol = cx
-        .api_protocol
-        .unwrap_or(crate::protocol::ApiProtocol::Legacy);
+    let protocol = hint.unwrap_or_legacy();
     generate_stream_entry(&state, &model_name, Some(version), headers, body, cx, slot)
         .await
         .map_err(|error| ProtocolError { error, protocol })
@@ -2867,7 +2861,6 @@ mod tests {
             trace_cx: opentelemetry::Context::new(),
             protocol: Protocol::Http,
             principal: None,
-            api_protocol: None,
         }
     }
 
@@ -5068,6 +5061,7 @@ mod tests {
             Path((model.to_string(), "1".to_string())),
             HeaderMap::new(),
             test_cx(),
+            crate::request_context::ProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             ApiBody(json_body(json!({}))),
         )
@@ -5103,6 +5097,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
+            crate::request_context::ProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             ApiBody(json_body(json!({}))),
         )
@@ -5159,6 +5154,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
+            crate::request_context::ProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             ApiBody(json_body(json!({}))),
         )

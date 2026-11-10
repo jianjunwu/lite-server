@@ -506,8 +506,8 @@ async fn test_triton_binary_body_limit() {
 
 // ===== P2.1(批次 2):C9 extractor 拒绝协议感知 =====
 
-/// 生产栈 router:context_middleware 填充 RequestContext(T1 预筛),
-/// extractor 拒绝时按 cx.api_protocol 渲染错误体。
+/// Production-stack router: `context_middleware` fills the T1 context and the
+/// protocol hint, so extractor rejections render the hinted error envelope.
 fn prod_test_app(max_body: usize) -> axum::Router {
     let state = Arc::new(TestState { max_body });
     axum::Router::new()
