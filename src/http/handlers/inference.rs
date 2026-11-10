@@ -395,6 +395,18 @@ async fn do_infer(
         },
     );
 
+    // T3: this dispatch attempt. The cancellation token is the only shared
+    // mutable handle; everything else is captured at attempt start.
+    let exec = crate::application::execution_context::ExecutionContext::new(
+        crate::application::execution_context::ExecutionContextParts {
+            deadline_unix_ns: deadline.unix_ns,
+            deadline_client_specified: deadline.client_specified,
+            attempt: 0,
+            worker_id: None,
+            stream_id: None,
+        },
+    );
+
     // Ensembles have no backend of their own; their steps are gated when they
     // execute. A model backend must advertise the protocol and the unary
     // operation, or the request would fail inside the worker.
@@ -568,34 +580,43 @@ async fn do_infer(
         }
     }
 
-    // P-DEADLINE (§4.0.10): bound the worker wait by the resolved deadline;
-    // no deadline (no client spec AND server.timeout<=0) → unbounded.
-    let response = match crate::deadline::remaining(deadline.unix_ns) {
-        Some(timeout_duration) => match tokio::time::timeout(timeout_duration, response_rx).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(_)) => {
-                // F-18: response channel closed (worker crash/recycle) is
-                // "upstream unavailable" — 502, matching gRPC Unavailable
-                // (was 504 InferenceTimeout, which mislabels an upstream
-                // death as a timeout).
-                error!(timeout_secs = %timeout_duration.as_secs(), "Response channel closed");
-                prometheus::record_request_end(&model_name, &resolved_version, "5xx", start.elapsed().as_secs_f64());
-                return Err(AppError::BadGateway("response channel closed".to_string()));
-            }
-            Err(_) => {
-                error!(timeout_secs = %timeout_duration.as_secs(), elapsed_ms = %start.elapsed().as_millis(), "Inference request timed out");
-                prometheus::record_request_end(&model_name, &resolved_version, "5xx", start.elapsed().as_secs_f64());
-                return Err(AppError::InferenceTimeout("request timeout".to_string()));
-            }
-        },
-        None => match response_rx.await {
-            Ok(resp) => resp,
-            Err(_) => {
-                error!("Response channel closed");
-                prometheus::record_request_end(&model_name, &resolved_version, "5xx", start.elapsed().as_secs_f64());
-                return Err(AppError::BadGateway("response channel closed".to_string()));
-            }
-        },
+    // P-DEADLINE (§4.0.10): bound the worker wait by the attempt's deadline;
+    // no deadline (no client spec AND server.timeout<=0) → unbounded. The T3
+    // cancellation token races the wait so a cancelled attempt stops promptly.
+    let remaining = crate::deadline::remaining(exec.deadline_unix_ns());
+    let wait = async {
+        match remaining {
+            Some(timeout_duration) => tokio::time::timeout(timeout_duration, response_rx).await,
+            None => Ok(response_rx.await),
+        }
+    };
+    tokio::pin!(wait);
+    let response = tokio::select! {
+        biased;
+        _ = exec.cancellation().cancelled() => {
+            error!("Inference request cancelled");
+            prometheus::record_request_end(&model_name, &resolved_version, "5xx", start.elapsed().as_secs_f64());
+            return Err(AppError::InferenceTimeout("request cancelled".to_string()));
+        }
+        result = &mut wait => result,
+    };
+    let response = match response {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => {
+            // F-18: response channel closed (worker crash/recycle) is
+            // "upstream unavailable" — 502, matching gRPC Unavailable
+            // (was 504 InferenceTimeout, which mislabels an upstream
+            // death as a timeout).
+            error!("Response channel closed");
+            prometheus::record_request_end(&model_name, &resolved_version, "5xx", start.elapsed().as_secs_f64());
+            return Err(AppError::BadGateway("response channel closed".to_string()));
+        }
+        Err(_) => {
+            let timeout_duration = remaining.unwrap_or_default();
+            error!(timeout_secs = %timeout_duration.as_secs(), elapsed_ms = %start.elapsed().as_millis(), "Inference request timed out");
+            prometheus::record_request_end(&model_name, &resolved_version, "5xx", start.elapsed().as_secs_f64());
+            return Err(AppError::InferenceTimeout("request timeout".to_string()));
+        }
     };
 
     let duration = start.elapsed().as_secs_f64();
