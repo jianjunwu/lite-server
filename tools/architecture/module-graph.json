@@ -27,6 +27,10 @@
     ],
     [
       "app",
+      "application"
+    ],
+    [
+      "app",
       "callback"
     ],
     [
@@ -59,11 +63,27 @@
     ],
     [
       "application",
+      "config"
+    ],
+    [
+      "application",
       "domain"
     ],
     [
       "application",
+      "inference_queue"
+    ],
+    [
+      "application",
       "protocol"
+    ],
+    [
+      "application",
+      "registry"
+    ],
+    [
+      "application",
+      "worker"
     ],
     [
       "audit",
@@ -95,6 +115,10 @@
     ],
     [
       "ensemble",
+      "application"
+    ],
+    [
+      "ensemble",
       "config"
     ],
     [
@@ -104,10 +128,6 @@
     [
       "ensemble",
       "error"
-    ],
-    [
-      "ensemble",
-      "http"
     ],
     [
       "ensemble",

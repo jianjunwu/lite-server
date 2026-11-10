@@ -1,5 +1,5 @@
+use crate::application::InferenceDeps;
 use crate::error::AppError;
-use crate::http::state::AppState;
 use dashmap::DashMap;
 use indexmap::IndexMap;
 use std::future::Future;
@@ -95,7 +95,7 @@ pub fn spawn_ensemble_warm(
 /// back to a direct load when no cache is installed (tests construct
 /// WorkerManager without one).
 pub async fn get_ensemble_plan(
-    state: &AppState,
+    state: &InferenceDeps,
     model_name: &str,
     version: &str,
 ) -> Result<Arc<EnsemblePlan>, AppError> {

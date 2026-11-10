@@ -1,4 +1,5 @@
 use crate::admission::AdmissionCounter;
+use crate::application::InferenceDeps;
 use crate::callback::CallbackRunner;
 use crate::config::Config;
 use crate::inference_queue::InferenceQueue;
@@ -21,6 +22,9 @@ pub struct AppState {
     pub registry: Arc<ModelRegistry>,
     pub worker_manager: Arc<WorkerManager>,
     pub inference_queue: Arc<InferenceQueue>,
+    /// Narrow dependency handle for inference/ensemble execution (H3).
+    /// Consumers clone the `Arc` instead of importing the HTTP state type.
+    pub(crate) inference: Arc<InferenceDeps>,
     pub config: Config,
     /// M5: CLI overrides captured at startup. Drives `/v2/server/config`
     /// source labels ("cli"); empty when constructed by tests or the embedded
@@ -81,10 +85,18 @@ impl AppState {
             p99_ms_warning: config.alerts.p99_ms_warning,
             p99_ms_critical: config.alerts.p99_ms_critical,
         };
+        let inference = Arc::new(InferenceDeps::new(
+            registry.clone(),
+            worker_manager.clone(),
+            inference_queue.clone(),
+            config.clone(),
+            repo_path.clone(),
+        ));
         Self {
             registry,
             worker_manager,
             inference_queue,
+            inference,
             config,
             cli_overrides: crate::config::CliOverrides::default(),
             repo_path,
@@ -98,5 +110,10 @@ impl AppState {
             access_control: Arc::new(crate::access_control::AccessControl::default()),
             openai_auth: None,
         }
+    }
+
+    /// Narrow dependency handle for inference/ensemble execution.
+    pub fn inference_deps(&self) -> Arc<InferenceDeps> {
+        self.inference.clone()
     }
 }

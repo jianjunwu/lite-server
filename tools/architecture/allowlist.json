@@ -2,13 +2,6 @@
   "version": 1,
   "edges": [
     {
-      "from": "ensemble",
-      "to": "http::state::AppState",
-      "reason": "AppState moves to app (H2); ensemble receives InferenceDeps instead of the HTTP composition type (H3).",
-      "owner": "H2/H3",
-      "expires": "0.9.0"
-    },
-    {
       "from": "inference_queue",
       "to": "transport::zmq::WorkerZmqClient",
       "reason": "Documented 0.10 exception: InferenceQueue keeps the concrete ZMQ client until the WorkerTransport port lands.",

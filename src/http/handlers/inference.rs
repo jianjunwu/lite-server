@@ -324,7 +324,7 @@ async fn do_infer(
             request_content_type: body.content_type(),
         };
         let result = match crate::ensemble::execute_ensemble(
-            state, &model_name, &resolved_version, ensemble_input, &request_id, opts,
+            state.inference_deps(), &model_name, &resolved_version, ensemble_input, &request_id, opts,
         ).await {
             Ok(v) => v,
             Err(e) => {

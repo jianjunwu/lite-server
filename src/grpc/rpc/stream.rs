@@ -199,7 +199,7 @@ impl GrpcService {
                 request_content_type: crate::grpc::payload::request_content_type(&req.headers),
             };
             match crate::ensemble::execute_ensemble(
-                self.app_state.clone(),
+                self.app_state.inference_deps(),
                 model_name,
                 &resolved_version,
                 ensemble_input,

@@ -409,10 +409,13 @@ impl GrpcService {
         // element's own bytes are its request root, D43).
         request_headers: Arc<HashMap<String, String>>,
     ) -> Result<Response<pb::BatchInferResponse>, Status> {
-        let plan =
-            crate::ensemble::get_ensemble_plan(&self.app_state, &model_name, &resolved_version)
-                .await
-                .map_err(|e| err(crate::grpc::error::app_error_to_grpc_status(&e)))?;
+        let plan = crate::ensemble::get_ensemble_plan(
+            &self.app_state.inference_deps(),
+            &model_name,
+            &resolved_version,
+        )
+        .await
+        .map_err(|e| err(crate::grpc::error::app_error_to_grpc_status(&e)))?;
         // D30: streaming DAGs are unsupported in batch. The dags form's
         // container plan carries EMPTY steps — the check must consult the
         // set the request will run: the header-selected set (D38), the
@@ -489,7 +492,7 @@ impl GrpcService {
                     continue;
                 }
             };
-            let state = self.app_state.clone();
+            let state = self.app_state.inference_deps();
             let model = model_name.clone();
             let version = resolved_version.clone();
             let request_id_elem = format!("{}:{}", request_id, i);

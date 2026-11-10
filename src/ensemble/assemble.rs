@@ -1,5 +1,5 @@
+use crate::application::InferenceDeps;
 use crate::error::{AppError, ModelErrorData};
-use crate::http::state::AppState;
 use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
 use serde_json::{json, Value};
@@ -406,7 +406,7 @@ pub(crate) fn is_retryable_error(e: &AppError) -> bool {
 
 #[allow(clippy::too_many_arguments)] // step plumbing: state+plan+ctx+ids+snapshot ride together by design
 pub(crate) async fn execute_step(
-    state: Arc<AppState>,
+    state: Arc<InferenceDeps>,
     plan: &EnsemblePlan,
     step_idx: usize,
     step: &EnsembleStep,

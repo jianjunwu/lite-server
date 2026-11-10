@@ -1,5 +1,5 @@
+use crate::application::InferenceDeps;
 use crate::error::AppError;
-use crate::http::state::AppState;
 use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -147,7 +147,7 @@ pub(crate) fn step_effective_deadline(
 /// Send-check → execute_step).
 #[allow(clippy::too_many_arguments)] // nested-execution plumbing rides together by design
 pub(crate) fn execute_nested_ensemble_boxed(
-    state: Arc<AppState>,
+    state: Arc<InferenceDeps>,
     model: String,
     version: String,
     payload: EnsembleValue,
@@ -409,7 +409,7 @@ impl StreamingCapacityState {
 }
 
 pub async fn execute_ensemble(
-    state: Arc<AppState>,
+    state: Arc<InferenceDeps>,
     model_name: &str,
     version: &str,
     payload: EnsembleValue,
@@ -441,7 +441,7 @@ pub async fn execute_ensemble(
 /// branch's path — concurrent siblings never share it, B1).
 #[allow(clippy::too_many_arguments)] // execution plumbing: state+ids+snapshot ride together by design
 pub(crate) async fn execute_ensemble_inner(
-    state: Arc<AppState>,
+    state: Arc<InferenceDeps>,
     model_name: &str,
     version: &str,
     payload: EnsembleValue,
@@ -720,7 +720,7 @@ pub(crate) type StepFutOutput = (String, Result<StepResults, AppError>);
 /// surface for that step). The future carries the step's latency recording.
 #[allow(clippy::too_many_arguments)] // layer plumbing: state+plan+ctx+ids ride together by design
 fn build_step_fut(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     plan_run: &Arc<EnsemblePlan>,
     step_idx: usize,
     context: &HashMap<String, EnsembleValue>,
@@ -885,7 +885,7 @@ where
 #[allow(clippy::too_many_arguments)] // layer-engine plumbing: state+plan+ctx+ids ride together by design
 /// inner safety net, this outer deadline bounds the total.
 async fn run_layers(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     plan: &Arc<EnsemblePlan>,
     layers: &[Vec<usize>],
     context: &mut HashMap<String, EnsembleValue>,
@@ -997,7 +997,7 @@ async fn run_layers(
 /// dropped, failures warn only); batch 2 replaces this function's body with
 /// the chain spawn without touching the caller seam.
 pub(crate) async fn open_tail_stream(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     plan: &Arc<EnsemblePlan>,
     tail_idx: usize,
     tail_layer: usize,
@@ -1155,7 +1155,7 @@ pub(crate) struct TailPreflight {
 }
 
 async fn tail_stream_preflight(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     step: &EnsembleStep,
     request_id: &str,
     opts: &EnsembleExecOpts,
@@ -1443,7 +1443,7 @@ pub(crate) fn validate_pipeline_chunk(prev_step_name: &str, data: &[u8]) -> Resu
 /// head live and its handle cancel-able via [`cancel_chain`].
 #[allow(clippy::too_many_arguments)] // chain-hop plumbing: state+plan+ctx+ids ride together by design
 pub(crate) async fn consume_stream_consumer(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     plan: &EnsemblePlan,
     step_idx: usize,
     prev_step_name: &str,
@@ -1668,7 +1668,7 @@ fn remove_chain_handle(chain_handles: &Arc<std::sync::Mutex<Vec<StreamHandle>>>,
 /// root's AbortHandle is the D18 teardown point.
 #[allow(clippy::too_many_arguments)] // chain plumbing: state+plan+ctx+ids ride together by design
 async fn spawn_chain(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     plan: &Arc<EnsemblePlan>,
     chain: &Chain,
     context: &HashMap<String, EnsembleValue>,
@@ -1904,7 +1904,7 @@ pub async fn cancel_chain(
 /// a window between them, so a pick failure is a retryable state, never an
 /// instant 500.
 async fn streaming_worker_ready(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     model: &str,
     version: &str,
     meta: &pb::RequestMeta,
@@ -1942,7 +1942,7 @@ async fn streaming_worker_ready(
 /// registry ready, streaming = `streaming_worker_ready`). Callers pass the
 /// RESOLVED version (E4/D15 — resolution happens once per step).
 pub(crate) async fn ensure_sub_model_loaded(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     model: &str,
     version: &str,
 ) -> Result<(), AppError> {
@@ -2002,7 +2002,7 @@ pub(crate) async fn ensure_sub_model_loaded(
 /// provided), build meta, route and open the stream. Returns the stream
 /// handle consumed by the adapter layers.
 async fn execute_stream_step(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     plan: &EnsemblePlan,
     step_idx: usize,
     context: &HashMap<String, EnsembleValue>,
@@ -2339,7 +2339,7 @@ async fn execute_stream_step(
 /// unchanged (D25 seam).
 #[allow(clippy::too_many_arguments)] // stream-open plumbing: state+meta+clients ride together by design
 async fn open_stream_with_retry(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     step: &EnsembleStep,
     resolved_version: &str,
     payload_bytes: bytes::Bytes,
@@ -2500,7 +2500,7 @@ async fn open_stream_with_retry(
 /// pick path as the serial open (fresh pick can land on a healthy instance
 /// after a crash race).
 async fn repick_streaming_worker(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     step: &EnsembleStep,
     resolved_version: &str,
     meta: &pb::RequestMeta,
@@ -2548,7 +2548,7 @@ mod audit_0822_tests {
     use std::sync::Arc;
     use tokio::time::Duration;
 
-    fn audit_state() -> Arc<AppState> {
+    fn audit_state() -> Arc<InferenceDeps> {
         let cb = Arc::new(CallbackRunner::new());
         let registry = Arc::new(crate::registry::ModelRegistry::new());
         let queue = Arc::new(crate::inference_queue::InferenceQueue::new());
@@ -2559,22 +2559,23 @@ mod audit_0822_tests {
             "warn".to_string(),
             cb.clone(),
         ));
-        Arc::new(AppState::new(
+        Arc::new(InferenceDeps::new(
             registry,
             wm,
             queue,
             crate::config::Config::default(),
             PathBuf::new(),
-            cb,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            Arc::new(crate::rate_limit::RateLimiter::default()),
         ))
     }
 
     /// Register `model` v1 ready with one worker + ZMQ client (test hook) AND
     /// an inference-queue entry whose `max_concurrent_streams` is 1, so the
     /// G4 permit is enforced.
-    async fn register_capped_streaming_model(state: &Arc<AppState>, model: &str, endpoint: String) {
+    async fn register_capped_streaming_model(
+        state: &Arc<InferenceDeps>,
+        model: &str,
+        endpoint: String,
+    ) {
         state
             .registry
             .register(
@@ -2827,7 +2828,7 @@ mod audit_0822_tests {
     /// Register `model` v1 ready with one worker + ZMQ client and a DEFAULT
     /// (uncapped) queue entry.
     async fn register_uncapped_streaming_model(
-        state: &Arc<AppState>,
+        state: &Arc<InferenceDeps>,
         model: &str,
         endpoint: String,
     ) {
@@ -3075,7 +3076,7 @@ mod audit_d42_d43_streaming_tests {
     /// (open payload, open meta headers) of the first StreamOpen the worker sees.
     type OpenFrame = (Vec<u8>, HashMap<String, String>);
 
-    fn audit_state() -> Arc<AppState> {
+    fn audit_state() -> Arc<InferenceDeps> {
         let cb = Arc::new(CallbackRunner::new());
         let registry = Arc::new(crate::registry::ModelRegistry::new());
         let queue = Arc::new(crate::inference_queue::InferenceQueue::new());
@@ -3086,20 +3087,17 @@ mod audit_d42_d43_streaming_tests {
             "warn".to_string(),
             cb.clone(),
         ));
-        Arc::new(AppState::new(
+        Arc::new(InferenceDeps::new(
             registry,
             wm,
             queue,
             crate::config::Config::default(),
             PathBuf::new(),
-            cb,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            Arc::new(crate::rate_limit::RateLimiter::default()),
         ))
     }
 
     /// Register `model` v1 ready with one ZMQ client (streaming permit cap 1).
-    async fn register_streaming_model(state: &Arc<AppState>, model: &str, endpoint: String) {
+    async fn register_streaming_model(state: &Arc<InferenceDeps>, model: &str, endpoint: String) {
         state
             .registry
             .register(

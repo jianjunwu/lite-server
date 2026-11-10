@@ -3870,7 +3870,7 @@ async fn p6_warm_covers_dags_form_sub_models() {
 // Error frame — never as a clean EOF (channel close reads as normal
 // completion downstream and synthesizes a Done). ===
 
-fn chain_consumer_state() -> Arc<crate::http::state::AppState> {
+fn chain_consumer_state() -> Arc<crate::application::InferenceDeps> {
     let cb = Arc::new(crate::callback::CallbackRunner::new());
     let registry = Arc::new(crate::registry::ModelRegistry::new());
     let queue = Arc::new(crate::inference_queue::InferenceQueue::new());
@@ -3881,15 +3881,12 @@ fn chain_consumer_state() -> Arc<crate::http::state::AppState> {
         "warn".to_string(),
         cb.clone(),
     ));
-    Arc::new(crate::http::state::AppState::new(
+    Arc::new(crate::application::InferenceDeps::new(
         registry,
         wm,
         queue,
         crate::config::Config::default(),
         std::path::PathBuf::new(),
-        cb,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        Arc::new(crate::rate_limit::RateLimiter::default()),
     ))
 }
 
@@ -3942,14 +3939,14 @@ fn chain_consumer_harness() -> ConsumerHarness {
 }
 
 fn chain_consumer_harness_with(
-    state: Arc<crate::http::state::AppState>,
+    state: Arc<crate::application::InferenceDeps>,
     plan: EnsemblePlan,
 ) -> ConsumerHarness {
     chain_consumer_harness_full(state, plan, None)
 }
 
 fn chain_consumer_harness_full(
-    state: Arc<crate::http::state::AppState>,
+    state: Arc<crate::application::InferenceDeps>,
     plan: EnsemblePlan,
     upstream_handle_id: Option<String>,
 ) -> ConsumerHarness {
@@ -4172,7 +4169,7 @@ fn chain_test_ipc_endpoint(tag: &str) -> String {
 /// Register `model` v1 ready with one worker backed by a ZMQ stream client
 /// (test hook), so execute_stream_step can really open a sub-stream.
 async fn register_streaming_model(
-    state: &Arc<crate::http::state::AppState>,
+    state: &Arc<crate::application::InferenceDeps>,
     model: &str,
     endpoint: String,
 ) {

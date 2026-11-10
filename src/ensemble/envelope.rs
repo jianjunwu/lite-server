@@ -1,5 +1,5 @@
+use crate::application::InferenceDeps;
 use crate::error::AppError;
-use crate::http::state::AppState;
 use bytes::Bytes;
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -328,7 +328,7 @@ pub fn ensemble_payload_from_bytes(
 /// the FIRST frame (no end signal); undeclared ensembles keep the legacy
 /// multi-frame aggregation (D17).
 pub async fn ensemble_declares_inputs(
-    state: &Arc<AppState>,
+    state: &Arc<InferenceDeps>,
     model_name: &str,
     version: &str,
     // E8-1: the declaration follows the SELECTED set (per-set inputs are

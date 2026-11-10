@@ -314,7 +314,7 @@ async fn h2_bidi_entry_impl(
         // reader (S5: late data frames get one LPM Error frame); half-close
         // is then the client's normal finish.
         let declared = crate::ensemble::ensemble_declares_inputs(
-            &state,
+            &state.inference_deps(),
             model_name,
             &resolved_version,
             crate::ensemble::dag_selector_from_http(&headers)?.as_deref(),
@@ -463,7 +463,7 @@ async fn h2_bidi_entry_impl(
             request_content_type: value.content_type(),
         };
         match crate::ensemble::execute_ensemble(
-            state.clone(),
+            state.inference_deps(),
             model_name,
             &resolved_version,
             value,

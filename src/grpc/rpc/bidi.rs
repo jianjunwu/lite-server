@@ -298,7 +298,7 @@ impl GrpcService {
             // is then the client's normal finish; late data frames die with
             // the transport). Undeclared ensembles keep the D17 aggregation.
             let declared = crate::ensemble::ensemble_declares_inputs(
-                &self.app_state, &model_name, &resolved_version,
+                &self.app_state.inference_deps(), &model_name, &resolved_version,
                 crate::ensemble::dag_selector_from_grpc(&grpc_metadata)
                     .map_err(|e| err(app_error_to_grpc_status(&e)))?
                     .as_deref(),
@@ -408,7 +408,7 @@ impl GrpcService {
                 request_content_type: value.content_type(),
             };
             match crate::ensemble::execute_ensemble(
-                self.app_state.clone(),
+                self.app_state.inference_deps(),
                 &model_name,
                 &resolved_version,
                 value,

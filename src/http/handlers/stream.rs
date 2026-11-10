@@ -593,7 +593,7 @@ async fn sse_infer_impl(
             request_content_type: body.content_type(),
         };
         match crate::ensemble::execute_ensemble(
-            state.clone(),
+            state.inference_deps(),
             &model_name,
             &resolved_version,
             ensemble_input,
@@ -1833,7 +1833,7 @@ async fn handle_ws_stream(
         // one complete envelope frame executes immediately (no close frame
         // needed; later frames hit the existing multi-round rejection).
         let declared = match crate::ensemble::ensemble_declares_inputs(
-            &state,
+            &state.inference_deps(),
             &model_name,
             &resolved_version,
             dag_selector.as_deref(),
@@ -2054,7 +2054,7 @@ async fn handle_ws_stream(
             request_content_type: value.content_type(),
         };
         match crate::ensemble::execute_ensemble(
-            state.clone(),
+            state.inference_deps(),
             &model_name,
             &resolved_version,
             value,
