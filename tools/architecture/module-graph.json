@@ -47,6 +47,10 @@
     ],
     [
       "app",
+      "protocol"
+    ],
+    [
+      "app",
       "rate_limit"
     ],
     [

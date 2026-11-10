@@ -617,7 +617,7 @@ async fn test_protocol_mount_noop() {
     use tower::ServiceExt;
 
     let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
-    let mounted = super::mount(app.clone());
+    let mounted = super::mount(app.clone(), &super::codec_registry());
 
     let resp = mounted
         .clone()
@@ -650,4 +650,36 @@ async fn test_protocol_mount_noop() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[test]
+fn codec_registry_owns_detection_precedence() {
+    use crate::application::ir::{ClientProtocol, ProtocolHeaders};
+
+    let registry = super::codec_registry();
+    assert_eq!(registry.len(), 2, "native + kserve");
+
+    let headers = ProtocolHeaders::default();
+    let native = registry
+        .detect("/v2/models/m/infer", &headers, br#"{"input": 1}"#)
+        .expect("native fallback");
+    assert_eq!(native.protocol(), ClientProtocol::Native);
+
+    let kserve_body = br#"{"inputs": [{"name": "x", "shape": [1], "datatype": "FP32"}]}"#;
+    let kserve = registry
+        .detect("/v2/models/m/infer", &headers, kserve_body)
+        .expect("kserve envelope probe");
+    assert_eq!(kserve.protocol(), ClientProtocol::Kserve);
+
+    let mut binary_headers = ProtocolHeaders::default();
+    binary_headers.insert("inference-header-content-length", "2");
+    let binary = registry
+        .detect("/v2/models/m/infer", &binary_headers, b"{}")
+        .expect("kserve header signal");
+    assert_eq!(binary.protocol(), ClientProtocol::Kserve);
+
+    assert!(
+        registry.get(ClientProtocol::OpenAi).is_none(),
+        "the OpenAI codec is registered with its first-class surface"
+    );
 }

@@ -510,23 +510,15 @@ async fn sse_infer_impl(
     decoupled: bool,
     frame: SseFrameStyle,
 ) -> Result<Sse<ReceiverStream<Result<Event, Infallible>>>, AppError> {
-    // P6: the SSE frame differences (terminal marker, error shape) are owned
-    // by the client-protocol codec and rendered by the HTTP adapter. OpenAI
-    // shares the native stream framing until its own codec lands (O2-O4).
-    let (sse_codec, sse_protocol): (&'static dyn ProtocolCodec, ClientProtocol) = match frame {
-        SseFrameStyle::Legacy => (
-            &crate::protocol::native::NATIVE_CODEC,
-            ClientProtocol::Native,
-        ),
-        SseFrameStyle::Generate => (
-            &crate::protocol::kserve_codec::KSERVE_CODEC,
-            ClientProtocol::Kserve,
-        ),
-        SseFrameStyle::Openai => (
-            &crate::protocol::native::NATIVE_CODEC,
-            ClientProtocol::OpenAi,
-        ),
+    // The SSE frame differences (terminal marker, error shape) are owned by
+    // the client-protocol codec and rendered by the HTTP adapter. OpenAI
+    // shares the native stream framing until its own codec is registered.
+    let sse_protocol = match frame {
+        SseFrameStyle::Legacy => ClientProtocol::Native,
+        SseFrameStyle::Generate => ClientProtocol::Kserve,
+        SseFrameStyle::Openai => ClientProtocol::OpenAi,
     };
+    let protocol_registry = state.protocols.clone();
     // Task B: inference span (parity with gRPC + unary HTTP). Created before
     // build_request_meta and entered around it via in_scope so telemetry::inject
     // (Context::current()) picks up THIS span, not the ambient http.server span
@@ -739,6 +731,9 @@ async fn sse_infer_impl(
         let _ensemble_permit = ensemble_permit;
         // RN-13 (D9-A): the admission slot is held for the stream's lifetime.
         let _admission_guard = admission_guard;
+        let sse_codec: &dyn ProtocolCodec = protocol_registry
+            .get(sse_protocol)
+            .unwrap_or(&crate::protocol::native::NATIVE_CODEC);
         let open_time = std::time::Instant::now();
         let mut first_chunk = true;
         let mut last_chunk_time = open_time;

@@ -38,6 +38,7 @@ pub(crate) fn client_protocol(
 /// copy). OpenAI bodies are decoded into the typed chat shape; richer OpenAI
 /// endpoints keep non-semantic fields in `extra`.
 fn build_infer_envelope(
+    registry: &crate::application::ir::CodecRegistry,
     protocol: crate::protocol::ApiProtocol,
     body: &RequestBody,
     headers: &HeaderMap,
@@ -64,21 +65,19 @@ fn build_infer_envelope(
                 .map(|v| (name.as_str().to_string(), v.to_string()))
         })),
     };
-    let payload = match protocol {
-        // P3: native decoding is owned by the codec; it cannot fail, so the
-        // fallback only protects the "request paths never panic" rule.
-        ClientProtocol::Native => {
-            return match crate::protocol::native::NATIVE_CODEC.decode(body.bytes(), meta.clone()) {
-                Ok(envelope) => envelope,
-                Err(_) => InferEnvelope::new(
-                    meta,
-                    EnvelopePayload::Native(NativeEnvelope {
-                        payload: body.bytes(),
-                        content_type: body.content_type(),
-                    }),
-                ),
-            };
+    // The registry owns decode for every registered protocol. The fallbacks
+    // below only keep the "request paths never panic" rule for a codec that
+    // rejected a body the extractor already accepted.
+    if let Some(codec) = registry.get(protocol) {
+        if let Ok(envelope) = codec.decode(body.bytes(), meta.clone()) {
+            return envelope;
         }
+    }
+    let payload = match protocol {
+        ClientProtocol::Native => EnvelopePayload::Native(NativeEnvelope {
+            payload: body.bytes(),
+            content_type: body.content_type(),
+        }),
         ClientProtocol::Kserve => {
             let bytes = body.bytes();
             let tail = body.json_head_len().map(|head_len| bytes.slice(head_len..));
@@ -394,6 +393,7 @@ async fn do_infer(
             capabilities: mv.capabilities.unwrap_or_default(),
             hints: crate::request_context::RequestHints::from_http(&headers),
             envelope: build_infer_envelope(
+                &state.protocols,
                 protocol,
                 &body,
                 &headers,
@@ -601,8 +601,15 @@ async fn do_infer(
                         media_type,
                         payload: crate::application::ir::OutputPayload::Native(payload),
                     };
+                    let encoded = match state
+                        .protocols
+                        .get(crate::application::ir::ClientProtocol::Native)
+                    {
+                        Some(codec) => codec.encode(output),
+                        None => crate::protocol::native::NATIVE_CODEC.encode(output),
+                    };
                     Ok(crate::http::protocol_adapter::render_protocol_response(
-                        crate::protocol::native::NATIVE_CODEC.encode(output),
+                        encoded,
                     ))
                 }
                 "Error" => {

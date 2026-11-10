@@ -60,11 +60,39 @@ pub struct CanonicalError {
     pub log_detail: String,
 }
 
+/// Build the app-owned client-protocol registry.
+///
+/// Registration order is detection precedence: a strong signal (KServe header
+/// or envelope) wins; the native codec is the fallback for everything else.
+pub(crate) fn codec_registry() -> crate::application::ir::CodecRegistry {
+    let mut registry = crate::application::ir::CodecRegistry::new();
+    registry.register(Box::new(kserve_codec::KserveCodec));
+    registry.register(Box::new(native::NativeCodec));
+    registry
+}
+
 /// 协议路由挂载 seam(D11 P2.2):create_routes 在 fallback 前一行调用。
 /// 阶段 2 为空表——no-op(G17 回归锁定)。openai-compact(批次 5)= 1 handler
 /// 模块 + 挂载表一行;挂载形状(状态类型/fold)届时按 handler 需要定
 /// (D11:将来要 gate 则条目改 `fn(&FeaturesConfig, Router)`)。
-pub(crate) fn mount<S: Clone + Send + Sync + 'static>(router: axum::Router<S>) -> axum::Router<S> {
+pub(crate) fn mount<S: Clone + Send + Sync + 'static>(
+    router: axum::Router<S>,
+    registry: &crate::application::ir::CodecRegistry,
+) -> axum::Router<S> {
+    // Built-in codecs declare no routes: their paths are static routes in
+    // `create_routes` because each needs a transport handler with its own
+    // extractors. A protocol that adds routes must also add the transport
+    // handler that renders its neutral frames; the registry is the single
+    // place where the codec becomes visible to the router.
+    for codec in registry.iter() {
+        for route in codec.routes() {
+            tracing::debug!(
+                protocol = codec.protocol().as_str(),
+                path = %route.path,
+                "codec route declared; transport adapter owns its handler"
+            );
+        }
+    }
     router
 }
 

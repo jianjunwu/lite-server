@@ -1,4 +1,5 @@
 use crate::admission::AdmissionCounter;
+use crate::application::ir::CodecRegistry;
 use crate::application::InferenceDeps;
 use crate::callback::CallbackRunner;
 use crate::config::Config;
@@ -53,6 +54,10 @@ pub struct AppState {
     /// 直构 AppState 后自行注入。只被 openai_compact::mount 的 route_layer
     /// 消费，其他路由不读。
     pub openai_auth: Option<Arc<crate::access_control::OpenaiAuthGate>>,
+    /// The single client-protocol registry. Codecs are registered here by the
+    /// composition root; handlers resolve detection, decoding, encoding, and
+    /// stream framing through it instead of naming a codec directly.
+    pub protocols: Arc<CodecRegistry>,
 }
 
 impl AppState {
@@ -92,6 +97,7 @@ impl AppState {
             config.clone(),
             repo_path.clone(),
         ));
+        let protocols = Arc::new(crate::protocol::codec_registry());
         Self {
             registry,
             worker_manager,
@@ -109,6 +115,7 @@ impl AppState {
             admission,
             access_control: Arc::new(crate::access_control::AccessControl::default()),
             openai_auth: None,
+            protocols,
         }
     }
 
