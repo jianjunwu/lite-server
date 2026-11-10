@@ -46,6 +46,9 @@ dev = [
     "websockets>=13",
     "h2>=4.1",
 ]
+conformance = [
+    "tritonclient[http]>=2.40",
+]
 benchmark = [
     "httpx>=0.28.1",
     "grpcio>=1.62",

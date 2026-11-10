@@ -152,6 +152,16 @@ jobs:
       - name: Install Python dependencies
         run: pip install -e ".[dev,benchmark,validation]"
 
+      # KServe V2 / Triton conformance through the official client. Linux only:
+      # the client's gevent wheel set is not part of the macOS dependency set.
+      - name: Install Triton conformance client (Linux)
+        if: runner.os == 'Linux'
+        run: pip install "tritonclient[http]>=2.40"
+
+      - name: Run KServe V2 conformance (Linux)
+        if: runner.os == 'Linux'
+        run: pytest python/tests/test_triton_conformance.py -q
+
       - name: Run Python tests
         run: pytest
 
