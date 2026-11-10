@@ -281,6 +281,90 @@ fn fake_core_drives_typed_openai_unary_and_stream() {
     let _ = std::fs::remove_file(socket_path);
 }
 
+#[test]
+fn fake_core_drives_bidi_frames() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let _worker = spawn_worker(&endpoint, &socket);
+
+    send(
+        &socket,
+        pb::Request {
+            uid: "bidi-1".to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
+                stream_id: "b1".to_string(),
+                action: Some(pb::stream_request::Action::Open(pb::StreamOpen {
+                    data: Bytes::from(serde_json::to_vec(&json!({"hello": "world"})).unwrap()),
+                    meta: Some(pb::RequestMeta::default()),
+                    bidi: Some(true),
+                    ..Default::default()
+                })),
+            })),
+        },
+    );
+    send(
+        &socket,
+        pb::Request {
+            uid: "bidi-chunk".to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
+                stream_id: "b1".to_string(),
+                action: Some(pb::stream_request::Action::Chunk(pb::StreamChunk {
+                    data: Bytes::from_static(b"hi"),
+                })),
+            })),
+        },
+    );
+    send(
+        &socket,
+        pb::Request {
+            uid: "bidi-close".to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
+                stream_id: "b1".to_string(),
+                action: Some(pb::stream_request::Action::Close(pb::StreamClose {})),
+            })),
+        },
+    );
+
+    let mut opened = false;
+    let mut chunked = false;
+    let mut closed = false;
+    let mut saw_done = false;
+    while !saw_done {
+        let response = recv(&socket);
+        let Some(pb::response::Payload::Stream(stream)) = response.payload else {
+            panic!("expected a stream frame");
+        };
+        match stream.payload {
+            Some(pb::stream_response::Payload::Chunk(chunk)) => {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&chunk.data).expect("bidi chunk JSON");
+                if value.get("open").is_some() {
+                    opened = true;
+                    assert_eq!(value["open"]["hello"], "world");
+                }
+                if value.get("chunk").is_some() {
+                    chunked = true;
+                    assert_eq!(value["chunk"], "hi");
+                }
+                if value.get("closed").is_some() {
+                    closed = true;
+                }
+            }
+            Some(pb::stream_response::Payload::Done(_)) => saw_done = true,
+            other => panic!("unexpected bidi payload: {other:?}"),
+        }
+    }
+    assert!(opened && chunked && closed, "missing bidi frames");
+
+    let _ = std::fs::remove_file(socket_path);
+}
+
 trait WaitTimeout {
     fn wait_timeout(&mut self, timeout: Duration) -> std::io::Result<std::process::ExitStatus>;
 }

@@ -11,9 +11,9 @@ Generated from `tests/parity/worker-parity.toml` by
 | `callbacks` | LitAPI data/lifecycle callbacks | Backend callbacks through Callback | `CALLBACKS` | C0, C1, C2, C3 | - |
 | `continuous_batching` | LitAPI.prefill / step / has_finished | Backend::prefill / step / has_finished | `CONTINUOUS_BATCHING` | C1, C2, C3 | - |
 | `custom_metrics` | LitAPI.metrics / custom metric specs | MetricsHandle custom metrics | `CUSTOM_METRICS` | C0, C1, C3 | - |
-| `custom_routes` | @route handlers + ctx.server | Backend::routes / handle_route + ServerProxy | `CUSTOM_ROUTES` | C1, C2, C3 | - |
-| `decoupled` | LitAPI.predict_decoupled + DecoupledSender | Backend::predict_decoupled + DecoupledSender | `DECOUPLED` | C1, C2, C3 | - |
-| `error_status` | HTTPException status/code/headers mapping | BackendError status/code/headers mapping | `NONE` | C0, C1, C2, C3 | - |
+| `custom_routes` | @route handlers + ctx.server | Backend::routes / handle_route + ServerProxy | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
+| `decoupled` | LitAPI.predict_decoupled + DecoupledSender | Backend::predict_decoupled + DecoupledSender | `DECOUPLED` | C1, C2, C3, C4 | - |
+| `error_status` | HTTPException status/code/headers mapping | BackendError status/code/headers mapping | `NONE` | C0, C1, C2, C3, C4 | - |
 | `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3 | file_changed_source_reload |
 | `lifecycle` | LitAPI.setup / teardown / warmup | Backend::setup / teardown / warmup | `NONE` | C0, C1, C3 | - |
 | `openai_chat` | ChatAPI.chat | ChatBackend::chat | `OPENAI.CHAT` | C0, C1, C2, C3, C4 | - |

@@ -16,7 +16,8 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 const MODEL_PY: &str = r#"
-from lite_server import ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI
+from lite_server import ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI, route
+from lite_server.exceptions import HTTPException
 from lite_server.chat import (
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatResponse,
     ChatUsage, CompletionChoice, CompletionChunk, CompletionResponse,
@@ -26,11 +27,22 @@ from lite_server.chat import (
 
 class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
     def predict(self, x):
+        if x.get("reject"):
+            raise HTTPException(400, "rejected", error_type="invalid_request_error")
         return {"output": x["input"] * 2}
+
+    @route.get("/echo/status")
+    def status(self, ctx):
+        return {"status": "ok"}
 
     async def stream_predict(self, x, ctx=None):
         for index in range(3):
             yield {"chunk": index}
+
+    async def predict_decoupled(self, data, sender, ctx=None):
+        for index in range(3):
+            await sender.send({"chunk": index})
+        await sender.close()
 
     async def chat(self, request, ctx=None):
         text = request.messages[-1].content
@@ -329,6 +341,24 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     assert_eq!(python, rust, "native stream wire diverged");
     assert_eq!(python.len(), 3);
 
+    // Decoupled push stream.
+    let python = stream(
+        &client,
+        &base,
+        "/v2/models/py_echo/decoupled",
+        json!({"input": 1}),
+    )
+    .await;
+    let rust = stream(
+        &client,
+        &base,
+        "/v2/models/rust_echo/decoupled",
+        json!({"input": 1}),
+    )
+    .await;
+    assert_eq!(python, rust, "decoupled stream wire diverged");
+    assert_eq!(python.len(), 3);
+
     // Unary chat.
     let python = normalize(
         unary(
@@ -448,6 +478,49 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     );
     assert_eq!(python, rust, "embedding wire diverged");
     assert_eq!(python["data"][0]["embedding"], json!([0.1, 0.2]));
+
+    // Custom route.
+    let python: Value = client
+        .get(format!("{base}/v2/models/py_echo/echo/status"))
+        .send()
+        .await
+        .expect("python route")
+        .json()
+        .await
+        .expect("python route JSON");
+    let rust: Value = client
+        .get(format!("{base}/v2/models/rust_echo/echo/status"))
+        .send()
+        .await
+        .expect("rust route")
+        .json()
+        .await
+        .expect("rust route JSON");
+    assert_eq!(python, rust, "custom route wire diverged");
+    assert_eq!(python["status"], "ok");
+
+    // Typed error mapping.
+    let python = client
+        .post(format!("{base}/v2/models/py_echo/infer"))
+        .json(&json!({"reject": true}))
+        .send()
+        .await
+        .expect("python error request");
+    let rust = client
+        .post(format!("{base}/v2/models/rust_echo/infer"))
+        .json(&json!({"reject": true}))
+        .send()
+        .await
+        .expect("rust error request");
+    assert_eq!(python.status(), 400);
+    assert_eq!(rust.status(), 400);
+    let python: Value = python.json().await.expect("python error JSON");
+    let rust: Value = rust.json().await.expect("rust error JSON");
+    assert_eq!(
+        normalize(python),
+        normalize(rust),
+        "error envelope mapping diverged"
+    );
 
     drop(server);
 }

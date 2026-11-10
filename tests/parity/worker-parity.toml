@@ -52,7 +52,7 @@ python = "LitAPI.predict_decoupled + DecoupledSender"
 rust = "Backend::predict_decoupled + DecoupledSender"
 flag = "DECOUPLED"
 fixtures = ["stream_tokens"]
-levels = ["C1", "C2", "C3"]
+levels = ["C1", "C2", "C3", "C4"]
 exceptions = []
 
 [[capability]]
@@ -70,7 +70,7 @@ python = "@route handlers + ctx.server"
 rust = "Backend::routes / handle_route + ServerProxy"
 flag = "CUSTOM_ROUTES"
 fixtures = ["route_echo"]
-levels = ["C1", "C2", "C3"]
+levels = ["C1", "C2", "C3", "C4"]
 exceptions = []
 
 [[capability]]
@@ -205,7 +205,7 @@ python = "HTTPException status/code/headers mapping"
 rust = "BackendError status/code/headers mapping"
 flag = "NONE"
 fixtures = ["error_status"]
-levels = ["C0", "C1", "C2", "C3"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
 exceptions = []
 
 [[capability]]

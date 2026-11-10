@@ -81,6 +81,14 @@ impl Backend for Echo {
             // this panic at the request boundary and keep serving.
             panic!("echo backend panic requested by input");
         }
+        if input
+            .get("reject")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            // Deterministic typed error used by the runtime parity suite.
+            return Err(BackendError::invalid_request("rejected"));
+        }
         let mut output = match input.get("input").and_then(Value::as_i64) {
             Some(value) => json!({ "output": value.saturating_mul(2) }),
             None => json!({ "output": input }),
