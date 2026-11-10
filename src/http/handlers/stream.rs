@@ -461,23 +461,23 @@ async fn sse_infer_entry_impl(
             model_name, resolved_version
         )));
     }
-    if let Some(mv) = state.registry.get(model_name, Some(&resolved_version)) {
-        if mv.model_type != crate::registry::types::ModelType::Ensemble {
-            use crate::application::capability_gate::{ensure_capability, RequestCapability};
-            let protocol = match frame {
-                SseFrameStyle::Openai => RequestCapability::OpenAiProtocol,
-                SseFrameStyle::Legacy | SseFrameStyle::Generate => {
-                    RequestCapability::NativeProtocol
-                }
-            };
-            let mode = if decoupled {
-                RequestCapability::Decoupled
-            } else {
-                RequestCapability::Stream
-            };
-            ensure_capability(model_name, &resolved_version, &mv.capabilities, protocol)?;
-            ensure_capability(model_name, &resolved_version, &mv.capabilities, mode)?;
-        }
+    if let Some(capabilities) = state
+        .registry
+        .get(model_name, Some(&resolved_version))
+        .and_then(|mv| mv.capabilities)
+    {
+        use crate::application::capability_gate::{ensure_capability, RequestCapability};
+        let protocol = match frame {
+            SseFrameStyle::Openai => RequestCapability::OpenAiProtocol,
+            SseFrameStyle::Legacy | SseFrameStyle::Generate => RequestCapability::NativeProtocol,
+        };
+        let mode = if decoupled {
+            RequestCapability::Decoupled
+        } else {
+            RequestCapability::Stream
+        };
+        ensure_capability(model_name, &resolved_version, &capabilities, protocol)?;
+        ensure_capability(model_name, &resolved_version, &capabilities, mode)?;
     }
     let sse = sse_infer_impl(
         state.clone(),
@@ -1640,34 +1640,34 @@ async fn handle_ws_stream(
         return;
     }
 
-    if let Some(mv) = state.registry.get(&model_name, Some(&resolved_version)) {
-        if mv.model_type != crate::registry::types::ModelType::Ensemble {
-            use crate::application::capability_gate::{ensure_capability, RequestCapability};
-            let mode = if decoupled {
-                RequestCapability::Decoupled
-            } else {
-                RequestCapability::Stream
-            };
-            let capability = ensure_capability(
+    if let Some(capabilities) = state
+        .registry
+        .get(&model_name, Some(&resolved_version))
+        .and_then(|mv| mv.capabilities)
+    {
+        use crate::application::capability_gate::{ensure_capability, RequestCapability};
+        let mode = if decoupled {
+            RequestCapability::Decoupled
+        } else {
+            RequestCapability::Stream
+        };
+        let capability = ensure_capability(
+            &model_name,
+            &resolved_version,
+            &capabilities,
+            RequestCapability::NativeProtocol,
+        )
+        .and_then(|()| ensure_capability(&model_name, &resolved_version, &capabilities, mode));
+        if let Err(e) = capability {
+            prometheus::record_stream_rejected(
                 &model_name,
                 &resolved_version,
-                &mv.capabilities,
-                RequestCapability::NativeProtocol,
-            )
-            .and_then(|()| {
-                ensure_capability(&model_name, &resolved_version, &mv.capabilities, mode)
-            });
-            if let Err(e) = capability {
-                prometheus::record_stream_rejected(
-                    &model_name,
-                    &resolved_version,
-                    "5xx",
-                    ws_start.elapsed().as_secs_f64(),
-                    "early_reject",
-                );
-                ws_early_reject(&mut socket, &e).await;
-                return;
-            }
+                "5xx",
+                ws_start.elapsed().as_secs_f64(),
+                "early_reject",
+            );
+            ws_early_reject(&mut socket, &e).await;
+            return;
         }
     }
 

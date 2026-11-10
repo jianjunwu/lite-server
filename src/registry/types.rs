@@ -116,10 +116,11 @@ pub struct ModelVersion {
     /// `config.backend` at registration.
     pub backend: crate::domain::BackendKind,
     /// Capabilities advertised by the version's workers, intersected across
-    /// every worker. Empty until the handshakes complete; ensembles have no
-    /// workers and keep the default.
+    /// every worker. `None` means no worker has declared them (ensemble, or a
+    /// version that has not handshaken yet); request gates only apply once a
+    /// handshake has recorded a set.
     #[serde(default)]
-    pub capabilities: crate::domain::CapabilitySet,
+    pub capabilities: Option<crate::domain::CapabilitySet>,
     pub model_dir: PathBuf,
     pub workers: Vec<WorkerInfo>,
     /// When the version first entered `Ready` (handshake completed). `None`

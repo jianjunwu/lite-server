@@ -156,18 +156,18 @@ pub async fn resolve_custom_route(
             model_name, resolved_version
         )));
     }
-    if mv.model_type != crate::registry::types::ModelType::Ensemble {
+    if let Some(capabilities) = mv.capabilities {
         use crate::application::capability_gate::{ensure_capability, RequestCapability};
         ensure_capability(
             model_name,
             &resolved_version,
-            &mv.capabilities,
+            &capabilities,
             RequestCapability::NativeProtocol,
         )?;
         ensure_capability(
             model_name,
             &resolved_version,
-            &mv.capabilities,
+            &capabilities,
             RequestCapability::CustomRoutes,
         )?;
     }

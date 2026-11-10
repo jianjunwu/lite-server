@@ -108,25 +108,27 @@ impl GrpcService {
             ))));
         }
 
-        if let Some(mv) = self.registry.get(model_name, Some(&resolved_version)) {
-            if mv.model_type != ModelType::Ensemble {
-                use crate::application::capability_gate::{ensure_capability, RequestCapability};
+        if let Some(capabilities) = self
+            .registry
+            .get(model_name, Some(&resolved_version))
+            .and_then(|mv| mv.capabilities)
+        {
+            use crate::application::capability_gate::{ensure_capability, RequestCapability};
+            ensure_capability(
+                model_name,
+                &resolved_version,
+                &capabilities,
+                RequestCapability::NativeProtocol,
+            )
+            .and_then(|()| {
                 ensure_capability(
                     model_name,
                     &resolved_version,
-                    &mv.capabilities,
-                    RequestCapability::NativeProtocol,
+                    &capabilities,
+                    RequestCapability::Stream,
                 )
-                .and_then(|()| {
-                    ensure_capability(
-                        model_name,
-                        &resolved_version,
-                        &mv.capabilities,
-                        RequestCapability::Stream,
-                    )
-                })
-                .map_err(|e| err(app_error_to_grpc_status(&e)))?;
-            }
+            })
+            .map_err(|e| err(app_error_to_grpc_status(&e)))?;
         }
 
         // FD-1: gateway-side JSON validation (HTTP ApiBody/B1 parity) —

@@ -214,22 +214,24 @@ async fn h2_bidi_entry_impl(
             model_name, resolved_version
         )));
     }
-    if let Some(mv) = state.registry.get(model_name, Some(&resolved_version)) {
-        if mv.model_type != crate::registry::types::ModelType::Ensemble {
-            use crate::application::capability_gate::{ensure_capability, RequestCapability};
-            ensure_capability(
-                model_name,
-                &resolved_version,
-                &mv.capabilities,
-                RequestCapability::NativeProtocol,
-            )?;
-            ensure_capability(
-                model_name,
-                &resolved_version,
-                &mv.capabilities,
-                RequestCapability::Bidi,
-            )?;
-        }
+    if let Some(capabilities) = state
+        .registry
+        .get(model_name, Some(&resolved_version))
+        .and_then(|mv| mv.capabilities)
+    {
+        use crate::application::capability_gate::{ensure_capability, RequestCapability};
+        ensure_capability(
+            model_name,
+            &resolved_version,
+            &capabilities,
+            RequestCapability::NativeProtocol,
+        )?;
+        ensure_capability(
+            model_name,
+            &resolved_version,
+            &capabilities,
+            RequestCapability::Bidi,
+        )?;
     }
 
     // 3. Read the first LPM frame (must be Open) from the body stream, with

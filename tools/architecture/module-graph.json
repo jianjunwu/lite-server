@@ -79,11 +79,23 @@
     ],
     [
       "application",
+      "proto"
+    ],
+    [
+      "application",
       "protocol"
     ],
     [
       "application",
       "registry"
+    ],
+    [
+      "application",
+      "request_context"
+    ],
+    [
+      "application",
+      "telemetry"
     ],
     [
       "application",

@@ -382,7 +382,7 @@ async fn do_infer(
             route: route.clone(),
             ensemble: mv.model_type == ModelType::Ensemble,
             config: mv.config,
-            capabilities: mv.capabilities,
+            capabilities: mv.capabilities.unwrap_or_default(),
             hints: crate::request_context::RequestHints::from_http(&headers),
             envelope: build_infer_envelope(
                 protocol,
@@ -407,10 +407,11 @@ async fn do_infer(
         },
     );
 
-    // Ensembles have no backend of their own; their steps are gated when they
-    // execute. A model backend must advertise the protocol and the unary
-    // operation, or the request would fail inside the worker.
-    if !resolved.ensemble {
+    // A backend that declared its capabilities must advertise the protocol and
+    // the unary operation, or the request would fail inside the worker. No
+    // declaration (ensemble, or a version still handshaking) is not gated
+    // here; its steps or its readiness are checked elsewhere.
+    if let Some(capabilities) = mv.capabilities {
         for required in [
             super::protocol_capability(protocol),
             crate::application::capability_gate::RequestCapability::Unary,
@@ -418,7 +419,7 @@ async fn do_infer(
             if let Err(e) = crate::application::capability_gate::ensure_capability(
                 &resolved.model,
                 &resolved.version,
-                &resolved.capabilities,
+                &capabilities,
                 required,
             ) {
                 record_reject(true, &resolved_version, &e);
@@ -486,27 +487,7 @@ async fn do_infer(
 
     let start = Instant::now();
 
-    // Build request metadata
-    let mut header_map: HashMap<String, String> = headers
-        .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
-        .collect();
-    // P-TRACE: inject the active inference span's trace context into the worker
-    // RequestMeta.headers (overwrites client traceparent → worker is a child).
-    crate::telemetry::inject(&mut header_map);
-    let client_ip = cx.client_ip.clone();
-    let timestamp_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64;
     let payload_bytes = body.bytes();
-
-    // P8-1: cross-request sequence_id affinity hint (optional, unauthenticated).
-    let sequence_id = headers
-        .get("x-sequence-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
     if !resolved.hints.is_empty() {
         tracing::debug!(hints = ?resolved.hints, "envelope hints received");
     }
@@ -518,22 +499,18 @@ async fn do_infer(
         route: resolved.route.clone(),
         protocol: crate::callback::Protocol::Http,
         request_id: resolved.request_id.clone(),
-        client_ip: client_ip.clone(),
+        client_ip: cx.client_ip.clone(),
         elapsed_us: None,
     };
     crate::callback::fire_inference_request(&state.callback_runner, &req_ctx);
 
-    let meta = pb::RequestMeta {
-        route: resolved.route.clone(),
-        headers: header_map,
-        client_ip,
-        request_id: resolved.request_id.clone(),
-        timestamp_ns,
-        payload: payload_bytes,
-        sequence_id,
-        deadline_unix_ns: deadline.unix_ns,
-        ..Default::default()
-    };
+    // Single worker-metadata builder shared by every request path.
+    let meta = crate::application::request_meta::build_request_meta(
+        &cx,
+        &resolved,
+        &exec,
+        payload_bytes,
+    );
 
     // All requests go through the unified inference queue
     let (response_tx, response_rx) = oneshot::channel();

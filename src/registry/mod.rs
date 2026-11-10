@@ -305,7 +305,7 @@ impl ModelRegistry {
             config,
             model_type,
             backend,
-            capabilities: Default::default(),
+            capabilities: None,
             model_dir,
             workers: vec![],
             loaded_at: None,
@@ -639,7 +639,7 @@ impl ModelRegistry {
     ) {
         if let Some(mut entry) = self.models.get_mut(model_name) {
             if let Some(mv) = entry.versions.get_mut(version) {
-                mv.capabilities = capabilities;
+                mv.capabilities = Some(capabilities);
             }
         }
     }

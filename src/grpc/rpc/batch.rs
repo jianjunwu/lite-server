@@ -202,25 +202,23 @@ impl GrpcService {
             ))));
         }
 
-        if let Some(mv) = &mv {
-            if mv.model_type != ModelType::Ensemble {
-                use crate::application::capability_gate::{ensure_capability, RequestCapability};
+        if let Some(capabilities) = mv.as_ref().and_then(|mv| mv.capabilities) {
+            use crate::application::capability_gate::{ensure_capability, RequestCapability};
+            ensure_capability(
+                model_name,
+                &resolved_version,
+                &capabilities,
+                RequestCapability::NativeProtocol,
+            )
+            .and_then(|()| {
                 ensure_capability(
                     model_name,
                     &resolved_version,
-                    &mv.capabilities,
-                    RequestCapability::NativeProtocol,
+                    &capabilities,
+                    RequestCapability::Batch,
                 )
-                .and_then(|()| {
-                    ensure_capability(
-                        model_name,
-                        &resolved_version,
-                        &mv.capabilities,
-                        RequestCapability::Batch,
-                    )
-                })
-                .map_err(|e| err(app_error_to_grpc_status(&e)))?;
-            }
+            })
+            .map_err(|e| err(app_error_to_grpc_status(&e)))?;
         }
 
         // Fire InferenceRequest callback — batch_infer now mirrors unary

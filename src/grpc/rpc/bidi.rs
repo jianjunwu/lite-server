@@ -178,21 +178,21 @@ impl GrpcService {
                         }
 
                         if let Some(mv) = self.registry.get(&model_name, Some(&resolved_version)) {
-                            if mv.model_type != ModelType::Ensemble {
+                            if let Some(capabilities) = mv.capabilities {
                                 use crate::application::capability_gate::{
                                     ensure_capability, RequestCapability,
                                 };
                                 ensure_capability(
                                     &model_name,
                                     &resolved_version,
-                                    &mv.capabilities,
+                                    &capabilities,
                                     RequestCapability::NativeProtocol,
                                 )
                                 .and_then(|()| {
                                     ensure_capability(
                                         &model_name,
                                         &resolved_version,
-                                        &mv.capabilities,
+                                        &capabilities,
                                         RequestCapability::Bidi,
                                     )
                                 })
