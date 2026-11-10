@@ -127,6 +127,16 @@ class ChatChoice:
     finish_reason: str | None = None
     logprobs: Any = None
 
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "index": self.index,
+            "message": self.message.to_wire(),
+            "finish_reason": self.finish_reason,
+        }
+        if self.logprobs is not None:
+            wire["logprobs"] = self.logprobs
+        return wire
+
 
 @dataclass(slots=True)
 class ChatResponse:
@@ -140,6 +150,19 @@ class ChatResponse:
     usage: ChatUsage | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "id": self.id,
+            "object": "chat.completion",
+            "created": self.created,
+            "model": self.model,
+            "choices": [choice.to_wire() for choice in self.choices],
+        }
+        if self.usage is not None:
+            wire["usage"] = self.usage.to_wire()
+        wire.update(self.extra)
+        return wire
+
 
 @dataclass(slots=True)
 class ChatDelta:
@@ -149,6 +172,16 @@ class ChatDelta:
     content: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
 
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {}
+        if self.role is not None:
+            wire["role"] = self.role
+        if self.content is not None:
+            wire["content"] = self.content
+        if self.tool_calls is not None:
+            wire["tool_calls"] = self.tool_calls
+        return wire
+
 
 @dataclass(slots=True)
 class ChatChunkChoice:
@@ -156,6 +189,16 @@ class ChatChunkChoice:
     delta: ChatDelta
     finish_reason: str | None = None
     logprobs: Any = None
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "index": self.index,
+            "delta": self.delta.to_wire(),
+            "finish_reason": self.finish_reason,
+        }
+        if self.logprobs is not None:
+            wire["logprobs"] = self.logprobs
+        return wire
 
 
 @dataclass(slots=True)
@@ -171,6 +214,18 @@ class ChatChunk:
     model: str
     choices: list[ChatChunkChoice] = field(default_factory=list)
     usage: ChatUsage | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [choice.to_wire() for choice in self.choices],
+        }
+        if self.usage is not None:
+            wire["usage"] = self.usage.to_wire()
+        return wire
 
 
 class ChatAPI:
@@ -212,8 +267,8 @@ class ChatAPI:
         raise NotImplementedError("chat_stream is not implemented by this model")
 
 
-def implements_chat(lit_api: object) -> bool:
-    """Whether ``lit_api``'s class overrides either chat method.
+def _overrides(lit_api: object, method: str) -> bool:
+    """Whether ``lit_api``'s class overrides ``method``.
 
     Mirrors ``pipeline._overrides`` without importing the pipeline: walk the
     MRO until :class:`ChatAPI` (or the root) and look for the method.
@@ -221,9 +276,14 @@ def implements_chat(lit_api: object) -> bool:
     for klass in type(lit_api).__mro__:
         if klass is ChatAPI:
             return False
-        if "chat" in klass.__dict__ or "chat_stream" in klass.__dict__:
+        if method in klass.__dict__:
             return True
     return False
+
+
+def implements_chat(lit_api: object) -> bool:
+    """Whether ``lit_api`` overrides either chat method."""
+    return _overrides(lit_api, "chat") or _overrides(lit_api, "chat_stream")
 
 
 def as_wire_messages(messages: Iterable[ChatMessage]) -> list[dict[str, Any]]:
@@ -248,9 +308,17 @@ def openai_capabilities(lit_api: object) -> dict[str, bool]:
         "logprobs": False,
         "usage_reporting": False,
     }
-    if not implements_chat(lit_api):
+    chat = _overrides(lit_api, "chat")
+    chat_stream = _overrides(lit_api, "chat_stream")
+    if not (chat or chat_stream):
         return flags
-    flags.update({"chat": True, "stream": True, "usage_reporting": True})
+    # Claim only the methods the model actually overrides. Both surfaces report
+    # token counts, so either one requires usage_reporting.
+    flags.update({
+        "chat": chat,
+        "stream": chat_stream,
+        "usage_reporting": True,
+    })
     declared = getattr(type(lit_api), "CHAT_CAPABILITIES", None) or {}
     for name in flags:
         if name in declared:

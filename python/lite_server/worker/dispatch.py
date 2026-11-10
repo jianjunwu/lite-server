@@ -12,6 +12,7 @@ from typing import Any
 
 from lite_server import _json
 from lite_server.api import LitAPI
+from lite_server.chat import ChatRequest
 from lite_server.context import Headers, RequestContext, RequestMeta
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import (
@@ -135,6 +136,27 @@ def _build_route_response(uid: str, ctx: RequestContext) -> Response:
     return Response(uid=uid, single=single)
 
 
+async def _handle_chat(
+    lit_api: LitAPI, uid: str, data: bytes, meta: RequestMeta
+) -> Response:
+    """Dispatch a typed OpenAI chat request to ``ChatAPI.chat``.
+
+    The Rust server owns validation, response framing, and usage formatting;
+    the model returns a :class:`ChatResponse`. Exceptions bubble up to the
+    shared exception mapping in :func:`_handle_request_async`.
+    """
+    request = ChatRequest.from_wire(_parse_json_payload(data))
+    ctx = RequestContext(meta=meta)
+    response = await lit_api.chat(request, ctx)
+    return Response(
+        uid=uid,
+        single=SingleResponse(
+            data=_json.dumps(response.to_wire()),
+            status=_make_status(True),
+        ),
+    )
+
+
 async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: logging.Logger):
     """Process a single request (single / batch) asynchronously."""
     uid = request.uid
@@ -150,11 +172,23 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
                 return  # streaming route already replied inline over socket
 
         elif request.HasField("single"):
+            operation = (
+                request.meta.operation
+                if request.HasField("meta") and request.meta.HasField("operation")
+                else ""
+            )
+            if operation == "chat":
+                # Typed OpenAI path: the payload is a serialized ChatRequest
+                # and the model implements ChatAPI.chat. Exceptions propagate
+                # to the shared HTTPException/Exception mapping below.
+                response = await _handle_chat(
+                    lit_api, uid, request.single.data, meta
+                )
             # Health check: explicit probe marker (N5) → skip predict
             # pipeline. An empty body alone is NOT a probe signal — real
             # empty-body requests (e.g. gRPC Infer with no data) run the
             # pipeline and get the model's actual answer/error.
-            if _is_health_probe(meta):
+            elif _is_health_probe(meta):
                 response = Response(
                     uid=uid,
                     single=SingleResponse(data=b"{}", status=_make_status(True)),

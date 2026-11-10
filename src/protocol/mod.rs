@@ -1,13 +1,14 @@
-//! 协议层 seam(D11 / 蓝图 §4.0.11)。
+//! Protocol-layer seam (D11).
 //!
-//! 唯一全协议共性 = HTTP 错误体:语义协议(`ApiProtocol`)决定错误 wire 形状,
-//! render 分派在此处。本层只依赖 std + axum + serde_json,单向依赖:核心 →
-//! protocol(protocol/ 之外禁止拼 wire JSON;SSE/WS 流中途错误帧是传输帧格式,
-//! 豁免)。
+//! The one cross-protocol concern is the HTTP error body: the semantic
+//! protocol (`ApiProtocol`) selects the wire shape and rendering is dispatched
+//! here. This layer depends only on std + axum + serde_json, with a one-way
+//! dependency from the core into `protocol`; wiring JSON outside this module is
+//! forbidden. Mid-stream SSE/WS error frames are transport-frame formats and
+//! are exempt.
 //!
-//! P2.0(批次 0,protocol-compat-plan.md):纯迁移——枚举 + render 双 arm +
-//! `CanonicalError` 边界,尚无 Kserve 产出(detect 在 P2.1)。门禁 = 字节快照 +
-//! 既有全套测试不改一行全绿。
+//! The boundary carries [`CanonicalError`] values; individual codecs produce
+//! their protocol-specific envelopes from it.
 
 pub mod detect;
 pub mod kserve;
@@ -22,42 +23,46 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use std::collections::HashMap;
 
-/// 语义协议:决定 HTTP 错误体形状。注意与 `RequestContext.protocol`
-/// (http/grpc/sse 传输协议)区分——本层是**语义协议**。
+/// Semantic protocol: selects the HTTP error body shape.
+///
+/// Distinct from `RequestContext.protocol`, which is the transport protocol
+/// (HTTP/gRPC/SSE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiProtocol {
-    /// 现状 OpenAI 风格错误体(byte-identical 基准)。
+    /// The original OpenAI-style error body (the byte-identical baseline).
     Legacy,
-    /// KServe V2 dataplane 扁平错误体 `{"error": "<message>"}`。
-    /// 由 detect::t1_prefilter / t2_kserve_envelope 产出(P2.1,批次 2)。
+    /// KServe V2 dataplane flat error body `{"error": "<message>"}`.
+    /// Produced by `detect::t1_prefilter` / `t2_kserve_envelope`.
     Kserve,
-    /// openai-compact(阶段 6,批次 5):/v1 路径的语义协议。错误体与
-    /// Legacy 同形状(复用 openai.rs renderer,无新 renderer)。
+    /// `/v1` semantic protocol. The error body shares the Legacy shape
+    /// (reusing the `openai` renderer).
     OpenaiCompact,
 }
 
-/// 与协议无关的错误值表——wire 输出的唯一来源。值由
-/// [`crate::error::AppError::into_canonical`] 按现状映射原样迁移
-/// (P2.0 零行为变化)。
+/// Protocol-neutral error values: the single source for wire output. Values
+/// are produced by [`crate::error::AppError::into_canonical`].
 #[derive(Debug)]
 pub struct CanonicalError {
     pub status: StatusCode,
-    /// OpenAI 风格 type 字段(如 `not_found_error`);Kserve 形状不使用。
+    /// OpenAI-style `type` (for example `not_found_error`); unused by KServe.
     pub error_type: String,
-    /// 机器码(如 `model_not_found`)。Option:ModelError 未提供 code 时保留
-    /// None,wire 输出 `"code": null`(现状字节,快照门禁)。
+    /// Machine code (for example `model_not_found`). `None` when a
+    /// `ModelError` supplies none; the wire then carries `"code": null`.
     pub code: Option<String>,
-    /// 客户端可见消息(已 sanitize;ModelError 例外 = 模型作者显式消息)。
+    /// Client-visible message (sanitized, except for an explicit model-author
+    /// message on `ModelError`).
     pub message: String,
     pub param: Option<String>,
-    /// 协议无关的附加字段(现状:PayloadTooLarge 的 max_size/actual_size),
-    /// 由各协议 renderer 决定是否合入。
+    /// Protocol-neutral extra fields (today only `PayloadTooLarge`'s
+    /// `max_size`/`actual_size`); each renderer decides whether to include
+    /// them.
     pub extra: Option<serde_json::Value>,
-    /// 透传响应 header(模型作者 headers / retry-after)。
+    /// Response headers forwarded verbatim (model headers / retry-after).
     pub headers: Option<HashMap<String, String>>,
-    /// ModelError:日志级别 info(模型主动拒绝,非服务器故障),消息不 sanitize。
+    /// `ModelError`: logged at info (a deliberate model rejection, not a
+    /// server failure); the message is not sanitized.
     pub from_model: bool,
-    /// 日志用内部 detail(含内部信息,绝不进 wire)。
+    /// Internal log detail (may contain internal state; never on the wire).
     pub log_detail: String,
 }
 
@@ -73,10 +78,9 @@ pub(crate) fn codec_registry() -> crate::application::ir::CodecRegistry {
     registry
 }
 
-/// 协议路由挂载 seam(D11 P2.2):create_routes 在 fallback 前一行调用。
-/// 阶段 2 为空表——no-op(G17 回归锁定)。openai-compact(批次 5)= 1 handler
-/// 模块 + 挂载表一行;挂载形状(状态类型/fold)届时按 handler 需要定
-/// (D11:将来要 gate 则条目改 `fn(&FeaturesConfig, Router)`)。
+/// Protocol route-mount seam (D11): `create_routes` calls this before the
+/// fallback. Built-in codecs declare no paths today; a protocol that adds
+/// routes must also add the transport handler that renders its frames.
 pub(crate) fn mount<S: Clone + Send + Sync + 'static>(
     router: axum::Router<S>,
     registry: &crate::application::ir::CodecRegistry,
@@ -98,11 +102,12 @@ pub(crate) fn mount<S: Clone + Send + Sync + 'static>(
     router
 }
 
-/// 按协议渲染错误响应:C7 日志 + 状态 + 协议体 + header 透传。
+/// Render an error response: log level, status, protocol body, headers.
 pub fn render(err: CanonicalError, protocol: ApiProtocol) -> Response {
-    // C7:client errors(4xx,含 429)log at info——饱和的限流器不刷 error
-    // 日志;仅服务器故障(5xx)算运营错误;model error 是模型主动拒绝,
-    // log at info。从 error.rs 的 wire 分支移入(P2.0)。
+    // C7: client errors (4xx, including 429) log at info so a saturated rate
+    // limiter does not flood error logs; only server failures (5xx) are
+    // operational errors. A model error is a deliberate rejection and logs at
+    // info.
     if err.from_model {
         tracing::info!(
             status = %err.status.as_u16(),
@@ -112,8 +117,8 @@ pub fn render(err: CanonicalError, protocol: ApiProtocol) -> Response {
             "model error"
         );
     } else {
-        // 非 ModelError 恒有 code(Option 仅模型路径可能 None),unwrap_or 仅为
-        // 类型占位。
+        // Non-ModelError values always carry a code; only the model path may
+        // produce None, so the fallback is a type placeholder.
         let code = err.code.as_deref().unwrap_or("");
         if err.status.is_server_error() {
             tracing::error!(
@@ -139,16 +144,17 @@ pub fn render(err: CanonicalError, protocol: ApiProtocol) -> Response {
     };
     let mut response = (err.status, body).into_response();
 
-    // 模型作者 header(Retry-After 等)与队列/限流 retry-after 统一经此注入
-    // (skip hop-by-hop / 库管理 header,与现状行为一致)。
+    // Model-author headers (Retry-After, ...) and queue/rate-limit
+    // retry-after are injected here, skipping hop-by-hop and library-managed
+    // headers.
     if let Some(hdrs) = err.headers {
         inject_response_headers_into(response.headers_mut(), &hdrs);
     }
     response
 }
 
-/// 必须由 HTTP 库/传输层管理的 header,用户代码不得覆盖
-/// (RFC 7230 §6.1 hop-by-hop)。自 http/handlers 迁入(P2.0:render 需要)。
+/// Headers managed by the HTTP library or transport layer; user code must not
+/// override them (RFC 7230 §6.1 hop-by-hop).
 pub(crate) const BLOCKED_RESPONSE_HEADERS: &[&str] = &[
     "content-type",
     "content-length",

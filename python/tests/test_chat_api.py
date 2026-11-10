@@ -68,6 +68,11 @@ class ChatModel(ChatAPI, LitAPI):
         return None
 
 
+class StreamingChatModel(ChatAPI, LitAPI):
+    async def chat_stream(self, request, ctx=None):
+        return None
+
+
 def test_implements_chat_only_counts_real_overrides():
     assert implements_chat(LegacyModel()) is False
     assert implements_chat(ChatModel()) is True
@@ -81,11 +86,50 @@ def test_capabilities_are_derived_not_unconditional():
 
     chat = openai_capabilities(ChatModel())
     assert chat["chat"] is True
-    assert chat["stream"] is True
+    # Only the overridden method is claimed: a unary-only model must not
+    # advertise streaming it cannot serve.
+    assert chat["stream"] is False
     assert chat["usage_reporting"] is True
     assert chat["tools"] is True
     assert chat["structured_outputs"] is False
     assert chat["completions"] is False
+
+    stream = openai_capabilities(StreamingChatModel())
+    assert stream["chat"] is False
+    assert stream["stream"] is True
+    assert stream["usage_reporting"] is True
+
+
+def test_response_and_chunk_serialize_the_openai_shape():
+    from lite_server.chat import ChatChoice, ChatResponse
+
+    response = ChatResponse(
+        id="chatcmpl-1",
+        created=7,
+        model="echo",
+        choices=[
+            ChatChoice(
+                index=0,
+                message=ChatMessage(role="assistant", content="ok"),
+                finish_reason="stop",
+            )
+        ],
+        usage=ChatUsage.of(2, 3),
+    )
+    wire = response.to_wire()
+    assert wire["object"] == "chat.completion"
+    assert wire["choices"][0]["message"] == {"role": "assistant", "content": "ok"}
+    assert wire["choices"][0]["finish_reason"] == "stop"
+    assert wire["usage"]["total_tokens"] == 5
+
+    chunk = ChatChunk(
+        id="chatcmpl-1",
+        created=7,
+        model="echo",
+        choices=[ChatChunkChoice(index=0, delta=ChatDelta(content="ok"))],
+    )
+    assert chunk.to_wire()["object"] == "chat.completion.chunk"
+    assert chunk.to_wire()["choices"][0]["delta"] == {"content": "ok"}
 
 
 def test_chat_stubs_raise():

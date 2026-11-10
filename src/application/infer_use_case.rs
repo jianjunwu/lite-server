@@ -47,6 +47,41 @@ impl InferUseCase {
         payload: Bytes,
         started_at: Instant,
     ) -> Result<pb::Response, AppError> {
+        self.execute_inner(t1, t2, t3, payload, started_at, None)
+            .await
+    }
+
+    /// Submit one typed OpenAI chat request.
+    ///
+    /// The worker receives the serialized [`ChatRequest`] under the `chat`
+    /// operation selector and answers through the same unary response frame;
+    /// scheduling, deadline, and cancellation behavior are identical to the
+    /// native path.
+    pub async fn execute_chat(
+        &self,
+        t1: &RequestContext,
+        t2: &ResolvedRequest,
+        t3: &ExecutionContext,
+        request: &crate::application::ir::ChatRequest,
+        started_at: Instant,
+    ) -> Result<pb::Response, AppError> {
+        let payload = Bytes::from(
+            serde_json::to_vec(request)
+                .map_err(|error| AppError::Internal(format!("serialize chat request: {error}")))?,
+        );
+        self.execute_inner(t1, t2, t3, payload, started_at, Some("chat"))
+            .await
+    }
+
+    async fn execute_inner(
+        &self,
+        t1: &RequestContext,
+        t2: &ResolvedRequest,
+        t3: &ExecutionContext,
+        payload: Bytes,
+        started_at: Instant,
+        operation: Option<&str>,
+    ) -> Result<pb::Response, AppError> {
         let uid = format!(
             "{}_{}-{}-{}",
             t2.model,
@@ -57,7 +92,7 @@ impl InferUseCase {
                 .unwrap_or_default()
                 .as_nanos()
         );
-        let meta = build_request_meta_resolved(t1, t2, t3, payload);
+        let meta = build_request_meta_resolved(t1, t2, t3, payload, operation);
         let (response_tx, response_rx) = oneshot::channel();
         let item = QueueItem {
             uid,

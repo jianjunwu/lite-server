@@ -1145,6 +1145,44 @@ class TestAsyncLoop:
         assert json.loads(resp.single.data) == {"result": 10}
         assert resp.single.status.code == "Ok"
 
+    def test_typed_chat_request_dispatches_to_chat_api(self):
+        from lite_server.chat import ChatAPI, ChatChoice, ChatMessage, ChatResponse, ChatUsage
+
+        class ChatModel(ChatAPI, LitAPI):
+            async def chat(self, request, ctx=None):
+                assert request.messages[0].content == "hi"
+                return ChatResponse(
+                    id="chatcmpl-1",
+                    created=1,
+                    model=request.model,
+                    choices=[ChatChoice(
+                        index=0,
+                        message=ChatMessage(role="assistant", content="ok"),
+                        finish_reason="stop",
+                    )],
+                    usage=ChatUsage.of(1, 2),
+                )
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="chat-1",
+            single=SingleRequest(data=json.dumps({
+                "model": "echo",
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode()),
+        )
+        req.meta.operation = "chat"
+        socket.inject(req.SerializeToString())
+        drive_loop(ChatModel(), socket)
+
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        body = json.loads(resp.single.data)
+        assert resp.single.status.code == "Ok"
+        assert body["object"] == "chat.completion"
+        assert body["choices"][0]["message"]["content"] == "ok"
+        assert body["usage"]["total_tokens"] == 3
+
     def test_sync_model_on_unified_loop(self):
         """Fully-sync models run on the same asyncio loop (fast path)."""
 

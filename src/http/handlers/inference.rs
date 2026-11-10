@@ -180,12 +180,13 @@ pub async fn infer_version_handler(
     .await
 }
 
-// ===== Triton Generate extension(阶段 4,批次 4,D9) =====
+// ===== Triton Generate extension (D9) =====
 
-/// D9:/generate = /infer 的 JSON 别名(unary 单响应,复用 run_infer)。
-/// 端点本身即信号,无请求级 opt-in;无 feature gate(J3:unary 即 infer
-/// 别名)。请求侧复用 ApiBody(含 TritonBinary——generate + 多 tensor
-/// 二进制组合裁定允许,透传哲学,worker 语义归 worker)。
+/// D9: `/generate` is a JSON alias of `/infer` (one unary response, reusing
+/// `run_infer`). The endpoint is its own signal; there is no request-level
+/// opt-in and no feature gate (J3: unary is the infer alias). The request side
+/// reuses `ApiBody`, including Triton binary: the server only de-frames and
+/// forwards, while worker semantics stay in the worker.
 pub async fn generate_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -228,9 +229,10 @@ pub async fn generate_version_handler(
     .await
 }
 
-/// 协议感知的 infer 入口(D11 P2.1):T1(预筛)+ T2(信封主判)→ 语义协议,
-/// 错误挂 [`ProtocolError`](crate::error::ProtocolError) 边界渲染。
-/// 阶段 2 的 `binary_data_output` 响应转换在此边界后处理。
+/// Protocol-aware infer entry point (D11): T1 pre-filter + T2 envelope
+/// resolution select the semantic protocol; errors cross the
+/// [`ProtocolError`](crate::error::ProtocolError) boundary for rendering. The
+/// `binary_data_output` response conversion runs after that boundary.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_infer(
     state: Arc<AppState>,
@@ -242,7 +244,8 @@ pub async fn run_infer(
     cx: RequestContext,
     hint: ProtocolHint,
 ) -> Result<Response, ProtocolError> {
-    // 早期错误(validate,发生在 T2 判定前)按 T1 预筛值渲染(C9)。
+    // Early errors (validation, before T2 resolution) render with the T1
+    // pre-filter value (C9).
     crate::validation::validate_identifier(&model_name).map_err(|e| ProtocolError {
         error: e,
         protocol: hint.unwrap_or_legacy(),
@@ -253,10 +256,12 @@ pub async fn run_infer(
             protocol: hint.unwrap_or_legacy(),
         })?;
     }
-    // T2 信封主判:仅 T1 缺失时计算(T1 强信号短路,二进制/Raw 路径零成本)。
+    // T2 envelope resolution runs only when T1 is absent; a strong T1 signal
+    // short-circuits, keeping binary/raw paths free.
     let protocol = crate::protocol::detect::resolve(hint.0, &body.bytes());
-    // 阶段 2(D5/D6):KServe-mode 请求带 binary_data_output flag → 响应
-    // 转换开关。默认关(非 KServe 请求零成本);双条件防御防自有 schema 撞名。
+    // D5/D6: a KServe request with the binary_data_output flag switches on
+    // response conversion. Off by default (zero cost off the KServe path); the
+    // double condition prevents a collision with a model's own schema.
     let binary_output = if protocol == crate::protocol::ApiProtocol::Kserve {
         crate::http::kserve::parse_binary_output_request(&body, &model_name, version.clone())
     } else {
@@ -298,417 +303,618 @@ async fn do_infer(
         body_kind = tracing::field::Empty,
     );
     async move {
-    // A1 (round2): pre-dispatch rejections (404/503/401/429/400) must count
-    // toward requests_total — streaming parity (S1b). Post-dispatch failures
-    // record at their own sites below; this closure covers only exits before
-    // a successful queue submit. Version label: the resolved version, or the
-    // requested one ("" when absent) if resolution itself failed.
-    let handler_start = Instant::now();
-    // A2 (leak-gap-audit-0821): reject labels stay raw only when the
-    // (model, version) pair resolved to a registry entry. A never-registered
-    // pair (unknown model / ghost version) is never unloaded, so its series
-    // are permanent — under model-name enumeration the families grow
-    // linearly forever. Unresolved rejects record under a constant label.
-    let record_reject = |registered: bool, version: &str, e: &AppError| {
-        let (m, v) = prometheus::reject_labels(registered, &model_name, version);
-        prometheus::record_request_end(
-            m,
-            v,
-            status_family(e.http_status().as_u16() as i32),
-            handler_start.elapsed().as_secs_f64(),
-        );
-    };
-    // F-03: gate unknown-model probes — when any model on the server
-    // declares policies.auth, a resolution failure must not be
-    // distinguishable from "no credentials" (see auth_gate_for_unknown_model).
-    let reject_version = version.clone().unwrap_or_default();
-    let (resolved_version, pinned) = match resolve_version(&state, &model_name, version, &headers).await {
-        Ok(v) => v,
-        Err(e) => {
-            let e = auth_gate_for_unknown_model(&state, &headers, e);
-            record_reject(false, &reject_version, &e);
+        // A1 (round2): pre-dispatch rejections (404/503/401/429/400) must count
+        // toward requests_total — streaming parity (S1b). Post-dispatch failures
+        // record at their own sites below; this closure covers only exits before
+        // a successful queue submit. Version label: the resolved version, or the
+        // requested one ("" when absent) if resolution itself failed.
+        let handler_start = Instant::now();
+        // A2 (leak-gap-audit-0821): reject labels stay raw only when the
+        // (model, version) pair resolved to a registry entry. A never-registered
+        // pair (unknown model / ghost version) is never unloaded, so its series
+        // are permanent — under model-name enumeration the families grow
+        // linearly forever. Unresolved rejects record under a constant label.
+        let record_reject = |registered: bool, version: &str, e: &AppError| {
+            let (m, v) = prometheus::reject_labels(registered, &model_name, version);
+            prometheus::record_request_end(
+                m,
+                v,
+                status_family(e.http_status().as_u16() as i32),
+                handler_start.elapsed().as_secs_f64(),
+            );
+        };
+        // F-03: gate unknown-model probes — when any model on the server
+        // declares policies.auth, a resolution failure must not be
+        // distinguishable from "no credentials" (see auth_gate_for_unknown_model).
+        let reject_version = version.clone().unwrap_or_default();
+        let (resolved_version, pinned) =
+            match resolve_version(&state, &model_name, version, &headers).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let e = auth_gate_for_unknown_model(&state, &headers, e);
+                    record_reject(false, &reject_version, &e);
+                    return Err(e);
+                }
+            };
+        // P5-2: record the honored pin on the inference span (Span::current() is
+        // this span — the block is instrumented; same pattern as the body fields
+        // below). resolve_version itself is side-effect-free.
+        if let Some(p) = &pinned {
+            tracing::Span::current().record("pinned_version", p.as_str());
+        }
+        // P-DEADLINE (§4.0.10): resolved once — shared by the ensemble cascade and
+        // the unary worker wait. Client `x-lite-timeout` else server.timeout.
+        let deadline = crate::deadline::resolve_from_http(&headers, state.config.server.timeout);
+
+        // D11: record body size with content-type label (before any processing).
+        prometheus::record_request_body_bytes(body.kind(), &route, body.bytes().len());
+        // D11: enrich inference span with body metadata.
+        tracing::Span::current().record("body_bytes", body.bytes().len() as i64);
+        tracing::Span::current().record("body_kind", body.kind());
+
+        // F-03: policy checks BEFORE the readiness check — an unauthenticated
+        // probe must get 401 whether the model is missing, not ready, or fine
+        // (auth first, then rate limit).
+        let Some(mv) = state.registry.get(&model_name, Some(&resolved_version)) else {
+            let e = auth_gate_for_unknown_model(
+                &state,
+                &headers,
+                AppError::ModelNotFound(format!("{} version {}", model_name, resolved_version)),
+            );
+            record_reject(false, &resolved_version, &e);
+            return Err(e);
+        };
+        if let Err(e) = enforce_auth(mv.policies.auth.as_ref(), &headers) {
+            record_reject(true, &resolved_version, &e);
             return Err(e);
         }
-    };
-    // P5-2: record the honored pin on the inference span (Span::current() is
-    // this span — the block is instrumented; same pattern as the body fields
-    // below). resolve_version itself is side-effect-free.
-    if let Some(p) = &pinned {
-        tracing::Span::current().record("pinned_version", p.as_str());
-    }
-    // P-DEADLINE (§4.0.10): resolved once — shared by the ensemble cascade and
-    // the unary worker wait. Client `x-lite-timeout` else server.timeout.
-    let deadline = crate::deadline::resolve_from_http(&headers, state.config.server.timeout);
-
-    // D11: record body size with content-type label (before any processing).
-    prometheus::record_request_body_bytes(body.kind(), &route, body.bytes().len());
-    // D11: enrich inference span with body metadata.
-    tracing::Span::current().record("body_bytes", body.bytes().len() as i64);
-    tracing::Span::current().record("body_kind", body.kind());
-
-    // F-03: policy checks BEFORE the readiness check — an unauthenticated
-    // probe must get 401 whether the model is missing, not ready, or fine
-    // (auth first, then rate limit).
-    let Some(mv) = state.registry.get(&model_name, Some(&resolved_version)) else {
-        let e = auth_gate_for_unknown_model(
+        if let Err(e) = enforce_rate_limit(
             &state,
-            &headers,
-            AppError::ModelNotFound(format!("{} version {}", model_name, resolved_version)),
+            mv.policies.rate_limit.as_ref(),
+            &model_name,
+            &cx.client_ip,
+        )
+        .await
+        {
+            record_reject(true, &resolved_version, &e);
+            return Err(e);
+        }
+
+        // Check ready
+        if !state
+            .registry
+            .is_ready(&model_name, Some(&resolved_version))
+        {
+            let e = AppError::ModelNotReady(format!(
+                "{} version {} is not ready",
+                model_name, resolved_version
+            ));
+            record_reject(true, &resolved_version, &e);
+            return Err(e);
+        }
+
+        // T2: resolve once, after model/version resolution and the auth and
+        // rate-limit decisions. Everything downstream reads this value; no stage
+        // patches it.
+        let resolved = crate::application::resolved_request::ResolvedRequest::resolve(
+            crate::application::resolved_request::ResolvedRequestParts {
+                request_id: request_id.clone(),
+                client_ip: cx.client_ip.clone(),
+                protocol: client_protocol(protocol),
+                model: model_name.clone(),
+                version: resolved_version.clone(),
+                route: route.clone(),
+                ensemble: mv.model_type == ModelType::Ensemble,
+                config: mv.config,
+                capabilities: mv.capabilities.unwrap_or_default(),
+                hints: crate::request_context::RequestHints::from_http(&headers),
+                envelope: build_infer_envelope(
+                    &state.protocols,
+                    protocol,
+                    &body,
+                    &headers,
+                    &route,
+                    &model_name,
+                    &resolved_version,
+                ),
+            },
         );
-        record_reject(false, &resolved_version, &e);
-        return Err(e);
-    };
-    if let Err(e) = enforce_auth(mv.policies.auth.as_ref(), &headers) {
-        record_reject(true, &resolved_version, &e);
-        return Err(e);
-    }
-    if let Err(e) = enforce_rate_limit(&state, mv.policies.rate_limit.as_ref(), &model_name, &cx.client_ip).await {
-        record_reject(true, &resolved_version, &e);
-        return Err(e);
-    }
 
-    // Check ready
-    if !state.registry.is_ready(&model_name, Some(&resolved_version)) {
-        let e = AppError::ModelNotReady(format!(
-            "{} version {} is not ready",
-            model_name, resolved_version
-        ));
-        record_reject(true, &resolved_version, &e);
-        return Err(e);
-    }
+        // T3: this dispatch attempt. The cancellation token is the only shared
+        // mutable handle; everything else is captured at attempt start.
+        let exec = crate::application::execution_context::ExecutionContext::new(
+            crate::application::execution_context::ExecutionContextParts {
+                deadline_unix_ns: deadline.unix_ns,
+                deadline_client_specified: deadline.client_specified,
+                attempt: 0,
+                worker_id: None,
+                stream_id: None,
+            },
+        );
 
-    // T2: resolve once, after model/version resolution and the auth and
-    // rate-limit decisions. Everything downstream reads this value; no stage
-    // patches it.
-    let resolved = crate::application::resolved_request::ResolvedRequest::resolve(
-        crate::application::resolved_request::ResolvedRequestParts {
-            request_id: request_id.clone(),
-            client_ip: cx.client_ip.clone(),
-            protocol: client_protocol(protocol),
-            model: model_name.clone(),
-            version: resolved_version.clone(),
-            route: route.clone(),
-            ensemble: mv.model_type == ModelType::Ensemble,
-            config: mv.config,
-            capabilities: mv.capabilities.unwrap_or_default(),
-            hints: crate::request_context::RequestHints::from_http(&headers),
-            envelope: build_infer_envelope(
-                &state.protocols,
-                protocol,
-                &body,
-                &headers,
-                &route,
+        // First-class OpenAI chat: the backend advertised `openai.chat` and the
+        // request decoded into the typed chat IR. Everything else — including
+        // legacy /v1 models — keeps the thin-forward path. Streaming chat is
+        // handled by the SSE use case once its typed frames land.
+        let chat_request = match &resolved.envelope.payload {
+            crate::application::ir::EnvelopePayload::OpenAiChat(request)
+                if resolved.capabilities.openai.chat && !request.stream =>
+            {
+                Some(request.clone())
+            }
+            _ => None,
+        };
+
+        // A backend that declared its capabilities must advertise the protocol and
+        // the unary operation, or the request would fail inside the worker. No
+        // declaration (ensemble, or a version still handshaking) is not gated
+        // here; its steps or its readiness are checked elsewhere.
+        if let Some(capabilities) = mv.capabilities {
+            let mut required = vec![
+                super::protocol_capability(protocol),
+                crate::application::capability_gate::RequestCapability::Unary,
+            ];
+            if chat_request.is_some() {
+                required.push(crate::application::capability_gate::RequestCapability::OpenAiChat);
+            }
+            for required in required {
+                if let Err(e) = crate::application::capability_gate::ensure_capability(
+                    &resolved.model,
+                    &resolved.version,
+                    &capabilities,
+                    required,
+                ) {
+                    record_reject(true, &resolved_version, &e);
+                    return Err(e);
+                }
+            }
+        }
+
+        // Handle ensemble
+        if resolved.ensemble {
+            let ensemble_input = match ensemble_input_from_body(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    record_reject(true, &resolved_version, &e);
+                    return Err(e);
+                }
+            };
+            // D37 (batch 0): signature converged — execution-face opts; later
+            // batches add fields (dag_selector) without touching call sites.
+            // E8-1 (D38): the dag selector rides the HTTP request header.
+            let dag_selector = match crate::ensemble::dag_selector_from_http(&headers) {
+                Ok(v) => v,
+                Err(e) => {
+                    record_reject(true, &resolved_version, &e);
+                    return Err(e);
+                }
+            };
+            let opts = crate::ensemble::EnsembleExecOpts {
+                client_ip: cx.client_ip.clone(),
+                deadline_unix_ns: deadline.unix_ns,
+                deadline_client_specified: deadline.client_specified,
+                decoupled: false,
+                dag_selector,
+                // D42 (R23) / D43 (R24): forwarding context — the HTTP request
+                // headers and the body exactly as received.
+                request_headers: crate::ensemble::header_pool_from_http(&headers),
+                request_body: Some(body.bytes()),
+                request_content_type: body.content_type(),
+            };
+            let result = match crate::ensemble::execute_ensemble(
+                state.inference_deps(),
                 &model_name,
                 &resolved_version,
-            ),
-        },
-    );
-
-    // T3: this dispatch attempt. The cancellation token is the only shared
-    // mutable handle; everything else is captured at attempt start.
-    let exec = crate::application::execution_context::ExecutionContext::new(
-        crate::application::execution_context::ExecutionContextParts {
-            deadline_unix_ns: deadline.unix_ns,
-            deadline_client_specified: deadline.client_specified,
-            attempt: 0,
-            worker_id: None,
-            stream_id: None,
-        },
-    );
-
-    // A backend that declared its capabilities must advertise the protocol and
-    // the unary operation, or the request would fail inside the worker. No
-    // declaration (ensemble, or a version still handshaking) is not gated
-    // here; its steps or its readiness are checked elsewhere.
-    if let Some(capabilities) = mv.capabilities {
-        for required in [
-            super::protocol_capability(protocol),
-            crate::application::capability_gate::RequestCapability::Unary,
-        ] {
-            if let Err(e) = crate::application::capability_gate::ensure_capability(
-                &resolved.model,
-                &resolved.version,
-                &capabilities,
-                required,
-            ) {
-                record_reject(true, &resolved_version, &e);
-                return Err(e);
-            }
+                ensemble_input,
+                &request_id,
+                opts,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    record_reject(true, &resolved_version, &e);
+                    return Err(e);
+                }
+            };
+            // B3 (E6) egress: Json → historical Json(response).into_response();
+            // Binary → body bytes + content-type header (mirror unary passthrough,
+            // inference.rs:266-283).
+            return ensemble_outcome_response(
+                &model_name,
+                &resolved_version,
+                handler_start,
+                result,
+            );
         }
-    }
 
-    // Handle ensemble
-    if resolved.ensemble {
-        let ensemble_input = match ensemble_input_from_body(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                record_reject(true, &resolved_version, &e);
-                return Err(e);
-            }
-        };
-        // D37 (batch 0): signature converged — execution-face opts; later
-        // batches add fields (dag_selector) without touching call sites.
-        // E8-1 (D38): the dag selector rides the HTTP request header.
-        let dag_selector = match crate::ensemble::dag_selector_from_http(&headers) {
-            Ok(v) => v,
-            Err(e) => {
-                record_reject(true, &resolved_version, &e);
-                return Err(e);
-            }
-        };
-        let opts = crate::ensemble::EnsembleExecOpts {
+        // Pick worker info (needed for both paths)
+        let num_workers = mv.workers.len();
+        if num_workers == 0 {
+            let e = AppError::WorkerCrashed(format!("{} has no workers", model_name));
+            record_reject(true, &resolved_version, &e);
+            return Err(e);
+        }
+
+        let start = Instant::now();
+        let payload_bytes = body.bytes();
+        if !resolved.hints.is_empty() {
+            tracing::debug!(hints = ?resolved.hints, "envelope hints received");
+        }
+
+        // Fire InferenceRequest callback (before the payload is moved).
+        let req_ctx = crate::callback::InferenceContext {
+            model_name: resolved.model.clone(),
+            version: resolved.version.clone(),
+            route: resolved.route.clone(),
+            protocol: crate::callback::Protocol::Http,
+            request_id: resolved.request_id.clone(),
             client_ip: cx.client_ip.clone(),
-            deadline_unix_ns: deadline.unix_ns,
-            deadline_client_specified: deadline.client_specified,
-            decoupled: false,
-            dag_selector,
-            // D42 (R23) / D43 (R24): forwarding context — the HTTP request
-            // headers and the body exactly as received.
-            request_headers: crate::ensemble::header_pool_from_http(&headers),
-            request_body: Some(body.bytes()),
-            request_content_type: body.content_type(),
+            elapsed_us: None,
         };
-        let result = match crate::ensemble::execute_ensemble(
-            state.inference_deps(), &model_name, &resolved_version, ensemble_input, &request_id, opts,
-        ).await {
-            Ok(v) => v,
-            Err(e) => {
-                record_reject(true, &resolved_version, &e);
-                return Err(e);
-            }
-        };
-        // B3 (E6) egress: Json → historical Json(response).into_response();
-        // Binary → body bytes + content-type header (mirror unary passthrough,
-        // inference.rs:266-283).
-        return ensemble_outcome_response(&model_name, &resolved_version, handler_start, result);
-    }
+        crate::callback::fire_inference_request(&state.callback_runner, &req_ctx);
 
-    // Pick worker info (needed for both paths)
-    let num_workers = mv.workers.len();
-    if num_workers == 0 {
-        let e = AppError::WorkerCrashed(format!("{} has no workers", model_name));
-        record_reject(true, &resolved_version, &e);
-        return Err(e);
-    }
+        if let Some(chat_request) = chat_request {
+            return run_chat_dispatch(&state, &resolved, &exec, &cx, chat_request, &req_ctx, start)
+                .await;
+        }
 
-    let start = Instant::now();
-    let payload_bytes = body.bytes();
-    if !resolved.hints.is_empty() {
-        tracing::debug!(hints = ?resolved.hints, "envelope hints received");
-    }
+        // H8a: queue submission and the deadline/cancellation wait live in the
+        // use case; the handler only translates transport and renders the reply.
+        let response =
+            crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
+                .execute(&cx, &resolved, &exec, payload_bytes, start)
+                .await?;
 
-    // Fire InferenceRequest callback (before the payload is moved).
-    let req_ctx = crate::callback::InferenceContext {
-        model_name: resolved.model.clone(),
-        version: resolved.version.clone(),
-        route: resolved.route.clone(),
-        protocol: crate::callback::Protocol::Http,
-        request_id: resolved.request_id.clone(),
-        client_ip: cx.client_ip.clone(),
-        elapsed_us: None,
-    };
-    crate::callback::fire_inference_request(&state.callback_runner, &req_ctx);
+        let duration = start.elapsed().as_secs_f64();
 
-    // H8a: queue submission and the deadline/cancellation wait live in the
-    // use case; the handler only translates transport and renders the reply.
-    let response = crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
-        .execute(&cx, &resolved, &exec, payload_bytes, start)
-        .await?;
-
-    let duration = start.elapsed().as_secs_f64();
-
-
-    // Parse protobuf response
-    match response.payload {
-        Some(pb::response::Payload::Single(single)) => {
-            let code = single.status.as_ref().map(|s| s.code.as_str()).unwrap_or("Ok");
-            match code {
-                "Ok" => {
-                    prometheus::record_request_end(&model_name, &resolved_version, status_family(single.status_code), duration);
-                    // Fire InferenceResponse callback
-                    crate::callback::fire_inference_response(&state.callback_runner, &req_ctx, start);
-                    // P1 (unary binary passthrough): a non-JSON media_type
-                    // declares the payload opaque bytes — forward `data`
-                    // verbatim (no parse, no re-encode). The JSON path
-                    // (media_type empty or application/json) keeps the
-                    // parse/re-encode, byte-identical to before.
-                    //
-                    // P3: the response is rendered through the native codec
-                    // and the HTTP adapter, so the handler only translates
-                    // the worker frame into the neutral IR + T4 facts.
-                    let passthrough = !single.media_type.is_empty()
-                        && !single.media_type.starts_with("application/json");
-                    let (payload, media_type) = if passthrough {
-                        (
-                            crate::application::ir::OutputBody::Bytes {
-                                bytes: single.data.clone(),
-                                content_type: Some(single.media_type.clone()),
-                            },
-                            None,
-                        )
-                    } else if single.data.is_empty() {
-                        (
-                            crate::application::ir::OutputBody::Json(
-                                serde_json::Value::Object(Default::default()),
-                            ),
-                            Some("application/json; charset=utf-8".to_string()),
-                        )
-                    } else {
-                        // F-02: the JSON path (declared application/json, or
-                        // legacy empty media_type) must carry VALID JSON —
-                        // parse strictly and re-encode (byte-identical guard:
-                        // sorted-key re-encode is pinned). A corrupt payload
-                        // is an upstream failure (502), never a fabricated
-                        // `{}` (was: unwrap_or(json!({}))).
-                        match serde_json::from_slice::<serde_json::Value>(&single.data) {
-                            Ok(data) => (
-                                crate::application::ir::OutputBody::Json(data),
+        // Parse protobuf response
+        match response.payload {
+            Some(pb::response::Payload::Single(single)) => {
+                let code = single
+                    .status
+                    .as_ref()
+                    .map(|s| s.code.as_str())
+                    .unwrap_or("Ok");
+                match code {
+                    "Ok" => {
+                        prometheus::record_request_end(
+                            &model_name,
+                            &resolved_version,
+                            status_family(single.status_code),
+                            duration,
+                        );
+                        // Fire InferenceResponse callback
+                        crate::callback::fire_inference_response(
+                            &state.callback_runner,
+                            &req_ctx,
+                            start,
+                        );
+                        // P1 (unary binary passthrough): a non-JSON media_type
+                        // declares the payload opaque bytes — forward `data`
+                        // verbatim (no parse, no re-encode). The JSON path
+                        // (media_type empty or application/json) keeps the
+                        // parse/re-encode, byte-identical to before.
+                        //
+                        // P3: the response is rendered through the native codec
+                        // and the HTTP adapter, so the handler only translates
+                        // the worker frame into the neutral IR + T4 facts.
+                        let passthrough = !single.media_type.is_empty()
+                            && !single.media_type.starts_with("application/json");
+                        let (payload, media_type) = if passthrough {
+                            (
+                                crate::application::ir::OutputBody::Bytes {
+                                    bytes: single.data.clone(),
+                                    content_type: Some(single.media_type.clone()),
+                                },
+                                None,
+                            )
+                        } else if single.data.is_empty() {
+                            (
+                                crate::application::ir::OutputBody::Json(
+                                    serde_json::Value::Object(Default::default()),
+                                ),
                                 Some("application/json; charset=utf-8".to_string()),
-                            ),
-                            Err(e) => {
-                                tracing::error!(
-                                    model = %model_name,
-                                    version = %resolved_version,
-                                    error = %e,
-                                    first_bytes = ?&single.data[..single.data.len().min(32)],
-                                    "worker returned invalid JSON on the JSON path"
-                                );
-                                return Err(AppError::BadGateway(format!(
+                            )
+                        } else {
+                            // F-02: the JSON path (declared application/json, or
+                            // legacy empty media_type) must carry VALID JSON —
+                            // parse strictly and re-encode (byte-identical guard:
+                            // sorted-key re-encode is pinned). A corrupt payload
+                            // is an upstream failure (502), never a fabricated
+                            // `{}` (was: unwrap_or(json!({}))).
+                            match serde_json::from_slice::<serde_json::Value>(&single.data) {
+                                Ok(data) => (
+                                    crate::application::ir::OutputBody::Json(data),
+                                    Some("application/json; charset=utf-8".to_string()),
+                                ),
+                                Err(e) => {
+                                    tracing::error!(
+                                        model = %model_name,
+                                        version = %resolved_version,
+                                        error = %e,
+                                        first_bytes = ?&single.data[..single.data.len().min(32)],
+                                        "worker returned invalid JSON on the JSON path"
+                                    );
+                                    return Err(AppError::BadGateway(format!(
                                     "{model_name} version {resolved_version} returned invalid JSON"
                                 )));
+                                }
+                            }
+                        };
+                        let status = if single.status_code > 0 {
+                            u16::try_from(single.status_code)
+                                .ok()
+                                .filter(|status| axum::http::StatusCode::from_u16(*status).is_ok())
+                                .unwrap_or(200)
+                        } else {
+                            200
+                        };
+                        let output = crate::application::ir::InferOutput {
+                            meta: resolved.envelope.meta.clone(),
+                            status,
+                            headers: crate::application::ir::ProtocolHeaders::new(
+                                single
+                                    .headers
+                                    .iter()
+                                    .map(|(name, value)| (name.clone(), value.clone())),
+                            ),
+                            media_type,
+                            payload: crate::application::ir::OutputPayload::Native(payload),
+                        };
+                        let encoded = match state
+                            .protocols
+                            .get(crate::application::ir::ClientProtocol::Native)
+                        {
+                            Some(codec) => codec.encode(output),
+                            None => crate::protocol::native::NATIVE_CODEC.encode(output),
+                        };
+                        Ok(crate::http::protocol_adapter::render_protocol_response(
+                            encoded,
+                        ))
+                    }
+                    "Error" => Err(worker_error(
+                        single,
+                        &model_name,
+                        &resolved_version,
+                        duration,
+                    )),
+                    _ => {
+                        prometheus::record_request_end(
+                            &model_name,
+                            &resolved_version,
+                            status_family(single.status_code),
+                            duration,
+                        );
+                        let data = if single.data.is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_slice(&single.data).unwrap_or(json!({}))
+                        };
+                        let json_body = serde_json::to_string(&data).unwrap_or_default();
+                        let content_type = if single.media_type.is_empty() {
+                            "application/json; charset=utf-8"
+                        } else {
+                            &single.media_type
+                        };
+                        let mut builder = Response::builder().header("content-type", content_type);
+                        if single.status_code > 0 {
+                            use axum::http::StatusCode;
+                            if let Ok(sc) = StatusCode::from_u16(single.status_code as u16) {
+                                builder = builder.status(sc);
                             }
                         }
-                    };
-                    let status = if single.status_code > 0 {
-                        u16::try_from(single.status_code)
-                            .ok()
-                            .filter(|status| {
-                                axum::http::StatusCode::from_u16(*status).is_ok()
-                            })
-                            .unwrap_or(200)
-                    } else {
-                        200
-                    };
-                    let output = crate::application::ir::InferOutput {
-                        meta: resolved.envelope.meta.clone(),
-                        status,
-                        headers: crate::application::ir::ProtocolHeaders::new(
-                            single
-                                .headers
-                                .iter()
-                                .map(|(name, value)| (name.clone(), value.clone())),
-                        ),
-                        media_type,
-                        payload: crate::application::ir::OutputPayload::Native(payload),
-                    };
-                    let encoded = match state
-                        .protocols
-                        .get(crate::application::ir::ClientProtocol::Native)
-                    {
-                        Some(codec) => codec.encode(output),
-                        None => crate::protocol::native::NATIVE_CODEC.encode(output),
-                    };
-                    Ok(crate::http::protocol_adapter::render_protocol_response(
-                        encoded,
-                    ))
-                }
-                "Error" => {
-                    // Only the error arm needs the parsed JSON value (to
-                    // extract the structured error body); the Ok arm forwards
-                    // `data` verbatim when media_type declares opaque bytes.
-                    let data = if single.data.is_empty() {
-                        json!({})
-                    } else {
-                        serde_json::from_slice(&single.data).unwrap_or(json!({}))
-                    };
-                    let msg = single.status.as_ref().and_then(|s| {
-                        if s.message.is_empty() { None } else { Some(s.message.clone()) }
-                    }).unwrap_or_else(|| "unknown worker error".to_string());
-
-                    // If Status.message parses as a u16 HTTP status code, the
-                    // worker is signalling a model-level HTTPException with a
-                    // structured error body in `data`. Return it to the client
-                    // without sanitization.
-                    if let Ok(http_status) = msg.parse::<u16>() {
-                        let err_obj = data.get("error");
-                        let error_type = err_obj
-                            .and_then(|e| e.get("type"))
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("model_error")
-                            .to_string();
-                        let error_message = err_obj
-                            .and_then(|e| e.get("message"))
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("model error")
-                            .to_string();
-                        let error_code = err_obj
-                            .and_then(|e| e.get("code"))
-                            .and_then(|c| c.as_str())
-                            .map(|s| s.to_string());
-                        let error_param = err_obj
-                            .and_then(|e| e.get("param"))
-                            .and_then(|p| p.as_str())
-                            .map(|s| s.to_string());
-                        let status_family = match http_status / 100 {
-                            4 => "4xx",
-                            _ => "5xx",
-                        };
-                        prometheus::record_request_end(&model_name, &resolved_version, status_family, duration);
-                        return Err(AppError::ModelError(Box::new(
-                            crate::error::ModelErrorData {
-                                status_code: http_status,
-                                error_type,
-                                detail: error_message,
-                                code: error_code,
-                                param: error_param,
-                                headers: if single.headers.is_empty() {
-                                    None
-                                } else {
-                                    Some(single.headers.clone())
-                                },
-                            },
-                        )));
+                        let builder = inject_response_headers(builder, &single.headers);
+                        builder
+                            .body(axum::body::Body::from(json_body))
+                            .map_err(|e| AppError::Internal(format!("build response: {}", e)))
                     }
-
-                    // Not a numeric status code — internal worker error, sanitize.
-                    error!(worker_error = %msg, duration_ms = %(duration * 1000.0) as u64, "Worker returned error");
-                    prometheus::record_request_end(&model_name, &resolved_version, "5xx", duration);
-                    Err(AppError::WorkerCrashed(msg))
-                }
-                _ => {
-                    prometheus::record_request_end(&model_name, &resolved_version, status_family(single.status_code), duration);
-                    let data = if single.data.is_empty() {
-                        json!({})
-                    } else {
-                        serde_json::from_slice(&single.data).unwrap_or(json!({}))
-                    };
-                    let json_body = serde_json::to_string(&data).unwrap_or_default();
-                    let content_type = if single.media_type.is_empty() {
-                        "application/json; charset=utf-8"
-                    } else {
-                        &single.media_type
-                    };
-                    let mut builder = Response::builder()
-                        .header("content-type", content_type);
-                    if single.status_code > 0 {
-                        use axum::http::StatusCode;
-                        if let Ok(sc) = StatusCode::from_u16(single.status_code as u16) {
-                            builder = builder.status(sc);
-                        }
-                    }
-                    let builder = inject_response_headers(builder, &single.headers);
-                    builder
-                        .body(axum::body::Body::from(json_body))
-                        .map_err(|e| AppError::Internal(format!("build response: {}", e)))
                 }
             }
-        }
-        _ => {
-            prometheus::record_request_end(&model_name, &resolved_version, "5xx", duration);
-            Err(AppError::WorkerCrashed("unexpected response type".to_string()))
+            _ => {
+                prometheus::record_request_end(&model_name, &resolved_version, "5xx", duration);
+                Err(AppError::WorkerCrashed(
+                    "unexpected response type".to_string(),
+                ))
+            }
         }
     }
-    }.instrument(span).await
+    .instrument(span)
+    .await
+}
+
+/// Execute the typed OpenAI chat path and render through the OpenAI codec.
+///
+/// The server owns the response envelope: a backend response without usage is
+/// rejected (`openai.chat` implies `usage_reporting`), missing `id`/`created`
+/// are filled, and `model` is pinned to the resolved routing name so the wire
+/// cannot advertise a model the client did not address.
+#[allow(clippy::too_many_arguments)]
+async fn run_chat_dispatch(
+    state: &Arc<AppState>,
+    resolved: &crate::application::resolved_request::ResolvedRequest,
+    exec: &crate::application::execution_context::ExecutionContext,
+    cx: &RequestContext,
+    chat_request: crate::application::ir::ChatRequest,
+    req_ctx: &crate::callback::InferenceContext,
+    started_at: Instant,
+) -> Result<Response, AppError> {
+    let response = crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
+        .execute_chat(cx, resolved, exec, &chat_request, started_at)
+        .await?;
+    let duration = started_at.elapsed().as_secs_f64();
+
+    let Some(pb::response::Payload::Single(single)) = response.payload else {
+        prometheus::record_request_end(&resolved.model, &resolved.version, "5xx", duration);
+        return Err(AppError::WorkerCrashed(
+            "unexpected response type for chat request".to_string(),
+        ));
+    };
+    let code = single
+        .status
+        .as_ref()
+        .map(|status| status.code.as_str())
+        .unwrap_or("Ok");
+    if code != "Ok" {
+        return Err(worker_error(
+            single,
+            &resolved.model,
+            &resolved.version,
+            duration,
+        ));
+    }
+
+    let mut chat: crate::application::ir::ChatResponse = serde_json::from_slice(&single.data)
+        .map_err(|error| {
+            tracing::error!(
+                model = %resolved.model,
+                version = %resolved.version,
+                error = %error,
+                first_bytes = ?&single.data[..single.data.len().min(32)],
+                "worker returned an invalid chat response"
+            );
+            prometheus::record_request_end(&resolved.model, &resolved.version, "5xx", duration);
+            AppError::BadGateway(format!(
+                "{} version {} returned an invalid chat response",
+                resolved.model, resolved.version
+            ))
+        })?;
+    if chat.usage.is_none() {
+        tracing::error!(
+            model = %resolved.model,
+            version = %resolved.version,
+            "chat backend returned no usage; openai.chat requires usage_reporting"
+        );
+        prometheus::record_request_end(&resolved.model, &resolved.version, "5xx", duration);
+        return Err(AppError::BadGateway(format!(
+            "{} version {} did not report chat usage",
+            resolved.model, resolved.version
+        )));
+    }
+    if chat.id.is_empty() {
+        chat.id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
+    }
+    if chat.created == 0 {
+        chat.created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+    }
+    chat.model = resolved.model.clone();
+
+    let status = if single.status_code > 0 {
+        u16::try_from(single.status_code)
+            .ok()
+            .filter(|status| axum::http::StatusCode::from_u16(*status).is_ok())
+            .unwrap_or(200)
+    } else {
+        200
+    };
+    prometheus::record_request_end(
+        &resolved.model,
+        &resolved.version,
+        status_family(status as i32),
+        duration,
+    );
+    crate::callback::fire_inference_response(&state.callback_runner, req_ctx, started_at);
+
+    let output = crate::application::ir::InferOutput {
+        meta: resolved.envelope.meta.clone(),
+        status,
+        headers: crate::application::ir::ProtocolHeaders::new(
+            single
+                .headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        ),
+        media_type: Some("application/json".to_string()),
+        payload: crate::application::ir::OutputPayload::OpenAiChat(chat),
+    };
+    let encoded = match state
+        .protocols
+        .get(crate::application::ir::ClientProtocol::OpenAi)
+    {
+        Some(codec) => codec.encode(output),
+        None => crate::protocol::openai_codec::OpenAiCodec.encode(output),
+    };
+    Ok(crate::http::protocol_adapter::render_protocol_response(
+        encoded,
+    ))
+}
+
+/// Translate one error-shaped `SingleResponse` from a worker into the shared
+/// application error type. A numeric `Status.message` is a model-level
+/// `HTTPException` carrying a structured body; anything else is sanitized as a
+/// worker failure.
+fn worker_error(
+    single: pb::SingleResponse,
+    model_name: &str,
+    resolved_version: &str,
+    duration: f64,
+) -> AppError {
+    let data = if single.data.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&single.data).unwrap_or(json!({}))
+    };
+    let msg = single
+        .status
+        .as_ref()
+        .and_then(|status| {
+            if status.message.is_empty() {
+                None
+            } else {
+                Some(status.message.clone())
+            }
+        })
+        .unwrap_or_else(|| "unknown worker error".to_string());
+
+    if let Ok(http_status) = msg.parse::<u16>() {
+        let err_obj = data.get("error");
+        let error_type = err_obj
+            .and_then(|error| error.get("type"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("model_error")
+            .to_string();
+        let error_message = err_obj
+            .and_then(|error| error.get("message"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("model error")
+            .to_string();
+        let error_code = err_obj
+            .and_then(|error| error.get("code"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+        let error_param = err_obj
+            .and_then(|error| error.get("param"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+        let family = match http_status / 100 {
+            4 => "4xx",
+            _ => "5xx",
+        };
+        prometheus::record_request_end(model_name, resolved_version, family, duration);
+        return AppError::ModelError(Box::new(crate::error::ModelErrorData {
+            status_code: http_status,
+            error_type,
+            detail: error_message,
+            code: error_code,
+            param: error_param,
+            headers: if single.headers.is_empty() {
+                None
+            } else {
+                Some(single.headers.clone())
+            },
+        }));
+    }
+
+    error!(
+        worker_error = %msg,
+        duration_ms = %(duration * 1000.0) as u64,
+        "Worker returned error"
+    );
+    prometheus::record_request_end(model_name, resolved_version, "5xx", duration);
+    AppError::WorkerCrashed(msg)
 }
 
 /// D44 (2026-10-15): attach the OUTPUT step's worker response metadata to the
@@ -834,8 +1040,8 @@ pub(super) async fn resolve_version(
         .get("x-lite-version")
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty());
-    // P5-2 (蓝图 §4.4, D16): 开关关 → pin 完全不参与解析（debug 日志，
-    // 连非法值也不校验），与 gRPC canary_pin 行为一致。
+    // P5-2 (D16): with the feature off, the pin takes no part in resolution
+    // (debug log, not even validated), matching gRPC canary_pin.
     let pin = match pin {
         Some(p) if !state.config.features.canary_override => {
             tracing::debug!(
@@ -854,7 +1060,8 @@ pub(super) async fn resolve_version(
                 // Same guard as versioned URL paths — an invalid pin is
                 // rejected (400), not silently honored or fallen back.
                 crate::validation::validate_version(pin)?;
-                // P5-2 (蓝图 §4.4): pin 版本不存在 → 404（区别于未就绪的 503）。
+                // P5-2: a missing pinned version is a 404, distinct from the
+                // 503 used for a version that exists but is not ready.
                 if state.registry.get(model_name, Some(pin)).is_none() {
                     return Err(AppError::ModelNotFound(format!(
                         "{} version {} not found",
@@ -908,6 +1115,7 @@ pub(super) fn build_request_meta(
             request_id: &cx.request_id,
             deadline_unix_ns,
             sequence_id: sequence_id.as_deref(),
+            operation: None,
             payload: payload_bytes,
         },
     )

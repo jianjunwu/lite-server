@@ -21,6 +21,7 @@ pub enum RequestCapability {
     NativeProtocol,
     KserveProtocol,
     OpenAiProtocol,
+    OpenAiChat,
 }
 
 impl RequestCapability {
@@ -37,6 +38,7 @@ impl RequestCapability {
             Self::NativeProtocol => set.protocols.native = true,
             Self::KserveProtocol => set.protocols.kserve = true,
             Self::OpenAiProtocol => set.protocols.openai = true,
+            Self::OpenAiChat => set.openai.chat = true,
         }
         set
     }
@@ -52,6 +54,7 @@ impl RequestCapability {
             Self::NativeProtocol => "the native protocol",
             Self::KserveProtocol => "the KServe protocol",
             Self::OpenAiProtocol => "the OpenAI protocol",
+            Self::OpenAiChat => "OpenAI chat completions",
         }
     }
 }
@@ -156,6 +159,23 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_load_capabilities("m", "1", &cfg, &unary).is_err());
+    }
+
+    #[test]
+    fn openai_chat_requirement_maps_to_the_chat_flag() {
+        let requirement = RequestCapability::OpenAiChat.requirement();
+        assert!(requirement.openai.chat);
+        assert!(!requirement.openai.stream);
+        assert_eq!(
+            requirement,
+            CapabilitySet {
+                openai: crate::domain::OpenAiCapabilities {
+                    chat: true,
+                    ..crate::domain::OpenAiCapabilities::none()
+                },
+                ..CapabilitySet::none()
+            }
+        );
     }
 
     #[test]

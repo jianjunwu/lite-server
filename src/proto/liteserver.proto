@@ -26,6 +26,11 @@ message RequestMeta {
   // bounds unary/ensemble/streaming waits by it. Absent = no deadline
   // (behavior unchanged — e.g. no client spec AND server.timeout<=0).
   optional int64 deadline_unix_ns = 11;
+  // Typed dispatch selector. Absent = the ordinary inference pipeline (the
+  // payload is the client's native/KServe body). "chat" = the payload is a
+  // serialized typed ChatRequest and the worker must call its chat/chat_stream
+  // implementation instead of decode_request/predict.
+  optional string operation = 12;
 }
 
 // ===== Request Payloads =====

@@ -27,6 +27,8 @@ pub struct RequestMetaInput<'a> {
     /// Explicit sequence affinity (gRPC carries it as a field; HTTP reads the
     /// `x-sequence-id` header).
     pub sequence_id: Option<&'a str>,
+    /// Typed dispatch selector; absent means the ordinary inference pipeline.
+    pub operation: Option<&'a str>,
     pub payload: Bytes,
 }
 
@@ -55,6 +57,7 @@ pub fn build_request_meta(input: RequestMetaInput<'_>) -> pb::RequestMeta {
         payload: input.payload,
         sequence_id: input.sequence_id.map(str::to_string),
         deadline_unix_ns: input.deadline_unix_ns,
+        operation: input.operation.map(str::to_string),
         ..Default::default()
     }
 }
@@ -73,6 +76,7 @@ pub fn build_request_meta_resolved(
     t2: &ResolvedRequest,
     t3: &ExecutionContext,
     payload: Bytes,
+    operation: Option<&str>,
 ) -> pb::RequestMeta {
     let headers = &t2.envelope.meta.headers;
     let sequence_id = sequence_id_from_headers(headers);
@@ -83,6 +87,7 @@ pub fn build_request_meta_resolved(
         request_id: &t1.request_id,
         deadline_unix_ns: t3.deadline_unix_ns(),
         sequence_id: sequence_id.as_deref(),
+        operation,
         payload,
     })
 }
@@ -154,13 +159,15 @@ mod tests {
 
     #[test]
     fn builder_maps_layers_to_wire_fields() {
-        let meta = build_request_meta_resolved(&t1(), &t2(), &t3(), Bytes::from_static(b"body"));
+        let meta =
+            build_request_meta_resolved(&t1(), &t2(), &t3(), Bytes::from_static(b"body"), None);
 
         assert_eq!(meta.route, "/predict");
         assert_eq!(meta.request_id, "rid-1");
         assert_eq!(meta.client_ip, "10.0.0.7");
         assert_eq!(meta.sequence_id.as_deref(), Some("seq-9"));
         assert_eq!(meta.deadline_unix_ns, Some(1234));
+        assert!(meta.operation.is_none());
         assert_eq!(meta.payload, Bytes::from_static(b"body"));
         assert_eq!(
             meta.headers.get("x-custom").map(String::as_str),
@@ -173,7 +180,13 @@ mod tests {
     fn missing_sequence_header_is_absent() {
         let mut t2 = t2();
         t2.envelope.meta.headers = ProtocolHeaders::default();
-        let meta = build_request_meta_resolved(&t1(), &t2, &t3(), Bytes::new());
+        let meta = build_request_meta_resolved(&t1(), &t2, &t3(), Bytes::new(), None);
         assert!(meta.sequence_id.is_none());
+    }
+
+    #[test]
+    fn operation_rides_the_wire_only_when_set() {
+        let meta = build_request_meta_resolved(&t1(), &t2(), &t3(), Bytes::new(), Some("chat"));
+        assert_eq!(meta.operation.as_deref(), Some("chat"));
     }
 }

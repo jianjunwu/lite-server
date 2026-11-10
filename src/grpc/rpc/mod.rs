@@ -37,6 +37,7 @@ pub(super) fn worker_request_meta(
             request_id,
             deadline_unix_ns,
             sequence_id,
+            operation: None,
             payload,
         },
     )
