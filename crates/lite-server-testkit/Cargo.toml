@@ -1,0 +1,15 @@
+[package]
+name = "lite-server-testkit"
+version = "0.8.13-rc1"
+edition = "2021"
+description = "Fixture loader, normalizer, and scripted OpenAI backend for the worker parity suite."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+lite-server-worker = { path = "../lite-server-worker", version = "0.8.13-rc1" }
+lite-server-worker-protocol = { path = "../lite-server-worker-protocol", version = "0.8.13-rc1" }
+futures = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"

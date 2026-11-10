@@ -1144,6 +1144,43 @@ mod tests {
     }
 
     #[test]
+    fn scripted_backend_wire_matches_the_fixture() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("parity")
+            .join("fixtures");
+        for fixture in lite_server_testkit::load_dir(directory).unwrap() {
+            let backend = lite_server_testkit::ScriptedOpenAiBackend::new(fixture.clone());
+            let payload = match fixture.capability.as_str() {
+                "OPENAI.CHAT" => OutputPayload::OpenAiChat(backend.expected_chat().unwrap()),
+                "OPENAI.COMPLETIONS" => {
+                    OutputPayload::OpenAiCompletion(backend.expected_completion().unwrap())
+                }
+                "OPENAI.EMBEDDINGS" => {
+                    OutputPayload::OpenAiEmbedding(backend.expected_embeddings().unwrap())
+                }
+                _ => continue,
+            };
+            let encoded = OpenAiCodec.encode(InferOutput {
+                meta: EnvelopeMeta::default(),
+                status: 200,
+                headers: ProtocolHeaders::default(),
+                media_type: None,
+                payload,
+            });
+            let ProtocolBody::Json(value) = encoded.body else {
+                panic!("{}: expected a JSON body", fixture.id);
+            };
+            assert_eq!(
+                fixture.normalize_value(value),
+                fixture.normalize_value(fixture.expect["body"].clone()),
+                "{}",
+                fixture.id
+            );
+        }
+    }
+
+    #[test]
     fn detects_the_v1_surface_only() {
         let headers = ProtocolHeaders::default();
         assert_eq!(

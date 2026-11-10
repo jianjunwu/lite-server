@@ -22,5 +22,5 @@
       {"kind": "done"}
     ]
   },
-  "normalize": ["id", "created"]
+  "normalize": ["id", "created", "object", "model"]
 }

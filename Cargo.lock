@@ -1611,6 +1611,7 @@ dependencies = [
  "ipnet",
  "lazy_static",
  "libc",
+ "lite-server-testkit",
  "lite-server-worker-protocol",
  "mime",
  "notify",
@@ -1662,6 +1663,18 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zmq",
+]
+
+[[package]]
+name = "lite-server-testkit"
+version = "0.8.13-rc1"
+dependencies = [
+ "futures",
+ "lite-server-worker",
+ "lite-server-worker-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

@@ -194,8 +194,9 @@ class ChatChunkChoice:
         wire: dict[str, Any] = {
             "index": self.index,
             "delta": self.delta.to_wire(),
-            "finish_reason": self.finish_reason,
         }
+        if self.finish_reason is not None:
+            wire["finish_reason"] = self.finish_reason
         if self.logprobs is not None:
             wire["logprobs"] = self.logprobs
         return wire
@@ -281,8 +282,9 @@ class CompletionChoice:
         wire: dict[str, Any] = {
             "index": self.index,
             "text": self.text,
-            "finish_reason": self.finish_reason,
         }
+        if self.finish_reason is not None:
+            wire["finish_reason"] = self.finish_reason
         if self.logprobs is not None:
             wire["logprobs"] = self.logprobs
         return wire
