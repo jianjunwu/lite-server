@@ -5,14 +5,20 @@
 //! payloads are JSON-encoded as a byte array so they round-trip losslessly.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use futures::stream::BoxStream;
+use futures::FutureExt;
+use lite_server_worker::chat::OpenAiFuture;
 use lite_server_worker::{
     ActiveSequence, Backend, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession,
-    DecoupledSender, InboundPayload, InboundRequest, Method, RequestContext, RouteContext,
+    ChatBackend, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest,
+    ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
+    CompletionResponse, DecoupledSender, EmbeddingObject, EmbeddingRequest, EmbeddingResponse,
+    EmbeddingUsage, InboundPayload, InboundRequest, Method, RequestContext, RouteContext,
     RouteRequest, RouteResponse, RouteSpec, SequenceId, WorkerResponse,
 };
-use lite_server_worker_protocol::{CapabilitySet, WorkerMetadata};
+use lite_server_worker_protocol::{CapabilitySet, OpenAiCapabilities, WorkerMetadata};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -42,7 +48,7 @@ impl Backend for Echo {
         protocols: lite_server_worker_protocol::ProtocolCapabilities {
             native: true,
             kserve: true,
-            openai: false,
+            openai: true,
         },
         ..CapabilitySet::none()
     };
@@ -334,8 +340,162 @@ impl BidiSession<Value> for EchoBidi {
     }
 }
 
+/// Deterministic typed OpenAI surface for the worker protocol contract test.
+struct EchoOpenAi;
+
+fn last_content(request: &ChatRequest) -> String {
+    request
+        .messages
+        .last()
+        .and_then(|message| message.content.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+impl ChatBackend for EchoOpenAi {
+    fn capabilities(&self) -> OpenAiCapabilities {
+        OpenAiCapabilities {
+            chat: true,
+            completions: true,
+            embeddings: true,
+            stream: true,
+            usage_reporting: true,
+            ..OpenAiCapabilities::none()
+        }
+    }
+
+    fn chat<'a>(
+        &'a self,
+        request: ChatRequest,
+        _ctx: &'a RequestContext,
+    ) -> OpenAiFuture<'a, ChatResponse> {
+        let content = format!("echo:{}", last_content(&request));
+        let response = ChatResponse {
+            id: "chatcmpl-echo".to_string(),
+            object: "chat.completion".to_string(),
+            created: 1,
+            model: request.model.unwrap_or_else(|| "echo".to_string()),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: ChatMessage {
+                    role: "assistant".to_string(),
+                    content: Value::String(content),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    extra: Default::default(),
+                },
+                finish_reason: Some("stop".to_string()),
+                logprobs: None,
+            }],
+            usage: Some(ChatUsage::new(1, 1)),
+            extra: Default::default(),
+        };
+        async move { Ok(response) }.boxed()
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        _request: ChatRequest,
+        _ctx: &'a RequestContext,
+    ) -> BoxStream<'a, Result<ChatChunk, BackendError>> {
+        let chunk = |content: &str, finish: Option<&str>, usage: Option<ChatUsage>| {
+            Ok(ChatChunk {
+                id: "chatcmpl-echo".to_string(),
+                object: "chat.completion.chunk".to_string(),
+                created: 1,
+                model: "echo".to_string(),
+                choices: vec![ChatChunkChoice {
+                    index: 0,
+                    delta: ChatDelta {
+                        role: None,
+                        content: Some(content.to_string()),
+                        tool_calls: None,
+                    },
+                    finish_reason: finish.map(str::to_string),
+                    logprobs: None,
+                }],
+                usage,
+            })
+        };
+        Box::pin(futures::stream::iter(vec![
+            chunk("a", None, None),
+            chunk("b", Some("stop"), Some(ChatUsage::new(1, 2))),
+        ]))
+    }
+
+    fn completion<'a>(
+        &'a self,
+        request: CompletionRequest,
+        _ctx: &'a RequestContext,
+    ) -> OpenAiFuture<'a, CompletionResponse> {
+        let prompt = request.prompt.as_str().unwrap_or_default().to_string();
+        let response = CompletionResponse {
+            id: "cmpl-echo".to_string(),
+            object: "text_completion".to_string(),
+            created: 1,
+            model: request.model.unwrap_or_else(|| "echo".to_string()),
+            choices: vec![CompletionChoice {
+                index: 0,
+                text: format!("echo:{prompt}"),
+                finish_reason: Some("stop".to_string()),
+                logprobs: None,
+            }],
+            usage: Some(ChatUsage::new(1, 2)),
+            extra: Default::default(),
+        };
+        async move { Ok(response) }.boxed()
+    }
+
+    fn completion_stream<'a>(
+        &'a self,
+        _request: CompletionRequest,
+        _ctx: &'a RequestContext,
+    ) -> BoxStream<'a, Result<CompletionChunk, BackendError>> {
+        Box::pin(futures::stream::once(async {
+            Ok(CompletionChunk {
+                id: "cmpl-echo".to_string(),
+                object: "text_completion".to_string(),
+                created: 1,
+                model: "echo".to_string(),
+                choices: vec![CompletionChoice {
+                    index: 0,
+                    text: "echo".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                    logprobs: None,
+                }],
+                usage: Some(ChatUsage::new(1, 1)),
+            })
+        }))
+    }
+
+    fn embeddings<'a>(
+        &'a self,
+        request: EmbeddingRequest,
+        _ctx: &'a RequestContext,
+    ) -> OpenAiFuture<'a, EmbeddingResponse> {
+        let response = EmbeddingResponse {
+            object: "list".to_string(),
+            data: vec![EmbeddingObject {
+                object: "embedding".to_string(),
+                index: 0,
+                embedding: json!([0.1, 0.2]),
+            }],
+            model: request.model.unwrap_or_else(|| "echo".to_string()),
+            usage: Some(EmbeddingUsage {
+                prompt_tokens: 1,
+                total_tokens: 1,
+            }),
+            extra: Default::default(),
+        };
+        async move { Ok(response) }.boxed()
+    }
+}
+
 fn main() {
-    if let Err(error) = lite_server_worker::run(Echo::default()) {
+    let builder =
+        lite_server_worker::WorkerBuilder::new(Echo::default()).openai(Arc::new(EchoOpenAi));
+    if let Err(error) = builder.run() {
         eprintln!("[ERROR] echo worker failed: {error}");
         std::process::exit(1);
     }

@@ -62,7 +62,8 @@ pub use context::{
 pub use error::{BackendError, ErrorKind};
 pub use lite_server_worker_protocol::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
-    ChatUsage, StreamOptions,
+    ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse,
+    EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, StreamOptions,
 };
 pub use metrics::{AcceleratorReading, MetricId, MetricKind, MetricsHandle, MetricsSnapshot};
 pub use routes::{ModelInfo, RouteContext, RouteRequest, RouteResponse, RouteSpec, ServerProxy};

@@ -1,0 +1,453 @@
+//! C4 runtime parity: one core, a Python worker and a Rust worker, one wire.
+//!
+//! Boots both runtimes with the same deterministic OpenAI model and compares
+//! the normalized responses for unary and streamed chat, text completions, and
+//! embeddings. Non-deterministic fields (`id`, `created`, `model`) are stripped
+//! before comparison; everything else must match exactly.
+
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use serial_test::serial;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Duration;
+use tokio::time::sleep;
+
+const MODEL_PY: &str = r#"
+from lite_server import ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI
+from lite_server.chat import (
+    ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatResponse,
+    ChatUsage, CompletionChoice, CompletionChunk, CompletionResponse,
+    EmbeddingObject, EmbeddingResponse, EmbeddingUsage,
+)
+
+
+class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
+    def predict(self, x):
+        return {"output": x["input"] * 2}
+
+    async def stream_predict(self, x, ctx=None):
+        for index in range(3):
+            yield {"chunk": index}
+
+    async def chat(self, request, ctx=None):
+        text = request.messages[-1].content
+        return ChatResponse(
+            id="", created=0, model="",
+            choices=[ChatChoice(
+                index=0,
+                message=ChatMessage(role="assistant", content=f"echo:{text}"),
+                finish_reason="stop",
+            )],
+            usage=ChatUsage.of(1, 1),
+        )
+
+    async def chat_stream(self, request, ctx=None):
+        yield ChatChunk(id="", created=0, model="", choices=[
+            ChatChunkChoice(index=0, delta=ChatDelta(content="a"))])
+        yield ChatChunk(id="", created=0, model="", choices=[
+            ChatChunkChoice(index=0, delta=ChatDelta(content="b"),
+                            finish_reason="stop")],
+            usage=ChatUsage.of(1, 2))
+
+    async def completion(self, request, ctx=None):
+        return CompletionResponse(
+            id="", created=0, model="",
+            choices=[CompletionChoice(
+                index=0, text=f"echo:{request.prompt}", finish_reason="stop")],
+            usage=ChatUsage.of(1, 2),
+        )
+
+    async def completion_stream(self, request, ctx=None):
+        yield CompletionChunk(id="", created=0, model="", choices=[
+            CompletionChoice(index=0, text="echo", finish_reason="stop")],
+            usage=ChatUsage.of(1, 1))
+
+    async def embeddings(self, request, ctx=None):
+        return EmbeddingResponse(
+            model="",
+            data=[EmbeddingObject(index=0, embedding=[0.1, 0.2])],
+            usage=EmbeddingUsage(prompt_tokens=1, total_tokens=1),
+        )
+"#;
+
+fn project_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn core_binary() -> PathBuf {
+    project_root()
+        .join("target")
+        .join("debug")
+        .join("lite-server-core")
+}
+
+fn echo_worker_binary() -> PathBuf {
+    let path = project_root()
+        .join("target")
+        .join("debug")
+        .join("echo-worker");
+    assert!(
+        path.is_file(),
+        "missing {}; run cargo build",
+        path.display()
+    );
+    path
+}
+
+fn python_interpreter() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("LITESERVER_PYTHON") {
+        return Some(path.into());
+    }
+    let candidate = project_root().join(".venv").join("bin").join("python");
+    candidate.is_file().then_some(candidate)
+}
+
+fn next_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(19600);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn unique_repo() -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let repo =
+        std::env::temp_dir().join(format!("lite-server-parity-{}-{nanos}", std::process::id()));
+
+    let python_version = repo.join("py_echo").join("1");
+    std::fs::create_dir_all(&python_version).unwrap();
+    std::fs::write(python_version.join("model.py"), MODEL_PY).unwrap();
+
+    let rust_version = repo.join("rust_echo").join("1");
+    std::fs::create_dir_all(rust_version.join("bin")).unwrap();
+    std::fs::write(rust_version.join("worker.toml"), "name = \"echo\"\n").unwrap();
+    std::fs::write(
+        rust_version.join("config.yaml"),
+        "backend: rust\n\
+         backend_manifest: worker.toml\n\
+         backend_executable: bin/echo-worker\n\
+         accelerator: cpu\n\
+         devices: 1\n\
+         workers_per_device: 1\n\
+         max_batch_size: 1\n\
+         batch_timeout: 0.0\n\
+         stream: true\n",
+    )
+    .unwrap();
+    let destination = rust_version.join("bin/echo-worker");
+    std::fs::copy(echo_worker_binary(), &destination).unwrap();
+    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&destination, permissions).unwrap();
+    repo
+}
+
+struct Server(Option<Child>);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+async fn wait_ready(base: &str, model: &str) {
+    let client = reqwest::Client::new();
+    let url = format!("{base}/v2/models/{model}/ready");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(resp) = client
+            .get(&url)
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.json::<Value>().await {
+                if body["ready"].as_bool() == Some(true) {
+                    return;
+                }
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("model {model} did not become ready");
+}
+
+async fn boot() -> (Server, String) {
+    let port = next_port();
+    let repo = unique_repo();
+    let mut command = Command::new(core_binary());
+    command
+        .arg("serve")
+        .args(["--port", &port.to_string()])
+        .args(["--model-repo", &repo.to_string_lossy()])
+        .args(["--no-metrics", "--no-grpc", "--log-level", "warn"])
+        .current_dir(project_root())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .env("LITESERVER_DIE_WITH_PARENT", "1");
+    if let Some(python) = python_interpreter() {
+        command.env("LITESERVER_PYTHON", python);
+    }
+    let child = command.spawn().expect("start core");
+
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(resp) = client
+            .get(format!("{base}/health"))
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await
+        {
+            if resp.status() == 200 {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "core did not start");
+        sleep(Duration::from_millis(100)).await;
+    }
+    for model in ["py_echo", "rust_echo"] {
+        let resp = client
+            .post(format!(
+                "{base}/v2/repository/models/{model}/versions/1/load"
+            ))
+            .send()
+            .await
+            .expect("load request");
+        assert_eq!(
+            resp.status(),
+            200,
+            "load {model} failed: {:?}",
+            resp.text().await
+        );
+        wait_ready(&base, model).await;
+    }
+    (Server(Some(child)), base)
+}
+
+/// Strip server-owned, runtime-specific fields before comparison.
+fn normalize(mut value: Value) -> Value {
+    match &mut value {
+        Value::Object(map) => {
+            for field in ["id", "created", "model"] {
+                map.remove(field);
+            }
+            for child in map.values_mut() {
+                *child = normalize(child.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                *item = normalize(item.clone());
+            }
+        }
+        _ => {}
+    }
+    value
+}
+
+async fn unary(client: &reqwest::Client, base: &str, path: &str, body: Value) -> Value {
+    let response = client
+        .post(format!("{base}{path}"))
+        .json(&body)
+        .send()
+        .await
+        .expect("unary request");
+    assert_eq!(
+        response.status(),
+        200,
+        "{path}: {:?}",
+        response.text().await
+    );
+    response.json().await.expect("JSON body")
+}
+
+async fn stream(client: &reqwest::Client, base: &str, path: &str, body: Value) -> Vec<Value> {
+    let response = client
+        .post(format!("{base}{path}"))
+        .json(&body)
+        .send()
+        .await
+        .expect("stream request");
+    let status = response.status();
+    let text = response.text().await.expect("stream body");
+    assert_eq!(status, 200, "{path}: {status}: {text}");
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).expect("SSE JSON frame"))
+        .collect()
+}
+
+#[tokio::test]
+#[serial]
+async fn python_and_rust_workers_produce_the_same_openai_wire() {
+    let (server, base) = boot().await;
+    let client = reqwest::Client::new();
+
+    // Native unary: both runtimes double the input.
+    let python = unary(
+        &client,
+        &base,
+        "/v2/models/py_echo/infer",
+        json!({"input": 21}),
+    )
+    .await;
+    let rust = unary(
+        &client,
+        &base,
+        "/v2/models/rust_echo/infer",
+        json!({"input": 21}),
+    )
+    .await;
+    assert_eq!(python, rust, "native unary wire diverged");
+    assert_eq!(python["output"], 42);
+
+    // Native stream: ordered chunks.
+    let python = stream(
+        &client,
+        &base,
+        "/v2/models/py_echo/events",
+        json!({"input": 1}),
+    )
+    .await;
+    let rust = stream(
+        &client,
+        &base,
+        "/v2/models/rust_echo/events",
+        json!({"input": 1}),
+    )
+    .await;
+    assert_eq!(python, rust, "native stream wire diverged");
+    assert_eq!(python.len(), 3);
+
+    // Unary chat.
+    let python = normalize(
+        unary(
+            &client,
+            &base,
+            "/v1/chat/completions",
+            json!({"model": "py_echo", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await,
+    );
+    let rust = normalize(
+        unary(
+            &client,
+            &base,
+            "/v1/chat/completions",
+            json!({"model": "rust_echo", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await,
+    );
+    assert_eq!(python, rust, "unary chat wire diverged");
+    assert_eq!(python["choices"][0]["message"]["content"], "echo:hi");
+
+    // Streamed chat, including the usage-only chunk.
+    let python = stream(
+        &client,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": "py_echo", "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+    )
+    .await
+    .into_iter()
+    .map(normalize)
+    .collect::<Vec<_>>();
+    let rust = stream(
+        &client,
+        &base,
+        "/v1/chat/completions",
+        json!({
+            "model": "rust_echo", "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
+    )
+    .await
+    .into_iter()
+    .map(normalize)
+    .collect::<Vec<_>>();
+    assert_eq!(python, rust, "chat stream wire diverged");
+
+    // Unary completion.
+    let python = normalize(
+        unary(
+            &client,
+            &base,
+            "/v1/completions",
+            json!({"model": "py_echo", "prompt": "hi"}),
+        )
+        .await,
+    );
+    let rust = normalize(
+        unary(
+            &client,
+            &base,
+            "/v1/completions",
+            json!({"model": "rust_echo", "prompt": "hi"}),
+        )
+        .await,
+    );
+    assert_eq!(python, rust, "completion wire diverged");
+    assert_eq!(python["choices"][0]["text"], "echo:hi");
+
+    // Streamed completion.
+    let python = stream(
+        &client,
+        &base,
+        "/v1/completions",
+        json!({"model": "py_echo", "stream": true, "prompt": "hi"}),
+    )
+    .await
+    .into_iter()
+    .map(normalize)
+    .collect::<Vec<_>>();
+    let rust = stream(
+        &client,
+        &base,
+        "/v1/completions",
+        json!({"model": "rust_echo", "stream": true, "prompt": "hi"}),
+    )
+    .await
+    .into_iter()
+    .map(normalize)
+    .collect::<Vec<_>>();
+    assert_eq!(python, rust, "completion stream wire diverged");
+
+    // Embeddings.
+    let python = normalize(
+        unary(
+            &client,
+            &base,
+            "/v1/embeddings",
+            json!({"model": "py_echo", "input": ["a"]}),
+        )
+        .await,
+    );
+    let rust = normalize(
+        unary(
+            &client,
+            &base,
+            "/v1/embeddings",
+            json!({"model": "rust_echo", "input": ["a"]}),
+        )
+        .await,
+    );
+    assert_eq!(python, rust, "embedding wire diverged");
+    assert_eq!(python["data"][0]["embedding"], json!([0.1, 0.2]));
+
+    drop(server);
+}

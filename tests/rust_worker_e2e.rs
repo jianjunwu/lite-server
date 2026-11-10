@@ -794,3 +794,73 @@ async fn rust_worker_survives_max_requests_recycle() {
 
     drop(server);
 }
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_serves_the_typed_openai_surface() {
+    let (server, base) = boot("rust_openai").await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "rust_openai",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .expect("chat request");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("chat response JSON");
+    assert_eq!(body["object"], "chat.completion");
+    assert_eq!(body["model"], "rust_openai");
+    assert_eq!(body["choices"][0]["message"]["content"], "echo:hi");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(body["usage"]["total_tokens"], 2);
+
+    let stream = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "rust_openai",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .expect("stream request")
+        .text()
+        .await
+        .expect("stream body");
+    assert!(stream.contains("\"role\":\"assistant\""), "{stream}");
+    assert!(stream.contains("\"content\":\"a\""), "{stream}");
+    assert!(stream.contains("\"finish_reason\":\"stop\""), "{stream}");
+    assert!(stream.contains("\"usage\""), "{stream}");
+    assert!(stream.contains("data: [DONE]"), "{stream}");
+
+    let completion: Value = client
+        .post(format!("{base}/v1/completions"))
+        .json(&json!({"model": "rust_openai", "prompt": "hi"}))
+        .send()
+        .await
+        .expect("completion request")
+        .json()
+        .await
+        .expect("completion JSON");
+    assert_eq!(completion["object"], "text_completion");
+    assert_eq!(completion["choices"][0]["text"], "echo:hi");
+
+    let embedding: Value = client
+        .post(format!("{base}/v1/embeddings"))
+        .json(&json!({"model": "rust_openai", "input": ["a"]}))
+        .send()
+        .await
+        .expect("embedding request")
+        .json()
+        .await
+        .expect("embedding JSON");
+    assert_eq!(embedding["object"], "list");
+    assert_eq!(embedding["data"][0]["embedding"], json!([0.1, 0.2]));
+
+    drop(server);
+}

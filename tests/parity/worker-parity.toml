@@ -25,7 +25,7 @@ python = "LitAPI.batch / predict_batch / unbatch"
 rust = "Backend::batch / predict_batch / unbatch"
 flag = "BATCH"
 fixtures = ["unary_json"]
-levels = ["C0", "C1", "C2", "C3", "C4"]
+levels = ["C0", "C1", "C2", "C3"]
 exceptions = []
 
 [[capability]]
@@ -70,7 +70,7 @@ python = "@route handlers + ctx.server"
 rust = "Backend::routes / handle_route + ServerProxy"
 flag = "CUSTOM_ROUTES"
 fixtures = ["route_echo"]
-levels = ["C1", "C2", "C3", "C4"]
+levels = ["C1", "C2", "C3"]
 exceptions = []
 
 [[capability]]
@@ -79,7 +79,7 @@ python = "LitAPI data/lifecycle callbacks"
 rust = "Backend callbacks through Callback"
 flag = "CALLBACKS"
 fixtures = ["callback_audit"]
-levels = ["C0", "C1", "C2", "C3", "C4"]
+levels = ["C0", "C1", "C2", "C3"]
 exceptions = []
 
 [[capability]]
@@ -160,7 +160,7 @@ python = "ChatAPI tool_call parsing"
 rust = "ChatBackend tool_call parsing"
 flag = "OPENAI.TOOLS"
 fixtures = ["chat_completion"]
-levels = ["C0", "C1", "C3", "C4"]
+levels = ["C0", "C1", "C3"]
 exceptions = []
 
 [[capability]]
@@ -205,7 +205,7 @@ python = "HTTPException status/code/headers mapping"
 rust = "BackendError status/code/headers mapping"
 flag = "NONE"
 fixtures = ["error_status"]
-levels = ["C0", "C1", "C2", "C3", "C4"]
+levels = ["C0", "C1", "C2", "C3"]
 exceptions = []
 
 [[capability]]
