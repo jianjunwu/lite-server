@@ -11,9 +11,9 @@ use futures::stream::BoxStream;
 use futures::FutureExt;
 use lite_server_worker::chat::OpenAiFuture;
 use lite_server_worker::{
-    ActiveSequence, Backend, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession,
-    ChatBackend, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest,
-    ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
+    ActiveSequence, Backend, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession, Callback,
+    CallbackFlow, ChatBackend, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage,
+    ChatRequest, ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
     CompletionResponse, DecoupledSender, EmbeddingObject, EmbeddingRequest, EmbeddingResponse,
     EmbeddingUsage, InboundPayload, InboundRequest, Method, RequestContext, RouteContext,
     RouteRequest, RouteResponse, RouteSpec, SequenceId, WorkerResponse,
@@ -627,9 +627,78 @@ impl ChatBackend for EchoOpenAi {
     }
 }
 
+/// Records the data-callback order into a response header so the parity suite
+/// can compare it without a side channel.
+struct EchoCallbacks;
+
+fn mark(ctx: &mut RequestContext, name: &str) {
+    let current = ctx
+        .response_headers
+        .get("x-callback-events")
+        .cloned()
+        .unwrap_or_default();
+    let value = if current.is_empty() {
+        name.to_string()
+    } else {
+        format!("{current},{name}")
+    };
+    ctx.response_headers
+        .insert("x-callback-events".to_string(), value);
+}
+
+#[async_trait::async_trait]
+impl Callback<Echo> for EchoCallbacks {
+    async fn before_decode_request(
+        &self,
+        _request: &mut InboundRequest,
+        ctx: &mut RequestContext,
+    ) -> Result<CallbackFlow, BackendError> {
+        mark(ctx, "before_decode_request");
+        Ok(CallbackFlow::Continue)
+    }
+
+    async fn after_decode_request(
+        &self,
+        _input: &mut Value,
+        ctx: &mut RequestContext,
+    ) -> Result<CallbackFlow, BackendError> {
+        mark(ctx, "after_decode_request");
+        Ok(CallbackFlow::Continue)
+    }
+
+    async fn after_predict(
+        &self,
+        _output: &mut Value,
+        ctx: &mut RequestContext,
+    ) -> Result<CallbackFlow, BackendError> {
+        mark(ctx, "after_predict");
+        Ok(CallbackFlow::Continue)
+    }
+
+    async fn after_encode_response(
+        &self,
+        response: &mut WorkerResponse,
+        ctx: &RequestContext,
+    ) -> Result<(), BackendError> {
+        let current = ctx
+            .response_headers
+            .get("x-callback-events")
+            .cloned()
+            .unwrap_or_default();
+        let value = if current.is_empty() {
+            "after_encode_response".to_string()
+        } else {
+            format!("{current},after_encode_response")
+        };
+        response.headers.insert("x-callback-events", value);
+        Ok(())
+    }
+}
+
 fn main() {
-    let builder =
-        lite_server_worker::WorkerBuilder::new(Echo::default()).openai(Arc::new(EchoOpenAi));
+    let builder = lite_server_worker::WorkerBuilder::new(Echo::default())
+        .callbacks(vec![Arc::new(EchoCallbacks)])
+        .openai(Arc::new(EchoOpenAi));
     if let Err(error) = builder.run() {
         eprintln!("[ERROR] echo worker failed: {error}");
         std::process::exit(1);

@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 const MODEL_PY: &str = r#"
-from lite_server import ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI, route
+from lite_server import Callback, ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI
 from lite_server.exceptions import HTTPException
 from lite_server.chat import (
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatResponse,
@@ -29,7 +29,27 @@ from lite_server.chat import (
 )
 
 
+class Audit(Callback):
+    def _mark(self, ctx, name):
+        events = ctx.state.setdefault("audit", [])
+        events.append(name)
+        ctx.response_headers["x-callback-events"] = ",".join(events)
+
+    def before_decode_request(self, ctx):
+        self._mark(ctx, "before_decode_request")
+
+    def after_decode_request(self, ctx):
+        self._mark(ctx, "after_decode_request")
+
+    def after_predict(self, ctx):
+        self._mark(ctx, "after_predict")
+
+    def after_encode_response(self, ctx):
+        self._mark(ctx, "after_encode_response")
+
+
 class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
+    callbacks = (Audit(),)
     CHAT_CAPABILITIES = {
         "tools": True,
         "structured_outputs": True,
@@ -49,10 +69,6 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
             output["sequence_id"] = ctx.meta.headers.get("x-sequence-id")
             output["header"] = ctx.meta.headers.get("x-parity-meta")
         return output
-
-    @route.get("/echo/status")
-    def status(self, ctx):
-        return {"status": "ok"}
 
     def batch(self, inputs):
         return inputs
@@ -160,6 +176,19 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
             data=[EmbeddingObject(index=0, embedding=[0.1, 0.2])],
             usage=EmbeddingUsage(prompt_tokens=1, total_tokens=1),
         )
+"#;
+
+const MODEL_ROUTE_PY: &str = r#"
+from lite_server import LitAPI, route
+
+
+class Model(LitAPI):
+    def predict(self, x):
+        return {"output": x}
+
+    @route.get("/echo/status")
+    def status(self, ctx):
+        return {"status": "ok"}
 "#;
 
 const MODEL_BIDI_PY: &str = r#"
@@ -314,6 +343,34 @@ fn unique_repo() -> PathBuf {
     std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
     std::fs::set_permissions(&destination, permissions).unwrap();
 
+    // Custom routes get their own models: the route pipeline validates the
+    // callback surface, and a global data callback with decode/predict hooks
+    // is not allowed on a model that also declares routes.
+    let python_routes = repo.join("py_routes").join("1");
+    std::fs::create_dir_all(&python_routes).unwrap();
+    std::fs::write(python_routes.join("model.py"), MODEL_ROUTE_PY).unwrap();
+
+    let rust_routes = repo.join("rust_routes").join("1");
+    std::fs::create_dir_all(rust_routes.join("bin")).unwrap();
+    std::fs::write(rust_routes.join("worker.toml"), "name = \"echo\"\n").unwrap();
+    std::fs::write(
+        rust_routes.join("config.yaml"),
+        "backend: rust\n\
+         backend_manifest: worker.toml\n\
+         backend_executable: bin/echo-worker\n\
+         accelerator: cpu\n\
+         devices: 1\n\
+         workers_per_device: 1\n\
+         max_batch_size: 1\n\
+         batch_timeout: 0.0\n",
+    )
+    .unwrap();
+    let destination = rust_routes.join("bin/echo-worker");
+    std::fs::copy(echo_worker_binary(), &destination).unwrap();
+    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&destination, permissions).unwrap();
+
     // Bidi lives on its own models: in the Python worker, a class that
     // implements `bidi_stream` routes every stream open through the bidi
     // session, which would hide the `stream_predict` path on the main model.
@@ -421,6 +478,8 @@ async fn boot() -> (Server, String, u16) {
         "rust_cb",
         "py_bidi",
         "rust_bidi",
+        "py_routes",
+        "rust_routes",
     ] {
         let resp = client
             .post(format!(
@@ -864,7 +923,7 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
 
     // Custom route.
     let python: Value = client
-        .get(format!("{base}/v2/models/py_echo/echo/status"))
+        .get(format!("{base}/v2/models/py_routes/echo/status"))
         .send()
         .await
         .expect("python route")
@@ -872,7 +931,7 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
         .await
         .expect("python route JSON");
     let rust: Value = client
-        .get(format!("{base}/v2/models/rust_echo/echo/status"))
+        .get(format!("{base}/v2/models/rust_routes/echo/status"))
         .send()
         .await
         .expect("rust route")
@@ -903,6 +962,38 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
         normalize(python),
         normalize(rust),
         "error envelope mapping diverged"
+    );
+
+    // Data-callback order is identical.
+    let callback_header = |response: &reqwest::Response| {
+        response
+            .headers()
+            .get("x-callback-events")
+            .expect("callback header")
+            .to_str()
+            .expect("header text")
+            .to_string()
+    };
+    let python = callback_header(
+        &client
+            .post(format!("{base}/v2/models/py_echo/infer"))
+            .json(&json!({"input": 7}))
+            .send()
+            .await
+            .expect("python callback request"),
+    );
+    let rust = callback_header(
+        &client
+            .post(format!("{base}/v2/models/rust_echo/infer"))
+            .json(&json!({"input": 7}))
+            .send()
+            .await
+            .expect("rust callback request"),
+    );
+    assert_eq!(python, rust, "callback order diverged");
+    assert_eq!(
+        python,
+        "before_decode_request,after_decode_request,after_predict,after_encode_response"
     );
 
     // Continuous batching: same token list and encoded response.

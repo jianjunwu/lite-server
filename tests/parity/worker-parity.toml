@@ -79,7 +79,7 @@ python = "LitAPI data/lifecycle callbacks"
 rust = "Backend callbacks through Callback"
 flag = "CALLBACKS"
 fixtures = ["callback_audit"]
-levels = ["C0", "C1", "C2", "C3"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
 exceptions = []
 
 [[capability]]
