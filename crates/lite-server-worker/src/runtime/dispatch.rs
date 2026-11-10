@@ -620,7 +620,7 @@ fn stream_done_frame(stream_id: &str, metrics: Option<pb::Metrics>) -> pb::Respo
     }
 }
 
-fn stream_error_response(stream_id: String, error: &BackendError) -> pb::Response {
+pub(crate) fn stream_error_response(stream_id: String, error: &BackendError) -> pb::Response {
     let body = serde_json::json!({
         "error": {
             "type": error.kind().wire_type(),

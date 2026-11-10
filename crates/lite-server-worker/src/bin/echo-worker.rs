@@ -12,7 +12,11 @@ use lite_server_worker_protocol::{CapabilitySet, WorkerMetadata};
 use serde_json::{json, Value};
 
 #[derive(Default)]
-struct Echo;
+struct Echo {
+    /// Incremented by `on_file_changed`; requests opt into reporting it so
+    /// tests can observe a weight/config hot-swap without a restart.
+    generation: u64,
+}
 
 impl Backend for Echo {
     type Input = Value;
@@ -20,7 +24,7 @@ impl Backend for Echo {
     type BatchedInput = Vec<Value>;
     type BatchedOutput = Vec<Value>;
 
-    // W7/W8/W9 advertise unary, batch, and stream.
+    // W7-W10 advertise unary, batch, stream, and the lifecycle surface.
     const CAPABILITIES: CapabilitySet = CapabilitySet {
         unary: true,
         batch: true,
@@ -56,11 +60,36 @@ impl Backend for Echo {
         input: Self::Input,
         _ctx: &RequestContext,
     ) -> Result<Self::Output, BackendError> {
-        let output = match input.get("input").and_then(Value::as_i64) {
+        if input.get("panic").and_then(Value::as_bool).unwrap_or(false) {
+            // Deliberate failure-isolation probe: the runtime must contain
+            // this panic at the request boundary and keep serving.
+            panic!("echo backend panic requested by input");
+        }
+        let mut output = match input.get("input").and_then(Value::as_i64) {
             Some(value) => json!({ "output": value.saturating_mul(2) }),
             None => json!({ "output": input }),
         };
+        if input
+            .get("include_generation")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Some(object) = output.as_object_mut() {
+                object.insert("generation".to_string(), json!(self.generation));
+            }
+        }
         Ok(output)
+    }
+
+    async fn on_file_changed(
+        &mut self,
+        _changed: &[std::path::PathBuf],
+        _ctx: &lite_server_worker::ChangeContext<'_>,
+    ) -> Result<lite_server_worker::ChangeOutcome, BackendError> {
+        // Weight/config hot-swap: refresh in place and keep serving. Source
+        // changes would return RestartRequired (the core restarts the worker).
+        self.generation += 1;
+        Ok(lite_server_worker::ChangeOutcome::Reloaded)
     }
 
     async fn encode_response(
@@ -131,7 +160,7 @@ impl Backend for Echo {
 }
 
 fn main() {
-    if let Err(error) = lite_server_worker::run(Echo) {
+    if let Err(error) = lite_server_worker::run(Echo::default()) {
         eprintln!("[ERROR] echo worker failed: {error}");
         std::process::exit(1);
     }

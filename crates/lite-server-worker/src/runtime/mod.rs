@@ -337,9 +337,30 @@ fn socket_loop<B: Backend>(
 
             let state = state.clone();
             let outbound = outbound.clone();
+            let uid = request.uid.clone();
+            let stream_id = match &request.payload {
+                Some(pb::request::Payload::Stream(stream)) => Some(stream.stream_id.clone()),
+                _ => None,
+            };
             pending.push(handle.spawn(async move {
-                if let Outcome::Reply(response) = state.handle(&outbound, request).await {
-                    outbound.send(response.encode_to_vec());
+                // Contain a backend panic at the request boundary: the client
+                // gets an explicit internal error and the worker keeps serving
+                // (the supervisor owns crash/respawn for process-level faults).
+                use futures::FutureExt;
+                let outcome = std::panic::AssertUnwindSafe(state.handle(&outbound, request))
+                    .catch_unwind()
+                    .await;
+                match outcome {
+                    Ok(Outcome::Reply(response)) => outbound.send(response.encode_to_vec()),
+                    Ok(_) => {}
+                    Err(_) => {
+                        let error = crate::error::BackendError::internal("backend panicked");
+                        let response = match stream_id {
+                            Some(stream_id) => dispatch::stream_error_response(stream_id, &error),
+                            None => dispatch::error_response(uid, &error),
+                        };
+                        outbound.send(response.encode_to_vec());
+                    }
                 }
             }));
             pending.retain(|task| !task.is_finished());

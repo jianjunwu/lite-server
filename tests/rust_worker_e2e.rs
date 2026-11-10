@@ -1,4 +1,4 @@
-//! End-to-end coverage for the Rust worker backend (W7/W8/W9).
+//! End-to-end coverage for the Rust worker backend (W7-W10).
 //!
 //! Boots the real core with `backend: rust`, loads the `echo-worker` reference
 //! backend built from `crates/lite-server-worker`, and exercises the same HTTP
@@ -45,7 +45,7 @@ fn next_test_port() -> u16 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn unique_repo(model: &str, max_batch_size: u32, batch_timeout: f32, stream: bool) -> PathBuf {
+fn unique_repo(model: &str, extra_config: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -56,22 +56,34 @@ fn unique_repo(model: &str, max_batch_size: u32, batch_timeout: f32, stream: boo
     ));
     let version_dir = repo.join(model).join("1");
     std::fs::create_dir_all(version_dir.join("bin")).unwrap();
+    std::fs::create_dir_all(version_dir.join("warmup")).unwrap();
+    std::fs::write(version_dir.join("warmup/input.json"), "{\"input\": 1}\n").unwrap();
     std::fs::write(version_dir.join("worker.toml"), "name = \"echo\"\n").unwrap();
-    std::fs::write(
-        version_dir.join("config.yaml"),
-        format!(
-            "backend: rust\n\
-             backend_manifest: worker.toml\n\
-             backend_executable: bin/echo-worker\n\
-             max_batch_size: {max_batch_size}\n\
-             batch_timeout: {batch_timeout}\n\
-             stream: {stream}\n\
-             accelerator: cpu\n\
-             devices: 1\n\
-             workers_per_device: 1\n"
-        ),
-    )
-    .unwrap();
+    // Only emit a default when the caller did not override it: duplicate
+    // YAML keys are a parse error.
+    let mut config = String::from(
+        "backend: rust\n\
+         backend_manifest: worker.toml\n\
+         backend_executable: bin/echo-worker\n\
+         accelerator: cpu\n\
+         devices: 1\n\
+         workers_per_device: 1\n",
+    );
+    for (key, default) in [
+        ("max_batch_size", "1"),
+        ("batch_timeout", "0.0"),
+        ("stream", "false"),
+    ] {
+        let overridden = extra_config
+            .lines()
+            .any(|line| line.trim_start().starts_with(&format!("{key}:")));
+        if !overridden {
+            config.push_str(&format!("{key}: {default}\n"));
+        }
+    }
+    config.push_str(extra_config);
+    config.push('\n');
+    std::fs::write(version_dir.join("config.yaml"), config).unwrap();
     let destination = version_dir.join("bin/echo-worker");
     std::fs::copy(echo_worker_bin(), &destination).unwrap();
     let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
@@ -151,14 +163,9 @@ async fn wait_model_ready(base: &str, model: &str) {
     panic!("model {model} did not become ready");
 }
 
-async fn boot_with(
-    model: &str,
-    max_batch_size: u32,
-    batch_timeout: f32,
-    stream: bool,
-) -> (ServerGuard, String) {
+async fn boot_with(model: &str, extra_config: &str) -> (ServerGuard, String, PathBuf) {
     let port = next_test_port();
-    let repo = unique_repo(model, max_batch_size, batch_timeout, stream);
+    let repo = unique_repo(model, extra_config);
     let server = ServerGuard::start(&[
         "--port",
         &port.to_string(),
@@ -181,11 +188,12 @@ async fn boot_with(
         .expect("load request");
     assert_eq!(resp.status(), 200, "load failed: {:?}", resp.text().await);
     wait_model_ready(&base, model).await;
-    (server, base)
+    (server, base, repo)
 }
 
 async fn boot(model: &str) -> (ServerGuard, String) {
-    boot_with(model, 1, 0.0, false).await
+    let (server, base, _repo) = boot_with(model, "").await;
+    (server, base)
 }
 
 #[tokio::test]
@@ -230,7 +238,8 @@ async fn rust_worker_serves_unary_and_reports_ready() {
 #[tokio::test]
 #[serial]
 async fn rust_worker_serves_aggregated_batch() {
-    let (server, base) = boot_with("rust_batch", 2, 0.2, false).await;
+    let (server, base, _repo) =
+        boot_with("rust_batch", "max_batch_size: 2\nbatch_timeout: 0.2\n").await;
     let client = reqwest::Client::new();
 
     // Fire both requests before the first is dispatched so the queue forms a
@@ -271,7 +280,7 @@ async fn rust_worker_serves_aggregated_batch() {
 #[tokio::test]
 #[serial]
 async fn rust_worker_streams_sse_chunks_then_done() {
-    let (server, base) = boot_with("rust_stream", 1, 0.0, true).await;
+    let (server, base, _repo) = boot_with("rust_stream", "stream: true\n").await;
     let client = reqwest::Client::new();
 
     let resp = client
@@ -311,6 +320,169 @@ async fn rust_worker_streams_sse_chunks_then_done() {
         assert_eq!(chunk["chunk"], json!(index));
     }
     assert_eq!(data_lines[3], "data: [DONE]");
+
+    drop(server);
+}
+
+async fn infer_json(base: &str, model: &str, body: Value) -> (reqwest::StatusCode, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v2/models/{model}/infer"))
+        .json(&body)
+        .send()
+        .await
+        .expect("infer request");
+    let status = resp.status();
+    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_health_reports_a_healthy_worker() {
+    let (server, base) = boot("rust_health").await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .get(format!("{base}/v2/models/rust_health/health"))
+        .send()
+        .await
+        .expect("health request");
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["healthy_workers"], json!(1), "{body}");
+    assert_eq!(body["total_workers"], json!(1), "{body}");
+    assert_eq!(body["workers"][0]["healthy"], json!(true), "{body}");
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_runs_warmup_before_ready() {
+    let (server, base, _repo) = boot_with(
+        "rust_warmup",
+        "policies:\n\
+           warmup:\n\
+             enabled: true\n\
+             samples:\n\
+               - input_ref: warmup/input.json\n\
+                 iterations: 1\n",
+    )
+    .await;
+
+    // Readiness is published only after warmup finishes, so a successful
+    // inference here proves the warmup request ran through the Rust worker.
+    let (status, body) = infer_json(&base, "rust_warmup", json!({"input": 3})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["output"], json!(6));
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_hot_swaps_weights_without_restart() {
+    // The default pattern is `*.py` (Python source); a Rust backend declares
+    // the weight/config files it can hot-swap.
+    let (server, base, repo) = boot_with(
+        "rust_hot",
+        "hot_reload: true\nhot_reload_patterns: [worker.toml]\n",
+    )
+    .await;
+
+    let (status, body) = infer_json(
+        &base,
+        "rust_hot",
+        json!({"input": 1, "include_generation": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["generation"], json!(0));
+
+    std::fs::write(
+        repo.join("rust_hot/1/worker.toml"),
+        "name = \"echo\"\nweights_version = \"2\"\n",
+    )
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut generation = 0;
+    while tokio::time::Instant::now() < deadline {
+        let (status, body) = infer_json(
+            &base,
+            "rust_hot",
+            json!({"input": 1, "include_generation": true}),
+        )
+        .await;
+        if status == 200 {
+            generation = body["generation"].as_u64().unwrap_or_default();
+            if generation >= 1 {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        generation >= 1,
+        "on_file_changed must refresh the backend in place; generation stayed {generation}"
+    );
+
+    // Still serving: the reload did not restart the worker.
+    let (status, _) = infer_json(&base, "rust_hot", json!({"input": 2})).await;
+    assert_eq!(status, 200);
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_contains_backend_panics_per_request() {
+    let (server, base) = boot("rust_panic").await;
+
+    let (status, body) = infer_json(&base, "rust_panic", json!({"panic": true})).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("backend panicked"),
+        "a contained panic must surface as a backend error: {body}"
+    );
+
+    // The panic did not take the worker down.
+    let (status, body) = infer_json(&base, "rust_panic", json!({"input": 4})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["output"], json!(8));
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_survives_max_requests_recycle() {
+    let (server, base, _repo) =
+        boot_with("rust_recycle", "max_requests: 1\nmax_requests_jitter: 0\n").await;
+
+    let (status, body) = infer_json(&base, "rust_recycle", json!({"input": 1})).await;
+    assert_eq!(status, 200, "{body}");
+
+    // The worker is recycled after the first request; give the stop+spawn
+    // window time to complete, then the replacement must serve without a
+    // manual reload.
+    sleep(Duration::from_secs(2)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, body) = infer_json(&base, "rust_recycle", json!({"input": 2})).await;
+        if status == 200 {
+            assert_eq!(body["output"], json!(4));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "recycled worker never served; last status {status}: {body}"
+        );
+        sleep(Duration::from_millis(250)).await;
+    }
 
     drop(server);
 }
