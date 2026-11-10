@@ -132,7 +132,7 @@ pub struct KserveEnvelope {
 /// passed through in `extra` so a backend still receives non-semantic fields
 /// (temperature, tools, response_format, ...). O2-O3 own the full schema and
 /// the Python adapter.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub model: Option<String>,
     #[serde(default)]

@@ -463,6 +463,10 @@
     ],
     [
       "request_context",
+      "domain"
+    ],
+    [
+      "request_context",
       "http"
     ],
     [

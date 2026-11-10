@@ -5,6 +5,9 @@
 //! stable `lite_server::domain` re-export surface. It is pure: no transport or
 //! `axum`/`tonic`/`zmq` dependency (enforced by `tools/check_architecture.py`).
 
+pub use hints::RequestHints;
 pub use lite_server_worker_protocol::{
     BackendKind, CapabilitySet, OpenAiCapabilities, ProtocolCapabilities,
 };
+
+pub mod hints;

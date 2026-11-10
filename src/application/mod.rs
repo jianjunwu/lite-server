@@ -9,5 +9,6 @@
 pub mod capability_gate;
 pub mod deps;
 pub mod ir;
+pub mod resolved_request;
 
 pub use deps::InferenceDeps;

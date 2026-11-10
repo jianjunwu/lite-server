@@ -220,33 +220,7 @@ impl<S: Send + Sync> FromRequestParts<S> for RequestContext {
     }
 }
 
-/// P8-1 (B3): request envelope hints — additive scheduling hints an upstream
-/// gateway/orchestrator MAY attach. Consumption state (2026-08-02):
-/// - `priority` → B1 多级优先级队列（P-FLOW 已消费）；
-/// - `affinity_key` → 内容亲和路由：无 `sequence_id` 时作 rendezvous 哈希 key
-///   （`sequence_id` 是其特例，两者同时在时 `sequence_id` 优先）；
-/// - `direct_worker_id` → 直连钉住：提交时校验（不存在/已剔除 → 400/
-///   InvalidArgument），dispatch 优先于一切挑选。
-///
-/// `expected_cost`（容量感知 picker 的预留字段）已移除——定义即债务；容量
-/// 感知 picker 落地时以 additive header 重新引入（§2.2 观察名单）。
-///
-/// All fields are unauthenticated hints, not an isolation boundary — a client
-/// can influence its own routing/landing but cannot cross model or tenant
-/// boundaries (those stay enforced by `access_control` + worker model scope).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RequestHints {
-    /// Scheduling priority (lower = higher priority). Consumed by the B1
-    /// multi-level priority queue (P-FLOW).
-    pub priority: Option<i32>,
-    /// Generic content-affinity key. `sequence_id` is its special case; when
-    /// both are present the explicit `sequence_id` wins.
-    pub affinity_key: Option<String>,
-    /// Direct-mode: caller names a specific `worker_id` ("gateway citizen"
-    /// extension — the server does not take over the decision). Validated at
-    /// submit (unknown/ejected worker → 400 / InvalidArgument).
-    pub direct_worker_id: Option<u32>,
-}
+pub use crate::domain::RequestHints;
 
 impl RequestHints {
     /// Parse envelope hints off inbound HTTP headers. Unknown / malformed
@@ -269,12 +243,6 @@ impl RequestHints {
                 .map(|s| s.to_string()),
             direct_worker_id: get("x-lite-worker-id").and_then(|s| s.parse().ok()),
         }
-    }
-
-    /// `true` when no hint was supplied (the common case) — lets callers skip
-    /// the debug log and any future consumption work cheaply.
-    pub fn is_empty(&self) -> bool {
-        self.priority.is_none() && self.affinity_key.is_none() && self.direct_worker_id.is_none()
     }
 }
 

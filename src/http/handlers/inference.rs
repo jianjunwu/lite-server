@@ -21,6 +21,74 @@ use uuid::Uuid;
 
 // ===== Inference =====
 
+/// Map the transport-detected semantic protocol onto the IR vocabulary.
+pub(crate) fn client_protocol(
+    protocol: crate::protocol::ApiProtocol,
+) -> crate::application::ir::ClientProtocol {
+    use crate::application::ir::ClientProtocol;
+    use crate::protocol::ApiProtocol;
+    match protocol {
+        ApiProtocol::Legacy => ClientProtocol::Native,
+        ApiProtocol::Kserve => ClientProtocol::Kserve,
+        ApiProtocol::OpenaiCompact => ClientProtocol::OpenAi,
+    }
+}
+
+/// Build the T2 envelope from the transport-classified body.
+///
+/// Native and KServe payloads stay byte-resident (the IR is a view, not a
+/// copy). OpenAI bodies are decoded into the typed chat shape; richer OpenAI
+/// endpoints keep non-semantic fields in `extra`.
+fn build_infer_envelope(
+    protocol: crate::protocol::ApiProtocol,
+    body: &RequestBody,
+    headers: &HeaderMap,
+    route: &str,
+    model: &str,
+    version: &str,
+) -> crate::application::ir::InferEnvelope {
+    use crate::application::ir::{
+        ChatRequest, ClientProtocol, EnvelopeMeta, EnvelopePayload, InferEnvelope, KserveEnvelope,
+        NativeEnvelope, ProtocolHeaders,
+    };
+    let protocol = client_protocol(protocol);
+    let meta = EnvelopeMeta {
+        path: route.to_string(),
+        protocol,
+        model: Some(model.to_string()),
+        version: Some(version.to_string()),
+        stream: false,
+        deadline_unix_ns: None,
+        headers: ProtocolHeaders::new(headers.iter().filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|v| (name.as_str().to_string(), v.to_string()))
+        })),
+    };
+    let payload = match protocol {
+        ClientProtocol::Native => EnvelopePayload::Native(NativeEnvelope {
+            payload: body.bytes(),
+            content_type: body.content_type(),
+        }),
+        ClientProtocol::Kserve => {
+            let bytes = body.bytes();
+            let tail = body.json_head_len().map(|head_len| bytes.slice(head_len..));
+            EnvelopePayload::Kserve(KserveEnvelope {
+                head: match body.json_head_len() {
+                    Some(head_len) => bytes.slice(..head_len),
+                    None => bytes,
+                },
+                tail,
+            })
+        }
+        ClientProtocol::OpenAi => EnvelopePayload::OpenAiChat(
+            serde_json::from_slice::<ChatRequest>(&body.bytes()).unwrap_or_default(),
+        ),
+    };
+    InferEnvelope::new(meta, payload)
+}
+
 /// Shared RequestBody → EnsembleValue translation for the ensemble dispatch
 /// (unary + SSE/OpenAI/decoupled endpoints — thin wire adaptation, the DAG
 /// orchestration itself stays in ensemble.rs).
@@ -302,18 +370,43 @@ async fn do_infer(
         return Err(e);
     }
 
+    // T2: resolve once, after model/version resolution and the auth and
+    // rate-limit decisions. Everything downstream reads this value; no stage
+    // patches it.
+    let resolved = crate::application::resolved_request::ResolvedRequest::resolve(
+        crate::application::resolved_request::ResolvedRequestParts {
+            request_id: request_id.clone(),
+            protocol: client_protocol(protocol),
+            model: model_name.clone(),
+            version: resolved_version.clone(),
+            route: route.clone(),
+            ensemble: mv.model_type == ModelType::Ensemble,
+            config: mv.config,
+            capabilities: mv.capabilities,
+            hints: crate::request_context::RequestHints::from_http(&headers),
+            envelope: build_infer_envelope(
+                protocol,
+                &body,
+                &headers,
+                &route,
+                &model_name,
+                &resolved_version,
+            ),
+        },
+    );
+
     // Ensembles have no backend of their own; their steps are gated when they
     // execute. A model backend must advertise the protocol and the unary
     // operation, or the request would fail inside the worker.
-    if mv.model_type != ModelType::Ensemble {
+    if !resolved.ensemble {
         for required in [
             super::protocol_capability(protocol),
             crate::application::capability_gate::RequestCapability::Unary,
         ] {
             if let Err(e) = crate::application::capability_gate::ensure_capability(
-                &model_name,
-                &resolved_version,
-                &mv.capabilities,
+                &resolved.model,
+                &resolved.version,
+                &resolved.capabilities,
                 required,
             ) {
                 record_reject(true, &resolved_version, &e);
@@ -323,7 +416,7 @@ async fn do_infer(
     }
 
     // Handle ensemble
-    if mv.model_type == ModelType::Ensemble {
+    if resolved.ensemble {
         let ensemble_input = match ensemble_input_from_body(&body) {
             Ok(v) => v,
             Err(e) => {
@@ -402,29 +495,27 @@ async fn do_infer(
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-    // P8-1 (B3): envelope hints — debug 记录；消费点在队列（priority/affinity_key/direct_worker_id）。
-    let hints = crate::request_context::RequestHints::from_http(&headers);
-    if !hints.is_empty() {
-        tracing::debug!(?hints, "envelope hints received");
+    if !resolved.hints.is_empty() {
+        tracing::debug!(hints = ?resolved.hints, "envelope hints received");
     }
 
     // Fire InferenceRequest callback (before values are moved into meta)
     let req_ctx = crate::callback::InferenceContext {
-        model_name: model_name.clone(),
-        version: resolved_version.clone(),
-        route: route.clone(),
+        model_name: resolved.model.clone(),
+        version: resolved.version.clone(),
+        route: resolved.route.clone(),
         protocol: crate::callback::Protocol::Http,
-        request_id: request_id.clone(),
+        request_id: resolved.request_id.clone(),
         client_ip: client_ip.clone(),
         elapsed_us: None,
     };
     crate::callback::fire_inference_request(&state.callback_runner, &req_ctx);
 
     let meta = pb::RequestMeta {
-        route,
+        route: resolved.route.clone(),
         headers: header_map,
         client_ip,
-        request_id,
+        request_id: resolved.request_id.clone(),
         timestamp_ns,
         payload: payload_bytes,
         sequence_id,
