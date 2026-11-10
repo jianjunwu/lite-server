@@ -147,6 +147,33 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
         )
 "#;
 
+const MODEL_CB_PY: &str = r#"
+from lite_server import LitAPI
+
+
+class Model(LitAPI):
+    def setup(self, device):
+        self.limits = {}
+
+    def decode_request(self, request, ctx=None):
+        return request
+
+    def predict(self, x):
+        return {"output": x}
+
+    def prefill(self, uid, decoded_input):
+        self.limits[uid] = decoded_input.get("max_tokens", 3)
+
+    def step(self, active_sequences):
+        return ["tok" for _ in active_sequences]
+
+    def has_finished(self, uid, token, generated):
+        return len(generated) >= self.limits.get(uid, 3)
+
+    async def encode_response(self, output, ctx=None):
+        return {"count": len(output), "text": " ".join(output), "tokens": output}
+"#;
+
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -213,6 +240,35 @@ fn unique_repo() -> PathBuf {
     )
     .unwrap();
     let destination = rust_version.join("bin/echo-worker");
+    std::fs::copy(echo_worker_binary(), &destination).unwrap();
+    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&destination, permissions).unwrap();
+
+    // Continuous-batching models are separate: enabling CB changes the whole
+    // request pipeline for a version and would hide the unary/OpenAI paths.
+    let python_cb = repo.join("py_cb").join("1");
+    std::fs::create_dir_all(&python_cb).unwrap();
+    std::fs::write(python_cb.join("model.py"), MODEL_CB_PY).unwrap();
+    std::fs::write(python_cb.join("config.yaml"), "continuous_batching: true\n").unwrap();
+
+    let rust_cb = repo.join("rust_cb").join("1");
+    std::fs::create_dir_all(rust_cb.join("bin")).unwrap();
+    std::fs::write(rust_cb.join("worker.toml"), "name = \"echo\"\n").unwrap();
+    std::fs::write(
+        rust_cb.join("config.yaml"),
+        "backend: rust\n\
+         backend_manifest: worker.toml\n\
+         backend_executable: bin/echo-worker\n\
+         accelerator: cpu\n\
+         devices: 1\n\
+         workers_per_device: 1\n\
+         max_batch_size: 2\n\
+         batch_timeout: 0.0\n\
+         continuous_batching: true\n",
+    )
+    .unwrap();
+    let destination = rust_cb.join("bin/echo-worker");
     std::fs::copy(echo_worker_binary(), &destination).unwrap();
     let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
@@ -288,7 +344,7 @@ async fn boot() -> (Server, String) {
         assert!(tokio::time::Instant::now() < deadline, "core did not start");
         sleep(Duration::from_millis(100)).await;
     }
-    for model in ["py_echo", "rust_echo"] {
+    for model in ["py_echo", "rust_echo", "py_cb", "rust_cb"] {
         let resp = client
             .post(format!(
                 "{base}/v2/repository/models/{model}/versions/1/load"
@@ -666,6 +722,25 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
         normalize(rust),
         "error envelope mapping diverged"
     );
+
+    // Continuous batching: same token list and encoded response.
+    let python = unary(
+        &client,
+        &base,
+        "/v2/models/py_cb/infer",
+        json!({"max_tokens": 3}),
+    )
+    .await;
+    let rust = unary(
+        &client,
+        &base,
+        "/v2/models/rust_cb/infer",
+        json!({"max_tokens": 3}),
+    )
+    .await;
+    assert_eq!(python, rust, "continuous-batching wire diverged");
+    assert_eq!(python["count"], 3);
+    assert_eq!(python["text"], "tok tok tok");
 
     drop(server);
 }

@@ -61,7 +61,7 @@ python = "LitAPI.prefill / step / has_finished"
 rust = "Backend::prefill / step / has_finished"
 flag = "CONTINUOUS_BATCHING"
 fixtures = ["stream_tokens"]
-levels = ["C1", "C2", "C3"]
+levels = ["C1", "C2", "C3", "C4"]
 exceptions = []
 
 [[capability]]

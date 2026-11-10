@@ -241,7 +241,7 @@ impl Backend for Echo {
     ) -> Result<Vec<bytes::Bytes>, BackendError> {
         Ok(active
             .iter()
-            .map(|sequence| bytes::Bytes::from(format!("tok-{}", sequence.id.0)))
+            .map(|_| bytes::Bytes::from_static(b"tok"))
             .collect())
     }
 
@@ -264,8 +264,12 @@ impl Backend for Echo {
             .iter()
             .map(|token| String::from_utf8_lossy(token).into_owned())
             .collect();
-        WorkerResponse::json(&json!({"count": tokens.len(), "tokens": tokens}))
-            .map_err(|error| BackendError::internal(error.to_string()))
+        WorkerResponse::json(&json!({
+            "count": tokens.len(),
+            "text": tokens.join(" "),
+            "tokens": tokens,
+        }))
+        .map_err(|error| BackendError::internal(error.to_string()))
     }
 
     fn routes(&self) -> Vec<RouteSpec> {
