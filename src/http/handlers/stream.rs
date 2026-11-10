@@ -902,6 +902,9 @@ async fn sse_infer_impl(
         let mut output_bytes: u64 = 0;
         // G5:per-stream chunk 数(close 日志字段,收口统一上报,非 metric)。
         let mut chunks: u64 = 0;
+        // A typed chat stream that already emitted an in-band error must not
+        // append a synthesized finish chunk or `[DONE]`.
+        let mut chat_failed = false;
         // m7: ensemble text streams are validated as ONE logical UTF-8
         // sequence — a multi-byte codepoint split across chunk boundaries is
         // buffered here (≤3 bytes) instead of being misread as binary.
@@ -1093,40 +1096,47 @@ async fn sse_infer_impl(
                         }
                         _ => None,
                     };
+                    chat_failed = true;
                     // Task D: terminal Error frame → InferenceResponse.
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
                     Some(sse_error_event(sse_protocol, structured, &e.message))
                 }
                 Some(pb::stream_response::Payload::Done(done)) => {
-                    prometheus::record_worker_metrics(&model_name, &resolved_version, done.metrics.as_ref());
-                    // Task D: terminal Done frame → InferenceResponse.
-                    crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
-                    // A non-empty pending tail here means the worker truncated
-                    // a multi-byte codepoint at stream end (protocol bug) —
-                    // the held bytes are dropped; surface it for debugging.
-                    if !utf8_pending.is_empty() {
-                        tracing::warn!(
-                            stream_id = %stream_id,
-                            "ensemble stream ended with an incomplete UTF-8 tail; bytes dropped"
-                        );
-                    }
-                    if let Some(chat) = chat_stream.as_mut() {
-                        for data in chat.finish_frames() {
-                            let Some(event) = render_sse_frame(
-                                sse_protocol,
-                                sse_codec.stream_frames().chunk(bytes::Bytes::from(data)),
-                            ) else {
-                                continue;
-                            };
-                            let _ = streaming::send_bounded(
-                                stream_deadline,
-                                stream_idle,
-                                event_tx.send(Ok(event)),
-                            )
-                            .await;
+                    if chat_failed {
+                        // The in-band error event is the terminal frame; do not
+                        // synthesize a finish chunk or `[DONE]` after it.
+                        None
+                    } else {
+                        prometheus::record_worker_metrics(&model_name, &resolved_version, done.metrics.as_ref());
+                        // Task D: terminal Done frame → InferenceResponse.
+                        crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
+                        // A non-empty pending tail here means the worker truncated
+                        // a multi-byte codepoint at stream end (protocol bug) —
+                        // the held bytes are dropped; surface it for debugging.
+                        if !utf8_pending.is_empty() {
+                            tracing::warn!(
+                                stream_id = %stream_id,
+                                "ensemble stream ended with an incomplete UTF-8 tail; bytes dropped"
+                            );
                         }
+                        if let Some(chat) = chat_stream.as_mut() {
+                            for data in chat.finish_frames() {
+                                let Some(event) = render_sse_frame(
+                                    sse_protocol,
+                                    sse_codec.stream_frames().chunk(bytes::Bytes::from(data)),
+                                ) else {
+                                    continue;
+                                };
+                                let _ = streaming::send_bounded(
+                                    stream_deadline,
+                                    stream_idle,
+                                    event_tx.send(Ok(event)),
+                                )
+                                .await;
+                            }
+                        }
+                        render_sse_frame(sse_protocol, sse_codec.stream_frames().end())
                     }
-                    render_sse_frame(sse_protocol, sse_codec.stream_frames().end())
                 }
                 _ => None,
             };
