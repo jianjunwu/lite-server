@@ -28,3 +28,44 @@ pub fn content_etag(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- P4-1: gRPC host resolution (TCP follow / UDS fallback / explicit unix:) ---
+
+    #[test]
+    fn resolve_grpc_host_follows_server_host_when_unset() {
+        // grpc.host None + server.host TCP → follow server.host.
+        assert_eq!(resolve_grpc_host(None, "0.0.0.0"), "0.0.0.0".to_string());
+    }
+
+    #[test]
+    fn resolve_grpc_host_falls_back_to_loopback_when_server_is_uds() {
+        // grpc.host None + server.host is a UDS → gRPC cannot share the socket,
+        // fall back to loopback TCP (blueprint §4.1 P4-1).
+        assert_eq!(
+            resolve_grpc_host(None, "unix:/tmp/x.sock"),
+            "127.0.0.1".to_string()
+        );
+    }
+
+    #[test]
+    fn resolve_grpc_host_explicit_unix_takes_uds() {
+        // Explicit grpc.host = unix:/path → gRPC listens on that UDS.
+        assert_eq!(
+            resolve_grpc_host(Some("unix:/run/lite.sock"), "0.0.0.0"),
+            "unix:/run/lite.sock".to_string()
+        );
+    }
+
+    #[test]
+    fn resolve_grpc_host_explicit_tcp_takes_that_host() {
+        // Explicit grpc.host = a plain host overrides server.host.
+        assert_eq!(
+            resolve_grpc_host(Some("10.0.0.5"), "0.0.0.0"),
+            "10.0.0.5".to_string()
+        );
+    }
+}

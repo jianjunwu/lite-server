@@ -23,6 +23,7 @@ use crate::transport::zmq::WorkerZmqClient;
 use crate::worker::protocol::RouteDecl;
 use dashmap::DashMap;
 use health::GrpcHealthHandle;
+pub use health::{HealthReporter, ServingState};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;

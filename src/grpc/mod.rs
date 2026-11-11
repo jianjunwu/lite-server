@@ -18,6 +18,7 @@ pub mod interceptor;
 mod auth;
 mod canary;
 mod error;
+mod health_sink;
 mod metadata;
 mod payload;
 mod protocol_adapter;
@@ -639,15 +640,6 @@ impl LiteServer for GrpcService {
     }
 }
 
-/// Resolve the effective gRPC bind host (P4-1).
-///
-/// - `grpc.host` set → use it verbatim (`unix:/path` ⇒ UDS, else a TCP host).
-/// - `grpc.host` None + `server.host` is a UDS (`unix:/path`) → gRPC cannot
-///   share the HTTP socket, fall back to TCP `127.0.0.1`.
-/// - `grpc.host` None + `server.host` is TCP → follow `server.host`.
-#[cfg(test)]
-pub(crate) use crate::config::resolve_grpc_host;
-
 /// Options for [`start_grpc_server`] — named fields instead of a
 /// 15-positional-arg list (1.96 too_many_arguments batch; aligns with the
 /// HTTP side's `ServerOptions` precedent, 85313c5).
@@ -781,9 +773,8 @@ pub async fn start_grpc_server(
     // the WorkerManager, which syncs "" and per-model services on every
     // status transition and coordinator tick (phase 3).
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
-    worker_manager
-        .set_grpc_health_reporter(health_reporter)
-        .await;
+    let reporter = Arc::new(health_sink::TonicHealthReporter::new(health_reporter));
+    worker_manager.set_grpc_health_reporter(reporter).await;
     worker_manager.sync_grpc_health().await;
     let health_service = tonic::codegen::InterceptedService::new(
         health_service,
@@ -1310,42 +1301,6 @@ mod tests {
             http2_keepalive_params(&timeout_zero),
             Some((Duration::from_secs(30), Duration::from_secs(20))),
             "timeout 0 must fall back to the 20s default, not a zero timeout that drops the connection after the first ping"
-        );
-    }
-
-    // --- P4-1: gRPC host resolution (TCP follow / UDS fallback / explicit unix:) ---
-
-    #[test]
-    fn resolve_grpc_host_follows_server_host_when_unset() {
-        // grpc.host None + server.host TCP → follow server.host.
-        assert_eq!(resolve_grpc_host(None, "0.0.0.0"), "0.0.0.0".to_string());
-    }
-
-    #[test]
-    fn resolve_grpc_host_falls_back_to_loopback_when_server_is_uds() {
-        // grpc.host None + server.host is a UDS → gRPC cannot share the socket,
-        // fall back to loopback TCP (blueprint §4.1 P4-1).
-        assert_eq!(
-            resolve_grpc_host(None, "unix:/tmp/x.sock"),
-            "127.0.0.1".to_string()
-        );
-    }
-
-    #[test]
-    fn resolve_grpc_host_explicit_unix_takes_uds() {
-        // Explicit grpc.host = unix:/path → gRPC listens on that UDS.
-        assert_eq!(
-            resolve_grpc_host(Some("unix:/run/lite.sock"), "0.0.0.0"),
-            "unix:/run/lite.sock".to_string()
-        );
-    }
-
-    #[test]
-    fn resolve_grpc_host_explicit_tcp_takes_that_host() {
-        // Explicit grpc.host = a plain host overrides server.host.
-        assert_eq!(
-            resolve_grpc_host(Some("10.0.0.5"), "0.0.0.0"),
-            "10.0.0.5".to_string()
         );
     }
 

@@ -10,10 +10,25 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-/// gRPC Health reporter state: the tonic reporter plus the set of per-model
-/// services currently published, so unloaded models can be cleared.
+/// Transport-neutral health status pushed through [`HealthReporter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServingState {
+    Serving,
+    NotServing,
+}
+
+/// Sink for per-service health status. The gRPC adapter implements this over
+/// tonic's `HealthReporter`, so the worker supervisor never names tonic.
+#[async_trait::async_trait]
+pub trait HealthReporter: Send + Sync {
+    async fn set_service_status(&self, service: &str, status: ServingState);
+    async fn clear_service_status(&self, service: &str);
+}
+
+/// gRPC Health reporter state: the transport-neutral reporter plus the set of
+/// per-model services currently published, so unloaded models can be cleared.
 pub(super) struct GrpcHealthState {
-    reporter: tonic_health::server::HealthReporter,
+    reporter: Arc<dyn HealthReporter>,
     known_models: std::collections::HashSet<String>,
     /// C3 (P4-2): once true, the overall "" service is forced NOT_SERVING so the
     /// gRPC LB health check摘流 during graceful shutdown.
@@ -35,8 +50,6 @@ pub(super) type GrpcHealthHandle = Arc<RwLock<Option<GrpcHealthState>>>;
 /// health and a 503 from inference. Services for models no longer in the
 /// registry are cleared.
 async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
-    use tonic_health::ServingStatus;
-
     let status = registry.server_status();
 
     // P-WARM (§4.3): mirror per-version readiness to Prometheus BEFORE the
@@ -56,14 +69,14 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
     };
 
     let overall = if status.has_serving() {
-        ServingStatus::Serving
+        ServingState::Serving
     } else {
-        ServingStatus::NotServing
+        ServingState::NotServing
     };
     // C3 (P4-2): once draining, force the overall "" service to NOT_SERVING so
     // the gRPC LB health check摘流; per-model statuses still reflect reality.
     let overall = if state.draining {
-        ServingStatus::NotServing
+        ServingState::NotServing
     } else {
         overall
     };
@@ -76,16 +89,16 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
         let version_svc = format!("{}/{}", e.name, e.version);
         let version_serving = e.status.is_serving();
         let version_status = if version_serving {
-            ServingStatus::Serving
+            ServingState::Serving
         } else {
-            ServingStatus::NotServing
+            ServingState::NotServing
         };
         // The P-WARM readiness gauge is written above, outside the reporter
         // scope (gRPC health only carries a binary serving/not-serving per
         // service, and the gauge must exist even when gRPC does not).
         state
             .reporter
-            .set_service_status(version_svc.clone(), version_status)
+            .set_service_status(&version_svc, version_status)
             .await;
         current.insert(version_svc);
 
@@ -104,14 +117,11 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
             .map(|e2| e2.status.is_serving())
             .unwrap_or(false);
         let svc_status = if serving {
-            ServingStatus::Serving
+            ServingState::Serving
         } else {
-            ServingStatus::NotServing
+            ServingState::NotServing
         };
-        state
-            .reporter
-            .set_service_status(e.name.clone(), svc_status)
-            .await;
+        state.reporter.set_service_status(&e.name, svc_status).await;
         current.insert(e.name.clone());
     }
 
@@ -352,7 +362,7 @@ impl WorkerManager {
     }
 
     /// Install the gRPC Health reporter (called once by start_grpc_server).
-    pub async fn set_grpc_health_reporter(&self, reporter: tonic_health::server::HealthReporter) {
+    pub async fn set_grpc_health_reporter(&self, reporter: Arc<dyn HealthReporter>) {
         *self.grpc_health.write().await = Some(GrpcHealthState {
             reporter,
             known_models: std::collections::HashSet::new(),
