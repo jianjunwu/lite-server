@@ -636,16 +636,17 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(crate::rate_limit::RateLimiter::default()),
         ));
-        crate::http::handlers::admin::delete_model_core(
-            &state,
-            &state.access_control,
-            None,
-            Protocol::Http,
-            "mymodel",
-            false,
-        )
-        .await
-        .expect("delete must succeed");
+        state
+            .admin()
+            .delete_model(
+                &state.access_control,
+                None,
+                Protocol::Http,
+                "mymodel",
+                false,
+            )
+            .await
+            .expect("delete must succeed");
 
         let (_removed, restored) = startup_tmp_cleanup(
             &repo,

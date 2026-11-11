@@ -1514,9 +1514,9 @@ class TestAPI(LitAPI):
 
     fn h3_patch_req(
         max_batch_size: i64,
-        mode: crate::http::handlers::config::ConfigPatchMode,
-    ) -> crate::http::handlers::config::ConfigPatchRequest {
-        crate::http::handlers::config::ConfigPatchRequest {
+        mode: crate::application::admin::ConfigPatchMode,
+    ) -> crate::application::admin::ConfigPatchRequest {
+        crate::application::admin::ConfigPatchRequest {
             patch: serde_json::json!({"max_batch_size": max_batch_size}),
             if_match: None,
             force: false,
@@ -1589,14 +1589,15 @@ class TestAPI(LitAPI):
         let tmp = test_repo_dir("h3-write-only");
         let (registry, wm, state) = h3_load_version(&tmp, 1).await;
 
-        crate::http::handlers::config::model_version_config_patch(
-            &state,
-            "m",
-            "1",
-            &h3_patch_req(4, crate::http::handlers::config::ConfigPatchMode::WriteOnly),
-        )
-        .await
-        .unwrap();
+        state
+            .admin()
+            .model_version_config_patch(
+                "m",
+                "1",
+                &h3_patch_req(4, crate::application::admin::ConfigPatchMode::WriteOnly),
+            )
+            .await
+            .unwrap();
 
         let mut last_reload = std::collections::HashMap::new();
         h3_fire_config_event(&tmp, wm.clone(), registry.clone(), &mut last_reload).await;
@@ -1620,17 +1621,15 @@ class TestAPI(LitAPI):
         let tmp = test_repo_dir("h3-apply-reload");
         let (registry, wm, state) = h3_load_version(&tmp, 1).await;
 
-        let out = crate::http::handlers::config::model_version_config_patch(
-            &state,
-            "m",
-            "1",
-            &h3_patch_req(
-                4,
-                crate::http::handlers::config::ConfigPatchMode::ApplyReload,
-            ),
-        )
-        .await
-        .unwrap();
+        let out = state
+            .admin()
+            .model_version_config_patch(
+                "m",
+                "1",
+                &h3_patch_req(4, crate::application::admin::ConfigPatchMode::ApplyReload),
+            )
+            .await
+            .unwrap();
         assert_eq!(out["reloaded"], serde_json::json!(true));
         assert_eq!(
             registry.get("m", Some("1")).unwrap().config.max_batch_size,
@@ -1658,14 +1657,15 @@ class TestAPI(LitAPI):
         let tmp = test_repo_dir("h3-human-edit");
         let (registry, wm, state) = h3_load_version(&tmp, 1).await;
 
-        crate::http::handlers::config::model_version_config_patch(
-            &state,
-            "m",
-            "1",
-            &h3_patch_req(4, crate::http::handlers::config::ConfigPatchMode::WriteOnly),
-        )
-        .await
-        .unwrap();
+        state
+            .admin()
+            .model_version_config_patch(
+                "m",
+                "1",
+                &h3_patch_req(4, crate::application::admin::ConfigPatchMode::WriteOnly),
+            )
+            .await
+            .unwrap();
 
         // A human edit after the PATCH changes the content again — the
         // watcher must reload as usual (suppression keys on the content

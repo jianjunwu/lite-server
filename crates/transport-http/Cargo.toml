@@ -10,18 +10,64 @@ publish = false
 [dependencies]
 engine = { workspace = true }
 transport-common = { workspace = true }
+client-protocol = { workspace = true }
+codec-native = { workspace = true }
+codec-kserve = { workspace = true }
+codec-openai = { workspace = true }
+liteserver-proto = { workspace = true }
 
+# HTTP framework
 axum = { version = "0.7", features = ["ws", "multipart"] }
 axum-server = { version = "0.7", default-features = false }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 http = { workspace = true }
-tokio = { workspace = true }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+http-body-util = { workspace = true }
+tower = { version = "0.4", features = ["util", "limit"] }
 tower-service = "0.3"
+tower-http = { version = "0.6", features = ["compression-gzip", "timeout"] }
+form_urlencoded = "1.2"
+async-compression = { version = "0.4", features = ["tokio", "gzip"] }
+
+# async runtime / io
+tokio = { workspace = true }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+futures = { workspace = true }
+bytes = { workspace = true }
+pin-project = "1.1"
+
+# serialization / protocol messages
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = "0.9"
+mime = { workspace = true }
+prost = { workspace = true }
+prost-types = "0.13"
+bincode = "1.3"
+
+# utilities
+semver = "1.0"
+dashmap = "6.1"
+uuid = { version = "1.10", features = ["v4", "serde"] }
+sha2 = "0.10"
+libc = "0.2"
+prometheus = "0.13"
+tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+lite-server-testkit = { workspace = true }
 rcgen = "0.13"
 uuid = { version = "1.10", features = ["v4"] }
+proptest = "1"
+opentelemetry = { version = "0.30", default-features = false, features = ["trace", "metrics"] }
+tracing-subscriber = { workspace = true }
+tokio-tungstenite = "0.24"
+async-trait = { workspace = true }
+serial_test = "3"
+zmq = { workspace = true }
 
 [lints]
 workspace = true

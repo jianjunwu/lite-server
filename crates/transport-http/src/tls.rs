@@ -3,7 +3,7 @@
 //!
 //! The certificate store and rotation live in `transport-common::tls`.
 
-use engine::request_context::TlsClientPrincipal;
+pub use engine::request_context::TlsClientPrincipal;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;

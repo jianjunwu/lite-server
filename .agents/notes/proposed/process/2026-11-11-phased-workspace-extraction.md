@@ -174,9 +174,10 @@ for the physical layout; application code depends downward on
   has also landed: the certificate store, principal extraction, and rotation
   driver live in `transport-common::tls`, while the axum-server accept and
   tonic incoming adapters stay with their transports. `transport-http` now
-  exists and owns the HTTP TLS acceptors; remaining: move the rest of the
-  HTTP stack into it, then extract `transport-grpc`. H15 may slip to 0.9.x
-  without blocking 0.9.0.
+  owns the whole HTTP stack (`http` and `protocol` modules, admission slot,
+  TLS acceptors) and the core re-exports it, so `lite_server::http` and
+  `lite_server::protocol` keep working. Remaining: extract `transport-grpc`
+  the same way. H15 may slip to 0.9.x without blocking 0.9.0.
 - **H16**: file-size ratchet, described below.
 
 The H13a-d/H15/H16 slice IDs are recorded in the

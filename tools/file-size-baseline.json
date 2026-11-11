@@ -45,6 +45,51 @@
       "lines": 2740,
       "owner": "W10"
     },
+    "crates/transport-http/src/http/handlers/admin.rs": {
+      "expires": "0.10.0",
+      "lines": 1815,
+      "owner": "H15"
+    },
+    "crates/transport-http/src/http/handlers/bidi.rs": {
+      "expires": "0.10.0",
+      "lines": 1825,
+      "owner": "H8b"
+    },
+    "crates/transport-http/src/http/handlers/config.rs": {
+      "expires": "0.10.0",
+      "lines": 1204,
+      "owner": "H15"
+    },
+    "crates/transport-http/src/http/handlers/files.rs": {
+      "expires": "0.10.0",
+      "lines": 2664,
+      "owner": "H15"
+    },
+    "crates/transport-http/src/http/handlers/inference.rs": {
+      "expires": "0.10.0",
+      "lines": 1453,
+      "owner": "H8a"
+    },
+    "crates/transport-http/src/http/handlers/mod.rs": {
+      "expires": "0.10.0",
+      "lines": 1138,
+      "owner": "H15"
+    },
+    "crates/transport-http/src/http/handlers/stream.rs": {
+      "expires": "0.10.0",
+      "lines": 4914,
+      "owner": "H8b"
+    },
+    "crates/transport-http/src/http/handlers/tests.rs": {
+      "expires": "0.10.0",
+      "lines": 1031,
+      "owner": "E6"
+    },
+    "crates/transport-http/src/http/handlers/upload_sessions.rs": {
+      "expires": "0.10.0",
+      "lines": 1593,
+      "owner": "H15"
+    },
     "src/grpc/admin.rs": {
       "expires": "0.10.0",
       "lines": 3084,
@@ -55,54 +100,9 @@
       "lines": 3388,
       "owner": "H15"
     },
-    "src/http/handlers/admin.rs": {
-      "expires": "0.10.0",
-      "lines": 1815,
-      "owner": "H15"
-    },
-    "src/http/handlers/bidi.rs": {
-      "expires": "0.10.0",
-      "lines": 1825,
-      "owner": "H8b"
-    },
-    "src/http/handlers/config.rs": {
-      "expires": "0.10.0",
-      "lines": 1204,
-      "owner": "H15"
-    },
-    "src/http/handlers/files.rs": {
-      "expires": "0.10.0",
-      "lines": 2664,
-      "owner": "H15"
-    },
-    "src/http/handlers/inference.rs": {
-      "expires": "0.10.0",
-      "lines": 1453,
-      "owner": "H8a"
-    },
-    "src/http/handlers/mod.rs": {
-      "expires": "0.10.0",
-      "lines": 1138,
-      "owner": "H15"
-    },
-    "src/http/handlers/stream.rs": {
-      "expires": "0.10.0",
-      "lines": 4914,
-      "owner": "H8b"
-    },
-    "src/http/handlers/tests.rs": {
-      "expires": "0.10.0",
-      "lines": 1031,
-      "owner": "E6"
-    },
-    "src/http/handlers/upload_sessions.rs": {
-      "expires": "0.10.0",
-      "lines": 1593,
-      "owner": "H15"
-    },
     "src/server/watcher.rs": {
       "expires": "0.10.0",
-      "lines": 1312,
+      "lines": 1303,
       "owner": "H9"
     },
     "tests/audit_ensemble_stream.rs": {
