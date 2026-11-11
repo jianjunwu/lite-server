@@ -1020,7 +1020,7 @@ fn unknown_model_config_key_is_ignored_but_warns() {
     assert_eq!(counts.warn, 1);
 }
 
-// --- E5: typed config error contract ---
+// --- Typed config error contract ---
 
 #[test]
 fn load_config_read_error_carries_the_path() {

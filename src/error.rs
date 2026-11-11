@@ -488,7 +488,7 @@ fn model_error_http_status(code: u16) -> StatusCode {
 }
 
 impl AppError {
-    /// Convert to the protocol-neutral error value (D11). Field values are
+    /// Convert to the protocol-neutral error value. Field values are
     /// moved verbatim from the existing `IntoResponse` mapping (no behavior
     /// change, byte snapshots gate it); only the JSON assembly moves, not the
     /// mapping logic. All wire assembly lives in the `protocol::render`

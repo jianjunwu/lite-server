@@ -57,7 +57,7 @@ pub(crate) fn spawn_ok_worker(endpoint: String) -> std::thread::JoinHandle<()> {
 }
 
 /// PAIR worker answering every unary request with an Ok Single carrying a
-/// worker-reported `status_code` (D44/D46: the worker may override the
+/// worker-reported `status_code` (the worker may override the
 /// transport status while `Status.code` stays "Ok").
 pub(crate) fn spawn_status_code_worker(
     endpoint: String,

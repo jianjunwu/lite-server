@@ -64,7 +64,7 @@ pub struct QueueItem {
     /// after its response is sent, or when the item is discarded — so no
     /// completion path can leak the count (§4.2 graceful drain).
     pub inflight_guard: Option<InflightGuard>,
-    /// Enqueue time (P2-1 scaling metric): sampled for queue_wait_seconds at
+    /// Enqueue time (scaling metric): sampled for queue_wait_seconds at
     /// first dispatch.
     pub enqueued_at: Instant,
     /// G6: synthetic warmup traffic (P-WARM). Batch-level dispatch metrics
@@ -1927,7 +1927,7 @@ async fn do_send_batch(
     // collector never mixes warmup with live traffic (F5), so batches are
     // homogeneous and this check is exact.
     let all_warmup = batch.iter().all(|i| i.is_warmup);
-    // B3 direct-mode pin (x-lite-worker-id) outranks every other choice. The
+    // The direct-mode pin (x-lite-worker-id) outranks every other choice. The
     // pin was validated at submit (missing/ejected -> 400); only a post-submit
     // race remains (worker ejected, or excluded by a retry). Warn and fall back
     // to normal selection: availability outranks the hint.

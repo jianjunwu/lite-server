@@ -109,7 +109,7 @@ impl Default for AlertsConfig {
     }
 }
 
-/// P7-1 access-control config. Three endpoint classes; admin and
+/// Access-control config. Three endpoint classes; admin and
 /// inference carry per-protocol controls, health carries a single control that
 /// applies to both protocols (`health: { mode: public }`). An unset cell falls
 /// back to its class default (admin → loopback fail-closed; inference/health →
@@ -606,7 +606,7 @@ pub struct MetricsConfig {
     /// value exposes every metric to anyone who can route to the port; set a
     /// loopback address (and scrape through a proxy) when that is not intended.
     pub host: Option<String>,
-    /// GIE/EPP metric namespace (P2-1 extension, D32):
+    /// GIE/EPP metric namespace:
     /// `{namespace}:total_queued_requests` / `{namespace}:kv_cache_utilization`
     /// are exposed on /metrics for vLLM-style scrapers. An invalid namespace
     /// fails fast at startup (checked by register_gie_metrics).
@@ -678,7 +678,7 @@ pub struct TelemetryConfig {
     pub export_interval_millis: u64,
     /// BatchSpanProcessor maximum queue length.
     pub max_queue_size: usize,
-    /// OTel metrics SDK (C4 exemplars) switch: additionally records a
+    /// OTel metrics SDK (exemplars) switch: additionally records a
     /// request-duration histogram (observed in the active span so exemplars
     /// carry trace_id) exported over OTLP/metrics. The prometheus pipeline is
     /// unchanged.
@@ -793,7 +793,7 @@ pub struct FeaturesConfig {
     pub grpc_streaming: bool,
     pub sse: bool,
     pub websocket_streaming: bool,
-    /// HTTP/2 bidirectional streaming endpoint (D3).
+    /// HTTP/2 bidirectional streaming endpoint.
     /// Default true — gated on `streaming && http_bidi` for route mounting.
     pub http_bidi: bool,
     /// HTTP decoupled streaming (SSE + WebSocket). When true, the decoupled
@@ -809,7 +809,7 @@ pub struct FeaturesConfig {
     /// custom_metrics, which stays opt-in) and there is no background sampler
     /// (unlike timeline) — zero cost until a model reports.
     pub accelerator_metrics: bool,
-    /// P5-2 (D16): allow an `x-lite-version` pin to bypass weighted routing
+    /// Allow an `x-lite-version` pin to bypass weighted routing
     /// with the same gate on HTTP and gRPC. False by default because a pin can
     /// bypass canary weights in production; enable only in canary/debug setups.
     pub canary_override: bool,
@@ -1035,12 +1035,12 @@ impl ModelPolicies {
 /// torch.compile / allocator pools) at load time, not on the first user
 /// request. Disabled by default.
 ///
-/// **M7 (major hard switch):** the legacy single-sample
+/// **Legacy warmup removal:** the legacy single-sample
 /// `dummy_input_ref`/`iterations` form was removed and replaced by the
 /// `samples` list (covering production input shapes/batches, following the
 /// Triton ModelWarmup model). The old fields survive only as a migration
 /// sentinel: their presence fails fast and points at
-/// `docs/migration.md#M7`, never silently ignored (silently skipping warmup
+/// `docs/migration.md`, never silently ignored (silently skipping warmup
 /// would quietly restore the first-request spike).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1471,7 +1471,7 @@ impl ModelConfig {
         // `worker_id % devices` in the spawn loop and unrecognized values
         // silently resolved to 1 device.
         self.resolve_device_plan()?;
-        // M7 migration sentinel (same gate as load_model_config).
+        // Legacy warmup migration sentinel (same gate as load_model_config).
         if let Some(w) = &self.policies.warmup {
             w.validate()?;
         }
@@ -1735,7 +1735,7 @@ pub fn load_model_config(path: &Path) -> ConfigResult<ModelConfig> {
     let mut config: ModelConfig =
         deserialize_with_unknown_key_warnings(&path.display().to_string(), &content)?;
     expand_policy_env_vars(&mut config)?;
-    // M7 migration sentinel: the legacy warmup shape fails fast here. Callers
+    // Legacy warmup migration sentinel: the legacy shape fails fast here. Callers
     // must surface the error; reconcile/ensemble no longer swallow it with
     // unwrap_or_default.
     if let Some(w) = &config.policies.warmup {
@@ -2135,7 +2135,7 @@ impl Config {
                 "config field `orchestration.control_mode` must be \"explicit\", \"auto\" or \"all\", got \"{other}\""
             ),
         }
-        // B6: serde accepts protocol=http but it is not implemented this
+        // serde accepts protocol=http but it is not implemented this
         // period (gRPC only). Fail fast at startup instead of warning and
         // silently disabling telemetry entirely; the docs mark it reserved.
         if self.telemetry.enabled && self.telemetry.protocol == TelemetryProtocol::Http {

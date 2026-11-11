@@ -292,7 +292,7 @@ fn main() {
             );
 
             info!("Starting lite-server v{}", env!("CARGO_PKG_VERSION"));
-            // B7/D30: warn about legacy config shapes, naming the migration.md
+            // Warn about legacy config shapes, naming the migration.md
             // entry for each.
             for w in lite_server::preflight::startup_preflight(cfg) {
                 warn!("config preflight: {w}");
@@ -324,7 +324,7 @@ fn main() {
                     println!("  gRPC port: {}", cfg.server.grpc_port);
                     println!("  Metrics port: {}", cfg.server.metrics_port);
                     println!("  Model repo: {}", cfg.model_repository.path);
-                    // B7: config-check also reports migration preflight warnings,
+                    // config-check also reports migration preflight warnings,
                     // naming the migration.md entry.
                     for w in lite_server::preflight::startup_preflight(&cfg) {
                         println!("  preflight warning: {w}");
