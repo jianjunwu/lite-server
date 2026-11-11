@@ -61,6 +61,77 @@ jobs:
       - name: Check layers and graph freshness
         run: python tools/check_architecture.py
 
+  # Workspace contract: one version/edition/license/MSRV, resolver 2, shared
+  # dependency versions, and publish=false for internal crates. The manifest
+  # is also resolved with --locked so a stale Cargo.lock fails here.
+  workspace-metadata:
+    name: workspace metadata + locked resolution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install TOML parser (Python 3.10)
+        run: python -m pip install tomli
+      - name: Check the workspace contract
+        run: python tools/check_workspace.py
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve with the lockfile
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+  # Declared MSRV: the highest dependency floor today is sysinfo 0.39 (1.95).
+  # `--locked` keeps the MSRV build on the committed dependency set.
+  msrv:
+    name: MSRV build (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - name: Check the workspace on the MSRV
+        run: cargo check --locked --workspace --all-targets
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.95"]
+
+  # Feature combinations: default, --no-default-features, --all-features, and
+  # each feature in isolation. The workspace has no per-codec/backend features.
+  feature-matrix:
+    name: feature matrix (cargo hack)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - name: Install cargo-hack
+        run: cargo install cargo-hack --locked
+      - name: Check every feature combination
+        run: cargo hack check --locked --workspace --all-targets --each-feature
+
+  # Public API compatibility against the PR base ref. Internal crates are
+  # publish=false and excluded; only the `lite-server` facade is checked.
+  semver:
+    name: public API semver check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: lite-server
+          baseline-rev: origin/${{ github.event.pull_request.base.ref }}
+
   # Worker parity matrix: every reference capability has a row, every fixture
   # exists and is referenced, the exception set is closed, and the generated
   # docs table is current. Rules live in the parity contract note.

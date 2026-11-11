@@ -13,11 +13,47 @@ default-members = [
     "crates/lite-server-worker",
     "crates/lite-server-testkit",
 ]
+resolver = "2"
+
+[workspace.package]
+version = "0.8.13-rc1"
+edition = "2021"
+license = "Apache-2.0"
+# MSRV is bounded by the highest `rust-version` in the resolved dependency
+# graph (today sysinfo 0.39.6). CI builds this floor with `--locked`.
+rust-version = "1.95"
+
+# Single source of truth for dependency versions shared across the workspace.
+# Features stay at the use site so each crate pulls only what it needs.
+[workspace.dependencies]
+lite-server-worker-protocol = { path = "crates/lite-server-worker-protocol", version = "0.8.13-rc1" }
+lite-server-worker = { path = "crates/lite-server-worker", version = "0.8.13-rc1" }
+lite-server-testkit = { path = "crates/lite-server-testkit" }
+
+async-trait = "0.1"
+bytes = { version = "1.8", features = ["serde"] }
+futures = "0.3"
+http = "1.0"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "tokio"] }
+mime = "0.3"
+prost = "0.13"
+prost-build = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["full", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+zmq = "0.10"
 
 [package]
 name = "lite-server"
-version = "0.8.13-rc1"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 # Demo videos and the WebUI bundle are not part of the published crate.
 exclude = [".assets/", "ui/", "docs/"]
 
@@ -29,33 +65,33 @@ path = "src/main.rs"
 # Worker wire contract shared with worker runtimes (handshake, capabilities,
 # backend identity). Kept additive: `lite_server::domain` and
 # `lite_server::worker::protocol` re-export the stable surface.
-lite-server-worker-protocol = { path = "crates/lite-server-worker-protocol", version = "0.8.13-rc1" }
+lite-server-worker-protocol = { workspace = true }
 
 # async runtime
-tokio = { version = "1.40", features = ["full", "process"] }
+tokio = { workspace = true }
 
 # HTTP framework
 axum = { version = "0.7", features = ["ws", "multipart"] }
-hyper-util = { version = "0.1", features = ["server", "tokio"] }
+hyper-util = { workspace = true }
 # Direct dep: hyper::body::Incoming in the custom TCP accept loop (K1) and the
 # http1-only connection builder for keepalive_timeout <= 0 (K2 — hyper-util's
 # auto builder ignores http1_only() on the with_upgrades path).
-hyper = { version = "1", features = ["server", "http1"] }
-http = "1.0"
+hyper = { workspace = true }
+http = { workspace = true }
 # LengthLimitError downcast for the custom-route body cap (F-06 413 mapping).
-http-body-util = "0.1"
+http-body-util = { workspace = true }
 form_urlencoded = "1.2"
 # gzip request-body decompression (server.request_decompression). Already in
 # the tree via tower-http compression-gzip — direct dep, no new transitives.
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 
 # serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
-mime = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+mime = { workspace = true }
 serde_yaml = "0.9"
 bincode = "1.3"
-prost = "0.13"
+prost = { workspace = true }
 prost-types = "0.13"
 
 # version ordering for load_policy = "latest"
@@ -118,15 +154,15 @@ opentelemetry-otlp = { version = "0.30", default-features = false, features = ["
 tracing-opentelemetry = { version = "0.31", default-features = false, optional = true }
 
 # transport
-zmq = "0.10"
+zmq = { workspace = true }
 
 # error handling
-thiserror = "2.0"
+thiserror = { workspace = true }
 anyhow = "1.0"
 
 # logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 tracing-appender = "0.2"
 
 # metrics
@@ -141,9 +177,9 @@ uuid = { version = "1.10", features = ["v4", "serde"] }
 # F1: ReaderStream for streaming download responses.
 tokio-util = { version = "0.7", features = ["io"] }
 chrono = { version = "0.4", features = ["serde"] }
-futures = "0.3"
-async-trait = "0.1"
-bytes = "1.8"
+futures = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
 pin-project = "1.1"
 dashmap = "6.1"
 # MIMO (D8-D14): order-preserving map for `ensemble.inputs`/`step.outputs`
@@ -187,10 +223,10 @@ telemetry = ["dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-ope
 
 [build-dependencies]
 tonic-build = "0.13"
-prost-build = "0.13"
+prost-build = { workspace = true }
 
 [dev-dependencies]
-lite-server-testkit = { path = "crates/lite-server-testkit" }
+lite-server-testkit = { workspace = true }
 tokio-test = "0.4"
 # rustls 版 HTTP 客户端（P5-1 e2e）：与服务端同一 TLS 栈 + ring provider
 # （蓝图评审 2.4 统一 ring）；native-tls 在 macOS 无法导入 EC PKCS#8 身份。
@@ -198,7 +234,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "htt
 tokio-tungstenite = "0.24"
 serial_test = "3"
 tower = { version = "0.4", features = ["util"] }
-bytes = "1.8"
+bytes = { workspace = true }
 rcgen = "0.13"
 # §6.7 解析面 property 测试（安全边界解析器：XFF/CIDR、CORS Origin、header 列表、
 # baggage 清洗）。选 proptest 而非 cargo-fuzz：stable 工具链、CI 友好，§6.7 原文

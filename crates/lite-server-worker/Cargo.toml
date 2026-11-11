@@ -1,38 +1,39 @@
 [package]
 name = "lite-server-worker"
-version = "0.8.13-rc1"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 description = "Rust worker runtime and SDK for lite-server backends"
-license = "Apache-2.0"
 
 [dependencies]
 # Wire contract shared with the core: handshake, capabilities, backend identity.
-lite-server-worker-protocol = { path = "../lite-server-worker-protocol", version = "0.8.13-rc1" }
+lite-server-worker-protocol = { workspace = true }
 
-async-trait = "0.1"
-bytes = { version = "1.8", features = ["serde"] }
-futures = "0.3"
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
 # Loopback HTTP client for `ctx.server` (custom routes). Plain hyper/http, not
 # the core's axum/tonic transport stack: the SDK stays transport-independent.
-http = "1.0"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-mime = "0.3"
-prost = "0.13"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-thiserror = "2.0"
-tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-zmq = "0.10"
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client"] }
+hyper-util = { workspace = true }
+mime = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+zmq = { workspace = true }
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = { workspace = true }
 
 [dev-dependencies]
-tokio = { version = "1.40", features = ["full"] }
+tokio = { workspace = true }
 
 # Reference backend used by the contract kit and the core's Rust-backend e2e
 # test. It is a binary target so `cargo test` builds it alongside the crate.
