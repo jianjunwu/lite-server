@@ -108,6 +108,12 @@ pub struct LiteServer {
 pub(crate) use crate::application::model_repository::{parse_lenient_semver, pick_latest_version};
 
 impl LiteServer {
+    /// Build from a configuration that already passed the resolver's
+    /// precedence and validation rules.
+    pub fn from_resolved(config: crate::config::ResolvedConfig) -> Self {
+        Self::new(config.into_config())
+    }
+
     pub fn new(config: Config) -> Self {
         let repo_path = PathBuf::from(&config.model_repository.path);
         let registry = Arc::new(ModelRegistry::new());

@@ -124,13 +124,7 @@ pub fn run_server(
         worker_kill_timeout,
         hook_http_timeout,
     } = opts;
-    let mut cfg = if let Some(config_path) = config {
-        config::load_config(&config_path)?
-    } else {
-        config::Config::default()
-    };
-
-    cfg.apply_overrides(&config::CliOverrides {
+    let cli_overrides = config::CliOverrides {
         port,
         host,
         model_repo,
@@ -171,18 +165,19 @@ pub fn run_server(
             worker_kill_timeout,
             hook_http_timeout,
         },
-    });
-
-    // Validate after overrides so a bad float tunable fails fast here instead
-    // of panicking at Duration::from_secs_f* during model load.
-    cfg.validate()?;
+    };
+    // One resolver owns precedence and validation; a bad float tunable fails
+    // here instead of panicking at Duration::from_secs_f* during model load.
+    let resolved = config::ResolvedConfig::load(config.as_deref(), &cli_overrides)?;
+    let cfg = resolved.config();
 
     // P-TRACE: build the OTel layer (if enabled + feature) BEFORE logging::init so
     // it is attached in the same subscriber. No runtime context needed — the 0.30
     // BatchSpanProcessor runs on its own dedicated thread (opentelemetry-rust #2715
     // decoupled). Returns None (zero overhead) when telemetry is off.
-    // 对账修复：OTLP exporter 构造经 tonic connect_lazy 向当前 reactor spawn
-    // 后台任务——先建 runtime 并在其上下文中 init(enter 借用,非 block_on)。
+    // The OTLP exporter is built with tonic connect_lazy, which spawns a
+    // background task on the current reactor: build the runtime first and call
+    // init inside its context (enter, not block_on).
     let rt = build_runtime(cfg.server.threads);
     let otel_layer = {
         let _rt_guard = rt.enter();
@@ -207,7 +202,7 @@ pub fn run_server(
     }
     info!("Model repo: {}", cfg.model_repository.path);
 
-    let server = server::LiteServer::new(cfg);
+    let server = server::LiteServer::from_resolved(resolved).with_cli_overrides(cli_overrides);
 
     rt.block_on(async {
         server.run(shutdown_rx).await.map_err(|e| {

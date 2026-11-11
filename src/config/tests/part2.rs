@@ -1057,6 +1057,51 @@ fn load_config_parse_error_carries_path_and_source() {
     }
 }
 
+// --- H11a: the single config resolver ---
+
+#[test]
+fn resolved_config_applies_cli_over_precedence_from_a_file() {
+    let dir = std::env::temp_dir().join("lite-server-h11a-resolve");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.yaml");
+    std::fs::write(&path, "server:\n  http_port: 8123\n  timeout: 12.5\n").unwrap();
+
+    let cli = CliOverrides {
+        port: Some(9000),
+        timeout: Some(7.0),
+        ..CliOverrides::default()
+    };
+    let resolved = ResolvedConfig::load(Some(path.to_str().unwrap()), &cli).unwrap();
+
+    assert_eq!(resolved.config().server.http_port, 9000, "CLI wins");
+    assert_eq!(resolved.config().server.timeout, 7.0);
+    assert_eq!(
+        resolved.source(),
+        &ConfigSource::File(path.clone()),
+        "the resolver must report where the raw config came from"
+    );
+    assert!(resolved.cli_overridden().contains("server.http_port"));
+    assert!(resolved.cli_overridden().contains("server.timeout"));
+}
+
+#[test]
+fn resolved_config_defaults_without_a_file() {
+    let resolved = ResolvedConfig::load(None, &CliOverrides::default()).unwrap();
+    assert_eq!(resolved.source(), &ConfigSource::Defaults);
+    assert_eq!(resolved.config().server.http_port, 8000);
+    assert_eq!(resolved.config().server.max_inflight, DEFAULT_MAX_INFLIGHT);
+}
+
+#[test]
+fn resolved_config_validates_after_overrides() {
+    let cli = CliOverrides {
+        timeout: Some(-1.0),
+        ..CliOverrides::default()
+    };
+    let err = ResolvedConfig::resolve(Config::default(), &cli).unwrap_err();
+    assert_eq!(err.field(), Some("server.timeout"));
+}
+
 #[test]
 fn default_inflight_cap_is_bounded() {
     assert_eq!(
