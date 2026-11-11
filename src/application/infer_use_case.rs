@@ -171,18 +171,16 @@ impl InferUseCase {
             }
         };
 
-        crate::metrics::prometheus::record_worker_metrics(
-            &t2.model,
-            &t2.version,
-            response.metrics.as_ref(),
-        );
+        self.deps
+            .metrics
+            .record_worker_metrics(&t2.model, &t2.version, response.metrics.as_ref());
         Ok(response)
     }
 
     fn record_failure(&self, t2: &ResolvedRequest, started_at: Instant, error: &AppError) {
         let (model, version) =
             crate::metrics::prometheus::reject_labels(true, &t2.model, &t2.version);
-        crate::metrics::prometheus::record_request_end(
+        self.deps.metrics.record_request_end(
             model,
             version,
             status_family(error.http_status().as_u16()),

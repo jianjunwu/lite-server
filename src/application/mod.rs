@@ -11,9 +11,12 @@ pub mod deps;
 pub mod execution_context;
 pub mod infer_use_case;
 pub mod ir;
+pub mod model_repository;
+pub mod ports;
 pub mod request_meta;
 pub mod resolved_request;
 pub mod stream_port;
 pub mod stream_use_case;
 
 pub use deps::InferenceDeps;
+pub use ports::{prometheus_metrics, MetricsSink, PrometheusMetrics};

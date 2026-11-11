@@ -278,8 +278,7 @@ impl WorkerManager {
             }),
         };
 
-        let mut child = spec
-            .to_command()
+        let mut child = self.launcher.command(&spec)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

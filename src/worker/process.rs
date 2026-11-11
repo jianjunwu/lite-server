@@ -7,10 +7,9 @@ use super::launch::{
     RustWorkerParams,
 };
 use super::{HookTasks, WorkerManager, WorkerProcess};
-use crate::error::AppError;
-use crate::inference_queue::model_version_key;
 use crate::registry::types::*;
 use crate::worker::protocol::*;
+use crate::{error::AppError, inference_queue::model_version_key};
 
 /// Await a worker's natural exit, bounded by its `kill_timeout`; escalate to
 /// the monitor's SIGKILL (via `shutdown_tx`) only when the worker is hung
@@ -902,8 +901,9 @@ impl WorkerManager {
             }),
         };
 
-        let mut child = spec
-            .to_command()
+        let mut child = self
+            .launcher
+            .command(&spec)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

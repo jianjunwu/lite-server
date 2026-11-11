@@ -102,7 +102,7 @@
     },
     "src/worker/lifecycle.rs": {
       "expires": "0.10.0",
-      "lines": 4185,
+      "lines": 4184,
       "owner": "W10"
     },
     "src/worker/process.rs": {

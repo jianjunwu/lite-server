@@ -596,7 +596,7 @@ impl ModelRegistry {
                         .filter(|(_, mv)| mv.status.is_serving())
                         .map(|(v, _)| v.clone())
                         .collect();
-                    crate::server::pick_latest_version(&candidates)
+                    crate::application::model_repository::pick_latest_version(&candidates)
                 });
                 if let Some(v) = replacement {
                     self.active_versions.insert(model_name.to_string(), v);

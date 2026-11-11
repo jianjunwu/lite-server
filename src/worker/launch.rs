@@ -54,6 +54,24 @@ impl WorkerLaunchSpec {
     }
 }
 
+/// Launches one worker process from a spec.
+///
+/// The engine-side port: the production adapter spawns a child process, while
+/// tests can substitute a launcher that records the command without spawning.
+pub(crate) trait WorkerLauncher: Send + Sync {
+    fn command(&self, spec: &WorkerLaunchSpec) -> Command;
+}
+
+/// Production launcher: a real child process with kill-on-drop.
+#[derive(Debug, Default)]
+pub(crate) struct ProcessLauncher;
+
+impl WorkerLauncher for ProcessLauncher {
+    fn command(&self, spec: &WorkerLaunchSpec) -> Command {
+        spec.to_command()
+    }
+}
+
 /// Inputs of the Python backend factory.
 pub(crate) struct PythonWorkerParams<'a> {
     pub model_name: &'a str,
@@ -380,5 +398,21 @@ mod tests {
     fn external_backend_is_rejected_at_launch() {
         let err = ensure_supported_backend(BackendKind::External, "m", "1").unwrap_err();
         assert!(err.to_string().contains("external"), "{err}");
+    }
+
+    fn launcher_spec() -> WorkerLaunchSpec {
+        WorkerLaunchSpec {
+            program: OsString::from("/bin/echo"),
+            args: vec![OsString::from("hello")],
+            env: vec![(OsString::from("A"), OsString::from("1"))],
+            cwd: None,
+            startup_timeout: Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn process_launcher_uses_the_spec_program() {
+        let cmd = ProcessLauncher.command(&launcher_spec());
+        assert_eq!(cmd.as_std().get_program(), OsStr::new("/bin/echo"));
     }
 }

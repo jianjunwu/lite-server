@@ -3,6 +3,7 @@ pub mod protocol;
 mod health;
 mod hooks;
 mod launch;
+use launch::{ProcessLauncher, WorkerLauncher};
 mod lifecycle;
 mod process;
 mod routing;
@@ -52,6 +53,8 @@ pub struct WorkerManager {
     respawn_rx: tokio::sync::Mutex<Option<mpsc::Receiver<RespawnSignal>>>,
     // Log level passed to Python workers
     log_level: String,
+    // Process launcher port (tests substitute a recording implementation).
+    launcher: Arc<dyn WorkerLauncher>,
     // Callback runner for lifecycle events
     callback_runner: Arc<CallbackRunner>,
     // Status coordinator tasks per model version (phase 3). Reconciles
@@ -147,6 +150,7 @@ impl WorkerManager {
             respawn_tx,
             respawn_rx: tokio::sync::Mutex::new(Some(respawn_rx)),
             log_level,
+            launcher: Arc::new(ProcessLauncher),
             callback_runner,
             status_coordinators: Arc::new(RwLock::new(HashMap::new())),
             grpc_health: Arc::new(RwLock::new(None)),
@@ -265,6 +269,12 @@ impl WorkerManager {
     /// config.yaml from disk and applies these before validating (batch 0) —
     /// the same application the initial load and reconcile perform, so a
     /// disk-triggered reload never drops CLI/global defaults (B4).
+    #[cfg(test)]
+    pub(crate) fn with_launcher(mut self, launcher: Arc<dyn WorkerLauncher>) -> Self {
+        self.launcher = launcher;
+        self
+    }
+
     pub fn with_model_defaults(mut self, model_defaults: crate::config::ModelTunables) -> Self {
         self.model_defaults = model_defaults;
         self
@@ -396,6 +406,20 @@ mod tests {
             "info".to_string(),
             Arc::new(CallbackRunner::new()),
         )
+    }
+
+    #[test]
+    fn worker_manager_accepts_a_launcher_port() {
+        struct StubLauncher;
+
+        impl WorkerLauncher for StubLauncher {
+            fn command(&self, _spec: &super::launch::WorkerLaunchSpec) -> tokio::process::Command {
+                tokio::process::Command::new("/bin/true")
+            }
+        }
+
+        let _manager =
+            test_manager_with_repo(std::path::PathBuf::new()).with_launcher(Arc::new(StubLauncher));
     }
 
     /// Every subsystem must resolve the configured repo root to ONE spelling.
