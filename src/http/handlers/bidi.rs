@@ -318,6 +318,9 @@ async fn h2_bidi_entry_impl(
     // (client→worker chunk forwarding) is spawned ONLY on the non-ensemble
     // path — ensemble aggregates the upstream inline and half-close (body
     // EOF) ends input, so no frames can follow (h2 semantics, D33).
+    // Set by the direct-worker branch so the request span can carry the
+    // selected worker once the stream is open.
+    let mut opened_worker_id: Option<usize> = None;
     let (worker_client, mut chunk_rx, incoming_task, inflight_guard) = if is_ensemble {
         let max_body = state
             .config
@@ -512,9 +515,10 @@ async fn h2_bidi_entry_impl(
             }
         }
     } else {
-        let (wc, rx, inflight_guard) =
+        let (wc, rx, inflight_guard, worker_id) =
             open_worker_stream_bidi(&state, model_name, &resolved_version, meta, &stream_id)
                 .await?;
+        opened_worker_id = Some(worker_id);
         // Incoming task: decode LPM frames from the request body → worker
         // (fire-and-forget). The body stream is OWNED here for the whole
         // session — frames may arrive long after Open (full-duplex).
@@ -650,15 +654,23 @@ async fn h2_bidi_entry_impl(
 
     let span = tracing::info_span!(
         "inference",
+        protocol = "http-bidi",
         model = %model_name,
         version = %resolved_version,
         request_id = %cx.request_id,
+        route = "/predict",
+        stream_id = %stream_id,
+        worker_id = tracing::field::Empty,
+        attempt = 0u32,
         pinned_version = tracing::field::Empty,
-            trace_id = tracing::field::Empty,
-            span_id = tracing::field::Empty,
+        trace_id = tracing::field::Empty,
+        span_id = tracing::field::Empty,
         body_bytes = tracing::field::Empty,
         body_kind = tracing::field::Empty,
     );
+    if let Some(worker_id) = opened_worker_id {
+        span.record("worker_id", worker_id as i64);
+    }
     crate::telemetry::link_parent(&span, &cx.trace_cx);
     // P5-2: pin recorded after span creation (resolve ran on the handler
     // span; gRPC bidi pattern).
@@ -1006,6 +1018,7 @@ async fn open_worker_stream_bidi(
         Arc<WorkerZmqClient>,
         mpsc::Receiver<pb::StreamResponse>,
         Option<crate::streaming::StreamInflightGuard>,
+        usize,
     ),
     AppError,
 > {
@@ -1067,7 +1080,8 @@ async fn open_worker_stream_bidi(
         return Err(AppError::WorkerCrashed("invalid worker index".to_string()));
     }
 
-    // S8:per-worker dispatch 计数(gRPC/SSE 同位:pick 成功后立即记)。
+    // S8: per-worker dispatch count, recorded right after a successful pick
+    // (same position as gRPC/SSE).
     prometheus::record_worker_inference(model_name, resolved_version, worker_id, 1);
 
     let client = &clients[worker_id];
@@ -1079,7 +1093,7 @@ async fn open_worker_stream_bidi(
     state
         .inference_queue
         .record_stream_served(model_name, resolved_version, worker_id);
-    Ok((Arc::clone(client), chunk_rx, inflight_guard))
+    Ok((Arc::clone(client), chunk_rx, inflight_guard, worker_id))
 }
 
 /// Read the first LPM frame from a body data stream, bounded by an idle

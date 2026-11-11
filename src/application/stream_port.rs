@@ -78,6 +78,9 @@ pub trait WorkerStreamHandle: Send + Sync {
 /// Result of opening a direct worker stream.
 pub struct OpenedWorkerStream {
     pub session: Box<dyn WorkerStreamSession>,
+    /// Index of the worker that owns the stream, so the transport can record
+    /// it on the request span.
+    pub worker_id: u32,
 }
 
 /// Opens direct worker streams. Implemented by the worker outbound adapter.

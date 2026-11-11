@@ -810,14 +810,20 @@ async fn sse_infer_impl(
     // the handler span, not this one (gRPC bidi pattern).
     let span = tracing::info_span!(
         "inference",
+        protocol = ?sse_protocol,
         model = %model_name,
         version = %resolved_version,
         request_id = %cx.request_id,
+        route = "/predict",
         pinned_version = tracing::field::Empty,
-            trace_id = tracing::field::Empty,
-            span_id = tracing::field::Empty,
+        trace_id = tracing::field::Empty,
+        span_id = tracing::field::Empty,
         body_bytes = tracing::field::Empty,
         body_kind = tracing::field::Empty,
+        // Recorded once the stream opens.
+        stream_id = tracing::field::Empty,
+        worker_id = tracing::field::Empty,
+        attempt = tracing::field::Empty,
     );
     crate::telemetry::link_parent(&span, &cx.trace_cx);
     // P5-2: pin recorded after span creation (gRPC bidi pattern).
@@ -984,6 +990,8 @@ async fn sse_infer_impl(
                 decoupled,
             })
             .await?;
+        span.record("worker_id", opened.worker_id as i64);
+        span.record("attempt", 0u32);
         let stream_id = opened.session.stream_id().to_string();
         let handle = opened.session.handle();
         (
@@ -993,6 +1001,7 @@ async fn sse_infer_impl(
             None,
         )
     };
+    span.record("stream_id", stream_id.as_str());
 
     // Task D: fire InferenceRequest once the worker stream opened and arm the
     // response callback. cx is not captured by the spawn, so request_id /
@@ -2090,7 +2099,7 @@ async fn handle_ws_stream(
         FirstFrame::Json(text) => {
             if let Err(e) = serde_json::from_slice::<&serde_json::value::RawValue>(text.as_bytes())
             {
-                // 非法 JSON → 4xx。
+                // Invalid JSON is a 4xx.
                 prometheus::record_stream_rejected(
                     &model_name,
                     &resolved_version,
@@ -2113,14 +2122,20 @@ async fn handle_ws_stream(
     // build_request_meta via in_scope so telemetry::inject picks up THIS span.
     let span = tracing::info_span!(
         "inference",
+        protocol = "websocket",
         model = %model_name,
         version = %resolved_version,
         request_id = %cx.request_id,
+        route = "/predict",
         pinned_version = tracing::field::Empty,
-            trace_id = tracing::field::Empty,
-            span_id = tracing::field::Empty,
+        trace_id = tracing::field::Empty,
+        span_id = tracing::field::Empty,
         body_bytes = tracing::field::Empty,
         body_kind = tracing::field::Empty,
+        // Recorded once the stream opens.
+        stream_id = tracing::field::Empty,
+        worker_id = tracing::field::Empty,
+        attempt = tracing::field::Empty,
     );
     crate::telemetry::link_parent(&span, &cx.trace_cx);
     // P5-2: pin recorded after span creation (resolve ran on the handler
@@ -2515,6 +2530,8 @@ async fn handle_ws_stream(
             .await
         {
             Ok(opened) => {
+                span.record("worker_id", opened.worker_id as i64);
+                span.record("attempt", 0u32);
                 let stream_id = opened.session.stream_id().to_string();
                 let handle = opened.session.handle();
                 (
@@ -2525,7 +2542,7 @@ async fn handle_ws_stream(
                 )
             }
             Err(e) => {
-                // open 失败 → 5xx。
+                // A failed open is a 5xx.
                 prometheus::record_stream_rejected(
                     &model_name,
                     &resolved_version,
@@ -2538,6 +2555,7 @@ async fn handle_ws_stream(
             }
         }
     };
+    span.record("stream_id", stream_id.as_str());
 
     // Task D: fire InferenceRequest once the worker stream opened and arm the
     // response callback. cx is not captured by the spawn, so request_id /

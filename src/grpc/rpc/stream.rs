@@ -321,10 +321,12 @@ impl GrpcService {
                 &resolved_version,
                 worker_id,
             );
+            span.record("worker_id", worker_id as i64);
             (stream_id, chunk_rx, client.clone(), inflight_guard)
         };
         // G3:补记 stream_id,转发 spawn 在 span 内执行(单 span 覆盖全流)。
         span.record("stream_id", stream_id.as_str());
+        span.record("attempt", 0u32);
 
         // Task D: fire InferenceRequest once the worker stream opened (streaming
         // bypasses the queue, so open-success is the trigger) and arm the

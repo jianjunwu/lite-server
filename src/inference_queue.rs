@@ -58,7 +58,8 @@ pub struct QueueItem {
     /// after its response is sent, or when the item is discarded — so no
     /// completion path can leak the count (§4.2 graceful drain).
     pub inflight_guard: Option<InflightGuard>,
-    /// 入队时刻（P2-1 扩缩指标）：首次派发时采样 queue_wait_seconds。
+    /// Enqueue time (P2-1 scaling metric): sampled for queue_wait_seconds at
+    /// first dispatch.
     pub enqueued_at: Instant,
     /// G6: synthetic warmup traffic (P-WARM). Batch-level dispatch metrics
     /// (latency histogram / batch size / per-worker inference totals) skip
@@ -71,6 +72,11 @@ pub struct QueueItem {
     /// the item on any early exit — including the collector's `batch` Vec
     /// being dropped by an abort, which used to leak the gauge.
     pub queue_depth_guard: Option<QueueDepthGuard>,
+    /// Request span captured at submit. The dispatcher records the chosen
+    /// worker and attempt on it once selection is final, so the request's one
+    /// span carries observability fields the transport cannot know. Internal
+    /// and test traffic leaves it `None`.
+    pub request_span: Option<tracing::Span>,
 }
 
 /// RAII pair for the collector's dequeue-side queue-depth count
@@ -1864,6 +1870,7 @@ async fn do_send_batch(
     inflight: &[Arc<AtomicUsize>],
     request_timeout: Duration,
     exclude: &[usize],
+    attempt: u32,
 ) -> Result<usize, BatchError> {
     let BatchDispatch {
         zmq_clients,
@@ -1934,9 +1941,10 @@ async fn do_send_batch(
     // collector never mixes warmup with live traffic (F5), so batches are
     // homogeneous and this check is exact.
     let all_warmup = batch.iter().all(|i| i.is_warmup);
-    // B3 direct-mode pin（x-lite-worker-id）优先于一切挑选：pin 在提交时已校验
-    // （不存在/已剔除→400），此处仅剩提交后竞态（worker 被剔除/重试排除）——
-    // warn 降级正常挑选，可用性优先于 hint。
+    // B3 direct-mode pin (x-lite-worker-id) outranks every other choice. The
+    // pin was validated at submit (missing/ejected -> 400); only a post-submit
+    // race remains (worker ejected, or excluded by a retry). Warn and fall back
+    // to normal selection: availability outranks the hint.
     let pin = batch_direct_pin(batch.as_slice());
     let worker_idx = match pin {
         Some(w)
@@ -1974,6 +1982,9 @@ async fn do_send_batch(
         worker_idx = worker_idx,
         "sending batch"
     );
+    for item in batch.iter() {
+        record_dispatch_fields(item, worker_idx, attempt);
+    }
     inflight[worker_idx].fetch_add(1, Ordering::Relaxed);
     update_worker_saturation(model_name, version, inflight);
     let zmq_client = &zmq_clients[worker_idx];
@@ -2233,7 +2244,7 @@ async fn send_batch_with_retry(
 
     // Fast path: single worker, or retries disabled (max_retries == 0)
     if zmq_clients.len() <= 1 || max_retries == 0 {
-        let result = do_send_batch(&mut batch, dispatch, inflight, request_timeout, &[]).await;
+        let result = do_send_batch(&mut batch, dispatch, inflight, request_timeout, &[], 0).await;
         match result {
             Ok(worker_idx) => {
                 if !all_warmup {
@@ -2263,7 +2274,16 @@ async fn send_batch_with_retry(
             let jitter = rand::random::<u64>() % (backoff_ms / 2 + 1);
             tokio::time::sleep(Duration::from_millis(backoff_ms + jitter)).await;
         }
-        match do_send_batch(&mut batch, dispatch, inflight, request_timeout, &excluded).await {
+        match do_send_batch(
+            &mut batch,
+            dispatch,
+            inflight,
+            request_timeout,
+            &excluded,
+            attempt as u32,
+        )
+        .await
+        {
             Ok(worker_idx) => {
                 if !all_warmup {
                     check_worker_budget(dispatch, inflight, worker_idx, batch_size);
@@ -2289,6 +2309,16 @@ async fn send_batch_with_retry(
     // All retries exhausted — report the last failure to remaining items.
     if let Some(e) = last_err {
         fail_batch_items(&mut batch, &e);
+    }
+}
+
+/// Record the final worker selection and attempt index on the item's request
+/// span. The transport creates the span with these fields `Empty`; the queue
+/// is the only place that knows them.
+fn record_dispatch_fields(item: &QueueItem, worker_idx: usize, attempt: u32) {
+    if let Some(span) = &item.request_span {
+        span.record("worker_id", worker_idx as i64);
+        span.record("attempt", attempt);
     }
 }
 
@@ -2957,6 +2987,7 @@ mod tests {
             enqueued_at: Instant::now(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         };
         (item, rx)
     }
@@ -3424,6 +3455,7 @@ mod tests {
                     enqueued_at: Instant::now(),
                     is_warmup: false,
                     queue_depth_guard: None,
+                    request_span: None,
                 },
             )
             .unwrap();
@@ -3444,6 +3476,7 @@ mod tests {
                     enqueued_at: Instant::now(),
                     is_warmup: false,
                     queue_depth_guard: None,
+                    request_span: None,
                 },
             )
             .unwrap_err();
@@ -3542,6 +3575,7 @@ mod tests {
             enqueued_at: Instant::now(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         };
         // Bytes::clone shares the same underlying buffer
         let cloned_data = item.data.clone();
@@ -3612,6 +3646,7 @@ mod tests {
             enqueued_at: Instant::now(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         };
 
         // Cloning the item's data is zero-copy
@@ -3658,6 +3693,7 @@ mod tests {
             enqueued_at: Instant::now(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         };
         tx.try_send(item, 0).unwrap();
 
@@ -3770,6 +3806,7 @@ mod tests {
             enqueued_at: Instant::now(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         };
         // Cloning meta should be a refcount bump, not a deep copy
         let meta_clone = item.meta.clone();
@@ -5321,6 +5358,7 @@ mod tests {
             &inflight,
             Duration::from_secs(5),
             &[],
+            0,
         )
         .await
         .map_err(|_| "send must succeed")
@@ -5691,6 +5729,7 @@ mod tests {
                     enqueued_at: Instant::now(),
                     is_warmup: false,
                     queue_depth_guard: None,
+                    request_span: None,
                 },
             )
             .unwrap();
@@ -5816,6 +5855,7 @@ mod tests {
                     enqueued_at: Instant::now(),
                     is_warmup: false,
                     queue_depth_guard: None,
+                    request_span: None,
                 },
             )
             .unwrap();
@@ -5972,6 +6012,7 @@ mod tests {
             enqueued_at: Instant::now(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         }
     }
 
@@ -6042,6 +6083,7 @@ mod tests {
             enqueued_at: Instant::now().checked_sub(ago).unwrap_or_else(Instant::now),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         }
     }
 
@@ -6057,6 +6099,7 @@ mod tests {
             enqueued_at: Instant::now().checked_sub(Duration::from_secs(2)).unwrap(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         };
         let opt = check_queue_timeout(
             item,
@@ -6227,6 +6270,7 @@ mod tests {
             enqueued_at: Instant::now() - Duration::from_secs(1),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         };
         tx.try_send(item, 0).unwrap();
         let collector = tokio::spawn(batch_collector(
@@ -6562,6 +6606,7 @@ mod tests {
                     enqueued_at: Instant::now(),
                     is_warmup,
                     queue_depth_guard: None,
+                    request_span: None,
                 }];
                 send_batch_with_retry(batch, dispatch, inflight, Duration::from_millis(150), 2)
                     .await;
@@ -6692,6 +6737,7 @@ mod tests {
             enqueued_at: Instant::now(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: None,
         }];
         let err = do_send_batch(
             &mut batch,
@@ -6699,6 +6745,7 @@ mod tests {
             &inflight,
             Duration::from_secs(5),
             &[],
+            0,
         )
         .await
         .expect_err("all-dead dispatch must fail, not send to a dead peer");
@@ -6735,5 +6782,96 @@ mod tests {
             first.uid, "default",
             "a request header must not preempt default-priority traffic"
         );
+    }
+
+    /// E7: the dispatcher fills the request span's worker_id/attempt fields —
+    /// the transport creates them empty because only the queue knows the final
+    /// worker and retry index.
+    #[test]
+    fn dispatch_records_worker_and_attempt_on_the_request_span() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tracing::field::Visit;
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        #[derive(Default)]
+        struct Records(HashMap<String, Vec<(String, String)>>);
+
+        struct RecLayer(Arc<Mutex<Records>>);
+        struct Visitor(Vec<(String, String)>);
+
+        impl Visit for Visitor {
+            fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .push((field.name().to_string(), format!("{value:?}")));
+            }
+        }
+
+        impl<S: tracing::Subscriber> Layer<S> for RecLayer {
+            fn on_record(
+                &self,
+                _id: &tracing::span::Id,
+                values: &tracing::span::Record<'_>,
+                _ctx: Context<'_, S>,
+            ) {
+                let mut visitor = Visitor(Vec::new());
+                values.record(&mut visitor);
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+                    .entry("inference".to_string())
+                    .or_default()
+                    .extend(visitor.0);
+            }
+        }
+
+        let records = Arc::new(Mutex::new(Records::default()));
+        let recording =
+            tracing::Dispatch::new(tracing_subscriber::registry().with(RecLayer(records.clone())));
+        // Keep the callsite interest from resolving to NEVER under the
+        // process-global subscriber (test_tracing's anti-poisoning pattern).
+        crate::test_tracing::ensure_always_on_subscriber();
+        let _anchor = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(RecLayer(Arc::new(Mutex::new(Records::default())))),
+        );
+
+        std::thread::spawn(move || {
+            let _guard = tracing::dispatcher::set_default(&recording);
+            let span = tracing::info_span!(
+                "inference",
+                worker_id = tracing::field::Empty,
+                attempt = tracing::field::Empty,
+            );
+            let (tx, _rx) = oneshot::channel();
+            let item = QueueItem {
+                uid: "e7".to_string(),
+                data: Bytes::new(),
+                meta: None,
+                response_tx: tx,
+                inflight_guard: None,
+                enqueued_at: Instant::now(),
+                is_warmup: false,
+                queue_depth_guard: None,
+                request_span: Some(span.clone()),
+            };
+            record_dispatch_fields(&item, 2, 3);
+        })
+        .join()
+        .expect("span recording must not panic");
+
+        let records = records.lock().unwrap_or_else(|e| e.into_inner());
+        let fields: HashMap<&str, &str> = records
+            .0
+            .get("inference")
+            .expect("the inference span must receive records")
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(fields.get("worker_id"), Some(&"2"));
+        assert_eq!(fields.get("attempt"), Some(&"3"));
     }
 }

@@ -744,6 +744,7 @@ pub(crate) async fn execute_step(
             enqueued_at: std::time::Instant::now(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: Some(tracing::Span::current()),
         };
 
         match state

@@ -212,6 +212,8 @@ impl LiteServer for GrpcService {
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
+            worker_id = tracing::field::Empty,
+            attempt = tracing::field::Empty,
             // P5-2: canary pin 命中时由 canary_pin record（蓝图 §4.4）。
             pinned_version = tracing::field::Empty,
             trace_id = tracing::field::Empty,
@@ -301,6 +303,8 @@ impl LiteServer for GrpcService {
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
+            worker_id = tracing::field::Empty,
+            attempt = tracing::field::Empty,
             // P5-2: canary pin 命中时由 canary_pin record（蓝图 §4.4）。
             pinned_version = tracing::field::Empty,
             trace_id = tracing::field::Empty,
@@ -404,6 +408,8 @@ impl LiteServer for GrpcService {
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
+            worker_id = tracing::field::Empty,
+            attempt = tracing::field::Empty,
             // P5-2: canary pin 命中时由 canary_pin record（蓝图 §4.4）。
             pinned_version = tracing::field::Empty,
             trace_id = tracing::field::Empty,
@@ -508,6 +514,8 @@ impl LiteServer for GrpcService {
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
+            worker_id = tracing::field::Empty,
+            attempt = tracing::field::Empty,
             method = "decoupled_infer",
             pinned_version = tracing::field::Empty,
             trace_id = tracing::field::Empty,
@@ -2254,6 +2262,7 @@ mod request_metrics_tests {
                     enqueued_at: Instant::now(),
                     is_warmup: false,
                     queue_depth_guard: None,
+                    request_span: None,
                 },
             )
             .unwrap();

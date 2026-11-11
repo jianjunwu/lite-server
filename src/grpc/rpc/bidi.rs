@@ -237,7 +237,11 @@ impl GrpcService {
         // handler parity); bidi has no wrapper-level span to carry them.
         let span = tracing::info_span!(
             "inference",
+            protocol = "grpc",
+            route = "/predict",
             stream_id = tracing::field::Empty,
+            worker_id = tracing::field::Empty,
+            attempt = 0u32,
             model = %model_name,
             version = %resolved_version,
             request_id = %request_id,
@@ -253,8 +257,9 @@ impl GrpcService {
         if let Some(p) = &pin {
             span.record("pinned_version", p.as_str());
         }
-        // async move 实现块会带走 span(record 在块内使用)——结尾的
-        // .instrument 用预克隆,避免 use-after-move。
+        // The async move block takes ownership of the span (records happen
+        // inside it), so the trailing .instrument uses a pre-made clone to
+        // avoid use-after-move.
         let tail_span = span.clone();
         async move {
         // P-TRACE: seed the worker meta with BidiOpen.headers (task C: canary /
@@ -523,6 +528,7 @@ impl GrpcService {
             })?;
         // G3: count the stream toward the slot's max_requests budget.
         self.app_state.inference_queue.record_stream_served(&model_name, &resolved_version, worker_id);
+        span.record("worker_id", worker_id as i64);
         (stream_id, chunk_rx, client.clone(), inflight_guard)
         };
 

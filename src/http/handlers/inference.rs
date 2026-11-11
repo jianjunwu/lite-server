@@ -343,11 +343,15 @@ async fn do_infer(
         model = %model_name,
         version = version.as_deref().unwrap_or("auto"),
         request_id = %request_id,
+        route = %route,
         // P5-2: recorded by the caller below (resolve_version returns the pin).
         pinned_version = tracing::field::Empty,
         // D11: body metadata — recorded once body is available.
         body_bytes = tracing::field::Empty,
         body_kind = tracing::field::Empty,
+        // Recorded by the queue dispatcher once worker selection is final.
+        worker_id = tracing::field::Empty,
+        attempt = tracing::field::Empty,
     );
     async move {
         // A1 (round2): pre-dispatch rejections (404/503/401/429/400) must count

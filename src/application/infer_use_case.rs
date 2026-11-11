@@ -109,6 +109,7 @@ impl InferUseCase {
             enqueued_at: Instant::now(),
             is_warmup: false,
             queue_depth_guard: None,
+            request_span: Some(tracing::Span::current()),
         };
 
         match self

@@ -48,7 +48,7 @@ impl WorkerStreamPort for DirectWorkerStreamPort {
         // fallback after the open request has been consumed.
         let model = request.model.clone();
         let version = request.version.clone();
-        let (stream_id, client, chunk_rx, inflight_guard) =
+        let (stream_id, client, chunk_rx, inflight_guard, worker_id) =
             open_stream(&self.deps, request).await?;
         let handle = Arc::new(DirectStreamHandle {
             stream_id: stream_id.clone(),
@@ -65,6 +65,7 @@ impl WorkerStreamPort for DirectWorkerStreamPort {
         };
         Ok(OpenedWorkerStream {
             session: Box::new(session),
+            worker_id: worker_id as u32,
         })
     }
 }
@@ -78,6 +79,7 @@ async fn open_stream(
         Arc<WorkerZmqClient>,
         mpsc::Receiver<pb::StreamResponse>,
         Option<StreamInflightGuard>,
+        usize,
     ),
     AppError,
 > {
@@ -159,7 +161,7 @@ async fn open_stream(
     deps.inference_queue
         .record_stream_served(model_name, resolved_version, worker_id);
 
-    Ok((stream_id, client, chunk_rx, inflight_guard))
+    Ok((stream_id, client, chunk_rx, inflight_guard, worker_id))
 }
 
 struct DirectStreamSession {
