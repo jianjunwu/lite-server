@@ -5,10 +5,12 @@
 //! declared normalization, and provides a scripted OpenAI backend that returns
 //! the fixture's expected typed response.
 
+pub mod codec_contract;
 pub mod fixture;
 pub mod scripted;
 pub mod worker;
 
+pub use codec_contract::{run_codec_contract, ContractReport};
 pub use fixture::{load_dir, load_fixture, Fixture, FixtureError};
 pub use scripted::ScriptedOpenAiBackend;
 pub use worker::{

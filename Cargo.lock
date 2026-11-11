@@ -564,7 +564,6 @@ version = "0.8.13-rc1"
 dependencies = [
  "bytes",
  "client-protocol",
- "lite-server-testkit",
  "serde_json",
  "tracing",
 ]
@@ -1753,7 +1752,9 @@ dependencies = [
 name = "lite-server-testkit"
 version = "0.8.13-rc1"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
+ "client-protocol",
  "futures",
  "lite-server-worker",
  "serde",

@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 lite-server-worker = { workspace = true }
 worker-protocol = { workspace = true }
+client-protocol = { workspace = true }
+base64 = "0.22"
 bytes = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
