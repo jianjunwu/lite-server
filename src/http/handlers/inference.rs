@@ -6,6 +6,7 @@ use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
 use crate::request_context::{ProtocolHint, RequestContext};
+use crate::worker::protocol::WorkerResponseStatus;
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -652,13 +653,9 @@ async fn do_infer(
         // Parse protobuf response
         match response.payload {
             Some(pb::response::Payload::Single(single)) => {
-                let code = single
-                    .status
-                    .as_ref()
-                    .map(|s| s.code.as_str())
-                    .unwrap_or("Ok");
+                let code = WorkerResponseStatus::from_status(single.status.as_ref());
                 match code {
-                    "Ok" => {
+                    WorkerResponseStatus::Ok => {
                         prometheus::record_request_end(
                             &model_name,
                             &resolved_version,
@@ -754,7 +751,7 @@ async fn do_infer(
                             encoded,
                         ))
                     }
-                    "Error" => Err(worker_error(
+                    WorkerResponseStatus::Error => Err(worker_error(
                         single,
                         &model_name,
                         &resolved_version,
@@ -870,12 +867,8 @@ async fn run_openai_unary_dispatch(
             "unexpected response type for OpenAI {label} request"
         )));
     };
-    let code = single
-        .status
-        .as_ref()
-        .map(|status| status.code.as_str())
-        .unwrap_or("Ok");
-    if code != "Ok" {
+    let code = WorkerResponseStatus::from_status(single.status.as_ref());
+    if !code.is_ok() {
         return Err(worker_error(
             single,
             &resolved.model,

@@ -20,6 +20,7 @@ use crate::grpc::GrpcService;
 use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
 use crate::request_context::RequestContext;
+use crate::worker::protocol::WorkerResponseStatus;
 use std::time::Instant;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
@@ -377,13 +378,9 @@ impl GrpcService {
                     code: s.code.clone(),
                     message: s.message.clone(),
                 });
-                let code = single
-                    .status
-                    .as_ref()
-                    .map(|s| s.code.as_str())
-                    .unwrap_or("Ok");
+                let code = WorkerResponseStatus::from_status(single.status.as_ref());
                 match code {
-                    "Error" => {
+                    WorkerResponseStatus::Error => {
                         let msg = grpc_status
                             .as_ref()
                             .map(|s| s.message.clone())

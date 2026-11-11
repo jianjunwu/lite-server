@@ -2054,10 +2054,9 @@ async fn do_send_batch(
                     for queue_item in batch.drain(..) {
                         let resp_item = resp_map.get(&queue_item.uid);
                         let item_failed = resp_item.is_none()
-                            || resp_item
-                                .and_then(|item| item.status.as_ref())
-                                .map(|s| s.code.as_str())
-                                == Some("Error");
+                            || crate::worker::protocol::status_is_error(
+                                resp_item.and_then(|item| item.status.as_ref()),
+                            );
                         if item_failed {
                             all_ok = false;
                         }
@@ -2091,7 +2090,7 @@ async fn do_send_batch(
                 }
                 Some(pb::response::Payload::Single(single_resp)) => {
                     let is_error =
-                        single_resp.status.as_ref().map(|s| s.code.as_str()) == Some("Error");
+                        crate::worker::protocol::status_is_error(single_resp.status.as_ref());
                     if is_error && (400..500).contains(&single_resp.status_code) {
                         // Request-level error (e.g. BadRequestError) — deterministic,
                         // retrying on another worker can't help. Forward the
@@ -2687,10 +2686,7 @@ async fn health_checker(
                 let result = tokio::time::timeout(probe_timeout, client.send(request)).await;
                 match result {
                     Ok(Ok(resp)) => {
-                        let is_error = resp.payload.as_ref().and_then(|p| match p {
-                            pb::response::Payload::Single(s) => s.status.as_ref(),
-                            _ => None,
-                        }).map(|s| s.code.as_str()) == Some("Error");
+                        let is_error = crate::worker::protocol::is_error_response(&resp);
                         if is_error {
                             if outlier.record_error(idx) {
                                 prometheus::inc_worker_ejection(&model_name, &version);

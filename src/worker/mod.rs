@@ -18,7 +18,7 @@ use crate::inference_queue::{
 };
 use crate::registry::ModelRegistry;
 use crate::transport::zmq::WorkerZmqClient;
-use crate::worker::protocol::{InferenceResponse, RouteDecl};
+use crate::worker::protocol::RouteDecl;
 use dashmap::DashMap;
 use health::GrpcHealthHandle;
 use std::collections::HashMap;
@@ -28,9 +28,6 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::info;
 
-/// Global pending response map: uid -> oneshot sender
-pub type PendingMap = Arc<DashMap<String, oneshot::Sender<InferenceResponse>>>;
-
 /// Tracks fire-and-forget lifecycle hook tasks (execute_hook) so
 /// WorkerManager::shutdown can abort them instead of leaving them dangling
 /// past server teardown (L2). std Mutex: execute_hook is sync.
@@ -39,7 +36,6 @@ pub type HookTasks = Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>;
 pub struct WorkerManager {
     registry: Arc<ModelRegistry>,
     repo_path: PathBuf,
-    pending: PendingMap,
     // Track spawned child processes
     workers: Arc<RwLock<HashMap<String, Vec<WorkerProcess>>>>,
     inference_queue: Arc<InferenceQueue>,
@@ -143,7 +139,6 @@ impl WorkerManager {
         Self {
             registry,
             repo_path,
-            pending: Arc::new(DashMap::new()),
             workers: Arc::new(RwLock::new(HashMap::new())),
             inference_queue,
             zmq_clients: Arc::new(RwLock::new(HashMap::new())),
@@ -283,10 +278,6 @@ impl WorkerManager {
         &self.inference_queue
     }
 
-    pub fn pending(&self) -> PendingMap {
-        self.pending.clone()
-    }
-
     /// Get ZMQ clients for a model version (used for streaming).
     pub async fn get_zmq_clients(
         &self,
@@ -370,45 +361,6 @@ impl WorkerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// PendingMap must be Arc<DashMap> for lock-free per-uid insert/remove.
-    /// This verifies the type alias — reverting to Arc<RwLock<HashMap>> won't compile.
-    #[test]
-    fn pending_map_type_is_dashmap() {
-        fn assert_type<T>() {}
-        assert_type::<Arc<DashMap<String, oneshot::Sender<InferenceResponse>>>>();
-    }
-
-    /// PendingMap insert/remove must be sync (no .await), proving DashMap not RwLock.
-    #[tokio::test]
-    async fn pending_map_insert_remove_are_sync() {
-        let pending: PendingMap = Arc::new(DashMap::new());
-        let (tx, _rx) = oneshot::channel::<InferenceResponse>();
-        // insert is sync on DashMap — this won't compile if PendingMap uses RwLock
-        pending.insert("uid-1".to_string(), tx);
-        assert_eq!(pending.len(), 1);
-        // remove is also sync
-        let _ = pending.remove("uid-1");
-        assert!(pending.is_empty());
-    }
-
-    /// Concurrent inserts from multiple tasks must not deadlock or panic.
-    #[tokio::test]
-    async fn pending_map_concurrent_inserts() {
-        let pending: PendingMap = Arc::new(DashMap::new());
-        let mut handles = Vec::new();
-        for i in 0..100 {
-            let p = pending.clone();
-            handles.push(tokio::spawn(async move {
-                let (tx, _rx) = oneshot::channel::<InferenceResponse>();
-                p.insert(format!("uid-{}", i), tx);
-            }));
-        }
-        for h in handles {
-            h.await.unwrap();
-        }
-        assert_eq!(pending.len(), 100);
-    }
 
     // ===== H3 config-write ledger: path identity =====
 

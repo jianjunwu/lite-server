@@ -2,6 +2,7 @@ use crate::application::InferenceDeps;
 use crate::error::{AppError, ModelErrorData};
 use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
+use crate::worker::protocol::WorkerResponseStatus;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -835,18 +836,14 @@ pub(crate) fn unary_response_to_value(
 ) -> Result<(EnsembleValue, Option<StepResponseMeta>), AppError> {
     match response.payload {
         Some(pb::response::Payload::Single(single)) => {
-            let code = single
-                .status
-                .as_ref()
-                .map(|s| s.code.as_str())
-                .unwrap_or("Ok");
+            let code = WorkerResponseStatus::from_status(single.status.as_ref());
             // D44: the Ok-path mirror of the error path's `ModelErrorData`
             // headers (below) — the worker's response metadata is captured
             // rather than dropped, so the OUTPUT step's copy can reach the
             // client.
             let meta = StepResponseMeta::from_worker(single.status_code, &single.headers);
             match code {
-                "Ok" => {
+                WorkerResponseStatus::Ok => {
                     // P2 (batch 6): a raw-eligible (pass-through schema)
                     // JSON response stays unparsed Bytes in the context —
                     // field access parses lazily. Whole refs splice the
@@ -872,7 +869,7 @@ pub(crate) fn unary_response_to_value(
                         parse_step_output(step_name, single).map(|v| (v, meta))
                     }
                 }
-                "Error" => {
+                WorkerResponseStatus::Error => {
                     let msg = single
                         .status
                         .as_ref()

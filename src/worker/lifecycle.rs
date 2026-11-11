@@ -176,7 +176,7 @@ fn validate_warmup_response(
     let ok = matches!(
         response.payload,
         Some(crate::proto::liteserver::response::Payload::Single(ref s))
-            if s.status.as_ref().map(|st| st.code.as_str()).unwrap_or("Ok") != "Error"
+            if !WorkerResponseStatus::from_status(s.status.as_ref()).is_error()
     );
     if ok {
         return Ok(());

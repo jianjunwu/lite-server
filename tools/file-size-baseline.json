@@ -47,7 +47,7 @@
     },
     "src/http/handlers/inference.rs": {
       "expires": "0.10.0",
-      "lines": 1465,
+      "lines": 1458,
       "owner": "H8a"
     },
     "src/http/handlers/mod.rs": {
@@ -72,7 +72,7 @@
     },
     "src/inference_queue.rs": {
       "expires": "0.10.0",
-      "lines": 5422,
+      "lines": 5418,
       "owner": "H14"
     },
     "src/metrics/aggregator.rs": {
