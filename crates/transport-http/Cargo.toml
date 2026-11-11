@@ -11,6 +11,7 @@ publish = false
 engine = { workspace = true }
 transport-common = { workspace = true }
 
+axum = { version = "0.7", features = ["ws", "multipart"] }
 axum-server = { version = "0.7", default-features = false }
 http = { workspace = true }
 tokio = { workspace = true }

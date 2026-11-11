@@ -3911,6 +3911,7 @@ dependencies = [
 name = "transport-http"
 version = "0.8.13-rc1"
 dependencies = [
+ "axum 0.7.9",
  "axum-server",
  "engine",
  "http",

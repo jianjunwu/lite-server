@@ -3,7 +3,7 @@
 #![cfg_attr(test, allow(unsafe_code))]
 
 pub use engine::access_control;
-pub mod admission;
+pub use transport_http::admission;
 pub mod app;
 pub use engine::application;
 pub use engine::audit;
