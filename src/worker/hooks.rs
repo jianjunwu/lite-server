@@ -23,6 +23,9 @@ fn replace_hook_vars(template: &str, vars: &[(String, String)]) -> String {
 /// instead of leaving them dangling (L2).
 /// The HTTP client is built per firing so its timeout can come from
 /// `WorkerHooksConfig::hook_http_timeout` (§3) instead of a process-wide constant.
+// The only FFI is the group SIGKILL used to reap a timed-out compound hook;
+// the pid comes from the child we spawned and is killed only in that branch.
+#[allow(unsafe_code)]
 pub fn execute_hook(
     hook_type: &str,
     hooks: &crate::config::WorkerHooksConfig,

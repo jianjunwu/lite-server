@@ -82,6 +82,7 @@ struct HttpReply {
 }
 
 impl ServerProxy {
+    #[must_use]
     pub fn new(base: impl Into<String>) -> Self {
         Self {
             base: base.into(),

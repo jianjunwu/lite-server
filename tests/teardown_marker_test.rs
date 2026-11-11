@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! Decisive test: `LitAPI.teardown()` (and the `before_teardown` /
 //! `after_teardown` callbacks) must run on graceful server shutdown.
 //!

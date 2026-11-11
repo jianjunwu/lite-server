@@ -130,6 +130,7 @@ impl BackendError {
     }
 
     /// Attach response headers to the error (for example `Retry-After`).
+    #[must_use]
     pub fn with_headers(mut self, headers: Headers) -> Self {
         self.headers = headers;
         self

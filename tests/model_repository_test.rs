@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! End-to-end coverage for the model repository upload/download surface
 //! (.claude/model-upload-and-retire-plan.md, batches 0-2).
 //!
@@ -18,10 +21,7 @@ fn project_root() -> std::path::PathBuf {
 }
 
 fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
+    project_root().join("target/debug/lite-server-core")
 }
 
 /// Per-process monotonic port allocator (same scheme as integration_test.rs):

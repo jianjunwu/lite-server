@@ -216,7 +216,9 @@ impl TimelineAggregator {
         let entry = self.latency_samples.entry(key).or_insert_with(|| {
             std::sync::Mutex::new(VecDeque::with_capacity(max_samples.min(1024)))
         });
-        let mut deque = entry.value().lock().unwrap();
+        // A poisoned sample buffer still holds valid samples; metrics must not
+        // bring down the request path.
+        let mut deque = entry.value().lock().unwrap_or_else(|p| p.into_inner());
         deque.push_back((now, duration_secs));
         // Count bound (B6: configurable; default 1000).
         while deque.len() > max_samples {

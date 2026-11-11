@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! /audit 举证测试——流式场景 server.timeout 回退泄漏(deadline.rs 方案 C
 //! 契约 vs 实现)。
 //!

@@ -20,6 +20,7 @@ pub const MIN_SUPPORTED_WORKER_PROTOCOL_VERSION: u32 = WORKER_PROTOCOL_VERSION_V
 pub const MAX_SUPPORTED_WORKER_PROTOCOL_VERSION: u32 = WORKER_PROTOCOL_VERSION_V2;
 
 /// Whether the core may speak `version` to a worker.
+#[must_use]
 pub const fn supports_worker_protocol_version(version: u32) -> bool {
     version >= MIN_SUPPORTED_WORKER_PROTOCOL_VERSION
         && version <= MAX_SUPPORTED_WORKER_PROTOCOL_VERSION
@@ -83,6 +84,7 @@ pub struct WorkerHandshakeV2 {
 
 impl WorkerHandshakeV2 {
     /// True when this handshake declares the only version this schema models.
+    #[must_use]
     pub fn is_current(&self) -> bool {
         self.protocol_version == WORKER_PROTOCOL_VERSION_V2
     }

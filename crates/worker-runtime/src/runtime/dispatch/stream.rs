@@ -24,7 +24,7 @@ impl<B: Backend> RuntimeState<B> {
                 // close as a cancel. An absent session means the open is still
                 // in flight, so the queue keeps the close for it.
                 let bidi_or_opening = {
-                    let streams = self.streams.lock().expect("stream table poisoned");
+                    let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
                     matches!(
                         streams.get(&stream_id),
                         Some(ActiveStream::Bidi { .. }) | None
@@ -54,14 +54,14 @@ impl<B: Backend> RuntimeState<B> {
         if let Some(stream) = self
             .streams
             .lock()
-            .expect("stream table poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(stream_id)
         {
             stream.cancellation().cancel();
         }
         self.pending_commands
             .lock()
-            .expect("pending stream table poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(stream_id);
     }
 
@@ -85,7 +85,7 @@ impl<B: Backend> RuntimeState<B> {
         let mut pending = self
             .pending_commands
             .lock()
-            .expect("pending stream table poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let queue = pending.entry(stream.stream_id.clone()).or_default();
         // A buffered frame is only a reordering artifact; cap the queue so a
         // malformed client cannot grow it without bound.
@@ -98,7 +98,7 @@ impl<B: Backend> RuntimeState<B> {
     /// queued (no-op while no session exists yet).
     pub(super) fn flush_pending_commands(&self, stream_id: &str) {
         let commands = {
-            let streams = self.streams.lock().expect("stream table poisoned");
+            let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
             match streams.get(stream_id) {
                 Some(ActiveStream::Bidi { commands, .. }) => Some(commands.clone()),
                 _ => None,
@@ -115,7 +115,7 @@ impl<B: Backend> RuntimeState<B> {
     pub(super) fn take_pending_commands(&self, stream_id: &str) -> Vec<BidiCommand> {
         self.pending_commands
             .lock()
-            .expect("pending stream table poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(stream_id)
             .unwrap_or_default()
     }
@@ -123,7 +123,7 @@ impl<B: Backend> RuntimeState<B> {
     pub(super) fn remove_stream(&self, stream_id: &str) {
         self.streams
             .lock()
-            .expect("stream table poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(stream_id);
     }
 
@@ -165,12 +165,15 @@ impl<B: Backend> RuntimeState<B> {
         }
 
         let cancellation = Cancellation::default();
-        self.streams.lock().expect("stream table poisoned").insert(
-            stream_id.clone(),
-            ActiveStream::Uni {
-                cancellation: cancellation.clone(),
-            },
-        );
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                stream_id.clone(),
+                ActiveStream::Uni {
+                    cancellation: cancellation.clone(),
+                },
+            );
 
         let mut ctx = self.request_context(request.meta.clone());
         ctx.cancellation = cancellation.clone();
@@ -220,12 +223,15 @@ impl<B: Backend> RuntimeState<B> {
             return;
         };
         let cancellation = Cancellation::default();
-        self.streams.lock().expect("stream table poisoned").insert(
-            stream_id.clone(),
-            ActiveStream::Uni {
-                cancellation: cancellation.clone(),
-            },
-        );
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                stream_id.clone(),
+                ActiveStream::Uni {
+                    cancellation: cancellation.clone(),
+                },
+            );
         let mut ctx = self.request_context(meta);
         ctx.cancellation = cancellation.clone();
         let out = outbound.clone();
@@ -338,12 +344,15 @@ impl<B: Backend> RuntimeState<B> {
         outbound: &Outbound,
     ) {
         let cancellation = Cancellation::default();
-        self.streams.lock().expect("stream table poisoned").insert(
-            stream_id.clone(),
-            ActiveStream::Decoupled {
-                cancellation: cancellation.clone(),
-            },
-        );
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                stream_id.clone(),
+                ActiveStream::Decoupled {
+                    cancellation: cancellation.clone(),
+                },
+            );
 
         let state = Arc::clone(self);
         let out = outbound.clone();

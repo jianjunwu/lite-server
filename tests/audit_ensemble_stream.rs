@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! /audit 举证测试——ensemble 批次 0 末步流式(ensemble-streaming-plan
 //! §4.1/§4.4、D1/D7/D16/D18/D21、m7、P0 缓存、P10 信号量)。
 //! 真 server 子进程 + 模型夹具;端口段 19700(开工时核对全仓:在用段
@@ -28,10 +31,7 @@ fn project_root() -> std::path::PathBuf {
 }
 
 fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
+    project_root().join("target/debug/lite-server-core")
 }
 
 /// 单调端口分配(19700 起,避开 integration_test 的 19000 段与

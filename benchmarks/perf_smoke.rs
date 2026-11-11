@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! P-PERF-a（蓝图 §4.0.8）：perf-smoke——关键路径性能烟测（自含，零外部工具）。
 //!
 //! 对常驻模型做三类测量：HTTP unary infer / gRPC unary infer / SSE 流式，

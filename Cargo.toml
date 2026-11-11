@@ -75,11 +75,18 @@ insta = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+# FFI sites carry a module/function-level `#[allow(unsafe_code)]` with the
+# safety argument next to the call.
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+# Panic-free production paths: tests opt out through clippy.toml; invariant
+# sites carry a local `#[allow]` with the reason.
+unwrap_used = "deny"
+expect_used = "deny"
 
 [package]
 name = "lite-server"
@@ -306,6 +313,9 @@ crate-type = ["cdylib", "rlib"]
 opt-level = 3
 lto = true
 codegen-units = 1
+# Transport, worker, and PyO3 boundaries contain panics with catch_unwind;
+# abort would turn a contained task panic into a process exit.
+panic = "unwind"
 
 [[bench]]
 name = "extractor_v1_vs_v2"

@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! Audit tests for the model repository upload/download/delete surface
 //! (.claude/model-upload-and-retire-plan.md, batches 0-4 — commits 39fffba,
 //! f5c5afa, ebbe881, 33291a9, bc9b236, ef5993f). Each test reproduces one

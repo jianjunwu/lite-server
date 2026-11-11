@@ -15,8 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
-use tracing::warn;
-use tracing::Instrument;
+use tracing::{warn, Instrument};
 
 pub mod admin;
 pub mod interceptor;
@@ -870,14 +869,16 @@ pub async fn start_grpc_server(
         .add_service(server)
         .add_service(health_service.clone());
     let main_router = if admin_bind.is_none() {
-        main_router.add_service(admin_server_opt.take().expect("admin_server staged"))
+        main_router.add_service(admin_server_opt.take().unwrap_or_else(|| unreachable!()))
     } else {
         main_router
     };
 
-    // gRPC reflection（评审低#12, opt-in，见 grpc/reflection.rs）：grpc.reflection
-    // =true 时挂载 v1 reflection——注册 liteserver proto + grpc.health.v1 描述符；
-    // 挂 Admin 访问类（schema 元数据属 admin 面，fail-closed 仅 loopback）。
+    // gRPC reflection (opt-in via grpc.reflection, see grpc/reflection.rs):
+    // register the liteserver proto and grpc.health.v1 descriptors so grpcurl/
+    // grpcui can discover LiteServer/Admin/health without local protos. The
+    // service is mounted on the Admin access class (schema metadata is
+    // control-plane data; fail-closed unless loopback).
     let build_reflection = || -> Result<_, AppError> {
         tonic_reflection::server::Builder::configure()
             .register_encoded_file_descriptor_set(crate::proto::FILE_DESCRIPTOR_SET)
@@ -924,10 +925,11 @@ pub async fn start_grpc_server(
             .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
                 GRPC_GLOBAL_CONCURRENCY_LIMIT,
             ))
-            .add_service(admin_server_opt.take().expect("admin_server staged"))
+            .add_service(admin_server_opt.take().unwrap_or_else(|| unreachable!()))
             .add_service(health_service);
-        // admin_bind 分离时 admin 面独立成服务组——reflection 同样挂载在此，
-        // 使 grpcurl 对 admin_bind 也可发现 Admin/health。
+        // With a separate admin_bind the admin surface is its own service
+        // group; reflection mounts here too so grpcurl can discover Admin and
+        // health on the admin address.
         let admin_router = if grpc_config.reflection {
             admin_router.add_service(tonic::codegen::InterceptedService::new(
                 build_reflection()?,
@@ -1080,6 +1082,7 @@ async fn serve_grpc_router(
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)] // getuid cannot fail and touches no memory.
 fn current_uid() -> u32 {
     // getuid never fails (returns the real user ID; no errno), so the FFI is safe.
     unsafe { libc::getuid() }

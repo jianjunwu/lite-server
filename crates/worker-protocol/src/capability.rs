@@ -18,6 +18,7 @@ pub struct ProtocolCapabilities {
 }
 
 impl ProtocolCapabilities {
+    #[must_use]
     pub const fn none() -> Self {
         Self {
             native: false,
@@ -26,6 +27,7 @@ impl ProtocolCapabilities {
         }
     }
 
+    #[must_use]
     pub const fn all() -> Self {
         Self {
             native: true,
@@ -34,12 +36,14 @@ impl ProtocolCapabilities {
         }
     }
 
+    #[must_use]
     pub const fn contains(&self, other: &Self) -> bool {
         (!other.native || self.native)
             && (!other.kserve || self.kserve)
             && (!other.openai || self.openai)
     }
 
+    #[must_use]
     pub const fn union(&self, other: &Self) -> Self {
         Self {
             native: self.native || other.native,
@@ -48,6 +52,7 @@ impl ProtocolCapabilities {
         }
     }
 
+    #[must_use]
     pub const fn intersection(&self, other: &Self) -> Self {
         Self {
             native: self.native && other.native,
@@ -73,6 +78,7 @@ pub struct OpenAiCapabilities {
 }
 
 impl OpenAiCapabilities {
+    #[must_use]
     pub const fn none() -> Self {
         Self {
             chat: false,
@@ -86,6 +92,7 @@ impl OpenAiCapabilities {
         }
     }
 
+    #[must_use]
     pub const fn all() -> Self {
         Self {
             chat: true,
@@ -99,6 +106,7 @@ impl OpenAiCapabilities {
         }
     }
 
+    #[must_use]
     pub const fn contains(&self, other: &Self) -> bool {
         (!other.chat || self.chat)
             && (!other.completions || self.completions)
@@ -110,6 +118,7 @@ impl OpenAiCapabilities {
             && (!other.usage_reporting || self.usage_reporting)
     }
 
+    #[must_use]
     pub const fn intersection(&self, other: &Self) -> Self {
         Self {
             chat: self.chat && other.chat,
@@ -123,6 +132,7 @@ impl OpenAiCapabilities {
         }
     }
 
+    #[must_use]
     pub const fn union(&self, other: &Self) -> Self {
         Self {
             chat: self.chat || other.chat,
@@ -164,6 +174,7 @@ pub struct CapabilitySet {
 }
 
 impl CapabilitySet {
+    #[must_use]
     pub const fn none() -> Self {
         Self {
             unary: false,
@@ -182,6 +193,7 @@ impl CapabilitySet {
         }
     }
 
+    #[must_use]
     pub const fn all() -> Self {
         Self {
             unary: true,
@@ -202,6 +214,7 @@ impl CapabilitySet {
 
     /// Set-inclusion: every capability declared by `other` is also declared
     /// by `self`.
+    #[must_use]
     pub const fn contains(&self, other: &Self) -> bool {
         (!other.unary || self.unary)
             && (!other.batch || self.batch)
@@ -218,6 +231,7 @@ impl CapabilitySet {
             && self.openai.contains(&other.openai)
     }
 
+    #[must_use]
     pub const fn union(&self, other: &Self) -> Self {
         Self {
             unary: self.unary || other.unary,
@@ -239,6 +253,7 @@ impl CapabilitySet {
     /// Set-intersection used to fold per-worker declarations into one version
     /// capability: a capability is available only when every worker of the
     /// version advertises it.
+    #[must_use]
     pub const fn intersection(&self, other: &Self) -> Self {
         Self {
             unary: self.unary && other.unary,
@@ -261,6 +276,7 @@ impl CapabilitySet {
     /// declare them. Per-model flags are narrowed by the handshake payload
     /// (declared routes and metric specs); the runtime itself supports the
     /// full Python surface.
+    #[must_use]
     pub const fn python_legacy() -> Self {
         Self {
             unary: true,

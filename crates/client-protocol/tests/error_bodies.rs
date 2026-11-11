@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! Snapshot gate for the protocol-neutral error renderers.
 //!
 //! The wire shapes are frozen: a shape change shows up as a snapshot diff and

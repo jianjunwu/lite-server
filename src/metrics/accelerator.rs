@@ -10,6 +10,11 @@
 //! - `lite_server_accelerator_memory_total_bytes`
 //! - `lite_server_accelerator_temperature_celsius`
 //!
+
+// Metric registration is const initialization; a malformed descriptor must
+// fail at startup rather than surface as a runtime error.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 //! §6.5 invariants:
 //! - Label whitelist (#10): `device` + `accel` enter the whitelist via the
 //!   2026-08-26 M4 ruling (`accel` is a bounded vendor tag — cuda/mlu/npu/…;

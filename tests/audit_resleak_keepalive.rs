@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! Audit evidence tests — .claude/resource-leak-plan.md K1/K2 (server
 //! keepalive family) + L3 (request_timeout) probe (2026-08-15). K1 and K2
 //! FAIL on current code; L3 is a passing probe documenting the default.

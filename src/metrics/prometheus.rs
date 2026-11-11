@@ -1,9 +1,14 @@
+// Metric registration is const initialization: a malformed descriptor is a
+// programmer error that must fail at startup, not a recoverable runtime path.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use lazy_static::lazy_static;
 use prometheus::{
     Counter, CounterVec, Gauge, GaugeVec, HistogramOpts, HistogramVec, IntGauge, IntGaugeVec,
     Registry, TextEncoder,
 };
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 lazy_static! {
     pub static ref REGISTRY: Registry = Registry::new();
@@ -476,12 +481,9 @@ lazy_static! {
 // Custom metrics reported by Python workers — std::sync::Mutex is sufficient
 // since the critical section is a brief HashMap lookup/insert (no async needed).
 lazy_static! {
-    static ref CUSTOM_COUNTERS: std::sync::Mutex<HashMap<String, CounterVec>> =
-        std::sync::Mutex::new(HashMap::new());
-    static ref CUSTOM_GAUGES: std::sync::Mutex<HashMap<String, GaugeVec>> =
-        std::sync::Mutex::new(HashMap::new());
-    static ref CUSTOM_HISTOGRAMS: std::sync::Mutex<HashMap<String, HistogramVec>> =
-        std::sync::Mutex::new(HashMap::new());
+    static ref CUSTOM_COUNTERS: Mutex<HashMap<String, CounterVec>> = Mutex::new(HashMap::new());
+    static ref CUSTOM_GAUGES: Mutex<HashMap<String, GaugeVec>> = Mutex::new(HashMap::new());
+    static ref CUSTOM_HISTOGRAMS: Mutex<HashMap<String, HistogramVec>> = Mutex::new(HashMap::new());
 }
 
 // Pre-allocated custom metric objects, indexed by numeric ID (from register_metric).
@@ -659,9 +661,10 @@ pub fn register_gie_metrics(namespace: &str) -> Result<(), prometheus::Error> {
 pub fn gather_metrics() -> String {
     refresh_process_metrics();
     let encoder = TextEncoder::new();
-    let metric_families = REGISTRY.gather();
     let mut buffer = String::new();
-    encoder.encode_utf8(&metric_families, &mut buffer).unwrap();
+    encoder
+        .encode_utf8(&REGISTRY.gather(), &mut buffer)
+        .unwrap();
     buffer
 }
 

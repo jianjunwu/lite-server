@@ -83,12 +83,14 @@ pub struct MetricsHandle {
 }
 
 impl MetricsHandle {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[must_use]
     pub fn register(&self, name: &str, kind: MetricKind) -> MetricId {
-        let mut state = self.state.lock().expect("metrics state poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ordinal = state.specs.iter().filter(|(_, k)| *k == kind).count() as u32;
         let index = state.specs.len();
         state.specs.push((name.to_string(), kind));
@@ -103,27 +105,28 @@ impl MetricsHandle {
     /// Record the latest value for a metric. `None` means "not reported in
     /// this response"; the runtime only emits slots that were set.
     pub fn report(&self, id: MetricId, value: f64) {
-        let mut state = self.state.lock().expect("metrics state poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = state.values.get_mut(id.index) {
             *slot = Some(value);
         }
     }
 
     pub fn report_tokens(&self, count: u64) {
-        let mut state = self.state.lock().expect("metrics state poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.tokens += count;
     }
 
     pub fn report_accelerator(&self, reading: AcceleratorReading) {
-        let mut state = self.state.lock().expect("metrics state poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.accelerator = Some(reading);
     }
 
     /// Declared specs, in registration order; the handshake serializes these.
+    #[must_use]
     pub fn specs(&self) -> Vec<(String, String)> {
         self.state
             .lock()
-            .expect("metrics state poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .specs
             .iter()
             .map(|(name, kind)| (name.clone(), kind.wire_type().to_string()))
@@ -134,8 +137,9 @@ impl MetricsHandle {
     ///
     /// Tokens are cumulative between handshakes; callers report deltas, and
     /// `report_tokens` adds them.
+    #[must_use]
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let mut state = self.state.lock().expect("metrics state poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut snapshot = MetricsSnapshot {
             tokens_generated: 0,
             accelerator: state.accelerator.take(),

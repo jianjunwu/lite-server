@@ -343,6 +343,9 @@ fn main() {
     }
 }
 
+// Runtime construction happens once at startup; failure means the CLI cannot
+// serve and must exit rather than continue.
+#[allow(clippy::expect_used)]
 fn build_runtime(threads: Option<usize>) -> tokio::runtime::Runtime {
     match threads {
         Some(1) => tokio::runtime::Builder::new_current_thread()

@@ -1702,9 +1702,9 @@ fn ensemble_chunk_utf8(pending: &mut Vec<u8>, chunk: &[u8]) -> Result<Option<Str
                 if valid == 0 {
                     Ok(None)
                 } else {
-                    Ok(Some(
-                        std::str::from_utf8(&chunk[..valid]).unwrap().to_string(),
-                    ))
+                    // `valid_up_to` names a valid UTF-8 prefix; lossy decode
+                    // cannot replace anything there.
+                    Ok(Some(String::from_utf8_lossy(&chunk[..valid]).into_owned()))
                 }
             }
             Err(_) => Err(()),
@@ -1722,7 +1722,8 @@ fn ensemble_chunk_utf8(pending: &mut Vec<u8>, chunk: &[u8]) -> Result<Option<Str
             if valid == 0 {
                 Ok(None)
             } else {
-                let out = std::str::from_utf8(&pending[..valid]).unwrap().to_string();
+                // `valid_up_to` names a valid UTF-8 prefix.
+                let out = String::from_utf8_lossy(&pending[..valid]).into_owned();
                 pending.drain(..valid);
                 Ok(Some(out))
             }
@@ -1758,7 +1759,8 @@ pub fn direct_chunk_utf8(pending: &mut Vec<u8>, chunk: &[u8]) -> Option<String> 
             }
             Err(e) => {
                 let valid = e.valid_up_to();
-                out.push_str(std::str::from_utf8(&pending[..valid]).expect("valid prefix"));
+                // `valid_up_to` names a valid UTF-8 prefix.
+                out.push_str(&String::from_utf8_lossy(&pending[..valid]));
                 match e.error_len() {
                     // Genuinely invalid sequence: lossy replace + skip it.
                     Some(len) => {

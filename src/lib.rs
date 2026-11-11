@@ -1,3 +1,7 @@
+// Inline tests drive real processes and signals; production FFI sites carry
+// their own `#[allow(unsafe_code)]` with a safety argument.
+#![cfg_attr(test, allow(unsafe_code))]
+
 pub mod access_control;
 pub mod admission;
 pub mod app;
@@ -211,6 +215,9 @@ pub fn run_server(
     })
 }
 
+// Runtime construction happens once at startup; an OS thread/IO-driver failure
+// means the process cannot serve and must abort rather than return half-built.
+#[allow(clippy::expect_used)]
 fn build_runtime(threads: Option<usize>) -> tokio::runtime::Runtime {
     match threads {
         Some(1) => tokio::runtime::Builder::new_current_thread()

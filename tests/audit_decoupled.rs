@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! Audit evidence tests — P9-1 DecoupledInfer 1:N (蓝图 §4.4).
 //!
 //! Each test FAILS on current code, demonstrating a confirmed defect found by

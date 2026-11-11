@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! Audit evidence tests — .claude/functional-defects-plan.md P1/P2 deep audit
 //! (2026-08-14). Each test was a failing repro at audit time; all confirmed
 //! defects are now fixed and the tests pin the fixed behavior. The passing

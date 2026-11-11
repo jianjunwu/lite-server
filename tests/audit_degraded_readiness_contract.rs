@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! Defect pin (2026-10-16 bug hunt): the readiness surfaces and the
 //! request-path gate must never disagree about whether a version serves.
 //!

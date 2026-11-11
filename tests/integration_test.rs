@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 use serde_json::{json, Value};
 use serial_test::serial;
 use std::process::{Child, Command, Stdio};
@@ -17,10 +20,7 @@ fn project_root() -> std::path::PathBuf {
 }
 
 fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
+    project_root().join("target/debug/lite-server-core")
 }
 
 /// Hand out a monotonically-unique TCP port for a dedicated-server test.

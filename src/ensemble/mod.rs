@@ -1,3 +1,9 @@
+// The parser validates each reference shape before these accessors run; the
+// regex capture groups are part of that validated grammar, and a few accessors
+// index a plan validated at construction. Threading `Result` through every
+// executor call site would add no reachable failure mode.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 mod analysis;
 mod assemble;
 mod bidi;

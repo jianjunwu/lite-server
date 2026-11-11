@@ -52,6 +52,7 @@ impl<O> Clone for DecoupledSender<O> {
 
 impl<O> DecoupledSender<O> {
     #[doc(hidden)]
+    #[must_use]
     pub fn new(tx: mpsc::Sender<DecoupledEvent<O>>, cancellation: Cancellation) -> Self {
         Self { tx, cancellation }
     }
@@ -131,6 +132,7 @@ impl<O> Clone for BidiSender<O> {
 
 impl<O> BidiSender<O> {
     #[doc(hidden)]
+    #[must_use]
     pub fn new(tx: mpsc::Sender<O>, cancellation: Cancellation) -> Self {
         Self { tx, cancellation }
     }

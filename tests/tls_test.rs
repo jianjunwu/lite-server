@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! P5-1 TLS/mTLS end-to-end (蓝图 §4.3): real `lite-server-core` binary, real
 //! rustls handshakes, rcgen-generated PKI. Covers: HTTP one-way TLS /health +
 //! infer, HTTP mTLS accept/reject, gRPC TLS Infer + Health, gRPC mTLS reject,

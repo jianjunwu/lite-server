@@ -17,13 +17,16 @@ impl<B: Backend> RuntimeState<B> {
         // Register before awaiting the backend so chunk/close frames that
         // overtook the open can find (and enqueue behind) this session.
         let (commands_tx, mut commands_rx) = mpsc::channel::<BidiCommand>(16);
-        self.streams.lock().expect("stream table poisoned").insert(
-            stream_id.clone(),
-            ActiveStream::Bidi {
-                cancellation: cancellation.clone(),
-                commands: commands_tx.clone(),
-            },
-        );
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                stream_id.clone(),
+                ActiveStream::Bidi {
+                    cancellation: cancellation.clone(),
+                    commands: commands_tx.clone(),
+                },
+            );
         let pending = self.take_pending_commands(&stream_id);
         tracing::debug!(stream_id = %stream_id, pending = pending.len(), "bidi session registered");
         for command in pending {

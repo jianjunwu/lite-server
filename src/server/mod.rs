@@ -222,6 +222,10 @@ impl LiteServer {
         Some(format!("http://{}:{}", host, config.server.http_port))
     }
 
+    // The force-quit signal watcher installs Unix signal handlers at startup;
+    // a failure there is unrecoverable and must abort the process. The one FFI
+    // call reads the parent pid for the opt-in die-with-parent watchdog.
+    #[allow(clippy::expect_used, unsafe_code)]
     pub async fn run(
         &self,
         shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -951,6 +955,9 @@ impl LiteServer {
     }
 }
 
+// The response uses a static header and an infallible body; the builder error
+// arm exists only in the type signature.
+#[allow(clippy::expect_used)]
 async fn start_metrics_server(host: String, port: u16) -> Result<(), AppError> {
     let addr: std::net::SocketAddr = format!("{}:{}", host, port)
         .parse()
@@ -1031,6 +1038,9 @@ async fn close_streams_for_shutdown(queue: Arc<InferenceQueue>, window: Duration
     }
 }
 
+// Signal handler installation is startup-only; failing to install one means
+// the server cannot be stopped gracefully, so aborting is the safe outcome.
+#[allow(clippy::expect_used)]
 #[cfg(unix)]
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -1058,6 +1068,9 @@ async fn shutdown_signal() {
 /// Polls `getppid` at 1Hz: one trivial syscall in a standalone task, never on
 /// the inference hot path. Used only when `LITESERVER_DIE_WITH_PARENT` is set
 /// (test-only), so production never polls this.
+// `getppid` is signal-free and has no failure mode; it is read only by the
+// opt-in (test-only) die-with-parent watchdog.
+#[allow(unsafe_code)]
 async fn parent_died(parent_pid: i32) {
     #[cfg(unix)]
     {
@@ -1086,6 +1099,7 @@ async fn parent_died(parent_pid: i32) {
     }
 }
 
+#[allow(clippy::expect_used)]
 #[cfg(windows)]
 async fn shutdown_signal() {
     signal::ctrl_c()

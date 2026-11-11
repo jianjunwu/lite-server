@@ -54,7 +54,7 @@ impl From<notify::EventKind> for WatchEventKind {
 ///   every mode — the files are gone, the worker cannot serve.
 // allow: watcher 循环单点调用的事件处理,参数为事件批/registry/tunables/
 // 触发器等异构运行时部件。
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::expect_used)]
 pub(super) async fn process_watch_events(
     events: Vec<(PathBuf, WatchEventKind)>,
     repo_path: PathBuf,

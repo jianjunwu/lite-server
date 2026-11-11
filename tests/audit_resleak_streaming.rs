@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! /audit evidence tests for resource-leak-plan.md streaming-side defects.
 //! All six tests MUST FAIL on the current code (each asserts behaviour the
 //! implementation does not provide):

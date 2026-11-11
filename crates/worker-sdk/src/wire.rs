@@ -58,6 +58,7 @@ impl Method {
 pub struct Headers(Vec<(String, String)>);
 
 impl Headers {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -169,6 +170,7 @@ pub struct WorkerResponse {
 }
 
 impl WorkerResponse {
+    #[must_use]
     pub fn new(data: impl Into<Bytes>, status_code: u16) -> Self {
         Self {
             data: data.into(),
@@ -187,11 +189,13 @@ impl WorkerResponse {
         })
     }
 
+    #[must_use]
     pub fn with_media_type(mut self, media_type: impl Into<String>) -> Self {
         self.media_type = Some(media_type.into());
         self
     }
 
+    #[must_use]
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name, value);
         self

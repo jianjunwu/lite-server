@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! /audit 举证测试——ensemble 流式端点集成层(ensemble-streaming-plan
 //! §4.3/§4.4、D17/D18/D21/D33、P10/D40、D35)。
 //! 覆盖对象:

@@ -401,8 +401,8 @@ pub(crate) fn merge_patch(target: &mut Value, patch: &Value) {
     if !target.is_object() {
         *target = json!({});
     }
-    let t = target.as_object_mut().expect("checked object above");
-    for (key, value) in patch.as_object().expect("checked object above") {
+    let t = target.as_object_mut().unwrap_or_else(|| unreachable!());
+    for (key, value) in patch.as_object().unwrap_or_else(|| unreachable!()) {
         if value.is_null() {
             t.remove(key);
         } else {

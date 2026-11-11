@@ -277,7 +277,9 @@ async fn is_stale(path: &Path, now: SystemTime, max_age: Duration) -> bool {
 
 /// Whether a pid refers to a live process (ESRCH = dead; EPERM = alive but
 /// owned elsewhere — keep).
+// `kill(pid, 0)` only probes for existence; it sends no signal.
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn pid_alive(pid: i32) -> bool {
     if unsafe { libc::kill(pid, 0) } == 0 {
         return true;

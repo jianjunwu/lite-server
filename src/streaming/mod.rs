@@ -239,7 +239,11 @@ pub async fn recv_chunk(
         (None, Some(b)) => Some(b),
         (Some(a), Some(b)) => Some(if a < b { a } else { b }),
     };
-    match tokio::time::timeout(per_recv.unwrap(), rx.recv()).await {
+    let Some(per_recv) = per_recv else {
+        // Unreachable: (None, None) returned without a timeout above.
+        return Ok(rx.recv().await);
+    };
+    match tokio::time::timeout(per_recv, rx.recv()).await {
         Ok(v) => Ok(v),
         Err(_) => Err(match deadline {
             // If the overall deadline has now passed, attribute it to Deadline;

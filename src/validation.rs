@@ -1,3 +1,7 @@
+// Regex compilation is const initialization; a bad pattern must fail at
+// startup, not become a runtime error on every validation call.
+#![allow(clippy::unwrap_used)]
+
 use crate::error::AppError;
 use regex::Regex;
 

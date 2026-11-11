@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! stream-chunk-overhead: 流式路径 per-chunk 固定开销测量(自含,零外部工具)。
 //!
 //! 回答「流式 ASR 这类逐 chunk 负载,管道每 chunk 的固定开销是多少」:

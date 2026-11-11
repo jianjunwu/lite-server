@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! End-to-end coverage for the Rust worker backend.
 //!
 //! Boots the real core with `backend: rust`, loads the `echo-worker` reference

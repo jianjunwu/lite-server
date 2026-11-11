@@ -57,7 +57,7 @@
     },
     "src/http/handlers/stream.rs": {
       "expires": "0.10.0",
-      "lines": 4969,
+      "lines": 4967,
       "owner": "H8b"
     },
     "src/http/handlers/tests.rs": {
@@ -122,22 +122,22 @@
     },
     "tests/audit_ensemble_stream.rs": {
       "expires": "0.10.0",
-      "lines": 5366,
+      "lines": 5364,
       "owner": "E6"
     },
     "tests/integration_test.rs": {
       "expires": "0.10.0",
-      "lines": 10696,
+      "lines": 10694,
       "owner": "E6"
     },
     "tests/model_repository_test.rs": {
       "expires": "0.10.0",
-      "lines": 1415,
+      "lines": 1413,
       "owner": "E6"
     },
     "tests/worker_parity_e2e.rs": {
       "expires": "0.10.0",
-      "lines": 1053,
+      "lines": 1051,
       "owner": "E6"
     }
   },

@@ -336,9 +336,13 @@ pub async fn cors_middleware(
     response
 }
 
-/// 构造预检响应（评审 2.2）：始终 204；仅当 Origin 命中 且请求 method/headers
-/// 全在清单内才附 ACAO/ACAM/ACAH/ACAC/Max-Age（蓝图 P-CORS ⑥）。清单含 `*`
-/// 视为全放行；method/headers 比对大小写归一。
+/// Build the preflight response: always 204; attach ACAO/ACAM/ACAH/ACAC/
+/// Max-Age only when the Origin matches and the request method/headers are all
+/// allowlisted. A `*` entry allows everything; method/header comparison is
+/// case-insensitive.
+// `Response::builder` with a static status and an empty body cannot fail; the
+// fallback exists only so the function stays panic-free by construction.
+#[allow(clippy::unwrap_used)]
 fn preflight_response(
     policy: &CorsPolicy,
     acao: Option<&AcaoValue>,
@@ -351,7 +355,7 @@ fn preflight_response(
     vary(headers, "access-control-request-method");
     vary(headers, "access-control-request-headers");
 
-    // 蓝图 ⑥：请求的 method 与 headers 全在清单内才附 CORS 头。
+    // Attach CORS headers only when both the method and headers are allowed.
     let method_ok = req_method.is_some_and(|m| {
         let m = m.trim();
         policy

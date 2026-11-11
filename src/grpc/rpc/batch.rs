@@ -401,7 +401,9 @@ impl GrpcService {
     /// ordered per-element responses. Element-level failures map per §4.4
     /// unary rows (B3 direct propagation) into the element's status; only a
     /// plan-level failure (broken config) fails the whole RPC.
-    #[allow(clippy::too_many_arguments)] // batch plumbing: ids+deadline+ctx ride together by design
+    // Every spawned element task writes its own slot; a missing slot would mean
+    // a JoinSet invariant broke, not a recoverable input error.
+    #[allow(clippy::too_many_arguments, clippy::expect_used)] // batch plumbing: ids+deadline+ctx ride together by design
     async fn batch_infer_ensemble(
         &self,
         model_name: String,

@@ -1,3 +1,6 @@
+// A failed proto generation must abort the build; there is no runtime path.
+#![allow(clippy::expect_used)]
+
 fn main() {
     // Same schema as the core, message types only: the worker speaks the
     // protobuf data plane over ZMQ and never serves gRPC. Regenerating the

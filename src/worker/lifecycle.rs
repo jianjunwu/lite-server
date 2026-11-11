@@ -215,8 +215,9 @@ impl WorkerManager {
     /// maps) happens in phase 2, in worker_id order. Safe to run
     /// concurrently across worker_ids: every touched resource (socket path,
     /// pipes, child process) is per-worker.
-    // allow: 单 worker spawn 上下文(model/version/config/dir/device 布局)
-    // 原样透传,phase-1 并发共享同一借用,引入参数结构体只增间接。
+    // The arguments are one worker-spawn context (model/version/config/dir/
+    // device layout), passed through verbatim and shared by concurrent spawns;
+    // a parameter struct would only add indirection.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_and_handshake(
         &self,
@@ -319,8 +320,8 @@ impl WorkerManager {
                 .and_then(|r| r.map_err(AppError::Io)),
         }?;
         let exited_check: Result<(), AppError> = if n == 0 {
-            let stderr_tail =
-                drain_worker_stderr(stderr.take().unwrap(), &self.server_tunables).await;
+            let stderr = stderr.take().unwrap_or_else(|| unreachable!("piped"));
+            let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
             let msg = if stderr_tail.trim().is_empty() {
                 "worker exited before ready".to_string()
             } else {
@@ -404,8 +405,8 @@ impl WorkerManager {
         let model_name_clone = model_name.to_string();
         let version_clone = version.to_string();
         let worker_id_clone = worker_id;
-        // Still Some: the n==0 take above diverges via exited_check.
-        let stderr = stderr.take().unwrap();
+        // Still Some: the n==0 branch above returns through exited_check.
+        let stderr = stderr.take().unwrap_or_else(|| unreachable!("piped"));
         // B14: per-line buffer cap (host memory bound for newline-less prints).
         let stderr_line_cap = self.server_tunables.worker_stderr_tail_bytes;
         tokio::spawn(async move {
@@ -869,7 +870,7 @@ impl WorkerManager {
                     child,
                     startup,
                     ..
-                } = slot.take().expect("phase 1 filled every slot");
+                } = slot.take().unwrap_or_else(|| unreachable!());
 
                 // Register custom metrics from Python worker (gated by
                 // features.custom_metrics; recording no-ops on unregistered ids).

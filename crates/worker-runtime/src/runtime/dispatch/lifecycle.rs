@@ -66,12 +66,19 @@ impl<B: Backend> RuntimeState<B> {
         );
 
         let prefill = {
-            let sequence = cb.active.get(&uid).expect("sequence was just inserted");
-            let input = &sequence
-                .active
-                .as_ref()
-                .expect("sequence input was just inserted")
-                .input;
+            let Some(sequence) = cb.active.get(&uid) else {
+                return Outcome::Reply(error_response(
+                    uid,
+                    &BackendError::unsupported("sequence state"),
+                ));
+            };
+            let Some(active) = sequence.active.as_ref() else {
+                return Outcome::Reply(error_response(
+                    uid,
+                    &BackendError::unsupported("sequence input"),
+                ));
+            };
+            let input = &active.input;
             let mut backend = self.backend.write().await;
             backend.prefill(sequence.seq, input, &sequence.ctx).await
         };

@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! /audit 举证测试——P-MW 中间件收敛面（蓝图 §4.0.1/§4.0.2/§4.0.3/§4.0.5）。
 //! 命名 test_audit_<维度>_<场景>；在当前代码上 FAIL，证明缺陷存在；修复后转绿
 //! 作为回归锁。仅新增测试，不改实现。

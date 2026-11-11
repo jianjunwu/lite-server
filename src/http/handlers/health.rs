@@ -96,8 +96,10 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
         });
         if let Some(last) = models.last_mut() {
             if last["name"] == e.name {
-                last["versions"].as_array_mut().unwrap().push(version_json);
-                continue;
+                if let Some(versions) = last["versions"].as_array_mut() {
+                    versions.push(version_json);
+                    continue;
+                }
             }
         }
         models.push(json!({
@@ -131,10 +133,16 @@ pub async fn info_handler(State(state): State<Arc<AppState>>) -> impl IntoRespon
 
 pub async fn metrics_handler() -> impl IntoResponse {
     let body = prometheus::gather_metrics();
+    // A valid static header and body cannot make the builder fail; fall back
+    // to an empty 500 rather than panic on a theoretically infallible path.
     Response::builder()
         .header("content-type", "text/plain; charset=utf-8")
         .body(body)
-        .expect("metrics response: builder should not fail with string body")
+        .unwrap_or_else(|_| {
+            let mut response = Response::new(String::new());
+            *response.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+            response
+        })
 }
 
 // ===== Timeline =====

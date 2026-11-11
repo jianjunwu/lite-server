@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 use serial_test::serial;
 use std::process::{Command, Stdio};
 use std::time::Duration;

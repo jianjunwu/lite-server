@@ -80,6 +80,9 @@ pub(crate) fn sse_error_value(
 }
 
 /// Build the in-band SSE error event from [`sse_error_value`].
+// The codec's render signature is fallible for the transport's benefit; this
+// frame carries static JSON and always renders.
+#[allow(clippy::expect_used)]
 pub(crate) fn sse_error_event(
     protocol: ClientProtocol,
     structured: Option<Value>,
@@ -116,6 +119,7 @@ pub(crate) fn render_ws_frame(_protocol: ClientProtocol, frame: ProtocolFrame) -
 }
 
 /// Build an in-band WS error message in the protocol's shape.
+#[allow(clippy::expect_used)]
 pub(crate) fn ws_error_frame(
     protocol: ClientProtocol,
     structured: Option<Value>,

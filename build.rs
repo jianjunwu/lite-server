@@ -1,3 +1,6 @@
+// A failed proto generation must abort the build; there is no runtime path.
+#![allow(clippy::expect_used)]
+
 fn main() {
     // FILE_DESCRIPTOR_SET 供 gRPC reflection（评审低#12, opt-in）注册服务描述。
     let descriptor_path =

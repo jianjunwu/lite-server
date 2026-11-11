@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 //! §6.4 / §7.5 acceptance bench for the tensor/bytes v2 change:
 //! the "extractor + payload preparation" segment (body already aggregated →
 //! `meta.payload` ready), v1 (`from_slice::<Value>` + `to_vec`) vs v2
