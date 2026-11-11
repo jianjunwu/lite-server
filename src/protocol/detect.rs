@@ -14,7 +14,7 @@ use axum::http::HeaderMap;
 ///   期错误按 OpenAI 形状渲染——与 Legacy 同 renderer,协议上下文区分);
 /// - 其他 → None(T2 主判在 run_infer 边界)。
 pub(crate) fn t1_prefilter(path: &str, headers: &HeaderMap) -> Option<ApiProtocol> {
-    if headers.contains_key(crate::http::handlers::INFERENCE_HEADER_CONTENT_LENGTH) {
+    if headers.contains_key(crate::protocol::kserve_codec::INFERENCE_HEADER_CONTENT_LENGTH) {
         return Some(ApiProtocol::Kserve);
     }
     // 批次 5:/v1/ 前缀 → OpenaiCompact(/v1 路径的 extractor 期错误按

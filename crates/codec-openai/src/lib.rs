@@ -15,23 +15,33 @@
 // that is cold by definition.
 #![allow(clippy::result_large_err)]
 
-use crate::application::ir::{
+pub mod render;
+
+use bytes::Bytes;
+use client_protocol::CanonicalError;
+use client_protocol::CapabilitySet;
+use client_protocol::{
     ChatRequest, ChatResponse, ClientProtocol, CompletionRequest, CompletionResponse,
     EmbeddingRequest, EnvelopeMeta, EnvelopePayload, InferEnvelope, InferOutput, OutputPayload,
     ProtocolBody, ProtocolCodec, ProtocolErrorResponse, ProtocolFrame, ProtocolHeaders,
     ProtocolResponse, ProtocolStart, RouteSpec, StreamCodec,
 };
-use crate::domain::CapabilitySet;
-use crate::protocol::CanonicalError;
-use bytes::Bytes;
 use serde_json::{Map, Value};
 
+mod chat;
+mod completions;
+mod embeddings;
+
+pub use chat::parse_chat_request;
+pub use completions::parse_completion_request;
+pub use embeddings::parse_embedding_request;
+
 /// The single OpenAI codec instance; it is stateless.
-pub(crate) static OPENAI_CODEC: OpenAiCodec = OpenAiCodec;
+pub static OPENAI_CODEC: OpenAiCodec = OpenAiCodec;
 
 /// OpenAI-compatible codec for the `/v1` surface.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct OpenAiCodec;
+pub struct OpenAiCodec;
 
 impl ProtocolCodec for OpenAiCodec {
     fn protocol(&self) -> ClientProtocol {
@@ -116,7 +126,7 @@ impl ProtocolCodec for OpenAiCodec {
         ProtocolErrorResponse {
             status: error.status.as_u16(),
             headers,
-            body: ProtocolBody::Json(crate::protocol::openai::render_value(&error)),
+            body: ProtocolBody::Json(client_protocol::openai_error_value(&error)),
         }
     }
 
@@ -128,7 +138,7 @@ impl ProtocolCodec for OpenAiCodec {
         CapabilitySet {
             unary: true,
             stream: true,
-            protocols: crate::domain::ProtocolCapabilities {
+            protocols: client_protocol::ProtocolCapabilities {
                 native: false,
                 kserve: false,
                 openai: true,
@@ -136,147 +146,6 @@ impl ProtocolCodec for OpenAiCodec {
             ..CapabilitySet::none()
         }
     }
-}
-
-/// Parse and validate one `/v1/chat/completions` body.
-///
-/// Validation is structural (the backend owns chat-template and schema
-/// semantics). Every rejection is an OpenAI `invalid_request_error` with the
-/// offending `param` so SDK clients surface a usable message.
-pub(crate) fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, CanonicalError> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|error| invalid_param(None, format!("request body is not valid JSON: {error}")))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid_param(None, "request body must be a JSON object".to_string()))?;
-    validate_request(object)?;
-    // `max_completion_tokens` is the current spelling; the typed IR keeps the
-    // older field name. Prefer the newer one when both are present.
-    let max_completion_tokens = object
-        .get("max_completion_tokens")
-        .and_then(Value::as_u64)
-        .and_then(|tokens| u32::try_from(tokens).ok());
-    let mut request: ChatRequest = serde_json::from_value(value)
-        .map_err(|error| invalid_param(None, format!("invalid chat request: {error}")))?;
-    if max_completion_tokens.is_some() {
-        request.max_tokens = max_completion_tokens;
-    }
-    Ok(request)
-}
-
-/// Parse and validate one `/v1/completions` body.
-pub(crate) fn parse_completion_request(body: &[u8]) -> Result<CompletionRequest, CanonicalError> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|error| invalid_param(None, format!("request body is not valid JSON: {error}")))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid_param(None, "request body must be a JSON object".to_string()))?;
-    validate_model(object)?;
-    let prompt = object
-        .get("prompt")
-        .ok_or_else(|| invalid_param(Some("prompt"), "prompt is required".into()))?;
-    match prompt {
-        Value::String(_) | Value::Array(_) => {}
-        _ => {
-            return Err(invalid_param(
-                Some("prompt"),
-                "prompt must be a string or an array".into(),
-            ))
-        }
-    }
-    if let Some(stream) = object.get("stream") {
-        if !stream.is_boolean() {
-            return Err(invalid_param(
-                Some("stream"),
-                "stream must be a boolean".into(),
-            ));
-        }
-    }
-    if let Some(n) = object.get("n") {
-        if n.as_u64() != Some(1) {
-            return Err(invalid_param(
-                Some("n"),
-                "n > 1 is not supported; request one completion per call".into(),
-            ));
-        }
-    }
-    if let Some(tokens) = object.get("max_tokens") {
-        if tokens
-            .as_u64()
-            .and_then(|tokens| u32::try_from(tokens).ok())
-            .is_none()
-        {
-            return Err(invalid_param(
-                Some("max_tokens"),
-                "max_tokens must be a non-negative integer".into(),
-            ));
-        }
-    }
-    for field in ["temperature", "top_p"] {
-        if let Some(value) = object.get(field) {
-            if !value.is_number() {
-                return Err(invalid_param(
-                    Some(field),
-                    format!("{field} must be a number"),
-                ));
-            }
-        }
-    }
-    if let Some(stop) = object.get("stop") {
-        validate_string_or_string_array("stop", stop, Some(4))?;
-    }
-    serde_json::from_value(value)
-        .map_err(|error| invalid_param(None, format!("invalid completion request: {error}")))
-}
-
-/// Parse and validate one `/v1/embeddings` body.
-pub(crate) fn parse_embedding_request(body: &[u8]) -> Result<EmbeddingRequest, CanonicalError> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|error| invalid_param(None, format!("request body is not valid JSON: {error}")))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid_param(None, "request body must be a JSON object".to_string()))?;
-    validate_model(object)?;
-    match object.get("input") {
-        Some(Value::String(_)) => {}
-        Some(Value::Array(items)) if !items.is_empty() => {}
-        Some(Value::Array(_)) => {
-            return Err(invalid_param(
-                Some("input"),
-                "input must not be empty".into(),
-            ))
-        }
-        Some(_) => {
-            return Err(invalid_param(
-                Some("input"),
-                "input must be a string or an array".into(),
-            ))
-        }
-        None => return Err(invalid_param(Some("input"), "input is required".into())),
-    }
-    if let Some(format) = object.get("encoding_format") {
-        if !matches!(format.as_str(), Some("float" | "base64")) {
-            return Err(invalid_param(
-                Some("encoding_format"),
-                "encoding_format must be \"float\" or \"base64\"".into(),
-            ));
-        }
-    }
-    if let Some(dimensions) = object.get("dimensions") {
-        if dimensions
-            .as_u64()
-            .and_then(|value| u32::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .is_none()
-        {
-            return Err(invalid_param(
-                Some("dimensions"),
-                "dimensions must be a positive integer".into(),
-            ));
-        }
-    }
-    serde_json::from_value(value)
-        .map_err(|error| invalid_param(None, format!("invalid embedding request: {error}")))
 }
 
 fn validate_model(object: &Map<String, Value>) -> Result<(), CanonicalError> {
@@ -287,368 +156,6 @@ fn validate_model(object: &Map<String, Value>) -> Result<(), CanonicalError> {
             "model must be a string".into(),
         )),
         None => Err(invalid_param(Some("model"), "model is required".into())),
-    }
-}
-
-fn validate_request(object: &Map<String, Value>) -> Result<(), CanonicalError> {
-    match object.get("model") {
-        Some(Value::String(model)) if !model.trim().is_empty() => {}
-        Some(_) => {
-            return Err(invalid_param(
-                Some("model"),
-                "model must be a string".into(),
-            ))
-        }
-        None => return Err(invalid_param(Some("model"), "model is required".into())),
-    }
-
-    let messages = match object.get("messages") {
-        Some(Value::Array(messages)) if !messages.is_empty() => messages,
-        Some(Value::Array(_)) => {
-            return Err(invalid_param(
-                Some("messages"),
-                "messages must contain at least one message".into(),
-            ))
-        }
-        Some(_) => {
-            return Err(invalid_param(
-                Some("messages"),
-                "messages must be an array".into(),
-            ))
-        }
-        None => {
-            return Err(invalid_param(
-                Some("messages"),
-                "messages is required".into(),
-            ))
-        }
-    };
-    for (index, message) in messages.iter().enumerate() {
-        validate_message(index, message)?;
-    }
-
-    if let Some(stream) = object.get("stream") {
-        if !stream.is_boolean() {
-            return Err(invalid_param(
-                Some("stream"),
-                "stream must be a boolean".into(),
-            ));
-        }
-    }
-
-    if let Some(n) = object.get("n") {
-        match n.as_u64() {
-            Some(1) => {}
-            Some(_) => {
-                return Err(invalid_param(
-                    Some("n"),
-                    "n > 1 is not supported; request one choice per call".into(),
-                ))
-            }
-            None => return Err(invalid_param(Some("n"), "n must be an integer".into())),
-        }
-    }
-
-    for field in ["max_tokens", "max_completion_tokens"] {
-        if let Some(tokens) = object.get(field) {
-            match tokens
-                .as_u64()
-                .and_then(|tokens| u32::try_from(tokens).ok())
-            {
-                Some(_) => {}
-                None => {
-                    return Err(invalid_param(
-                        Some(field),
-                        format!("{field} must be a non-negative integer"),
-                    ))
-                }
-            }
-        }
-    }
-
-    for field in ["temperature", "top_p"] {
-        if let Some(value) = object.get(field) {
-            if !value.is_number() {
-                return Err(invalid_param(
-                    Some(field),
-                    format!("{field} must be a number"),
-                ));
-            }
-        }
-    }
-
-    if let Some(seed) = object.get("seed") {
-        if seed.as_i64().is_none() {
-            return Err(invalid_param(
-                Some("seed"),
-                "seed must be an integer".into(),
-            ));
-        }
-    }
-
-    if let Some(stop) = object.get("stop") {
-        validate_string_or_string_array("stop", stop, Some(4))?;
-    }
-
-    if let Some(tools) = object.get("tools") {
-        validate_tools(tools)?;
-    }
-    if let Some(choice) = object.get("tool_choice") {
-        validate_tool_choice(choice)?;
-        let model_may_call = !choice.is_null() && choice.as_str() != Some("none");
-        let has_tools = object
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty());
-        if model_may_call && !has_tools {
-            return Err(invalid_param(
-                Some("tool_choice"),
-                "tool_choice requires at least one tool".into(),
-            ));
-        }
-    }
-    if let Some(parallel) = object.get("parallel_tool_calls") {
-        if !parallel.is_boolean() {
-            return Err(invalid_param(
-                Some("parallel_tool_calls"),
-                "parallel_tool_calls must be a boolean".into(),
-            ));
-        }
-    }
-
-    if let Some(format) = object.get("response_format") {
-        validate_response_format(format)?;
-    }
-
-    if let Some(logprobs) = object.get("logprobs") {
-        if !logprobs.is_boolean() {
-            return Err(invalid_param(
-                Some("logprobs"),
-                "logprobs must be a boolean".into(),
-            ));
-        }
-    }
-    if let Some(top_logprobs) = object.get("top_logprobs") {
-        let valid = top_logprobs.as_u64().is_some_and(|value| value <= 20);
-        if !valid {
-            return Err(invalid_param(
-                Some("top_logprobs"),
-                "top_logprobs must be an integer between 0 and 20".into(),
-            ));
-        }
-        if object.get("logprobs").and_then(Value::as_bool) != Some(true) {
-            return Err(invalid_param(
-                Some("top_logprobs"),
-                "top_logprobs requires logprobs to be true".into(),
-            ));
-        }
-    }
-
-    if let Some(options) = object.get("stream_options") {
-        let options = options.as_object().ok_or_else(|| {
-            invalid_param(
-                Some("stream_options"),
-                "stream_options must be an object".into(),
-            )
-        })?;
-        if let Some(include_usage) = options.get("include_usage") {
-            if !include_usage.is_boolean() {
-                return Err(invalid_param(
-                    Some("stream_options.include_usage"),
-                    "include_usage must be a boolean".into(),
-                ));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_message(index: usize, message: &Value) -> Result<(), CanonicalError> {
-    let param = |suffix: &str| format!("messages[{index}].{suffix}");
-    let object = message.as_object().ok_or_else(|| {
-        invalid_param(
-            Some(&format!("messages[{index}]")),
-            "message must be an object".into(),
-        )
-    })?;
-    let role = object
-        .get("role")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_param(Some(&param("role")), "role must be a string".into()))?;
-    const ROLES: &[&str] = &[
-        "system",
-        "developer",
-        "user",
-        "assistant",
-        "tool",
-        "function",
-    ];
-    if !ROLES.contains(&role) {
-        return Err(invalid_param(
-            Some(&param("role")),
-            format!("unknown role {role:?}"),
-        ));
-    }
-    if let Some(content) = object.get("content") {
-        let valid = content.is_string() || content.is_array() || content.is_null();
-        if !valid {
-            return Err(invalid_param(
-                Some(&param("content")),
-                "content must be a string, an array of content parts, or null".into(),
-            ));
-        }
-    }
-    if let Some(tool_calls) = object.get("tool_calls") {
-        if !tool_calls.is_array() {
-            return Err(invalid_param(
-                Some(&param("tool_calls")),
-                "tool_calls must be an array".into(),
-            ));
-        }
-    }
-    if role == "tool" {
-        match object.get("tool_call_id").and_then(Value::as_str) {
-            Some(id) if !id.is_empty() => {}
-            _ => {
-                return Err(invalid_param(
-                    Some(&param("tool_call_id")),
-                    "tool messages require tool_call_id".into(),
-                ))
-            }
-        }
-    }
-    if let Some(name) = object.get("name") {
-        if !name.is_string() {
-            return Err(invalid_param(
-                Some(&param("name")),
-                "name must be a string".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_tools(tools: &Value) -> Result<(), CanonicalError> {
-    let tools = tools
-        .as_array()
-        .ok_or_else(|| invalid_param(Some("tools"), "tools must be an array".into()))?;
-    for (index, tool) in tools.iter().enumerate() {
-        let param = format!("tools[{index}]");
-        let object = tool
-            .as_object()
-            .ok_or_else(|| invalid_param(Some(&param), "tool must be an object".into()))?;
-        match object.get("type").and_then(Value::as_str) {
-            Some("function") => {}
-            Some(other) => {
-                return Err(invalid_param(
-                    Some(&param),
-                    format!("unsupported tool type {other:?}; only function tools are supported"),
-                ))
-            }
-            None => return Err(invalid_param(Some(&param), "tool.type is required".into())),
-        }
-        let function = object
-            .get("function")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                invalid_param(
-                    Some(&format!("{param}.function")),
-                    "function is required".into(),
-                )
-            })?;
-        match function.get("name").and_then(Value::as_str) {
-            Some(name) if !name.is_empty() => {}
-            _ => {
-                return Err(invalid_param(
-                    Some(&format!("{param}.function.name")),
-                    "function.name is required".into(),
-                ))
-            }
-        }
-        if let Some(parameters) = function.get("parameters") {
-            if !parameters.is_object() {
-                return Err(invalid_param(
-                    Some(&format!("{param}.function.parameters")),
-                    "function.parameters must be an object".into(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_tool_choice(choice: &Value) -> Result<(), CanonicalError> {
-    if let Some(choice) = choice.as_str() {
-        if ["none", "auto", "required"].contains(&choice) {
-            return Ok(());
-        }
-        return Err(invalid_param(
-            Some("tool_choice"),
-            format!("unsupported tool_choice {choice:?}"),
-        ));
-    }
-    let object = choice.as_object().ok_or_else(|| {
-        invalid_param(
-            Some("tool_choice"),
-            "tool_choice must be a string or an object".into(),
-        )
-    })?;
-    if object.get("type").and_then(Value::as_str) != Some("function") {
-        return Err(invalid_param(
-            Some("tool_choice.type"),
-            "tool_choice.type must be \"function\"".into(),
-        ));
-    }
-    let name = object
-        .get("function")
-        .and_then(Value::as_object)
-        .and_then(|function| function.get("name"))
-        .and_then(Value::as_str);
-    if name.is_none_or(str::is_empty) {
-        return Err(invalid_param(
-            Some("tool_choice.function.name"),
-            "tool_choice.function.name is required".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_response_format(format: &Value) -> Result<(), CanonicalError> {
-    let object = format.as_object().ok_or_else(|| {
-        invalid_param(
-            Some("response_format"),
-            "response_format must be an object".into(),
-        )
-    })?;
-    match object.get("type").and_then(Value::as_str) {
-        Some("text" | "json_object") => Ok(()),
-        Some("json_schema") => {
-            let schema = object
-                .get("json_schema")
-                .and_then(Value::as_object)
-                .ok_or_else(|| {
-                    invalid_param(
-                        Some("response_format.json_schema"),
-                        "json_schema response_format requires a json_schema object".into(),
-                    )
-                })?;
-            match schema.get("name").and_then(Value::as_str) {
-                Some(name) if !name.is_empty() => Ok(()),
-                _ => Err(invalid_param(
-                    Some("response_format.json_schema.name"),
-                    "json_schema.name is required".into(),
-                )),
-            }
-        }
-        Some(other) => Err(invalid_param(
-            Some("response_format.type"),
-            format!("unsupported response_format type {other:?}"),
-        )),
-        None => Err(invalid_param(
-            Some("response_format.type"),
-            "response_format.type is required".into(),
-        )),
     }
 }
 
@@ -684,7 +191,7 @@ fn validate_string_or_string_array(
 /// Normalize the response the server owns: object name and the closed
 /// `finish_reason` mapping. Unknown backend values become `stop` and are
 /// logged; the wire never carries an unmapped reason.
-pub(crate) fn normalize_chat_response(response: &mut ChatResponse) {
+pub fn normalize_chat_response(response: &mut ChatResponse) {
     if response.object.is_empty() {
         response.object = "chat.completion".to_string();
     }
@@ -694,7 +201,7 @@ pub(crate) fn normalize_chat_response(response: &mut ChatResponse) {
 }
 
 /// Normalize the response the server owns for `/v1/completions`.
-pub(crate) fn normalize_completion_response(response: &mut CompletionResponse) {
+pub fn normalize_completion_response(response: &mut CompletionResponse) {
     if response.object.is_empty() {
         response.object = "text_completion".to_string();
     }
@@ -704,7 +211,7 @@ pub(crate) fn normalize_completion_response(response: &mut CompletionResponse) {
 }
 
 /// Closed `finish_reason` mapping shared by unary and streamed responses.
-pub(crate) fn normalize_finish_reason(reason: Option<String>) -> Option<String> {
+pub fn normalize_finish_reason(reason: Option<String>) -> Option<String> {
     match reason.as_deref() {
         Some("stop") => Some("stop".to_string()),
         Some("length") => Some("length".to_string()),
@@ -723,7 +230,7 @@ pub(crate) fn normalize_finish_reason(reason: Option<String>) -> Option<String> 
 
 fn invalid_param(param: Option<&str>, message: String) -> CanonicalError {
     CanonicalError {
-        status: axum::http::StatusCode::BAD_REQUEST,
+        status: client_protocol::ErrorStatus::BAD_REQUEST,
         error_type: "invalid_request_error".to_string(),
         code: Some("invalid_request".to_string()),
         message: message.clone(),
@@ -736,10 +243,10 @@ fn invalid_param(param: Option<&str>, message: String) -> CanonicalError {
 }
 
 /// OpenAI SSE framing: `data: <json>` chunks and a terminal `[DONE]`.
-pub(crate) static OPENAI_STREAM_CODEC: OpenAiStreamCodec = OpenAiStreamCodec;
+pub static OPENAI_STREAM_CODEC: OpenAiStreamCodec = OpenAiStreamCodec;
 
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct OpenAiStreamCodec;
+pub struct OpenAiStreamCodec;
 
 impl StreamCodec for OpenAiStreamCodec {
     fn start(&self, _meta: &EnvelopeMeta) -> ProtocolFrame {
@@ -762,7 +269,7 @@ impl StreamCodec for OpenAiStreamCodec {
         ProtocolFrame::Error(ProtocolErrorResponse {
             status: error.status.as_u16(),
             headers: ProtocolHeaders::default(),
-            body: ProtocolBody::Json(crate::protocol::openai::render_value(&error)),
+            body: ProtocolBody::Json(client_protocol::openai_error_value(&error)),
         })
     }
 }
@@ -785,7 +292,7 @@ mod tests {
 
     fn assert_invalid(body: Value, param: &str, needle: &str) {
         let error = parse(body).expect_err("request must be rejected");
-        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.status, client_protocol::ErrorStatus::BAD_REQUEST);
         assert_eq!(error.error_type, "invalid_request_error");
         assert_eq!(error.param.as_deref(), Some(param));
         assert!(
@@ -944,9 +451,9 @@ mod tests {
             object: String::new(),
             created: 1,
             model: "echo".to_string(),
-            choices: vec![crate::application::ir::ChatChoice {
+            choices: vec![client_protocol::ChatChoice {
                 index: 0,
-                message: crate::application::ir::ChatMessage {
+                message: client_protocol::ChatMessage {
                     role: "assistant".to_string(),
                     content: json!("hi"),
                     name: None,
@@ -957,7 +464,7 @@ mod tests {
                 finish_reason: Some("mystery".to_string()),
                 logprobs: None,
             }],
-            usage: Some(crate::application::ir::ChatUsage::new(3, 5)),
+            usage: Some(client_protocol::ChatUsage::new(3, 5)),
             extra: Map::new(),
         };
         let output = InferOutput {
@@ -1035,7 +542,7 @@ mod tests {
         let error = OpenAiCodec
             .decode(Bytes::from_static(b"{}"), meta("/v1/audio"))
             .unwrap_err();
-        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.status, client_protocol::ErrorStatus::BAD_REQUEST);
     }
 
     #[test]
@@ -1086,6 +593,8 @@ mod tests {
     #[test]
     fn parity_fixtures_decode_into_the_typed_contract() {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
             .join("tests")
             .join("parity")
             .join("fixtures");
@@ -1146,6 +655,8 @@ mod tests {
     #[test]
     fn scripted_backend_wire_matches_the_fixture() {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
             .join("tests")
             .join("parity")
             .join("fixtures");

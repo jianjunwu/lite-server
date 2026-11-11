@@ -37,13 +37,6 @@
       "expires": "0.9.0"
     },
     {
-      "from": "protocol",
-      "to": "http::handlers::INFERENCE_HEADER_CONTENT_LENGTH",
-      "reason": "P4 moves T1/T2 request-shape detection and the content-length constant into the codec.",
-      "owner": "P4",
-      "expires": "0.9.0"
-    },
-    {
       "from": "registry",
       "to": "server::pick_latest_version",
       "reason": "H9 ModelRepository owns version discovery and ordering; registry stops calling the server helper.",

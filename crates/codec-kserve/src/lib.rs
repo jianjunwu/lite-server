@@ -6,25 +6,28 @@
 //! concerns (body limits, compression, `RequestBody` classification) and calls
 //! these pure functions.
 
-use crate::application::ir::{
+pub mod error;
+pub mod render;
+
+use crate::error::CodecError;
+use bytes::Bytes;
+use client_protocol::CanonicalError;
+use client_protocol::CapabilitySet;
+use client_protocol::{
     ClientProtocol, EnvelopeMeta, EnvelopePayload, InferEnvelope, InferOutput, KserveEnvelope,
     KserveOutput, OutputBody, OutputPayload, ProtocolBody, ProtocolErrorResponse, ProtocolFrame,
     ProtocolHeaders, ProtocolResponse, ProtocolStart, RouteSpec, StreamCodec,
 };
-use crate::domain::CapabilitySet;
-use crate::error::AppError;
-use crate::protocol::CanonicalError;
-use bytes::Bytes;
 use serde_json::{json, Value};
 
 /// The single KServe codec instance; it is stateless.
-pub(crate) static KSERVE_CODEC: KserveCodec = KserveCodec;
+pub static KSERVE_CODEC: KserveCodec = KserveCodec;
 
 /// KServe/Triton dataplane codec.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct KserveCodec;
+pub struct KserveCodec;
 
-impl crate::application::ir::ProtocolCodec for KserveCodec {
+impl client_protocol::ProtocolCodec for KserveCodec {
     fn protocol(&self) -> ClientProtocol {
         ClientProtocol::Kserve
     }
@@ -145,7 +148,7 @@ impl crate::application::ir::ProtocolCodec for KserveCodec {
         ProtocolErrorResponse {
             status: error.status.as_u16(),
             headers,
-            body: ProtocolBody::Json(crate::protocol::kserve::render_value(&error)),
+            body: ProtocolBody::Json(client_protocol::kserve_error_value(&error)),
         }
     }
 
@@ -158,7 +161,7 @@ impl crate::application::ir::ProtocolCodec for KserveCodec {
             unary: true,
             batch: true,
             stream: true,
-            protocols: crate::domain::ProtocolCapabilities {
+            protocols: client_protocol::ProtocolCapabilities {
                 native: false,
                 kserve: true,
                 openai: false,
@@ -172,7 +175,7 @@ impl KserveCodec {
     /// T2 envelope probe (D5): a non-empty `inputs` array whose elements all
     /// carry `name`/`shape`/`datatype`. The double condition keeps LiteServer's
     /// own free-form JSON schema from being mistaken for KServe.
-    pub(crate) fn detect_body(&self, body: &[u8]) -> bool {
+    pub fn detect_body(&self, body: &[u8]) -> bool {
         let Ok(head) = serde_json::from_slice::<EnvelopeProbe>(body) else {
             return false;
         };
@@ -182,7 +185,7 @@ impl KserveCodec {
 
 fn invalid_request(code: &str, message: String) -> CanonicalError {
     CanonicalError {
-        status: axum::http::StatusCode::BAD_REQUEST,
+        status: client_protocol::ErrorStatus::BAD_REQUEST,
         error_type: "invalid_request_error".to_string(),
         code: Some(code.to_string()),
         message: message.clone(),
@@ -195,7 +198,7 @@ fn invalid_request(code: &str, message: String) -> CanonicalError {
 }
 
 /// Triton binary split header (KServe V2 dataplane, constants.py:108).
-pub(crate) const INFERENCE_HEADER_CONTENT_LENGTH: &str = "inference-header-content-length";
+pub const INFERENCE_HEADER_CONTENT_LENGTH: &str = "inference-header-content-length";
 
 // ===== Triton binary request head =====
 
@@ -253,7 +256,7 @@ struct TritonBinaryParams {
 /// The declared order is also the tail-slicing order. Negative/float/non-numeric
 /// sizes fail deserialization; overflow, duplicate names, a sized input without
 /// a name, and an input with neither `data` nor a size are all 400s.
-pub(crate) fn triton_binary_tail_sum(json_head: &[u8]) -> Result<u64, String> {
+pub fn triton_binary_tail_sum(json_head: &[u8]) -> Result<u64, String> {
     let head: TritonBinaryHead =
         serde_json::from_slice(json_head).map_err(|e| format!("invalid JSON head: {e}"))?;
     let mut seen = std::collections::HashSet::new();
@@ -278,7 +281,7 @@ pub(crate) fn triton_binary_tail_sum(json_head: &[u8]) -> Result<u64, String> {
 }
 
 /// Validate a Triton binary request head and return the declared tail size.
-pub(crate) fn validate_triton_binary_head(json_head: &[u8]) -> Result<u64, String> {
+pub fn validate_triton_binary_head(json_head: &[u8]) -> Result<u64, String> {
     let total = triton_binary_tail_sum(json_head)?;
     Ok(total)
 }
@@ -287,7 +290,7 @@ pub(crate) fn validate_triton_binary_head(json_head: &[u8]) -> Result<u64, Strin
 
 /// A `binary_data_output` request (D5).
 #[derive(Debug)]
-pub(crate) struct BinaryOutputRequest {
+pub struct BinaryOutputRequest {
     /// Request id echoed back (omitted when absent).
     pub id: Option<String>,
     pub model_name: String,
@@ -301,7 +304,7 @@ pub(crate) struct BinaryOutputRequest {
 ///
 /// Returns `None` for a raw body, a non-envelope shape, or when no flag is
 /// set — the double envelope check keeps LiteServer's own schema out.
-pub(crate) fn parse_binary_output_request_head(
+pub fn parse_binary_output_request_head(
     json_head: Option<&[u8]>,
     model_name: &str,
     model_version: Option<String>,
@@ -349,14 +352,14 @@ pub(crate) fn parse_binary_output_request_head(
 /// The returned neutral response carries the JSON head plus the binary tail,
 /// `Inference-Header-Content-Length`, and `application/octet-stream`; the HTTP
 /// adapter renders it.
-pub(crate) fn encode_binary_output(
+pub fn encode_binary_output(
     value: &Value,
     req: &BinaryOutputRequest,
     status: u16,
     headers: ProtocolHeaders,
-) -> Result<ProtocolResponse, AppError> {
+) -> Result<ProtocolResponse, CodecError> {
     let Some(outputs) = value.get("outputs").and_then(Value::as_array) else {
-        return Err(AppError::InvalidRequestBody(
+        return Err(CodecError::invalid(
             "binary_data_output requested but response is not a KServe envelope".to_string(),
         ));
     };
@@ -374,17 +377,17 @@ pub(crate) fn encode_binary_output(
             continue;
         }
         let datatype = out.get("datatype").and_then(Value::as_str).ok_or_else(|| {
-            AppError::InvalidRequestBody(format!(
+            CodecError::invalid(format!(
                 "binary_data_output: output {name} is missing datatype"
             ))
         })?;
         if out.get("shape").is_none() {
-            return Err(AppError::InvalidRequestBody(format!(
+            return Err(CodecError::invalid(format!(
                 "binary_data_output: output {name} is missing shape"
             )));
         }
         let data = out.get("data").and_then(Value::as_array).ok_or_else(|| {
-            AppError::InvalidRequestBody(format!(
+            CodecError::invalid(format!(
                 "binary_data_output: output {name} is missing a JSON data array"
             ))
         })?;
@@ -400,7 +403,7 @@ pub(crate) fn encode_binary_output(
             map.remove("data");
             let params = map.entry("parameters").or_insert_with(|| json!({}));
             let Value::Object(params) = params else {
-                return Err(AppError::InvalidRequestBody(format!(
+                return Err(CodecError::invalid(format!(
                     "binary_data_output: output {name} has a non-object parameters field"
                 )));
             };
@@ -418,7 +421,7 @@ pub(crate) fn encode_binary_output(
         head.insert("id".into(), json!(id));
     }
     head.insert("outputs".into(), json!(new_outputs));
-    let head_bytes = serde_json::to_vec(&Value::Object(head)).map_err(AppError::Serialization)?;
+    let head_bytes = serde_json::to_vec(&Value::Object(head)).map_err(CodecError::Serialization)?;
     let head_len = head_bytes.len();
 
     let mut full = head_bytes;
@@ -444,7 +447,7 @@ pub(crate) fn encode_binary_output(
 
 // ===== datatype encoding (D6/D7) =====
 
-pub(crate) fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, AppError> {
+pub fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, CodecError> {
     match datatype {
         "BOOL" => Ok(vec![if boolish(v) { 1 } else { 0 }]),
         "INT8" => int_le::<1>(v),
@@ -461,7 +464,7 @@ pub(crate) fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, AppErro
         "BF16" => Ok(f64_to_bf16_bits(float_of(v)?.into()).to_le_bytes().to_vec()),
         "BYTES" => {
             let s = v.as_str().ok_or_else(|| {
-                AppError::InvalidRequestBody(
+                CodecError::invalid(
                     "binary_data_output: BYTES data elements must be JSON strings".to_string(),
                 )
             })?;
@@ -471,7 +474,7 @@ pub(crate) fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, AppErro
             out.extend_from_slice(content);
             Ok(out)
         }
-        other => Err(AppError::InvalidRequestBody(format!(
+        other => Err(CodecError::invalid(format!(
             "binary_data_output: unknown datatype {other}"
         ))),
     }
@@ -485,27 +488,21 @@ fn boolish(v: &Value) -> bool {
     }
 }
 
-fn float_of(v: &Value) -> Result<f32, AppError> {
+fn float_of(v: &Value) -> Result<f32, CodecError> {
     v.as_f64().map(|f| f as f32).ok_or_else(|| {
-        AppError::InvalidRequestBody(
-            "binary_data_output: data element is not a JSON number".to_string(),
-        )
+        CodecError::invalid("binary_data_output: data element is not a JSON number".to_string())
     })
 }
 
-fn float_of64(v: &Value) -> Result<f64, AppError> {
+fn float_of64(v: &Value) -> Result<f64, CodecError> {
     v.as_f64().ok_or_else(|| {
-        AppError::InvalidRequestBody(
-            "binary_data_output: data element is not a JSON number".to_string(),
-        )
+        CodecError::invalid("binary_data_output: data element is not a JSON number".to_string())
     })
 }
 
-fn int_le<const N: usize>(v: &Value) -> Result<Vec<u8>, AppError> {
+fn int_le<const N: usize>(v: &Value) -> Result<Vec<u8>, CodecError> {
     let i = v.as_i64().ok_or_else(|| {
-        AppError::InvalidRequestBody(
-            "binary_data_output: data element is not a JSON integer".to_string(),
-        )
+        CodecError::invalid("binary_data_output: data element is not a JSON integer".to_string())
     })?;
     // Out of range → 400 (numpy/KServe parity: np.array(300, int8) raises
     // OverflowError); never silently truncate. N=8 accepts the whole i64 range.
@@ -514,7 +511,7 @@ fn int_le<const N: usize>(v: &Value) -> Result<Vec<u8>, AppError> {
         let min = -(1i64 << (bits - 1));
         let max = (1i64 << (bits - 1)) - 1;
         if i < min || i > max {
-            return Err(AppError::InvalidRequestBody(format!(
+            return Err(CodecError::invalid(format!(
                 "binary_data_output: value {i} out of range for {bits}-bit signed integer"
             )));
         }
@@ -522,9 +519,9 @@ fn int_le<const N: usize>(v: &Value) -> Result<Vec<u8>, AppError> {
     Ok(i.to_le_bytes()[..N].to_vec())
 }
 
-fn uint_le<const N: usize>(v: &Value) -> Result<Vec<u8>, AppError> {
+fn uint_le<const N: usize>(v: &Value) -> Result<Vec<u8>, CodecError> {
     let u = v.as_u64().ok_or_else(|| {
-        AppError::InvalidRequestBody(
+        CodecError::invalid(
             "binary_data_output: data element is not a JSON unsigned integer".to_string(),
         )
     })?;
@@ -533,7 +530,7 @@ fn uint_le<const N: usize>(v: &Value) -> Result<Vec<u8>, AppError> {
         let bits = N * 8;
         let max = (1u64 << bits) - 1;
         if u > max {
-            return Err(AppError::InvalidRequestBody(format!(
+            return Err(CodecError::invalid(format!(
                 "binary_data_output: value {u} out of range for {bits}-bit unsigned integer"
             )));
         }
@@ -542,7 +539,7 @@ fn uint_le<const N: usize>(v: &Value) -> Result<Vec<u8>, AppError> {
 }
 
 /// f64 → IEEE 754 half-precision bits (FP16, round-to-nearest-even).
-pub(crate) fn f64_to_f16_bits(v: f64) -> u16 {
+pub fn f64_to_f16_bits(v: f64) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 48) & 0x8000) as u16;
     let exp = ((bits >> 52) & 0x7FF) as i32;
@@ -593,7 +590,7 @@ pub(crate) fn f64_to_f16_bits(v: f64) -> u16 {
 }
 
 /// f64 → BF16 bits (round-to-nearest-even, via f32 rounding).
-pub(crate) fn f64_to_bf16_bits(v: f64) -> u16 {
+pub fn f64_to_bf16_bits(v: f64) -> u16 {
     let bits = (v as f32).to_bits();
     let round = (bits >> 16) & 1;
     let sticky = bits & 0xFFFF;
@@ -606,10 +603,10 @@ pub(crate) fn f64_to_bf16_bits(v: f64) -> u16 {
 
 /// Neutral KServe SSE framing: full JSON per chunk, no `[DONE]` (Triton
 /// generate style).
-pub(crate) static KSERVE_STREAM_CODEC: KserveStreamCodec = KserveStreamCodec;
+pub static KSERVE_STREAM_CODEC: KserveStreamCodec = KserveStreamCodec;
 
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct KserveStreamCodec;
+pub struct KserveStreamCodec;
 
 impl StreamCodec for KserveStreamCodec {
     fn start(&self, _meta: &EnvelopeMeta) -> ProtocolFrame {
@@ -632,7 +629,7 @@ impl StreamCodec for KserveStreamCodec {
         ProtocolFrame::Error(ProtocolErrorResponse {
             status: error.status.as_u16(),
             headers: ProtocolHeaders::default(),
-            body: ProtocolBody::Json(crate::protocol::kserve::render_value(&error)),
+            body: ProtocolBody::Json(client_protocol::kserve_error_value(&error)),
         })
     }
 }
@@ -640,7 +637,7 @@ impl StreamCodec for KserveStreamCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::ir::ProtocolCodec;
+    use client_protocol::ProtocolCodec;
 
     #[test]
     fn envelope_probe_requires_complete_inputs() {

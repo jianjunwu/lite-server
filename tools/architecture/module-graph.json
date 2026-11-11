@@ -95,10 +95,6 @@
     ],
     [
       "application",
-      "protocol"
-    ],
-    [
-      "application",
       "registry"
     ],
     [
@@ -464,22 +460,6 @@
     [
       "preflight",
       "grpc"
-    ],
-    [
-      "protocol",
-      "application"
-    ],
-    [
-      "protocol",
-      "domain"
-    ],
-    [
-      "protocol",
-      "error"
-    ],
-    [
-      "protocol",
-      "http"
     ],
     [
       "registry",

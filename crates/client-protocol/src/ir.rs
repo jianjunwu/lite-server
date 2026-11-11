@@ -1,6 +1,8 @@
 //! Boundary IR and the client-protocol codec contract.
 //!
 //! See `.agents/notes/proposed/architecture/2026-11-10-protocol-adapter-ir.md`.
+//! The IR, codec contract, and registry live in the leaf `client-protocol`
+//! crate; this module is the physical home the note describes.
 //! The IR is a typed view over the bytes the transport received: Native and
 //! KServe payloads stay `Bytes` (no JSON round-trip, no copy); OpenAI is the
 //! one protocol the server canonicalizes because it owns that wire shape.
@@ -9,11 +11,11 @@
 //! They return neutral [`ProtocolResponse`]/[`ProtocolFrame`] values and a
 //! transport adapter renders them.
 
-use crate::domain::CapabilitySet;
-use crate::protocol::CanonicalError;
+use crate::error::CanonicalError;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use worker_protocol::CapabilitySet;
 
 /// Version stamped on an [`InferEnvelope`]. Bumped only when the IR shape
 /// changes in a way an adapter or worker must detect.
@@ -429,11 +431,11 @@ impl CodecRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::StatusCode;
+    use crate::error::ErrorStatus;
 
     fn canonical(message: &str) -> CanonicalError {
         CanonicalError {
-            status: StatusCode::BAD_REQUEST,
+            status: ErrorStatus::BAD_REQUEST,
             error_type: "invalid_request_error".to_string(),
             code: Some("invalid_request".to_string()),
             message: message.to_string(),

@@ -1,0 +1,16 @@
+[package]
+name = "codec-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native JSON/raw client-protocol codec"
+publish = false
+
+[dependencies]
+client-protocol = { workspace = true }
+
+bytes = { workspace = true }
+mime = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

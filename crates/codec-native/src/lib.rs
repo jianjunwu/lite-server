@@ -5,22 +5,22 @@
 //! its header/envelope shapes and OpenAI claims `/v1/*`, everything else is
 //! native.
 
-use crate::application::ir::ProtocolCodec;
-use crate::application::ir::{
+use bytes::Bytes;
+use client_protocol::CanonicalError;
+use client_protocol::CapabilitySet;
+use client_protocol::ProtocolCodec;
+use client_protocol::{
     ClientProtocol, EnvelopeMeta, EnvelopePayload, InferEnvelope, InferOutput, NativeEnvelope,
     OutputBody, OutputPayload, ProtocolBody, ProtocolErrorResponse, ProtocolFrame, ProtocolHeaders,
     ProtocolResponse, ProtocolStart, RouteSpec, StreamCodec,
 };
-use crate::domain::CapabilitySet;
-use crate::protocol::CanonicalError;
-use bytes::Bytes;
 
 /// The single native codec instance; it is stateless.
-pub(crate) static NATIVE_CODEC: NativeCodec = NativeCodec;
+pub static NATIVE_CODEC: NativeCodec = NativeCodec;
 
 /// Native JSON/raw codec.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct NativeCodec;
+pub struct NativeCodec;
 
 impl ProtocolCodec for NativeCodec {
     fn protocol(&self) -> ClientProtocol {
@@ -37,7 +37,10 @@ impl ProtocolCodec for NativeCodec {
         if headers.get("inference-header-content-length").is_some() {
             return None;
         }
-        if crate::protocol::detect::t2_kserve_envelope(body) {
+        // Keep the standalone fallback honest even though the registry checks
+        // the KServe codec first: this probe lets the native codec decline a
+        // KServe envelope when used on its own.
+        if looks_like_kserve(body) {
             return None;
         }
         Some(ClientProtocol::Native)
@@ -110,7 +113,7 @@ impl ProtocolCodec for NativeCodec {
         ProtocolErrorResponse {
             status: error.status.as_u16(),
             headers,
-            body: ProtocolBody::Json(crate::protocol::openai::render_value(&error)),
+            body: ProtocolBody::Json(client_protocol::openai_error_value(&error)),
         }
     }
 
@@ -123,7 +126,7 @@ impl ProtocolCodec for NativeCodec {
             unary: true,
             batch: true,
             stream: true,
-            protocols: crate::domain::ProtocolCapabilities {
+            protocols: client_protocol::ProtocolCapabilities {
                 native: true,
                 kserve: false,
                 openai: false,
@@ -131,6 +134,41 @@ impl ProtocolCodec for NativeCodec {
             ..CapabilitySet::none()
         }
     }
+}
+
+/// KServe envelope probe: a non-empty `inputs` array whose elements all carry
+/// `name`/`shape`/`datatype`.
+///
+/// This is a local copy of the KServe codec's structural probe so the native
+/// codec stays independent of the KServe crate; the registry still gives the
+/// KServe codec detection precedence.
+fn looks_like_kserve(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct EnvelopeProbe<'a> {
+        #[serde(borrow, default)]
+        inputs: Vec<EnvelopeInputProbe<'a>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct EnvelopeInputProbe<'a> {
+        #[serde(borrow, default)]
+        name: Option<&'a serde_json::value::RawValue>,
+        #[serde(default)]
+        shape: Option<&'a serde_json::value::RawValue>,
+        #[serde(default)]
+        datatype: Option<&'a serde_json::value::RawValue>,
+    }
+
+    impl EnvelopeInputProbe<'_> {
+        fn is_complete(&self) -> bool {
+            self.name.is_some() && self.shape.is_some() && self.datatype.is_some()
+        }
+    }
+
+    let Ok(head) = serde_json::from_slice::<EnvelopeProbe>(body) else {
+        return false;
+    };
+    !head.inputs.is_empty() && head.inputs.iter().all(EnvelopeInputProbe::is_complete)
 }
 
 /// Mirror of the core's JSON content-type rule: `application/json` and
@@ -146,10 +184,10 @@ pub(crate) fn is_json_content_type(value: &str) -> bool {
 }
 
 /// Neutral native SSE framing: `data: <chunk>` with a terminal `[DONE]`.
-pub(crate) static NATIVE_STREAM_CODEC: NativeStreamCodec = NativeStreamCodec;
+pub static NATIVE_STREAM_CODEC: NativeStreamCodec = NativeStreamCodec;
 
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct NativeStreamCodec;
+pub struct NativeStreamCodec;
 
 impl StreamCodec for NativeStreamCodec {
     fn start(&self, _meta: &EnvelopeMeta) -> ProtocolFrame {
@@ -172,7 +210,7 @@ impl StreamCodec for NativeStreamCodec {
         ProtocolFrame::Error(ProtocolErrorResponse {
             status: error.status.as_u16(),
             headers: ProtocolHeaders::default(),
-            body: ProtocolBody::Json(crate::protocol::openai::render_value(&error)),
+            body: ProtocolBody::Json(client_protocol::openai_error_value(&error)),
         })
     }
 }
@@ -180,12 +218,12 @@ impl StreamCodec for NativeStreamCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::ir::OutputBody;
-    use axum::http::StatusCode;
+    use client_protocol::ErrorStatus;
+    use client_protocol::OutputBody;
 
     fn canonical(status: u16, code: &str, message: &str) -> CanonicalError {
         CanonicalError {
-            status: StatusCode::from_u16(status).unwrap(),
+            status: ErrorStatus::from_u16(status),
             error_type: "invalid_request_error".to_string(),
             code: Some(code.to_string()),
             message: message.to_string(),

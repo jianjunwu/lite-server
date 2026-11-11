@@ -1,0 +1,75 @@
+//! Protocol-neutral error values and the semantic protocol selector.
+
+use std::collections::HashMap;
+
+/// HTTP status carried by [`CanonicalError`].
+///
+/// A plain `u16` newtype keeps the client-protocol crate free of `http`,
+/// `axum`, and `tonic`; transport adapters convert it to their own status
+/// type at the response boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ErrorStatus(u16);
+
+impl ErrorStatus {
+    pub const BAD_REQUEST: Self = Self(400);
+    pub const NOT_FOUND: Self = Self(404);
+    pub const CONFLICT: Self = Self(409);
+    pub const PAYLOAD_TOO_LARGE: Self = Self(413);
+    pub const RANGE_NOT_SATISFIABLE: Self = Self(416);
+    pub const TOO_MANY_REQUESTS: Self = Self(429);
+    pub const INTERNAL_SERVER_ERROR: Self = Self(500);
+    pub const SERVICE_UNAVAILABLE: Self = Self(503);
+    pub const GATEWAY_TIMEOUT: Self = Self(504);
+
+    pub const fn from_u16(code: u16) -> Self {
+        Self(code)
+    }
+
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
+
+    pub const fn is_server_error(self) -> bool {
+        self.0 >= 500 && self.0 <= 599
+    }
+}
+
+/// Semantic protocol: selects the HTTP error body shape.
+///
+/// Distinct from `RequestContext.protocol`, which is the transport protocol
+/// (HTTP/gRPC/SSE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiProtocol {
+    /// The original OpenAI-style error body (the byte-identical baseline).
+    Legacy,
+    /// KServe V2 dataplane flat error body `{"error": "<message>"}`.
+    Kserve,
+    /// `/v1` semantic protocol. The error body shares the Legacy shape.
+    OpenaiCompact,
+}
+
+/// Protocol-neutral error values: the single source for wire output.
+#[derive(Debug)]
+pub struct CanonicalError {
+    pub status: ErrorStatus,
+    /// OpenAI-style `type` (for example `not_found_error`); unused by KServe.
+    pub error_type: String,
+    /// Machine code (for example `model_not_found`). `None` when a
+    /// `ModelError` supplies none; the wire then carries `"code": null`.
+    pub code: Option<String>,
+    /// Client-visible message (sanitized, except for an explicit model-author
+    /// message on `ModelError`).
+    pub message: String,
+    pub param: Option<String>,
+    /// Protocol-neutral extra fields (today only `PayloadTooLarge`'s
+    /// `max_size`/`actual_size`); each renderer decides whether to include
+    /// them.
+    pub extra: Option<serde_json::Value>,
+    /// Response headers forwarded verbatim (model headers / retry-after).
+    pub headers: Option<HashMap<String, String>>,
+    /// `ModelError`: logged at info (a deliberate model rejection, not a
+    /// server failure); the message is not sanitized.
+    pub from_model: bool,
+    /// Internal log detail (may contain internal state; never on the wire).
+    pub log_detail: String,
+}

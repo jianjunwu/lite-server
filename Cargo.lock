@@ -527,6 +527,48 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "client-protocol"
+version = "0.8.13-rc1"
+dependencies = [
+ "bytes",
+ "serde",
+ "serde_json",
+ "worker-protocol",
+]
+
+[[package]]
+name = "codec-kserve"
+version = "0.8.13-rc1"
+dependencies = [
+ "bytes",
+ "client-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "codec-native"
+version = "0.8.13-rc1"
+dependencies = [
+ "bytes",
+ "client-protocol",
+ "mime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "codec-openai"
+version = "0.8.13-rc1"
+dependencies = [
+ "bytes",
+ "client-protocol",
+ "lite-server-testkit",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1597,6 +1639,10 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "client-protocol",
+ "codec-kserve",
+ "codec-native",
+ "codec-openai",
  "config",
  "criterion",
  "dashmap",

@@ -143,8 +143,10 @@ Rules:
 - Codec decode happens before T2 resolution: the body carries the model for
   OpenAI, so the resolver combines the decoded envelope, the path, and policy
   into T2. T2 is never patched after construction.
-- The IR and the `ProtocolCodec` trait live in application; client-protocol
-  codecs and transport adapters depend downward on them.
+- The IR, the `ProtocolCodec` trait, the registry, and `CanonicalError` live
+  in the leaf `client-protocol` crate; application code and the codec crates
+  depend downward on it. The module-level ownership stays as described here;
+  the physical home is the crate.
 - Overlays are explicit: `RequestContext::with_principal`, `ResolvedRequest`
   is produced by one resolver, `ExecutionContext` is per attempt. No
   `&mut Ctx` across an `await`.
@@ -253,26 +255,26 @@ Target workspace, grouped by capability (not one crate per module):
 
 ```
 crates/
-  domain/            # pure types, errors, policies
-  application/       # use cases, contexts, IR, ports
-  client-protocol/   # pure inbound codecs (no axum/tonic)
-  transport-http/
-  transport-grpc/
+  client-protocol/   # IR, ProtocolCodec, CodecRegistry, CanonicalError
+  codec-native/      # pure codecs (no axum/tonic/zmq)
+  codec-kserve/
+  codec-openai/
   worker-protocol/   # worker wire types + handshake
-  worker/            # outbound worker ports + Python/Rust runtimes + SDK
-  infra/             # fs, metrics, telemetry, config loading
-  app/               # composition root + binary
-  testkit/           # fakes, scripted worker, contract harness
+  worker-sdk/        # contexts, wire, senders, routes
+  worker-backend/    # Backend/ChatBackend and callbacks
+  worker-runtime/    # ZMQ loop, dispatch, reference backend
+  lite-server-worker*/  # public facades for published imports
+  lite-server-testkit/  # fakes, scripted worker, contract harness
 ```
 
-0.9.0 keeps the core as one crate (`lite-server`) and creates the module shape
-plus the dependency gate. It adds only `lite-server-worker-protocol` and
-`lite-server-worker` as new crates, without moving existing public types;
-`lite_server::...` re-exports keep source compatibility. The remaining physical
-crates are extracted after the ports stabilize, with a deprecation cycle for
-any moved public type. `pub(crate)` is the default visibility. A generated
-module graph is checked in and freshness-gated in CI, following the
-deepseek-harness module-graph pattern.
+The core (`lite-server`) remains one crate through 0.9.0: `engine`,
+`transport-http`, and `transport-grpc` are still modules until the ports
+stabilize in Phase 7. The worker and codec axes are already physical crates;
+`lite_server::...` and the public worker crate names are facades that re-export
+the short-named internal crates. The remaining physical crates are extracted
+after the ports stabilize, with a deprecation cycle for any moved public type.
+`pub(crate)` is the default visibility. A generated module graph is checked in
+and freshness-gated in CI, following the deepseek-harness module-graph pattern.
 
 ### Enforcement and testing
 
@@ -304,9 +306,10 @@ deepseek-harness module-graph pattern.
 2. Add `ResolvedRequest` (T2) and `ExecutionContext` (T3); move
    `api_protocol` out of T1; consolidate `RequestMeta` construction into one
    builder.
-3. Move `InferEnvelope`/`InferOutput` and the `ProtocolCodec` trait into
-   application; move the protocol codecs into the pure `client-protocol`
-   module. Transport adapters render neutral codec output.
+3. Move `InferEnvelope`/`InferOutput` and the `ProtocolCodec` trait into the
+   leaf `client-protocol` crate; move the protocol codecs into the pure
+   `codec-native`/`codec-kserve`/`codec-openai` crates. Transport adapters
+   render neutral codec output.
 4. Introduce `InferUseCase`/`StreamUseCase` wrappers around the current logic;
    handlers become transport adapters. This is a strangler seam first, not a
    rewrite.

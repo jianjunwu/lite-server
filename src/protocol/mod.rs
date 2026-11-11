@@ -2,80 +2,41 @@
 //!
 //! The one cross-protocol concern is the HTTP error body: the semantic
 //! protocol (`ApiProtocol`) selects the wire shape and rendering is dispatched
-//! here. This layer depends only on std + axum + serde_json, with a one-way
-//! dependency from the core into `protocol`; wiring JSON outside this module is
-//! forbidden. Mid-stream SSE/WS error frames are transport-frame formats and
-//! are exempt.
+//! here. The IR and the codec implementations live in the `client-protocol`
+//! and `codec-*` crates; this module is the core's transport adapter and the
+//! compatibility surface for `lite_server::protocol::...`.
 //!
-//! The boundary carries [`CanonicalError`] values; individual codecs produce
-//! their protocol-specific envelopes from it.
+//! Mid-stream SSE/WS error frames are transport-frame formats and are exempt.
 
 pub mod detect;
-pub mod kserve;
-pub mod kserve_codec;
-pub mod native;
-pub mod openai;
-pub mod openai_codec;
+pub mod kserve {
+    pub use client_protocol::kserve_error_value as render_value;
+}
+pub mod openai {
+    pub use client_protocol::openai_error_value as render_value;
+}
+pub use codec_kserve as kserve_codec;
+pub use codec_native as native;
+pub use codec_openai as openai_codec;
 #[cfg(test)]
 mod tests;
 
-use crate::application::ir::ProtocolCodec;
+pub use client_protocol::{ApiProtocol, CanonicalError, ErrorStatus};
+
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use client_protocol::{CodecRegistry, ProtocolBody, ProtocolCodec, ProtocolErrorResponse};
 use std::collections::HashMap;
-
-/// Semantic protocol: selects the HTTP error body shape.
-///
-/// Distinct from `RequestContext.protocol`, which is the transport protocol
-/// (HTTP/gRPC/SSE).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApiProtocol {
-    /// The original OpenAI-style error body (the byte-identical baseline).
-    Legacy,
-    /// KServe V2 dataplane flat error body `{"error": "<message>"}`.
-    /// Produced by `detect::t1_prefilter` / `t2_kserve_envelope`.
-    Kserve,
-    /// `/v1` semantic protocol. The error body shares the Legacy shape
-    /// (reusing the `openai` renderer).
-    OpenaiCompact,
-}
-
-/// Protocol-neutral error values: the single source for wire output. Values
-/// are produced by [`crate::error::AppError::into_canonical`].
-#[derive(Debug)]
-pub struct CanonicalError {
-    pub status: StatusCode,
-    /// OpenAI-style `type` (for example `not_found_error`); unused by KServe.
-    pub error_type: String,
-    /// Machine code (for example `model_not_found`). `None` when a
-    /// `ModelError` supplies none; the wire then carries `"code": null`.
-    pub code: Option<String>,
-    /// Client-visible message (sanitized, except for an explicit model-author
-    /// message on `ModelError`).
-    pub message: String,
-    pub param: Option<String>,
-    /// Protocol-neutral extra fields (today only `PayloadTooLarge`'s
-    /// `max_size`/`actual_size`); each renderer decides whether to include
-    /// them.
-    pub extra: Option<serde_json::Value>,
-    /// Response headers forwarded verbatim (model headers / retry-after).
-    pub headers: Option<HashMap<String, String>>,
-    /// `ModelError`: logged at info (a deliberate model rejection, not a
-    /// server failure); the message is not sanitized.
-    pub from_model: bool,
-    /// Internal log detail (may contain internal state; never on the wire).
-    pub log_detail: String,
-}
 
 /// Build the app-owned client-protocol registry.
 ///
 /// Registration order is detection precedence: a strong signal (KServe header
 /// or envelope) wins; the native codec is the fallback for everything else.
-pub(crate) fn codec_registry() -> crate::application::ir::CodecRegistry {
-    let mut registry = crate::application::ir::CodecRegistry::new();
-    registry.register(Box::new(kserve_codec::KserveCodec));
-    registry.register(Box::new(openai_codec::OpenAiCodec));
-    registry.register(Box::new(native::NativeCodec));
+pub(crate) fn codec_registry() -> CodecRegistry {
+    let mut registry = CodecRegistry::new();
+    registry.register(Box::new(kserve_codec::KSERVE_CODEC));
+    registry.register(Box::new(openai_codec::OPENAI_CODEC));
+    registry.register(Box::new(native::NATIVE_CODEC));
     registry
 }
 
@@ -84,7 +45,7 @@ pub(crate) fn codec_registry() -> crate::application::ir::CodecRegistry {
 /// routes must also add the transport handler that renders its frames.
 pub(crate) fn mount<S: Clone + Send + Sync + 'static>(
     router: axum::Router<S>,
-    registry: &crate::application::ir::CodecRegistry,
+    registry: &CodecRegistry,
 ) -> axum::Router<S> {
     // Built-in codecs declare no routes: their paths are static routes in
     // `create_routes` because each needs a transport handler with its own
@@ -150,9 +111,7 @@ pub fn render(err: CanonicalError, protocol: ApiProtocol) -> Response {
 }
 
 /// Turn a codec's neutral error response into an HTTP response.
-fn render_protocol_error(error: crate::application::ir::ProtocolErrorResponse) -> Response {
-    use crate::application::ir::ProtocolBody;
-
+fn render_protocol_error(error: ProtocolErrorResponse) -> Response {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let (mut builder, body) = match error.body {
         ProtocolBody::Empty => (

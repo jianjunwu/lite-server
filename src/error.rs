@@ -1,4 +1,4 @@
-use crate::protocol::CanonicalError;
+use crate::protocol::{CanonicalError, ErrorStatus};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -362,7 +362,7 @@ impl AppError {
         // 日志级别 info(模型主动拒绝,非服务器故障)。
         if let AppError::ModelError(d) = &self {
             return CanonicalError {
-                status: model_error_http_status(d.status_code),
+                status: ErrorStatus::from_u16(model_error_http_status(d.status_code).as_u16()),
                 error_type: d.error_type.clone(),
                 // Option 保留:模型未提供 code 时 wire 输出 "code": null
                 // (现状字节,快照门禁)。
@@ -383,7 +383,7 @@ impl AppError {
         } = &self
         {
             return CanonicalError {
-                status: StatusCode::PAYLOAD_TOO_LARGE,
+                status: ErrorStatus::PAYLOAD_TOO_LARGE,
                 error_type: "invalid_request_error".to_string(),
                 code: Some(self.error_code().to_string()),
                 message: self.client_message(),
@@ -398,7 +398,7 @@ impl AppError {
         // §14.2 — the client needs the complete length to resume correctly).
         if let AppError::RangeNotSatisfiable { size } = &self {
             return CanonicalError {
-                status: StatusCode::RANGE_NOT_SATISFIABLE,
+                status: ErrorStatus::RANGE_NOT_SATISFIABLE,
                 error_type: "invalid_request_error".to_string(),
                 code: Some(self.error_code().to_string()),
                 message: self.client_message(),
@@ -412,7 +412,7 @@ impl AppError {
                 log_detail: self.to_string(),
             };
         }
-        let status = self.http_status();
+        let status = ErrorStatus::from_u16(self.http_status().as_u16());
         let error_type = match &self {
             AppError::ModelNotFound(_) => "not_found_error",
             AppError::ModelNotReady(_) => "model_not_ready",
@@ -514,6 +514,17 @@ impl From<AppError> for ProtocolError {
 impl IntoResponse for ProtocolError {
     fn into_response(self) -> Response {
         crate::protocol::render(self.error.into_canonical(), self.protocol)
+    }
+}
+
+impl From<codec_kserve::error::CodecError> for AppError {
+    fn from(err: codec_kserve::error::CodecError) -> Self {
+        match err {
+            codec_kserve::error::CodecError::Invalid(message) => {
+                AppError::InvalidRequestBody(message)
+            }
+            codec_kserve::error::CodecError::Serialization(error) => AppError::Serialization(error),
+        }
     }
 }
 
