@@ -4,16 +4,18 @@ Status: proposed
 
 ## Problem
 
-Seven proposals now define the 0.9.0 scope: the [layered context and
+Nine proposals now define the 0.9.0 scope: the [layered context and
 seams](../architecture/2026-11-10-layered-request-context-and-seams.md), the
 [worker backend contract](../architecture/2026-11-10-pluggable-worker-backend-contract.md),
 the [protocol codec IR](../architecture/2026-11-10-protocol-adapter-ir.md), the
 [OpenAI surface](../feature/2026-11-10-openai-first-class.md), the [work
 breakdown](2026-11-10-0-9-0-work-breakdown.md), the [Rust worker SDK trait
-surface](../architecture/2026-11-10-rust-worker-sdk-trait-surface.md), and the
+surface](../architecture/2026-11-10-rust-worker-sdk-trait-surface.md), the
+[phased workspace extraction](2026-11-11-phased-workspace-extraction.md), the
+[Rust engineering standards](2026-11-11-rust-engineering-standards.md), and the
 [worker parity contract suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md).
 
-The work breakdown catalogues slices, but its "first six PRs" predates two
+The work breakdown catalogues slices, but its "first six PRs" predates four
 decisions that changed the critical path:
 
 1. Rust/Python **full parity is now a 0.9.0 requirement**, not a later additive
@@ -24,6 +26,17 @@ decisions that changed the critical path:
    and [parity suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md)
    now exist and must be validated before they become the contract for P, O,
    and W20.
+3. Physical crate extraction now starts in 0.9 and continues through 0.9.x:
+   dependency isolation and reuse are the primary goal, internal crates use
+   short names, public names stay behind facades, and every Rust file is held
+   to 1000 non-comment lines. See the [phased workspace
+   extraction](2026-11-11-phased-workspace-extraction.md) note.
+4. Runtime robustness now has an explicit standards track (E1-E9):
+   cancellation and task ownership, overload protection, panic policy, typed
+   boundaries, error/docs contracts, test tiers, observability, workspace
+   gates, and zero-copy profiling. E1-E3 gate 0.9.0; E4-E7 complete in 0.9.x.
+   See the [Rust engineering standards](2026-11-11-rust-engineering-standards.md)
+   note.
 
 There is no authoritative sequencing across the four tracks. Starting O before
 the IR/capability contracts, or H8 use-case extraction before T2/T3 contexts,
@@ -47,6 +60,13 @@ would create rework and merge conflicts.
    W7's backend contract; W13-W19 do not start before W7's trait is stable.
 6. **Full parity is a release gate.** W20 must be green before 0.9.0; a
    capability cannot be silently deferred.
+7. **Physical boundaries follow contract freeze.** Worker and codec crates
+   are extracted at Phase 6 exit; `engine` follows H9-H11, and transports
+   follow H8/P8. Extraction never starts inside an unfinished contract or a
+   file listed under File serialization.
+8. **Robustness before abstraction.** E1-E3 (cancellation, overload, panic)
+   land before E4-E7; no new type or crate structure is added without a
+   measured failure mode or a concrete consumer.
 
 ### Phase 0 — risk spike (1-2 days, not necessarily merged)
 
@@ -113,43 +133,82 @@ would create rework and merge conflicts.
 - Exit: `worker-parity.toml` complete; C0-C4 green; `openai-python` conformance
   passes for Python and Rust; error mappings frozen.
 
+### Phase 6.5 — workspace extraction wave 0
+
+- H13a: workspace metadata, short crate names, `[workspace.dependencies]`,
+  `publish = false` for internal crates, public facades, semver check, and the
+  `cargo-semver-checks`/`cargo-hack`/MSRV/`--locked` gates.
+- H13b: split the worker runtime into `worker-protocol`, `worker-sdk`,
+  `worker-backend`, and `worker-runtime`; split `runtime/dispatch.rs` by frame
+  shape in the same wave.
+- H13c: split the client-protocol module (`src/protocol`) into
+  `client-protocol`, `codec-native`, `codec-kserve`, and `codec-openai`; move
+  the IR, `ProtocolCodec`, `CodecRegistry`, and `CanonicalError` into the leaf
+  `client-protocol` crate.
+- H16: record the file-size ratchet baseline; no new file above 1000
+  non-comment lines.
+- E0 prep: lint baseline, nextest/insta/fuzz/mutants tooling, and the snapshot
+  harness; no hot-file edits.
+- Exit: the worker and codec crates compile with an acyclic graph;
+  `lite_server::...` and published worker imports are unchanged; W20, C0-C4,
+  and byte snapshots stay green; no source move happens before Phase 6 exits.
+
 ### Phase 7 — hardening and release
 
-- H9-H13: ports, error boundaries, config resolver, testkit/module graph,
-  public API/workspace prep.
+- H9-H12: ports, error boundaries, config resolver, testkit/module graph.
+- H13d: extract `engine` after H9-H11 (application, ports, registry, queue,
+  worker supervisor, ensemble, infrastructure, ZMQ).
+- H15: extract `transport-http` and `transport-grpc` after H8b/c, P8, and the
+  AdminUseCase extraction. H15 may slip to 0.9.x without blocking 0.9.0.
+- E1-E3: cancellation safety and task ownership, overload protection, panic
+  policy and lint baseline.
+- E5-E7 low-risk parts: rustdoc contracts, snapshot harness, and tracing
+  fields. E4-E7 complete in 0.9.x.
 - W11/W12: scaffold, docs, public API/semver gate.
 - O12/O13: auth/rate-limit/cancel consistency, helper deprecation + M12.
-- Exit: W20 is the release gate; public crate API source-compatible; docs,
-  migration, and benchmarks complete; 0.9.0 is releasable.
+- Exit: W20 is the release gate; public crate API source-compatible; crate
+  graph acyclic; file-size ratchet passes; E1-E3 closed; docs, migration, and
+  benchmarks complete; 0.9.0 is releasable.
 
 ### Phase 8 — post-0.9.0
 
-- H14: split `WorkerManager`, `InferenceQueue`, the ZMQ actor, full physical
-  crate extraction.
+- H14: split `WorkerManager`, `InferenceQueue`, and the ZMQ actor; optional
+  `engine` sub-crates.
 - ONNX reference backend, external backend, `WorkerTransport`.
 
 ### Parallel tracks
 
-| Track | Phase 0-1 | Phase 2 | Phase 3-4 | Phase 5 | Phase 6-7 |
-|---|---|---|---|---|---|
-| **W** | W7 spike; W2 | W3 | W1/W4/W5/W6; W7-W10 | W13-W19; W18 after O2 | W20/W21; W11/W12 |
-| **P** | — | P1+P2 | P3-P6 | P7-P9 | P10/P11 |
-| **H** | H1 | H2/H3 | H4-H7a; H7b-d/H8a | H8b/c | H9-H13 |
-| **O** | — | — | O1/O2 | O3-O11 (after P/W contracts) | O12/O13 |
+| Track | Phase 0-1 | Phase 2 | Phase 3-4 | Phase 5 | Phase 6 | Phase 6.5 | Phase 7 |
+|---|---|---|---|---|---|---|---|
+| **W** | W7 spike; W2 | W3 | W1/W4/W5/W6; W7-W10 | W13-W19; W18 after O2 | W20/W21 | — | W11/W12 |
+| **P** | — | P1+P2 | P3-P6 | P7-P9 | P10/P11 | — | — |
+| **H** | H1 | H2/H3 | H4-H7a; H7b-d/H8a | H8a | H8b/c | H13a-c/H16 | H9-H12/H13d/H15 |
+| **O** | — | — | — | O1/O2 | O3-O11 | — | O12/O13 |
+| **E** | — | — | — | — | E0 prep | — | E1-E3; E5-E7 partial |
+
+E4-E7 complete in 0.9.x; E8-E9 stay in 0.10. E1-E2 touch the same stream,
+gRPC, queue, and worker files as the feature tracks and follow the file
+serialization rules below.
 
 ### File serialization
 
 The work breakdown's list remains authoritative:
 
-- `src/http/handlers/inference.rs`: H5, H7a, H8a, P3, P8.
-- `src/http/handlers/stream.rs`: H7b, H8b, P6, P7a, O4.
-- `src/worker/lifecycle.rs`: W2, W3, W4, W10.
-- `src/config.rs`: W1, H11.
-- `src/request_context.rs`: H4.
+- `src/http/handlers/inference.rs`: H5, H7a, H8a, P3, P8, E1, E2.
+- `src/http/handlers/stream.rs`: H7b, H8b, P6, P7a, O4, E1, E2.
+- `src/grpc/rpc/*`: E1, E2.
+- `src/worker/lifecycle.rs`: W2, W3, W4, W10, E1, E2.
+- `src/inference_queue.rs`: H14, E1, E2.
+- `src/config.rs`: W1, H11, E2.
+- `src/request_context.rs`: H4, E1.
 - `src/transport/mod.rs`: post-0.9 only (`WorkerTransport` deferral).
 
 If a phase needs two of these files, land the smaller change first and keep the
 second PR rebased; do not run both tracks on the same file concurrently.
+
+The Phase 6.5 extraction slices are mechanical and must not touch any file in
+this list before Phase 6 exits. If an extraction needs one, land the remaining
+Phase 6 PR first.
 
 ### First PRs
 
@@ -168,6 +227,20 @@ second PR rebased; do not run both tracks on the same file concurrently.
 This order puts the first *mergeable* PRs (H1, W2) before the heavier
 foundation changes, while the W7 spike runs first as a risk probe.
 
+### Phase 6.5 PRs
+
+These land after Phase 6 exits and before H13d:
+
+1. **H13a** — workspace metadata, short names, `[workspace.dependencies]`,
+   `publish = false`, public facades, semver/feature-matrix/MSRV/`--locked`
+   gates.
+2. **H13b** — `worker-protocol`/`worker-sdk`/`worker-backend`/`worker-runtime`;
+   split `runtime/dispatch.rs` by frame shape.
+3. **H13c** — `client-protocol`/`codec-native`/`codec-kserve`/`codec-openai`;
+   move the IR and canonical error types into the leaf `client-protocol`
+   crate.
+4. **H16** — file-size ratchet baseline and CI gate.
+
 ### Decision log
 
 The order encodes the accepted decisions:
@@ -180,9 +253,26 @@ The order encodes the accepted decisions:
 - `WorkerTransport` is deferred to 0.10; `InferenceQueue` keeps the concrete
   client as a gate exception.
 - 0.8 HTTP/gRPC status/code mapping is frozen in 0.9.0.
-- One `CapabilitySet`; pure `ProtocolCodec`; IR in application; the worker wire
-  crate is `lite-server-worker-protocol`, the client codec crate is
-  `client-protocol`.
+- One `CapabilitySet`; pure `ProtocolCodec`. At the module level the IR lives
+  in application; physically the IR, `ProtocolCodec`, `CodecRegistry`, and
+  `CanonicalError` live in the leaf `client-protocol` crate that codecs and
+  `engine` depend on.
+- Physical extraction starts at Phase 6.5 and continues through 0.9.x; H14
+  remains core-internal decomposition.
+- E1-E3 (cancellation, overload, panic/lints) gate 0.9.0; E4-E7 complete in
+  0.9.x; E8-E9 stay in 0.10. Robustness work is behavior-preserving and
+  measured, not a rewrite.
+- The E track uses nextest/insta/fuzz/mutants as CI signals; mutation testing
+  runs in-diff on PRs and full only nightly, never as a per-commit gate.
+- Internal crates use short, role-based names: `client-protocol`, `codec-*`,
+  `engine`, `transport-*`, `worker-*`, `launcher-*`, `connector-external`, and
+  `testkit`. Public facades keep the `lite-server-*` names where they have
+  shipped. `core` and `http` are forbidden crate names (sysroot/external
+  collisions).
+- The engine-side worker port is `WorkerLauncher`; the adapters are
+  `launcher-*`; the worker-side crate remains `worker-runtime`.
+- Every Rust file stays at or below 1000 non-comment lines; existing offenders
+  are a ratchet baseline with owner and expiry.
 
 ## Alternatives considered
 
@@ -216,6 +306,44 @@ files make this a merge-conflict generator.
 **Defer full parity to 0.10.** Rejected by the 0.9.0 scope decision; the larger
 schedule and test matrix are accepted.
 
+**Defer all physical extraction to H14/Phase 8.** Rejected: the worker SDK and
+codec crates do not depend on H14. Waiting postpones the reuse goal and keeps
+oversized worker and codec files through 0.9.
+
+**Insert extraction in the middle of Phase 6.** Rejected: Phase 6 still owns
+the hot files and W20. Extraction PRs would rebase against active feature work.
+
+**Enforce the 1000-line cap immediately for every file.** Rejected: 26 existing
+files fail today. A ratchet gives new code the hard rule without blocking the
+release.
+
+**Adopt every Rust engineering standard as a 0.9.0 gate.** Rejected: the
+release would absorb a full quality program. E1-E3 are release-blocking;
+E4-E9 are staged.
+
+**Defer all robustness work to 0.10.** Rejected: cancellation leaks, unbounded
+queues, and panic paths are production risks that the 0.9.0 hardening phase
+should close.
+
+**Run mutation and fuzz suites on every commit.** Rejected: slow and noisy as
+a gate. Mutation runs in-diff on PRs and full nightly; fuzz keeps a corpus and
+runs on a schedule.
+
+**Keep the IR in application.** Rejected for the physical layout: codec crates
+would then depend on `engine`. Move the IR into the leaf `client-protocol`
+crate and update the [layered context and
+seams](../architecture/2026-11-10-layered-request-context-and-seams.md) note in
+the same change.
+
+**Keep `protocol` + `worker-protocol` and `backend-*`.** Rejected: `protocol`
+is ambiguous next to `worker-protocol`, and `backend-*` repeats the worker-side
+`Backend` term for core-side process launchers. Use `client-protocol`,
+`launcher-*`, and `connector-external`.
+
+**Name the core crate `core` and the transports `http`/`grpc`.** Rejected: both
+collide in consumers (the sysroot `::core` path and the external `http` crate).
+Use `engine`, `transport-http`, and `transport-grpc`.
+
 ## Acceptance criteria
 
 - This note is the authoritative sequencing; the work breakdown remains the
@@ -226,10 +354,29 @@ schedule and test matrix are accepted.
 - No feature starts before its contract and capability gate; O and P3 do not
   start before P1/P2 + W3; W13-W19 do not start before W7's trait is stable.
 - The file-conflict rules are followed; one live PR per shared file.
+- Phase 6.5 exits with `worker-protocol`/`worker-sdk`/`worker-backend`/
+  `worker-runtime` and `client-protocol`/`codec-native`/`codec-kserve`/
+  `codec-openai`; the crate graph is acyclic. `client-protocol` and the codecs
+  have no `axum`/`tonic`/`zmq`; `engine` has no `axum`/`tonic`; transports
+  depend downward.
+- Public `lite_server::...` paths and published worker imports still compile;
+  internal crates are `publish = false`.
+- H13d extracts `engine` only after H9-H11; H15 may slip to 0.9.x without
+  blocking the release.
+- E1-E3 are closed before 0.9.0: cancellation audit complete, every task owned,
+  queues/channels bounded, boundary timeouts and load shedding in place, panic
+  lints enforced, and panic containment at transport/worker/PyO3 boundaries.
+- E4-E7 are tracked for 0.9.x and E8-E9 for 0.10; no E slice is silently
+  dropped. E6/E7 add nextest, snapshots, fuzz, mutation, trybuild, span
+  fields, traceparent propagation, and metric-cardinality checks.
+- The file-size gate fails a new file above 1000 non-comment lines, a baseline
+  increase, and an expired baseline entry.
 - W20 is green before 0.9.0: full parity matrix, C0-C4, no unregistered skips,
   only `file_changed_source_reload` as a behavioral exception.
-- Post-0.9 items (H14, ONNX, external backend, `WorkerTransport`) are not pulled
-  into the 0.9 phases.
+- H14's `WorkerManager`/`InferenceQueue`/ZMQ decomposition, ONNX, the external
+  backend, and `WorkerTransport` remain post-0.9. Physical crate extraction is
+  not H14-only: Phase 6.5 and Phase 7 own the worker, codec, `engine`, and
+  transport crates.
 - `python tools/verify_agent_notes.py` passes.
 
 ## Risks
@@ -250,6 +397,42 @@ schedule and test matrix are accepted.
   fast C0-C2 in PR CI, and sharded fixtures.
 - **Review capacity.** Several phases have parallel PRs. Mitigation: phase exit
   criteria, small slices, and one live PR per shared file.
+- **Extraction competes with release hardening.** Mitigation: Phase 6.5 is
+  limited to worker and codec crates; `engine`/transport extraction can slip to
+  0.9.x; H14 stays post-0.9.
+- **Hot-file conflicts during extraction.** Mitigation: no `src/` moves before
+  Phase 6 exits; land the remaining Phase 6 PR first if an extraction needs a
+  serialized file.
+- **Public API drift from renaming.** Mitigation: keep `lite-server` and any
+  published worker crate as facades; re-export internal crates; keep the semver
+  gate.
+- **File-size ratchet noise.** Mitigation: baseline per file with owner and
+  expiry; report production and test counts separately for planning, but
+  enforce the limit on the whole file; burn down during extraction.
+- **Build-time illusion.** Release uses `lto = true` and `codegen-units = 1`,
+  so a crate split may not speed release builds. Mitigation: measure debug
+  incremental and release separately; stop a wave that regresses.
+- **Crate-name collisions.** Mitigation: `core` and `http` are forbidden; use
+  `engine`, `transport-http`, and `transport-grpc`.
+- **Worker SDK rename breakage.** Mitigation: if the crate has shipped, keep a
+  facade and deprecate over one release; otherwise rename in Phase 6.5.
+- **Extraction before ports stabilize.** Mitigation: H9-H11 gate H13d; do not
+  extract `engine` while the concrete queue and worker types still move.
+- **Engineering-standards scope creep.** E1-E9 can absorb the release.
+  Mitigation: only E1-E3 gate 0.9.0; E4-E7 are 0.9.x; E8-E9 are 0.10.
+- **Cancellation audit churn.** Many `select!` sites change mechanically.
+  Mitigation: behavior-preserving commits, testkit fakes, and a checklist
+  rather than a rewrite.
+- **Tool flakiness and CI cost.** nextest, fuzz, and mutants can be slow or
+  noisy. Mitigation: nextest profiles, fuzz corpus caching, mutants in-diff on
+  PRs and full nightly.
+- **Typed-boundary and observability churn.** Newtypes, `non_exhaustive`,
+  spans, and metric contracts can break public APIs or add overhead.
+  Mitigation: facade re-exports, semver checks, sampling, and cardinality
+  review.
+- **Performance regression.** Cancellation tokens, bounds, and tracing add
+  work to the hot path. Mitigation: benchmark before/after and stop a change
+  that regresses.
 - **Spec drift.** The actual order may change under review or feature pressure.
   Mitigation: update this note in the same PR that changes the order; do not
   leave the work breakdown and this note disagreeing.

@@ -4,14 +4,16 @@ Status: proposed
 
 ## Problem
 
-The four 0.9.0 proposals are decision records, not implementation plans. Their
+The 0.9.0 proposals are decision records, not implementation plans. Their
 staged slices are intentionally coarse: a single "0.9.0 prerequisite" bucket in
 the [layered context note](../architecture/2026-11-10-layered-request-context-and-seams.md)
 contains weeks of work, and the [worker backend
 contract](../architecture/2026-11-10-pluggable-worker-backend-contract.md),
-[protocol codec IR](../architecture/2026-11-10-protocol-adapter-ir.md), and
-[OpenAI first-class](../feature/2026-11-10-openai-first-class.md) proposals each
-describe a multi-PR track.
+[protocol codec IR](../architecture/2026-11-10-protocol-adapter-ir.md),
+[OpenAI first-class](../feature/2026-11-10-openai-first-class.md),
+[phased workspace extraction](2026-11-11-phased-workspace-extraction.md), and
+[Rust engineering standards](2026-11-11-rust-engineering-standards.md)
+proposals each describe a multi-PR track.
 
 Without a PR-sized breakdown:
 
@@ -20,19 +22,24 @@ Without a PR-sized breakdown:
   `worker/lifecycle.rs`, `config.rs`) collide;
 - reviewers cannot tell which slice is behavior-preserving, which is additive,
   and which changes an opt-in path;
-- the 0.9.0 scope boundary (A/B slices only; God-object splits and external
-  backends deferred) is easy to lose.
+- the 0.9.0 scope boundary (A/B slices, worker/codec extraction, and H14's
+  God-object split) is easy to lose.
 
 This note records the PR-level breakdown and the ordering rules. It does not
-change any of the four decisions; it is the execution plan for them. Cross-track
+change the proposals' decisions; it is the execution plan for them. Cross-track
 sequencing is owned by the [0.9.0 implementation
 order](2026-11-10-0-9-0-implementation-order.md). The accepted decisions are:
 unknown config keys warn in 0.9.0 and error in 1.0; the legacy worker v1
 handshake is accepted for one release; the `lite-server` Rust crate is treated
 as a public semver API; `WorkerTransport` stays deferred to 0.10; the 0.8
-HTTP/gRPC error status/code mapping is frozen in 0.9.0; and the Rust worker
-reaches **full method/functionality parity** with the Python worker in 0.9.0,
-with `on_file_changed` source reload as the documented restart-only exception.
+HTTP/gRPC error status/code mapping is frozen in 0.9.0; physical crate
+extraction starts in 0.9 and continues through 0.9.x while H14's
+`WorkerManager`/`InferenceQueue`/ZMQ decomposition stays post-0.9; runtime
+robustness follows the E track (E1-E3 gate 0.9.0, E4-E7 complete in 0.9.x,
+E8-E9 in 0.10); and the Rust worker reaches **full method/functionality
+parity** with the Python worker in
+0.9.0, with `on_file_changed` source reload as the documented restart-only
+exception.
 
 ## Proposal
 
@@ -48,10 +55,14 @@ with `on_file_changed` source reload as the documented restart-only exception.
 4. Mechanical moves (module moves, re-exports, renaming a local helper) stay in
    their own commit/PR; do not mix them with semantic changes.
 5. 0.9.0 includes full Rust/Python method and functionality parity (W13-W21).
-   God-object decomposition, full crate extraction, external backends, and
+   Physical crate extraction starts in 0.9 (H13a-c/H16) and continues in 0.9.x
+   (H13d/H15); God-object decomposition (H14), external backends, and
    `WorkerTransport` remain post-0.9.0.
 6. If a slice is larger than roughly a week, split it with an `a`/`b` suffix
    rather than letting it absorb review and merge-conflict risk.
+7. Robustness slices E1-E3 are release-blocking for 0.9.0; E4-E7 complete in
+   0.9.x; E8-E9 are 0.10. They stay behavior-preserving unless marked
+   additive.
 
 ### H — Layered context and hexagon
 
@@ -65,12 +76,17 @@ with `on_file_changed` source reload as the documented restart-only exception.
 | H6 | T3 `ExecutionContext`: a) type; b) unary queue dispatch adoption | H5 | preserve | M each |
 | H7 | Single `RequestMeta` builder: a) HTTP unary; b) HTTP stream; c) bidi; d) gRPC | H5, H6 | preserve | S each |
 | H8 | Use-case seam: a) `InferUseCase`; b) SSE `StreamUseCase`; c) WS `StreamUseCase` | H5-H7 | preserve | M/L |
-| H9 | First ports: a) `MetricsSink`; b) `ModelRepository`; c) `WorkerRuntime` (with W2) | H8 | preserve/additive | M each |
+| H9 | First ports: a) `MetricsSink`; b) `ModelRepository`; c) `WorkerLauncher` (with W2) | H8 | preserve/additive | M each |
 | H10 | Error boundaries: a) domain/application/transport errors + conversions; b) single mapping table + frozen snapshots; c) `WorkerStatus` newtype | H8 | preserve | M each |
 | H11 | Configuration: a) `ResolvedConfig`; b) table-driven `ModelTunables`; c) unknown-key warn (0.9 policy) | H2 | preserve/additive | M each |
 | H12 | Test infrastructure: a) scripted worker + handshake; b) codec contract harness; c) module-graph freshness CI | H1 | additive | M |
-| H13 | Public crate API/workspace prep: re-exports and semver check | W6 | additive | S |
-| H14 | Post-0.9: split `WorkerManager`, `InferenceQueue`, and the ZMQ actor; full physical crate extraction | all | internal | L |
+| H13a | Workspace metadata, short role-based crate names (`client-protocol`, `launcher-*`, `connector-external`), `[workspace.dependencies]`, `publish = false`, public facades, `cargo-semver-checks`/`cargo-hack` feature-matrix gates, MSRV and `--locked` | W6 | internal | S |
+| H13b | Split the worker runtime into `worker-protocol`/`worker-sdk`/`worker-backend`/`worker-runtime`; split `runtime/dispatch.rs` by frame shape | H13a, W7-W21 | internal | L |
+| H13c | Split the client-protocol module (`src/protocol`) into `client-protocol`/`codec-native`/`codec-kserve`/`codec-openai`; move the IR, `CanonicalError`, `ProtocolCodec`, and `CodecRegistry` into the leaf `client-protocol` crate | H13a, P3-P11 | internal | L |
+| H13d | Extract `engine` (application, ports, registry, queue, worker supervisor, ensemble, infrastructure, ZMQ) | H13a, H9-H11 | internal | L |
+| H15 | Extract `transport-http` and `transport-grpc` after the AdminUseCase seam | H13d, H8b/c, P8 | internal | L |
+| H16 | File-size ratchet: baseline, CI gate, owner/expiry | H1 | internal | S |
+| H14 | Post-0.9: split `WorkerManager`, `InferenceQueue`, and the ZMQ actor; optional `engine` sub-crates | all | internal | L |
 
 ### W — Worker backend contract
 
@@ -132,6 +148,23 @@ with `on_file_changed` source reload as the documented restart-only exception.
 | O12 | Auth, rate-limit, per-model policy, cancel/deadline consistency tests | O3-O11 | additive | M |
 | O13 | Deprecate the helper, add M12 migration and examples | all | additive | S |
 
+### E — Rust engineering standards
+
+| ID | PR slice | Depends on | Behavior | Size |
+|---|---|---|---|---|
+| E1 | Cancellation safety and structured task ownership: `CancellationToken`/`TaskTracker`/`JoinSet`, worker `kill_on_drop`, drop guards, `# Cancel Safety` tests | H8, H9, Phase 6 exit | preserve | L |
+| E2 | Overload protection: end-to-end deadlines, boundary timeouts, bounded queues/channels, load shedding and priority classes, retry budget | H9, H11, Phase 6 exit | preserve/additive | L |
+| E3 | Panic policy and lint baseline: `unwrap_used`/`expect_used`, panic containment at transport/worker/PyO3, `#[must_use]` audit | H1, H10 | internal | M |
+| E4 | Typed boundaries and API evolution: typed IDs, enum states, `#[non_exhaustive]`, sealed ports, builders, `trybuild` | H5-H8 | preserve | L |
+| E5 | Error and rustdoc contracts: `thiserror`/`anyhow` boundary, structure errors, `# Errors`/`# Panics`, rustdoc warnings | H10 | preserve | M |
+| E6 | Test tiers and CI runner: nextest, insta, proptest, cargo-fuzz, cargo-mutants, trybuild, testkit | H12 | internal | L |
+| E7 | Observability contract: span fields, W3C traceparent, collector export with fail-open, sampling, metric cardinality | H9, telemetry | preserve/additive | M |
+| E8 | Workspace, semver, and feature-matrix gates: `cargo-semver-checks`, `cargo-hack`, MSRV, `--locked`; folded into H13a | H13a | internal | S |
+| E9 | Zero-copy and performance profiling: `Bytes`/`RawValue`, benchmark gate, profile-before-optimize | H13d | internal | M |
+
+E1-E3 are 0.9.0 gates; E4-E7 complete in 0.9.x; E8 is folded into H13a; E9
+stays in 0.10 unless a benchmark shows a regression.
+
 ### Cross-proposal dependency graph
 
 ```
@@ -143,6 +176,14 @@ W7 -> W13/W14/W15/W16/W17/W19/W21; W11 + O2 -> W18
 W13-W19 -> W20 (full parity release gate)
 P1 -> P2 -> P3/P4/P5/P6/P7 -> P8/P9 -> P10 -> P11
 W3 + P2 + P3 -> O1/O2 -> O3 -> O4/O7/O9/O10 -> O5/O6/O8
+W6 -> H13a -> H16
+H13a + W7-W21 -> H13b
+H13a + P1-P11 -> H13c
+H13a + H9/H10/H11 -> H13d; H13d + H8b/c + P8 -> H15
+H13b/H13c/H13d/H15 -> H14 (post-0.9)
+H8/H9 -> E1; H9/H11 -> E2; H1/H10 -> E3 (E1/E2 after Phase 6 exit)
+H5-H8 -> E4; H10 -> E5; H12 -> E6; H9 -> E7
+H13a -> E8; E9 after H13d (0.10)
 ```
 
 ### Execution waves
@@ -153,20 +194,28 @@ W3 + P2 + P3 -> O1/O2 -> O3 -> O4/O7/O9/O10 -> O5/O6/O8
 | 1 — contracts | H3, H4, W1, W3, P2 | `InferenceDeps`, T1 cleanup, backend config, `CapabilitySet`, codec trait |
 | 2 — interfaces | W4, W5, W6, P3-P6, H5, H6, H7a | v2 handshake, gating, native/KServe codecs, T2/T3 on HTTP unary |
 | 3 — runtimes | W7-W10, W13-W17/W19, P7-P9, H7b-d, H8a, O1/O2 | Rust worker core plus bidi/decoupled/continuous/routes/callbacks/metrics/sequence/error parity, all transport adapters, use-case seam |
-| 4 — protocols | O3-O11, W18, P10/P11, H8b/c | OpenAI typed path on Python and Rust, SSE/WS use cases, conformance |
-| 5 — hardening | H9-H13, W11/W12/W20/W21, O12/O13 | Ports, errors, config, docs, benchmarks, public API, full parity contract suite |
-| post-0.9.0 | H14, ONNX reference backend, external backend, `WorkerTransport` | Deferred by design |
+| 4 — protocols and parity | O3-O11, W18, W20/W21, P10/P11, H8b/c | OpenAI typed path on Python and Rust, full parity gate, SSE/WS use cases, conformance |
+| 4.5 — workspace extraction (Phase 6.5) | H13a, H13b, H13c, H16 | Worker and codec crates compile with an acyclic graph; public imports unchanged; ratchet baseline recorded |
+| 5 — hardening | H9-H12, H13d, H15, E1-E3, E5-E7 (partial), W11/W12, O12/O13 | Ports, errors, config, `engine` and transport crates, cancellation/overload/panic baseline, docs, benchmarks, public API |
+| 0.9.x — engineering standards | E4-E7 | Typed boundaries, error/docs contracts, test tiers, and observability complete |
+| post-0.9.0 | H14, ONNX reference backend, external backend, `WorkerTransport`, E9 | Deferred by design; H14 is core-internal decomposition; E9 is measured performance work |
 
 ### File-conflict serialization
 
 These files must not be edited by two live PRs at once:
 
-- `src/http/handlers/inference.rs`: H5, H7a, H8a, P3, P8.
-- `src/http/handlers/stream.rs`: H7b, H8b, P6, P7a, O4.
-- `src/worker/lifecycle.rs`: W2, W3, W4, W10.
-- `src/config.rs`: W1, H11.
-- `src/request_context.rs`: H4.
+- `src/http/handlers/inference.rs`: H5, H7a, H8a, P3, P8, E1, E2.
+- `src/http/handlers/stream.rs`: H7b, H8b, P6, P7a, O4, E1, E2.
+- `src/grpc/rpc/*`: E1, E2.
+- `src/worker/lifecycle.rs`: W2, W3, W4, W10, E1, E2.
+- `src/inference_queue.rs`: H14, E1, E2.
+- `src/config.rs`: W1, H11, E2.
+- `src/request_context.rs`: H4, E1.
 - `src/transport/mod.rs`: post-0.9 only (`WorkerTransport` deferral).
+
+The wave-4.5 extraction slices (H13a-c/H16) are mechanical and must not touch
+these files before wave 4 exits. If one needs a listed file, land the remaining
+wave-4 PR first.
 
 ### First PRs
 
@@ -190,6 +239,8 @@ slice-level cross-check and must not diverge.
 - IR plus the codec trait: they must compile together.
 - A contract type plus its serialization/conformance test.
 - Mechanical moves such as `AppState`; do not split by file.
+- A crate boundary from a file boundary: H13b/H13c split by dependency
+  direction (worker SDK and codec), not by source directory.
 - Error-mapping consolidation and its frozen snapshots.
 - A single endpoint's request and response halves when they share the same
   conformance fixture (split only when the PR would exceed review capacity).
@@ -232,7 +283,7 @@ guide future agents.
 
 ## Acceptance criteria
 
-- Every 0.9.0 change maps to an H/W/P/O slice; no work is left as "misc".
+- Every 0.9.0 change maps to an H/W/P/O/E slice; no work is left as "misc".
 - Every slice records its dependencies and behavior class; a slice with no
   behavior change is explicitly marked preserve/internal.
 - The first six PRs are the only recommended starting points; later waves
@@ -244,8 +295,16 @@ guide future agents.
   `on_file_changed` source reload = restart-only.
 - Every Python method/feature has a Rust trait method and a conformance test;
   the capability matrix is checked into docs and CI.
-- 0.9.0 stops at the wave-5 boundary; H14, the ONNX reference backend, the
-  external backend, and `WorkerTransport` are post-0.9.0.
+- Wave 4.5 exits with H13a-c/H16: acyclic worker and codec crates, public
+  imports unchanged, and the ratchet baseline recorded. `engine` (H13d) and the
+  transports (H15) land in wave 5 or 0.9.x.
+- E1-E3 are closed before 0.9.0: cancellation audit complete, every task owned,
+  queues/channels bounded, boundary timeouts and load shedding in place, panic
+  lints enforced, and panic containment at transport/worker/PyO3 boundaries.
+- E4-E7 complete in 0.9.x; E8 is folded into H13a; E9 is 0.10. No E slice is
+  silently dropped.
+- H14, the ONNX reference backend, the external backend, and `WorkerTransport`
+  are post-0.9.0; physical crate extraction is not H14-only.
 - Each PR carries its tests, and the compatibility decisions (config warn,
   legacy handshake, public Rust API, frozen error mapping, full parity) have a
   corresponding slice and test.
@@ -261,7 +320,7 @@ guide future agents.
 - **File conflicts.** Parallel tracks can still collide outside the listed
   files. Mitigation: the conflict list is a floor, not a ceiling; check
   `git log --name-only` before starting a shared file.
-- **Parallel-track coordination.** H/W/P/O can drift in naming and contract
+- **Parallel-track coordination.** H/W/P/O/E can drift in naming and contract
   shape. Mitigation: `CapabilitySet`, the IR, and the codec trait are shared
   contracts; land them before the feature slices.
 - **Full-parity schedule.** W13-W21 (bidi, decoupled, continuous batching,
@@ -279,13 +338,28 @@ guide future agents.
   clients may observe a restart. Mitigation: weight/config hot-swap remains,
   the exception is documented in the parity matrix, and a build+restart helper
   is a later convenience.
-- **Scope creep from post-0.9 work.** God-object splits and external backends
-  are tempting while touching the same files. Mitigation: H14 and the external
-  backend are explicitly out; new work needs a new proposal.
+- **Scope creep from post-0.9 work.** H14's God-object split, the external
+  backend, and `WorkerTransport` are tempting while touching the same files.
+  Mitigation: they are explicitly out; H13a-d/H15/H16 are the in-scope
+  extraction slices, and no other crate split starts without a new slice.
+- **Extraction vs release.** Wave 4.5 is the only extraction wave before the
+  0.9.0 gate; H13d/H15 may slip to 0.9.x. Mitigation: keep wave 4.5 limited to
+  worker and codec crates; do not pull `engine` into it.
+- **File-size ratchet noise.** Mitigation: baseline with owner/expiry; report
+  production and test counts separately for planning, but enforce the limit on
+  the whole file.
+- **Engineering-standards scope creep.** E1-E9 can absorb the release.
+  Mitigation: only E1-E3 gate 0.9.0; E4-E7 are 0.9.x; E8-E9 are 0.10.
+- **Tool flakiness and CI cost.** nextest, fuzz, and mutants can be slow or
+  noisy. Mitigation: nextest profiles, fuzz corpus caching, mutants in-diff on
+  PRs and full nightly.
+- **Robustness churn and overhead.** Cancellation tokens, bounds, newtypes,
+  and spans touch hot paths. Mitigation: behavior-preserving commits,
+  before/after benchmarks, and stop a change that regresses.
 - **Test lag.** Contract and conformance slices can be deferred under feature
   pressure. Mitigation: tests are part of each slice's definition of done;
   P11/O12/W20 are release gates, not cleanup.
-- **Public API drift.** The crate is a semver surface. Mitigation: W6/W12/H13
+- **Public API drift.** The crate is a semver surface. Mitigation: W6/W12/H13a
   keep re-exports and the semver check in the critical path.
 - **Compatibility-window debt.** The v1 handshake and config-warn windows can
   become permanent. Mitigation: W4 records the 0.10 removal; H11c records the
