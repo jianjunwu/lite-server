@@ -237,7 +237,7 @@ mod tests {
                 .body(Body::from(b"x".to_vec()))
                 .unwrap();
             let (mut parts, body) = req.into_parts();
-            let cx = RequestContext::from_http_parts(&parts, &[]);
+            let cx = RequestContext::from_http_parts(&parts, None, &[]);
             parts.extensions.insert(cx);
             parts
                 .extensions

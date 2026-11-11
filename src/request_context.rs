@@ -19,15 +19,11 @@
 //! propagator extract。P-TRACE 未落地前无写入方，`trace_cx` 为空 `Context`。
 
 use crate::callback::Protocol;
-use crate::client_ip::{extract_client_ip, merge_xff, TrustedNetworks};
-use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
-use axum::http::request::Parts;
-use axum::http::HeaderMap;
-use axum::middleware::Next;
-use axum::response::Response;
+use crate::client_ip::{extract_client_ip, merge_xff};
+use http::request::Parts;
+use http::HeaderMap;
 use opentelemetry::Context;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use uuid::Uuid;
 
 /// Newtype for the request ID stash in request extensions, written once by
@@ -71,20 +67,20 @@ pub struct RequestContext {
 /// transport middleware fills it and the handler refines it after envelope
 /// detection, so it does not belong in the immutable T1 `RequestContext`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProtocolHint(pub Option<crate::protocol::ApiProtocol>);
+pub struct ProtocolHint(pub Option<client_protocol::ApiProtocol>);
 
 impl ProtocolHint {
     pub const fn none() -> Self {
         Self(None)
     }
 
-    pub const fn new(protocol: crate::protocol::ApiProtocol) -> Self {
+    pub const fn new(protocol: client_protocol::ApiProtocol) -> Self {
         Self(Some(protocol))
     }
 
     /// Historical default: Legacy (OpenAI-shaped) error envelope.
-    pub fn unwrap_or_legacy(self) -> crate::protocol::ApiProtocol {
-        self.0.unwrap_or(crate::protocol::ApiProtocol::Legacy)
+    pub fn unwrap_or_legacy(self) -> client_protocol::ApiProtocol {
+        self.0.unwrap_or(client_protocol::ApiProtocol::Legacy)
     }
 }
 
@@ -141,17 +137,18 @@ impl RequestContext {
     ///   `Context`（P-TRACE 前恒为空）。
     ///
     /// `trusted` 由 middleware 状态注入（生产）；extractor/兜底路径传 `&[]`
-    /// （fail-safe：直连 peer 优先，忽略客户端 header）。
-    pub(crate) fn from_http_parts(parts: &Parts, trusted: &[ipnet::IpNet]) -> Self {
+    /// （fail-safe：直连 peer 优先，忽略客户端 header）。`peer` 由传输适配器
+    /// 从自己的连接信息（`ConnectInfo`）取出，engine 不依赖 axum。
+    pub(crate) fn from_http_parts(
+        parts: &Parts,
+        peer: Option<SocketAddr>,
+        trusted: &[ipnet::IpNet],
+    ) -> Self {
         let request_id = parts
             .extensions
             .get::<RequestId>()
             .map(|r| r.0.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0);
         let client_ip = http_client_ip(&parts.headers, peer, trusted);
         let trace_cx = parts
             .extensions
@@ -171,65 +168,6 @@ impl RequestContext {
             protocol: Protocol::Http,
             principal,
         }
-    }
-}
-
-impl ProtocolHint {
-    /// Header/path-only prefilter shared by the middleware and the extractor
-    /// fallback, so a directly mounted handler sees the same hint as the
-    /// production stack.
-    pub(crate) fn from_http_parts(parts: &Parts) -> Self {
-        Self(crate::protocol::detect::t1_prefilter(
-            parts.uri.path(),
-            &parts.headers,
-        ))
-    }
-}
-
-/// Handler/extractor-side hint extractor: prefer the middleware-filled value;
-/// without middleware, derive it from the parts by the same rule.
-#[axum::async_trait]
-impl<S: Send + Sync> FromRequestParts<S> for ProtocolHint {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(parts
-            .extensions
-            .get::<ProtocolHint>()
-            .copied()
-            .unwrap_or_else(|| Self::from_http_parts(parts)))
-    }
-}
-
-/// HTTP `context_middleware`（蓝图 §4.0.2）：紧随 observability、在各消费者
-/// 前（D21），一次填充 `RequestContext` 入 request extensions。状态携带 P-XFF
-/// 的受信代理 CIDR 列表（`server.trusted_proxies`）；未配 → 空 → fail-safe
-/// 用直连 peer、忽略客户端 XFF/X-Real-IP。
-pub async fn context_middleware(
-    State(trusted): State<Arc<TrustedNetworks>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let (mut parts, body) = request.into_parts();
-    let cx = RequestContext::from_http_parts(&parts, &trusted);
-    let hint = ProtocolHint::from_http_parts(&parts);
-    parts.extensions.insert(cx);
-    parts.extensions.insert(hint);
-    next.run(Request::from_parts(parts, body)).await
-}
-
-/// Handler 侧 extractor：优先读 middleware 填充的 context；无 middleware
-/// （直挂 handler 的单测）时按同一规则现场合成，保证 handler 不 panic。
-#[axum::async_trait]
-impl<S: Send + Sync> FromRequestParts<S> for RequestContext {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(parts
-            .extensions
-            .get::<RequestContext>()
-            .cloned()
-            .unwrap_or_else(|| Self::from_http_parts(parts, &[])))
     }
 }
 
@@ -269,9 +207,6 @@ fn header_str<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
-    use axum::http::StatusCode;
-    use tower::ServiceExt;
 
     // ===== P8-1 (B3) RequestHints parsing =====
 
@@ -320,8 +255,8 @@ mod tests {
         let mut h = HeaderMap::new();
         for (k, v) in pairs {
             h.insert(
-                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                axum::http::HeaderValue::from_str(v).unwrap(),
+                http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                http::HeaderValue::from_str(v).unwrap(),
             );
         }
         h
@@ -380,206 +315,6 @@ mod tests {
     #[test]
     fn http_client_ip_empty_when_no_source() {
         assert_eq!(http_client_ip(&HeaderMap::new(), None, &[]), "");
-    }
-
-    // ===== context_middleware：一次填充 =====
-
-    #[tokio::test]
-    async fn context_middleware_fills_request_context() {
-        async fn handler(cx: RequestContext) -> String {
-            format!("{}|{}|{}", cx.request_id, cx.client_ip, cx.protocol)
-        }
-        let app = axum::Router::new()
-            .route("/t", axum::routing::get(handler))
-            .layer(axum::middleware::from_fn_with_state(
-                std::sync::Arc::new(crate::client_ip::TrustedNetworks::new()),
-                context_middleware,
-            ));
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/t")
-                    .header("x-forwarded-for", "10.0.0.9")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        let text = String::from_utf8(body.to_vec()).unwrap();
-        let mut parts = text.split('|');
-        let request_id = parts.next().unwrap();
-        assert_eq!(
-            request_id.len(),
-            36,
-            "no RequestId stash → UUID v4, got {request_id}"
-        );
-        assert_eq!(parts.next(), Some("10.0.0.9"));
-        assert_eq!(parts.next(), Some("http"));
-    }
-
-    // ===== P5-1: mTLS principal 传播 =====
-
-    #[tokio::test]
-    async fn context_middleware_propagates_tls_principal() {
-        async fn handler(cx: RequestContext) -> String {
-            cx.principal.unwrap_or_default()
-        }
-        let app = axum::Router::new()
-            .route("/t", axum::routing::get(handler))
-            .layer(axum::middleware::from_fn_with_state(
-                std::sync::Arc::new(crate::client_ip::TrustedNetworks::new()),
-                context_middleware,
-            ));
-
-        let mut request = Request::builder().uri("/t").body(Body::empty()).unwrap();
-        request
-            .extensions_mut()
-            .insert(crate::tls::TlsClientPrincipal(Some(
-                "spiffe://ns/svc".to_string(),
-            )));
-        let response = app.oneshot(request).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "spiffe://ns/svc");
-    }
-
-    #[tokio::test]
-    async fn context_middleware_principal_none_without_tls_extension() {
-        async fn handler(cx: RequestContext) -> String {
-            format!("{}", cx.principal.is_none())
-        }
-        let app = axum::Router::new()
-            .route("/t", axum::routing::get(handler))
-            .layer(axum::middleware::from_fn_with_state(
-                std::sync::Arc::new(crate::client_ip::TrustedNetworks::new()),
-                context_middleware,
-            ));
-
-        let request = Request::builder().uri("/t").body(Body::empty()).unwrap();
-        let response = app.oneshot(request).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "true");
-    }
-
-    #[tokio::test]
-    async fn context_middleware_reads_observability_request_id_stash() {
-        // 模拟 observability 在前 stash RequestId（生产栈中 observability 最外）。
-        async fn stash_middleware(mut request: Request, next: Next) -> Response {
-            request
-                .extensions_mut()
-                .insert(RequestId("stash-id-001".to_string()));
-            next.run(request).await
-        }
-        async fn handler(cx: RequestContext) -> String {
-            cx.request_id
-        }
-        // stash 在外（后挂），context_middleware 在内（先挂）——与生产栈同序。
-        let app = axum::Router::new()
-            .route("/t", axum::routing::get(handler))
-            .layer(axum::middleware::from_fn_with_state(
-                std::sync::Arc::new(crate::client_ip::TrustedNetworks::new()),
-                context_middleware,
-            ))
-            .layer(axum::middleware::from_fn(stash_middleware));
-
-        let response = app
-            .oneshot(Request::builder().uri("/t").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "stash-id-001");
-    }
-
-    #[tokio::test]
-    async fn context_middleware_reads_otel_stash_into_trace_cx() {
-        // D21 单一提取：context_middleware 读 observability 的 OTel stash。
-        async fn otel_stash_middleware(mut request: Request, next: Next) -> Response {
-            let cx = Context::new().with_value(42u32);
-            request.extensions_mut().insert(OtelParentContext(cx));
-            next.run(request).await
-        }
-        async fn handler(cx: RequestContext) -> String {
-            cx.trace_cx
-                .get::<u32>()
-                .map(|v| v.to_string())
-                .unwrap_or_default()
-        }
-        let app = axum::Router::new()
-            .route("/t", axum::routing::get(handler))
-            .layer(axum::middleware::from_fn_with_state(
-                std::sync::Arc::new(crate::client_ip::TrustedNetworks::new()),
-                context_middleware,
-            ))
-            .layer(axum::middleware::from_fn(otel_stash_middleware));
-
-        let response = app
-            .oneshot(Request::builder().uri("/t").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "42");
-    }
-
-    #[tokio::test]
-    async fn context_trace_cx_empty_without_otel_stash() {
-        // P-TRACE 前无写入方：trace_cx 为空 Context。
-        async fn handler(cx: RequestContext) -> String {
-            format!("{}", cx.trace_cx.get::<u32>().is_none())
-        }
-        let app = axum::Router::new()
-            .route("/t", axum::routing::get(handler))
-            .layer(axum::middleware::from_fn_with_state(
-                std::sync::Arc::new(crate::client_ip::TrustedNetworks::new()),
-                context_middleware,
-            ));
-
-        let response = app
-            .oneshot(Request::builder().uri("/t").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "true");
-    }
-
-    // ===== extractor 兜底：无 middleware 时 handler 仍能拿到一致 context =====
-
-    #[tokio::test]
-    async fn extractor_synthesizes_context_without_middleware() {
-        async fn handler(cx: RequestContext) -> String {
-            assert!(cx.principal.is_none());
-            format!("{}|{}", cx.request_id.len(), cx.client_ip)
-        }
-        let app = axum::Router::new().route("/t", axum::routing::get(handler));
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/t")
-                    .header("x-forwarded-for", "10.0.0.5")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "36|10.0.0.5");
     }
 
     // ===== 护栏：HTTP handler 不再各自 inline 提取 request_id/client_ip =====

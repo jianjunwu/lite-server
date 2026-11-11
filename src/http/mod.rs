@@ -1,3 +1,4 @@
+pub mod context;
 pub mod cors;
 pub(crate) mod decompress;
 pub mod handlers;
@@ -113,7 +114,13 @@ pub(crate) async fn route_fallback(
         .extensions
         .get::<crate::request_context::RequestContext>()
         .cloned()
-        .unwrap_or_else(|| crate::request_context::RequestContext::from_http_parts(&parts, &[]));
+        .unwrap_or_else(|| {
+            let peer = parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0);
+            crate::request_context::RequestContext::from_http_parts(&parts, peer, &[])
+        });
     let headers = parts.headers.clone();
 
     // F-06: match the custom route BEFORE reading the body — an unmatched
@@ -658,7 +665,7 @@ pub async fn start_http_server(
     // P-XFF: carries trusted_proxies so client-IP cleansing is fail-safe.
     let app = app.layer(axum::middleware::from_fn_with_state(
         trusted.clone(),
-        crate::request_context::context_middleware,
+        crate::http::context::context_middleware,
     ));
 
     // P7-1: endpoint-class access control — inside observability (401 carries

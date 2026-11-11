@@ -518,7 +518,7 @@ fn prod_test_app(max_body: usize) -> axum::Router {
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn_with_state(
             Arc::new(crate::client_ip::TrustedNetworks::new()),
-            crate::request_context::context_middleware,
+            crate::http::context::context_middleware,
         ))
         .with_state(state)
 }

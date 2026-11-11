@@ -507,10 +507,6 @@
     ],
     [
       "request_context",
-      "protocol"
-    ],
-    [
-      "request_context",
       "tls"
     ],
     [

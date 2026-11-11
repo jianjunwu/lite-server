@@ -874,7 +874,7 @@ async fn test_context_reads_single_request_id_fill_by_observability() {
         .route("/test", axum::routing::get(cx_handler))
         .layer(axum::middleware::from_fn_with_state(
             std::sync::Arc::new(crate::client_ip::TrustedNetworks::new()),
-            crate::request_context::context_middleware,
+            crate::http::context::context_middleware,
         ))
         .layer(axum::middleware::from_fn(observability_middleware));
 
