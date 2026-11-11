@@ -447,17 +447,17 @@ impl AppError {
             // 上面早返,应不可达。
             AppError::ModelError(_) => unreachable!(),
         };
-        // Retry-After:QueueFull 恒 1 秒;RateLimitExceeded 取配置秒数;
-        // BadGateway(上游崩溃/回收,F-18)恒 1 秒——与 gRPC Unavailable +
-        // retry-after metadata 对齐。WorkerRecycling 同为瞬态,恒 1 秒。
-        // StreamingCapacityExceeded(ensemble DAG 阀 / max_concurrent_streams)
-        // 同为可重试的容量拒绝,恒 1 秒。
+        // Retry-After: transient capacity/availability rejections carry one
+        // second (matching the gRPC Unavailable + retry-after metadata); rate
+        // limiting carries its configured window. ModelNotReady is transient
+        // while a version loads, so it tells the client to retry too.
         let headers = if matches!(
             self,
             AppError::QueueFull(_)
                 | AppError::BadGateway(_)
                 | AppError::WorkerRecycling(_)
                 | AppError::StreamingCapacityExceeded(_)
+                | AppError::ModelNotReady(_)
         ) {
             Some(HashMap::from([(
                 "retry-after".to_string(),
@@ -676,6 +676,22 @@ mod tests {
             "QueueFull should have Retry-After header"
         );
         assert_eq!(retry_after.unwrap().to_str().unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn test_model_not_ready_has_retry_after_header() {
+        use axum::response::IntoResponse;
+        let err = AppError::ModelNotReady("m/1 is loading".to_string());
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "a loading version is transient — the client must be told to retry"
+        );
     }
 
     #[tokio::test]

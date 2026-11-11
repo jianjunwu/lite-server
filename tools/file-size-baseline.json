@@ -70,11 +70,6 @@
       "lines": 1593,
       "owner": "H15"
     },
-    "src/http/mod.rs": {
-      "expires": "0.10.0",
-      "lines": 1611,
-      "owner": "H15"
-    },
     "src/inference_queue.rs": {
       "expires": "0.10.0",
       "lines": 5422,
@@ -104,11 +99,6 @@
       "expires": "0.10.0",
       "lines": 1129,
       "owner": "H15"
-    },
-    "src/transport/zmq.rs": {
-      "expires": "0.10.0",
-      "lines": 1549,
-      "owner": "H14"
     },
     "src/worker/lifecycle.rs": {
       "expires": "0.10.0",

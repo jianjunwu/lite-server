@@ -243,15 +243,18 @@ fn build_handshake<B: Backend>(
 
 // ===== Socket thread =====
 
+const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
+
 #[derive(Clone)]
 pub(crate) struct Outbound {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
     wake: Arc<std::sync::Mutex<zmq::Socket>>,
 }
 
 impl Outbound {
     pub(crate) fn send(&self, bytes: Vec<u8>) {
-        if self.tx.send(bytes).is_err() {
+        if self.tx.try_send(bytes).is_err() {
+            tracing::debug!("worker outbound queue full; shedding frame");
             return;
         }
         if let Ok(socket) = self.wake.lock() {
@@ -315,7 +318,9 @@ fn socket_loop<B: Backend>(
         .connect(&wake_endpoint)
         .map_err(|e| WorkerError::Transport(format!("connect wake sender: {e}")))?;
 
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // Bounded: a slow or wedged parent must not grow worker memory without
+    // limit. On overflow the frame is shed rather than buffered forever.
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE_CAPACITY);
     let outbound = Outbound {
         tx: outbound_tx,
         wake: Arc::new(std::sync::Mutex::new(wake_tx)),
