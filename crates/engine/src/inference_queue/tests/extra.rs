@@ -1,4 +1,5 @@
 use super::*;
+use crate::inference_queue::recycle::record_dispatch_fields;
 
 #[test]
 fn model_version_key_format() {

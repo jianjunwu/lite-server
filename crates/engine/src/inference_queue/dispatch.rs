@@ -1,0 +1,669 @@
+use super::recycle::record_dispatch_fields;
+use super::{
+    batch_affinity, batch_direct_pin, batch_item_to_single_response, check_queue_timeout,
+    check_worker_budget, compute_adaptive_timeout, drop_if_waiter_gone, fail_batch_items,
+    pick_worker, update_worker_saturation, BalanceConfig, BatchError, OutlierState,
+    PriorityReceiver, QueueDepthGuard, QueueItem, RespawnSignal, WorkerBudget,
+};
+use crate::error::AppError;
+use crate::metrics::prometheus;
+use crate::sequence::SequenceRegistry;
+use crate::transport::WorkerTransport;
+use liteserver_proto::liteserver as pb;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tracing::{debug, error, warn};
+
+/// Dispatch-side context for the batch send path (`do_send_batch` /
+/// `send_batch_with_retry`): worker pool + routing identity. Grouped so the
+/// collector's per-dispatch spawns share one `Arc` clone instead of cloning
+/// seven fields (the `Vec<Arc<_>>` client list included) for every batch.
+pub(super) struct BatchDispatch {
+    pub(super) zmq_clients: Vec<Arc<dyn WorkerTransport>>,
+    pub(super) outlier: Arc<OutlierState>,
+    pub(super) model_name: String,
+    pub(super) version: String,
+    /// Recycle + health-kill escalation channel. None (tests) disables
+    /// triggering — never eject a slot no one can respawn.
+    pub(super) respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+    pub(super) budgets: Vec<WorkerBudget>,
+    /// Bound for the recycle drain-wait: request_timeout when set (each
+    /// in-flight batch is bounded by it), else worker_kill_timeout. Not a
+    /// correctness bound — the stop message is FIFO-ordered behind in-flight
+    /// batches on the reused PAIR socket.
+    pub(super) recycle_drain_timeout: Duration,
+    /// Bound for the STREAM drain-wait (G1): how long the recycle waits for
+    /// in-flight streams on the slot before force-evicting them (client-
+    /// visible terminal error frame via `fail_all`) and stopping the worker.
+    /// Long streams get a grace window without slowing the batch drain.
+    pub(super) recycle_stream_drain_timeout: Duration,
+    /// Q2: negotiated-close window after the stream drain times out — the
+    /// slot's streams get a grace cancel asking the model to wrap up and
+    /// close itself (client sees a normal Done); survivors are evicted.
+    /// ZERO = evict immediately.
+    pub(super) recycle_stream_grace: Duration,
+    pub(super) sequence_registry: Arc<SequenceRegistry>,
+    pub(super) balance: BalanceConfig,
+}
+
+/// Batching/timeout knobs resolved from [`ModelConfig`] at register time —
+/// value types only, passed to `batch_collector` by value.
+pub(super) struct BatchTunables {
+    pub(super) max_batch_size: usize,
+    pub(super) base_timeout: Duration,
+    pub(super) adaptive: bool,
+    pub(super) min_timeout: Duration,
+    pub(super) queue_threshold: usize,
+    pub(super) request_timeout: Duration,
+    pub(super) max_retries: usize,
+    pub(super) queue_timeout: Duration,
+    pub(super) queue_timeout_action: crate::config::QueueTimeoutAction,
+}
+
+pub(super) async fn do_send_batch(
+    batch: &mut Vec<QueueItem>,
+    dispatch: &BatchDispatch,
+    inflight: &[Arc<AtomicUsize>],
+    request_timeout: Duration,
+    exclude: &[usize],
+    attempt: u32,
+) -> Result<usize, BatchError> {
+    let BatchDispatch {
+        zmq_clients,
+        outlier,
+        model_name,
+        version,
+        sequence_registry,
+        balance,
+        ..
+    } = dispatch;
+    let balance = *balance;
+    if batch.is_empty() {
+        // Unreachable from send_batch_with_retry (guards on is_empty), but
+        // keep the guard total: no worker served anything, attribute to 0.
+        return Ok(0);
+    }
+    // Audit 2026-08-14 (F-18 adjacent): a 0-worker model can still deliver a
+    // batch here (queue registered with no workers, or the pool drained
+    // between collect and dispatch) — an empty inflight must fail the batch,
+    // never index-panic the collector. The structured 503 single rides the
+    // numeric-status convention so HTTP renders 503 and gRPC Unavailable
+    // (upstream unavailable, retryable) instead of a dropped response
+    // channel.
+    if inflight.is_empty() {
+        return Err(BatchError {
+            worker_idx: 0,
+            code: "Error".to_string(),
+            message: "no workers available".to_string(),
+            single: Some((
+                pb::SingleResponse {
+                    status: Some(pb::Status {
+                        code: "Error".to_string(),
+                        message: "503".to_string(),
+                    }),
+                    status_code: 503,
+                    ..Default::default()
+                },
+                None,
+            )),
+        });
+    }
+    // Crash-death gate: items accepted before the last worker died must not
+    // dispatch to a dead peer (the send would hang until request_timeout).
+    // Same structured-503 convention as the 0-worker guard above.
+    if outlier.all_dead() {
+        return Err(BatchError {
+            worker_idx: 0,
+            code: "Error".to_string(),
+            message: "all workers have exited".to_string(),
+            single: Some((
+                pb::SingleResponse {
+                    status: Some(pb::Status {
+                        code: "Error".to_string(),
+                        message: "503".to_string(),
+                    }),
+                    status_code: 503,
+                    ..Default::default()
+                },
+                None,
+            )),
+        });
+    }
+
+    let batch_size = batch.len();
+    // G6: a batch made entirely of synthetic warmup items must not touch the
+    // queue-level inference metrics — cold-start dummy inferences are exactly
+    // the slow outliers these series exist to expose on real traffic. The
+    // collector never mixes warmup with live traffic (F5), so batches are
+    // homogeneous and this check is exact.
+    let all_warmup = batch.iter().all(|i| i.is_warmup);
+    // The direct-mode pin (x-lite-worker-id) outranks every other choice. The
+    // pin was validated at submit (missing/ejected -> 400); only a post-submit
+    // race remains (worker ejected, or excluded by a retry). Warn and fall back
+    // to normal selection: availability outranks the hint.
+    let pin = batch_direct_pin(batch.as_slice());
+    let worker_idx = match pin {
+        Some(w)
+            if w < inflight.len()
+                && !outlier.is_ejected(w)
+                && !outlier.is_dead(w)
+                && !outlier.is_recycling(w)
+                && !exclude.contains(&w) =>
+        {
+            w
+        }
+        Some(w) => {
+            warn!(
+                worker_idx = w,
+                "direct pin became invalid after submit (ejected/excluded) — falling back to normal worker selection"
+            );
+            // P8-1: bias worker selection toward the affinity worker when the batch
+            // carries sequence_ids, falling back to least-loaded (no sequence_id ⇒
+            // `batch_affinity` returns None ⇒ `pick_worker` behaves exactly as before).
+            let affinity = batch_affinity(batch.as_slice(), sequence_registry, model_name, version);
+            pick_worker(inflight, outlier, exclude, affinity, balance)
+        }
+        None => {
+            // P8-1: bias worker selection toward the affinity worker when the batch
+            // carries sequence_ids, falling back to least-loaded (no sequence_id ⇒
+            // `batch_affinity` returns None ⇒ `pick_worker` behaves exactly as before).
+            let affinity = batch_affinity(batch.as_slice(), sequence_registry, model_name, version);
+            pick_worker(inflight, outlier, exclude, affinity, balance)
+        }
+    };
+    debug!(
+        model = %model_name,
+        version = %version,
+        batch_size = batch_size,
+        worker_idx = worker_idx,
+        "sending batch"
+    );
+    for item in batch.iter() {
+        record_dispatch_fields(item, worker_idx, attempt);
+    }
+    inflight[worker_idx].fetch_add(1, Ordering::Relaxed);
+    update_worker_saturation(model_name, version, inflight);
+    let zmq_client = &zmq_clients[worker_idx];
+    if !all_warmup {
+        prometheus::observe_batch_size(model_name, version, batch_size);
+        // P6 GetModelStats: count logical inferences per worker (batch size here;
+        // per-attempt like observe_inference_duration above, so retries count too).
+        prometheus::record_worker_inference(model_name, version, worker_idx, batch_size);
+    }
+    // P8-1: record sequence_id → chosen worker for every sequenced item so the
+    // next same-sequence request biases here (last-writer-wins; a retry to a
+    // different worker updates the mapping to the actual handler).
+    for item in batch.iter() {
+        if let Some(seq) = crate::sequence::normalize_sequence_id(
+            item.meta.as_ref().and_then(|m| m.sequence_id.as_deref()),
+        ) {
+            sequence_registry.record(seq, model_name, version, worker_idx);
+        }
+    }
+
+    // Build protobuf request (Single if batch.len() == 1, else Batch)
+    let request = if batch.len() == 1 {
+        let item = &batch[0];
+        pb::Request {
+            uid: item.uid.clone(),
+            meta: item.meta.as_deref().cloned(),
+            payload: Some(pb::request::Payload::Single(pb::SingleRequest {
+                data: item.data.clone(),
+            })),
+        }
+    } else {
+        let items: Vec<pb::BatchItem> = batch
+            .iter()
+            .map(|item| pb::BatchItem {
+                uid: item.uid.clone(),
+                data: item.data.clone(),
+            })
+            .collect();
+        pb::Request {
+            uid: format!("batch-{}", uuid::Uuid::new_v4()),
+            meta: batch.first().and_then(|i| i.meta.as_deref().cloned()),
+            payload: Some(pb::request::Payload::Batch(pb::BatchRequest { items })),
+        }
+    };
+
+    let send_start = Instant::now();
+    // Single timeout layer: the configured request_timeout is passed down to
+    // the ZMQ wait itself, so it is the real effective bound (previously the
+    // outer wrapper raced a hardcoded inner timeout and the shorter one won).
+    let result = if request_timeout > Duration::ZERO {
+        zmq_client.send_with_timeout(request, request_timeout).await
+    } else {
+        zmq_client.send(request).await
+    };
+    if !all_warmup {
+        prometheus::observe_inference_duration(
+            model_name,
+            version,
+            send_start.elapsed().as_secs_f64(),
+        );
+    }
+
+    match result {
+        Ok(resp) => {
+            // Worker metrics are recorded once per logical request by the HTTP
+            // handler (handlers.rs infer_handler / stream Done frames) — do NOT
+            // record here, or every metric would be double-counted.
+            match resp.payload {
+                Some(pb::response::Payload::Batch(batch_resp)) => {
+                    let resp_map: std::collections::HashMap<String, pb::BatchItemResponse> =
+                        batch_resp
+                            .items
+                            .into_iter()
+                            .map(|item| (item.uid.clone(), item))
+                            .collect();
+
+                    let mut all_ok = true;
+                    for queue_item in batch.drain(..) {
+                        let resp_item = resp_map.get(&queue_item.uid);
+                        let item_failed = resp_item.is_none()
+                            || crate::worker::protocol::status_is_error(
+                                resp_item.and_then(|item| item.status.as_ref()),
+                            );
+                        if item_failed {
+                            all_ok = false;
+                        }
+                        let single_resp = batch_item_to_single_response(
+                            queue_item.uid,
+                            resp_item,
+                            resp.metrics.clone(),
+                        );
+                        let _ = queue_item.response_tx.send(single_resp);
+                    }
+
+                    inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+                    update_worker_saturation(model_name, version, inflight);
+                    if all_ok {
+                        outlier.record_success(worker_idx);
+                        debug!(model = %model_name, version = %version, worker_idx = worker_idx, "batch ok");
+                        Ok(worker_idx)
+                    } else {
+                        if outlier.record_error(worker_idx) {
+                            prometheus::inc_worker_ejection(model_name, version);
+                        }
+                        // Per-item responses (real errors included) were
+                        // already delivered above — nothing left to retry.
+                        Err(BatchError {
+                            worker_idx,
+                            code: "Error".to_string(),
+                            message: "one or more batch items failed".to_string(),
+                            single: None,
+                        })
+                    }
+                }
+                Some(pb::response::Payload::Single(single_resp)) => {
+                    let is_error =
+                        crate::worker::protocol::status_is_error(single_resp.status.as_ref());
+                    if is_error && (400..500).contains(&single_resp.status_code) {
+                        // Request-level error (e.g. BadRequestError) — deterministic,
+                        // retrying on another worker can't help. Forward the
+                        // worker's response verbatim (status_code/headers intact).
+                        // Deliberately NOT scored against the worker: the client
+                        // input alone caused this, and counting it would let a
+                        // replayed malformed request eject healthy workers.
+                        if let Some(queue_item) = batch.pop() {
+                            let _ = queue_item.response_tx.send(pb::Response {
+                                uid: queue_item.uid,
+                                payload: Some(pb::response::Payload::Single(single_resp)),
+                                metrics: resp.metrics,
+                            });
+                        }
+                        inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+                        update_worker_saturation(model_name, version, inflight);
+                        Err(BatchError {
+                            worker_idx,
+                            code: "Error".to_string(),
+                            message: "request-level error".to_string(),
+                            single: None,
+                        })
+                    } else if is_error {
+                        // Worker-level failure: keep the item for retry on
+                        // another worker, carrying the worker's real response
+                        // for verbatim delivery if retries are exhausted.
+                        let st = single_resp.status.clone().unwrap_or_default();
+                        inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+                        update_worker_saturation(model_name, version, inflight);
+                        if outlier.record_error(worker_idx) {
+                            prometheus::inc_worker_ejection(model_name, version);
+                        }
+                        Err(BatchError {
+                            worker_idx,
+                            code: st.code,
+                            message: st.message,
+                            single: Some((single_resp, resp.metrics)),
+                        })
+                    } else {
+                        if let Some(queue_item) = batch.pop() {
+                            let _ = queue_item.response_tx.send(pb::Response {
+                                uid: queue_item.uid,
+                                payload: Some(pb::response::Payload::Single(single_resp)),
+                                metrics: resp.metrics,
+                            });
+                        }
+                        inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+                        update_worker_saturation(model_name, version, inflight);
+                        outlier.record_success(worker_idx);
+                        debug!(model = %model_name, version = %version, worker_idx = worker_idx, "batch ok");
+                        Ok(worker_idx)
+                    }
+                }
+                _ => {
+                    warn!(
+                        "Unexpected response type from worker for {} {}",
+                        model_name, version
+                    );
+                    inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+                    update_worker_saturation(model_name, version, inflight);
+                    if outlier.record_error(worker_idx) {
+                        prometheus::inc_worker_ejection(model_name, version);
+                    }
+                    Err(BatchError {
+                        worker_idx,
+                        code: "Error".to_string(),
+                        message: "unexpected response type".to_string(),
+                        single: None,
+                    })
+                }
+            }
+        }
+        Err(e) => {
+            error!("Batch request failed for {} {}: {}", model_name, version, e);
+            let (code, message) = if matches!(e, AppError::InferenceTimeout(_)) {
+                ("Timeout".to_string(), "request timeout".to_string())
+            } else {
+                ("Error".to_string(), e.to_string())
+            };
+            inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+            update_worker_saturation(model_name, version, inflight);
+            if outlier.record_error(worker_idx) {
+                prometheus::inc_worker_ejection(model_name, version);
+            }
+            Err(BatchError {
+                worker_idx,
+                code,
+                message,
+                single: None,
+            })
+        }
+    }
+}
+
+/// Send a batch with retry on failure. Retries on a different worker (if available).
+pub(super) async fn send_batch_with_retry(
+    mut batch: Vec<QueueItem>,
+    dispatch: &Arc<BatchDispatch>,
+    inflight: &[Arc<AtomicUsize>],
+    request_timeout: Duration,
+    max_retries: usize,
+) {
+    let BatchDispatch {
+        zmq_clients,
+        model_name,
+        version,
+        ..
+    } = &**dispatch;
+    // Prune anything abandoned between the collector's check and dispatch:
+    // a cancelled token or a closed response channel means no one can receive
+    // the result, so spending a worker slot on it is pure waste.
+    batch.retain(|item| !item.is_abandoned());
+    if batch.is_empty() {
+        return;
+    }
+
+    // G6/F2/F3 (warmup-gaps audit): an all-warmup batch is synthetic load —
+    // it must not touch real-traffic series (queue wait, retries) nor
+    // consume the per-slot max_requests recycle budget (worker-scope warmup
+    // multiplies the unit count by the worker count; counting it could cross
+    // the threshold during load and recycle a slot immediately after every
+    // load — a recycle loop, since the respawn re-warms against a fresh
+    // budget). The collector never mixes warmup with live items (F5), so a
+    // batch is homogeneous and this check is exact.
+    let all_warmup = batch.iter().all(|i| i.is_warmup);
+
+    // Decrement queue depth once per item at dispatch start — retries must
+    // not decrement again (the guard is taken, so a later drop is a no-op).
+    for item in &mut batch {
+        item.queue_depth_guard.take();
+    }
+    // P2-1 扩缩指标：提交 → 首次派发（含攒批等待）采样一次；重试不重复采样。
+    if !all_warmup {
+        for item in &batch {
+            prometheus::observe_queue_wait(
+                model_name,
+                version,
+                item.enqueued_at.elapsed().as_secs_f64(),
+            );
+        }
+    }
+
+    let batch_size = batch.len();
+
+    // Fast path: single worker, or retries disabled (max_retries == 0)
+    if zmq_clients.len() <= 1 || max_retries == 0 {
+        let result = do_send_batch(&mut batch, dispatch, inflight, request_timeout, &[], 0).await;
+        match result {
+            Ok(worker_idx) => {
+                if !all_warmup {
+                    check_worker_budget(dispatch, inflight, worker_idx, batch_size);
+                }
+            }
+            Err(e) => fail_batch_items(&mut batch, &e),
+        }
+        return;
+    }
+
+    let mut excluded: Vec<usize> = Vec::new();
+    let mut last_err: Option<BatchError> = None;
+    for attempt in 0..max_retries {
+        if attempt > 0 {
+            // No caller is waiting any more: retrying only burns a worker on
+            // a response nobody can receive.
+            if batch.iter().all(QueueItem::is_abandoned) {
+                return;
+            }
+            if !all_warmup {
+                prometheus::inc_retry(model_name, version);
+            }
+            // Exponential backoff with jitter, capped so a retry cannot stall
+            // a healthy queue behind a flapping worker.
+            let backoff_ms = 50u64.saturating_mul(1u64 << (attempt as u32 - 1).min(4));
+            let jitter = rand::random::<u64>() % (backoff_ms / 2 + 1);
+            tokio::time::sleep(Duration::from_millis(backoff_ms + jitter)).await;
+        }
+        match do_send_batch(
+            &mut batch,
+            dispatch,
+            inflight,
+            request_timeout,
+            &excluded,
+            attempt as u32,
+        )
+        .await
+        {
+            Ok(worker_idx) => {
+                if !all_warmup {
+                    check_worker_budget(dispatch, inflight, worker_idx, batch_size);
+                }
+                return;
+            }
+            Err(e) => {
+                if batch.is_empty() {
+                    return; // per-item responses already delivered — nothing to retry
+                }
+                warn!(
+                    model = %model_name,
+                    version = %version,
+                    attempt = attempt + 1,
+                    worker_idx = e.worker_idx,
+                    "batch failed, retrying on another worker"
+                );
+                excluded.push(e.worker_idx);
+                last_err = Some(e);
+            }
+        }
+    }
+    // All retries exhausted — report the last failure to remaining items.
+    if let Some(e) = last_err {
+        fail_batch_items(&mut batch, &e);
+    }
+}
+
+/// Background task that collects requests into batches and dispatches them.
+pub(super) async fn batch_collector(
+    rx: PriorityReceiver,
+    tunables: BatchTunables,
+    dispatch: Arc<BatchDispatch>,
+    worker_inflight: Vec<Arc<AtomicUsize>>,
+) {
+    let BatchTunables {
+        max_batch_size,
+        base_timeout,
+        adaptive,
+        min_timeout,
+        queue_threshold,
+        request_timeout,
+        max_retries,
+        queue_timeout,
+        queue_timeout_action,
+    } = tunables;
+
+    if max_batch_size <= 1 {
+        // Fast path: no batching, send immediately and concurrently
+        while let Some(mut item) = rx.recv().await {
+            item.queue_depth_guard = Some(QueueDepthGuard::new(
+                &dispatch.model_name,
+                &dispatch.version,
+            ));
+            let Some(item) = check_queue_timeout(item, queue_timeout, queue_timeout_action) else {
+                continue;
+            };
+            let Some(item) = drop_if_waiter_gone(item) else {
+                continue;
+            };
+            let batch = vec![item];
+            let dispatch = dispatch.clone();
+            let worker_inflight = worker_inflight.clone();
+            crate::task_scope::spawn_observed("queue-dispatch", async move {
+                send_batch_with_retry(
+                    batch,
+                    &dispatch,
+                    &worker_inflight,
+                    request_timeout,
+                    max_retries,
+                )
+                .await;
+            });
+        }
+        return;
+    }
+
+    let mut batch: Vec<QueueItem> = Vec::with_capacity(max_batch_size);
+    let mut deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            Some(mut item) = rx.recv() => {
+                item.queue_depth_guard =
+                    Some(QueueDepthGuard::new(&dispatch.model_name, &dispatch.version));
+                let Some(item) = check_queue_timeout(
+                    item,
+                    queue_timeout,
+                    queue_timeout_action,
+                ) else {
+                    continue;
+                };
+                let Some(item) =
+                    drop_if_waiter_gone(item)
+                else {
+                    continue;
+                };
+                // F5 (warmup-gaps audit): never batch warmup items with live
+                // traffic. A mixed batch can carry conflicting
+                // x-lite-worker-id pins — the conflict fallback then drops
+                // BOTH pins (the re-warm lands on a random worker while
+                // reporting success), and unpinned live items get dragged
+                // onto the warmup pin. Flush the open batch on a
+                // warmup/live boundary instead; warmup items still batch
+                // among themselves (G5 groups are pin-unanimous), and
+                // live+live behavior is unchanged.
+                if !batch.is_empty() && batch[0].is_warmup != item.is_warmup {
+                    let current_batch = std::mem::take(&mut batch);
+                    let dispatch = dispatch.clone();
+                    let worker_inflight = worker_inflight.clone();
+                    crate::task_scope::spawn_observed("queue-dispatch", async move {
+                        send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
+                    });
+                    deadline = None;
+                }
+                batch.push(item);
+                if batch.len() >= max_batch_size {
+                    let current_batch = std::mem::take(&mut batch);
+                    let dispatch = dispatch.clone();
+                    let worker_inflight = worker_inflight.clone();
+                    crate::task_scope::spawn_observed("queue-dispatch", async move {
+                        send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
+                    });
+                    deadline = None;
+                } else if deadline.is_none() {
+                    let timeout = if adaptive {
+                        let queue_depth = rx.len();
+                        compute_adaptive_timeout(
+                            batch.len(),
+                            queue_depth,
+                            max_batch_size,
+                            base_timeout,
+                            min_timeout,
+                            queue_threshold,
+                        )
+                    } else {
+                        base_timeout
+                    };
+                    deadline = Some(tokio::time::Instant::now() + timeout);
+                }
+            }
+            _ = async {
+                if let Some(d) = deadline {
+                    tokio::time::sleep_until(d).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if deadline.is_some() => {
+                if !batch.is_empty() {
+                    debug!(model = %dispatch.model_name, version = %dispatch.version, batch_size = batch.len(), "batch timeout");
+                    let current_batch = std::mem::take(&mut batch);
+                    let dispatch = dispatch.clone();
+                    let worker_inflight = worker_inflight.clone();
+                    crate::task_scope::spawn_observed("queue-dispatch", async move {
+                        send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
+                    });
+                }
+                deadline = None;
+            }
+            else => break,
+        }
+    }
+
+    // Drain remaining items
+    if !batch.is_empty() {
+        let current_batch = std::mem::take(&mut batch);
+        let dispatch = dispatch.clone();
+        let worker_inflight = worker_inflight.clone();
+        crate::task_scope::spawn_observed("queue-dispatch", async move {
+            send_batch_with_retry(
+                current_batch,
+                &dispatch,
+                &worker_inflight,
+                request_timeout,
+                max_retries,
+            )
+            .await;
+        });
+    }
+}

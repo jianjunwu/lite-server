@@ -1,3 +1,4 @@
+use super::recycle::recycle_worker;
 use super::*;
 
 /// Attribute a served batch to the slot's rolling-recycle budget; on crossing
