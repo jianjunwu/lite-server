@@ -7,6 +7,7 @@ via its bottom re-export block.
 
 import asyncio
 import logging
+import time
 import traceback
 from typing import Any
 
@@ -182,12 +183,33 @@ async def _handle_openai_typed(
     )
 
 
+def _deadline_elapsed(meta: RequestMeta) -> bool:
+    """True when the attempt's absolute deadline has already passed."""
+    return (
+        meta.deadline_unix_ns is not None
+        and time.time_ns() >= meta.deadline_unix_ns
+    )
+
+
 async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: logging.Logger):
     """Process a single request (single / batch) asynchronously."""
     uid = request.uid
     meta = _meta_from_proto(request.meta) if request.HasField("meta") else RequestMeta(
         route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
     )
+    # The server has already returned to the client at this point; running the
+    # model would only burn compute whose result nobody can receive.
+    if _deadline_elapsed(meta):
+        await socket.send(
+            _make_error_response(
+                uid,
+                "request deadline elapsed before dispatch",
+                status_code=504,
+                error_type="server_error",
+                code="deadline_exceeded",
+            ).SerializeToString()
+        )
+        return
     pipe = _get_pipeline(lit_api)
 
     try:

@@ -28,6 +28,7 @@ from lite_server.proto import (
     BatchRequest,
     FileChangedRequest,
     Request,
+    RequestMeta as ProtoRequestMeta,
     Response,
     SingleRequest,
     StreamCancel,
@@ -4010,6 +4011,49 @@ class TestSetupLogging:
 
     def test_inference_setup_logging_handles_existing_handler(self):
         self._run(lambda: inference.setup_logging(0, "info"))
+
+
+class TestUnaryDeadline:
+    """P-DEADLINE: an expired unary request must not reach the model."""
+
+    def _drive(self, deadline_ns):
+        calls = []
+
+        class API(LitAPI):
+            def predict(self, x):
+                calls.append(x)
+                return x
+
+        async def go():
+            sock = AsyncMockSocket()
+            req = Request(
+                uid="deadline-1",
+                single=SingleRequest(data=b'{"x": 1}'),
+                meta=ProtoRequestMeta(
+                    route="/predict",
+                    request_id="deadline-1",
+                    deadline_unix_ns=deadline_ns,
+                ),
+            )
+            await inference._handle_request_async(API(), req, sock, log)
+            assert len(sock._msgs) == 1
+            resp = Response()
+            resp.ParseFromString(sock._msgs[0])
+            return resp
+
+        return asyncio.run(go()), calls
+
+    def test_expired_deadline_skips_predict_and_returns_504(self):
+        resp, calls = self._drive(time.time_ns() - 1_000_000)
+        assert calls == [], "an expired request must not run the model"
+        assert resp.single.status_code == 504
+        body = json.loads(resp.single.data)
+        assert body["error"]["code"] == "deadline_exceeded"
+
+    def test_live_deadline_still_runs_predict(self):
+        resp, calls = self._drive(time.time_ns() + 60_000_000_000)
+        assert len(calls) == 1, "a live deadline must dispatch normally"
+        assert resp.single.status.code != "Error"
 
 
 class TestFileChangedDispatch:

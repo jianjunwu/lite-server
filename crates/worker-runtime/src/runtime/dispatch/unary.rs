@@ -22,6 +22,16 @@ impl<B: Backend> RuntimeState<B> {
             );
         }
 
+        // The server has already returned to the client at the deadline;
+        // running the backend now only burns compute whose result nobody can
+        // receive.
+        if deadline_passed(&meta) {
+            return error_response(
+                uid,
+                &BackendError::deadline_exceeded("request deadline elapsed before dispatch"),
+            );
+        }
+
         if let Some(operation) = meta.operation.clone() {
             if matches!(operation.as_str(), "chat" | "completions" | "embeddings") {
                 return self
@@ -176,5 +186,95 @@ impl<B: Backend> RuntimeState<B> {
             }
             Err(error) => Outcome::Reply(error_response(uid, &error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use worker_protocol::CapabilitySet;
+    use worker_sdk::wire::WorkerResponse;
+
+    struct Probe(Arc<AtomicBool>);
+
+    impl Backend for Probe {
+        type Input = ();
+        type Output = ();
+        type BatchedInput = ();
+        type BatchedOutput = ();
+        const CAPABILITIES: CapabilitySet = CapabilitySet::none();
+
+        async fn decode_request(
+            &self,
+            _request: InboundRequest,
+            _ctx: &RequestContext,
+        ) -> Result<Self::Input, BackendError> {
+            Ok(())
+        }
+
+        async fn predict(
+            &self,
+            _input: Self::Input,
+            _ctx: &RequestContext,
+        ) -> Result<Self::Output, BackendError> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn encode_response(
+            &self,
+            _output: Self::Output,
+            _ctx: &RequestContext,
+        ) -> Result<WorkerResponse, BackendError> {
+            WorkerResponse::json(&serde_json::json!({}))
+                .map_err(|error| BackendError::internal(error.to_string()))
+        }
+    }
+
+    fn state(called: Arc<AtomicBool>) -> RuntimeState<Probe> {
+        RuntimeState {
+            backend: Arc::new(tokio::sync::RwLock::new(Probe(called))),
+            callbacks: Arc::new(Vec::new()),
+            metrics: MetricsHandle::default(),
+            config: worker_sdk::context::WorkerConfig::default(),
+            streams: std::sync::Mutex::new(HashMap::new()),
+            pending_commands: std::sync::Mutex::new(HashMap::new()),
+            cb: tokio::sync::Mutex::new(None),
+            openai: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_skips_the_backend() {
+        let called = Arc::new(AtomicBool::new(false));
+        let state = state(called.clone());
+        let meta = pb::RequestMeta {
+            request_id: "deadline-test".to_string(),
+            deadline_unix_ns: Some(1),
+            ..Default::default()
+        };
+        let response = state
+            .handle_single(
+                "deadline-test".to_string(),
+                Some(&meta),
+                pb::SingleRequest {
+                    data: Bytes::from_static(b"{}"),
+                },
+            )
+            .await;
+
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "an expired request must not run the backend"
+        );
+        let Some(pb::response::Payload::Single(single)) = response.payload else {
+            panic!("expected a single response");
+        };
+        assert_eq!(single.status_code, 504);
+        assert_eq!(
+            single.status.as_ref().map(|s| s.message.as_str()),
+            Some("504")
+        );
     }
 }

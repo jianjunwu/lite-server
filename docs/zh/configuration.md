@@ -62,8 +62,8 @@ server:
   decoupled_idle_timeout_secs: 300.0  # DecoupledInfer 流的 idle 超时（秒）——窗口内无
                                # chunk 到达 → 服务端关闭并取消 worker。0 = 关闭
                                # （流存活至模型 close / 客户端取消）
-  # 过载保护——全部默认关闭，行为不变
-  max_inflight: 0             # 全局在途推理上限。>0 → 超过此并发数的推理请求被拒（503 /
+  # 过载保护
+  max_inflight: 4096          # 全局在途推理上限。超过此并发数的推理请求被拒（503 /
                                # gRPC Unavailable + Retry-After）。health/admin 端点豁免（探活
                                # 不能挂）。0 = 无限。
   max_request_body_bytes: 67108864 # 单请求体上限（字节）。超限 → HTTP 413 / gRPC

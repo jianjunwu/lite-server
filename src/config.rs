@@ -82,6 +82,11 @@ macro_rules! config_bail {
     };
 }
 
+/// Default global cap on concurrent inference requests. High enough that
+/// normal traffic never sees it, low enough that a runaway client cannot grow
+/// in-flight work (and its memory) without bound.
+pub const DEFAULT_MAX_INFLIGHT: usize = 4096;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
@@ -380,8 +385,9 @@ pub struct ServerConfig {
     /// P-FLOW (§4.0.9): global in-flight admission cap for *inference*
     /// requests. When > 0, inference requests beyond this concurrent count are
     /// rejected with 503 / gRPC Unavailable (+ Retry-After). Health/admin
-    /// endpoints are exempt (probes must stay reachable under load). 0 =
-    /// unlimited (default; behavior unchanged).
+    /// endpoints are exempt (probes must stay reachable under load). Defaults
+    /// to [`DEFAULT_MAX_INFLIGHT`] so concurrency is bounded out of the box;
+    /// 0 = unlimited.
     pub max_inflight: usize,
     /// D7 (resource-leak-plan): hard cap on open HTTP connections (TCP + TLS;
     /// UDS is loopback-only and exempt). max_inflight bounds REQUESTS; this
@@ -447,7 +453,7 @@ impl Default for ServerConfig {
             balance_abs_threshold: 2,
             balance_rel_threshold: 1.5,
             decoupled_idle_timeout_secs: 300.0,
-            max_inflight: 0,
+            max_inflight: DEFAULT_MAX_INFLIGHT,
             max_connections: 0,
             max_concurrent_streaming_dags: 128,
             max_request_body_bytes: Some(64 * 1024 * 1024), // 64 MiB

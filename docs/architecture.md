@@ -535,7 +535,7 @@ cascade-fail under pressure (§4.0.9). P-FLOW lands these:
   `Retry-After`. **Health/admin endpoints are exempt** — probes must stay
   reachable under load. Enforced by the HTTP admission middleware (inside
   observability, classifies the path) and a guard at the top of each gRPC
-  inference handler. `0` = unlimited (default, behaviour unchanged). The guard
+  inference handler. The default is `4096`; `0` = unlimited. The guard
   spans the call for unary RPCs; for SSE/WS/gRPC streaming it is taken before
   the response is produced and held for the WHOLE stream lifetime (RN-13) —
   in-flight streams count against the cap until they end.

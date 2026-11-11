@@ -15,6 +15,14 @@ impl<B: Backend> RuntimeState<B> {
             (0..batch.items.len()).map(|_| None).collect();
         let mut valid_indices = Vec::with_capacity(batch.items.len());
         let base = request_meta(&self.config, meta);
+        // The server has already returned at the deadline; skip the whole
+        // batch rather than run backends nobody is waiting for.
+        if deadline_passed(&base) {
+            return error_response(
+                uid,
+                &BackendError::deadline_exceeded("request deadline elapsed before dispatch"),
+            );
+        }
 
         for (index, item) in batch.items.iter().enumerate() {
             let meta = RequestMeta {

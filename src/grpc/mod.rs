@@ -1617,12 +1617,15 @@ mod request_metrics_tests {
         ));
         // P-ENSEMBLE-GRPC: GrpcService now carries an AppState for ensemble
         // dispatch. These unit tests exercise LitAPI models, so the AppState is
-        // never used for ensemble — a minimal default-built one suffices.
+        // never used for ensemble — a minimal one suffices. Admission stays
+        // unlimited here so this helper does not constrain the tests.
+        let mut config = crate::config::Config::default();
+        config.server.max_inflight = 0;
         let app_state = Arc::new(AppState::new(
             registry.clone(),
             wm.clone(),
             wm.inference_queue().clone(),
-            crate::config::Config::default(),
+            config,
             std::env::temp_dir(),
             Arc::new(CallbackRunner::new()),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2366,7 +2369,7 @@ mod request_metrics_tests {
 
     #[tokio::test]
     async fn p_flow_admission_unlimited_when_cap_zero() {
-        // Default max_inflight=0 → unlimited: build_service uses Config::default().
+        // build_service_full pins max_inflight=0 → unlimited for unit tests.
         let model = "met_admit0";
         let endpoint = metric_test_endpoint(model);
         let _worker = spawn_ok_worker(endpoint.clone());

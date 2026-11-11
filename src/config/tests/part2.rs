@@ -1058,6 +1058,15 @@ fn load_config_parse_error_carries_path_and_source() {
 }
 
 #[test]
+fn default_inflight_cap_is_bounded() {
+    assert_eq!(
+        Config::default().server.max_inflight,
+        DEFAULT_MAX_INFLIGHT,
+        "in-flight concurrency must be bounded out of the box"
+    );
+}
+
+#[test]
 fn validation_error_names_the_offending_field() {
     let cfg = Config {
         server: ServerConfig {

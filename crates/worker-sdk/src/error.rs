@@ -61,6 +61,17 @@ impl BackendError {
         Self::new(ErrorKind::Internal, Some(500), None, message)
     }
 
+    /// The request deadline elapsed before the backend could run; maps to
+    /// `504` / `DEADLINE_EXCEEDED`. Not retryable: the caller's budget is gone.
+    pub fn deadline_exceeded(message: impl Into<String>) -> Self {
+        Self::new(
+            ErrorKind::Unavailable,
+            Some(504),
+            Some("deadline_exceeded".to_string()),
+            message,
+        )
+    }
+
     /// The backend does not implement the advertised surface; maps to `501` /
     /// `UNIMPLEMENTED`.
     pub fn unsupported(capability: &str) -> Self {
@@ -165,6 +176,14 @@ mod tests {
     #[test]
     fn unavailable_is_retryable() {
         assert!(BackendError::unavailable("worker restarting").retryable());
+    }
+
+    #[test]
+    fn deadline_exceeded_is_504_and_not_retryable() {
+        let err = BackendError::deadline_exceeded("deadline elapsed");
+        assert_eq!(err.status_code(), Some(504));
+        assert_eq!(err.code(), Some("deadline_exceeded"));
+        assert!(!err.retryable(), "a spent deadline must not be retried");
     }
 
     #[test]

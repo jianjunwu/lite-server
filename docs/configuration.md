@@ -71,8 +71,8 @@ server:
   decoupled_idle_timeout_secs: 300.0  # Idle timeout (s) for a DecoupledInfer stream — no
                                # chunk within this window → server closes + cancels the worker.
                                # 0 = disabled (stream lives until model close / client cancel)
-  # Overload protection — all default-off, behaviour unchanged
-  max_inflight: 0             # Global in-flight inference cap. >0 → inference beyond this concurrent
+  # Overload protection
+  max_inflight: 4096          # Global in-flight inference cap. Inference beyond this concurrent
                                # count is rejected 503 / gRPC Unavailable + Retry-After. Health/admin
                                # endpoints are exempt (probes stay reachable). 0 = unlimited.
   max_request_body_bytes: 67108864 # Per-request body cap (bytes). Oversized → HTTP 413 / gRPC

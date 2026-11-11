@@ -6851,11 +6851,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_client_priority_header_cannot_preempt_default_traffic() {
-        // x-lite-priority is parsed straight from the request header with no
-        // clamp (item_priority) — a client sending i32::MAX claims the top
-        // scheduling slot ahead of every default-priority (0) request, a
-        // deterministic starvation primitive. The documented ordering is
-        // Triton-style; the defect is the unbounded, client-controlled range.
+        // Priority is client-controlled but clamped to <= 0 (item_priority):
+        // a request may de-prioritize itself, never preempt default traffic.
+        // The ordering is Triton-style within the negative range.
         let (tx, rx) = priority_channel(8);
         let low = hint_item("default", meta_with_headers(&[]));
         let high = hint_item(
