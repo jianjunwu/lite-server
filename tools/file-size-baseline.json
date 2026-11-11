@@ -20,20 +20,10 @@
       "lines": 5304,
       "owner": "H14"
     },
-    "crates/engine/src/metrics/aggregator.rs": {
-      "expires": "0.10.0",
-      "lines": 1259,
-      "owner": "E7"
-    },
     "crates/engine/src/metrics/prometheus.rs": {
       "expires": "0.10.0",
       "lines": 3381,
       "owner": "E7"
-    },
-    "crates/engine/src/registry/mod.rs": {
-      "expires": "0.10.0",
-      "lines": 1386,
-      "owner": "H9"
     },
     "crates/engine/src/worker/lifecycle.rs": {
       "expires": "0.10.0",
@@ -94,16 +84,6 @@
       "expires": "0.10.0",
       "lines": 1031,
       "owner": "E6"
-    },
-    "crates/transport-http/src/http/handlers/upload_sessions.rs": {
-      "expires": "0.10.0",
-      "lines": 1593,
-      "owner": "H15"
-    },
-    "src/server/watcher.rs": {
-      "expires": "0.10.0",
-      "lines": 1300,
-      "owner": "H9"
     },
     "tests/audit_ensemble_stream.rs": {
       "expires": "0.10.0",
