@@ -315,14 +315,6 @@
     ],
     [
       "tls",
-      "config"
-    ],
-    [
-      "tls",
-      "error"
-    ],
-    [
-      "tls",
       "metrics"
     ],
     [

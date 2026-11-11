@@ -3889,13 +3889,21 @@ dependencies = [
 name = "transport-common"
 version = "0.8.13-rc1"
 dependencies = [
+ "arc-swap",
  "client-protocol",
  "codec-kserve",
  "codec-native",
  "codec-openai",
  "dashmap",
  "engine",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "sha2",
  "tokio",
+ "tokio-rustls",
+ "tracing",
+ "x509-parser",
 ]
 
 [[package]]

@@ -170,10 +170,12 @@ for the physical layout; application code depends downward on
   upload/download, and config use cases, and the gRPC admin handlers no longer
   call `crate::http::handlers::*`. `AppState` ownership is also settled: it
   lives in `transport-common` with the shared admission, rate-limit, and
-  shutdown state, and the core re-exports the historical paths. Remaining
-  before the transport crates can split: move the TLS acceptor/principal
-  adapter out of the shared layer. H15 may slip to 0.9.x without blocking
-  0.9.0.
+  shutdown state, and the core re-exports the historical paths. The TLS split
+  has also landed: the certificate store, principal extraction, and rotation
+  driver live in `transport-common::tls`, while the axum-server accept and
+  tonic incoming adapters stay with their transports. Remaining: extract the
+  `transport-http` and `transport-grpc` crates themselves. H15 may slip to
+  0.9.x without blocking 0.9.0.
 - **H16**: file-size ratchet, described below.
 
 The H13a-d/H15/H16 slice IDs are recorded in the

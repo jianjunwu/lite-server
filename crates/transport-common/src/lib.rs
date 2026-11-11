@@ -9,5 +9,6 @@ pub mod admission;
 pub mod rate_limit;
 pub mod shutdown;
 pub mod state;
+pub mod tls;
 
 pub use state::{codec_registry, AppState};
