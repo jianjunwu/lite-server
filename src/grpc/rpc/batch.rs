@@ -239,8 +239,12 @@ impl GrpcService {
         // P-DEADLINE (§4.0.10): carried to the worker so it can stop; the batch
         // response wait below is also bounded server-side by this deadline.
         // Moved before the D30 ensemble branch — elements share the same bound.
-        let deadline =
-            crate::deadline::resolve_from_grpc(&grpc_metadata, self.server_timeout.as_secs_f32());
+        let deadline = crate::deadline::resolve_from_grpc(
+            grpc_metadata
+                .get(crate::deadline::GRPC_TIMEOUT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            self.server_timeout.as_secs_f32(),
+        );
 
         // D30 (batch 3): batch × ensemble — element-wise DAG execution reusing
         // execute_ensemble (batch = the unary shell). Elements run in parallel,

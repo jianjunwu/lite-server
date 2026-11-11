@@ -155,7 +155,9 @@ impl GrpcService {
                 // P-DEADLINE: resolve here (grpc_metadata still in scope) and
                 // pass to the ensemble cascade.
                 let ensemble_deadline = crate::deadline::resolve_from_grpc(
-                    &grpc_metadata,
+                    grpc_metadata
+                        .get(crate::deadline::GRPC_TIMEOUT_HEADER)
+                        .and_then(|v| v.to_str().ok()),
                     self.server_timeout.as_secs_f32(),
                 );
                 // D37 (batch 0): signature converged — execution-face opts.
@@ -254,8 +256,12 @@ impl GrpcService {
         }
         // P-DEADLINE (§4.0.10): resolve the per-request deadline from the
         // client's `grpc-timeout` metadata, falling back to `server.timeout`.
-        let deadline =
-            crate::deadline::resolve_from_grpc(&grpc_metadata, self.server_timeout.as_secs_f32());
+        let deadline = crate::deadline::resolve_from_grpc(
+            grpc_metadata
+                .get(crate::deadline::GRPC_TIMEOUT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            self.server_timeout.as_secs_f32(),
+        );
         let meta = worker_request_meta(
             "/predict",
             &req.headers,

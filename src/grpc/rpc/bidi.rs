@@ -55,8 +55,12 @@ impl GrpcService {
         // P-DEADLINE (§4.0.10): resolved here (grpc_metadata is in scope) and
         // captured into the body below; bidi streaming two-stage bound activates
         // only when the CLIENT specified a deadline.
-        let deadline =
-            crate::deadline::resolve_from_grpc(&grpc_metadata, self.server_timeout.as_secs_f32());
+        let deadline = crate::deadline::resolve_from_grpc(
+            grpc_metadata
+                .get(crate::deadline::GRPC_TIMEOUT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            self.server_timeout.as_secs_f32(),
+        );
 
         // Wait for first message (must be BidiOpen). Bound the wait by a
         // CLIENT-specified deadline only (O7: aligned with the stream_deadline

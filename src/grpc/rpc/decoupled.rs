@@ -137,8 +137,12 @@ impl GrpcService {
         // P-DEADLINE (§4.0.10): carry to worker; the always-on decoupled idle
         // reclaim stays, with an overall deadline layered on when the CLIENT
         // specifies one.
-        let deadline =
-            crate::deadline::resolve_from_grpc(&grpc_metadata, self.server_timeout.as_secs_f32());
+        let deadline = crate::deadline::resolve_from_grpc(
+            grpc_metadata
+                .get(crate::deadline::GRPC_TIMEOUT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            self.server_timeout.as_secs_f32(),
+        );
         // B1 (cluster A): only a client-specified deadline rides the stream
         // meta — no server.timeout fallback truncation.
         let meta = worker_request_meta(

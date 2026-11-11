@@ -13,17 +13,15 @@
 //! `decoupled_idle_timeout_secs`) so a stuck stream is recovered instead of
 //! hanging unbounded.
 
+use http::HeaderMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use axum::http::HeaderMap;
-use tonic::metadata::MetadataMap;
 
 /// HTTP header carrying a client-specified relative timeout in seconds (float).
 /// Blueprint §4.0.10 names this header (P-DEADLINE 定名).
 pub const HTTP_TIMEOUT_HEADER: &str = "x-lite-timeout";
 
 /// The gRPC standard deadline metadata key.
-const GRPC_TIMEOUT_HEADER: &str = "grpc-timeout";
+pub const GRPC_TIMEOUT_HEADER: &str = "grpc-timeout";
 
 /// A resolved per-request deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +90,9 @@ fn fallback(server_timeout: f32) -> ResolvedDeadline {
 /// Resolve a deadline from HTTP headers. A valid client `x-lite-timeout`
 /// (relative seconds, float) wins; otherwise `server.timeout > 0` is the
 /// fallback; otherwise there is no deadline.
+///
+/// Uses the neutral `http::HeaderMap` rather than axum's re-export so the
+/// engine stays independent of the HTTP framework.
 pub fn resolve_from_http(headers: &HeaderMap, server_timeout: f32) -> ResolvedDeadline {
     if let Some(secs) = headers
         .get(HTTP_TIMEOUT_HEADER)
@@ -135,14 +136,11 @@ fn parse_grpc_timeout(value: &str) -> Option<f64> {
     }
 }
 
-/// Resolve a deadline from gRPC metadata. A valid client `grpc-timeout` wins;
-/// otherwise `server.timeout > 0` is the fallback; otherwise no deadline.
-pub fn resolve_from_grpc(metadata: &MetadataMap, server_timeout: f32) -> ResolvedDeadline {
-    if let Some(secs) = metadata
-        .get(GRPC_TIMEOUT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_grpc_timeout)
-    {
+/// Resolve a deadline from the raw value of [`GRPC_TIMEOUT_HEADER`]. A valid
+/// client value wins; otherwise `server.timeout > 0` is the fallback;
+/// otherwise no deadline.
+pub fn resolve_from_grpc(timeout: Option<&str>, server_timeout: f32) -> ResolvedDeadline {
+    if let Some(secs) = timeout.and_then(parse_grpc_timeout) {
         return ResolvedDeadline {
             unix_ns: Some(from_relative_secs(secs)),
             client_specified: true,
@@ -194,25 +192,13 @@ pub fn idle_budget(idle_secs: f32) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderMap;
 
     fn hmap(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut m = HeaderMap::new();
         for (k, v) in pairs {
             m.insert(
-                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                axum::http::HeaderValue::from_str(v).unwrap(),
-            );
-        }
-        m
-    }
-
-    fn grpc(pairs: &[(&str, &str)]) -> MetadataMap {
-        let mut m = MetadataMap::new();
-        for (k, v) in pairs {
-            m.insert(
-                tonic::metadata::MetadataKey::from_bytes(k.as_bytes()).unwrap(),
-                tonic::metadata::MetadataValue::try_from(*v).unwrap(),
+                http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                http::HeaderValue::from_str(v).unwrap(),
             );
         }
         m
@@ -266,36 +252,28 @@ mod tests {
     #[test]
     fn grpc_timeout_units_parse() {
         // 300 milliseconds
-        let d = resolve_from_grpc(&grpc(&[("grpc-timeout", "300m")]), 30.0);
+        let d = resolve_from_grpc(Some("300m"), 30.0);
         assert!(d.client_specified);
         let rem = d.unix_ns.unwrap() - now_unix_ns();
         assert!(rem > 250_000_000 && rem < 350_000_000, "300ms, got {rem}");
         // 2 seconds
-        let d = resolve_from_grpc(&grpc(&[("grpc-timeout", "2S")]), 30.0);
+        let d = resolve_from_grpc(Some("2S"), 30.0);
         let rem = d.unix_ns.unwrap() - now_unix_ns();
         assert!(rem > 1_900_000_000 && rem < 2_100_000_000, "2S, got {rem}");
         // microseconds / nanoseconds / minutes / hours parse without panic
-        assert!(resolve_from_grpc(&grpc(&[("grpc-timeout", "500u")]), 30.0)
-            .unix_ns
-            .is_some());
-        assert!(resolve_from_grpc(&grpc(&[("grpc-timeout", "1000n")]), 30.0)
-            .unix_ns
-            .is_some());
-        assert!(resolve_from_grpc(&grpc(&[("grpc-timeout", "1M")]), 30.0)
-            .unix_ns
-            .is_some());
-        assert!(resolve_from_grpc(&grpc(&[("grpc-timeout", "1H")]), 30.0)
-            .unix_ns
-            .is_some());
+        assert!(resolve_from_grpc(Some("500u"), 30.0).unix_ns.is_some());
+        assert!(resolve_from_grpc(Some("1000n"), 30.0).unix_ns.is_some());
+        assert!(resolve_from_grpc(Some("1M"), 30.0).unix_ns.is_some());
+        assert!(resolve_from_grpc(Some("1H"), 30.0).unix_ns.is_some());
     }
 
     #[test]
     fn grpc_invalid_timeout_falls_back() {
-        let d = resolve_from_grpc(&grpc(&[("grpc-timeout", "nope")]), 10.0);
+        let d = resolve_from_grpc(Some("nope"), 10.0);
         assert!(!d.client_specified);
         assert!(d.unix_ns.is_some());
         // missing value
-        let d2 = resolve_from_grpc(&grpc(&[("grpc-timeout", "S")]), 10.0);
+        let d2 = resolve_from_grpc(Some("S"), 10.0);
         assert!(!d2.client_specified);
     }
 
@@ -362,7 +340,7 @@ mod tests {
             "huge timeout must not resolve to already-expired"
         );
         // grpc-timeout with a huge hour count hits the same arithmetic.
-        let d = resolve_from_grpc(&grpc(&[("grpc-timeout", "10000000000H")]), 30.0);
+        let d = resolve_from_grpc(Some("10000000000H"), 30.0);
         assert!(d.client_specified);
         let rem = remaining(d.unix_ns).expect("deadline present");
         assert!(
