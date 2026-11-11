@@ -8,6 +8,7 @@
 pub mod codec_contract;
 pub mod fixture;
 pub mod scripted;
+pub mod test_tracing;
 pub mod worker;
 
 pub use codec_contract::{run_codec_contract, ContractReport};

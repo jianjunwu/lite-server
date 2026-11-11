@@ -522,7 +522,7 @@ mod tests {
             let dispatch = tracing::Dispatch::new(
                 tracing_subscriber::registry().with(seen.clone().with_filter(filter)),
             );
-            crate::test_tracing::ensure_always_on_subscriber();
+            lite_server_testkit::test_tracing::ensure_always_on_subscriber();
             let recorder = seen.clone();
             std::thread::spawn(move || {
                 let _guard = tracing::dispatcher::set_default(&dispatch);

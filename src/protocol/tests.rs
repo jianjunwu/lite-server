@@ -350,7 +350,7 @@ fn test_canonical_error_values_preserved() {
 
 // ===== test_protocol_openai_renderer_log_levels_c7(P2.0 门禁) =====
 
-use crate::test_tracing::event_counts;
+use lite_server_testkit::test_tracing::event_counts;
 
 /// C7:4xx(含 429)log at info;5xx log at error;model error log at info。
 /// 与 error.rs 既有 LevelCounter 测试断言一致(渲染路径迁移后行为不变)。
