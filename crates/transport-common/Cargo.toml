@@ -1,0 +1,21 @@
+[package]
+name = "transport-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared composition state for the HTTP and gRPC transport adapters"
+publish = false
+
+[dependencies]
+engine = { workspace = true }
+client-protocol = { workspace = true }
+codec-native = { workspace = true }
+codec-kserve = { workspace = true }
+codec-openai = { workspace = true }
+
+dashmap = "6.1"
+tokio = { workspace = true }
+
+[lints]
+workspace = true

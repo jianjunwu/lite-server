@@ -2,54 +2,6 @@
   "version": 1,
   "edges": [
     [
-      "app",
-      "access_control"
-    ],
-    [
-      "app",
-      "admission"
-    ],
-    [
-      "app",
-      "application"
-    ],
-    [
-      "app",
-      "callback"
-    ],
-    [
-      "app",
-      "config"
-    ],
-    [
-      "app",
-      "inference_queue"
-    ],
-    [
-      "app",
-      "metrics"
-    ],
-    [
-      "app",
-      "protocol"
-    ],
-    [
-      "app",
-      "rate_limit"
-    ],
-    [
-      "app",
-      "registry"
-    ],
-    [
-      "app",
-      "server"
-    ],
-    [
-      "app",
-      "worker"
-    ],
-    [
       "grpc",
       "access_control"
     ],

@@ -168,8 +168,10 @@ for the physical layout; application code depends downward on
   the AdminUseCase extraction. The AdminUseCase seam has landed:
   `engine::application::admin::AdminUseCase` owns repository lifecycle,
   upload/download, and config use cases, and the gRPC admin handlers no longer
-  call `crate::http::handlers::*`. Remaining before the transport crates can
-  split: settle `AppState` ownership and move the TLS acceptor/principal
+  call `crate::http::handlers::*`. `AppState` ownership is also settled: it
+  lives in `transport-common` with the shared admission, rate-limit, and
+  shutdown state, and the core re-exports the historical paths. Remaining
+  before the transport crates can split: move the TLS acceptor/principal
   adapter out of the shared layer. H15 may slip to 0.9.x without blocking
   0.9.0.
 - **H16**: file-size ratchet, described below.

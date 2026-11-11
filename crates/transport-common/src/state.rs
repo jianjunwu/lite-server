@@ -1,23 +1,24 @@
 use crate::admission::AdmissionCounter;
-use crate::application::ir::CodecRegistry;
-use crate::application::InferenceDeps;
-use crate::callback::CallbackRunner;
-use crate::config::Config;
-use crate::inference_queue::InferenceQueue;
-use crate::metrics::aggregator::{AlertEngine, AlertThresholds};
 use crate::rate_limit::RateLimiter;
-use crate::registry::ModelRegistry;
-use crate::server::ShutdownState;
-use crate::worker::WorkerManager;
+use crate::shutdown::ShutdownState;
+use client_protocol::CodecRegistry;
+use engine::application::InferenceDeps;
+use engine::callback::CallbackRunner;
+use engine::config::Config;
+use engine::inference_queue::InferenceQueue;
+use engine::metrics::aggregator::{AlertEngine, AlertThresholds};
+use engine::registry::ModelRegistry;
+use engine::worker::WorkerManager;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 /// Shared composition state handed to the HTTP and gRPC adapters.
 ///
-/// Lives in the composition root (`app`), not in `http`: domain and
-/// application modules must not reach through a transport module to get their
-/// dependencies. `http::state` keeps a compatibility re-export.
+/// Lives in `transport-common` so both transport crates depend on one shared
+/// state base instead of either transport owning it. Domain and application
+/// modules still do not reach through a transport module for dependencies;
+/// the public `lite_server::app::state` path keeps a compatibility re-export.
 #[derive(Clone)]
 pub struct AppState {
     pub registry: Arc<ModelRegistry>,
@@ -30,7 +31,7 @@ pub struct AppState {
     /// M5: CLI overrides captured at startup. Drives `/v2/server/config`
     /// source labels ("cli"); empty when constructed by tests or the embedded
     /// (non-CLI) entry point. Injected post-`new` like `shutdown_state`.
-    pub cli_overrides: crate::config::CliOverrides,
+    pub cli_overrides: engine::config::CliOverrides,
     pub repo_path: PathBuf,
     pub alert_engine: Arc<AlertEngine>,
     pub shutdown_state: Arc<ShutdownState>,
@@ -48,19 +49,19 @@ pub struct AppState {
     /// D27 审计的 key 指纹来源。默认全 Unconfigured（admin fail-closed），
     /// 启动路径以解析后的实例覆盖（http/mod.rs）——直构 AppState 的单测
     /// 无需注入也能用（指纹字段为 None）。
-    pub access_control: Arc<crate::access_control::AccessControl>,
+    pub access_control: Arc<engine::access_control::AccessControl>,
     /// openai-compact(/v1) 专属鉴权门。默认 None（不启用，/v1 现状公开）；
     /// 启动路径经 OpenaiAuthGate::build 解析后覆盖（http/mod.rs）——单测
     /// 直构 AppState 后自行注入。只被 openai_compact::mount 的 route_layer
     /// 消费，其他路由不读。
-    pub openai_auth: Option<Arc<crate::access_control::OpenaiAuthGate>>,
+    pub openai_auth: Option<Arc<engine::access_control::OpenaiAuthGate>>,
     /// The single client-protocol registry. Codecs are registered here by the
     /// composition root; handlers resolve detection, decoding, encoding, and
     /// stream framing through it instead of naming a codec directly.
     pub protocols: Arc<CodecRegistry>,
     /// Direct worker-stream use case. Transport adapters open streams through
     /// this seam instead of reaching for the worker manager.
-    pub stream_use_case: crate::application::stream_use_case::StreamUseCase,
+    pub stream_use_case: engine::application::stream_use_case::StreamUseCase,
 }
 
 impl AppState {
@@ -84,7 +85,7 @@ impl AppState {
         // the configured path verbatim (a relative `./model_repo` by default)
         // made the two spellings differ, so the suppression never fired. See
         // `config::resolve_repo_path`.
-        let repo_path = crate::config::resolve_repo_path(repo_path);
+        let repo_path = engine::config::resolve_repo_path(repo_path);
         let admission = AdmissionCounter::new(config.server.max_inflight);
         // Round2 B5: thresholds from config.alerts (defaults = legacy hardcoded).
         let alert_thresholds = AlertThresholds {
@@ -100,12 +101,12 @@ impl AppState {
             config.clone(),
             repo_path.clone(),
         ));
-        let protocols = Arc::new(crate::protocol::codec_registry());
+        let protocols = Arc::new(crate::state::codec_registry());
         // Direct worker streams go through the application use case; the
         // worker adapter owns selection, permits, and the in-flight guard.
-        let stream_use_case = crate::application::stream_use_case::StreamUseCase::new(Arc::new(
-            crate::worker::stream_port::DirectWorkerStreamPort::new(
-                crate::worker::stream_port::StreamDeps {
+        let stream_use_case = engine::application::stream_use_case::StreamUseCase::new(Arc::new(
+            engine::worker::stream_port::DirectWorkerStreamPort::new(
+                engine::worker::stream_port::StreamDeps {
                     registry: registry.clone(),
                     worker_manager: worker_manager.clone(),
                     inference_queue: inference_queue.clone(),
@@ -118,7 +119,7 @@ impl AppState {
             inference_queue,
             inference,
             config,
-            cli_overrides: crate::config::CliOverrides::default(),
+            cli_overrides: engine::config::CliOverrides::default(),
             repo_path,
             alert_engine: Arc::new(AlertEngine::new(alert_thresholds)),
             shutdown_state: Arc::new(ShutdownState::new()),
@@ -127,7 +128,7 @@ impl AppState {
             has_hot_reload,
             rate_limiter,
             admission,
-            access_control: Arc::new(crate::access_control::AccessControl::default()),
+            access_control: Arc::new(engine::access_control::AccessControl::default()),
             openai_auth: None,
             protocols,
             stream_use_case,
@@ -144,8 +145,8 @@ impl AppState {
     /// Built per call instead of stored so fields injected after
     /// construction (CLI overrides, access control) are always current.
     #[must_use]
-    pub fn admin(&self) -> crate::application::admin::AdminUseCase {
-        crate::application::admin::AdminUseCase::new(
+    pub fn admin(&self) -> engine::application::admin::AdminUseCase {
+        engine::application::admin::AdminUseCase::new(
             self.registry.clone(),
             self.worker_manager.clone(),
             self.config.clone(),
@@ -153,4 +154,17 @@ impl AppState {
             self.cli_overrides.clone(),
         )
     }
+}
+
+/// Build the app-owned client-protocol registry.
+///
+/// Registration order is detection precedence: a strong signal (KServe header
+/// or envelope) wins; the native codec is the fallback for everything else.
+#[must_use]
+pub fn codec_registry() -> CodecRegistry {
+    let mut registry = CodecRegistry::new();
+    registry.register(Box::new(codec_kserve::KSERVE_CODEC));
+    registry.register(Box::new(codec_openai::OPENAI_CODEC));
+    registry.register(Box::new(codec_native::NATIVE_CODEC));
+    registry
 }

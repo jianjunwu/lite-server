@@ -1805,6 +1805,7 @@ dependencies = [
  "tracing-appender",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "transport-common",
  "trybuild",
  "uuid",
  "worker-protocol",
@@ -3882,6 +3883,19 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-serde",
+]
+
+[[package]]
+name = "transport-common"
+version = "0.8.13-rc1"
+dependencies = [
+ "client-protocol",
+ "codec-kserve",
+ "codec-native",
+ "codec-openai",
+ "dashmap",
+ "engine",
+ "tokio",
 ]
 
 [[package]]

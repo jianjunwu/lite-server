@@ -37,17 +37,10 @@ use axum::response::{IntoResponse, Response};
 use client_protocol::{CodecRegistry, ProtocolBody, ProtocolCodec, ProtocolErrorResponse};
 use std::collections::HashMap;
 
-/// Build the app-owned client-protocol registry.
-///
-/// Registration order is detection precedence: a strong signal (KServe header
-/// or envelope) wins; the native codec is the fallback for everything else.
-pub(crate) fn codec_registry() -> CodecRegistry {
-    let mut registry = CodecRegistry::new();
-    registry.register(Box::new(kserve_codec::KSERVE_CODEC));
-    registry.register(Box::new(openai_codec::OPENAI_CODEC));
-    registry.register(Box::new(native::NATIVE_CODEC));
-    registry
-}
+/// Build the app-owned client-protocol registry (composition lives in
+/// `transport-common`; this keeps the internal compatibility path).
+#[cfg(test)]
+pub(crate) use transport_common::codec_registry;
 
 /// Protocol route-mount seam (D11): `create_routes` calls this before the
 /// fallback. Built-in codecs declare no paths today; a protocol that adds

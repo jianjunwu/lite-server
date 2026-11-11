@@ -13,6 +13,7 @@ members = [
     "crates/codec-openai",
     "crates/lite-server-worker",
     "crates/lite-server-testkit",
+    "crates/transport-common",
 ]
 # Test the worker crates alongside the core by default: the reference backend
 # binary is spawned by the core's Rust-backend e2e test, so `cargo test` must
@@ -32,6 +33,7 @@ default-members = [
     "crates/codec-openai",
     "crates/lite-server-worker",
     "crates/lite-server-testkit",
+    "crates/transport-common",
 ]
 resolver = "2"
 
@@ -56,6 +58,7 @@ worker-runtime = { path = "crates/worker-runtime", version = "0.8.13-rc1" }
 client-protocol = { path = "crates/client-protocol", version = "0.8.13-rc1" }
 liteserver-proto = { path = "crates/liteserver-proto", version = "0.8.13-rc1" }
 engine = { path = "crates/engine", version = "0.8.13-rc1" }
+transport-common = { path = "crates/transport-common", version = "0.8.13-rc1" }
 codec-native = { path = "crates/codec-native", version = "0.8.13-rc1" }
 codec-kserve = { path = "crates/codec-kserve", version = "0.8.13-rc1" }
 codec-openai = { path = "crates/codec-openai", version = "0.8.13-rc1" }
@@ -118,6 +121,7 @@ worker-protocol = { workspace = true }
 client-protocol = { workspace = true }
 liteserver-proto = { workspace = true }
 engine = { workspace = true }
+transport-common = { workspace = true }
 codec-native = { workspace = true }
 codec-kserve = { workspace = true }
 codec-openai = { workspace = true }
