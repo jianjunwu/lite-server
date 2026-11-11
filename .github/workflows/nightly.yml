@@ -1,0 +1,56 @@
+name: Nightly
+
+on:
+  schedule:
+    # Off the hour so nightly jobs do not pile onto the same runner minute as
+    # every other repository's scheduled work.
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Untrusted-input fuzzing with a persisted corpus. A crash uploads the
+  # reproducer artifact; the job then fails so the crash is visible.
+  fuzz:
+    name: fuzz codec parsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@cargo-fuzz
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzz the codec parsers
+        run: |
+          mkdir -p /tmp/fuzz-artifacts
+          cargo fuzz run codec_parsers -- \
+            -max_total_time=600 \
+            -rss_limit_mb=4096 \
+            -artifact_prefix=/tmp/fuzz-artifacts/
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: /tmp/fuzz-artifacts/
+          if-no-files-found: ignore
+
+  # Full mutation run: slower and noisier than in-diff, so it is a nightly
+  # signal rather than a per-commit gate.
+  mutants:
+    name: mutation testing (full)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - uses: taiki-e/install-action@cargo-mutants
+      - name: Run mutation testing
+        run: cargo mutants --timeout 120 --jobs 2

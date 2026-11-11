@@ -28,6 +28,11 @@ pub enum ConfigError {
         source: serde_yaml::Error,
     },
     /// A value failed a structural or range check.
+    ///
+    /// The variant is non-exhaustive so more structured context (line, value)
+    /// can be added without breaking downstream constructors; use
+    /// [`ConfigError::invalid`] / [`ConfigError::invalid_field`].
+    #[non_exhaustive]
     #[error("{message}")]
     Invalid {
         /// Dot-path of the offending field when the check knows it.

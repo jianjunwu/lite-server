@@ -162,6 +162,39 @@ jobs:
           package: lite-server
           baseline-rev: origin/${{ github.event.pull_request.base.ref }}
 
+  # Test-effectiveness signal: run mutation testing only over the PR's changed
+  # lines. In-diff keeps the PR feedback bounded; the full run lives in the
+  # nightly workflow. Mutation is a signal, not a per-commit gate.
+  mutants-in-diff:
+    name: mutation testing (in-diff)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - uses: taiki-e/install-action@cargo-mutants
+      - name: Mutate only the changed lines
+        run: |
+          git fetch origin "${{ github.event.pull_request.base.ref }}" --depth=1
+          git diff "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/pr.diff
+          cargo mutants --in-diff /tmp/pr.diff --timeout 120 --jobs 2
+
+  # Compile-only fuzz check: every target must keep building. The fuzz corpus
+  # runs on the nightly workflow; PRs only pay the build cost.
+  fuzz-build:
+    name: fuzz targets compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@cargo-fuzz
+      - name: Build the codec fuzzers
+        run: cargo fuzz build
+
   # Worker parity matrix: every reference capability has a row, every fixture
   # exists and is referenced, the exception set is closed, and the generated
   # docs table is current. Rules live in the parity contract note.
