@@ -62,17 +62,7 @@ async fn request_body_timeout_middleware(
     next.run(request).await
 }
 
-/// Newtype for the request ID stash in request extensions, written once by
-/// `observability_middleware` (outermost) and read by `context_middleware`
-/// when it builds the `RequestContext` (P-MW, D21 single-source).
-#[derive(Clone, Debug)]
-pub struct RequestId(pub String);
-
-impl std::fmt::Display for RequestId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
+pub use crate::request_context::RequestId;
 
 /// Fallback for unmatched routes. A `/v2/models/<model>/<tail>` path that no
 /// exact route matched is dispatched as a custom `@route` (phase 2); everything
@@ -488,7 +478,7 @@ fn admin_request_is_cross_site(
     match announced {
         None => false,
         Some(value) => {
-            !crate::http::cors::origin_matches_host(value, host) && !ac.origin_is_trusted(value)
+            !crate::access_control::origin_matches_host(value, host) && !ac.origin_is_trusted(value)
         }
     }
 }

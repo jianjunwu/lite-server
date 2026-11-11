@@ -1,3 +1,4 @@
+use crate::access_control::access_log_target;
 use crate::http::handlers::*;
 use crate::http::state::AppState;
 use axum::{
@@ -10,41 +11,6 @@ use axum::{
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::info;
-
-/// Resolve the (model, version) an inference-path request targets, or None
-/// for non-model paths and model-scoped admin leaves (ready/health/routing/
-/// activate/compare/reload/versions CRUD). Custom @route tails resolve to the
-/// active version — the fallback handler does the real matching.
-pub(crate) fn access_log_target(path: &str) -> Option<(&str, Option<&str>)> {
-    let rest = path.strip_prefix("/v2/models/")?;
-    let mut segs = rest.split('/');
-    let model = segs.next()?;
-    if model.is_empty() {
-        return None;
-    }
-    let segs: Vec<&str> = segs.collect();
-    match segs.as_slice() {
-        [] => None,
-        ["infer" | "events" | "stream" | "bidi" | "decoupled" | "decoupled-stream" | "generate"
-        | "generate_stream"] => Some((model, None)),
-        ["versions", v, "infer" | "events" | "stream" | "bidi" | "decoupled" | "decoupled-stream" | "generate"
-        | "generate_stream"]
-            if !v.is_empty() =>
-        {
-            Some((model, Some(v)))
-        }
-        ["versions", ..] => None,
-        // B1 audit fix: bare `reload` is a registered state-changing ADMIN route
-        // (POST /v2/models/:m/reload → reload_model_handler, no enforce_auth).
-        // It MUST be in this exclusion list, else it falls to the custom-@route
-        // `_` arm → Some → classify_http_path returns Inference → unconfigured
-        // inference is public → remote unauthenticated reload (DoS). The
-        // versioned form is already Admin via the `["versions", ..]` arm.
-        ["ready" | "health" | "routing" | "activate" | "compare" | "reload"] => None,
-        // Anything else under /v2/models/{m}/ is a custom @route tail.
-        _ => Some((model, None)),
-    }
-}
 
 /// Per-model access log (policies.request_log): logs method, path, status and
 /// elapsed time for inference-path requests — including rejections, mirroring
@@ -318,7 +284,7 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::access_log_target;
+    use crate::access_control::access_log_target;
 
     #[test]
     fn test_access_log_target_inference_endpoints() {

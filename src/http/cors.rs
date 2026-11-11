@@ -14,9 +14,11 @@
 //! **layer 顺序（D21）**：observability(外) → … → CORS → access_control → … →
 //! handler。CORS 在 access_control 外，故预检（OPTIONS）不触发鉴权。
 
-use crate::access_control::{classify_http_path, EndpointClass};
+use crate::access_control::{
+    access_log_target, classify_http_path, default_port, normalize_origin, split_host_port,
+    EndpointClass, NormalizedOrigin,
+};
 use crate::config::CorsPolicy;
-use crate::http::routes::access_log_target;
 use crate::http::state::AppState;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -24,117 +26,6 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use std::sync::Arc;
-
-/// 解析后的规范化 Origin（scheme/host 小写、去默认端口）。用于精确匹配。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NormalizedOrigin {
-    scheme: String,
-    host: String,
-    port: Option<u16>,
-}
-
-impl NormalizedOrigin {
-    fn canonical(&self) -> String {
-        match self.port {
-            Some(p) => format!("{}://{}:{}", self.scheme, self.host, p),
-            None => format!("{}://{}", self.scheme, self.host),
-        }
-    }
-}
-
-/// 规范化一个 Origin 串：`https://Example.com:443/` → `https://example.com`。
-/// 大小写不敏感 scheme/host、去默认端口（http:80 / https:443）、去尾斜杠与
-/// path/query。非法（无 `://`、空 host）→ None。
-pub(crate) fn normalize_origin(raw: &str) -> Option<NormalizedOrigin> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
-        return None; // 禁 null Origin
-    }
-    let (scheme, rest) = raw.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
-    {
-        return None;
-    }
-    // Origin 携带 path/query 时取 authority 部分（防御性，规范上不应有）。
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let (host, port) = split_host_port(authority)?;
-    if host.is_empty() {
-        return None;
-    }
-    let host = host.to_ascii_lowercase();
-    let port = port.filter(|p| Some(*p) != default_port(&scheme));
-    Some(NormalizedOrigin { scheme, host, port })
-}
-
-/// The port a browser omits from `Origin` for `scheme` (`None` for schemes
-/// with no default). Single source for the normalization above and for the
-/// wildcard port comparison below — they must agree, or an allowlist entry
-/// written with an explicit default port silently stops matching.
-fn default_port(scheme: &str) -> Option<u16> {
-    match scheme {
-        "https" => Some(443),
-        "http" => Some(80),
-        _ => None,
-    }
-}
-
-/// `host` / `host:port` / `[ipv6]:port` → (host, Option<port>)。
-/// True when `announced` — an `Origin` header value, or a `Referer` whose
-/// authority stands in for one — names the same authority as the request's
-/// `Host`. Used by the admin CSRF guard (see `http::admin_request_is_cross_site`).
-///
-/// An opaque origin (`Origin: null`, e.g. a sandboxed iframe) and anything
-/// unparseable never match, so they count as cross-site.
-///
-/// Comparison is authority-only: the `Host` header carries no scheme, so
-/// `http://h` and `https://h` are indistinguishable here and both match
-/// `Host: h`. That is the right granularity for a CSRF guard — an attacker who
-/// already controls the other scheme of the same authority is not the threat
-/// model — and it is deliberately not a general-purpose same-origin check.
-pub(crate) fn origin_matches_host(announced: &str, host: &str) -> bool {
-    let Some(origin) = normalize_origin(announced) else {
-        return false;
-    };
-    let Some((host_name, host_port)) = split_host_port(host.trim()) else {
-        return false;
-    };
-    if !origin.host.eq_ignore_ascii_case(&host_name) {
-        return false;
-    }
-    match (origin.port, host_port) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a == b,
-        // One side spelled the scheme's default port and the other omitted it
-        // (`Origin: https://h` vs `Host: h:443`): the same authority.
-        (None, Some(p)) => default_port(&origin.scheme) == Some(p),
-        (Some(p), None) => default_port(&origin.scheme) == Some(p),
-    }
-}
-
-fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
-    if let Some(close) = authority.find(']') {
-        // `[ipv6]` or `[ipv6]:port`
-        if !authority.starts_with('[') {
-            return None;
-        }
-        let host = authority[..=close].to_string();
-        let port = authority[close + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok());
-        return Some((host, port));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port_str)) if !host.is_empty() => match port_str.parse::<u16>() {
-            Ok(p) => Some((host.to_string(), Some(p))),
-            Err(_) => Some((authority.to_string(), None)),
-        },
-        _ => Some((authority.to_string(), None)),
-    }
-}
 
 /// 命中后写入 `Access-Control-Allow-Origin` 的值：字面 `*`（通配）或精确 Origin。
 #[derive(Debug, Clone, PartialEq, Eq)]

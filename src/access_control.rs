@@ -99,6 +99,121 @@ struct CellPolicy {
     grpc: ResolvedControl,
 }
 
+/// Normalized Origin used for exact allowlist matching (lowercase scheme/host,
+/// default port stripped). Lives here rather than in the HTTP CORS middleware:
+/// the access-control policy consumes it for `server.trusted_origins`, and the
+/// engine must not depend on the HTTP adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedOrigin {
+    pub(crate) scheme: String,
+    pub(crate) host: String,
+    pub(crate) port: Option<u16>,
+}
+
+impl NormalizedOrigin {
+    pub(crate) fn canonical(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}://{}:{}", self.scheme, self.host, p),
+            None => format!("{}://{}", self.scheme, self.host),
+        }
+    }
+}
+
+/// Normalize an Origin string: `https://Example.com:443/` → `https://example.com`.
+/// Scheme/host are matched case-insensitively, the scheme's default port
+/// (http:80 / https:443) is stripped, and trailing slash/path/query are
+/// dropped. Returns `None` for an opaque (`null`) or unparseable origin.
+pub fn normalize_origin(raw: &str) -> Option<NormalizedOrigin> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+        return None; // reject null origins
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return None;
+    }
+    // Origin should not carry a path/query; take the authority defensively.
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = split_host_port(authority)?;
+    if host.is_empty() {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    let port = port.filter(|p| Some(*p) != default_port(&scheme));
+    Some(NormalizedOrigin { scheme, host, port })
+}
+
+/// The port a browser omits from `Origin` for `scheme` (`None` for schemes
+/// with no default). Single source for the normalization above and for the
+/// wildcard port comparison — they must agree, or an allowlist entry written
+/// with an explicit default port silently stops matching.
+pub(crate) fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    }
+}
+
+/// True when `announced` — an `Origin` header value, or a `Referer` whose
+/// authority stands in for one — names the same authority as the request's
+/// `Host`. Used by the admin CSRF guard (see `http::admin_request_is_cross_site`).
+///
+/// An opaque origin (`Origin: null`, e.g. a sandboxed iframe) and anything
+/// unparseable never match, so they count as cross-site.
+///
+/// Comparison is authority-only: the `Host` header carries no scheme, so
+/// `http://h` and `https://h` are indistinguishable here and both match
+/// `Host: h`. That is the right granularity for a CSRF guard — an attacker who
+/// already controls the other scheme of the same authority is not the threat
+/// model — and it is deliberately not a general-purpose same-origin check.
+pub(crate) fn origin_matches_host(announced: &str, host: &str) -> bool {
+    let Some(origin) = normalize_origin(announced) else {
+        return false;
+    };
+    let Some((host_name, host_port)) = split_host_port(host.trim()) else {
+        return false;
+    };
+    if !origin.host.eq_ignore_ascii_case(&host_name) {
+        return false;
+    }
+    match (origin.port, host_port) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b,
+        // One side spelled the scheme's default port and the other omitted it
+        // (`Origin: https://h` vs `Host: h:443`): the same authority.
+        (None, Some(p)) => default_port(&origin.scheme) == Some(p),
+        (Some(p), None) => default_port(&origin.scheme) == Some(p),
+    }
+}
+
+/// `host` / `host:port` / `[ipv6]:port` → (host, Option<port>).
+pub(crate) fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+    if let Some(close) = authority.find(']') {
+        // `[ipv6]` or `[ipv6]:port`
+        if !authority.starts_with('[') {
+            return None;
+        }
+        let host = authority[..=close].to_string();
+        let port = authority[close + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok());
+        return Some((host, port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port_str)) if !host.is_empty() => match port_str.parse::<u16>() {
+            Ok(p) => Some((host.to_string(), Some(p))),
+            Err(_) => Some((authority.to_string(), None)),
+        },
+        _ => Some((authority.to_string(), None)),
+    }
+}
+
 /// Resolved access-control policy. Cheap to clone (small); shared via `Arc`.
 #[derive(Debug, Clone, Default)]
 pub struct AccessControl {
@@ -109,7 +224,7 @@ pub struct AccessControl {
     /// populated from `server.trusted_origins` at the HTTP build site. Covers
     /// reverse-proxy deployments where the proxy relays the browser's Origin
     /// but rewrites Host, so the guard's Host comparison can never match.
-    trusted_origins: Vec<crate::http::cors::NormalizedOrigin>,
+    trusted_origins: Vec<NormalizedOrigin>,
 }
 
 impl AccessControl {
@@ -184,7 +299,7 @@ impl AccessControl {
     pub fn set_trusted_origins(&mut self, origins: &[String]) -> Result<(), AppError> {
         let mut parsed = Vec::with_capacity(origins.len());
         for raw in origins {
-            let origin = crate::http::cors::normalize_origin(raw).ok_or_else(|| {
+            let origin = normalize_origin(raw).ok_or_else(|| {
                 AppError::Validation(format!("invalid trusted_origin entry: {raw}"))
             })?;
             parsed.push(origin);
@@ -197,7 +312,7 @@ impl AccessControl {
     /// `server.trusted_origins` entry (normalized: default ports and scheme
     /// case do not affect the comparison).
     pub fn origin_is_trusted(&self, announced: &str) -> bool {
-        let Some(origin) = crate::http::cors::normalize_origin(announced) else {
+        let Some(origin) = normalize_origin(announced) else {
             return false;
         };
         self.trusted_origins.contains(&origin)
@@ -420,6 +535,44 @@ fn strip_bearer(value: &str) -> Option<&str> {
     None
 }
 
+/// Resolve the (model, version) an inference-path request targets, or None
+/// for non-model paths and model-scoped admin leaves (ready/health/routing/
+/// activate/compare/reload/versions CRUD). Custom @route tails resolve to the
+/// active version — the fallback handler does the real matching.
+///
+/// Lives here rather than in the HTTP router because access-control classifies
+/// paths before routing, and the engine must not depend on the HTTP adapter.
+pub fn access_log_target(path: &str) -> Option<(&str, Option<&str>)> {
+    let rest = path.strip_prefix("/v2/models/")?;
+    let mut segs = rest.split('/');
+    let model = segs.next()?;
+    if model.is_empty() {
+        return None;
+    }
+    let segs: Vec<&str> = segs.collect();
+    match segs.as_slice() {
+        [] => None,
+        ["infer" | "events" | "stream" | "bidi" | "decoupled" | "decoupled-stream" | "generate"
+        | "generate_stream"] => Some((model, None)),
+        ["versions", v, "infer" | "events" | "stream" | "bidi" | "decoupled" | "decoupled-stream" | "generate"
+        | "generate_stream"]
+            if !v.is_empty() =>
+        {
+            Some((model, Some(v)))
+        }
+        ["versions", ..] => None,
+        // B1 audit fix: bare `reload` is a registered state-changing ADMIN route
+        // (POST /v2/models/:m/reload → reload_model_handler, no enforce_auth).
+        // It MUST be in this exclusion list, else it falls to the custom-@route
+        // `_` arm → Some → classify_http_path returns Inference → unconfigured
+        // inference is public → remote unauthenticated reload (DoS). The
+        // versioned form is already Admin via the `["versions", ..]` arm.
+        ["ready" | "health" | "routing" | "activate" | "compare" | "reload"] => None,
+        // Anything else under /v2/models/{m}/ is a custom @route tail.
+        _ => Some((model, None)),
+    }
+}
+
 /// Classify an HTTP request path into an endpoint class (蓝图 §4.2). Health
 /// probes are an exact allowlist; inference = anything `access_log_target`
 /// treats as a model inference/custom-route path; everything else is admin.
@@ -432,7 +585,7 @@ pub fn classify_http_path(path: &str) -> EndpointClass {
     ) {
         return EndpointClass::Health;
     }
-    if crate::http::routes::access_log_target(path).is_some() {
+    if access_log_target(path).is_some() {
         return EndpointClass::Inference;
     }
     // 批次 5(openai-compact):/v1/* 归 inference 族——否则 fail-closed

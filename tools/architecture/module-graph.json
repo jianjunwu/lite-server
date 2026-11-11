@@ -14,10 +14,6 @@
       "error"
     ],
     [
-      "access_control",
-      "http"
-    ],
-    [
       "app",
       "access_control"
     ],
@@ -508,10 +504,6 @@
     [
       "request_context",
       "domain"
-    ],
-    [
-      "request_context",
-      "http"
     ],
     [
       "request_context",

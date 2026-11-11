@@ -20,7 +20,6 @@
 
 use crate::callback::Protocol;
 use crate::client_ip::{extract_client_ip, merge_xff, TrustedNetworks};
-use crate::http::RequestId;
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
@@ -30,6 +29,20 @@ use opentelemetry::Context;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Newtype for the request ID stash in request extensions, written once by
+/// `observability_middleware` (outermost) and read by `context_middleware`
+/// when it builds the `RequestContext` (P-MW, D21 single-source). Defined in
+/// the context layer so engine consumers do not import the HTTP adapter; the
+/// HTTP module re-exports it for existing paths.
+#[derive(Clone, Debug)]
+pub struct RequestId(pub String);
+
+impl std::fmt::Display for RequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// T1 请求级上下文：一次填充、处处消费。
 ///
