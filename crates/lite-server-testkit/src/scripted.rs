@@ -4,7 +4,7 @@ use futures::stream::BoxStream;
 use futures::FutureExt;
 use lite_server_worker::chat::{ChatBackend, OpenAiFuture};
 use lite_server_worker::{BackendError, RequestContext};
-use lite_server_worker_protocol::{
+use worker_protocol::{
     ChatChunk, ChatRequest, ChatResponse, CompletionChunk, CompletionRequest, CompletionResponse,
     EmbeddingRequest, EmbeddingResponse, OpenAiCapabilities,
 };

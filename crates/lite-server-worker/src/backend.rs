@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use lite_server_worker_protocol::{CapabilitySet, WorkerMetadata};
+use worker_protocol::{CapabilitySet, WorkerMetadata};
 
 use crate::context::{
     BatchContext, ChangeContext, ChangeOutcome, RequestContext, SetupContext, TeardownContext,

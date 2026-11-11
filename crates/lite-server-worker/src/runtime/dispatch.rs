@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::StreamExt;
-use lite_server_worker_protocol::{ChatRequest, CompletionRequest, EmbeddingRequest};
+use worker_protocol::{ChatRequest, CompletionRequest, EmbeddingRequest};
 use prost::Message;
 use tokio::sync::mpsc;
 

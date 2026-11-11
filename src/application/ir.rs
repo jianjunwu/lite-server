@@ -128,7 +128,7 @@ pub struct KserveEnvelope {
 
 // Typed OpenAI chat values live in the worker-protocol crate so the core IR
 // and every backend SDK share one definition of the wire contract.
-pub use lite_server_worker_protocol::{
+pub use worker_protocol::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
     ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse,
     EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, StreamOptions,

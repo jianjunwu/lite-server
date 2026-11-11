@@ -19,7 +19,7 @@ use lite_server_worker::{
     MetricId, MetricKind, RequestContext, RouteContext, RouteRequest, RouteResponse, RouteSpec,
     SequenceId, SetupContext, WorkerResponse,
 };
-use lite_server_worker_protocol::{CapabilitySet, OpenAiCapabilities, WorkerMetadata};
+use worker_protocol::{CapabilitySet, OpenAiCapabilities, WorkerMetadata};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -50,7 +50,7 @@ impl Backend for Echo {
         decoupled: true,
         continuous_batching: true,
         custom_routes: true,
-        protocols: lite_server_worker_protocol::ProtocolCapabilities {
+        protocols: worker_protocol::ProtocolCapabilities {
             native: true,
             kserve: true,
             openai: true,

@@ -11,10 +11,10 @@
 //! #     type Output = serde_json::Value;
 //! #     type BatchedInput = ();
 //! #     type BatchedOutput = ();
-//! #     const CAPABILITIES: lite_server_worker_protocol::CapabilitySet =
-//! #         lite_server_worker_protocol::CapabilitySet {
+//! #     const CAPABILITIES: worker_protocol::CapabilitySet =
+//! #         worker_protocol::CapabilitySet {
 //! #             unary: true,
-//! #             ..lite_server_worker_protocol::CapabilitySet::none()
+//! #             ..worker_protocol::CapabilitySet::none()
 //! #         };
 //! #     async fn decode_request(
 //! #         &self,
@@ -60,7 +60,7 @@ pub use context::{
     TeardownContext, WorkerConfig,
 };
 pub use error::{BackendError, ErrorKind};
-pub use lite_server_worker_protocol::{
+pub use worker_protocol::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
     ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse,
     EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, StreamOptions,

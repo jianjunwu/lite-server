@@ -16,7 +16,7 @@ use std::pin::Pin;
 
 use futures::stream::BoxStream;
 use futures::FutureExt;
-use lite_server_worker_protocol::{
+use worker_protocol::{
     ChatChunk, ChatRequest, ChatResponse, CompletionChunk, CompletionRequest, CompletionResponse,
     EmbeddingRequest, EmbeddingResponse, OpenAiCapabilities,
 };

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lite_server_worker_protocol::{
+use worker_protocol::{
     BackendKind, CapabilitySet, MetricSpec, RouteDecl, WorkerHandshakeV2, WorkerMetadata,
     WORKER_PROTOCOL_VERSION_V2,
 };

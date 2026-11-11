@@ -466,7 +466,7 @@ mod tests {
     use std::sync::Mutex;
 
     use futures::stream::BoxStream;
-    use lite_server_worker_protocol::CapabilitySet;
+    use worker_protocol::CapabilitySet;
     use serde_json::{json, Value};
 
     use crate::callback::CallbackFlow;

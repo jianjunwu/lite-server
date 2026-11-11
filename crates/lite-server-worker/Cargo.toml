@@ -8,7 +8,7 @@ description = "Rust worker runtime and SDK for lite-server backends"
 
 [dependencies]
 # Wire contract shared with the core: handshake, capabilities, backend identity.
-lite-server-worker-protocol = { workspace = true }
+worker-protocol = { workspace = true }
 
 async-trait = { workspace = true }
 bytes = { workspace = true }

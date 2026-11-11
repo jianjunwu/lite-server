@@ -5,7 +5,7 @@ use std::collections::HashMap;
 /// The wire crate owns the handshake schema, protocol versions, and
 /// capability types. Re-exported here so every worker path keeps importing
 /// through one module.
-pub use lite_server_worker_protocol::{
+pub use worker_protocol::{
     supports_worker_protocol_version, MetricSpec, RouteDecl, TensorMetadata, WorkerHandshakeV2,
     WorkerMetadata, MAX_SUPPORTED_WORKER_PROTOCOL_VERSION, MIN_SUPPORTED_WORKER_PROTOCOL_VERSION,
     WORKER_PROTOCOL_VERSION_V1, WORKER_PROTOCOL_VERSION_V2,

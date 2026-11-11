@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/lite-server-worker-protocol",
+    "crates/worker-protocol",
     "crates/lite-server-worker",
     "crates/lite-server-testkit",
 ]
@@ -10,6 +11,7 @@ members = [
 default-members = [
     ".",
     "crates/lite-server-worker-protocol",
+    "crates/worker-protocol",
     "crates/lite-server-worker",
     "crates/lite-server-testkit",
 ]
@@ -29,6 +31,7 @@ rust-version = "1.95"
 lite-server-worker-protocol = { path = "crates/lite-server-worker-protocol", version = "0.8.13-rc1" }
 lite-server-worker = { path = "crates/lite-server-worker", version = "0.8.13-rc1" }
 lite-server-testkit = { path = "crates/lite-server-testkit" }
+worker-protocol = { path = "crates/worker-protocol", version = "0.8.13-rc1" }
 
 async-trait = "0.1"
 bytes = { version = "1.8", features = ["serde"] }
@@ -65,7 +68,7 @@ path = "src/main.rs"
 # Worker wire contract shared with worker runtimes (handshake, capabilities,
 # backend identity). Kept additive: `lite_server::domain` and
 # `lite_server::worker::protocol` re-export the stable surface.
-lite-server-worker-protocol = { workspace = true }
+worker-protocol = { workspace = true }
 
 # async runtime
 tokio = { workspace = true }
