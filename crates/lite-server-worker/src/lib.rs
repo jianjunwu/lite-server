@@ -39,36 +39,29 @@
 //!
 //! The runtime speaks the same `liteserver` protobuf over the same ZMQ PAIR
 //! endpoint as the Python worker and emits the v2 handshake.
+//!
+//! The implementation is split into the internal `worker-sdk`,
+//! `worker-backend`, and `worker-runtime` crates; this crate is the public
+//! facade that keeps the `lite_server_worker::...` paths stable.
 
-pub mod backend;
-pub mod callback;
-pub mod chat;
-pub mod context;
-pub mod error;
-pub mod metrics;
-pub mod pb;
-pub mod routes;
-pub mod runtime;
-pub mod sender;
-pub mod wire;
+pub use worker_backend::{backend, callback, chat};
+pub use worker_runtime::{pb, runtime};
+pub use worker_sdk::{context, error, metrics, routes, sender, wire};
 
-pub use backend::Backend;
-pub use callback::{Callback, CallbackFlow, StreamCloseReason};
-pub use chat::ChatBackend;
-pub use context::{
-    BatchContext, Cancellation, ChangeContext, ChangeOutcome, RequestContext, SetupContext,
-    TeardownContext, WorkerConfig,
+pub use worker_backend::{
+    Backend, Callback, CallbackFlow, ChatBackend, StreamCloseReason,
 };
-pub use error::{BackendError, ErrorKind};
 pub use worker_protocol::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
     ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse,
     EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, StreamOptions,
 };
-pub use metrics::{AcceleratorReading, MetricId, MetricKind, MetricsHandle, MetricsSnapshot};
-pub use routes::{ModelInfo, RouteContext, RouteRequest, RouteResponse, RouteSpec, ServerProxy};
-pub use runtime::{run, WorkerBuilder, WorkerError};
-pub use sender::{
-    ActiveSequence, BidiChunk, BidiOpen, BidiSender, BidiSession, DecoupledSender, SequenceId,
+pub use worker_runtime::{run, WorkerBuilder, WorkerError};
+pub use worker_sdk::{
+    AcceleratorReading, ActiveSequence, BackendError, BatchContext, BidiChunk, BidiOpen,
+    BidiSender, BidiSession, Cancellation, ChangeContext, ChangeOutcome, DecoupledSender,
+    ErrorKind, Headers, InboundPayload, InboundRequest, Method, MetricId, MetricKind,
+    MetricsHandle, MetricsSnapshot, ModelInfo, RequestContext, RequestMeta, RouteContext,
+    RouteRequest, RouteResponse, RouteSpec, SequenceId, ServerProxy, SetupContext,
+    TeardownContext, WorkerConfig, WorkerResponse,
 };
-pub use wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta, WorkerResponse};

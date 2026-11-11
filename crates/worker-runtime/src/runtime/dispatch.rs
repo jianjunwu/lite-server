@@ -14,17 +14,17 @@ use worker_protocol::{ChatRequest, CompletionRequest, EmbeddingRequest};
 use prost::Message;
 use tokio::sync::mpsc;
 
-use crate::backend::Backend;
-use crate::callback::{Callback, StreamCloseReason};
-use crate::context::{Cancellation, ChangeContext, ChangeOutcome, RequestContext, TeardownContext};
-use crate::error::BackendError;
-use crate::metrics::{AcceleratorReading, MetricsHandle};
+use worker_backend::backend::Backend;
+use worker_backend::callback::{Callback, StreamCloseReason};
+use worker_sdk::context::{Cancellation, ChangeContext, ChangeOutcome, RequestContext, TeardownContext};
+use worker_sdk::error::BackendError;
+use worker_sdk::metrics::{AcceleratorReading, MetricsHandle};
 use crate::pb::liteserver as pb;
-use crate::sender::{
+use worker_sdk::sender::{
     ActiveSequence, BidiChunk, BidiCommand, BidiOpen, BidiSender, DecoupledEvent, DecoupledSender,
     SequenceId,
 };
-use crate::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
+use worker_sdk::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
 
 use super::pipeline::{DecodedStream, Pipeline};
 use super::Outbound;
@@ -54,11 +54,11 @@ impl ActiveStream {
 
 /// One active continuous-batching sequence.
 pub(crate) struct CbSequence<Input> {
-    pub(crate) seq: crate::sender::SequenceId,
+    pub(crate) seq: worker_sdk::sender::SequenceId,
     pub(crate) ctx: RequestContext,
     pub(crate) output: Vec<Bytes>,
     pub(crate) prefilled: bool,
-    pub(crate) active: Option<crate::sender::ActiveSequence<Input>>,
+    pub(crate) active: Option<worker_sdk::sender::ActiveSequence<Input>>,
 }
 
 /// Continuous-batching state owned by the step loop.
@@ -83,7 +83,7 @@ pub(crate) struct RuntimeState<B: Backend> {
     pub(crate) backend: Arc<tokio::sync::RwLock<B>>,
     pub(crate) callbacks: Arc<Vec<Arc<dyn Callback<B>>>>,
     pub(crate) metrics: MetricsHandle,
-    pub(crate) config: crate::context::WorkerConfig,
+    pub(crate) config: worker_sdk::context::WorkerConfig,
     /// Open stream state; a cancel/close frame finds the session here.
     pub(crate) streams: Mutex<HashMap<String, ActiveStream>>,
     /// Chunk/close frames that beat their open frame. The socket loop spawns
@@ -93,7 +93,7 @@ pub(crate) struct RuntimeState<B: Backend> {
     /// `None` unless the worker was launched in continuous-batching mode.
     pub(crate) cb: tokio::sync::Mutex<Option<CbState<B::Input>>>,
     /// Typed OpenAI adapter; `None` when the worker serves inference only.
-    pub(crate) openai: Option<Arc<dyn crate::chat::ChatBackend>>,
+    pub(crate) openai: Option<Arc<dyn worker_backend::chat::ChatBackend>>,
 }
 
 /// Outcome of one worker-protocol frame.
@@ -185,8 +185,8 @@ impl<B: Backend> RuntimeState<B> {
         if meta.is_health_probe() {
             return ok_response(
                 uid,
-                crate::wire::WorkerResponse::json(&serde_json::json!({})).unwrap_or_else(|_| {
-                    crate::wire::WorkerResponse::new(Bytes::from_static(b"{}"), 200)
+                worker_sdk::wire::WorkerResponse::json(&serde_json::json!({})).unwrap_or_else(|_| {
+                    worker_sdk::wire::WorkerResponse::new(Bytes::from_static(b"{}"), 200)
                 }),
                 None,
             );
@@ -268,7 +268,7 @@ impl<B: Backend> RuntimeState<B> {
         match response {
             Ok(bytes) => ok_response(
                 uid,
-                crate::wire::WorkerResponse::new(Bytes::from(bytes), 200),
+                worker_sdk::wire::WorkerResponse::new(Bytes::from(bytes), 200),
                 None,
             ),
             Err(error) => error_response(uid, &error),
@@ -283,7 +283,7 @@ impl<B: Backend> RuntimeState<B> {
     ) -> pb::Response {
         let mut ctxs = Vec::with_capacity(batch.items.len());
         let mut requests = Vec::with_capacity(batch.items.len());
-        let mut item_results: Vec<Option<Result<crate::wire::WorkerResponse, BackendError>>> =
+        let mut item_results: Vec<Option<Result<worker_sdk::wire::WorkerResponse, BackendError>>> =
             (0..batch.items.len()).map(|_| None).collect();
         let mut valid_indices = Vec::with_capacity(batch.items.len());
         let base = request_meta(&self.config, meta);
@@ -353,7 +353,7 @@ impl<B: Backend> RuntimeState<B> {
         use futures::StreamExt;
 
         let meta = request_meta(&self.config, meta);
-        let request = crate::routes::RouteRequest {
+        let request = worker_sdk::routes::RouteRequest {
             method: meta.method,
             path: meta.route.clone(),
             path_params: meta.path_params.clone(),
@@ -362,12 +362,12 @@ impl<B: Backend> RuntimeState<B> {
             body: route.data,
             meta: meta.clone(),
         };
-        let ctx = crate::routes::RouteContext {
+        let ctx = worker_sdk::routes::RouteContext {
             meta: meta.clone(),
             path_params: request.path_params.clone(),
             query: request.query.clone(),
             headers: request.headers.clone(),
-            server: crate::routes::ServerProxy::new(
+            server: worker_sdk::routes::ServerProxy::new(
                 self.config.server_http_base.clone().unwrap_or_default(),
             )
             .for_model(self.config.model.clone(), self.config.version.clone()),
@@ -377,10 +377,10 @@ impl<B: Backend> RuntimeState<B> {
 
         let backend = self.backend.read().await;
         match backend.handle_route(request, &ctx).await {
-            Ok(crate::routes::RouteResponse::Unary(response)) => {
+            Ok(worker_sdk::routes::RouteResponse::Unary(response)) => {
                 Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
             }
-            Ok(crate::routes::RouteResponse::Stream(mut stream)) => {
+            Ok(worker_sdk::routes::RouteResponse::Stream(mut stream)) => {
                 let mut started = false;
                 while let Some(item) = stream.next().await {
                     match item {
@@ -1028,9 +1028,9 @@ impl<B: Backend> RuntimeState<B> {
             return Outcome::Consumed;
         }
         if meta.is_health_probe() {
-            let response = crate::wire::WorkerResponse::json(&serde_json::json!({}))
+            let response = worker_sdk::wire::WorkerResponse::json(&serde_json::json!({}))
                 .unwrap_or_else(|_| {
-                    crate::wire::WorkerResponse::new(Bytes::from_static(b"{}"), 200)
+                    worker_sdk::wire::WorkerResponse::new(Bytes::from_static(b"{}"), 200)
                 });
             return Outcome::Reply(ok_response(uid, response, None));
         }
@@ -1145,8 +1145,8 @@ impl<B: Backend> RuntimeState<B> {
             .any(|path| path.extension().and_then(|ext| ext.to_str()) == Some("py"));
         let handled = reloaded && !source_changed;
         let body = serde_json::json!({ "handled": handled });
-        let response = crate::wire::WorkerResponse::json(&body)
-            .unwrap_or_else(|_| crate::wire::WorkerResponse::new(Bytes::new(), 200));
+        let response = worker_sdk::wire::WorkerResponse::json(&body)
+            .unwrap_or_else(|_| worker_sdk::wire::WorkerResponse::new(Bytes::new(), 200));
         ok_response(uid, response, None)
     }
 }
@@ -1155,7 +1155,7 @@ impl<B: Backend> RuntimeState<B> {
 pub(crate) async fn teardown<B: Backend>(
     backend: &mut B,
     callbacks: &[Arc<dyn Callback<B>>],
-    config: &crate::context::WorkerConfig,
+    config: &worker_sdk::context::WorkerConfig,
     metrics: &MetricsHandle,
 ) {
     for callback in callbacks {
@@ -1348,7 +1348,7 @@ fn now_ns() -> i64 {
 // ===== Request decoding =====
 
 fn request_meta(
-    config: &crate::context::WorkerConfig,
+    config: &worker_sdk::context::WorkerConfig,
     meta: Option<&pb::RequestMeta>,
 ) -> RequestMeta {
     let headers = meta
@@ -1521,7 +1521,7 @@ async fn encode_stream_output<B: Backend>(
     state: &Arc<RuntimeState<B>>,
     output: B::Output,
     ctx: &RequestContext,
-) -> Result<crate::wire::WorkerResponse, BackendError> {
+) -> Result<worker_sdk::wire::WorkerResponse, BackendError> {
     let backend = state.backend.read().await;
     let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
     pipeline.encode_output(output, ctx).await
@@ -1542,7 +1542,7 @@ async fn notify_stream_close<B: Backend>(
 
 fn ok_response(
     uid: String,
-    response: crate::wire::WorkerResponse,
+    response: worker_sdk::wire::WorkerResponse,
     metrics: Option<pb::Metrics>,
 ) -> pb::Response {
     pb::Response {
@@ -1598,7 +1598,7 @@ pub(crate) fn error_response(uid: String, error: &BackendError) -> pb::Response 
     }
 }
 
-fn batch_item_ok(uid: String, response: crate::wire::WorkerResponse) -> pb::BatchItemResponse {
+fn batch_item_ok(uid: String, response: worker_sdk::wire::WorkerResponse) -> pb::BatchItemResponse {
     pb::BatchItemResponse {
         uid,
         data: response.data,
@@ -1643,7 +1643,7 @@ fn batch_item_error(uid: String, error: &BackendError) -> pb::BatchItemResponse 
     }
 }
 
-fn route_start_frame(stream_id: &str, response: &crate::wire::WorkerResponse) -> pb::Response {
+fn route_start_frame(stream_id: &str, response: &worker_sdk::wire::WorkerResponse) -> pb::Response {
     pb::Response {
         uid: format!("stream-start-{stream_id}"),
         metrics: None,
@@ -1694,7 +1694,7 @@ fn stream_chunk_bytes(stream_id: &str, data: Vec<u8>) -> pb::Response {
     }
 }
 
-fn stream_chunk_frame(stream_id: &str, response: crate::wire::WorkerResponse) -> pb::Response {
+fn stream_chunk_frame(stream_id: &str, response: worker_sdk::wire::WorkerResponse) -> pb::Response {
     pb::Response {
         uid: format!("stream-chunk-{stream_id}"),
         metrics: None,
@@ -1812,7 +1812,7 @@ mod tests {
             operation: Some("chat".to_string()),
             ..Default::default()
         };
-        let config = crate::context::WorkerConfig {
+        let config = worker_sdk::context::WorkerConfig {
             model: "echo".to_string(),
             version: Some("1".to_string()),
             ..Default::default()

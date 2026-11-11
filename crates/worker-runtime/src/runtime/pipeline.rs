@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 
-use crate::backend::Backend;
-use crate::callback::{Callback, CallbackFlow, StreamCloseReason};
-use crate::context::{BatchContext, RequestContext};
-use crate::error::BackendError;
-use crate::metrics::MetricsHandle;
-use crate::wire::{InboundRequest, WorkerResponse};
+use worker_backend::backend::Backend;
+use worker_backend::callback::{Callback, CallbackFlow, StreamCloseReason};
+use worker_sdk::context::{BatchContext, RequestContext};
+use worker_sdk::error::BackendError;
+use worker_sdk::metrics::MetricsHandle;
+use worker_sdk::wire::{InboundRequest, WorkerResponse};
 
 /// Result of decoding a model-controlled stream request.
 pub(crate) enum DecodedStream<B: Backend> {
@@ -469,10 +469,10 @@ mod tests {
     use worker_protocol::CapabilitySet;
     use serde_json::{json, Value};
 
-    use crate::callback::CallbackFlow;
-    use crate::context::RequestContext;
-    use crate::metrics::MetricsHandle;
-    use crate::wire::{InboundPayload, InboundRequest, RequestMeta, WorkerResponse};
+    use worker_backend::callback::CallbackFlow;
+    use worker_sdk::context::RequestContext;
+    use worker_sdk::metrics::MetricsHandle;
+    use worker_sdk::wire::{InboundPayload, InboundRequest, RequestMeta, WorkerResponse};
 
     #[derive(Default)]
     struct Echo;

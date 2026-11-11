@@ -1,0 +1,24 @@
+[package]
+name = "worker-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Transport-independent worker SDK: contexts, wire types, senders, and routes"
+publish = false
+
+[dependencies]
+worker-protocol = { workspace = true }
+
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+# Loopback HTTP client for `ctx.server` (custom routes). Plain hyper/http, not
+# the core's axum/tonic stack: the SDK stays transport-independent.
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client"] }
+hyper-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,24 @@
+//! Transport-independent worker SDK.
+//!
+//! Contexts, wire projections, metric handles, model-controlled senders, and
+//! the loopback `ServerProxy`. The SDK has no ZMQ or runtime dependency; the
+//! runtime crate composes these types.
+
+pub mod context;
+pub mod error;
+pub mod metrics;
+pub mod routes;
+pub mod sender;
+pub mod wire;
+
+pub use context::{
+    BatchContext, Cancellation, ChangeContext, ChangeOutcome, RequestContext, SetupContext,
+    TeardownContext, WorkerConfig,
+};
+pub use error::{BackendError, ErrorKind};
+pub use metrics::{AcceleratorReading, MetricId, MetricKind, MetricsHandle, MetricsSnapshot};
+pub use routes::{ModelInfo, RouteContext, RouteRequest, RouteResponse, RouteSpec, ServerProxy};
+pub use sender::{
+    ActiveSequence, BidiChunk, BidiOpen, BidiSender, BidiSession, DecoupledSender, SequenceId,
+};
+pub use wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta, WorkerResponse};

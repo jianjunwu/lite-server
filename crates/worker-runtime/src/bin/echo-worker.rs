@@ -9,17 +9,20 @@ use std::sync::Arc;
 
 use futures::stream::BoxStream;
 use futures::FutureExt;
-use lite_server_worker::chat::OpenAiFuture;
-use lite_server_worker::{
-    AcceleratorReading, ActiveSequence, Backend, BackendError, BidiChunk, BidiOpen, BidiSender,
-    BidiSession, Callback, CallbackFlow, ChatBackend, ChatChoice, ChatChunk, ChatChunkChoice,
-    ChatDelta, ChatMessage, ChatRequest, ChatResponse, ChatUsage, CompletionChoice,
-    CompletionChunk, CompletionRequest, CompletionResponse, DecoupledSender, EmbeddingObject,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, InboundPayload, InboundRequest, Method,
-    MetricId, MetricKind, RequestContext, RouteContext, RouteRequest, RouteResponse, RouteSpec,
-    SequenceId, SetupContext, WorkerResponse,
+use worker_backend::chat::OpenAiFuture;
+use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend};
+use worker_protocol::{
+    CapabilitySet, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest,
+    ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
+    CompletionResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
+    OpenAiCapabilities, WorkerMetadata,
 };
-use worker_protocol::{CapabilitySet, OpenAiCapabilities, WorkerMetadata};
+use worker_sdk::{
+    AcceleratorReading, ActiveSequence, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession,
+    DecoupledSender, InboundPayload, InboundRequest, Method, MetricId, MetricKind, RequestContext,
+    RouteContext, RouteRequest, RouteResponse, RouteSpec, SequenceId, SetupContext,
+    WorkerResponse,
+};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -146,12 +149,12 @@ impl Backend for Echo {
     async fn on_file_changed(
         &mut self,
         _changed: &[std::path::PathBuf],
-        _ctx: &lite_server_worker::ChangeContext<'_>,
-    ) -> Result<lite_server_worker::ChangeOutcome, BackendError> {
+        _ctx: &worker_sdk::ChangeContext<'_>,
+    ) -> Result<worker_sdk::ChangeOutcome, BackendError> {
         // Weight/config hot-swap: refresh in place and keep serving. Source
         // changes would return RestartRequired (the core restarts the worker).
         self.generation += 1;
-        Ok(lite_server_worker::ChangeOutcome::Reloaded)
+        Ok(worker_sdk::ChangeOutcome::Reloaded)
     }
 
     async fn encode_response(
@@ -182,7 +185,7 @@ impl Backend for Echo {
     async fn batch(
         &self,
         inputs: Vec<Self::Input>,
-        _ctx: &lite_server_worker::BatchContext<'_>,
+        _ctx: &worker_sdk::BatchContext<'_>,
     ) -> Result<Self::BatchedInput, BackendError> {
         Ok(inputs)
     }
@@ -190,7 +193,7 @@ impl Backend for Echo {
     async fn predict_batch(
         &self,
         input: Self::BatchedInput,
-        ctx: &lite_server_worker::BatchContext<'_>,
+        ctx: &worker_sdk::BatchContext<'_>,
     ) -> Result<Self::BatchedOutput, BackendError> {
         let mut outputs = Vec::with_capacity(input.len());
         for (index, item) in input.into_iter().enumerate() {
@@ -215,7 +218,7 @@ impl Backend for Echo {
     async fn unbatch(
         &self,
         output: Self::BatchedOutput,
-        _ctx: &lite_server_worker::BatchContext<'_>,
+        _ctx: &worker_sdk::BatchContext<'_>,
     ) -> Result<Vec<Self::Output>, BackendError> {
         Ok(output)
     }
@@ -730,7 +733,7 @@ impl Callback<Echo> for EchoCallbacks {
 }
 
 fn main() {
-    let builder = lite_server_worker::WorkerBuilder::new(Echo::default())
+    let builder = worker_runtime::WorkerBuilder::new(Echo::default())
         .callbacks(vec![Arc::new(EchoCallbacks)])
         .openai(Arc::new(EchoOpenAi));
     if let Err(error) = builder.run() {

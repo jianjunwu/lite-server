@@ -7,9 +7,9 @@
 use async_trait::async_trait;
 
 use crate::backend::Backend;
-use crate::context::{RequestContext, SetupContext, WorkerConfig};
-use crate::error::BackendError;
-use crate::wire::{InboundRequest, WorkerResponse};
+use worker_sdk::context::{RequestContext, SetupContext, WorkerConfig};
+use worker_sdk::error::BackendError;
+use worker_sdk::wire::{InboundRequest, WorkerResponse};
 
 /// Whether the callback chain continues or short-circuits with a response.
 pub enum CallbackFlow {

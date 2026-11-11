@@ -100,7 +100,7 @@ REFERENCE_CAPABILITIES = {
 SKIP_SCAN_GLOBS = (
     "tests/parity/**/*.rs",
     "tests/*worker*.rs",
-    "crates/lite-server-worker/**/*.rs",
+    "crates/worker-*/**/*.rs",
     "python/tests/test_worker.py",
     "python/tests/test_chat_api.py",
 )

@@ -22,7 +22,8 @@ pub struct ActiveSequence<Input> {
 ///
 /// `Close` and `Error` are protocol signals, not payloads: the runtime emits
 /// the terminal Done/Error frame when it sees them.
-pub(crate) enum DecoupledEvent<O> {
+#[doc(hidden)]
+pub enum DecoupledEvent<O> {
     Item(O),
     Close,
     Error(BackendError),
@@ -50,7 +51,8 @@ impl<O> Clone for DecoupledSender<O> {
 }
 
 impl<O> DecoupledSender<O> {
-    pub(crate) fn new(tx: mpsc::Sender<DecoupledEvent<O>>, cancellation: Cancellation) -> Self {
+    #[doc(hidden)]
+    pub fn new(tx: mpsc::Sender<DecoupledEvent<O>>, cancellation: Cancellation) -> Self {
         Self { tx, cancellation }
     }
 
@@ -105,7 +107,8 @@ pub struct BidiChunk {
 }
 
 /// Commands the runtime delivers to an open bidi session.
-pub(crate) enum BidiCommand {
+#[doc(hidden)]
+pub enum BidiCommand {
     Chunk(BidiChunk),
     Close,
 }
@@ -127,7 +130,8 @@ impl<O> Clone for BidiSender<O> {
 }
 
 impl<O> BidiSender<O> {
-    pub(crate) fn new(tx: mpsc::Sender<O>, cancellation: Cancellation) -> Self {
+    #[doc(hidden)]
+    pub fn new(tx: mpsc::Sender<O>, cancellation: Cancellation) -> Self {
         Self { tx, cancellation }
     }
 

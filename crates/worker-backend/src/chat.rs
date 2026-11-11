@@ -6,8 +6,8 @@
 //! the backend owns the chat template, tokenization, tool parsing, and
 //! generation.
 //!
-//! The trait is object-safe so [`WorkerBuilder::openai`](crate::WorkerBuilder)
-//! can register it next to the ordinary [`Backend`](crate::Backend). The
+//! The trait is object-safe so `WorkerBuilder::openai` can register it next to
+//! the ordinary [`Backend`](crate::backend::Backend). The
 //! advertised capabilities must match the methods that return real data — the
 //! core gates requests on the handshake.
 
@@ -21,8 +21,8 @@ use worker_protocol::{
     EmbeddingRequest, EmbeddingResponse, OpenAiCapabilities,
 };
 
-use crate::context::RequestContext;
-use crate::error::BackendError;
+use worker_sdk::context::RequestContext;
+use worker_sdk::error::BackendError;
 
 /// Boxed future returned by the OpenAI surface.
 pub type OpenAiFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send + 'a>>;

@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crate::context::WorkerConfig;
+use worker_sdk::context::WorkerConfig;
 
 /// Parsed launch arguments.
 #[derive(Clone, Debug)]

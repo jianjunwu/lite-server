@@ -13,13 +13,13 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use worker_protocol::{CapabilitySet, WorkerMetadata};
 
-use crate::context::{
+use worker_sdk::context::{
     BatchContext, ChangeContext, ChangeOutcome, RequestContext, SetupContext, TeardownContext,
 };
-use crate::error::BackendError;
-use crate::routes::{RouteContext, RouteRequest, RouteResponse, RouteSpec};
-use crate::sender::{ActiveSequence, BidiSession, DecoupledSender, SequenceId};
-use crate::wire::{InboundRequest, WorkerResponse};
+use worker_sdk::error::BackendError;
+use worker_sdk::routes::{RouteContext, RouteRequest, RouteResponse, RouteSpec};
+use worker_sdk::sender::{ActiveSequence, BidiSession, DecoupledSender, SequenceId};
+use worker_sdk::wire::{InboundRequest, WorkerResponse};
 
 /// The single worker SDK trait.
 ///

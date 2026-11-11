@@ -1,6 +1,6 @@
 {
   "files": {
-    "crates/lite-server-worker/src/runtime/dispatch.rs": {
+    "crates/worker-runtime/src/runtime/dispatch.rs": {
       "expires": "0.9.0",
       "lines": 1682,
       "owner": "H13b"

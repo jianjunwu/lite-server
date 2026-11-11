@@ -25,12 +25,12 @@ use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
 
-use crate::backend::Backend;
-use crate::callback::Callback;
-use crate::context::{Cancellation, SetupContext, WorkerConfig};
-use crate::metrics::MetricsHandle;
+use worker_backend::backend::Backend;
+use worker_backend::callback::Callback;
+use worker_sdk::context::{Cancellation, SetupContext, WorkerConfig};
+use worker_sdk::metrics::MetricsHandle;
 use crate::pb::liteserver as pb;
-use crate::wire::Method;
+use worker_sdk::wire::Method;
 
 use dispatch::{CbState, Outcome, RuntimeState};
 
@@ -56,7 +56,7 @@ pub struct WorkerBuilder<B: Backend> {
     backend: B,
     callbacks: Vec<Arc<dyn Callback<B>>>,
     metadata: Option<WorkerMetadata>,
-    openai: Option<Arc<dyn crate::chat::ChatBackend>>,
+    openai: Option<Arc<dyn worker_backend::chat::ChatBackend>>,
 }
 
 impl<B: Backend> WorkerBuilder<B> {
@@ -73,7 +73,7 @@ impl<B: Backend> WorkerBuilder<B> {
     ///
     /// The adapter's declared capabilities are merged into the handshake, so
     /// the core only routes requests the adapter can actually serve.
-    pub fn openai(mut self, backend: Arc<dyn crate::chat::ChatBackend>) -> Self {
+    pub fn openai(mut self, backend: Arc<dyn worker_backend::chat::ChatBackend>) -> Self {
         self.openai = Some(backend);
         self
     }
@@ -206,7 +206,7 @@ async fn setup_backend<B: Backend>(
 
 fn build_handshake<B: Backend>(
     backend: &B,
-    openai: Option<&dyn crate::chat::ChatBackend>,
+    openai: Option<&dyn worker_backend::chat::ChatBackend>,
     worker_id: u32,
     metadata: WorkerMetadata,
     metrics: &MetricsHandle,
@@ -390,7 +390,7 @@ fn socket_loop<B: Backend>(
                     Ok(Outcome::Reply(response)) => outbound.send(response.encode_to_vec()),
                     Ok(_) => {}
                     Err(_) => {
-                        let error = crate::error::BackendError::internal("backend panicked");
+                        let error = worker_sdk::error::BackendError::internal("backend panicked");
                         let response = match stream_id {
                             Some(stream_id) => dispatch::stream_error_response(stream_id, &error),
                             None => dispatch::error_response(uid, &error),

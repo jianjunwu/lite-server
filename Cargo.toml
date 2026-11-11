@@ -2,6 +2,9 @@
 members = [
     "crates/lite-server-worker-protocol",
     "crates/worker-protocol",
+    "crates/worker-sdk",
+    "crates/worker-backend",
+    "crates/worker-runtime",
     "crates/lite-server-worker",
     "crates/lite-server-testkit",
 ]
@@ -12,6 +15,9 @@ default-members = [
     ".",
     "crates/lite-server-worker-protocol",
     "crates/worker-protocol",
+    "crates/worker-sdk",
+    "crates/worker-backend",
+    "crates/worker-runtime",
     "crates/lite-server-worker",
     "crates/lite-server-testkit",
 ]
@@ -32,6 +38,9 @@ lite-server-worker-protocol = { path = "crates/lite-server-worker-protocol", ver
 lite-server-worker = { path = "crates/lite-server-worker", version = "0.8.13-rc1" }
 lite-server-testkit = { path = "crates/lite-server-testkit" }
 worker-protocol = { path = "crates/worker-protocol", version = "0.8.13-rc1" }
+worker-sdk = { path = "crates/worker-sdk", version = "0.8.13-rc1" }
+worker-backend = { path = "crates/worker-backend", version = "0.8.13-rc1" }
+worker-runtime = { path = "crates/worker-runtime", version = "0.8.13-rc1" }
 
 async-trait = "0.1"
 bytes = { version = "1.8", features = ["serde"] }

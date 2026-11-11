@@ -7,36 +7,7 @@ rust-version.workspace = true
 description = "Rust worker runtime and SDK for lite-server backends"
 
 [dependencies]
-# Wire contract shared with the core: handshake, capabilities, backend identity.
 worker-protocol = { workspace = true }
-
-async-trait = { workspace = true }
-bytes = { workspace = true }
-futures = { workspace = true }
-# Loopback HTTP client for `ctx.server` (custom routes). Plain hyper/http, not
-# the core's axum/tonic transport stack: the SDK stays transport-independent.
-http = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true, features = ["client"] }
-hyper-util = { workspace = true }
-mime = { workspace = true }
-prost = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["fmt"] }
-zmq = { workspace = true }
-
-[build-dependencies]
-prost-build = { workspace = true }
-
-[dev-dependencies]
-tokio = { workspace = true }
-
-# Reference backend used by the contract kit and the core's Rust-backend e2e
-# test. It is a binary target so `cargo test` builds it alongside the crate.
-[[bin]]
-name = "echo-worker"
-path = "src/bin/echo-worker.rs"
+worker-sdk = { workspace = true }
+worker-backend = { workspace = true }
+worker-runtime = { workspace = true }

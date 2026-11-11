@@ -14,8 +14,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use lite_server_worker::pb::liteserver as pb;
-use lite_server_worker::{
+use worker_runtime::pb::liteserver as pb;
+use worker_protocol::{
     ChatMessage, ChatRequest, ChatResponse, CompletionRequest, CompletionResponse,
     EmbeddingRequest, EmbeddingResponse,
 };

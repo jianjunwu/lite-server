@@ -1681,24 +1681,10 @@ dependencies = [
 name = "lite-server-worker"
 version = "0.8.13-rc1"
 dependencies = [
- "async-trait",
- "bytes",
- "futures",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "mime",
- "prost",
- "prost-build",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "tracing-subscriber",
+ "worker-backend",
  "worker-protocol",
- "zmq",
+ "worker-runtime",
+ "worker-sdk",
 ]
 
 [[package]]
@@ -4362,11 +4348,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "worker-backend"
+version = "0.8.13-rc1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "worker-protocol",
+ "worker-sdk",
+]
+
+[[package]]
 name = "worker-protocol"
 version = "0.8.13-rc1"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "worker-runtime"
+version = "0.8.13-rc1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "mime",
+ "prost",
+ "prost-build",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "worker-backend",
+ "worker-protocol",
+ "worker-sdk",
+ "zmq",
+]
+
+[[package]]
+name = "worker-sdk"
+version = "0.8.13-rc1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "worker-protocol",
 ]
 
 [[package]]

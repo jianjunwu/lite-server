@@ -1,7 +1,7 @@
 //! End-to-end coverage for the Rust worker backend.
 //!
 //! Boots the real core with `backend: rust`, loads the `echo-worker` reference
-//! backend built from `crates/lite-server-worker`, and exercises the same HTTP
+//! backend built from `crates/worker-runtime`, and exercises the same HTTP
 //! surface a Python worker serves.
 
 #![cfg(unix)]
@@ -34,7 +34,7 @@ fn echo_worker_bin() -> PathBuf {
         .join("echo-worker");
     assert!(
         candidate.is_file(),
-        "missing {} — build it with `cargo build -p lite-server-worker --bin echo-worker`",
+        "missing {} — build it with `cargo build -p worker-runtime --bin echo-worker`",
         candidate.display()
     );
     candidate

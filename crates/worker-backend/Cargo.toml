@@ -1,0 +1,16 @@
+[package]
+name = "worker-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Backend and callback traits for lite-server worker authors"
+publish = false
+
+[dependencies]
+worker-protocol = { workspace = true }
+worker-sdk = { workspace = true }
+
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
