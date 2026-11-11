@@ -32,7 +32,8 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 (CI)
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = Path("tools/file-size-baseline.json")
 LIMIT = 1000
-SCAN_ROOTS = ("src", "tests", "benches")
+SCAN_ROOTS = ("src", "tests", "benches", "examples", "benchmarks")
+CRATE_SCAN_ROOTS = ("src", "tests", "benches", "examples")
 
 RAW_STRING_RE = re.compile(r'(?:b?r)(?P<hashes>#*)"')
 CHAR_LITERAL_RE = re.compile(r"'(?:\\.|[^\\'\n])'")
@@ -175,7 +176,8 @@ def scan_roots(root: Path) -> list[FileSize]:
     crates = root / "crates"
     if crates.is_dir():
         for crate_dir in sorted(path for path in crates.iterdir() if path.is_dir()):
-            sizes.extend(scan(root, f"crates/{crate_dir.name}/src"))
+            for relative in CRATE_SCAN_ROOTS:
+                sizes.extend(scan(root, f"crates/{crate_dir.name}/{relative}"))
     return sorted(sizes, key=lambda size: size.path)
 
 
