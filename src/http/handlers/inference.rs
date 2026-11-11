@@ -245,7 +245,7 @@ pub async fn generate_version_handler(
 
 /// Protocol-aware infer entry point (D11): T1 pre-filter + T2 envelope
 /// resolution select the semantic protocol; errors cross the
-/// [`ProtocolError`](crate::error::ProtocolError) boundary for rendering. The
+/// [`ProtocolError`] boundary for rendering. The
 /// `binary_data_output` response conversion runs after that boundary.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_infer(

@@ -512,8 +512,8 @@ impl WorkerZmqClient {
         self.send_with_timeout(request, ZMQ_RESPONSE_TIMEOUT).await
     }
 
-    /// Like [`send`], but the response wait is bounded by `timeout` instead of
-    /// the [`ZMQ_RESPONSE_TIMEOUT`] backstop.
+    /// Like [`Self::send`], but the response wait is bounded by `timeout` instead of
+    /// the `ZMQ_RESPONSE_TIMEOUT` backstop.
     pub async fn send_with_timeout(
         &self,
         request: pb::Request,
@@ -608,7 +608,7 @@ impl WorkerZmqClient {
     ///
     /// ZMQ PAIR has no peer-disconnect event, so without this the entries
     /// linger until their caller-side timeouts (request_timeout, else the
-    /// [`ZMQ_RESPONSE_TIMEOUT`] backstop). The transport stays usable: the
+    /// `ZMQ_RESPONSE_TIMEOUT` backstop). The transport stays usable: the
     /// bound socket outlives the worker and a respawned peer reconnects to
     /// it. Best-effort: a full/closed command channel (flood or teardown)
     /// falls back to the timeout path with a warn.

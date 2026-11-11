@@ -12,5 +12,9 @@ worker-sdk = { workspace = true }
 worker-backend = { workspace = true }
 worker-runtime = { workspace = true }
 
+[dev-dependencies]
+# The crate-level Backend example uses serde_json in its doctest.
+serde_json = { workspace = true }
+
 [lints]
 workspace = true

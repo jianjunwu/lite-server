@@ -88,7 +88,7 @@ impl<'a> opentelemetry::propagation::Injector for HeadersInjector<'a> {
 
 /// Extract the inbound OTel parent context from HTTP headers (D21 single-source).
 /// Returns an empty `Context` when no propagator is configured (telemetry off).
-/// Inbound baggage is scrubbed per the installed [`BaggagePolicy`] (§4.0.7).
+/// Inbound baggage is scrubbed per the installed `BaggagePolicy` (§4.0.7).
 pub fn extract(headers: &axum::http::HeaderMap) -> Context {
     let cx =
         opentelemetry::global::get_text_map_propagator(|p| p.extract(&HeaderExtractor(headers)));
@@ -96,7 +96,7 @@ pub fn extract(headers: &axum::http::HeaderMap) -> Context {
 }
 
 /// Extract the inbound OTel parent context from gRPC metadata.
-/// Inbound baggage is scrubbed per the installed [`BaggagePolicy`] (§4.0.7).
+/// Inbound baggage is scrubbed per the installed `BaggagePolicy` (§4.0.7).
 pub fn extract_grpc(metadata: &tonic::metadata::MetadataMap) -> Context {
     let cx =
         opentelemetry::global::get_text_map_propagator(|p| p.extract(&MetadataExtractor(metadata)));

@@ -704,7 +704,7 @@ pub struct LoggingConfig {
     pub max_size: usize,
     /// Number of rotated log files to keep
     pub backup_count: usize,
-    /// Inject the system hostname into log filenames (server.log -> server-<host>.log)
+    /// Inject the system hostname into log filenames (server.log -> `server-<host>.log`)
     pub hostname_in_log_name: bool,
 }
 
@@ -1795,6 +1795,10 @@ fn warn_unknown_key_once(source: &str, path: &str) {
     }
 }
 
+/// # Errors
+///
+/// Returns an error when the file cannot be read, the YAML does not parse, or
+/// the resulting configuration fails validation.
 pub fn load_config(path: &str) -> anyhow::Result<Config> {
     let content = std::fs::read_to_string(path)?;
     let config: Config = deserialize_with_unknown_key_warnings(path, &content)?;
@@ -1802,6 +1806,10 @@ pub fn load_config(path: &str) -> anyhow::Result<Config> {
     Ok(config)
 }
 
+/// # Errors
+///
+/// Returns an error when the file cannot be read or parsed, an auth key names
+/// an unset environment variable, or the warmup policy is invalid.
 pub fn load_model_config(path: &Path) -> anyhow::Result<ModelConfig> {
     if !path.exists() {
         return Ok(ModelConfig::default());
@@ -1822,6 +1830,10 @@ pub fn load_model_config(path: &Path) -> anyhow::Result<ModelConfig> {
 /// dry-run / pre-write gate): the same serde parse, env expansion and warmup
 /// sentinel as [`load_model_config`], plus the duration/range gate the reload
 /// chain applies after model_defaults.
+/// # Errors
+///
+/// Returns an error when the YAML cannot be parsed, an auth key names an unset
+/// environment variable, or the warmup/range validation fails.
 pub fn validate_model_config_yaml(content: &str) -> anyhow::Result<ModelConfig> {
     let mut config: ModelConfig =
         deserialize_with_unknown_key_warnings("config.yaml (validation)", content)?;

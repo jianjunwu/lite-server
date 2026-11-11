@@ -11,6 +11,8 @@ slow-timeout = { period = "180s", terminate-after = 2 }
 # CI keeps one retry for environmental startup flakes; a retry is reported,
 # not silently swallowed.
 [profile.ci]
+# Integration tests boot real servers and share ports/global state.
+test-threads = 1
 retries = 1
 fail-fast = false
 slow-timeout = { period = "180s", terminate-after = 2 }

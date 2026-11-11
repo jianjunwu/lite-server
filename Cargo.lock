@@ -1758,6 +1758,7 @@ dependencies = [
 name = "lite-server-worker"
 version = "0.8.13-rc1"
 dependencies = [
+ "serde_json",
  "worker-backend",
  "worker-protocol",
  "worker-runtime",

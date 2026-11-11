@@ -151,7 +151,7 @@ pub struct EnsemblePlan {
     /// D13/E6-skip channel). Index-aligned with `steps`.
     pub conditional_refs: Vec<Vec<String>>,
     /// P1 (batch 6): per-step referenced CONTEXT keys, parse-computed from
-    /// the step's input refs (derivation mirrors [`resolve_ref`]). Spawn-time
+    /// the step's input refs (derivation mirrors `resolve_ref`). Spawn-time
     /// clones select these keys instead of the whole table — the deep-copy
     /// of every sibling output per spawn is eliminated. Index-aligned with
     /// `steps`.

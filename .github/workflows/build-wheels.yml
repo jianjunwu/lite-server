@@ -54,11 +54,18 @@ jobs:
       - name: Install Python dependencies
         run: pip install -e ".[dev]"
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Run Rust tests
         env:
           # Snapshot mismatches fail the run; CI never rewrites .snap files.
           INSTA_UPDATE: no
-        run: cargo test -- --test-threads=1
+        run: cargo nextest run --profile ci
+
+      # nextest does not execute doctests; run them as a separate tier.
+      - name: Run doctests
+        run: cargo test --doc
 
   cargo-test-flaky:
     name: Rust flaky tests (${{ matrix.os }})

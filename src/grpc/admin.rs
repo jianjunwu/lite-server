@@ -9,7 +9,7 @@
 //! operation /
 //! target / before-after / result.
 //!
-//! Errors reuse the centralized mapper [`super::app_error_to_grpc_status`]
+//! Errors reuse the centralized mapper `super::app_error_to_grpc_status`
 //! (D4 — no inline mapping here). Access control (fail-closed admin) lands in
 //! P7-1; until then Admin is reachable wherever the gRPC server binds (parity
 //! with the current HTTP admin surface, which is open to the bind address).

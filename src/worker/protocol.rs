@@ -118,6 +118,12 @@ impl WorkerHandshake {
     }
 
     /// Parse a ready/failure line, accepting v2 and the legacy v1 shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HandshakeParseError::UnsupportedVersion`] when the worker
+    /// declares an out-of-range protocol version and
+    /// [`HandshakeParseError::Json`] when the line is not a handshake.
     pub fn parse(line: &str) -> Result<Self, HandshakeParseError> {
         let probe: HandshakeVersionProbe =
             serde_json::from_str(line).map_err(|e| HandshakeParseError::Json(e.to_string()))?;

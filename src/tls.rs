@@ -367,7 +367,7 @@ impl RotatingTlsAcceptor {
 /// L4: wraps the post-handshake TLS stream so the
 /// `liteserver_http_connections{transport="tls"}` gauge is held for exactly
 /// the connection's lifetime (inc at accept, dec when hyper drops the stream
-/// at connection end). Pure delegation otherwise. Unpin: TlsStream<TcpStream>
+/// at connection end). Pure delegation otherwise. Unpin: `TlsStream<TcpStream>`
 /// is Unpin, so plain field access suffices (no pin-project — it forbids a
 /// Drop impl).
 pub struct CountedTlsStream {

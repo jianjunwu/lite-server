@@ -65,7 +65,7 @@ impl StepResults {
 ///
 /// `Envelope` is the MIMO request-side wire form (D31/D32): a KServe JSON
 /// head plus the binary tail — internal only, produced by the transport
-/// de-framing shims and consumed by [`parse_root_inputs`]; it NEVER flows
+/// de-framing shims and consumed by `parse_root_inputs`; it NEVER flows
 /// on a DAG edge (I1-I3 make every step output Json or Binary).
 #[derive(Debug, PartialEq)]
 pub enum EnsembleValue {

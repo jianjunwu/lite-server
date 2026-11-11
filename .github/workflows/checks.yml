@@ -10,9 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  # Rust 格式与 lint 门禁（loomx 模式）：rust-toolchain.toml 固定 channel，
-  # `rustup show` 物化 pin（不重申版本）；单 ubuntu job，分钟级，先于编译
-  # 测试栈给出反馈。
+  # Rust format and lint gate: rust-toolchain.toml pins the channel and
+  # `rustup show` materializes it (no version restated here). One ubuntu job
+  # gives fast feedback before the compile-and-test matrix.
   rust-lint:
     name: cargo fmt + clippy (-D warnings)
     runs-on: ubuntu-latest
@@ -26,6 +26,21 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+  # Public documentation contract: broken intra-doc links, unclosed HTML, and
+  # private-item links fail the build. Run over the workspace so the published
+  # facades stay clean.
+  rustdoc:
+    name: rustdoc (-D warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Install protoc and libzmq (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - name: Document the workspace
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 
   # Agent Notes: path/format gate + frozen archive seals. Rules live in
   # .agents/notes/README.md; the gate checks structure and hashes, not prose.

@@ -28,7 +28,7 @@ use super::*;
 /// versions bypass the snapshot entirely.
 ///
 /// E1 (batch 3): the NESTING CHAIN itself is NOT shared — each recursion
-/// level extends its own immutable chain ([`extend_ancestor_chain`]) and
+/// level extends its own immutable chain (`extend_ancestor_chain`) and
 /// passes it down, so a concurrent sibling's in-flight child run can never
 /// be misread as an ancestor of this branch (B1: the flat shared Vec
 /// conflated sibling fan-out with recursion). Only the version table above
@@ -309,7 +309,7 @@ pub struct EnsembleStream {
     /// D18/D25: chain handles — the single source of truth for the chain's
     /// streams (tail included). Batch 0 = the tail stream alone; batch 2 =
     /// every streaming step on the pipeline chain, pushed by the chain tasks
-    /// as they open (tail first — chain[0] always mirrors the top-level
+    /// as they open (tail first — `chain[0]` always mirrors the top-level
     /// fields, so adapters that only read the quick-access fields stay
     /// unchanged). Cancellation broadcasts over this list.
     pub chain: Arc<std::sync::Mutex<Vec<StreamHandle>>>,
