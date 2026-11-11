@@ -55,6 +55,9 @@ jobs:
         run: pip install -e ".[dev]"
 
       - name: Run Rust tests
+        env:
+          # Snapshot mismatches fail the run; CI never rewrites .snap files.
+          INSTA_UPDATE: no
         run: cargo test -- --test-threads=1
 
   cargo-test-flaky:
