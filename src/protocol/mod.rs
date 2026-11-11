@@ -22,6 +22,15 @@ pub use codec_openai as openai_codec;
 mod tests;
 
 pub use client_protocol::{ApiProtocol, CanonicalError, ErrorStatus};
+/// Stable label for protocol-aware spans and logs.
+#[must_use]
+pub(crate) fn api_protocol_label(protocol: ApiProtocol) -> &'static str {
+    match protocol {
+        ApiProtocol::Legacy => "native",
+        ApiProtocol::Kserve => "kserve",
+        ApiProtocol::OpenaiCompact => "openai",
+    }
+}
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

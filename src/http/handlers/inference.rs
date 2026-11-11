@@ -2,11 +2,10 @@ use super::*;
 use crate::application::ir::ProtocolCodec;
 use crate::error::{AppError, ProtocolError};
 use crate::http::state::AppState;
-use crate::metrics::prometheus;
-use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
 use crate::request_context::{ProtocolHint, RequestContext};
 use crate::worker::protocol::WorkerResponseStatus;
+use crate::{metrics::prometheus, proto::liteserver as pb};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -15,8 +14,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::error;
-use tracing::Instrument;
+use tracing::{error, Instrument};
 
 // ===== Inference =====
 
@@ -338,8 +336,10 @@ async fn do_infer(
     openai_endpoint: Option<crate::application::ir::OpenAiEndpoint>,
 ) -> Result<Response, AppError> {
     let request_id = cx.request_id.clone();
+    let protocol_label = crate::protocol::api_protocol_label(protocol);
     let span = tracing::info_span!(
         "inference",
+        protocol = protocol_label,
         model = %model_name,
         version = version.as_deref().unwrap_or("auto"),
         request_id = %request_id,

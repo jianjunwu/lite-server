@@ -237,10 +237,19 @@ async fn observability_middleware(mut request: Request, next: Next) -> Response 
     // 只能看到 span 创建时的属性，后 record 的不可见。
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    let protocol = if path.starts_with("/v1/") {
+        "openai"
+    } else if path.starts_with("/v2/") {
+        "kserve"
+    } else {
+        "native"
+    };
     let span = tracing::info_span!(
         "http.server",
         "http.request.method" = %method,
         "url.path" = %path,
+        "route" = %path,
+        protocol,
         "endpoint.class" = crate::access_control::classify_http_path(&path).as_str(),
         "http.response.status_code" = tracing::field::Empty,
         trace_id = tracing::field::Empty,

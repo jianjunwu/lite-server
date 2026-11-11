@@ -22,7 +22,7 @@
     },
     "src/grpc/mod.rs": {
       "expires": "0.10.0",
-      "lines": 3541,
+      "lines": 3540,
       "owner": "H15"
     },
     "src/http/handlers/admin.rs": {

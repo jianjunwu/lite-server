@@ -3,16 +3,11 @@
 // 边界而非热路径,模块级放行 result_large_err(对齐 tonic 生态惯例;与
 // AppError 侧 adf47bb Box 化根治的决定不冲突——那里的 Err 是自控类型)。
 #![allow(clippy::result_large_err)]
-use crate::access_control::EndpointClass;
-use crate::callback::CallbackRunner;
-use crate::error::AppError;
-use crate::http::state::AppState;
-use crate::proto::liteserver as pb;
-use crate::registry::ModelRegistry;
-use crate::worker::WorkerManager;
-use std::path::PathBuf;
-use std::sync::Arc;
+use crate::{access_control::EndpointClass, callback::CallbackRunner, error::AppError};
+use crate::{http::state::AppState, proto::liteserver as pb};
+use crate::{registry::ModelRegistry, worker::WorkerManager};
 use std::time::{Duration, Instant};
+use std::{path::PathBuf, sync::Arc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{warn, Instrument};
@@ -213,6 +208,7 @@ impl LiteServer for GrpcService {
         let body_kind = crate::grpc::payload::body_kind_label(&request.get_ref().headers);
         let span = tracing::info_span!(
             "inference",
+            protocol = "grpc",
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
@@ -301,6 +297,7 @@ impl LiteServer for GrpcService {
         let body_kind = crate::grpc::payload::body_kind_label(&request.get_ref().headers);
         let span = tracing::info_span!(
             "inference",
+            protocol = "grpc",
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
@@ -403,6 +400,7 @@ impl LiteServer for GrpcService {
         let body_kind = crate::grpc::payload::body_kind_label(&request.get_ref().headers);
         let span = tracing::info_span!(
             "inference",
+            protocol = "grpc",
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
@@ -506,6 +504,7 @@ impl LiteServer for GrpcService {
         let body_kind = crate::grpc::payload::body_kind_label(&request.get_ref().headers);
         let span = tracing::info_span!(
             "inference",
+            protocol = "grpc",
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
