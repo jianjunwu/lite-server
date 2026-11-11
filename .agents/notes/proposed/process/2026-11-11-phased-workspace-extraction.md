@@ -180,9 +180,12 @@ for the physical layout; application code depends downward on
   `lite_server::http`, `lite_server::grpc`, `lite_server::protocol`, and
   `lite_server::proto` keep working, and the composition root only assembles.
   H15 may slip to 0.9.x without blocking 0.9.0.
-  Follow-up: `tools/check_architecture.py` still scans only `src/`; now
-  that the codec, engine, and transport crates hold most modules, extend it
-  to scan the crate roots so the layering rules keep covering the moved code.
+  The gate now scans the core `src/` tree and every `crates/*/src` root.
+  Module rules are scoped to the crates that own the module, crate rules
+  enforce the extracted-crate boundaries, and the checked-in module graph
+  qualifies crate modules and records workspace edges. The only baseline
+  exception is `inference_queue -> transport::zmq::WorkerZmqClient`, owned by
+  H14 and expiring with 0.10.0.
 - **H16**: file-size ratchet, described below.
 
 The H13a-d/H15/H16 slice IDs are recorded in the

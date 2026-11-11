@@ -1,10 +1,20 @@
 #!/usr/bin/env python3
 """Enforce the 0.9.0 layering rule and the checked-in module graph.
 
-The gate parses Rust ``use`` statements and inline ``crate::`` paths, builds the
-top-level module graph, and checks forbidden edges against a path-precise
+The gate parses Rust ``use`` statements and inline ``crate::`` paths from the
+core ``src/`` tree and every ``crates/*/src`` workspace member, builds the
+module and crate graph, and checks forbidden edges against a path-precise
 allowlist. The architectural target and rationale live in
 ``.agents/notes/proposed/architecture/2026-11-10-layered-request-context-and-seams.md``.
+
+Two rule families cover the physical layout:
+
+* ``ModuleRule`` scopes a top-level module name inside one or more crates and
+  forbids transport modules (``crate::http``) or transport crate roots
+  (``axum``) from it.
+* ``CrateRule`` scopes a whole crate and forbids workspace or third-party
+  dependencies at the crate boundary (``codec-*`` must not depend on
+  ``engine``).
 
 The allowlist is path-precise on purpose: allowing ``ensemble -> http::state::AppState``
 does not allow a new ``ensemble -> http::handlers::...`` edge. When a slice fixes
@@ -29,61 +39,180 @@ from pathlib import Path
 DEFAULT_GRAPH = Path("tools/architecture/module-graph.json")
 DEFAULT_ALLOWLIST = Path("tools/architecture/allowlist.json")
 
+CORE_CRATE = "lite_server"
+WORKSPACE_CRATE_PREFIX = "crates"
+
 # Transport crates banned inside the hexagon and the client-protocol codecs.
 TRANSPORT_CRATES = frozenset({"axum", "tonic", "zmq", "tower", "hyper", "http"})
 TRANSPORT_MODULES = frozenset({"http", "grpc", "transport"})
 
+# Crates that only the composition root or a transport adapter may depend on.
+ADAPTER_CRATES = frozenset(
+    {
+        "transport_common",
+        "transport_http",
+        "transport_grpc",
+        "codec_native",
+        "codec_kserve",
+        "codec_openai",
+        "launcher_python",
+        "launcher_rust",
+        "connector_external",
+    }
+)
+
 
 @dataclass(frozen=True)
-class Rule:
-    """One named layering rule."""
+class ModuleRule:
+    """One named rule scoped to top-level modules inside one or more crates.
+
+    ``crates`` empty means every crate. Rules whose source module does not
+    exist yet are dormant; they start enforcing as soon as the module lands, so
+    a new layer cannot be added without the rule.
+    """
 
     name: str
     sources: frozenset[str]
+    crates: frozenset[str] = frozenset()
     forbidden_modules: frozenset[str] = frozenset()
     forbidden_crates: frozenset[str] = frozenset()
 
 
-# Current module names plus the target names from the architecture note. Rules
-# whose source module does not exist yet are dormant; they start enforcing as
-# soon as the module lands, so a new layer cannot be added without the rule.
-RULES = (
-    Rule(
+@dataclass(frozen=True)
+class CrateRule:
+    """One named rule scoped to a whole crate, including cross-crate imports."""
+
+    name: str
+    crates: frozenset[str]
+    forbidden_crates: frozenset[str] = frozenset()
+    forbidden_modules: frozenset[str] = frozenset()
+
+
+ENGINE_CRATES = frozenset({CORE_CRATE, "engine"})
+
+MODULE_RULES = (
+    ModuleRule(
         "domain-pure",
         frozenset({"domain"}),
+        crates=ENGINE_CRATES,
         forbidden_modules=TRANSPORT_MODULES,
         forbidden_crates=TRANSPORT_CRATES,
     ),
-    Rule(
+    ModuleRule(
         "application-pure",
         frozenset({"application"}),
+        crates=ENGINE_CRATES,
         forbidden_modules=TRANSPORT_MODULES,
         forbidden_crates=TRANSPORT_CRATES,
     ),
-    Rule(
+    ModuleRule(
         # `protocol` is the 0.8 name; `client_protocol` is the target module.
+        # Scoped to the core: `transport-http` has its own `protocol` module
+        # that legitimately owns transport-specific detection.
         "client-protocol-pure",
         frozenset({"protocol", "client_protocol"}),
+        crates=frozenset({CORE_CRATE}),
         forbidden_modules=TRANSPORT_MODULES,
         forbidden_crates=TRANSPORT_CRATES,
     ),
-    Rule("worker-no-http", frozenset({"worker"}), forbidden_modules=frozenset({"http"})),
-    Rule(
-        "ensemble-no-http",
-        frozenset({"ensemble"}),
+    ModuleRule(
+        "worker-no-http",
+        frozenset({"worker"}),
+        crates=ENGINE_CRATES,
         forbidden_modules=frozenset({"http"}),
     ),
-    Rule(
+    ModuleRule(
+        "ensemble-no-http",
+        frozenset({"ensemble"}),
+        crates=ENGINE_CRATES,
+        forbidden_modules=frozenset({"http"}),
+    ),
+    ModuleRule(
         "registry-no-server",
         frozenset({"registry"}),
+        crates=ENGINE_CRATES,
         forbidden_modules=frozenset({"server"}),
     ),
     # Documented 0.10 exception: the queue owns the concrete ZMQ client until
-    # the WorkerTransport port lands.
-    Rule(
+    # the WorkerTransport port lands. The allowlist carries the exact path.
+    ModuleRule(
         "queue-no-concrete-transport",
         frozenset({"inference_queue"}),
+        crates=ENGINE_CRATES,
         forbidden_modules=frozenset({"transport"}),
+    ),
+)
+
+CRATE_RULES = (
+    CrateRule(
+        "client-protocol-pure",
+        frozenset({"client_protocol"}),
+        forbidden_crates=TRANSPORT_CRATES | ADAPTER_CRATES | frozenset({"engine"}),
+    ),
+    CrateRule(
+        "codec-pure",
+        frozenset({"codec_native", "codec_kserve", "codec_openai"}),
+        forbidden_crates=TRANSPORT_CRATES
+        | ADAPTER_CRATES
+        | frozenset({"engine"}),
+    ),
+    CrateRule(
+        # The engine is transport-neutral. `tonic` is allowed only behind the
+        # optional telemetry feature (OTLP metadata), and `zmq` stays until the
+        # WorkerTransport port removes the concrete client.
+        "engine-no-transport",
+        frozenset({"engine"}),
+        forbidden_crates=frozenset(
+            {"axum", "transport_http", "transport_grpc"}
+        )
+        | ADAPTER_CRATES,
+        forbidden_modules=frozenset({"http", "grpc"}),
+    ),
+    CrateRule(
+        "transport-common-neutral",
+        frozenset({"transport_common"}),
+        forbidden_crates=frozenset({"axum", "tonic", "transport_http", "transport_grpc"}),
+    ),
+    CrateRule(
+        "transport-http-sealed",
+        frozenset({"transport_http"}),
+        forbidden_crates=frozenset({"tonic", "transport_grpc"}),
+    ),
+    CrateRule(
+        "transport-grpc-sealed",
+        frozenset({"transport_grpc"}),
+        forbidden_crates=frozenset({"axum", "transport_http"}),
+    ),
+    CrateRule(
+        "worker-protocol-leaf",
+        frozenset({"worker_protocol"}),
+        forbidden_crates=frozenset(
+            {"worker_sdk", "worker_backend", "worker_runtime", "zmq", "axum", "tonic"}
+        ),
+    ),
+    CrateRule(
+        "worker-sdk-leaf",
+        frozenset({"worker_sdk"}),
+        forbidden_crates=frozenset(
+            {"worker_backend", "worker_runtime", "zmq", "axum", "tonic"}
+        ),
+    ),
+    CrateRule(
+        "worker-backend-leaf",
+        frozenset({"worker_backend"}),
+        forbidden_crates=frozenset({"worker_runtime", "zmq", "axum", "tonic"}),
+    ),
+    CrateRule(
+        "worker-runtime-transport-only",
+        frozenset({"worker_runtime"}),
+        forbidden_crates=frozenset({"axum", "tonic"}),
+    ),
+    CrateRule(
+        "proto-leaf",
+        frozenset({"liteserver_proto"}),
+        forbidden_crates=frozenset(
+            {"engine", "client_protocol", "transport_common", "transport_http", "transport_grpc"}
+        ),
     ),
 )
 
@@ -99,11 +228,16 @@ NON_CRATE_ROOTS = frozenset({"self", "super", "std", "core", "alloc"})
 
 @dataclass(frozen=True)
 class Edge:
-    """One dependency observed in one source module."""
+    """One dependency observed in one source module.
 
+    ``kind`` is ``intra`` for ``crate::`` paths, ``workspace`` for another
+    workspace crate, and ``external`` for a third-party crate.
+    """
+
+    crate: str
     source_module: str
     target_path: str
-    external: bool
+    kind: str
     locations: tuple[str, ...]
 
 
@@ -296,10 +430,16 @@ def line_number(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def collect_imports(source: str) -> list[tuple[str, bool, int]]:
-    """Return ``(target_path, external, line)`` for one Rust source file."""
+def collect_imports(
+    source: str, workspace_crates: frozenset[str] = frozenset()
+) -> list[tuple[str, str, int]]:
+    """Return ``(target_path, kind, line)`` for one Rust source file.
+
+    ``kind`` is ``intra`` for ``crate::`` paths, ``workspace`` for another
+    workspace member, and ``external`` for everything else.
+    """
     clean = strip_test_modules(strip_noise(source))
-    imports: list[tuple[str, bool, int]] = []
+    imports: list[tuple[str, str, int]] = []
 
     for match in USE_RE.finditer(clean):
         line = line_number(clean, match.start())
@@ -311,17 +451,19 @@ def collect_imports(source: str) -> list[tuple[str, bool, int]]:
             if root == "crate":
                 target = path[len("crate::") :]
                 if target:
-                    imports.append((target, False, line))
+                    imports.append((target, "intra", line))
             elif root in NON_CRATE_ROOTS:
                 continue
+            elif root in workspace_crates:
+                imports.append((path, "workspace", line))
             else:
-                imports.append((path, True, line))
+                imports.append((path, "external", line))
 
     # Inline paths such as `crate::http::handlers::foo()` and macro arguments.
     for match in CRATE_PATH_RE.finditer(clean):
         target = match.group(0)[len("crate::") :]
         if target:
-            imports.append((target, False, line_number(clean, match.start())))
+            imports.append((target, "intra", line_number(clean, match.start())))
 
     return imports
 
@@ -343,40 +485,85 @@ def is_test_module(module: str) -> bool:
     return module.split("::")[-1] == "tests"
 
 
-def collect_edges(root: Path, errors: list[str]) -> dict[tuple[str, str], Edge]:
-    """Walk ``src/`` and index every distinct module/path edge."""
-    src = root / "src"
-    if not src.is_dir():
-        errors.append(f"structure: {src} is not a directory")
+PACKAGE_NAME_RE = re.compile(r'^name\s*=\s*"([^"]+)"', re.MULTILINE)
+
+
+def workspace_crates(root: Path) -> dict[str, Path]:
+    """Return ``{crate_name: crate_root}`` for every ``crates/*`` member.
+
+    Names are normalized to Rust identifiers (``transport-http`` ->
+    ``transport_http``), matching the root of a ``use`` path.
+    """
+    crates: dict[str, Path] = {}
+    crates_dir = root / WORKSPACE_CRATE_PREFIX
+    if not crates_dir.is_dir():
+        return crates
+    for manifest in sorted(crates_dir.glob("*/Cargo.toml")):
+        try:
+            text = manifest.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        package = re.search(
+            r"^\[package\](?P<body>.*?)(?=^\[|\Z)", text, re.M | re.S
+        )
+        match = PACKAGE_NAME_RE.search(package.group("body")) if package else None
+        name = match.group(1) if match else manifest.parent.name
+        crates[name.replace("-", "_")] = manifest.parent
+    return crates
+
+
+def qualified_module(crate: str, module: str) -> str:
+    """Qualify a module name for the graph; core modules stay unprefixed."""
+    if not module:
+        return crate
+    return module if crate == CORE_CRATE else f"{crate}::{module}"
+
+
+def collect_edges(root: Path, errors: list[str]) -> dict[tuple[str, str, str, str], Edge]:
+    """Walk the core ``src/`` and every crate root, indexing distinct edges."""
+    core_src = root / "src"
+    if not core_src.is_dir():
+        errors.append(f"structure: {core_src} is not a directory")
         return {}
 
-    edges: dict[tuple[str, str], Edge] = {}
-    for path in sorted(src.rglob("*.rs")):
-        relative = path.relative_to(root)
-        module = module_path(relative)
-        if module is None or is_test_module(module):
-            continue
-        try:
-            source = path.read_text(encoding="utf-8")
-        except OSError as exc:
-            errors.append(f"read: {relative}: {exc}")
-            continue
-        for target, external, line in collect_imports(source):
-            top = source_top(module)
-            if top == target.split("::", 1)[0]:
+    crates = workspace_crates(root)
+    workspace_names = frozenset(crates)
+    roots = [(CORE_CRATE, core_src)]
+    roots.extend(
+        (name, crate_root / "src")
+        for name, crate_root in sorted(crates.items())
+        if (crate_root / "src").is_dir()
+    )
+
+    edges: dict[tuple[str, str, str, str], Edge] = {}
+    for crate, src in roots:
+        for path in sorted(src.rglob("*.rs")):
+            relative = path.relative_to(root)
+            module = module_path(path.relative_to(src))
+            if module is None:
+                # `lib.rs`/`main.rs` are the crate root: their imports are
+                # composition-root edges and must be checked too.
+                if path.name not in ("lib.rs", "main.rs"):
+                    continue
+                module = ""
+            if is_test_module(module):
                 continue
-            key = (module, target)
-            location = f"{relative.as_posix()}:{line}"
-            existing = edges.get(key)
-            if existing is None:
-                edges[key] = Edge(module, target, external, (location,))
-            else:
-                edges[key] = Edge(
-                    module,
-                    target,
-                    external,
-                    tuple(sorted(set(existing.locations) | {location})),
-                )
+            try:
+                source = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                errors.append(f"read: {relative}: {exc}")
+                continue
+            for target, kind, line in collect_imports(source, workspace_names):
+                # Intra-crate self-edges carry no layering signal.
+                if kind == "intra" and source_top(module) == target.split("::", 1)[0]:
+                    continue
+                key = (crate, module, kind, target)
+                location = f"{relative.as_posix()}:{line}"
+                existing = edges.get(key)
+                locations = (location,)
+                if existing is not None:
+                    locations = tuple(sorted(set(existing.locations) | {location}))
+                edges[key] = Edge(crate, module, target, kind, locations)
     return edges
 
 
@@ -384,57 +571,96 @@ def source_top(module: str) -> str:
     return module.split("::", 1)[0]
 
 
+def _merge_violation(
+    violations: dict[tuple[str, str], tuple[Edge, tuple[str, ...]]],
+    key: tuple[str, str],
+    edge: Edge,
+    names: tuple[str, ...],
+) -> None:
+    existing = violations.get(key)
+    if existing is None:
+        violations[key] = (edge, names)
+        return
+    first, previous = existing
+    merged = Edge(
+        first.crate,
+        first.source_module,
+        first.target_path,
+        first.kind,
+        tuple(sorted(set(first.locations) | set(edge.locations))),
+    )
+    violations[key] = (merged, tuple(sorted(set(previous) | set(names))))
+
+
 def evaluate(
-    edges: dict[tuple[str, str], Edge],
+    edges: dict[tuple[str, str, str, str], Edge],
 ) -> dict[tuple[str, str], tuple[Edge, tuple[str, ...]]]:
-    """Return violations keyed by ``(top-level source, target path)``."""
+    """Return violations keyed by ``(source module or crate, target path)``."""
     violations: dict[tuple[str, str], tuple[Edge, tuple[str, ...]]] = {}
     for edge in edges.values():
         top = source_top(edge.source_module)
         target_top = edge.target_path.split("::", 1)[0]
-        matched = tuple(
-            rule.name
-            for rule in RULES
-            if top in rule.sources
-            and (
-                (edge.external and target_top in rule.forbidden_crates)
-                or (not edge.external and target_top in rule.forbidden_modules)
+        module_names: list[str] = []
+        crate_names: list[str] = []
+
+        for rule in MODULE_RULES:
+            if top not in rule.sources:
+                continue
+            if rule.crates and edge.crate not in rule.crates:
+                continue
+            if edge.kind == "intra":
+                if target_top in rule.forbidden_modules:
+                    module_names.append(rule.name)
+            elif target_top in rule.forbidden_crates:
+                module_names.append(rule.name)
+
+        for rule in CRATE_RULES:
+            if edge.crate not in rule.crates:
+                continue
+            if edge.kind == "intra":
+                if top in rule.forbidden_modules:
+                    crate_names.append(rule.name)
+            elif target_top in rule.forbidden_crates:
+                crate_names.append(rule.name)
+
+        if module_names:
+            _merge_violation(
+                violations, (top, edge.target_path), edge, tuple(module_names)
             )
-        )
-        if not matched:
-            continue
-        key = (top, edge.target_path)
-        existing = violations.get(key)
-        if existing is None:
-            violations[key] = (edge, matched)
-        else:
-            first, names = existing
-            merged = Edge(
-                first.source_module,
-                first.target_path,
-                first.external,
-                tuple(sorted(set(first.locations) | set(edge.locations))),
-            )
-            violations[key] = (
-                merged,
-                tuple(sorted(set(names) | set(matched))),
+        if crate_names:
+            # Crate rules are scoped to the crate boundary, so the whole crate
+            # is the source even when only one module imports the dependency.
+            _merge_violation(
+                violations, (edge.crate, target_top), edge, tuple(crate_names)
             )
     return violations
 
 
-def render_graph(edges: dict[tuple[str, str], Edge]) -> str:
-    """Render the deterministic top-level module graph."""
-    pairs = sorted(
-        {
-            (source_top(edge.source_module), edge.target_path.split("::", 1)[0])
-            for edge in edges.values()
-            if not edge.external
-        }
-    )
-    pairs = [pair for pair in pairs if pair[0] != pair[1]]
+def render_graph(edges: dict[tuple[str, str, str, str], Edge]) -> str:
+    """Render the deterministic module and crate graph.
+
+    Core modules keep their bare name; crate modules are ``crate::module``.
+    Workspace edges point at the dependency crate, third-party edges are
+    excluded.
+    """
+    pairs = set()
+    for edge in edges.values():
+        source = qualified_module(edge.crate, source_top(edge.source_module))
+        if edge.kind == "intra":
+            target = qualified_module(edge.crate, edge.target_path.split("::", 1)[0])
+        elif edge.kind == "workspace":
+            target = edge.target_path.split("::", 1)[0]
+        else:
+            continue
+        if source != target:
+            pairs.add((source, target))
+    rendered = sorted(pairs)
     return (
         json.dumps(
-            {"version": 1, "edges": [[source, target] for source, target in pairs]},
+            {
+                "version": 1,
+                "edges": [[source, target] for source, target in rendered],
+            },
             indent=2,
             ensure_ascii=True,
         )
@@ -592,7 +818,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {error}", file=sys.stderr)
         return 1
 
-    module_count = len({source_top(edge.source_module) for edge in edges.values()})
+    module_count = len(
+        {
+            qualified_module(edge.crate, source_top(edge.source_module))
+            for edge in edges.values()
+        }
+    )
     print(
         f"check-architecture: {module_count} top-level module(s), "
         f"{len(edges)} edge(s), {violation_count} baseline exception(s) "

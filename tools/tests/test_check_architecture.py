@@ -112,15 +112,17 @@ class CollectImportTests(unittest.TestCase):
             [
                 "use crate::http::state::AppState;",
                 "use axum::http::{HeaderMap, StatusCode};",
+                "use engine::config::Config;",
                 "fn f() { let _ = crate::server::pick_latest_version(); }",
             ]
         )
-        imports = arch.collect_imports(source)
-        paths = {(path, external) for path, external, _ in imports}
-        self.assertIn(("http::state::AppState", False), paths)
-        self.assertIn(("server::pick_latest_version", False), paths)
-        self.assertIn(("axum::http::HeaderMap", True), paths)
-        self.assertIn(("axum::http::StatusCode", True), paths)
+        imports = arch.collect_imports(source, frozenset({"engine"}))
+        paths = {(path, kind) for path, kind, _ in imports}
+        self.assertIn(("http::state::AppState", "intra"), paths)
+        self.assertIn(("server::pick_latest_version", "intra"), paths)
+        self.assertIn(("axum::http::HeaderMap", "external"), paths)
+        self.assertIn(("axum::http::StatusCode", "external"), paths)
+        self.assertIn(("engine::config::Config", "workspace"), paths)
 
 
 class ModulePathTests(unittest.TestCase):
@@ -250,6 +252,153 @@ class GateTests(unittest.TestCase):
                 ["ensemble", "http"],
                 ["worker", "http"],
                 ["worker", "transport"],
+            ],
+        )
+
+
+class CrateScanTests(unittest.TestCase):
+    """The gate must cover the extracted crate roots, not only ``src/``."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.write("src/lib.rs", "")
+        self.allowlist = self.root / "allowlist.json"
+        self.set_allowlist([])
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write(self, rel: str, text: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def write_crate(self, name: str, files: dict[str, str]) -> None:
+        self.write(
+            f"crates/{name}/Cargo.toml",
+            f'[package]\nname = "{name}"\n\n[dependencies]\n',
+        )
+        for rel, text in files.items():
+            self.write(f"crates/{name}/src/{rel}", text)
+
+    def set_allowlist(self, entries: list[dict[str, str]]) -> None:
+        self.allowlist.write_text(
+            json.dumps({"version": 1, "edges": entries}), encoding="utf-8"
+        )
+
+    def test_module_rules_cover_crate_roots(self):
+        self.write_crate(
+            "engine",
+            {
+                "inference_queue.rs": "use crate::transport::zmq::WorkerZmqClient;\n",
+                "transport/mod.rs": "",
+            },
+        )
+        errors, _, violations, _ = arch.check(self.root, self.allowlist)
+        self.assertEqual(violations, 1)
+        self.assertTrue(
+            any(
+                "inference_queue -> transport::zmq::WorkerZmqClient" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_module_rule_allowlist_is_path_precise(self):
+        self.write_crate(
+            "engine",
+            {
+                "inference_queue.rs": "use crate::transport::zmq::WorkerZmqClient;\n",
+                "transport/mod.rs": "",
+            },
+        )
+        self.set_allowlist(
+            [
+                {
+                    "from": "inference_queue",
+                    "to": "transport::zmq::WorkerZmqClient",
+                    "reason": "WorkerTransport port lands in H14",
+                    "owner": "H14",
+                    "expires": "0.10.0",
+                }
+            ]
+        )
+        errors, _, _, _ = arch.check(self.root, self.allowlist)
+        self.assertEqual(errors, [])
+
+        self.write(
+            "crates/engine/src/inference_queue.rs",
+            "use crate::transport::zmq::WorkerZmqClient;\n"
+            "use crate::transport::zmq::ZMQ_RESPONSE_TIMEOUT;\n",
+        )
+        errors, _, violations, _ = arch.check(self.root, self.allowlist)
+        self.assertEqual(violations, 2)
+        self.assertTrue(
+            any("ZMQ_RESPONSE_TIMEOUT" in error for error in errors), errors
+        )
+
+    def test_transport_protocol_module_is_not_client_protocol(self):
+        # `transport-http` owns a transport-specific `protocol` module; the
+        # `client-protocol-pure` rule is scoped to the core and must not fire.
+        self.write_crate(
+            "transport-http",
+            {"protocol/mod.rs": "use axum::http::HeaderMap;\n"},
+        )
+        errors, _, violations, _ = arch.check(self.root, self.allowlist)
+        self.assertEqual(violations, 0)
+        self.assertEqual(errors, [])
+
+    def test_codec_crate_cannot_depend_on_engine(self):
+        self.write_crate(
+            "codec-openai",
+            {"lib.rs": "use engine::config::Config;\n"},
+        )
+        errors, _, violations, _ = arch.check(self.root, self.allowlist)
+        self.assertEqual(violations, 1)
+        self.assertTrue(
+            any("codec_openai -> engine" in error for error in errors), errors
+        )
+        self.assertTrue(any("codec-pure" in error for error in errors), errors)
+
+    def test_engine_has_no_http_stack_dependency(self):
+        self.write_crate("engine", {"server.rs": "use axum::Router;\n"})
+        errors, _, _, _ = arch.check(self.root, self.allowlist)
+        self.assertTrue(
+            any("engine -> axum" in error for error in errors), errors
+        )
+        self.assertTrue(
+            any("engine-no-transport" in error for error in errors), errors
+        )
+
+    def test_engine_keeps_zmq_and_tonic_until_the_ports_land(self):
+        self.write_crate(
+            "engine",
+            {
+                "transport.rs": "use zmq::Context;\n",
+                "telemetry.rs": "use tonic::metadata::MetadataMap;\n",
+            },
+        )
+        errors, _, violations, _ = arch.check(self.root, self.allowlist)
+        self.assertEqual(violations, 0)
+        self.assertEqual(errors, [])
+
+    def test_graph_qualifies_crate_modules_and_workspace_edges(self):
+        self.write("src/server/mod.rs", "use engine::config::Config;\n")
+        self.write_crate(
+            "engine",
+            {
+                "config.rs": "",
+                "inference_queue.rs": "use crate::config::Config;\n",
+            },
+        )
+        edges = arch.collect_edges(self.root, [])
+        graph = json.loads(arch.render_graph(edges))
+        self.assertEqual(
+            graph["edges"],
+            [
+                ["engine::inference_queue", "engine::config"],
+                ["server", "engine"],
             ],
         )
 
