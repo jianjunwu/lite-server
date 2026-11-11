@@ -1806,6 +1806,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "transport-common",
+ "transport-http",
  "trybuild",
  "uuid",
  "worker-protocol",
@@ -3904,6 +3905,21 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "x509-parser",
+]
+
+[[package]]
+name = "transport-http"
+version = "0.8.13-rc1"
+dependencies = [
+ "axum-server",
+ "engine",
+ "http",
+ "rcgen",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "transport-common",
+ "uuid",
 ]
 
 [[package]]

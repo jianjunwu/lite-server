@@ -315,14 +315,6 @@
     ],
     [
       "tls",
-      "metrics"
-    ],
-    [
-      "tls",
-      "net"
-    ],
-    [
-      "tls",
       "request_context"
     ]
   ]
