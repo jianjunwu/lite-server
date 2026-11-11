@@ -19,6 +19,7 @@ use crate::registry::types::*;
 use crate::streaming::StreamCancelGuard;
 use crate::transport::zmq::WorkerZmqClient;
 use crate::worker::protocol::*;
+use crate::worker::warmup_fallback_budget;
 use futures::StreamExt;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -75,18 +76,6 @@ impl WarmupFailure {
             reason,
         }
     }
-}
-
-/// L3 (leak-gap-audit-0820): fallback total budget for an unbudgeted warmup
-/// (policy total_timeout_secs=0) — max(startup_timeout, 300s). Applies to the
-/// DETACHED respawn re-warm (a hung replacement would otherwise park the
-/// detached task forever: it holds an Arc<WorkerManager> + the whole
-/// ModelConfig clone, and the slot never force-ejects) and, since the
-/// shutdown-window work, to the LOAD-time warmup (a hung worker would
-/// otherwise park load_model past startup_timeout). 300s floors the budget
-/// for configs with a tiny startup_timeout.
-fn warmup_fallback_budget(model_config: &ModelConfig) -> Duration {
-    Duration::from_secs_f32(model_config.startup_timeout).max(Duration::from_secs(300))
 }
 
 /// G1: build the warmup execution plan. `worker` scope (default) replays the

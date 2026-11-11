@@ -199,6 +199,10 @@
     ],
     [
       "error",
+      "config"
+    ],
+    [
+      "error",
       "protocol"
     ],
     [
@@ -440,6 +444,10 @@
     [
       "inference_queue",
       "task_scope"
+    ],
+    [
+      "inference_queue",
+      "test_tracing"
     ],
     [
       "inference_queue",

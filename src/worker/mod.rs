@@ -368,6 +368,15 @@ impl WorkerManager {
     }
 }
 
+/// Fallback budget for warmup when the policy sets no explicit timeout.
+/// 300s floors it so a tiny startup_timeout cannot park load forever.
+pub(crate) fn warmup_fallback_budget(
+    model_config: &crate::config::ModelConfig,
+) -> std::time::Duration {
+    std::time::Duration::from_secs_f32(model_config.startup_timeout)
+        .max(std::time::Duration::from_secs(300))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

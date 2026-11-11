@@ -808,22 +808,11 @@ async fn sse_infer_impl(
     // recorded right after creation: resolve_version (called earlier in
     // sse_infer_entry) returns the honored pin because Span::current() there is
     // the handler span, not this one (gRPC bidi pattern).
-    let span = tracing::info_span!(
-        "inference",
-        protocol = ?sse_protocol,
-        model = %model_name,
-        version = %resolved_version,
-        request_id = %cx.request_id,
-        route = "/predict",
-        pinned_version = tracing::field::Empty,
-        trace_id = tracing::field::Empty,
-        span_id = tracing::field::Empty,
-        body_bytes = tracing::field::Empty,
-        body_kind = tracing::field::Empty,
-        // Recorded once the stream opens.
-        stream_id = tracing::field::Empty,
-        worker_id = tracing::field::Empty,
-        attempt = tracing::field::Empty,
+    let span = super::stream_span::inference_span(
+        sse_protocol.as_str(),
+        &model_name,
+        &resolved_version,
+        &cx.request_id,
     );
     crate::telemetry::link_parent(&span, &cx.trace_cx);
     // P5-2: pin recorded after span creation (gRPC bidi pattern).
@@ -2120,22 +2109,11 @@ async fn handle_ws_stream(
     // request_id come from the RequestContext (P-MW single fill).
     // Task B: inference span (parity with gRPC + SSE). Entered around
     // build_request_meta via in_scope so telemetry::inject picks up THIS span.
-    let span = tracing::info_span!(
-        "inference",
-        protocol = "websocket",
-        model = %model_name,
-        version = %resolved_version,
-        request_id = %cx.request_id,
-        route = "/predict",
-        pinned_version = tracing::field::Empty,
-        trace_id = tracing::field::Empty,
-        span_id = tracing::field::Empty,
-        body_bytes = tracing::field::Empty,
-        body_kind = tracing::field::Empty,
-        // Recorded once the stream opens.
-        stream_id = tracing::field::Empty,
-        worker_id = tracing::field::Empty,
-        attempt = tracing::field::Empty,
+    let span = super::stream_span::inference_span(
+        "websocket",
+        &model_name,
+        &resolved_version,
+        &cx.request_id,
     );
     crate::telemetry::link_parent(&span, &cx.trace_cx);
     // P5-2: pin recorded after span creation (resolve ran on the handler

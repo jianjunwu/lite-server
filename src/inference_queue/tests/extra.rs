@@ -141,3 +141,148 @@ fn test_adaptive_timeout_monotonic() {
     assert!(t1 >= t2, "increasing queue depth should reduce timeout");
     assert!(t2 >= t3, "increasing queue depth should reduce timeout");
 }
+
+/// A cancelled attempt token prunes its queued item exactly like a
+/// dropped response channel. Without this, a disconnected client's request
+/// would keep burning a batch slot and worker compute.
+#[tokio::test]
+async fn collector_must_not_dispatch_items_whose_token_cancelled() {
+    let queue = InferenceQueue::new();
+    let config = ModelConfig {
+        max_queue_size: 10,
+        max_batch_size: 1,
+        batch_timeout: 0.0,
+        adaptive_batching: false,
+        min_batch_timeout: 0.0,
+        adaptive_queue_threshold: 0,
+        health_check_interval: 0.0,
+        ..Default::default()
+    };
+    let outlier = Arc::new(OutlierState::new(1));
+    let endpoint = drain_test_endpoint("cancelled-waiter-0");
+    let received = spawn_recording_worker(endpoint.clone());
+    let client = Arc::new(WorkerZmqClient::new(endpoint));
+    queue.register_model("m", "1", &config, vec![], vec![client], outlier, None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let token = CancellationToken::new();
+    let (mut cancelled, cancelled_rx) = hint_item_rx("cancelled", meta_with_headers(&[]));
+    cancelled.cancellation = Some(token.clone());
+    queue.try_submit("m", "1", cancelled).unwrap();
+    token.cancel();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (live, live_rx) = hint_item_rx("live", meta_with_headers(&[]));
+    queue.try_submit("m", "1", live).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), live_rx)
+        .await
+        .expect("live request answered in time")
+        .expect("live channel open");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let got = received.lock().unwrap().clone();
+    assert!(
+        got.iter().any(|u| u == "live"),
+        "the live request must be dispatched; received: {got:?}"
+    );
+    assert!(
+        !got.iter().any(|u| u == "cancelled"),
+        "a cancelled item must be pruned before dispatch; received: {got:?}"
+    );
+    assert!(
+        cancelled_rx.await.is_err(),
+        "the cancelled request's waiter must observe no response"
+    );
+}
+
+/// The dispatcher fills the request span's worker_id/attempt fields —
+/// the transport creates them empty because only the queue knows the final
+/// worker and retry index.
+#[test]
+fn dispatch_records_worker_and_attempt_on_the_request_span() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::Visit;
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    #[derive(Default)]
+    struct Records(HashMap<String, Vec<(String, String)>>);
+
+    struct RecLayer(Arc<Mutex<Records>>);
+    struct Visitor(Vec<(String, String)>);
+
+    impl Visit for Visitor {
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.0.push((field.name().to_string(), value.to_string()));
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .push((field.name().to_string(), format!("{value:?}")));
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for RecLayer {
+        fn on_record(
+            &self,
+            _id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: Context<'_, S>,
+        ) {
+            let mut visitor = Visitor(Vec::new());
+            values.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .entry("inference".to_string())
+                .or_default()
+                .extend(visitor.0);
+        }
+    }
+
+    let records = Arc::new(Mutex::new(Records::default()));
+    let recording =
+        tracing::Dispatch::new(tracing_subscriber::registry().with(RecLayer(records.clone())));
+    // Keep the callsite interest from resolving to NEVER under the
+    // process-global subscriber (test_tracing's anti-poisoning pattern).
+    crate::test_tracing::ensure_always_on_subscriber();
+    let _anchor = tracing::Dispatch::new(
+        tracing_subscriber::registry().with(RecLayer(Arc::new(Mutex::new(Records::default())))),
+    );
+
+    std::thread::spawn(move || {
+        let _guard = tracing::dispatcher::set_default(&recording);
+        let span = tracing::info_span!(
+            "inference",
+            worker_id = tracing::field::Empty,
+            attempt = tracing::field::Empty,
+        );
+        let (tx, _rx) = oneshot::channel();
+        let item = QueueItem {
+            uid: "e7".to_string(),
+            data: Bytes::new(),
+            meta: None,
+            response_tx: tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: Some(span.clone()),
+            cancellation: None,
+        };
+        record_dispatch_fields(&item, 2, 3);
+    })
+    .join()
+    .expect("span recording must not panic");
+
+    let records = records.lock().unwrap_or_else(|e| e.into_inner());
+    let fields: HashMap<&str, &str> = records
+        .0
+        .get("inference")
+        .expect("the inference span must receive records")
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(fields.get("worker_id"), Some(&"2"));
+    assert_eq!(fields.get("attempt"), Some(&"3"));
+}

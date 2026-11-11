@@ -17,6 +17,7 @@ use crate::registry::types::ModelType;
 use crate::request_context::{ProtocolHint, RequestContext};
 use crate::streaming;
 use crate::streaming::lpm;
+#[cfg(test)]
 use crate::transport::zmq::WorkerZmqClient;
 use axum::{
     body::Body,
@@ -515,9 +516,14 @@ async fn h2_bidi_entry_impl(
             }
         }
     } else {
-        let (wc, rx, inflight_guard, worker_id) =
-            open_worker_stream_bidi(&state, model_name, &resolved_version, meta, &stream_id)
-                .await?;
+        let (wc, rx, inflight_guard, worker_id) = super::bidi_worker::open_worker_stream_bidi(
+            &state,
+            model_name,
+            &resolved_version,
+            meta,
+            &stream_id,
+        )
+        .await?;
         opened_worker_id = Some(worker_id);
         // Incoming task: decode LPM frames from the request body → worker
         // (fire-and-forget). The body stream is OWNED here for the whole
@@ -1004,96 +1010,6 @@ async fn h2_bidi_entry_impl(
         .header(axum::http::header::CONTENT_TYPE, BIDI_CONTENT_TYPE)
         .body(body)
         .map_err(|e| AppError::Internal(format!("build response: {e}")))
-}
-
-/// Open a worker stream for bidi.
-async fn open_worker_stream_bidi(
-    state: &Arc<AppState>,
-    model_name: &str,
-    resolved_version: &str,
-    meta: pb::RequestMeta,
-    stream_id: &str,
-) -> Result<
-    (
-        Arc<WorkerZmqClient>,
-        mpsc::Receiver<pb::StreamResponse>,
-        Option<crate::streaming::StreamInflightGuard>,
-        usize,
-    ),
-    AppError,
-> {
-    let mv = state
-        .registry
-        .get(model_name, Some(resolved_version))
-        .ok_or_else(|| {
-            AppError::ModelNotFound(format!("{} version {}", model_name, resolved_version))
-        })?;
-
-    let num_workers = mv.workers.len();
-    if num_workers == 0 {
-        return Err(AppError::WorkerCrashed(format!(
-            "{} has no workers",
-            model_name
-        )));
-    }
-
-    let clients = state
-        .worker_manager
-        .get_zmq_clients(model_name, resolved_version)
-        .await
-        .ok_or_else(|| {
-            AppError::WorkerCrashed(format!(
-                "{} {} has no ZMQ clients",
-                model_name, resolved_version
-            ))
-        })?;
-
-    let outlier = state
-        .worker_manager
-        .get_outlier_state(model_name, resolved_version)
-        .await;
-    let seq_registry = state.inference_queue.sequence_registry();
-    let worker_id = crate::worker::pick_streaming_worker(
-        &meta,
-        num_workers,
-        outlier.as_deref(),
-        seq_registry,
-        model_name,
-        resolved_version,
-    )
-    .map_err(|e| match e {
-        crate::worker::PickError::InvalidPin(msg) => AppError::Validation(msg),
-        crate::worker::PickError::NoLiveWorkers(msg) => AppError::ModelNotReady(msg),
-        crate::worker::PickError::WorkerRecycling(msg) => AppError::WorkerRecycling(msg),
-    })?;
-
-    // G4: stream concurrency cap — rejected pre-open (429 / ResourceExhausted).
-    let permit = state
-        .inference_queue
-        .try_acquire_stream_permit(model_name, resolved_version)?;
-    // G1/G3: count the in-flight stream on its slot; the caller moves the
-    // guard into the chunk-consuming task (see the guard's doc).
-    let inflight_guard = outlier
-        .map(|o| crate::streaming::StreamInflightGuard::new(o, worker_id).with_permit(permit));
-
-    if worker_id >= clients.len() {
-        return Err(AppError::WorkerCrashed("invalid worker index".to_string()));
-    }
-
-    // S8: per-worker dispatch count, recorded right after a successful pick
-    // (same position as gRPC/SSE).
-    prometheus::record_worker_inference(model_name, resolved_version, worker_id, 1);
-
-    let client = &clients[worker_id];
-    let open_req =
-        streaming::build_bidi_open(stream_id.to_string(), meta.payload.clone(), Some(meta));
-
-    let chunk_rx = client.send_stream(open_req, stream_id.to_string()).await?;
-    // G3: count the stream toward the slot's max_requests budget.
-    state
-        .inference_queue
-        .record_stream_served(model_name, resolved_version, worker_id);
-    Ok((Arc::clone(client), chunk_rx, inflight_guard, worker_id))
 }
 
 /// Read the first LPM frame from a body data stream, bounded by an idle

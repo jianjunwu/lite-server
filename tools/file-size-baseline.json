@@ -2,7 +2,7 @@
   "files": {
     "src/config.rs": {
       "expires": "0.10.0",
-      "lines": 1498,
+      "lines": 1449,
       "owner": "H11"
     },
     "src/ensemble/exec.rs": {
@@ -22,7 +22,7 @@
     },
     "src/grpc/mod.rs": {
       "expires": "0.10.0",
-      "lines": 3540,
+      "lines": 3427,
       "owner": "H15"
     },
     "src/http/handlers/admin.rs": {
@@ -32,7 +32,7 @@
     },
     "src/http/handlers/bidi.rs": {
       "expires": "0.10.0",
-      "lines": 1930,
+      "lines": 1873,
       "owner": "H8b"
     },
     "src/http/handlers/config.rs": {
@@ -47,17 +47,17 @@
     },
     "src/http/handlers/inference.rs": {
       "expires": "0.10.0",
-      "lines": 1458,
+      "lines": 1455,
       "owner": "H8a"
     },
     "src/http/handlers/mod.rs": {
       "expires": "0.10.0",
-      "lines": 1135,
+      "lines": 1138,
       "owner": "H15"
     },
     "src/http/handlers/stream.rs": {
       "expires": "0.10.0",
-      "lines": 4967,
+      "lines": 4963,
       "owner": "H8b"
     },
     "src/http/handlers/tests.rs": {
@@ -72,7 +72,7 @@
     },
     "src/inference_queue.rs": {
       "expires": "0.10.0",
-      "lines": 5308,
+      "lines": 5307,
       "owner": "H14"
     },
     "src/metrics/aggregator.rs": {

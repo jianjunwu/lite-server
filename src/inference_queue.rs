@@ -16,6 +16,11 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+mod budget;
+mod guards;
+use budget::check_worker_budget;
+use guards::{check_queue_timeout, drop_if_waiter_gone};
+
 /// Pre-sized key for model_version lookups — single allocation, no reallocation.
 /// Uses null-byte separator (\x00) which cannot appear in validated model names or versions.
 /// Used on the hot path (try_submit / has_queue) to avoid repeated format! overhead.
@@ -907,43 +912,6 @@ fn reject_queue_timeout(item: QueueItem) {
         })),
         metrics: None,
     });
-}
-
-/// If queue-timeout REJECT is armed and `item` has waited past the deadline,
-/// reject it and return `None`; otherwise return `Some(item)`.
-/// M4: the reject path releases the item's [`QueueDepthGuard`] with it (the
-/// item never reaches the dispatch point, the only other release).
-fn check_queue_timeout(
-    item: QueueItem,
-    queue_timeout: Duration,
-    action: crate::config::QueueTimeoutAction,
-) -> Option<QueueItem> {
-    if queue_timeout > Duration::ZERO
-        && action == crate::config::QueueTimeoutAction::Reject
-        && item.enqueued_at.elapsed() > queue_timeout
-    {
-        reject_queue_timeout(item);
-        None
-    } else {
-        Some(item)
-    }
-}
-
-/// A8 (leak-gap-audit-0821): drop an item whose waiter is already gone —
-/// the gateway's per-request deadline fired first and dropped `response_rx`
-/// (or the client disconnected). Dispatching it would burn worker compute
-/// and a batch slot for a result nobody can receive: the same
-/// "no compute for dead clients" contract the B2 CbRemove sweep enforces on
-/// the ZMQ side. `queue_timeout=Reject` measures enqueue AGE, so any client
-/// deadline shorter than it is only caught here. Dropping the item releases
-/// its [`QueueDepthGuard`], same as check_queue_timeout.
-fn drop_if_waiter_gone(item: QueueItem) -> Option<QueueItem> {
-    if item.is_abandoned() {
-        debug!(uid = %item.uid, "dropping queued item: waiter already gone");
-        None
-    } else {
-        Some(item)
-    }
 }
 
 /// Per-(model, version) queue state held in [`InferenceQueue::queues`].
@@ -2344,67 +2312,6 @@ fn record_dispatch_fields(item: &QueueItem, worker_idx: usize, attempt: u32) {
     }
 }
 
-/// Attribute a served batch to the slot's rolling-recycle budget; on crossing
-/// the slot's jittered threshold, claim the recycle via `claim_recycle` (a
-/// dedicated flag — deliberately NOT an ejection, so the status coordinator
-/// keeps the version Ready and no half-open probe races the respawn) and
-/// spawn the drain+respawn. No-ops when the budget is disabled (threshold 0)
-/// or no respawn channel is wired (tests). The counter re-arms only after
-/// the claim is won: a refused claim (slot already recycling/ejected/dead)
-/// keeps the crossed budget so the next completion retries instead of the
-/// cycle being silently discarded.
-fn check_worker_budget(
-    dispatch: &Arc<BatchDispatch>,
-    inflight: &[Arc<AtomicUsize>],
-    worker_idx: usize,
-    batch_size: usize,
-) {
-    let Some(budget) = dispatch.budgets.get(worker_idx) else {
-        return;
-    };
-    if budget.threshold == 0 {
-        return;
-    }
-    let prev = budget.count.fetch_add(batch_size, Ordering::Relaxed);
-    if prev + batch_size < budget.threshold {
-        return;
-    }
-    if dispatch.respawn_tx.is_none() {
-        return;
-    }
-    if !dispatch.outlier.claim_recycle(worker_idx) {
-        // Refused because a sibling holds the recycle ticket: log once per
-        // crossed episode (the swap makes the first refusal the winner;
-        // re-armed when the claim finally lands below) — the per-completion
-        // retry would otherwise flood the log. Refusals with their own
-        // recovery path (already recycling / ejected / dead) stay silent.
-        if !dispatch.outlier.is_recycling(worker_idx)
-            && !dispatch.outlier.is_ejected(worker_idx)
-            && !dispatch.outlier.is_dead(worker_idx)
-            && dispatch.outlier.recycle_ticket_taken()
-            && !budget.waiting_logged.swap(true, Ordering::Relaxed)
-        {
-            info!(
-                model = %dispatch.model_name, version = %dispatch.version, worker_idx,
-                "Worker crossed max_requests; waiting for a recycle ticket \
-                 (recycle_max_percent cap reached)"
-            );
-        }
-        return;
-    }
-    budget.count.store(0, Ordering::Relaxed);
-    budget.waiting_logged.store(false, Ordering::Relaxed);
-    info!(
-        model = %dispatch.model_name, version = %dispatch.version, worker_idx,
-        threshold = budget.threshold,
-        "Worker hit max_requests; rolling recycle"
-    );
-    crate::task_scope::spawn_observed(
-        "queue-recycle",
-        recycle_worker(dispatch.clone(), inflight[worker_idx].clone(), worker_idx),
-    );
-}
-
 /// Rolling recycle of one worker slot (max_requests budget crossed): the slot
 /// is already claimed for recycle by the caller; wait for its in-flight
 /// batches to finish (bounded — late batches are still served before the stop
@@ -2985,7 +2892,7 @@ mod tests {
 
     // ===== B3 hint 消费：affinity_key 内容亲和 + direct_worker_id 直连钉住 =====
 
-    fn meta_with_headers(headers: &[(&str, &str)]) -> Arc<pb::RequestMeta> {
+    pub(super) fn meta_with_headers(headers: &[(&str, &str)]) -> Arc<pb::RequestMeta> {
         Arc::new(pb::RequestMeta {
             headers: headers
                 .iter()
@@ -2995,7 +2902,7 @@ mod tests {
         })
     }
 
-    fn hint_item_rx(
+    pub(super) fn hint_item_rx(
         uid: &str,
         meta: Arc<pb::RequestMeta>,
     ) -> (QueueItem, oneshot::Receiver<pb::Response>) {
@@ -3281,61 +3188,8 @@ mod tests {
         );
     }
 
-    /// E1: a cancelled attempt token prunes its queued item exactly like a
-    /// dropped response channel. Without this, a disconnected client's request
-    /// would keep burning a batch slot and worker compute.
-    #[tokio::test]
-    async fn collector_must_not_dispatch_items_whose_token_cancelled() {
-        let queue = InferenceQueue::new();
-        let config = ModelConfig {
-            max_queue_size: 10,
-            max_batch_size: 1,
-            batch_timeout: 0.0,
-            adaptive_batching: false,
-            min_batch_timeout: 0.0,
-            adaptive_queue_threshold: 0,
-            health_check_interval: 0.0,
-            ..Default::default()
-        };
-        let outlier = Arc::new(OutlierState::new(1));
-        let endpoint = drain_test_endpoint("cancelled-waiter-0");
-        let received = spawn_recording_worker(endpoint.clone());
-        let client = Arc::new(WorkerZmqClient::new(endpoint));
-        queue.register_model("m", "1", &config, vec![], vec![client], outlier, None);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        let token = CancellationToken::new();
-        let (mut cancelled, cancelled_rx) = hint_item_rx("cancelled", meta_with_headers(&[]));
-        cancelled.cancellation = Some(token.clone());
-        queue.try_submit("m", "1", cancelled).unwrap();
-        token.cancel();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-
-        let (live, live_rx) = hint_item_rx("live", meta_with_headers(&[]));
-        queue.try_submit("m", "1", live).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), live_rx)
-            .await
-            .expect("live request answered in time")
-            .expect("live channel open");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let got = received.lock().unwrap().clone();
-        assert!(
-            got.iter().any(|u| u == "live"),
-            "the live request must be dispatched; received: {got:?}"
-        );
-        assert!(
-            !got.iter().any(|u| u == "cancelled"),
-            "a cancelled item must be pruned before dispatch; received: {got:?}"
-        );
-        assert!(
-            cancelled_rx.await.is_err(),
-            "the cancelled request's waiter must observe no response"
-        );
-    }
-
     /// PAIR worker: records every received uid, replies with an empty Single.
-    fn spawn_recording_worker(endpoint: String) -> Arc<std::sync::Mutex<Vec<String>>> {
+    pub(super) fn spawn_recording_worker(endpoint: String) -> Arc<std::sync::Mutex<Vec<String>>> {
         use prost::Message;
         let received = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rec = received.clone();
@@ -3444,7 +3298,7 @@ mod tests {
         })
     }
 
-    fn drain_test_endpoint(name: &str) -> String {
+    pub(super) fn drain_test_endpoint(name: &str) -> String {
         #[cfg(unix)]
         {
             format!(
@@ -6870,97 +6724,5 @@ mod tests {
             first.uid, "default",
             "a request header must not preempt default-priority traffic"
         );
-    }
-
-    /// E7: the dispatcher fills the request span's worker_id/attempt fields —
-    /// the transport creates them empty because only the queue knows the final
-    /// worker and retry index.
-    #[test]
-    fn dispatch_records_worker_and_attempt_on_the_request_span() {
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-        use tracing::field::Visit;
-        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-        #[derive(Default)]
-        struct Records(HashMap<String, Vec<(String, String)>>);
-
-        struct RecLayer(Arc<Mutex<Records>>);
-        struct Visitor(Vec<(String, String)>);
-
-        impl Visit for Visitor {
-            fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-                self.0.push((field.name().to_string(), value.to_string()));
-            }
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0
-                    .push((field.name().to_string(), format!("{value:?}")));
-            }
-        }
-
-        impl<S: tracing::Subscriber> Layer<S> for RecLayer {
-            fn on_record(
-                &self,
-                _id: &tracing::span::Id,
-                values: &tracing::span::Record<'_>,
-                _ctx: Context<'_, S>,
-            ) {
-                let mut visitor = Visitor(Vec::new());
-                values.record(&mut visitor);
-                self.0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0
-                    .entry("inference".to_string())
-                    .or_default()
-                    .extend(visitor.0);
-            }
-        }
-
-        let records = Arc::new(Mutex::new(Records::default()));
-        let recording =
-            tracing::Dispatch::new(tracing_subscriber::registry().with(RecLayer(records.clone())));
-        // Keep the callsite interest from resolving to NEVER under the
-        // process-global subscriber (test_tracing's anti-poisoning pattern).
-        crate::test_tracing::ensure_always_on_subscriber();
-        let _anchor = tracing::Dispatch::new(
-            tracing_subscriber::registry().with(RecLayer(Arc::new(Mutex::new(Records::default())))),
-        );
-
-        std::thread::spawn(move || {
-            let _guard = tracing::dispatcher::set_default(&recording);
-            let span = tracing::info_span!(
-                "inference",
-                worker_id = tracing::field::Empty,
-                attempt = tracing::field::Empty,
-            );
-            let (tx, _rx) = oneshot::channel();
-            let item = QueueItem {
-                uid: "e7".to_string(),
-                data: Bytes::new(),
-                meta: None,
-                response_tx: tx,
-                inflight_guard: None,
-                enqueued_at: Instant::now(),
-                is_warmup: false,
-                queue_depth_guard: None,
-                request_span: Some(span.clone()),
-                cancellation: None,
-            };
-            record_dispatch_fields(&item, 2, 3);
-        })
-        .join()
-        .expect("span recording must not panic");
-
-        let records = records.lock().unwrap_or_else(|e| e.into_inner());
-        let fields: HashMap<&str, &str> = records
-            .0
-            .get("inference")
-            .expect("the inference span must receive records")
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        assert_eq!(fields.get("worker_id"), Some(&"2"));
-        assert_eq!(fields.get("attempt"), Some(&"3"));
     }
 }
