@@ -29,6 +29,7 @@ pub mod request_context;
 pub mod sequence;
 pub mod server;
 pub mod streaming;
+mod task_scope;
 pub mod telemetry;
 #[cfg(feature = "python")]
 pub mod test_support;

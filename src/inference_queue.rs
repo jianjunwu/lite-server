@@ -2347,11 +2347,10 @@ fn check_worker_budget(
         threshold = budget.threshold,
         "Worker hit max_requests; rolling recycle"
     );
-    tokio::spawn(recycle_worker(
-        dispatch.clone(),
-        inflight[worker_idx].clone(),
-        worker_idx,
-    ));
+    crate::task_scope::spawn_observed(
+        "queue-recycle",
+        recycle_worker(dispatch.clone(), inflight[worker_idx].clone(), worker_idx),
+    );
 }
 
 /// Rolling recycle of one worker slot (max_requests budget crossed): the slot
@@ -2516,7 +2515,7 @@ async fn batch_collector(
             let batch = vec![item];
             let dispatch = dispatch.clone();
             let worker_inflight = worker_inflight.clone();
-            tokio::spawn(async move {
+            crate::task_scope::spawn_observed("queue-dispatch", async move {
                 send_batch_with_retry(
                     batch,
                     &dispatch,
@@ -2564,7 +2563,7 @@ async fn batch_collector(
                     let current_batch = std::mem::take(&mut batch);
                     let dispatch = dispatch.clone();
                     let worker_inflight = worker_inflight.clone();
-                    tokio::spawn(async move {
+                    crate::task_scope::spawn_observed("queue-dispatch", async move {
                         send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
                     });
                     deadline = None;
@@ -2574,7 +2573,7 @@ async fn batch_collector(
                     let current_batch = std::mem::take(&mut batch);
                     let dispatch = dispatch.clone();
                     let worker_inflight = worker_inflight.clone();
-                    tokio::spawn(async move {
+                    crate::task_scope::spawn_observed("queue-dispatch", async move {
                         send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
                     });
                     deadline = None;
@@ -2607,7 +2606,7 @@ async fn batch_collector(
                     let current_batch = std::mem::take(&mut batch);
                     let dispatch = dispatch.clone();
                     let worker_inflight = worker_inflight.clone();
-                    tokio::spawn(async move {
+                    crate::task_scope::spawn_observed("queue-dispatch", async move {
                         send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
                     });
                 }
@@ -2622,7 +2621,7 @@ async fn batch_collector(
         let current_batch = std::mem::take(&mut batch);
         let dispatch = dispatch.clone();
         let worker_inflight = worker_inflight.clone();
-        tokio::spawn(async move {
+        crate::task_scope::spawn_observed("queue-dispatch", async move {
             send_batch_with_retry(
                 current_batch,
                 &dispatch,

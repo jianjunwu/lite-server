@@ -811,6 +811,59 @@ impl Default for OrchestrationConfig {
     }
 }
 
+/// Single field list for every `ModelTunables` overlay rule.
+///
+/// Adding a tunable touches the struct field and this list; `apply_to`,
+/// `merge_from`, and the CLI source-label map are generated from it instead of
+/// being three hand-maintained copies.
+macro_rules! for_each_tunable {
+    ($m:ident $(, $arg:ident)*) => {
+        $m!($($arg,)* max_queue_size, usize);
+        $m!($($arg,)* max_requests, usize);
+        $m!($($arg,)* max_requests_jitter, usize);
+        $m!($($arg,)* recycle_max_percent, usize);
+        $m!($($arg,)* count_streams_toward_max_requests, bool);
+        $m!($($arg,)* recycle_stream_drain_timeout_secs, f32);
+        $m!($($arg,)* max_concurrent_streams, usize);
+        $m!($($arg,)* recycle_stream_grace_ms, u32);
+        $m!($($arg,)* request_timeout, f32);
+        $m!($($arg,)* health_check_interval, f32);
+        $m!($($arg,)* ejection_error_threshold, usize);
+        $m!($($arg,)* ejection_timeout, f32);
+        $m!($($arg,)* ejection_max_percent, usize);
+        $m!($($arg,)* ejection_max_timeout, f32);
+        $m!($($arg,)* max_retries, usize);
+        $m!($($arg,)* startup_timeout, f32);
+        $m!($($arg,)* health_check_timeout, f32);
+        $m!($($arg,)* health_check_kill_threshold, usize);
+        $m!($($arg,)* worker_kill_timeout, f32);
+    };
+}
+
+macro_rules! tunable_apply {
+    ($self:ident, $model:ident, $field:ident, $ty:ty) => {
+        if let Some(v) = $self.$field {
+            $model.$field = v;
+        }
+    };
+}
+
+macro_rules! tunable_merge {
+    ($self:ident, $other:ident, $field:ident, $ty:ty) => {
+        if $other.$field.is_some() {
+            $self.$field = $other.$field;
+        }
+    };
+}
+
+macro_rules! tunable_path {
+    ($out:ident, $tunables:ident, $field:ident, $ty:ty) => {
+        if $tunables.$field.is_some() {
+            $out.insert(concat!("model_defaults.", stringify!($field)).to_string());
+        }
+    };
+}
+
 /// Per-model tunables as optional overrides — the single definition shared by
 /// `Config::model_defaults` (config.yaml) and `CliOverrides::tunables` (CLI).
 /// Adding a tunable touches: one field here, one line in apply_to, one line
@@ -851,63 +904,7 @@ pub struct ModelTunables {
 impl ModelTunables {
     /// Apply these defaults to a ModelConfig (per-model at load time).
     pub fn apply_to(&self, model: &mut ModelConfig) {
-        if let Some(v) = self.max_queue_size {
-            model.max_queue_size = v;
-        }
-        if let Some(v) = self.max_requests {
-            model.max_requests = v;
-        }
-        if let Some(v) = self.max_requests_jitter {
-            model.max_requests_jitter = v;
-        }
-        if let Some(v) = self.recycle_max_percent {
-            model.recycle_max_percent = v;
-        }
-        if let Some(v) = self.count_streams_toward_max_requests {
-            model.count_streams_toward_max_requests = v;
-        }
-        if let Some(v) = self.recycle_stream_drain_timeout_secs {
-            model.recycle_stream_drain_timeout_secs = v;
-        }
-        if let Some(v) = self.max_concurrent_streams {
-            model.max_concurrent_streams = v;
-        }
-        if let Some(v) = self.recycle_stream_grace_ms {
-            model.recycle_stream_grace_ms = v;
-        }
-        if let Some(v) = self.request_timeout {
-            model.request_timeout = v;
-        }
-        if let Some(v) = self.health_check_interval {
-            model.health_check_interval = v;
-        }
-        if let Some(v) = self.ejection_error_threshold {
-            model.ejection_error_threshold = v;
-        }
-        if let Some(v) = self.ejection_timeout {
-            model.ejection_timeout = v;
-        }
-        if let Some(v) = self.ejection_max_percent {
-            model.ejection_max_percent = v;
-        }
-        if let Some(v) = self.ejection_max_timeout {
-            model.ejection_max_timeout = v;
-        }
-        if let Some(v) = self.max_retries {
-            model.max_retries = v;
-        }
-        if let Some(v) = self.startup_timeout {
-            model.startup_timeout = v;
-        }
-        if let Some(v) = self.health_check_timeout {
-            model.health_check_timeout = v;
-        }
-        if let Some(v) = self.health_check_kill_threshold {
-            model.health_check_kill_threshold = v;
-        }
-        if let Some(v) = self.worker_kill_timeout {
-            model.worker_kill_timeout = v;
-        }
+        for_each_tunable!(tunable_apply, self, model);
         if let Some(v) = self.hook_http_timeout {
             model.hooks.hook_http_timeout = v;
         }
@@ -916,65 +913,17 @@ impl ModelTunables {
     /// Overlay fields set in `other` on top of `self` (CLI overrides win over
     /// config.yaml model_defaults).
     pub fn merge_from(&mut self, other: &ModelTunables) {
-        if other.max_queue_size.is_some() {
-            self.max_queue_size = other.max_queue_size;
-        }
-        if other.max_requests.is_some() {
-            self.max_requests = other.max_requests;
-        }
-        if other.max_requests_jitter.is_some() {
-            self.max_requests_jitter = other.max_requests_jitter;
-        }
-        if other.recycle_max_percent.is_some() {
-            self.recycle_max_percent = other.recycle_max_percent;
-        }
-        if other.count_streams_toward_max_requests.is_some() {
-            self.count_streams_toward_max_requests = other.count_streams_toward_max_requests;
-        }
-        if other.recycle_stream_drain_timeout_secs.is_some() {
-            self.recycle_stream_drain_timeout_secs = other.recycle_stream_drain_timeout_secs;
-        }
-        if other.max_concurrent_streams.is_some() {
-            self.max_concurrent_streams = other.max_concurrent_streams;
-        }
-        if other.recycle_stream_grace_ms.is_some() {
-            self.recycle_stream_grace_ms = other.recycle_stream_grace_ms;
-        }
-        if other.request_timeout.is_some() {
-            self.request_timeout = other.request_timeout;
-        }
-        if other.health_check_interval.is_some() {
-            self.health_check_interval = other.health_check_interval;
-        }
-        if other.ejection_error_threshold.is_some() {
-            self.ejection_error_threshold = other.ejection_error_threshold;
-        }
-        if other.ejection_timeout.is_some() {
-            self.ejection_timeout = other.ejection_timeout;
-        }
-        if other.ejection_max_percent.is_some() {
-            self.ejection_max_percent = other.ejection_max_percent;
-        }
-        if other.ejection_max_timeout.is_some() {
-            self.ejection_max_timeout = other.ejection_max_timeout;
-        }
-        if other.max_retries.is_some() {
-            self.max_retries = other.max_retries;
-        }
-        if other.startup_timeout.is_some() {
-            self.startup_timeout = other.startup_timeout;
-        }
-        if other.health_check_timeout.is_some() {
-            self.health_check_timeout = other.health_check_timeout;
-        }
-        if other.health_check_kill_threshold.is_some() {
-            self.health_check_kill_threshold = other.health_check_kill_threshold;
-        }
-        if other.worker_kill_timeout.is_some() {
-            self.worker_kill_timeout = other.worker_kill_timeout;
-        }
+        for_each_tunable!(tunable_merge, self, other);
         if other.hook_http_timeout.is_some() {
             self.hook_http_timeout = other.hook_http_timeout;
+        }
+    }
+
+    /// Add the CLI source labels for every set tunable.
+    pub(crate) fn insert_overridden_paths(&self, out: &mut std::collections::BTreeSet<String>) {
+        for_each_tunable!(tunable_path, out, self);
+        if self.hook_http_timeout.is_some() {
+            out.insert("model_defaults.hook_http_timeout".to_string());
         }
     }
 }
@@ -2007,47 +1956,7 @@ impl CliOverrides {
         if self.shutdown_stream_grace_ms.is_some() {
             out.insert("server.shutdown_stream_grace_ms".to_string());
         }
-        let t = &self.tunables;
-        let mut tunable = |name: &str, set: bool| {
-            if set {
-                out.insert(format!("model_defaults.{name}"));
-            }
-        };
-        tunable("max_queue_size", t.max_queue_size.is_some());
-        tunable("max_requests", t.max_requests.is_some());
-        tunable("max_requests_jitter", t.max_requests_jitter.is_some());
-        tunable("recycle_max_percent", t.recycle_max_percent.is_some());
-        tunable(
-            "count_streams_toward_max_requests",
-            t.count_streams_toward_max_requests.is_some(),
-        );
-        tunable(
-            "recycle_stream_drain_timeout_secs",
-            t.recycle_stream_drain_timeout_secs.is_some(),
-        );
-        tunable("max_concurrent_streams", t.max_concurrent_streams.is_some());
-        tunable(
-            "recycle_stream_grace_ms",
-            t.recycle_stream_grace_ms.is_some(),
-        );
-        tunable("request_timeout", t.request_timeout.is_some());
-        tunable("health_check_interval", t.health_check_interval.is_some());
-        tunable(
-            "ejection_error_threshold",
-            t.ejection_error_threshold.is_some(),
-        );
-        tunable("ejection_timeout", t.ejection_timeout.is_some());
-        tunable("ejection_max_percent", t.ejection_max_percent.is_some());
-        tunable("ejection_max_timeout", t.ejection_max_timeout.is_some());
-        tunable("max_retries", t.max_retries.is_some());
-        tunable("startup_timeout", t.startup_timeout.is_some());
-        tunable("health_check_timeout", t.health_check_timeout.is_some());
-        tunable(
-            "health_check_kill_threshold",
-            t.health_check_kill_threshold.is_some(),
-        );
-        tunable("worker_kill_timeout", t.worker_kill_timeout.is_some());
-        tunable("hook_http_timeout", t.hook_http_timeout.is_some());
+        self.tunables.insert_overridden_paths(&mut out);
         out
     }
 }

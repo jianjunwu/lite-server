@@ -39,6 +39,12 @@ impl InferUseCase {
     /// Failure paths record their own request-end metric exactly as the
     /// previous handler code did; success returns the protobuf response for
     /// the transport adapter to render.
+    ///
+    /// # Cancel Safety
+    ///
+    /// Dropping the future abandons the queue wait. An item still queued when
+    /// its waiter disappears is skipped before dispatch; an already-dispatched
+    /// worker call runs to completion and its response is dropped.
     pub async fn execute(
         &self,
         t1: &RequestContext,
@@ -56,6 +62,10 @@ impl InferUseCase {
     /// The worker receives the serialized typed request and answers through
     /// the same unary response frame; scheduling, deadline, and cancellation
     /// behavior are identical to the native path.
+    ///
+    /// # Cancel Safety
+    ///
+    /// Same contract as [`Self::execute`].
     pub async fn execute_operation(
         &self,
         t1: &RequestContext,

@@ -439,6 +439,10 @@
     ],
     [
       "inference_queue",
+      "task_scope"
+    ],
+    [
+      "inference_queue",
       "transport"
     ],
     [

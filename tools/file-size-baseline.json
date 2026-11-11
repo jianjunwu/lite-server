@@ -2,7 +2,7 @@
   "files": {
     "src/config.rs": {
       "expires": "0.10.0",
-      "lines": 1600,
+      "lines": 1498,
       "owner": "H11"
     },
     "src/ensemble/exec.rs": {
@@ -72,7 +72,7 @@
     },
     "src/inference_queue.rs": {
       "expires": "0.10.0",
-      "lines": 5309,
+      "lines": 5308,
       "owner": "H14"
     },
     "src/metrics/aggregator.rs": {

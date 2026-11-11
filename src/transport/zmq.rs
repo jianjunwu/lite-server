@@ -514,6 +514,11 @@ impl WorkerZmqClient {
 
     /// Like [`Self::send`], but the response wait is bounded by `timeout` instead of
     /// the `ZMQ_RESPONSE_TIMEOUT` backstop.
+    ///
+    /// # Cancel Safety
+    ///
+    /// Dropping the future leaves a pending response slot that the actor's
+    /// periodic sweep reaps; the worker-side call itself is not cancelled.
     pub async fn send_with_timeout(
         &self,
         request: pb::Request,
@@ -536,6 +541,11 @@ impl WorkerZmqClient {
             .map_err(|_| AppError::Transport("ZMQ response channel closed".to_string()))
     }
 
+    /// # Cancel Safety
+    ///
+    /// Dropping the returned receiver makes the actor reap the stream route on
+    /// its next sweep; the worker keeps generating until the route dies or a
+    /// cancel frame is sent.
     pub async fn send_stream(
         &self,
         request: pb::Request,
