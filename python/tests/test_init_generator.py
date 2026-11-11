@@ -513,3 +513,36 @@ class TestHotReloadTemplateContent:
         root = gen.generate()
         model_py = (root / "model_repo" / "my_model" / "1" / "model.py").read_text()
         assert "on_file_changed" in model_py
+
+
+class TestRustTemplate:
+    """The --template rust project shell."""
+
+    def test_generates_a_compilable_worker_shape(self, tmp_path):
+        gen = ProjectGenerator("rustproj", tmp_path, template="rust")
+        root = gen.generate()
+
+        cargo = (root / "Cargo.toml").read_text()
+        assert "lite-server-worker" in cargo
+        main = (root / "src" / "main.rs").read_text()
+        assert "impl Backend for Model" in main
+        assert "WorkerBuilder::new(Model).run()" in main
+
+        config = (root / "model_repo" / "my_model" / "1" / "config.yaml").read_text()
+        assert "backend: rust" in config
+        assert "backend_manifest: worker.toml" in config
+        assert "backend_executable: bin/my_model" in config
+        assert (root / "model_repo" / "my_model" / "1" / "worker.toml").exists()
+
+        readme = (root / "README.md").read_text()
+        assert "make build" in readme
+        assert "bin/" in (root / ".gitignore").read_text()
+
+    def test_model_only_is_python_only(self, tmp_path):
+        gen = ProjectGenerator("p", tmp_path, template="rust")
+        with pytest.raises(ValueError, match="model-only"):
+            gen.generate_model_only()
+
+    def test_unknown_template_is_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="unknown template"):
+            ProjectGenerator("p", tmp_path, template="go")

@@ -1,0 +1,31 @@
+# {{PROJECT}}
+
+A lite-server project with a Rust inference backend.
+
+## Layout
+
+- `src/main.rs` — the `Backend` implementation (echo by default).
+- `model_repo/{{MODEL}}/1/` — version config, worker manifest, and the built
+  binary copied into `bin/`.
+- `server.yaml` — server configuration.
+
+## Run
+
+```bash
+make build
+lite-server serve --config server.yaml
+```
+
+`make build` compiles the worker and copies it into the version directory,
+because `backend_executable` must stay inside the version directory.
+
+## Test
+
+```bash
+curl -X POST http://localhost:8000/v2/models/{{MODEL}}/infer \
+  -H 'Content-Type: application/json' \
+  -d '{"input": 21}'
+```
+
+See `docs/model-authoring.md` and `docs/worker-parity.md` for the full
+`Backend` / `ChatBackend` surface.

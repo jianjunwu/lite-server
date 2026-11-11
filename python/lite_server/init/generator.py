@@ -750,10 +750,14 @@ class ProjectGenerator:
         project_name: str,
         output_dir: Path | str = ".",
         model_name: str | None = None,
+        template: str = "python",
     ):
+        if template not in ("python", "rust"):
+            raise ValueError(f"unknown template: {template}")
         self.project_name = project_name
         self.output_dir = Path(output_dir)
         self.model_name = model_name or "my_model"
+        self.template = template
 
     def generate(self) -> Path:
         """Create project files and return the project root path."""
@@ -762,6 +766,10 @@ class ProjectGenerator:
             raise FileExistsError(f"Directory already exists: {root}")
 
         root.mkdir(parents=True)
+
+        if self.template == "rust":
+            self._generate_rust(root)
+            return root
 
         model_dir = root / "model_repo" / self.model_name / "1"
         model_dir.mkdir(parents=True)
@@ -825,6 +833,53 @@ class ProjectGenerator:
         # Callbacks example (always generated; uncomment callbacks in config.yaml to activate)
         (model_dir / "callbacks.py").write_text(CALLBACKS_PY)
 
+    def _generate_rust(self, root: Path) -> None:
+        """Write a Rust worker project (the server still owns the wire)."""
+        from lite_server import __version__
+
+        def render(name: str) -> str:
+            return (
+                _load_template(f"rust/{name}")
+                .replace("{{PACKAGE}}", self.model_name)
+                .replace("{{BIN}}", self.model_name)
+                .replace("{{MODEL}}", self.model_name)
+                .replace("{{PROJECT}}", self.project_name)
+                .replace("{{VERSION}}", __version__)
+            )
+
+        (root / "src").mkdir()
+        (root / "Cargo.toml").write_text(render("Cargo.toml.tmpl"))
+        (root / "src" / "main.rs").write_text(render("main.rs.tmpl"))
+        (root / "Makefile").write_text(render("Makefile.tmpl"))
+        (root / "README.md").write_text(render("README.md.tmpl"))
+
+        model_dir = root / "model_repo" / self.model_name / "1"
+        model_dir.mkdir(parents=True)
+        (model_dir / "worker.toml").write_text(f'name = "{self.model_name}"\n')
+        (model_dir / "config.yaml").write_text(
+            "backend: rust\n"
+            "backend_manifest: worker.toml\n"
+            f"backend_executable: bin/{self.model_name}\n"
+            "accelerator: cpu\n"
+            "devices: 1\n"
+            "workers_per_device: 1\n"
+            "max_batch_size: 1\n"
+            "batch_timeout: 0.0\n"
+            "stream: false\n"
+        )
+
+        (root / "server.yaml").write_text(
+            "server:\n"
+            "  http_port: 8000\n\n"
+            "model_repository:\n"
+            "  path: ./model_repo\n\n"
+            "orchestration:\n"
+            "  control_mode: explicit\n"
+            "  load_models:\n"
+            f"    - {self.model_name}\n"
+        )
+        (root / ".gitignore").write_text("/target\nmodel_repo/*/*/bin/\n")
+
     def generate_model_only(self) -> Path:
         """Create only the model version directory (no project shell).
 
@@ -832,6 +887,8 @@ class ProjectGenerator:
         model to an existing project. Raises FileExistsError if the directory
         already exists.
         """
+        if self.template != "python":
+            raise ValueError("--model-only is only supported with --template python")
         model_dir = self.output_dir / "model_repo" / self.model_name / "1"
         if model_dir.exists():
             raise FileExistsError(f"Directory already exists: {model_dir}")

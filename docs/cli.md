@@ -509,7 +509,8 @@ lite-server init [PROJECT_NAME] [OPTIONS]
 |------|------|---------|-------------|
 | `project_name` | string | (positional) | Project directory name (or model name with `--model-only`) |
 | `--wizard`, `-w` | flag | false | Interactive wizard mode |
-| `--model-only` | flag | false | Generate only `model_repo/<name>/1/` (model.py, callbacks.py, config.yaml, config.yaml.example) — no project shell; fails if the directory exists |
+| `--model-only` | flag | false | Generate only `model_repo/<name>/1/` (model.py, callbacks.py, config.yaml, config.yaml.example) — no project shell; fails if the directory exists. Python template only. |
+| `--template` | `python` \| `rust` | `python` | Project template: a `LitAPI` model or a Rust `Backend` worker with its Cargo project |
 
 ```bash
 # Create a new project
@@ -521,6 +522,9 @@ lite-server init --wizard
 # Add a model to an existing project (no project shell)
 lite-server init --model-only my_model
 # -> creates model_repo/my_model/1/ — load it via orchestration.load_models
+
+# Rust worker project (Backend trait); run `make build` before serving
+lite-server init --template rust my_rust_model
 ```
 
 ---

@@ -278,6 +278,7 @@ Full documentation set, indexed in [docs/index.md](docs/index.md):
 | [Architecture](docs/architecture.md) ([中文](docs/zh/architecture.md)) | System design, request flow, worker model |
 | [Configuration](docs/configuration.md) ([中文](docs/zh/configuration.md)) | server / model / orchestration config, TLS, access control, CORS |
 | [Model Authoring](docs/model-authoring.md) ([中文](docs/zh/model-authoring.md)) | LitAPI interface, streaming, continuous batching, best practices |
+| [Rust Worker Backends](docs/rust-worker.md) | `Backend`/`ChatBackend` traits and the Rust project template |
 | [CLI Reference](docs/cli.md) ([中文](docs/zh/cli.md)) | All CLI commands and flags |
 | [Streaming](docs/streaming.md) | Bidirectional streaming (WS `/stream`, h2 `/bidi`), decoupled streaming (SSE `/decoupled`, WS `/decoupled-stream`) |
 | [Protocol Compatibility](docs/protocol.md) | Raw bytes / tensor requests, Triton Binary extension, openai-compact, known deviations from KServe V2 / Triton |

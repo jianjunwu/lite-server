@@ -349,6 +349,12 @@ def main(argv=None):
         action="store_true",
         help="Generate only model_repo/<name>/1/ (no project shell)",
     )
+    init_parser.add_argument(
+        "--template",
+        choices=["python", "rust"],
+        default="python",
+        help="Project template: Python LitAPI (default) or a Rust Backend",
+    )
 
     # web
     web_parser = subparsers.add_parser("web", help="Start the web UI (SPA + multi-instance proxy)")
@@ -2414,6 +2420,11 @@ def _cmd_init(args):
     from lite_server.init import ProjectGenerator
 
     project_name = args.project_name or "my_project"
+    template = getattr(args, "template", "python")
+
+    if getattr(args, "model_only", False) and template != "python":
+        _logger.error("--model-only is only supported with --template python")
+        return 1
 
     try:
         if getattr(args, "model_only", False):
@@ -2431,11 +2442,14 @@ def _cmd_init(args):
             gen = ProjectGenerator(
                 project_name=project_name,
                 output_dir=Path("."),
+                template=template,
             )
             root = gen.generate()
             print(f"Created project at: {root}")
             print(f"\nNext steps:")
             print(f"  cd {project_name}")
+            if template == "rust":
+                print("  make build")
             print(f"  lite-server serve --config server.yaml")
         return 0
     except FileExistsError as e:

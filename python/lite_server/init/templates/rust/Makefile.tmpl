@@ -1,0 +1,15 @@
+BIN := {{BIN}}
+VERSION_DIR := model_repo/{{MODEL}}/1
+
+.PHONY: build run clean
+
+build:
+	cargo build --release
+	mkdir -p $(VERSION_DIR)/bin
+	cp target/release/$(BIN) $(VERSION_DIR)/bin/$(BIN)
+
+run: build
+	lite-server serve --config server.yaml
+
+clean:
+	cargo clean

@@ -11,6 +11,7 @@ for the quick start; this index maps the full documentation set.
 | [README](../README.md) | Quick start, feature overview, installation, API endpoint map |
 | [examples/](../examples/) | Runnable model repositories, one concept each |
 | [Model Authoring](model-authoring.md) ([中文](zh/model-authoring.md)) | LitAPI interface, streaming, continuous batching, best practices |
+| [Rust Worker Backends](rust-worker.md) | `Backend`/`ChatBackend` traits, capability declaration, `init --template rust` |
 
 ## Using lite-server
 
