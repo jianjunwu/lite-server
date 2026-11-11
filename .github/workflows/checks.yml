@@ -61,6 +61,21 @@ jobs:
       - name: Check layers and graph freshness
         run: python tools/check_architecture.py
 
+  # Rust file-size ratchet: every file <= 1000 non-comment lines, existing
+  # offenders recorded in tools/file-size-baseline.json with owner and expiry.
+  file-size:
+    name: Rust file-size ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install TOML parser (Python 3.10)
+        run: python -m pip install tomli
+      - name: Check the ratchet
+        run: python tools/check_file_size.py
+
   # Workspace contract: one version/edition/license/MSRV, resolver 2, shared
   # dependency versions, and publish=false for internal crates. The manifest
   # is also resolved with --locked so a stale Cargo.lock fails here.
