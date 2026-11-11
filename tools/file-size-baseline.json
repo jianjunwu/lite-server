@@ -72,7 +72,7 @@
     },
     "src/inference_queue.rs": {
       "expires": "0.10.0",
-      "lines": 5418,
+      "lines": 5309,
       "owner": "H14"
     },
     "src/metrics/aggregator.rs": {
