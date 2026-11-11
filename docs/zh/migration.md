@@ -20,6 +20,7 @@
 | M9 | 0.8.0 | Callback 生命周期钩子改名（`on_*` → 位置化 `before_*`/`after_*`）；鸭子类型 `pre_setup` 已删除 |
 | M10 | 0.8.3 | WebSocket Binary 首帧改为原始字节（原为 lossy UTF-8 解码当 JSON）——JSON 请用 Text 帧发送 |
 | M11 | 0.9.0 | ensemble 配置 schema 拒绝未知字段（0.9.0 新字段在旧版服务端加载即失败——0.9.0→0.8.5 回滚须同步回滚 config）；旧 config 收到 `$inputs` 保留键 → 400；流式 DAG 语义（见下文 M11） |
+| M12 | 0.9.0 | `lite_server.helpers.openai` 已弃用；改用类型化 `ChatAPI` / `CompletionAPI` / `EmbeddingAPI`（见下文 M12） |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -282,3 +283,24 @@ ensemble 模型接受原始字节根输入（见[原始字节 / Tensor 请求](.
 
 用 `lite-server analyze --model <ensemble-model>` 交叉检查 config 与可选的
 `dag.py` 声明（漂移 → LS112）。
+
+## M12 — OpenAI 类型化 API 取代 helper（0.9.0）
+
+`lite_server.helpers.openai` 已弃用。启用 OpenAI 表面的模型应实现
+`lite_server` 导出的类型化 mixin：
+
+- `ChatAPI.chat` / `ChatAPI.chat_stream`：`/v1/chat/completions`；
+- `CompletionAPI.completion` / `CompletionAPI.completion_stream`：
+  `/v1/completions`；
+- `EmbeddingAPI.embeddings`：`/v1/embeddings`。
+
+请求校验、SSE 帧、`[DONE]`、usage 统计、finish reason、错误信封与能力
+声明都由服务端负责。模型通过 `CHAT_CAPABILITIES`（`tools`、
+`structured_outputs`、`logprobs` 等）声明额外行为，握手不会夸大支持范围。
+
+尚未迁移的模型仍可继续使用 helper；helper 会在 import 时发出
+`DeprecationWarning`，且不再接收新字段。未实现类型化方法的模型保持旧
+路径：只有模型真正覆盖了某个方法，服务端才宣告 `openai.chat`。
+
+最小示例见 `examples/28_openai_typed`。
+

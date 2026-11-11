@@ -1,11 +1,18 @@
-"""OpenAI 兼容 worker 翻译层(阶段 6,批次 5,J6/C19)。
+"""OpenAI-compatible worker translation helpers (deprecated).
 
-翻译层在 **worker 侧**(chat→tensor 是模型语义,server 无法通用翻译):
-server 薄透传(body 最小解析仅 model/stream 用于路由与分流 + SSE 帧编码),
-worker 作者在本 helper 上解析 OpenAI 请求并构造 OpenAI 响应(unary +
-SSE chunk + embeddings)。纯函数,与 [`kserve.py`](../kserve.py) 同族。
+.. deprecated::
+   Implement ``ChatAPI`` / ``CompletionAPI`` / ``EmbeddingAPI`` from
+   ``lite_server`` instead. The typed API receives typed requests and returns
+   typed responses, while the server owns validation, SSE framing, usage
+   accounting, and error envelopes. These helpers remain for models that have
+   not migrated, but they receive no new fields and emit a DeprecationWarning.
 
-用法范式(worker 侧):
+The translation happens on the worker side: mapping chat messages to tensors is
+model semantics, which the server cannot translate generically. The server
+thin-forwards ``/v1`` (it parses only ``model``/``stream`` for routing and SSE
+framing), and these pure functions mirror ``helpers/kserve.py``.
+
+Usage pattern (worker side)::
 
     from lite_server.helpers.openai import (
         parse_chat_request, build_chat_response, build_chat_chunk)
@@ -28,8 +35,16 @@ from __future__ import annotations
 
 import time
 import uuid
+import warnings
 
 from lite_server.exceptions import HTTPException
+
+warnings.warn(
+    "lite_server.helpers.openai is deprecated; implement ChatAPI/"
+    "CompletionAPI/EmbeddingAPI from lite_server instead",
+    DeprecationWarning,
+    stacklevel=1,
+)
 
 
 def _request_id(request_id: str | None) -> str:

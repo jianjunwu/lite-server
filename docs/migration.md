@@ -22,6 +22,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M9 | 0.8.0 | Callback lifecycle hooks renamed (`on_*` → positional `before_*`/`after_*`); duck-typed `pre_setup` removed |
 | M10 | 0.8.3 | WebSocket Binary first frame is now raw bytes (was: lossy UTF-8 decoded as JSON) — send JSON as a Text frame |
 | M11 | 0.9.0 | Ensemble config schema denies unknown fields (new 0.9.0 fields fail to load on older servers — rolling back 0.9.0→0.8.5 requires rolling back the config too); `$inputs` is a reserved request key on legacy configs; streaming-DAG semantics (see M11 below) |
+| M12 | 0.9.0 | `lite_server.helpers.openai` is deprecated; implement the typed `ChatAPI` / `CompletionAPI` / `EmbeddingAPI` surface (see M12 below) |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -337,5 +338,28 @@ are byte-identical; the new surface is opt-in via config fields.
 
 Run `lite-server analyze --model <ensemble-model>` to cross-check config
 and the optional `dag.py` declaration (drift → LS112).
+
+
+## M12 — OpenAI typed API replaces the helper (0.9.0)
+
+`lite_server.helpers.openai` is deprecated. Models that opt into the OpenAI
+surface should implement the typed mixins from `lite_server`:
+
+- `ChatAPI.chat` / `ChatAPI.chat_stream` for `/v1/chat/completions`;
+- `CompletionAPI.completion` / `CompletionAPI.completion_stream` for
+  `/v1/completions`;
+- `EmbeddingAPI.embeddings` for `/v1/embeddings`.
+
+The server owns request validation, SSE framing, `[DONE]`, usage accounting,
+finish reasons, error envelopes, and capability advertisement. A model declares
+extra behavior through `CHAT_CAPABILITIES` (`tools`, `structured_outputs`,
+`logprobs`, ...) so the handshake cannot overstate what it handles.
+
+The helper remains functional for models that have not migrated, emits a
+`DeprecationWarning` on import, and receives no new fields. A model that does
+not implement the typed API keeps the legacy path: the server advertises
+`openai.chat` only when the model actually overrides one of the methods.
+
+See `examples/28_openai_typed` for a minimal model.
 
 
