@@ -1,0 +1,68 @@
+//! Batched inference dispatch.
+
+use super::*;
+
+impl<B: Backend> RuntimeState<B> {
+    pub(super) async fn handle_batch(
+        &self,
+        uid: String,
+        meta: Option<&pb::RequestMeta>,
+        batch: pb::BatchRequest,
+    ) -> pb::Response {
+        let mut ctxs = Vec::with_capacity(batch.items.len());
+        let mut requests = Vec::with_capacity(batch.items.len());
+        let mut item_results: Vec<Option<Result<worker_sdk::wire::WorkerResponse, BackendError>>> =
+            (0..batch.items.len()).map(|_| None).collect();
+        let mut valid_indices = Vec::with_capacity(batch.items.len());
+        let base = request_meta(&self.config, meta);
+
+        for (index, item) in batch.items.iter().enumerate() {
+            let meta = RequestMeta {
+                request_id: item.uid.clone(),
+                ..base.clone()
+            };
+            match inbound_payload(item.data.clone(), &meta.headers) {
+                Ok(payload) => {
+                    valid_indices.push(index);
+                    requests.push(InboundRequest {
+                        payload,
+                        meta: meta.clone(),
+                    });
+                    ctxs.push(self.request_context(meta));
+                }
+                // A malformed item is a per-item error, not a batch-wide one.
+                Err(error) => item_results[index] = Some(Err(error)),
+            }
+        }
+
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+        let results = pipeline.run_batch(requests, &mut ctxs).await;
+        for (index, result) in valid_indices.into_iter().zip(results) {
+            item_results[index] = Some(result);
+        }
+
+        let items = batch
+            .items
+            .iter()
+            .zip(item_results)
+            .map(|(item, result)| match result {
+                Some(Ok(response)) => batch_item_ok(item.uid.clone(), response),
+                Some(Err(error)) => batch_item_error(item.uid.clone(), &error),
+                None => batch_item_error(
+                    item.uid.clone(),
+                    &BackendError::internal("batch item was not run"),
+                ),
+            })
+            .collect();
+        pb::Response {
+            uid,
+            metrics: pb_metrics(&self.metrics),
+            payload: Some(pb::response::Payload::Batch(pb::BatchResponse {
+                items,
+                headers: HashMap::new(),
+            })),
+        }
+    }
+
+}
