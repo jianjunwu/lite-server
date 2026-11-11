@@ -40,11 +40,6 @@
       "lines": 1754,
       "owner": "H15"
     },
-    "src/http/handlers/custom_routes.rs": {
-      "expires": "0.10.0",
-      "lines": 1066,
-      "owner": "H8"
-    },
     "src/http/handlers/files.rs": {
       "expires": "0.10.0",
       "lines": 3366,

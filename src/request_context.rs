@@ -578,7 +578,7 @@ mod tests {
             ("stream.rs", include_str!("http/handlers/stream.rs")),
             (
                 "custom_routes.rs",
-                include_str!("http/handlers/custom_routes.rs"),
+                include_str!("http/handlers/custom_routes/mod.rs"),
             ),
             ("handlers/mod.rs", include_str!("http/handlers/mod.rs")),
         ] {

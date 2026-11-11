@@ -1113,7 +1113,7 @@ mod custom_route_callback_tests {
     /// invocations exist in `do_infer` but not in `dispatch_custom_route`.
     #[test]
     fn test_dispatch_custom_route_does_not_fire_inference_callbacks() {
-        let source = include_str!("custom_routes.rs");
+        let source = include_str!("custom_routes/mod.rs");
 
         // Find the dispatch_custom_route function boundaries.
         let lines: Vec<&str> = source.lines().collect();
