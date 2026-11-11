@@ -1,8 +1,8 @@
 use crate::error::{AppError, ModelErrorData};
-use crate::proto::liteserver as pb;
 use bytes::Bytes;
 use futures::stream::FuturesUnordered;
 use indexmap::IndexMap;
+use liteserver_proto::liteserver as pb;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

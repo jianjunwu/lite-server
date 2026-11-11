@@ -6,6 +6,7 @@ members = [
     "crates/worker-backend",
     "crates/worker-runtime",
     "crates/client-protocol",
+    "crates/liteserver-proto",
     "crates/codec-native",
     "crates/codec-kserve",
     "crates/codec-openai",
@@ -23,6 +24,7 @@ default-members = [
     "crates/worker-backend",
     "crates/worker-runtime",
     "crates/client-protocol",
+    "crates/liteserver-proto",
     "crates/codec-native",
     "crates/codec-kserve",
     "crates/codec-openai",
@@ -50,6 +52,7 @@ worker-sdk = { path = "crates/worker-sdk", version = "0.8.13-rc1" }
 worker-backend = { path = "crates/worker-backend", version = "0.8.13-rc1" }
 worker-runtime = { path = "crates/worker-runtime", version = "0.8.13-rc1" }
 client-protocol = { path = "crates/client-protocol", version = "0.8.13-rc1" }
+liteserver-proto = { path = "crates/liteserver-proto", version = "0.8.13-rc1" }
 codec-native = { path = "crates/codec-native", version = "0.8.13-rc1" }
 codec-kserve = { path = "crates/codec-kserve", version = "0.8.13-rc1" }
 codec-openai = { path = "crates/codec-openai", version = "0.8.13-rc1" }
@@ -110,6 +113,7 @@ path = "src/main.rs"
 # `lite_server::worker::protocol` re-export the stable surface.
 worker-protocol = { workspace = true }
 client-protocol = { workspace = true }
+liteserver-proto = { workspace = true }
 codec-native = { workspace = true }
 codec-kserve = { workspace = true }
 codec-openai = { workspace = true }

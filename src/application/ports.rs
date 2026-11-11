@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use crate::metrics::prometheus;
-use crate::proto::liteserver as pb;
+use liteserver_proto::liteserver as pb;
 
 /// Request and worker metrics emitted by the application layer.
 pub trait MetricsSink: Send + Sync {

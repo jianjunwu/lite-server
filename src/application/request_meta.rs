@@ -9,9 +9,9 @@
 use crate::application::execution_context::ExecutionContext;
 use crate::application::ir::ProtocolHeaders;
 use crate::application::resolved_request::ResolvedRequest;
-use crate::proto::liteserver as pb;
 use crate::request_context::RequestContext;
 use bytes::Bytes;
+use liteserver_proto::liteserver as pb;
 use std::collections::HashMap;
 
 /// Everything the worker wire metadata needs, independent of transport.

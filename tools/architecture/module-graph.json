@@ -87,10 +87,6 @@
     ],
     [
       "application",
-      "proto"
-    ],
-    [
-      "application",
       "registry"
     ],
     [
@@ -156,10 +152,6 @@
     [
       "ensemble",
       "metrics"
-    ],
-    [
-      "ensemble",
-      "proto"
     ],
     [
       "ensemble",
@@ -419,10 +411,6 @@
     ],
     [
       "inference_queue",
-      "proto"
-    ],
-    [
-      "inference_queue",
       "registry"
     ],
     [
@@ -444,10 +432,6 @@
     [
       "logging",
       "telemetry"
-    ],
-    [
-      "metrics",
-      "proto"
     ],
     [
       "metrics",
@@ -579,10 +563,6 @@
     ],
     [
       "streaming",
-      "proto"
-    ],
-    [
-      "streaming",
       "transport"
     ],
     [
@@ -627,10 +607,6 @@
     ],
     [
       "transport",
-      "proto"
-    ],
-    [
-      "transport",
       "streaming"
     ],
     [
@@ -668,10 +644,6 @@
     [
       "worker",
       "metrics"
-    ],
-    [
-      "worker",
-      "proto"
     ],
     [
       "worker",

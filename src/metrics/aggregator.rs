@@ -1296,7 +1296,7 @@ mod tests {
         let agg = TimelineAggregator::new();
         agg.configure(30, 0, 1000, 0.0); // interval 0 = no throttle
         let (m, v) = ("m3_tokens", "1");
-        let report = crate::proto::liteserver::Metrics {
+        let report = liteserver_proto::liteserver::Metrics {
             tokens_generated: 10,
             ..Default::default()
         };

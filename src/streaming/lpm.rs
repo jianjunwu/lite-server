@@ -13,8 +13,8 @@
 //! - payload: prost-encoded `BidiChunk` message.
 //! - `MAX_LPM_FRAME` = 16 MiB — oversized frames are rejected before allocation.
 
-use crate::proto::liteserver as pb;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use liteserver_proto::liteserver as pb;
 use prost::Message;
 
 /// Hard upper bound on a single LPM frame (header + payload). Prevents OOM.

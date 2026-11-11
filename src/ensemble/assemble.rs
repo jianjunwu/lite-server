@@ -1,8 +1,8 @@
 use crate::application::InferenceDeps;
 use crate::error::{AppError, ModelErrorData};
-use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
 use crate::worker::protocol::WorkerResponseStatus;
+use liteserver_proto::liteserver as pb;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;

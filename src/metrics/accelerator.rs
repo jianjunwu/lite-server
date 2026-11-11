@@ -38,7 +38,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::proto::liteserver::AcceleratorReading;
+use liteserver_proto::liteserver::AcceleratorReading;
 
 /// §6.5 #11.1: hard cap on distinct (device, accel) pairs. Real hosts have
 /// single-digit devices; 64 leaves headroom while bounding the series and

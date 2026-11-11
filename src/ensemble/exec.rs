@@ -1,8 +1,8 @@
 use crate::application::InferenceDeps;
 use crate::error::AppError;
-use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
 use futures::stream::{FuturesUnordered, StreamExt};
+use liteserver_proto::liteserver as pb;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -2541,7 +2541,7 @@ mod audit_0822_tests {
     //! Audit (2026-08-22, resource-leak/observability sweep) evidence tests.
     use super::*;
     use crate::callback::CallbackRunner;
-    use crate::proto::liteserver as pb;
+    use liteserver_proto::liteserver as pb;
     use prost::Message;
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -3066,7 +3066,7 @@ mod audit_d42_d43_streaming_tests {
     //!     a forwarded one.
     use super::*;
     use crate::callback::CallbackRunner;
-    use crate::proto::liteserver as pb;
+    use liteserver_proto::liteserver as pb;
     use prost::Message;
     use std::collections::HashMap;
     use std::path::PathBuf;

@@ -1,0 +1,18 @@
+[package]
+name = "liteserver-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Generated protobuf messages for the liteserver gRPC surface."
+publish = false
+
+[dependencies]
+prost = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }
+tonic-build = "0.13"
+
+[lints]
+workspace = true

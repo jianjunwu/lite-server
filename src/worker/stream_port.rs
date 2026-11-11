@@ -13,11 +13,11 @@ use crate::application::stream_port::{
 use crate::error::AppError;
 use crate::inference_queue::InferenceQueue;
 use crate::metrics::prometheus;
-use crate::proto::liteserver as pb;
 use crate::registry::ModelRegistry;
 use crate::streaming::{self, StreamInflightGuard};
 use crate::transport::zmq::WorkerZmqClient;
 use crate::worker::{pick_streaming_worker, PickError, WorkerManager};
+use liteserver_proto::liteserver as pb;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;

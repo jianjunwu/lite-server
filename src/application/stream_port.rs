@@ -10,8 +10,8 @@
 //! application test implements only these methods.
 
 use crate::error::AppError;
-use crate::proto::liteserver as pb;
 use bytes::Bytes;
+use liteserver_proto::liteserver as pb;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

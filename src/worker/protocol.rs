@@ -1,5 +1,5 @@
 use crate::domain::{BackendKind, CapabilitySet};
-use crate::proto::liteserver as pb;
+use liteserver_proto::liteserver as pb;
 use serde::Deserialize;
 
 /// The wire crate owns the handshake schema, protocol versions, and

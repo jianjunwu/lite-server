@@ -3,6 +3,10 @@
 // 放行该 lint。
 #[allow(clippy::large_enum_variant)]
 pub mod liteserver {
+    // Messages come from the prost-only crate; the included file adds the
+    // tonic client/server stubs on top.
+    pub use liteserver_proto::liteserver::*;
+
     include!(concat!(env!("OUT_DIR"), "/liteserver.rs"));
 }
 

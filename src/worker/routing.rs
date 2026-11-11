@@ -4,9 +4,9 @@
 
 use super::WorkerManager;
 use crate::inference_queue::{model_version_key, rendezvous_pick, OutlierState};
-use crate::proto::liteserver as pb;
 use crate::sequence::SequenceRegistry;
 use crate::worker::protocol::{is_reserved_route, RouteDecl};
+use liteserver_proto::liteserver as pb;
 
 impl WorkerManager {
     /// Upsert custom @route declarations for a model version, received from the

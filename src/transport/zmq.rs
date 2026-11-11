@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::proto::liteserver as pb;
+use liteserver_proto::liteserver as pb;
 use prost::Message;
 use std::collections::HashMap;
 use std::time::Duration;

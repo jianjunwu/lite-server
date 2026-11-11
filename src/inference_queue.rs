@@ -1,12 +1,12 @@
 use crate::config::ModelConfig;
 use crate::error::AppError;
 use crate::metrics::prometheus;
-use crate::proto::liteserver as pb;
 use crate::registry::types::WorkerInfo;
 use crate::sequence::SequenceRegistry;
 use crate::transport::zmq::WorkerZmqClient;
 use bytes::Bytes;
 use dashmap::DashMap;
+use liteserver_proto::liteserver as pb;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -6623,7 +6623,7 @@ mod tests {
         warm_item.is_warmup = true;
         queue.try_submit(model, "1", warm_item).unwrap();
 
-        let tag_of = |resp: crate::proto::liteserver::Response| match resp.payload {
+        let tag_of = |resp: liteserver_proto::liteserver::Response| match resp.payload {
             Some(pb::response::Payload::Single(s)) => s.data,
             other => panic!("expected Single, got {other:?}"),
         };

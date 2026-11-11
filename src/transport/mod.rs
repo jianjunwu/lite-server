@@ -1,7 +1,7 @@
 pub mod zmq;
 
 use crate::error::AppError;
-use crate::proto::liteserver as pb;
+use liteserver_proto::liteserver as pb;
 use std::future::Future;
 use tokio::sync::mpsc;
 

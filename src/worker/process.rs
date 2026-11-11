@@ -1622,8 +1622,8 @@ mod tests {
     /// caller-side timeouts (up to the 300s backstop).
     #[tokio::test]
     async fn test_monitor_crash_fails_inflight_requests() {
-        use crate::proto::liteserver as pb;
         use crate::transport::zmq::WorkerZmqClient;
+        use liteserver_proto::liteserver as pb;
 
         // Fake worker peer: connects and stays silent so in-flight entries
         // stay registered. rcvtimeo-bounded so the thread exits at teardown.

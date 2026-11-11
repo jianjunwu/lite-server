@@ -1789,7 +1789,7 @@ pub fn observe_batch_size(model: &str, version: &str, size: usize) {
 pub fn record_worker_metrics(
     model: &str,
     version: &str,
-    metrics: Option<&crate::proto::liteserver::Metrics>,
+    metrics: Option<&liteserver_proto::liteserver::Metrics>,
 ) {
     if let Some(m) = metrics {
         if m.prefill_ms > 0.0 {
@@ -2116,9 +2116,9 @@ fn deregister_unreferenced_custom_families(model: &str, version: &str) {
 pub fn record_custom_metrics(
     model: &str,
     version: &str,
-    gauges: &[crate::proto::liteserver::MetricValue],
-    counters: &[crate::proto::liteserver::MetricValue],
-    histograms: &[crate::proto::liteserver::MetricValue],
+    gauges: &[liteserver_proto::liteserver::MetricValue],
+    counters: &[liteserver_proto::liteserver::MetricValue],
+    histograms: &[liteserver_proto::liteserver::MetricValue],
 ) {
     if gauges.is_empty() && counters.is_empty() && histograms.is_empty() {
         return;
@@ -2423,7 +2423,7 @@ mod tests {
 
     #[test]
     fn test_record_worker_metrics_sync_no_await() {
-        use crate::proto::liteserver::Metrics;
+        use liteserver_proto::liteserver::Metrics;
         let metrics = Metrics {
             prefill_ms: 10.0,
             decode_ms: 5.0,
@@ -2444,7 +2444,7 @@ mod tests {
     #[test]
     #[serial_test::serial(custom_metrics)]
     fn test_register_custom_metrics_and_record() {
-        use crate::proto::liteserver::MetricValue;
+        use liteserver_proto::liteserver::MetricValue;
 
         register_custom_metrics(
             "rcmr_model",
@@ -2484,7 +2484,7 @@ mod tests {
     #[test]
     #[serial_test::serial(custom_metrics)]
     fn test_record_worker_metrics_with_custom_fields() {
-        use crate::proto::liteserver::{MetricValue, Metrics};
+        use liteserver_proto::liteserver::{MetricValue, Metrics};
 
         register_custom_metrics("rwmc_model", "1", &[("rwmc_gauge", "gauge")]);
 
@@ -2521,7 +2521,7 @@ mod tests {
     #[test]
     #[serial_test::serial(custom_metrics)]
     fn test_worker_metric_series_survive_version_purge() {
-        use crate::proto::liteserver::{MetricValue, Metrics};
+        use liteserver_proto::liteserver::{MetricValue, Metrics};
         let model = "prom_purge_ev_worker";
         let version = "1";
 
@@ -2760,7 +2760,7 @@ mod tests {
     #[test]
     #[serial_test::serial(custom_metrics)]
     fn test_custom_metric_ids_translated_per_model() {
-        use crate::proto::liteserver::MetricValue;
+        use liteserver_proto::liteserver::MetricValue;
         // Two models, distinct gauge names; each worker declares ONE gauge,
         // so both report worker-local id 0.
         register_custom_metrics("cm_a", "1", &[("cm_a_gauge", "gauge")]);
@@ -3013,7 +3013,7 @@ mod tests {
     #[test]
     #[ignore = "run explicitly: poisons global static, breaks subsequent tests"]
     fn test_record_worker_metrics_survives_mutex_poison() {
-        use crate::proto::liteserver::Metrics;
+        use liteserver_proto::liteserver::Metrics;
 
         // Poison the CUSTOM_GAUGES mutex
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3047,7 +3047,7 @@ mod tests {
     /// This test pins the single-call semantics: one call records 1× the value.
     #[test]
     fn test_record_worker_metrics_single_call_counts_once() {
-        use crate::proto::liteserver::Metrics;
+        use liteserver_proto::liteserver::Metrics;
 
         let metrics = Metrics {
             prefill_ms: 0.0,
@@ -3110,7 +3110,7 @@ mod tests {
     #[test]
     #[ignore = "run explicitly: poisons global static, breaks subsequent tests"]
     fn test_record_custom_metrics_survives_mutex_poison() {
-        use crate::proto::liteserver::MetricValue;
+        use liteserver_proto::liteserver::MetricValue;
 
         // Register so the vec is non-empty, forcing the locked path
         register_custom_metrics("poison_cm_model", "1", &[("poison_cm", "gauge")]);

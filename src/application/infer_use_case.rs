@@ -20,9 +20,9 @@ use crate::application::request_meta::build_request_meta_resolved;
 use crate::application::resolved_request::ResolvedRequest;
 use crate::error::AppError;
 use crate::inference_queue::{QueueError, QueueItem};
-use crate::proto::liteserver as pb;
 use crate::request_context::RequestContext;
 use bytes::Bytes;
+use liteserver_proto::liteserver as pb;
 
 /// Unary inference orchestration.
 pub struct InferUseCase {

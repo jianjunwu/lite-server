@@ -160,18 +160,18 @@ fn group_units_by_pin(plan: &[WarmupUnit]) -> Vec<Vec<WarmupUnit>> {
 /// Shared warmup response check (queue and RouteCall paths alike): a non-Ok
 /// status (or a non-Single payload) fails the attempt.
 fn validate_warmup_response(
-    response: crate::proto::liteserver::Response,
+    response: liteserver_proto::liteserver::Response,
 ) -> Result<(), WarmupFailure> {
     let ok = matches!(
         response.payload,
-        Some(crate::proto::liteserver::response::Payload::Single(ref s))
+        Some(liteserver_proto::liteserver::response::Payload::Single(ref s))
             if !WorkerResponseStatus::from_status(s.status.as_ref()).is_error()
     );
     if ok {
         return Ok(());
     }
     let detail = match response.payload {
-        Some(crate::proto::liteserver::response::Payload::Single(ref s)) => s
+        Some(liteserver_proto::liteserver::response::Payload::Single(ref s)) => s
             .status
             .as_ref()
             .map(|st| st.message.clone())
@@ -476,7 +476,7 @@ impl WorkerManager {
             return false;
         }
         for client in clients {
-            let request = crate::proto::liteserver::Request {
+            let request = liteserver_proto::liteserver::Request {
                 uid: format!(
                     "file_changed_{}_{}-{}",
                     model_name,
@@ -484,8 +484,8 @@ impl WorkerManager {
                     uuid::Uuid::new_v4()
                 ),
                 meta: None,
-                payload: Some(crate::proto::liteserver::request::Payload::FileChanged(
-                    crate::proto::liteserver::FileChangedRequest {
+                payload: Some(liteserver_proto::liteserver::request::Payload::FileChanged(
+                    liteserver_proto::liteserver::FileChangedRequest {
                         paths: paths.to_vec(),
                     },
                 )),
@@ -497,7 +497,7 @@ impl WorkerManager {
                 Ok(resp) => resp
                     .payload
                     .and_then(|p| match p {
-                        crate::proto::liteserver::response::Payload::Single(s) => Some(s.data),
+                        liteserver_proto::liteserver::response::Payload::Single(s) => Some(s.data),
                         _ => None,
                     })
                     .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
@@ -1408,7 +1408,7 @@ impl WorkerManager {
         if let Some(w) = unit.worker_pin {
             headers.insert("x-lite-worker-id".to_string(), w.to_string());
         }
-        let meta = crate::proto::liteserver::RequestMeta {
+        let meta = liteserver_proto::liteserver::RequestMeta {
             route: "/predict".to_string(),
             request_id: uid.clone(),
             client_ip: "127.0.0.1".to_string(),
@@ -1519,7 +1519,7 @@ impl WorkerManager {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
-        let meta = crate::proto::liteserver::RequestMeta {
+        let meta = liteserver_proto::liteserver::RequestMeta {
             route: sample.route.clone(),
             method: "POST".to_string(),
             request_id: uid.clone(),
@@ -1528,11 +1528,11 @@ impl WorkerManager {
             headers: sample.headers.clone(),
             ..Default::default()
         };
-        let request = crate::proto::liteserver::Request {
+        let request = liteserver_proto::liteserver::Request {
             uid,
             meta: Some(meta),
-            payload: Some(crate::proto::liteserver::request::Payload::RouteCall(
-                crate::proto::liteserver::SingleRequest { data: payload },
+            payload: Some(liteserver_proto::liteserver::request::Payload::RouteCall(
+                liteserver_proto::liteserver::SingleRequest { data: payload },
             )),
         };
         let (resp_rx, mut chunk_rx) = client
@@ -1601,7 +1601,7 @@ impl WorkerManager {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
-        let meta = crate::proto::liteserver::RequestMeta {
+        let meta = liteserver_proto::liteserver::RequestMeta {
             route: "/predict".to_string(),
             request_id: stream_id.clone(),
             client_ip: "127.0.0.1".to_string(),
@@ -1616,7 +1616,7 @@ impl WorkerManager {
             .await
             .map_err(|e| WarmupFailure::failure(format!("warmup stream open: {e}")))?;
 
-        use crate::proto::liteserver::stream_response::Payload as Frame;
+        use liteserver_proto::liteserver::stream_response::Payload as Frame;
         let completion = sample.completion.unwrap_or_default();
         // Cancel the worker-side stream on every non-terminal exit (see the
         // guard's doc). Terminal frames and a closed channel disarm.
@@ -3775,20 +3775,20 @@ class TestAPI(LitAPI):
             let bytes = socket
                 .recv_bytes(0)
                 .expect("fake worker: no request received");
-            let req = crate::proto::liteserver::Request::decode(bytes.as_slice()).unwrap();
+            let req = liteserver_proto::liteserver::Request::decode(bytes.as_slice()).unwrap();
             match req.payload {
-                Some(crate::proto::liteserver::request::Payload::FileChanged(fc)) => {
+                Some(liteserver_proto::liteserver::request::Payload::FileChanged(fc)) => {
                     assert_eq!(fc.paths, expect_paths);
                 }
                 _ => panic!("fake worker: expected FileChanged payload"),
             }
-            let resp = crate::proto::liteserver::Response {
+            let resp = liteserver_proto::liteserver::Response {
                 uid: req.uid,
                 metrics: None,
-                payload: Some(crate::proto::liteserver::response::Payload::Single(
-                    crate::proto::liteserver::SingleResponse {
+                payload: Some(liteserver_proto::liteserver::response::Payload::Single(
+                    liteserver_proto::liteserver::SingleResponse {
                         data: bytes::Bytes::from_static(reply_data),
-                        status: Some(crate::proto::liteserver::Status {
+                        status: Some(liteserver_proto::liteserver::Status {
                             code: "Ok".to_string(),
                             message: String::new(),
                         }),
@@ -4853,14 +4853,14 @@ class TestAPI(LitAPI):
         })
         .await
         .unwrap();
-        let req = crate::proto::liteserver::Request::decode(bytes.as_slice()).unwrap();
+        let req = liteserver_proto::liteserver::Request::decode(bytes.as_slice()).unwrap();
         match req.payload {
-            Some(crate::proto::liteserver::request::Payload::Stream(sr)) => {
+            Some(liteserver_proto::liteserver::request::Payload::Stream(sr)) => {
                 assert_eq!(sr.stream_id, "stream-x");
                 assert!(
                     matches!(
                         sr.action,
-                        Some(crate::proto::liteserver::stream_request::Action::Cancel(_))
+                        Some(liteserver_proto::liteserver::stream_request::Action::Cancel(_))
                     ),
                     "armed drop must send StreamCancel, got {:?}",
                     sr.action
