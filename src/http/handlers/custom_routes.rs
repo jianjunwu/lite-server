@@ -158,6 +158,12 @@ pub async fn resolve_custom_route(
     }
     if let Some(capabilities) = mv.capabilities {
         use crate::application::capability_gate::{ensure_capability, RequestCapability};
+        // No custom-route capability means no tail can ever match. Report the
+        // route as absent (404) instead of a capability error (501): an
+        // unmatched path is not a request for a capability the model lacks.
+        if !capabilities.custom_routes {
+            return Err(AppError::RouteNotFound);
+        }
         ensure_capability(
             model_name,
             &resolved_version,
