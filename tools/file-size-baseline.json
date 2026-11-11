@@ -2,7 +2,7 @@
   "files": {
     "src/config.rs": {
       "expires": "0.10.0",
-      "lines": 3187,
+      "lines": 1600,
       "owner": "H11"
     },
     "src/ensemble/exec.rs": {

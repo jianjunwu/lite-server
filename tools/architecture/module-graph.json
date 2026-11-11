@@ -142,6 +142,10 @@
       "metrics"
     ],
     [
+      "config",
+      "test_tracing"
+    ],
+    [
       "ensemble",
       "application"
     ],
@@ -436,6 +440,10 @@
     [
       "inference_queue",
       "transport"
+    ],
+    [
+      "inference_queue",
+      "worker"
     ],
     [
       "logging",
