@@ -515,7 +515,7 @@ where
         let open_connections = self.open_connections.clone();
         // L5: OS-level keepalive on the accepted socket (plaintext path
         // parity — serve_tcp does the same).
-        crate::http::set_tcp_keepalive(&stream);
+        crate::net::set_tcp_keepalive(&stream);
         // RN-1: refuse over-limit handshakes immediately (try_acquire, never
         // queue) — queueing would hold the TCP connection + task unbounded,
         // which is exactly the resource this gate protects.

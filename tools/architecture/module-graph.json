@@ -131,10 +131,6 @@
     ],
     [
       "config",
-      "grpc"
-    ],
-    [
-      "config",
       "metrics"
     ],
     [
@@ -359,6 +355,10 @@
     ],
     [
       "http",
+      "net"
+    ],
+    [
+      "http",
       "proto"
     ],
     [
@@ -474,8 +474,8 @@
       "config"
     ],
     [
-      "preflight",
-      "grpc"
+      "python",
+      "worker"
     ],
     [
       "registry",
@@ -563,10 +563,6 @@
     ],
     [
       "server",
-      "python"
-    ],
-    [
-      "server",
       "rate_limit"
     ],
     [
@@ -635,11 +631,11 @@
     ],
     [
       "tls",
-      "http"
+      "metrics"
     ],
     [
       "tls",
-      "metrics"
+      "net"
     ],
     [
       "transport",
@@ -692,10 +688,6 @@
     [
       "worker",
       "proto"
-    ],
-    [
-      "worker",
-      "python"
     ],
     [
       "worker",

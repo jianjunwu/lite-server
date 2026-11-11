@@ -2,6 +2,7 @@ pub mod protocol;
 
 mod health;
 mod hooks;
+pub(crate) mod interpreter;
 mod launch;
 use launch::{ProcessLauncher, WorkerLauncher};
 mod lifecycle;
@@ -476,7 +477,7 @@ mod tests {
         let config_path = nested.join("config.yaml");
         let bytes = b"name: m\n";
         std::fs::write(&config_path, bytes).unwrap();
-        let etag = crate::http::handlers::config::content_etag(bytes);
+        let etag = crate::config::content_etag(bytes);
 
         let spelled_from_parent = nested.join("..").join("nested");
 

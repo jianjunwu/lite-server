@@ -884,24 +884,6 @@ fn configure_conn_builder(
     builder
 }
 
-/// L5 (resource-leak-plan): OS-level TCP keepalive on an accepted socket —
-/// half-open peers (dead client, dropped NAT state) are reaped by the kernel
-/// even when no application frame is in flight. Fixed policy (idle 60s,
-/// interval 10s, 3 probes), deliberately not a knob (simple-first).
-pub(crate) fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
-    let sock = socket2::SockRef::from(stream);
-    let params = socket2::TcpKeepalive::new()
-        .with_time(std::time::Duration::from_secs(60))
-        .with_interval(std::time::Duration::from_secs(10));
-    // Windows SIO_KEEPALIVE_VALS exposes only idle + interval — no retry
-    // count (TCP_KEEPCNT) — so the probe count is applied where the OS has it.
-    #[cfg(not(windows))]
-    let params = params.with_retries(3);
-    if let Err(e) = sock.set_tcp_keepalive(&params) {
-        tracing::warn!(error = %e, "failed to set TCP keepalive on accepted socket");
-    }
-}
-
 /// K1: plaintext TCP accept loop. `axum::serve` exposes no hyper builder
 /// surface, so the keepalive_timeout idle reaper (timer + h1
 /// header_read_timeout) requires a custom loop. Mirrors axum 0.7.9's own
@@ -966,7 +948,7 @@ async fn serve_tcp(
                 open_connections.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 let open_connections = Arc::clone(&open_connections);
                 // L5: OS-level keepalive on the accepted socket.
-                set_tcp_keepalive(&stream);
+                crate::net::set_tcp_keepalive(&stream);
                 poll_fn(|cx| {
                     tower_service::Service::<SocketAddr>::poll_ready(&mut make_service, cx)
                 })

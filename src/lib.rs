@@ -19,6 +19,7 @@ pub mod http;
 pub mod inference_queue;
 pub mod logging;
 pub mod metrics;
+mod net;
 pub mod preflight;
 pub mod proto;
 pub mod protocol;

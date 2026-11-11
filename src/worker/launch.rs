@@ -95,7 +95,7 @@ pub(crate) struct PythonWorkerParams<'a> {
 /// preserved instead of silently dropped.
 pub(crate) fn python_launch_spec(params: &PythonWorkerParams<'_>) -> WorkerLaunchSpec {
     WorkerLaunchSpec {
-        program: OsString::from(crate::python::resolve_python_interpreter()),
+        program: OsString::from(super::interpreter::resolve_python_interpreter()),
         args: python_worker_args(params),
         env: pythonpath_env(
             params.python_module_dir,

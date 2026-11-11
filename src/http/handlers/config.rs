@@ -7,12 +7,12 @@
 //! etag over the file content supports optimistic concurrency for the M2
 //! PATCH.
 
+use crate::config::content_etag;
 use crate::error::AppError;
 use crate::http::state::AppState;
 use axum::extract::{Path, State};
 use axum::response::Json;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 /// Placeholder substituted for redacted secret values.
@@ -190,14 +190,6 @@ fn redaction_placeholder_path(patch: &Value, path: &str) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// First 16 hex chars of the file content SHA-256 — changes iff the file
-/// content changes (mtime-only etags would miss same-size rewrites within
-/// the same second).
-pub(crate) fn content_etag(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Shared core for the HTTP handler and (M1) the gRPC GetModelConfig RPC.

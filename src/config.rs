@@ -415,7 +415,7 @@ pub struct GrpcConfig {
     /// gRPC bind target (P4-1). None = follow `server.host`, falling back to
     /// TCP `127.0.0.1` when `server.host` is a Unix socket — gRPC stays on TCP
     /// unless this is explicitly set to `unix:/path` to bind a UDS. See
-    /// `grpc::resolve_grpc_host`.
+    /// [`resolve_grpc_host`].
     pub host: Option<String>,
     /// P7-2: separate admin bind target (`host:port` or `unix:/path`). When set,
     /// a SECOND tonic server is spawned: Admin + health bind here, the main port
@@ -1628,6 +1628,34 @@ pub fn unix_socket_path(host: &str) -> Option<&str> {
     host.strip_prefix("unix:")
 }
 
+/// Resolve the gRPC bind target (P4-1): `grpc.host` when set, otherwise follow
+/// `server.host` unless that is a Unix socket — gRPC cannot share the HTTP UDS,
+/// so it falls back to loopback TCP.
+///
+/// Lives in `config` rather than the gRPC adapter because startup validation,
+/// the server orchestrator, and the gRPC transport all need the same answer.
+pub fn resolve_grpc_host(grpc_host: Option<&str>, server_host: &str) -> String {
+    match grpc_host {
+        Some(h) => h.to_string(),
+        None => match unix_socket_path(server_host) {
+            Some(_) => "127.0.0.1".to_string(),
+            None => server_host.to_string(),
+        },
+    }
+}
+
+/// First 16 hex chars of the file content SHA-256 — changes iff the file
+/// content changes (mtime-only etags would miss same-size rewrites within the
+/// same second).
+///
+/// Used by the config HTTP/gRPC handlers and by the hot-reload watcher, so it
+/// lives in `config` rather than either transport adapter.
+pub fn content_etag(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Resolve the model repository root to its canonical form, once, so every
 /// subsystem keys on the same spelling.
 ///
@@ -2160,7 +2188,7 @@ impl Config {
             self.server.tls_min_version.as_deref(),
             unix_socket_path(&self.server.host).is_some(),
         )?;
-        let grpc_is_uds = unix_socket_path(&crate::grpc::resolve_grpc_host(
+        let grpc_is_uds = unix_socket_path(&resolve_grpc_host(
             self.grpc.host.as_deref(),
             &self.server.host,
         ))

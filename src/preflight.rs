@@ -78,7 +78,7 @@ fn check_ip_rate_limit_without_trusted_proxies(cfg: &Config, warnings: &mut Vec<
 
 /// ③ 绑定非 loopback 且 admin 未配置 access_control（旧「绑定即开放」失效）。
 fn check_remote_admin_bind_open(cfg: &Config, warnings: &mut Vec<String>) {
-    let grpc_host = crate::grpc::resolve_grpc_host(cfg.grpc.host.as_deref(), &cfg.server.host);
+    let grpc_host = crate::config::resolve_grpc_host(cfg.grpc.host.as_deref(), &cfg.server.host);
     if !bind_is_remote(&cfg.server.host) && !bind_is_remote(&grpc_host) {
         return;
     }

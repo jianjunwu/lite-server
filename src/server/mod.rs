@@ -433,7 +433,7 @@ impl LiteServer {
         } else {
             self.config.server.host.clone()
         };
-        let grpc_host = crate::grpc::resolve_grpc_host(
+        let grpc_host = crate::config::resolve_grpc_host(
             self.config.grpc.host.as_deref(),
             &self.config.server.host,
         );

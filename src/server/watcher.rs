@@ -168,10 +168,7 @@ pub(super) async fn process_watch_events(
         let Ok(bytes) = tokio::fs::read(&config_path).await else {
             continue;
         };
-        if !worker_manager.take_config_write(
-            &config_path,
-            &crate::http::handlers::config::content_etag(&bytes),
-        ) {
+        if !worker_manager.take_config_write(&config_path, &crate::config::content_etag(&bytes)) {
             continue;
         }
         debug!(

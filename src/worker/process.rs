@@ -1343,7 +1343,7 @@ mod tests {
     /// kill_on_drop guards below exercise the production `to_command`.
     fn test_command(script: &str) -> Command {
         WorkerLaunchSpec {
-            program: OsString::from(crate::python::resolve_python_interpreter()),
+            program: OsString::from(crate::worker::interpreter::resolve_python_interpreter()),
             args: vec![OsString::from("-c"), OsString::from(script)],
             env: Vec::new(),
             cwd: None,

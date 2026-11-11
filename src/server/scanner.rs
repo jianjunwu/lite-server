@@ -92,22 +92,23 @@ pub(super) async fn auto_unpack_lma_files(
         // unpack can never leave a half-written model dir that
         // scan_repo_models would collect.
         let staging = repo_path.join(format!(".tmp-unpack-{}", uuid::Uuid::new_v4()));
-        let child = tokio::process::Command::new(crate::python::resolve_python_interpreter())
-            .args([
-                "-m",
-                "lite_server",
-                "unpack",
-                path.to_str().unwrap_or(""),
-                "--to",
-                staging.to_str().unwrap_or(""),
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // kill_on_drop: a dropped Child (e.g. future cancellation) must
-            // not orphan the python subprocess; the timeout path below
-            // still kills + reaps explicitly.
-            .kill_on_drop(true)
-            .spawn();
+        let child =
+            tokio::process::Command::new(crate::worker::interpreter::resolve_python_interpreter())
+                .args([
+                    "-m",
+                    "lite_server",
+                    "unpack",
+                    path.to_str().unwrap_or(""),
+                    "--to",
+                    staging.to_str().unwrap_or(""),
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                // kill_on_drop: a dropped Child (e.g. future cancellation) must
+                // not orphan the python subprocess; the timeout path below
+                // still kills + reaps explicitly.
+                .kill_on_drop(true)
+                .spawn();
 
         let output = match child {
             Ok(mut child) => {
@@ -460,7 +461,7 @@ mod tests {
 
         std::env::set_var("LITESERVER_PYTHON", &shim);
         assert_eq!(
-            crate::python::resolve_python_interpreter(),
+            crate::worker::interpreter::resolve_python_interpreter(),
             shim.to_string_lossy(),
             "the env override must reach the resolver"
         );
@@ -816,20 +817,21 @@ max_batch_size: 4
         tokio::fs::write(src_v1.join("model.py"), "def predict(x): return x\n")
             .await
             .unwrap();
-        let output = tokio::process::Command::new(crate::python::resolve_python_interpreter())
-            .args([
-                "-m",
-                "lite_server.cli",
-                "pack",
-                tmp.join("src").join("mymodel").to_str().unwrap(),
-                "--version",
-                "1",
-                "--output",
-                tmp.to_str().unwrap(),
-            ])
-            .output()
-            .await
-            .expect("failed to run lite-server pack");
+        let output =
+            tokio::process::Command::new(crate::worker::interpreter::resolve_python_interpreter())
+                .args([
+                    "-m",
+                    "lite_server.cli",
+                    "pack",
+                    tmp.join("src").join("mymodel").to_str().unwrap(),
+                    "--version",
+                    "1",
+                    "--output",
+                    tmp.to_str().unwrap(),
+                ])
+                .output()
+                .await
+                .expect("failed to run lite-server pack");
         assert!(
             output.status.success(),
             "pack failed: {}",
@@ -904,12 +906,13 @@ with zipfile.ZipFile(out, "w") as zf:
         .await
         .unwrap();
         let artifact = tmp.join("evil_v1.lma");
-        let output = tokio::process::Command::new(crate::python::resolve_python_interpreter())
-            .arg(&craft)
-            .arg(&artifact)
-            .output()
-            .await
-            .expect("failed to run craft script");
+        let output =
+            tokio::process::Command::new(crate::worker::interpreter::resolve_python_interpreter())
+                .arg(&craft)
+                .arg(&artifact)
+                .output()
+                .await
+                .expect("failed to run craft script");
         assert!(
             output.status.success(),
             "craft failed: {}",

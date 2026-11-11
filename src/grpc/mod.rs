@@ -645,15 +645,8 @@ impl LiteServer for GrpcService {
 /// - `grpc.host` None + `server.host` is a UDS (`unix:/path`) → gRPC cannot
 ///   share the HTTP socket, fall back to TCP `127.0.0.1`.
 /// - `grpc.host` None + `server.host` is TCP → follow `server.host`.
-pub(crate) fn resolve_grpc_host(grpc_host: Option<&str>, server_host: &str) -> String {
-    match grpc_host {
-        Some(h) => h.to_string(),
-        None => match crate::config::unix_socket_path(server_host) {
-            Some(_) => "127.0.0.1".to_string(),
-            None => server_host.to_string(),
-        },
-    }
-}
+#[cfg(test)]
+pub(crate) use crate::config::resolve_grpc_host;
 
 /// Options for [`start_grpc_server`] — named fields instead of a
 /// 15-positional-arg list (1.96 too_many_arguments batch; aligns with the
