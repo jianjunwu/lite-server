@@ -316,11 +316,7 @@ fn sha256_fingerprint(der: &[u8]) -> String {
     s
 }
 
-/// mTLS client principal as an HTTP request extension (P5-1): inserted by
-/// `RotatingTlsAcceptor`'s service wrapper, consumed by
-/// `RequestContext::from_http_parts` → T1 `principal`. `None` on one-way TLS.
-#[derive(Clone, Debug)]
-pub struct TlsClientPrincipal(pub Option<String>);
+pub use crate::request_context::TlsClientPrincipal;
 
 /// axum-server `Accept` that terminates TLS with the store's current config
 /// and tags each connection's service with the client principal.
@@ -571,9 +567,9 @@ pub struct InjectPrincipal<S> {
     principal: Option<String>,
 }
 
-impl<S, ReqBody> tower_service::Service<axum::http::Request<ReqBody>> for InjectPrincipal<S>
+impl<S, ReqBody> tower_service::Service<http::Request<ReqBody>> for InjectPrincipal<S>
 where
-    S: tower_service::Service<axum::http::Request<ReqBody>>,
+    S: tower_service::Service<http::Request<ReqBody>>,
 {
     type Response = S::Response;
     type Error = S::Error;
@@ -586,7 +582,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut req: axum::http::Request<ReqBody>) -> Self::Future {
+    fn call(&mut self, mut req: http::Request<ReqBody>) -> Self::Future {
         req.extensions_mut()
             .insert(TlsClientPrincipal(self.principal.clone()));
         self.inner.call(req)

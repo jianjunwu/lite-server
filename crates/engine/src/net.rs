@@ -5,7 +5,7 @@
 /// half-open peers (dead client, dropped NAT state) are reaped by the kernel
 /// even when no application frame is in flight. Fixed policy (idle 60s,
 /// interval 10s, 3 probes), deliberately not a knob (simple-first).
-pub(crate) fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
+pub fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
     let sock = socket2::SockRef::from(stream);
     let params = socket2::TcpKeepalive::new()
         .with_time(std::time::Duration::from_secs(60))

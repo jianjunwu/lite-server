@@ -25,8 +25,8 @@ use super::inference::{run_infer, run_openai_infer};
 use super::{ApiBody, RequestBody};
 use crate::error::AppError;
 use crate::http::api_error::ProtocolError;
+use crate::http::context::HttpContext;
 use crate::http::state::AppState;
-use crate::request_context::RequestContext;
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -203,7 +203,7 @@ fn openai_protocol_error(error: AppError) -> ProtocolError {
 pub async fn chat_completions_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
@@ -253,7 +253,7 @@ pub async fn chat_completions_handler(
 pub async fn completions_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
@@ -303,7 +303,7 @@ pub async fn completions_handler(
 pub async fn embeddings_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
@@ -347,7 +347,7 @@ async fn forward_legacy(
     endpoint: crate::application::ir::OpenAiEndpoint,
     headers: HeaderMap,
     body: RequestBody,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Result<Response, ProtocolError> {
     let protocol = crate::protocol::ApiProtocol::OpenaiCompact;
@@ -371,7 +371,7 @@ async fn forward_legacy(
             "/predict".to_string(),
             headers,
             body,
-            cx,
+            cx.inner,
             crate::request_context::ProtocolHint::new(protocol),
         )
         .await

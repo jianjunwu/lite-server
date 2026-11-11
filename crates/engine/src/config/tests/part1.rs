@@ -757,7 +757,11 @@ fn test_logging_hostname_in_log_name_from_yaml() {
 #[test]
 fn test_examples_logging_yaml_loads_with_hostname() {
     // The 11_logging example ships hostname_in_log_name: true; ensure it loads.
-    let cfg = load_config("examples/11_logging/server.yaml").unwrap();
+    let cfg = load_config(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/11_logging/server.yaml"
+    ))
+    .unwrap();
     assert!(cfg.logging.hostname_in_log_name);
     assert!(cfg.logging.info_output.is_some());
 }

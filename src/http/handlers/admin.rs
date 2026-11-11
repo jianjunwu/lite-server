@@ -1,6 +1,7 @@
 use super::inference::resolve_version;
 use super::*;
 use crate::callback::Protocol;
+use crate::http::context::HttpContext;
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::registry::types::ModelType;
@@ -419,7 +420,7 @@ pub async fn bare_load_model_handler(
 pub async fn load_model_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
@@ -528,7 +529,7 @@ async fn unload_model_impl(
 pub async fn unload_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let active = state
@@ -543,7 +544,7 @@ pub async fn unload_model_handler(
 pub async fn unload_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
@@ -560,7 +561,7 @@ pub async fn unload_version_handler(
 pub async fn reload_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let active = state
@@ -574,7 +575,7 @@ pub async fn reload_model_handler(
 pub async fn reload_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
@@ -808,7 +809,7 @@ pub async fn delete_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     Query(query): Query<DeleteQuery>,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
     delete_version_impl(
         &state,
@@ -1178,7 +1179,7 @@ pub async fn delete_versions_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     Query(query): Query<DeleteQuery>,
-    cx: RequestContext,
+    cx: HttpContext,
     ApiJson(body): ApiJson<DeleteVersionsRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let (deleted, failed) = delete_versions_core(
@@ -1366,7 +1367,7 @@ pub async fn delete_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     Query(query): Query<DeleteQuery>,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
     delete_model_core(
         &state,
@@ -1395,7 +1396,7 @@ pub struct SetRoutingRequest {
 pub async fn set_routing_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
-    cx: RequestContext,
+    cx: HttpContext,
     ApiJson(body): ApiJson<SetRoutingRequest>,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
@@ -1434,7 +1435,7 @@ pub async fn set_routing_handler(
 pub async fn activate_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
@@ -1502,58 +1503,8 @@ pub async fn activate_version_handler(
 
 #[cfg(test)]
 mod scan_repository_ensemble_tests {
+    include!("admin_extra_tests.rs");
     use super::*;
-
-    /// Regression guard (fixed in e5e45f4): `scan_repository` used to detect
-    /// ensemble models via `content.contains("ensemble:")` rather than
-    /// structural YAML parsing. A config.yaml with "ensemble:" appearing
-    /// ONLY in a YAML comment or description string was misclassified as
-    /// `type: "ensemble"`, breaking the repository index API.
-    #[tokio::test]
-    async fn test_scan_repository_ensemble_detection_false_positive_on_comment() {
-        let repo = std::env::temp_dir().join(format!(
-            "lite-server-scan-ensemble-fp-{}",
-            std::process::id()
-        ));
-        let model_dir = repo.join("test_model").join("1");
-        tokio::fs::create_dir_all(&model_dir).await.unwrap();
-
-        // A model.py exists — this is a LitAPI model.
-        tokio::fs::write(model_dir.join("model.py"), "# dummy model")
-            .await
-            .unwrap();
-
-        // config.yaml where "ensemble:" appears only in a YAML comment.
-        // A properly-structured check would classify this as LitAPI.
-        tokio::fs::write(
-            model_dir.join("config.yaml"),
-            "# ensemble: this is only a comment, not a real ensemble\nmax_batch_size: 4\n",
-        )
-        .await
-        .unwrap();
-
-        let result = scan_repository(&repo).await;
-
-        // The directory should be discovered (model.py exists).
-        assert_eq!(result.len(), 1, "model with model.py must be discovered");
-
-        let entry = &result[0];
-        assert_eq!(entry["name"], "test_model");
-        assert_eq!(entry["version"], "1");
-
-        // Regression guard (fixed in e5e45f4): the string-contains check
-        // would have matched the "ensemble:" comment and reported the type
-        // as "ensemble"; structural detection reports "litapi".
-        assert_eq!(
-            entry["type"].as_str().unwrap(),
-            "litapi",
-            "model with model.py and 'ensemble:' only in a comment must be \
-             classified as 'litapi', not '{}'.",
-            entry["type"].as_str().unwrap_or("")
-        );
-
-        let _ = tokio::fs::remove_dir_all(&repo).await;
-    }
 
     /// B2b regression guard: no model.py, only config.yaml with "ensemble:"
     /// in a comment — structural detection must not treat this as an
@@ -1782,14 +1733,14 @@ pub(super) mod audit_tests {
         )
     }
 
-    pub(crate) fn test_cx() -> RequestContext {
-        RequestContext {
+    pub(crate) fn test_cx() -> HttpContext {
+        HttpContext::from(crate::request_context::RequestContext {
             request_id: "audit-rid".to_string(),
             client_ip: "127.0.0.1".to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: Protocol::Http,
             principal: None,
-        }
+        })
     }
 
     /// 在 scoped dispatch 线程内跑 handler，返回捕获到的字段集。

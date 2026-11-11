@@ -21,45 +21,45 @@ use tonic::metadata::MetadataMap;
 use tonic::{Request, Status};
 use uuid::Uuid;
 
-impl RequestContext {
-    /// gRPC pre-decode 填充：仅从 transport metadata 提取。
-    /// `request_id` / `client_ip` 为空串表示 metadata 未提供，留待
-    /// `finalize_context` 应用 proto `headers` map fallback / peer 兜底 /
-    /// UUID 生成——interceptor 看不到 proto body，不能提前定案。
-    ///
-    /// client_ip 经 P-XFF fail-safe 清洗（`extract_client_ip`）：peer 锚定，
-    /// 受信代理才信任 metadata XFF/X-Real-IP。重复 XFF 头按出现序合并。
-    pub(crate) fn from_grpc_metadata(
-        metadata: &MetadataMap,
-        _remote_addr: Option<SocketAddr>,
-        trusted: &[ipnet::IpNet],
-    ) -> Self {
-        let request_id = metadata
-            .get("x-client-request-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| crate::validation::is_valid_request_id(s))
-            .map(String::from)
-            // 留空是有意设计:proto headers 回退只在字段留空时生效
-            // (post-decode finalize 的职责);UUID 兜底由 finalize_context
-            // (inference)或 service_interceptor(Admin/health)按职责完成。
-            .unwrap_or_default();
-        let xff = metadata_xff(metadata, "x-forwarded-for");
-        let x_real_ip = metadata_first(metadata, "x-real-ip");
-        let client_ip = extract_client_ip(
-            xff.as_deref(),
-            x_real_ip.as_deref(),
-            _remote_addr.map(|a| a.ip()),
-            trusted,
-        )
-        .map(|ip| ip.to_string())
+/// gRPC pre-decode 填充：仅从 transport metadata 提取。
+/// `request_id` / `client_ip` 为空串表示 metadata 未提供，留待
+/// `finalize_context` 应用 proto `headers` map fallback / peer 兜底 /
+/// UUID 生成——interceptor 看不到 proto body，不能提前定案。
+///
+/// client_ip 经 P-XFF fail-safe 清洗（`extract_client_ip`）：peer 锚定，
+/// 受信代理才信任 metadata XFF/X-Real-IP。重复 XFF 头按出现序合并。
+pub(crate) fn from_grpc_metadata(
+    metadata: &MetadataMap,
+    _remote_addr: Option<SocketAddr>,
+    trusted: &[ipnet::IpNet],
+) -> RequestContext {
+    let request_id = metadata
+        .get("x-client-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| crate::validation::is_valid_request_id(s))
+        .map(String::from)
+        // 留空是有意设计:proto headers 回退只在字段留空时生效
+        // (post-decode finalize 的职责);UUID 兜底由 finalize_context
+        // (inference)或 service_interceptor(Admin/health)按职责完成。
         .unwrap_or_default();
-        Self {
-            request_id,
-            client_ip,
-            trace_cx: crate::telemetry::extract_grpc(metadata), // P-TRACE: W3C parent
-            protocol: Protocol::Grpc,
-            principal: None, // P5-1: context_interceptor 随后按 TlsConnectInfo 填充
-        }
+    let xff = metadata_xff(metadata, "x-forwarded-for");
+    let x_real_ip = metadata_first(metadata, "x-real-ip");
+    let client_ip = extract_client_ip(
+        xff.as_deref(),
+        x_real_ip.as_deref(),
+        _remote_addr.map(|a| a.ip()),
+        trusted,
+    )
+    .map(|ip| ip.to_string())
+    .unwrap_or_default();
+    RequestContext {
+        request_id,
+        client_ip,
+        trace_cx: crate::telemetry::extract_with(|key| {
+            metadata.get(key).and_then(|v| v.to_str().ok())
+        }), // P-TRACE: W3C parent
+        protocol: Protocol::Grpc,
+        principal: None, // P5-1: context_interceptor 随后按 TlsConnectInfo 填充
     }
 }
 
@@ -89,7 +89,7 @@ pub fn service_interceptor(
 ) -> impl FnMut(Request<()>) -> Result<Request<()>, Status> + Send + Sync + Clone + 'static {
     move |mut request| {
         let remote = request.remote_addr();
-        let mut cx = RequestContext::from_grpc_metadata(request.metadata(), remote, &trusted);
+        let mut cx = from_grpc_metadata(request.metadata(), remote, &trusted);
         cx.principal = tls_principal(request.extensions());
         // D27（对账修复）:Admin/health 的 handler 无 post-decode finalize
         // 步骤——request_id 在此兜底 UUID v4(否则审计记录恒空串)。Inference
@@ -123,7 +123,7 @@ pub fn service_interceptor(
 /// 不触碰消息流）。P-XFF：trusted 取空（fail-safe）——生产栈用
 /// `service_interceptor` 注入真实 trusted。
 pub fn context_interceptor(mut request: Request<()>) -> Result<Request<()>, Status> {
-    let mut cx = RequestContext::from_grpc_metadata(request.metadata(), request.remote_addr(), &[]);
+    let mut cx = from_grpc_metadata(request.metadata(), request.remote_addr(), &[]);
     // P5-1: TLS 连接经 tonic 的 TlsConnectInfo 携带 mTLS 客户端证书 → T1
     // principal（明文 TCP/UDS 恒为 None）。
     cx.principal = tls_principal(request.extensions());
@@ -157,8 +157,7 @@ pub(crate) fn finalize_context(
     remote_addr: Option<SocketAddr>,
     trusted: &[ipnet::IpNet],
 ) -> RequestContext {
-    let mut cx =
-        cx.unwrap_or_else(|| RequestContext::from_grpc_metadata(metadata, remote_addr, trusted));
+    let mut cx = cx.unwrap_or_else(|| from_grpc_metadata(metadata, remote_addr, trusted));
     if cx.request_id.is_empty() {
         cx.request_id = proto_headers
             .get("x-client-request-id")
@@ -263,7 +262,7 @@ mod tests {
     fn metadata_request_id_valid_value() {
         let md = md_with(&[("x-client-request-id", "from-metadata")]);
         assert_eq!(
-            RequestContext::from_grpc_metadata(&md, None, &[]).request_id,
+            from_grpc_metadata(&md, None, &[]).request_id,
             "from-metadata"
         );
     }
@@ -271,29 +270,20 @@ mod tests {
     #[test]
     fn metadata_request_id_skips_invalid_value() {
         let md = md_with(&[("x-client-request-id", &"x".repeat(513))]);
-        assert_eq!(
-            RequestContext::from_grpc_metadata(&md, None, &[]).request_id,
-            ""
-        );
+        assert_eq!(from_grpc_metadata(&md, None, &[]).request_id, "");
     }
 
     #[test]
     fn metadata_client_ip_prefers_xff_over_real_ip() {
         // 无 peer（UDS）+ 空 trusted：保留 header 优先语义。
         let md = md_with(&[("x-forwarded-for", "10.0.0.1"), ("x-real-ip", "10.0.0.2")]);
-        assert_eq!(
-            RequestContext::from_grpc_metadata(&md, None, &[]).client_ip,
-            "10.0.0.1"
-        );
+        assert_eq!(from_grpc_metadata(&md, None, &[]).client_ip, "10.0.0.1");
     }
 
     #[test]
     fn metadata_client_ip_skips_empty_xff() {
         let md = md_with(&[("x-forwarded-for", ""), ("x-real-ip", "10.0.0.2")]);
-        assert_eq!(
-            RequestContext::from_grpc_metadata(&md, None, &[]).client_ip,
-            "10.0.0.2"
-        );
+        assert_eq!(from_grpc_metadata(&md, None, &[]).client_ip, "10.0.0.2");
     }
 
     // ===== P-XFF（gRPC 侧）：peer 锚定 fail-safe =====
@@ -303,7 +293,7 @@ mod tests {
         // 非受信 TCP peer 携带 XFF → 忽略 XFF，用 peer（防伪造）。
         let md = md_with(&[("x-forwarded-for", "10.0.0.99")]);
         assert_eq!(
-            RequestContext::from_grpc_metadata(&md, addr("203.0.113.7"), &[]).client_ip,
+            from_grpc_metadata(&md, addr("203.0.113.7"), &[]).client_ip,
             "203.0.113.7"
         );
     }
@@ -313,7 +303,7 @@ mod tests {
         let md = md_with(&[("x-forwarded-for", "203.0.113.55")]);
         let trusted = vec!["10.0.0.0/8".parse().unwrap()];
         assert_eq!(
-            RequestContext::from_grpc_metadata(&md, addr("10.0.0.1"), &trusted).client_ip,
+            from_grpc_metadata(&md, addr("10.0.0.1"), &trusted).client_ip,
             "203.0.113.55"
         );
     }

@@ -815,7 +815,7 @@ pub async fn model_version_config_patch(
 pub async fn model_version_config_patch_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-    cx: crate::request_context::RequestContext,
+    cx: crate::http::context::HttpContext,
     Json(req): Json<ConfigPatchRequest>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
@@ -824,7 +824,7 @@ pub async fn model_version_config_patch_handler(
     match model_version_config_patch(&state, &model_name, &version, &req).await {
         Ok(out) => {
             crate::audit::control_plane(
-                Some(&cx),
+                Some(&cx.inner),
                 &state.access_control,
                 crate::callback::Protocol::Http,
                 "config_update",

@@ -4,13 +4,13 @@ use crate::application::ir::{ClientProtocol, ProtocolCodec};
 use crate::application::stream_port::{
     StreamRecvElapsed, WorkerStreamHandle, WorkerStreamOpen, WorkerStreamSession,
 };
+use crate::http::context::{HttpContext, HttpProtocolHint};
 use crate::http::protocol_adapter::{
     render_sse_frame, render_ws_frame, sse_error_event, ws_coded_error_frame, ws_error_frame,
 };
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
-use crate::request_context::{ProtocolHint, RequestContext};
 use crate::streaming;
 use crate::transport::zmq::WorkerZmqClient;
 use crate::{error::AppError, http::api_error::ProtocolError};
@@ -410,8 +410,8 @@ pub async fn sse_infer_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
@@ -427,8 +427,8 @@ pub async fn sse_infer_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
@@ -453,8 +453,8 @@ pub async fn sse_decoupled_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
@@ -468,8 +468,8 @@ pub async fn sse_decoupled_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
@@ -510,7 +510,7 @@ async fn generate_stream_entry(
     version: Option<String>,
     headers: HeaderMap,
     body: RequestBody,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Result<Response, AppError> {
     let start = std::time::Instant::now();
@@ -554,8 +554,8 @@ pub async fn generate_stream_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
@@ -569,8 +569,8 @@ pub async fn generate_stream_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
@@ -591,7 +591,7 @@ pub(crate) async fn openai_stream_entry(
     endpoint: crate::application::ir::OpenAiEndpoint,
     headers: HeaderMap,
     body: RequestBody,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Result<Response, AppError> {
     let frame_style = match endpoint {
@@ -648,7 +648,7 @@ async fn sse_infer_entry(
     version: Option<String>,
     headers: HeaderMap,
     body: RequestBody,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
     decoupled: bool,
 ) -> Result<Response, AppError> {
@@ -696,7 +696,7 @@ async fn sse_infer_entry_impl(
     version: Option<String>,
     headers: HeaderMap,
     body: RequestBody,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
     decoupled: bool,
     label_version: &mut String,
@@ -787,7 +787,7 @@ async fn sse_infer_impl(
     pinned: Option<String>,
     headers: HeaderMap,
     body: RequestBody,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
     decoupled: bool,
     frame: SseFrameStyle,
@@ -1439,7 +1439,7 @@ pub async fn ws_stream_handler(
     Path(model_name): Path<String>,
     headers: HeaderMap,
     ws: axum::extract::WebSocketUpgrade,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Response {
     if let Err(e) = crate::validation::validate_identifier(&model_name) {
@@ -1483,7 +1483,7 @@ pub async fn ws_stream_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
     ws: axum::extract::WebSocketUpgrade,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Response {
     if let Err(e) = crate::validation::validate_identifier(&model_name) {
@@ -1531,7 +1531,7 @@ pub async fn ws_decoupled_handler(
     Path(model_name): Path<String>,
     headers: HeaderMap,
     ws: axum::extract::WebSocketUpgrade,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Response {
     if let Err(e) = crate::validation::validate_identifier(&model_name) {
@@ -1570,7 +1570,7 @@ pub async fn ws_decoupled_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
     ws: axum::extract::WebSocketUpgrade,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Response {
     if let Err(e) = crate::validation::validate_identifier(&model_name) {
@@ -1901,7 +1901,7 @@ async fn handle_ws_stream(
     version: Option<String>,
     mut headers: HeaderMap,
     mut socket: WebSocket,
-    cx: RequestContext,
+    cx: HttpContext,
     admission_guard: Option<crate::admission::AdmissionGuard>,
     decoupled: bool,
 ) {
@@ -2989,65 +2989,13 @@ mod tests {
     //! the identical fire_inference_request/response helpers (structural parity;
     //! integration-covered).
 
+    include!("stream_extra_tests.rs");
+
     use super::*;
 
     /// Test helper: wrap a JSON `Value` as `RequestBody::Json(Bytes)`.
     fn json_body(v: serde_json::Value) -> RequestBody {
         RequestBody::Json(bytes::Bytes::from(serde_json::to_vec(&v).unwrap()))
-    }
-
-    #[test]
-    fn chat_stream_state_owns_identity_and_usage() {
-        let request = crate::application::ir::ChatRequest {
-            stream: true,
-            stream_options: Some(crate::application::ir::StreamOptions {
-                include_usage: true,
-            }),
-            ..Default::default()
-        };
-        let mut state = ChatStreamState::new(&request, "echo");
-
-        let initial: serde_json::Value = serde_json::from_slice(&state.initial_chunk()).unwrap();
-        assert_eq!(initial["object"], "chat.completion.chunk");
-        assert_eq!(initial["model"], "echo");
-        assert_eq!(initial["choices"][0]["delta"]["role"], "assistant");
-
-        let worker = serde_json::json!({
-            "id": "backend-id",
-            "created": 1,
-            "model": "backend-model",
-            "choices": [{
-                "index": 0,
-                "delta": {"role": "assistant", "content": "hi"},
-                "finish_reason": "mystery"
-            }],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
-        });
-        let transformed = state
-            .transform(&serde_json::to_vec(&worker).unwrap())
-            .unwrap()
-            .expect("content chunk forwards");
-        let value: serde_json::Value = serde_json::from_slice(&transformed).unwrap();
-        assert_eq!(value["id"], initial["id"], "the server owns the stream id");
-        assert_eq!(value["model"], "echo", "the server owns the model name");
-        assert!(
-            value["choices"][0]["delta"].get("role").is_none(),
-            "the server owns the role delta"
-        );
-        assert_eq!(
-            value["choices"][0]["finish_reason"], "stop",
-            "unknown backend reasons map to stop"
-        );
-        assert!(
-            value.get("usage").is_none(),
-            "usage is split into its own trailing chunk"
-        );
-
-        let frames = state.finish_frames();
-        assert_eq!(frames.len(), 1, "only the usage-only chunk remains");
-        let usage: serde_json::Value = serde_json::from_slice(&frames[0]).unwrap();
-        assert_eq!(usage["choices"], serde_json::json!([]));
-        assert_eq!(usage["usage"]["total_tokens"], 3);
     }
 
     #[test]
@@ -3098,10 +3046,10 @@ mod tests {
     }
     use crate::callback::{Callback, CallbackRunner, InferenceContext, Protocol};
     use crate::config::ModelConfig;
+    use crate::http::context::HttpContext;
     use crate::inference_queue::InferenceQueue;
     use crate::registry::types::{ModelType, WorkerInfo, WorkerStatus};
     use crate::registry::ModelRegistry;
-    use crate::request_context::RequestContext;
     use crate::transport::zmq::WorkerZmqClient;
     use crate::worker::WorkerManager;
     use bytes::Bytes;
@@ -3367,14 +3315,14 @@ mod tests {
         panic!("condition never met within ~1.5s: {}", label);
     }
 
-    fn test_cx() -> RequestContext {
-        RequestContext {
+    fn test_cx() -> HttpContext {
+        HttpContext::from(crate::request_context::RequestContext {
             request_id: "sse-rid".to_string(),
             client_ip: "127.0.0.1".to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: Protocol::Http,
             principal: None,
-        }
+        })
     }
 
     #[tokio::test]
@@ -5574,7 +5522,7 @@ mod tests {
             Path((model.to_string(), "1".to_string())),
             HeaderMap::new(),
             test_cx(),
-            crate::request_context::ProtocolHint::default(),
+            crate::http::context::HttpProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             ApiBody(json_body(json!({}))),
         )
@@ -5610,7 +5558,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
-            crate::request_context::ProtocolHint::default(),
+            crate::http::context::HttpProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             ApiBody(json_body(json!({}))),
         )
@@ -5667,7 +5615,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
-            crate::request_context::ProtocolHint::default(),
+            crate::http::context::HttpProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             ApiBody(json_body(json!({}))),
         )

@@ -1,5 +1,6 @@
 use super::*;
 use crate::application::ir::ProtocolCodec;
+use crate::http::context::{HttpContext, HttpProtocolHint};
 use crate::http::state::AppState;
 use crate::registry::types::ModelType;
 use crate::request_context::{ProtocolHint, RequestContext};
@@ -153,8 +154,8 @@ pub async fn infer_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
     // P-CORS: CORS headers are attached by `cors_middleware` (no longer per-handler).
@@ -165,8 +166,8 @@ pub async fn infer_handler(
         "/predict".to_string(),
         headers,
         body,
-        cx,
-        hint,
+        cx.inner,
+        hint.inner,
     )
     .await
 }
@@ -175,8 +176,8 @@ pub async fn infer_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
     run_infer(
@@ -186,8 +187,8 @@ pub async fn infer_version_handler(
         "/predict".to_string(),
         headers,
         body,
-        cx,
-        hint,
+        cx.inner,
+        hint.inner,
     )
     .await
 }
@@ -203,8 +204,8 @@ pub async fn generate_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
     run_infer(
@@ -214,8 +215,8 @@ pub async fn generate_handler(
         "/predict".to_string(),
         headers,
         body,
-        cx,
-        hint,
+        cx.inner,
+        hint.inner,
     )
     .await
 }
@@ -224,8 +225,8 @@ pub async fn generate_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
     run_infer(
@@ -235,8 +236,8 @@ pub async fn generate_version_handler(
         "/predict".to_string(),
         headers,
         body,
-        cx,
-        hint,
+        cx.inner,
+        hint.inner,
     )
     .await
 }
@@ -280,7 +281,15 @@ pub async fn run_infer(
         None
     };
     let resp = do_infer(
-        state, model_name, version, route, headers, body, cx, protocol, None,
+        state,
+        model_name,
+        version,
+        route,
+        headers,
+        body,
+        HttpContext::from(cx),
+        protocol,
+        None,
     )
     .await
     .map_err(|error| ProtocolError { error, protocol })?;
@@ -303,7 +312,7 @@ pub(crate) async fn run_openai_infer(
     model_name: String,
     headers: HeaderMap,
     body: RequestBody,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Response, ProtocolError> {
     let protocol = crate::protocol::ApiProtocol::OpenaiCompact;
     crate::validation::validate_identifier(&model_name)
@@ -331,7 +340,7 @@ async fn do_infer(
     route: String,
     headers: HeaderMap,
     body: RequestBody,
-    cx: RequestContext,
+    cx: HttpContext,
     protocol: crate::protocol::ApiProtocol,
     openai_endpoint: Option<crate::application::ir::OpenAiEndpoint>,
 ) -> Result<Response, AppError> {
@@ -1282,34 +1291,18 @@ pub(super) fn build_request_meta(
 }
 #[cfg(test)]
 mod streaming_tests {
+    include!("inference_extra_tests.rs");
     use super::*;
     use axum::http::HeaderMap;
 
-    fn test_cx(request_id: &str, client_ip: &str) -> RequestContext {
-        RequestContext {
+    fn test_cx(request_id: &str, client_ip: &str) -> HttpContext {
+        HttpContext::from(crate::request_context::RequestContext {
             request_id: request_id.to_string(),
             client_ip: client_ip.to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: crate::callback::Protocol::Http,
             principal: None,
-        }
-    }
-
-    #[test]
-    fn test_build_request_meta_payload_passthrough() {
-        // build_request_meta takes raw Bytes and passes them through
-        // into meta.payload byte-identical (no JSON round-trip).
-        let headers = HeaderMap::new();
-        let payload_bytes =
-            bytes::Bytes::from_static(b"{\"prompt\": \"hello\", \"max_tokens\": 100}");
-        let cx = test_cx("test-id-001", "");
-
-        let meta = build_request_meta(&headers, payload_bytes.clone(), "/predict", &cx, None);
-
-        assert_eq!(
-            meta.payload, payload_bytes,
-            "meta.payload must preserve the input bytes byte-identical"
-        );
+        })
     }
 
     #[test]
@@ -1340,14 +1333,14 @@ mod rejection_metrics_tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    fn test_cx() -> RequestContext {
-        RequestContext {
+    fn test_cx() -> HttpContext {
+        HttpContext::from(crate::request_context::RequestContext {
             request_id: "a1-test".to_string(),
             client_ip: String::new(),
             trace_cx: opentelemetry::Context::new(),
             protocol: crate::callback::Protocol::Http,
             principal: None,
-        }
+        })
     }
 
     fn test_state() -> Arc<AppState> {

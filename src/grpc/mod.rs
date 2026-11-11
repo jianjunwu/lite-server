@@ -17,6 +17,7 @@ pub mod interceptor;
 
 mod auth;
 mod canary;
+mod ensemble_meta;
 mod error;
 mod health_sink;
 mod metadata;
@@ -1198,17 +1199,10 @@ mod test_workers;
 
 #[cfg(test)]
 mod tests {
+    include!("grpc_extra_tests.rs");
     use super::*;
 
     // ===== P7-2 resolve_admin_bind =====
-
-    #[test]
-    fn resolve_admin_bind_unix_forces_owner_only_mode() {
-        let (host, port, mode) = resolve_admin_bind("unix:/tmp/admin.sock").unwrap();
-        assert_eq!(host, "unix:/tmp/admin.sock");
-        assert_eq!(port, 0, "port unused for a UDS target");
-        assert_eq!(mode, 0o600, "admin UDS must be owner-only 0o600");
-    }
 
     #[test]
     fn resolve_admin_bind_tcp_splits_host_port() {
@@ -1329,7 +1323,7 @@ mod tests {
             include_str!("rpc/bidi.rs"),
             // Task F: stream/decoupled/bidi now delegate worker selection to
             // `pick_streaming_worker`, which is where skip-ejected lives.
-            include_str!("../worker/routing.rs"),
+            include_str!("../../crates/engine/src/worker/routing.rs"),
         ]
         .into_iter()
         .map(|s| {

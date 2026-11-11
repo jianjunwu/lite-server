@@ -46,7 +46,7 @@ pub type BoxedLayer =
 // ===========================================================================
 
 /// W3C traceparent/tracestate/baggage carrier adapter over an HTTP `HeaderMap`.
-struct HeaderExtractor<'a>(&'a axum::http::HeaderMap);
+struct HeaderExtractor<'a>(&'a http::HeaderMap);
 
 impl<'a> opentelemetry::propagation::Extractor for HeaderExtractor<'a> {
     fn get(&self, key: &str) -> Option<&str> {
@@ -60,15 +60,17 @@ impl<'a> opentelemetry::propagation::Extractor for HeaderExtractor<'a> {
     }
 }
 
-/// Carrier adapter over a tonic gRPC `MetadataMap`.
-struct MetadataExtractor<'a>(&'a tonic::metadata::MetadataMap);
+/// Carrier adapter over a caller-supplied key lookup, used by the gRPC
+/// adapter and by tests.
+struct ClosureExtractor<'a, 'b, F: Fn(&str) -> Option<&'a str>>(&'b F);
 
-impl<'a> opentelemetry::propagation::Extractor for MetadataExtractor<'a> {
+impl<'a, 'b, F: Fn(&str) -> Option<&'a str>> opentelemetry::propagation::Extractor
+    for ClosureExtractor<'a, 'b, F>
+{
     fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).and_then(|v| v.to_str().ok())
+        (self.0)(key)
     }
-    // tonic 0.13's `KeyRef` does not expose `&str`, and the propagators never
-    // enumerate keys (fixed key lookups via `get`), so discovery is unused here.
+    // The installed propagators read fixed keys via `get`; discovery is unused.
     fn keys(&self) -> Vec<&str> {
         Vec::new()
     }
@@ -89,17 +91,20 @@ impl<'a> opentelemetry::propagation::Injector for HeadersInjector<'a> {
 /// Extract the inbound OTel parent context from HTTP headers (D21 single-source).
 /// Returns an empty `Context` when no propagator is configured (telemetry off).
 /// Inbound baggage is scrubbed per the installed `BaggagePolicy` (§4.0.7).
-pub fn extract(headers: &axum::http::HeaderMap) -> Context {
+pub fn extract(headers: &http::HeaderMap) -> Context {
     let cx =
         opentelemetry::global::get_text_map_propagator(|p| p.extract(&HeaderExtractor(headers)));
     scrub_baggage_with(cx, baggage_policy())
 }
 
-/// Extract the inbound OTel parent context from gRPC metadata.
+/// Extract the inbound OTel parent context through a caller-provided header
+/// lookup. Transport adapters pass their native metadata map.
 /// Inbound baggage is scrubbed per the installed `BaggagePolicy` (§4.0.7).
-pub fn extract_grpc(metadata: &tonic::metadata::MetadataMap) -> Context {
-    let cx =
-        opentelemetry::global::get_text_map_propagator(|p| p.extract(&MetadataExtractor(metadata)));
+pub fn extract_with<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Context {
+    let cx = opentelemetry::global::get_text_map_propagator(|p| {
+        let extractor = ClosureExtractor(&get);
+        p.extract(&extractor)
+    });
     scrub_baggage_with(cx, baggage_policy())
 }
 
@@ -722,20 +727,6 @@ mod tests {
 
     // ===== PerClassSampler：health/admin 独立采样（蓝图 §4.3 评审 2.2）=====
 
-    /// 接线护栏：sampler 只能看到 span **创建时**的属性——HTTP 根 span
-    /// （http.server）必须在创建时按路径 stamp `endpoint.class`（gRPC handler
-    /// 全为 inference 类，走默认比率分支，无需 stamp）。
-    #[test]
-    fn http_server_span_stamps_endpoint_class() {
-        let src = include_str!("http/mod.rs");
-        let boundary = src.find("#[cfg(test)]").unwrap_or(src.len());
-        assert!(
-            src[..boundary]
-                .contains("\"endpoint.class\" = crate::access_control::classify_http_path"),
-            "B4: http.server span 必须在创建时 stamp endpoint.class（分类采样依据）"
-        );
-    }
-
     #[cfg(feature = "telemetry")]
     fn sample_decision(
         sampler: &super::otel::PerClassSampler,
@@ -852,7 +843,7 @@ mod tests {
     #[test]
     fn extract_returns_empty_context_without_propagator() {
         use opentelemetry::trace::TraceContextExt;
-        let mut h = axum::http::HeaderMap::new();
+        let mut h = http::HeaderMap::new();
         h.insert("traceparent", "00-..".parse().unwrap());
         let cx = extract(&h);
         // No propagator → no active span extracted.
@@ -860,10 +851,9 @@ mod tests {
     }
 
     #[test]
-    fn extract_grpc_returns_empty_context_without_propagator() {
+    fn extract_with_returns_empty_context_without_propagator() {
         use opentelemetry::trace::TraceContextExt;
-        let md = tonic::metadata::MetadataMap::new();
-        let cx = extract_grpc(&md);
+        let cx = extract_with(|_| None);
         assert!(!cx.span().span_context().is_valid());
     }
 
@@ -895,7 +885,7 @@ mod tests {
         assert!(tp.starts_with("00-"), "W3C traceparent format, got {tp}");
 
         // Extract round-trips the same trace id.
-        let mut inbound = axum::http::HeaderMap::new();
+        let mut inbound = http::HeaderMap::new();
         inbound.insert("traceparent", tp.parse().unwrap());
         let extracted = extract(&inbound);
         assert!(
@@ -917,7 +907,7 @@ mod tests {
             Box::new(BaggagePropagator::new()),
         ]));
 
-        let mut inbound = axum::http::HeaderMap::new();
+        let mut inbound = http::HeaderMap::new();
         inbound.insert(
             "baggage",
             "tenant=acme;user_id=u1;internal=top-secret"
@@ -948,7 +938,7 @@ mod tests {
         ]));
 
         // All-zero trace id is the W3C "invalid" sentinel → must not produce a span.
-        let mut inbound = axum::http::HeaderMap::new();
+        let mut inbound = http::HeaderMap::new();
         inbound.insert(
             "traceparent",
             "00-00000000000000000000000000000000-3a2c0d6f1f4e8b7a-01"

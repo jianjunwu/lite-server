@@ -197,7 +197,7 @@ mod tests {
         assert!(ensure_capability("m", "1", &unary, RequestCapability::Unary).is_ok());
 
         let err = ensure_capability("m", "1", &unary, RequestCapability::Stream).unwrap_err();
-        assert_eq!(err.http_status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(err.http_status(), http::StatusCode::NOT_IMPLEMENTED);
         assert!(err.error_code() == "not_implemented");
         assert!(err.client_message().contains("streaming"), "{err}");
     }

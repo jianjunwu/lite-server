@@ -87,7 +87,7 @@ pub fn pick_worker_skip_ejected(num_workers: usize, outlier: &OutlierState) -> u
 /// HTTP 400 (`AppError::Validation`) / gRPC `InvalidArgument` — parity with the
 /// queue's `QueueError::InvalidWorker`.
 #[derive(Debug, Clone)]
-pub(crate) enum PickError {
+pub enum PickError {
     /// Bad client pin (`x-lite-worker-id`) — callers map to 400 /
     /// InvalidArgument (client error, not retryable as-is).
     InvalidPin(String),
@@ -115,7 +115,7 @@ pub(crate) enum PickError {
 /// `meta.headers` is the same map forwarded to the worker, so the hints match
 /// what the client sent (call sites must invoke this before `meta` moves into
 /// the stream-open request).
-pub(crate) fn pick_streaming_worker(
+pub fn pick_streaming_worker(
     meta: &pb::RequestMeta,
     num_workers: usize,
     outlier: Option<&OutlierState>,

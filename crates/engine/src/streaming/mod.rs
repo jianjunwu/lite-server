@@ -265,14 +265,14 @@ pub async fn recv_chunk(
 /// budgets cutting the whole run. `send_raw` is async, so the cancel rides a
 /// spawned task (Drop is sync); a vanished runtime (process teardown) skips
 /// it — the workers die with the runtime there anyway.
-pub(crate) struct StreamCancelGuard {
+pub struct StreamCancelGuard {
     pub(crate) client: std::sync::Arc<crate::transport::zmq::WorkerZmqClient>,
     pub(crate) stream_id: String,
     armed: bool,
 }
 
 impl StreamCancelGuard {
-    pub(crate) fn armed(
+    pub fn armed(
         client: std::sync::Arc<crate::transport::zmq::WorkerZmqClient>,
         stream_id: String,
     ) -> Self {
@@ -284,7 +284,7 @@ impl StreamCancelGuard {
     }
 
     /// Terminal frame observed or the channel already closed — no cancel.
-    pub(crate) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -319,7 +319,7 @@ impl Drop for StreamCancelGuard {
 /// (the detached forward task for SSE/gRPC, the writer task for WS) — NOT in
 /// the handler scope that returns right after open, or the count would
 /// release while the stream is still running.
-pub(crate) struct StreamInflightGuard {
+pub struct StreamInflightGuard {
     outlier: std::sync::Arc<crate::inference_queue::OutlierState>,
     worker_idx: usize,
     /// G4: stream-concurrency slot (max_concurrent_streams), released with
@@ -328,7 +328,7 @@ pub(crate) struct StreamInflightGuard {
 }
 
 impl StreamInflightGuard {
-    pub(crate) fn new(
+    pub fn new(
         outlier: std::sync::Arc<crate::inference_queue::OutlierState>,
         worker_idx: usize,
     ) -> Self {
@@ -341,10 +341,7 @@ impl StreamInflightGuard {
     }
 
     /// Fold the G4 concurrency permit into this guard (single Drop path).
-    pub(crate) fn with_permit(
-        mut self,
-        permit: Option<crate::inference_queue::StreamPermit>,
-    ) -> Self {
+    pub fn with_permit(mut self, permit: Option<crate::inference_queue::StreamPermit>) -> Self {
         self.permit = permit;
         self
     }
@@ -365,7 +362,7 @@ impl Drop for StreamInflightGuard {
 /// then records the Panic terminal and cancels the worker stream, mirroring
 /// the WS adapter's join-based panic arm. Normal completion never touches
 /// `on_panic`.
-pub(crate) async fn catch_forward_panic<B, P, PFut>(transport: &'static str, body: B, on_panic: P)
+pub async fn catch_forward_panic<B, P, PFut>(transport: &'static str, body: B, on_panic: P)
 where
     B: std::future::Future<Output = ()>,
     P: FnOnce() -> PFut,
@@ -386,7 +383,7 @@ where
 /// log it. If the task is still running when the grace expires, abort it to
 /// release the client stream promptly. Returns `true` if the task panicked
 /// (kept as a return value so the panic-detection path is unit-testable).
-pub(crate) async fn observe_or_abort(mut task: tokio::task::JoinHandle<()>) -> bool {
+pub async fn observe_or_abort(mut task: tokio::task::JoinHandle<()>) -> bool {
     match tokio::time::timeout(Duration::from_millis(500), &mut task).await {
         Ok(Ok(())) => false,
         Ok(Err(join_err)) if join_err.is_panic() => {

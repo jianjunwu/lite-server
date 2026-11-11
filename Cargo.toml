@@ -7,6 +7,7 @@ members = [
     "crates/worker-runtime",
     "crates/client-protocol",
     "crates/liteserver-proto",
+    "crates/engine",
     "crates/codec-native",
     "crates/codec-kserve",
     "crates/codec-openai",
@@ -25,6 +26,7 @@ default-members = [
     "crates/worker-runtime",
     "crates/client-protocol",
     "crates/liteserver-proto",
+    "crates/engine",
     "crates/codec-native",
     "crates/codec-kserve",
     "crates/codec-openai",
@@ -53,6 +55,7 @@ worker-backend = { path = "crates/worker-backend", version = "0.8.13-rc1" }
 worker-runtime = { path = "crates/worker-runtime", version = "0.8.13-rc1" }
 client-protocol = { path = "crates/client-protocol", version = "0.8.13-rc1" }
 liteserver-proto = { path = "crates/liteserver-proto", version = "0.8.13-rc1" }
+engine = { path = "crates/engine", version = "0.8.13-rc1" }
 codec-native = { path = "crates/codec-native", version = "0.8.13-rc1" }
 codec-kserve = { path = "crates/codec-kserve", version = "0.8.13-rc1" }
 codec-openai = { path = "crates/codec-openai", version = "0.8.13-rc1" }
@@ -114,6 +117,7 @@ path = "src/main.rs"
 worker-protocol = { workspace = true }
 client-protocol = { workspace = true }
 liteserver-proto = { workspace = true }
+engine = { workspace = true }
 codec-native = { workspace = true }
 codec-kserve = { workspace = true }
 codec-openai = { workspace = true }
@@ -272,7 +276,7 @@ python = ["dep:pyo3"]
 # P-TRACE: OTel traces + metrics SDK (exemplars) + OTLP/gRPC exporter + tracing
 # 桥接。默认关——默认构建零 OTel 开销、CI 矩阵不受影响；运行时再由
 # `telemetry.enabled` opt-in。蓝图 §6.7 SDK/exporter feature-gated。
-telemetry = ["dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
+telemetry = ["engine/telemetry"]
 
 [build-dependencies]
 tonic-build = "0.13"

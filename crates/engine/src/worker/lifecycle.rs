@@ -2018,7 +2018,7 @@ impl WorkerManager {
     /// config.yaml from disk at startup), so the caller rolls the file back
     /// first and then re-reloads through [`Self::reload_model`] (recovering)
     /// to converge Rust- and Python-side state on the previous config.
-    pub(crate) async fn reload_model_without_recovery(
+    pub async fn reload_model_without_recovery(
         &self,
         model_name: &str,
         version: Option<&str>,

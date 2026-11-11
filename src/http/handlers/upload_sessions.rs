@@ -13,7 +13,7 @@
 
 use super::files::{finalize_upload, StagedUploadFile, UploadQuery};
 use super::{ApiError, ApiJson, ApiQuery, AppError, AppState};
-use crate::request_context::RequestContext;
+use crate::http::context::HttpContext;
 use axum::{
     body::Body,
     extract::{Path, State},
@@ -486,7 +486,7 @@ pub async fn complete_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version, sid)): Path<(String, String, String)>,
     ApiQuery(query): ApiQuery<UploadQuery>,
-    cx: RequestContext,
+    cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;

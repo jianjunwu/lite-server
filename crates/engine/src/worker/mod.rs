@@ -2,7 +2,7 @@ pub mod protocol;
 
 mod health;
 mod hooks;
-pub(crate) mod interpreter;
+pub mod interpreter;
 mod launch;
 use launch::{ProcessLauncher, WorkerLauncher};
 mod lifecycle;
@@ -11,7 +11,7 @@ mod routing;
 pub mod stream_port;
 
 pub use hooks::execute_hook;
-pub(crate) use routing::{pick_streaming_worker, PickError};
+pub use routing::{pick_streaming_worker, PickError};
 pub use routing::{pick_worker_random, pick_worker_skip_ejected};
 
 use crate::callback::CallbackRunner;
@@ -187,7 +187,7 @@ impl WorkerManager {
     /// rollback after a failed apply_reload) so the file watcher can
     /// recognize its own echo of the atomic rename. `etag` is the content
     /// hash of the bytes that were written.
-    pub(crate) fn note_config_write(&self, path: &std::path::Path, etag: String) {
+    pub fn note_config_write(&self, path: &std::path::Path, etag: String) {
         self.config_write_ledger
             .retain(|_, (_, at)| at.elapsed() < Self::CONFIG_WRITE_LEDGER_TTL);
         self.config_write_ledger
@@ -197,7 +197,7 @@ impl WorkerManager {
     /// H3: true (consuming the entry) when `path`'s current content etag
     /// matches a recent control-plane write — i.e. the file event is the
     /// watcher's own echo of a config PATCH, not a human edit.
-    pub(crate) fn take_config_write(&self, path: &std::path::Path, etag: &str) -> bool {
+    pub fn take_config_write(&self, path: &std::path::Path, etag: &str) -> bool {
         self.config_write_ledger
             .remove_if(path, |_, (recorded, _)| recorded == etag)
             .is_some()
@@ -303,8 +303,8 @@ impl WorkerManager {
 
     /// Test-only hook: populate the zmq client map without spawning workers
     /// (unit tests that drive streaming handlers against a mock worker).
-    #[cfg(test)]
-    pub(crate) async fn insert_zmq_clients_for_test(
+    #[doc(hidden)]
+    pub async fn insert_zmq_clients_for_test(
         &self,
         model_name: &str,
         version: &str,
@@ -316,8 +316,8 @@ impl WorkerManager {
 
     /// Test-only hook: populate the outlier map without spawning workers
     /// (unit tests that drive crash-death routing gates).
-    #[cfg(test)]
-    pub(crate) async fn insert_outlier_for_test(
+    #[doc(hidden)]
+    pub async fn insert_outlier_for_test(
         &self,
         model_name: &str,
         version: &str,

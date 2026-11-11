@@ -2,42 +2,41 @@
 // their own `#[allow(unsafe_code)]` with a safety argument.
 #![cfg_attr(test, allow(unsafe_code))]
 
-pub mod access_control;
+pub use engine::access_control;
 pub mod admission;
 pub mod app;
-pub mod application;
-pub mod audit;
-pub mod callback;
-pub mod client_ip;
-pub mod config;
-pub mod deadline;
-pub mod domain;
-pub mod ensemble;
-pub mod error;
+pub use engine::application;
+pub use engine::audit;
+pub use engine::callback;
+pub use engine::client_ip;
+pub use engine::config;
+pub use engine::deadline;
+pub use engine::domain;
+pub use engine::ensemble;
+pub use engine::error;
 pub mod grpc;
 pub mod http;
-pub mod inference_queue;
+pub use engine::inference_queue;
+pub use engine::metrics;
 pub mod logging;
-pub mod metrics;
-mod net;
+pub use engine::net;
 pub mod preflight;
 pub mod proto;
 pub mod protocol;
 pub mod python;
 pub mod rate_limit;
-pub mod registry;
-pub mod request_context;
-pub mod sequence;
+pub use engine::registry;
+pub use engine::request_context;
+pub use engine::sequence;
 pub mod server;
-pub mod streaming;
-mod task_scope;
-pub mod telemetry;
+pub use engine::streaming;
+pub use engine::telemetry;
 #[cfg(feature = "python")]
 pub mod test_support;
+pub use engine::transport;
 pub mod tls;
-pub mod transport;
-pub mod validation;
-pub mod worker;
+pub use engine::validation;
+pub use engine::worker;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;

@@ -8,12 +8,12 @@
 use super::inference::{build_request_meta, resolve_version};
 use super::{enforce_auth, enforce_rate_limit, is_json_content_type};
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
+use crate::http::context::{HttpContext, HttpProtocolHint};
 use crate::http::protocol_adapter::{h2_error_frame, render_h2_frame};
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
-use crate::request_context::{ProtocolHint, RequestContext};
 use crate::streaming;
 use crate::streaming::lpm;
 #[cfg(test)]
@@ -70,8 +70,8 @@ pub async fn h2_bidi_handler(
     state: State<Arc<AppState>>,
     path: Path<String>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     slot: crate::admission::AdmissionSlot,
     request: axum::extract::Request,
 ) -> Result<Response, ProtocolError> {
@@ -86,8 +86,8 @@ pub async fn h2_bidi_version_handler(
     state: State<Arc<AppState>>,
     path: Path<(String, String)>,
     headers: HeaderMap,
-    cx: RequestContext,
-    hint: ProtocolHint,
+    cx: HttpContext,
+    hint: HttpProtocolHint,
     slot: crate::admission::AdmissionSlot,
     request: axum::extract::Request,
 ) -> Result<Response, ProtocolError> {
@@ -111,7 +111,7 @@ async fn h2_bidi_entry(
     model_name: &str,
     version: Option<String>,
     headers: HeaderMap,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
     request: axum::extract::Request,
 ) -> Result<Response, AppError> {
@@ -158,7 +158,7 @@ async fn h2_bidi_entry_impl(
     model_name: &str,
     version: Option<String>,
     headers: HeaderMap,
-    cx: RequestContext,
+    cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
     request: axum::extract::Request,
     label_version: &mut String,
@@ -1103,6 +1103,7 @@ fn bidi_initial_data_is_json(headers: &HeaderMap) -> bool {
 
 #[cfg(test)]
 mod tests {
+    include!("bidi_extra_tests.rs");
     use super::*;
     use crate::callback::CallbackRunner;
     use crate::config::ModelConfig;
@@ -1468,74 +1469,14 @@ mod tests {
         out
     }
 
-    fn test_cx() -> RequestContext {
-        RequestContext {
+    fn test_cx() -> HttpContext {
+        HttpContext::from(crate::request_context::RequestContext {
             request_id: "bidi-rid".to_string(),
             client_ip: "127.0.0.1".to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: crate::callback::Protocol::Http2,
             principal: None,
-        }
-    }
-
-    /// §6.9-2/5: full handler session — worker Chunk+Done → downstream LPM
-    /// [Data, Close] frames + body EOF; the worker observes Open plus the D4
-    /// Close from the client's body half-close.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn h2_bidi_handler_full_session_frames_and_worker_actions() {
-        let model = "bidi_full";
-        let endpoint = ipc_endpoint(model);
-        let (_w, actions) = spawn_chunk_done_recording_worker(endpoint.clone());
-        let state = ready_state(model, endpoint).await;
-        state.registry.activate_version(model, "1").unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-        // Body: Open frame only, then EOF (client pipelines + half-closes).
-        let (body_tx, resp) = start_bidi_session(model, state).await;
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
-        assert_eq!(
-            resp.headers()
-                .get(axum::http::header::CONTENT_TYPE)
-                .unwrap(),
-            BIDI_CONTENT_TYPE
-        );
-        drop(body_tx); // body EOF → D4 Close
-
-        let body_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .expect("drain body");
-        let frames = decode_all_frames(&body_bytes);
-        assert_eq!(
-            frames.len(),
-            2,
-            "expected [Data, Close] frames, got {frames:?}"
-        );
-        assert!(
-            matches!(frames[0].payload, Some(pb::bidi_chunk::Payload::Data(_))),
-            "first downstream frame must be Data"
-        );
-        assert!(
-            matches!(frames[1].payload, Some(pb::bidi_chunk::Payload::Close(_))),
-            "terminal downstream frame must be Close"
-        );
-        // §6.5: server-generated stream_id echoed on every frame.
-        assert!(frames[0].stream_id.starts_with("http-bidi-"));
-        assert_eq!(frames[0].stream_id, frames[1].stream_id);
-
-        // Worker saw Open; the D4 half-close delivered Close (the EOF-Close
-        // may race the worker's own Done, so don't assert full ordering).
-        let mut seen = Vec::new();
-        while let Ok(a) = actions.recv_timeout(std::time::Duration::from_secs(3)) {
-            seen.push(a);
-            if seen.len() >= 3 {
-                break;
-            }
-        }
-        assert_eq!(seen.first().map(String::as_str), Some("open"));
-        assert!(
-            seen.iter().any(|a| a == "close"),
-            "D4 close must reach the worker, got {seen:?}"
-        );
+        })
     }
 
     /// §6.9-5: worker Error → in-band error frame + body EOF (terminal).
@@ -1593,7 +1534,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
-            crate::request_context::ProtocolHint::default(),
+            crate::http::context::HttpProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             req,
         )
@@ -1784,7 +1725,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
-            crate::request_context::ProtocolHint::default(),
+            crate::http::context::HttpProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             req,
         )
@@ -2055,7 +1996,7 @@ mod tests {
                 Path(model.to_string()),
                 HeaderMap::new(),
                 test_cx(),
-                crate::request_context::ProtocolHint::default(),
+                crate::http::context::HttpProtocolHint::default(),
                 crate::admission::AdmissionSlot::default(),
                 req,
             ),
@@ -2172,7 +2113,7 @@ mod tests {
             Path(model.to_string()),
             HeaderMap::new(),
             test_cx(),
-            crate::request_context::ProtocolHint::default(),
+            crate::http::context::HttpProtocolHint::default(),
             crate::admission::AdmissionSlot::default(),
             req,
         )

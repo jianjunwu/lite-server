@@ -26,6 +26,12 @@ use opentelemetry::Context;
 use std::net::SocketAddr;
 use uuid::Uuid;
 
+/// mTLS client principal as an HTTP request extension (P5-1): inserted by the
+/// TLS acceptor's service wrapper, consumed by
+/// [`RequestContext::from_http_parts`]. `None` on one-way TLS.
+#[derive(Clone, Debug)]
+pub struct TlsClientPrincipal(pub Option<String>);
+
 /// Newtype for the request ID stash in request extensions, written once by
 /// `observability_middleware` (outermost) and read by `context_middleware`
 /// when it builds the `RequestContext` (P-MW, D21 single-source). Defined in
@@ -88,7 +94,7 @@ impl ProtocolHint {
 /// 不变式：observability 写、context_middleware 读，禁止二次 extract）。
 /// P-TRACE 落地前无写入方，`context_middleware` 读到缺省即空 `Context`。
 #[derive(Clone, Debug)]
-pub(crate) struct OtelParentContext(pub Context);
+pub struct OtelParentContext(pub Context);
 
 /// HTTP client_ip 清洗（P-XFF）：把 header + TCP peer 经
 /// [`crate::client_ip::extract_client_ip`] 的 fail-safe 受信代理算法清洗成
@@ -139,7 +145,7 @@ impl RequestContext {
     /// `trusted` 由 middleware 状态注入（生产）；extractor/兜底路径传 `&[]`
     /// （fail-safe：直连 peer 优先，忽略客户端 header）。`peer` 由传输适配器
     /// 从自己的连接信息（`ConnectInfo`）取出，engine 不依赖 axum。
-    pub(crate) fn from_http_parts(
+    pub fn from_http_parts(
         parts: &Parts,
         peer: Option<SocketAddr>,
         trusted: &[ipnet::IpNet],
@@ -159,7 +165,7 @@ impl RequestContext {
         // (absent on plaintext and one-way TLS).
         let principal = parts
             .extensions
-            .get::<crate::tls::TlsClientPrincipal>()
+            .get::<TlsClientPrincipal>()
             .and_then(|p| p.0.clone());
         Self {
             request_id,
@@ -315,31 +321,5 @@ mod tests {
     #[test]
     fn http_client_ip_empty_when_no_source() {
         assert_eq!(http_client_ip(&HeaderMap::new(), None, &[]), "");
-    }
-
-    // ===== 护栏：HTTP handler 不再各自 inline 提取 request_id/client_ip =====
-
-    #[test]
-    fn http_handlers_do_not_extract_inline() {
-        for (name, src) in [
-            ("inference.rs", include_str!("http/handlers/inference.rs")),
-            ("stream.rs", include_str!("http/handlers/stream.rs")),
-            (
-                "custom_routes.rs",
-                include_str!("http/handlers/custom_routes/mod.rs"),
-            ),
-            ("handlers/mod.rs", include_str!("http/handlers/mod.rs")),
-        ] {
-            let boundary = src.find("#[cfg(test)]").unwrap_or(src.len());
-            let prod = &src[..boundary];
-            assert!(
-                !prod.contains("extract_client_ip"),
-                "P-MW: {name} must read RequestContext, not extract_client_ip inline"
-            );
-            assert!(
-                !prod.contains("extract_request_id"),
-                "P-MW: {name} must read RequestContext, not extract_request_id inline"
-            );
-        }
     }
 }

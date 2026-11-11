@@ -995,10 +995,7 @@ impl InferenceQueue {
     /// Construct with an explicit shared [`SequenceRegistry`] and balance
     /// thresholds so the queue path and the streaming direct path share one
     /// affinity map. [`Self::new`] delegates here with defaults.
-    pub(crate) fn with_sequence(
-        sequence_registry: Arc<SequenceRegistry>,
-        balance: BalanceConfig,
-    ) -> Self {
+    pub fn with_sequence(sequence_registry: Arc<SequenceRegistry>, balance: BalanceConfig) -> Self {
         Self {
             queues: DashMap::new(),
             sequence_registry,
@@ -1337,7 +1334,7 @@ impl InferenceQueue {
     /// ResourceExhausted, retryable) when the cap is reached; `Ok(None)`
     /// for an unregistered version (the open fails downstream anyway) and
     /// `Ok(Some(_))` otherwise, including limit 0 (unlimited).
-    pub(crate) fn try_acquire_stream_permit(
+    pub fn try_acquire_stream_permit(
         &self,
         model_name: &str,
         version: &str,
@@ -1416,7 +1413,7 @@ fn pick_worker_least_loaded(
 /// worker's by more than the absolute or relative threshold. `0` disables that
 /// axis. `Copy` so it threads through the collector cheaply.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BalanceConfig {
+pub struct BalanceConfig {
     pub abs_threshold: u32,
     pub rel_threshold: f32,
 }
@@ -1778,7 +1775,7 @@ impl StreamConcurrency {
 /// RAII stream-concurrency slot: dropping returns it. Held by
 /// [`crate::streaming::StreamInflightGuard`] so every stream-exit shape
 /// releases the slot with no call-site bookkeeping.
-pub(crate) struct StreamPermit {
+pub struct StreamPermit {
     owner: Arc<StreamConcurrency>,
 }
 

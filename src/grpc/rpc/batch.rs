@@ -259,8 +259,9 @@ impl GrpcService {
         {
             // E8-1 (D38): extract + D22-validate the selector here —
             // grpc_metadata is in scope at the caller.
-            let dag_selector = crate::ensemble::dag_selector_from_grpc(&grpc_metadata)
-                .map_err(|e| err(crate::grpc::error::app_error_to_grpc_status(&e)))?;
+            let dag_selector =
+                crate::grpc::ensemble_meta::dag_selector_from_grpc(&grpc_metadata)
+                    .map_err(|e| err(crate::grpc::error::app_error_to_grpc_status(&e)))?;
             return self
                 .batch_infer_ensemble(
                     model_name.to_string(),
@@ -274,7 +275,7 @@ impl GrpcService {
                     dag_selector,
                     // D42 (R23): the header pool is built here — grpc_metadata
                     // lives at the caller, and all elements share one pool.
-                    crate::ensemble::header_pool_from_grpc(&grpc_metadata),
+                    crate::grpc::ensemble_meta::header_pool_from_grpc(&grpc_metadata),
                 )
                 .await;
         }

@@ -326,7 +326,7 @@ impl GrpcService {
             // the transport). Undeclared ensembles keep the D17 aggregation.
             let declared = crate::ensemble::ensemble_declares_inputs(
                 &self.app_state.inference_deps(), &model_name, &resolved_version,
-                crate::ensemble::dag_selector_from_grpc(&grpc_metadata)
+                crate::grpc::ensemble_meta::dag_selector_from_grpc(&grpc_metadata)
                     .map_err(|e| err(app_error_to_grpc_status(&e)))?
                     .as_deref(),
             )
@@ -425,11 +425,11 @@ impl GrpcService {
                 deadline_client_specified: deadline.client_specified,
                 decoupled: false,
                 // E8-1 (D38): the dag selector rides the gRPC metadata.
-                dag_selector: crate::ensemble::dag_selector_from_grpc(&grpc_metadata)
+                dag_selector: crate::grpc::ensemble_meta::dag_selector_from_grpc(&grpc_metadata)
                     .map_err(|e| err(app_error_to_grpc_status(&e)))?,
                 // D42 (R23) / D43 (R24): forwarding context — the gRPC request
                 // metadata, and the aggregated root a `passthrough` step sends.
-                request_headers: crate::ensemble::header_pool_from_grpc(&grpc_metadata),
+                request_headers: crate::grpc::ensemble_meta::header_pool_from_grpc(&grpc_metadata),
                 request_body: root_body,
                 // D43: the aggregated root's own media type (the first frame's).
                 request_content_type: value.content_type(),

@@ -410,7 +410,7 @@ impl AppError {
     /// because it describes the client's own request or server-generated
     /// control-plane guidance. Also the gRPC Status message source
     /// (grpc/error.rs) — same client contract.
-    pub(crate) fn client_message(&self) -> String {
+    pub fn client_message(&self) -> String {
         match self {
             AppError::InvalidRequestBody(detail) => detail.clone(),
             AppError::InvalidQueryParam(detail) => detail.clone(),
@@ -468,7 +468,7 @@ impl AppError {
     }
 
     /// Retry hint shared by the HTTP Retry-After header and gRPC metadata.
-    pub(crate) fn retry_after_secs(&self) -> Option<u64> {
+    pub fn retry_after_secs(&self) -> Option<u64> {
         self.mapping().retry_after
     }
 }

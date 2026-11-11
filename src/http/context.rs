@@ -29,18 +29,49 @@ pub(crate) fn protocol_hint_from_parts(parts: &Parts) -> ProtocolHint {
     ))
 }
 
+/// Transport-side extractor for [`ProtocolHint`]. Orphan rules forbid an
+/// axum trait impl on the engine type, so handlers take this wrapper; `Deref`
+/// keeps the field and method access unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HttpProtocolHint {
+    pub(crate) inner: ProtocolHint,
+}
+
+impl std::ops::Deref for HttpProtocolHint {
+    type Target = ProtocolHint;
+    fn deref(&self) -> &ProtocolHint {
+        &self.inner
+    }
+}
+
+impl From<ProtocolHint> for HttpProtocolHint {
+    fn from(inner: ProtocolHint) -> Self {
+        Self { inner }
+    }
+}
+
+impl HttpProtocolHint {
+    pub fn new(protocol: client_protocol::ApiProtocol) -> Self {
+        Self {
+            inner: ProtocolHint::new(protocol),
+        }
+    }
+}
+
 /// Handler/extractor-side hint extractor: prefer the middleware-filled value;
 /// without middleware, derive it from the parts by the same rule.
 #[axum::async_trait]
-impl<S: Send + Sync> FromRequestParts<S> for ProtocolHint {
+impl<S: Send + Sync> FromRequestParts<S> for HttpProtocolHint {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(parts
-            .extensions
-            .get::<ProtocolHint>()
-            .copied()
-            .unwrap_or_else(|| protocol_hint_from_parts(parts)))
+        Ok(Self {
+            inner: parts
+                .extensions
+                .get::<ProtocolHint>()
+                .copied()
+                .unwrap_or_else(|| protocol_hint_from_parts(parts)),
+        })
     }
 }
 
@@ -61,18 +92,41 @@ pub async fn context_middleware(
     next.run(Request::from_parts(parts, body)).await
 }
 
+/// Transport-side extractor for [`RequestContext`] (see [`HttpProtocolHint`]
+/// for why the wrapper exists). `Deref` keeps field and method access
+/// unchanged for handlers.
+#[derive(Clone, Debug)]
+pub struct HttpContext {
+    pub(crate) inner: RequestContext,
+}
+
+impl From<RequestContext> for HttpContext {
+    fn from(inner: RequestContext) -> Self {
+        Self { inner }
+    }
+}
+
+impl std::ops::Deref for HttpContext {
+    type Target = RequestContext;
+    fn deref(&self) -> &RequestContext {
+        &self.inner
+    }
+}
+
 /// Handler 侧 extractor：优先读 middleware 填充的 context；无 middleware
 /// （直挂 handler 的单测）时按同一规则现场合成，保证 handler 不 panic。
 #[axum::async_trait]
-impl<S: Send + Sync> FromRequestParts<S> for RequestContext {
+impl<S: Send + Sync> FromRequestParts<S> for HttpContext {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(parts
-            .extensions
-            .get::<RequestContext>()
-            .cloned()
-            .unwrap_or_else(|| RequestContext::from_http_parts(parts, peer_addr(parts), &[])))
+        Ok(Self {
+            inner: parts
+                .extensions
+                .get::<RequestContext>()
+                .cloned()
+                .unwrap_or_else(|| RequestContext::from_http_parts(parts, peer_addr(parts), &[])),
+        })
     }
 }
 
@@ -89,8 +143,8 @@ mod tests {
 
     #[tokio::test]
     async fn context_middleware_fills_request_context() {
-        async fn handler(cx: RequestContext) -> String {
-            format!("{}|{}|{}", cx.request_id, cx.client_ip, cx.protocol)
+        async fn handler(cx: HttpContext) -> String {
+            format!("{}|{}|{}", cx.request_id, cx.inner.client_ip, cx.protocol)
         }
         let app = axum::Router::new()
             .route("/t", axum::routing::get(handler))
@@ -130,8 +184,8 @@ mod tests {
 
     #[tokio::test]
     async fn context_middleware_propagates_tls_principal() {
-        async fn handler(cx: RequestContext) -> String {
-            cx.principal.unwrap_or_default()
+        async fn handler(cx: HttpContext) -> String {
+            cx.inner.principal.unwrap_or_default()
         }
         let app = axum::Router::new()
             .route("/t", axum::routing::get(handler))
@@ -155,7 +209,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_middleware_principal_none_without_tls_extension() {
-        async fn handler(cx: RequestContext) -> String {
+        async fn handler(cx: HttpContext) -> String {
             format!("{}", cx.principal.is_none())
         }
         let app = axum::Router::new()
@@ -182,8 +236,8 @@ mod tests {
                 .insert(RequestId("stash-id-001".to_string()));
             next.run(request).await
         }
-        async fn handler(cx: RequestContext) -> String {
-            cx.request_id
+        async fn handler(cx: HttpContext) -> String {
+            cx.inner.request_id
         }
         // stash 在外（后挂），context_middleware 在内（先挂）——与生产栈同序。
         let app = axum::Router::new()
@@ -212,7 +266,7 @@ mod tests {
             request.extensions_mut().insert(OtelParentContext(cx));
             next.run(request).await
         }
-        async fn handler(cx: RequestContext) -> String {
+        async fn handler(cx: HttpContext) -> String {
             cx.trace_cx
                 .get::<u32>()
                 .map(|v| v.to_string())
@@ -239,7 +293,7 @@ mod tests {
     #[tokio::test]
     async fn context_trace_cx_empty_without_otel_stash() {
         // P-TRACE 前无写入方：trace_cx 为空 Context。
-        async fn handler(cx: RequestContext) -> String {
+        async fn handler(cx: HttpContext) -> String {
             format!("{}", cx.trace_cx.get::<u32>().is_none())
         }
         let app = axum::Router::new()
@@ -263,9 +317,9 @@ mod tests {
 
     #[tokio::test]
     async fn extractor_synthesizes_context_without_middleware() {
-        async fn handler(cx: RequestContext) -> String {
+        async fn handler(cx: HttpContext) -> String {
             assert!(cx.principal.is_none());
-            format!("{}|{}", cx.request_id.len(), cx.client_ip)
+            format!("{}|{}", cx.request_id.len(), cx.inner.client_ip)
         }
         let app = axum::Router::new().route("/t", axum::routing::get(handler));
 

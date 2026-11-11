@@ -216,30 +216,11 @@ pub struct EnsembleExecOpts {
 /// D42 (R23): build the forwarding pool from an HTTP request's headers.
 /// Names arrive already-lowercased (`http::HeaderName`), so a step's
 /// lowercased allowlist matches by plain equality.
-pub fn header_pool_from_http(headers: &axum::http::HeaderMap) -> Arc<HashMap<String, String>> {
+pub fn header_pool_from_http(headers: &http::HeaderMap) -> Arc<HashMap<String, String>> {
     let mut pool = HashMap::with_capacity(headers.len());
     for (name, value) in headers {
         if let Ok(v) = value.to_str() {
             pool.insert(name.as_str().to_string(), v.to_string());
-        }
-    }
-    Arc::new(pool)
-}
-
-/// D42 (R23): build the forwarding pool from gRPC request metadata. Keys are
-/// lowercased explicitly — unlike `HeaderName`, `MetadataMap` does not
-/// normalize case on its own.
-pub fn header_pool_from_grpc(
-    metadata: &tonic::metadata::MetadataMap,
-) -> Arc<HashMap<String, String>> {
-    let mut pool = HashMap::with_capacity(metadata.len());
-    for kv in metadata.iter() {
-        // Binary-valued keys (`-bin`) are not String-representable and are
-        // never valid forwarded headers — skipped.
-        if let tonic::metadata::KeyAndValueRef::Ascii(key, value) = kv {
-            if let Ok(v) = value.to_str() {
-                pool.insert(key.as_str().to_ascii_lowercase(), v.to_string());
-            }
         }
     }
     Arc::new(pool)
@@ -325,7 +306,7 @@ pub struct EnsembleStream {
     /// exactly when the stream ends (any exit). Counted per DAG node at the
     /// worker-stream open (Q4: budget/drain semantics track worker
     /// invocations, not client streams).
-    pub(crate) inflight_guard: Option<crate::streaming::StreamInflightGuard>,
+    pub inflight_guard: Option<crate::streaming::StreamInflightGuard>,
 }
 
 /// P10 (D40): global streaming-DAG capacity — the semaphore that bounds
@@ -440,7 +421,7 @@ pub async fn execute_ensemble(
 /// branch-local ancestors chain (E1: recursion detection checks only THIS
 /// branch's path — concurrent siblings never share it, B1).
 #[allow(clippy::too_many_arguments)] // execution plumbing: state+ids+snapshot ride together by design
-pub(crate) async fn execute_ensemble_inner(
+pub async fn execute_ensemble_inner(
     state: Arc<InferenceDeps>,
     model_name: &str,
     version: &str,

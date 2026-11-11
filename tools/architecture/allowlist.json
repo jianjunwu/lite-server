@@ -2,13 +2,6 @@
   "version": 1,
   "edges": [
     {
-      "from": "inference_queue",
-      "to": "transport::zmq::WorkerZmqClient",
-      "reason": "Documented 0.10 exception: InferenceQueue keeps the concrete ZMQ client until the WorkerTransport port lands.",
-      "owner": "W/H9",
-      "expires": "0.10.0"
-    },
-    {
       "from": "protocol",
       "to": "axum::http::HeaderMap",
       "reason": "Codec rendering still lives in src/protocol; P3-P5 move encode/decode to neutral ProtocolResponse and render it in the HTTP adapter.",

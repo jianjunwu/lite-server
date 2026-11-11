@@ -2,18 +2,6 @@
   "version": 1,
   "edges": [
     [
-      "access_control",
-      "callback"
-    ],
-    [
-      "access_control",
-      "config"
-    ],
-    [
-      "access_control",
-      "error"
-    ],
-    [
       "app",
       "access_control"
     ],
@@ -60,130 +48,6 @@
     [
       "app",
       "worker"
-    ],
-    [
-      "application",
-      "config"
-    ],
-    [
-      "application",
-      "deadline"
-    ],
-    [
-      "application",
-      "domain"
-    ],
-    [
-      "application",
-      "error"
-    ],
-    [
-      "application",
-      "inference_queue"
-    ],
-    [
-      "application",
-      "metrics"
-    ],
-    [
-      "application",
-      "registry"
-    ],
-    [
-      "application",
-      "request_context"
-    ],
-    [
-      "application",
-      "telemetry"
-    ],
-    [
-      "application",
-      "worker"
-    ],
-    [
-      "audit",
-      "access_control"
-    ],
-    [
-      "audit",
-      "callback"
-    ],
-    [
-      "audit",
-      "request_context"
-    ],
-    [
-      "callback",
-      "metrics"
-    ],
-    [
-      "config",
-      "client_ip"
-    ],
-    [
-      "config",
-      "domain"
-    ],
-    [
-      "config",
-      "metrics"
-    ],
-    [
-      "ensemble",
-      "application"
-    ],
-    [
-      "ensemble",
-      "config"
-    ],
-    [
-      "ensemble",
-      "deadline"
-    ],
-    [
-      "ensemble",
-      "error"
-    ],
-    [
-      "ensemble",
-      "inference_queue"
-    ],
-    [
-      "ensemble",
-      "metrics"
-    ],
-    [
-      "ensemble",
-      "registry"
-    ],
-    [
-      "ensemble",
-      "streaming"
-    ],
-    [
-      "ensemble",
-      "telemetry"
-    ],
-    [
-      "ensemble",
-      "transport"
-    ],
-    [
-      "ensemble",
-      "validation"
-    ],
-    [
-      "ensemble",
-      "worker"
-    ],
-    [
-      "error",
-      "config"
-    ],
-    [
-      "error",
-      "protocol"
     ],
     [
       "grpc",
@@ -398,43 +262,7 @@
       "worker"
     ],
     [
-      "inference_queue",
-      "config"
-    ],
-    [
-      "inference_queue",
-      "error"
-    ],
-    [
-      "inference_queue",
-      "metrics"
-    ],
-    [
-      "inference_queue",
-      "registry"
-    ],
-    [
-      "inference_queue",
-      "sequence"
-    ],
-    [
-      "inference_queue",
-      "task_scope"
-    ],
-    [
-      "inference_queue",
-      "transport"
-    ],
-    [
-      "inference_queue",
-      "worker"
-    ],
-    [
       "logging",
-      "telemetry"
-    ],
-    [
-      "metrics",
       "telemetry"
     ],
     [
@@ -448,38 +276,6 @@
     [
       "python",
       "worker"
-    ],
-    [
-      "registry",
-      "application"
-    ],
-    [
-      "registry",
-      "config"
-    ],
-    [
-      "registry",
-      "domain"
-    ],
-    [
-      "registry",
-      "error"
-    ],
-    [
-      "request_context",
-      "callback"
-    ],
-    [
-      "request_context",
-      "client_ip"
-    ],
-    [
-      "request_context",
-      "domain"
-    ],
-    [
-      "request_context",
-      "tls"
     ],
     [
       "server",
@@ -558,22 +354,6 @@
       "worker"
     ],
     [
-      "streaming",
-      "inference_queue"
-    ],
-    [
-      "streaming",
-      "transport"
-    ],
-    [
-      "telemetry",
-      "config"
-    ],
-    [
-      "telemetry",
-      "metrics"
-    ],
-    [
       "test_support",
       "config"
     ],
@@ -602,68 +382,8 @@
       "net"
     ],
     [
-      "transport",
-      "error"
-    ],
-    [
-      "transport",
-      "streaming"
-    ],
-    [
-      "validation",
-      "error"
-    ],
-    [
-      "worker",
-      "application"
-    ],
-    [
-      "worker",
-      "callback"
-    ],
-    [
-      "worker",
-      "config"
-    ],
-    [
-      "worker",
-      "domain"
-    ],
-    [
-      "worker",
-      "ensemble"
-    ],
-    [
-      "worker",
-      "error"
-    ],
-    [
-      "worker",
-      "inference_queue"
-    ],
-    [
-      "worker",
-      "metrics"
-    ],
-    [
-      "worker",
-      "registry"
-    ],
-    [
-      "worker",
-      "sequence"
-    ],
-    [
-      "worker",
-      "streaming"
-    ],
-    [
-      "worker",
-      "transport"
-    ],
-    [
-      "worker",
-      "validation"
+      "tls",
+      "request_context"
     ]
   ]
 }

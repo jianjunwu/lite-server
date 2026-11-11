@@ -866,7 +866,7 @@ async fn test_context_reads_single_request_id_fill_by_observability() {
     // 蓝图 §4.0.5: one fill, many readers — the handler's RequestContext
     // must carry the SAME request_id observability echoes on the response,
     // and the client_ip from the request headers.
-    async fn cx_handler(cx: crate::request_context::RequestContext) -> String {
+    async fn cx_handler(cx: crate::http::context::HttpContext) -> String {
         format!("{}|{}", cx.request_id, cx.client_ip)
     }
     // Same order as start_http_server: context_middleware applied first
@@ -907,5 +907,45 @@ async fn test_context_reads_single_request_id_fill_by_observability() {
         body,
         format!("{}|10.1.2.3", echoed),
         "handler context must read the same request_id observability echoes"
+    );
+}
+
+// ===== Source guards that span transport and engine layers =====
+
+/// P-MW guard: HTTP handlers read RequestContext instead of extracting the
+/// request id/client IP inline.
+#[test]
+fn http_handlers_do_not_extract_inline() {
+    for (name, src) in [
+        ("inference.rs", include_str!("handlers/inference.rs")),
+        ("stream.rs", include_str!("handlers/stream.rs")),
+        (
+            "custom_routes.rs",
+            include_str!("handlers/custom_routes/mod.rs"),
+        ),
+        ("handlers/mod.rs", include_str!("handlers/mod.rs")),
+    ] {
+        let boundary = src.find("#[cfg(test)]").unwrap_or(src.len());
+        let prod = &src[..boundary];
+        assert!(
+            !prod.contains("extract_client_ip"),
+            "P-MW: {name} must read RequestContext, not extract_client_ip inline"
+        );
+        assert!(
+            !prod.contains("extract_request_id"),
+            "P-MW: {name} must read RequestContext, not extract_request_id inline"
+        );
+    }
+}
+
+/// B4 guard: the http.server span must stamp `endpoint.class` at creation so
+/// the per-class sampler can see it.
+#[test]
+fn http_server_span_stamps_endpoint_class() {
+    let src = include_str!("mod.rs");
+    let boundary = src.find("#[cfg(test)]").unwrap_or(src.len());
+    assert!(
+        src[..boundary].contains("\"endpoint.class\" = crate::access_control::classify_http_path"),
+        "B4: http.server span must stamp endpoint.class at creation"
     );
 }

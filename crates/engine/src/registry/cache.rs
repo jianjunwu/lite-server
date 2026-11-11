@@ -40,7 +40,7 @@ const SNAPSHOT_FILENAME: &str = ".lite-server-registry.json";
 /// otherwise try to unpack it. A crash between write and rename leaves
 /// this file behind; the tmp cleanup sweep removes it (it is
 /// write-transient, so any age is residue).
-pub(crate) const SNAPSHOT_TMP_FILENAME: &str = ".lite-server-registry.json.tmp";
+pub const SNAPSHOT_TMP_FILENAME: &str = ".lite-server-registry.json.tmp";
 
 /// On-disk snapshot. `BTreeMap` for stable, diff-friendly JSON key ordering
 /// (the live registry uses `DashMap`/`HashMap`, whose iteration order is random).

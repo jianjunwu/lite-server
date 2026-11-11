@@ -1,4 +1,5 @@
 use super::{ApiError, ApiQuery, AppError, AppState};
+use crate::http::context::HttpContext;
 use crate::request_context::RequestContext;
 use axum::{
     extract::{Multipart, Path, State},
@@ -604,7 +605,7 @@ pub async fn upload_model_package_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     ApiQuery(query): ApiQuery<UploadQuery>,
-    cx: RequestContext,
+    cx: HttpContext,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
@@ -1034,7 +1035,7 @@ pub async fn download_model_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     ApiQuery(query): ApiQuery<DownloadQuery>,
-    cx: RequestContext,
+    cx: HttpContext,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
@@ -1405,7 +1406,7 @@ pub async fn download_model_package_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     ApiQuery(query): ApiQuery<ModelDownloadQuery>,
-    cx: RequestContext,
+    cx: HttpContext,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
@@ -1513,6 +1514,7 @@ pub async fn list_files_handler(
 
 #[cfg(test)]
 mod upload_download_tests {
+    include!("files_extra_tests.rs");
     use super::*;
     use crate::config::Config;
     use crate::inference_queue::InferenceQueue;
@@ -1573,49 +1575,6 @@ mod upload_download_tests {
     }
 
     // ===== List Files Tests =====
-
-    #[tokio::test]
-    async fn test_list_files_returns_directory_contents() {
-        let tmp =
-            std::env::temp_dir().join(format!("lite-server-list-test-{}", std::process::id()));
-        let model_dir = tmp.join("mymodel").join("1");
-        tokio::fs::create_dir_all(&model_dir).await.unwrap();
-        tokio::fs::write(model_dir.join("model.py"), "print('hello')")
-            .await
-            .unwrap();
-        tokio::fs::write(model_dir.join("config.yaml"), "max_batch_size: 1")
-            .await
-            .unwrap();
-
-        let state = test_app_state(tmp.clone());
-        let app = test_router(state);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/v2/repository/models/mymodel/versions/1/files")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["model"], "mymodel");
-        assert_eq!(json["version"], "1");
-        let files = json["files"].as_array().unwrap();
-        assert_eq!(files.len(), 2);
-
-        let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
-        assert!(names.contains(&"model.py"));
-        assert!(names.contains(&"config.yaml"));
-
-        let _ = tokio::fs::remove_dir_all(&tmp).await;
-    }
 
     #[tokio::test]
     async fn test_list_files_returns_404_for_missing_model() {
@@ -3719,7 +3678,6 @@ mod upload_download_tests {
     #[test]
     fn download_emits_structured_audit() {
         use crate::http::handlers::admin::audit_tests;
-        use crate::request_context::RequestContext;
 
         let fields = audit_tests::run_captured(|| async {
             let tmp =
@@ -3737,13 +3695,13 @@ mod upload_download_tests {
                 ApiQuery(DownloadQuery {
                     file: Some("model.py".to_string()),
                 }),
-                RequestContext {
+                crate::http::context::HttpContext::from(crate::request_context::RequestContext {
                     request_id: "audit-rid".to_string(),
                     client_ip: "127.0.0.1".to_string(),
                     trace_cx: opentelemetry::Context::new(),
                     protocol: crate::callback::Protocol::Http,
                     principal: None,
-                },
+                }),
                 axum::http::HeaderMap::new(),
             )
             .await

@@ -167,11 +167,15 @@ impl GrpcService {
                     deadline_unix_ns: ensemble_deadline.unix_ns,
                     deadline_client_specified: ensemble_deadline.client_specified,
                     decoupled: false,
-                    dag_selector: crate::ensemble::dag_selector_from_grpc(&grpc_metadata)
-                        .map_err(|e| err(app_error_to_grpc_status(&e)))?,
+                    dag_selector: crate::grpc::ensemble_meta::dag_selector_from_grpc(
+                        &grpc_metadata,
+                    )
+                    .map_err(|e| err(app_error_to_grpc_status(&e)))?,
                     // D42 (R23) / D43 (R24): forwarding context — the gRPC
                     // request metadata and the element's data as received.
-                    request_headers: crate::ensemble::header_pool_from_grpc(&grpc_metadata),
+                    request_headers: crate::grpc::ensemble_meta::header_pool_from_grpc(
+                        &grpc_metadata,
+                    ),
                     request_body: Some(req.data.clone()),
                     // D43 (R24): JSON must not be re-stated as opaque-binary
                     // media type — `request_content_type` returns None for a

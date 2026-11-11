@@ -10,7 +10,7 @@
 /// interpreter). Otherwise probe PATH for `python3` first and fall back to
 /// `python`; if neither is on PATH, return `python` so `Command` surfaces the
 /// original spawn-not-found diagnostic unchanged.
-pub(crate) fn resolve_python_interpreter() -> String {
+pub fn resolve_python_interpreter() -> String {
     resolve_with(
         std::env::var_os("LITESERVER_PYTHON").as_deref(),
         std::env::var_os("PATH").as_deref(),

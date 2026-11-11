@@ -246,8 +246,8 @@ pub fn latest() -> Vec<AcceleratorSnapshot> {
     out
 }
 
-#[cfg(test)]
-pub(crate) fn reset_for_tests() {
+#[doc(hidden)]
+pub fn reset_for_tests() {
     let mut store = STORE.write().unwrap_or_else(|e| e.into_inner());
     for (device, accel) in store.readings.keys() {
         let labels: [&str; 2] = [device, accel];

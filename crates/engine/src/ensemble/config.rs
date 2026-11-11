@@ -389,7 +389,7 @@ pub fn select_dag_set(
 /// D38 (batch 5): extract + D22-validate the dag selector from the HTTP
 /// transport metadata channel (request / SSE / WS-upgrade / h2 stream
 /// headers — one key name, one client mental model).
-pub fn dag_selector_from_http(headers: &axum::http::HeaderMap) -> Result<Option<String>, AppError> {
+pub fn dag_selector_from_http(headers: &http::HeaderMap) -> Result<Option<String>, AppError> {
     match headers.get("x-lite-dag") {
         None => Ok(None),
         Some(v) => v
@@ -397,25 +397,6 @@ pub fn dag_selector_from_http(headers: &axum::http::HeaderMap) -> Result<Option<
             .map_err(|_| {
                 AppError::InvalidRequestBody(
                     "x-lite-dag header is not valid ASCII (D22)".to_string(),
-                )
-            })
-            .and_then(validate_dag_selector)
-            .map(Some),
-    }
-}
-
-/// D38 (batch 5): the gRPC transport metadata channel (`x-lite-dag` key —
-/// same name as HTTP, the deadline metadata precedent).
-pub fn dag_selector_from_grpc(
-    metadata: &tonic::metadata::MetadataMap,
-) -> Result<Option<String>, AppError> {
-    match metadata.get("x-lite-dag") {
-        None => Ok(None),
-        Some(v) => v
-            .to_str()
-            .map_err(|_| {
-                AppError::InvalidRequestBody(
-                    "x-lite-dag metadata is not valid ASCII (D22)".to_string(),
                 )
             })
             .and_then(validate_dag_selector)
@@ -816,7 +797,7 @@ fn validate_forward_headers(step: &str, names: &[String]) -> Result<Vec<String>,
     let mut out: Vec<String> = Vec::with_capacity(names.len());
     for raw in names {
         let name = raw.trim().to_ascii_lowercase();
-        if axum::http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+        if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
             return Err(AppError::Config(format!(
                 "step '{step}': forward_headers entry '{raw}' is not a valid HTTP header \
                  name (R23)"

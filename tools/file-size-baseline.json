@@ -1,19 +1,49 @@
 {
   "files": {
-    "src/config.rs": {
+    "crates/engine/src/config.rs": {
       "expires": "0.10.0",
       "lines": 1448,
       "owner": "H11"
     },
-    "src/ensemble/exec.rs": {
+    "crates/engine/src/ensemble/exec.rs": {
       "expires": "0.10.0",
-      "lines": 2443,
+      "lines": 2430,
       "owner": "H8"
     },
-    "src/ensemble/tests.rs": {
+    "crates/engine/src/ensemble/tests.rs": {
       "expires": "0.10.0",
       "lines": 4313,
       "owner": "H8"
+    },
+    "crates/engine/src/inference_queue.rs": {
+      "expires": "0.10.0",
+      "lines": 5304,
+      "owner": "H14"
+    },
+    "crates/engine/src/metrics/aggregator.rs": {
+      "expires": "0.10.0",
+      "lines": 1259,
+      "owner": "E7"
+    },
+    "crates/engine/src/metrics/prometheus.rs": {
+      "expires": "0.10.0",
+      "lines": 3381,
+      "owner": "E7"
+    },
+    "crates/engine/src/registry/mod.rs": {
+      "expires": "0.10.0",
+      "lines": 1386,
+      "owner": "H9"
+    },
+    "crates/engine/src/worker/lifecycle.rs": {
+      "expires": "0.10.0",
+      "lines": 4184,
+      "owner": "W10"
+    },
+    "crates/engine/src/worker/process.rs": {
+      "expires": "0.10.0",
+      "lines": 2740,
+      "owner": "W10"
     },
     "src/grpc/admin.rs": {
       "expires": "0.10.0",
@@ -22,17 +52,17 @@
     },
     "src/grpc/mod.rs": {
       "expires": "0.10.0",
-      "lines": 3393,
+      "lines": 3388,
       "owner": "H15"
     },
     "src/http/handlers/admin.rs": {
       "expires": "0.10.0",
-      "lines": 2294,
+      "lines": 2265,
       "owner": "H15"
     },
     "src/http/handlers/bidi.rs": {
       "expires": "0.10.0",
-      "lines": 1873,
+      "lines": 1825,
       "owner": "H8b"
     },
     "src/http/handlers/config.rs": {
@@ -42,12 +72,12 @@
     },
     "src/http/handlers/files.rs": {
       "expires": "0.10.0",
-      "lines": 3366,
+      "lines": 3330,
       "owner": "H15"
     },
     "src/http/handlers/inference.rs": {
       "expires": "0.10.0",
-      "lines": 1455,
+      "lines": 1453,
       "owner": "H8a"
     },
     "src/http/handlers/mod.rs": {
@@ -57,7 +87,7 @@
     },
     "src/http/handlers/stream.rs": {
       "expires": "0.10.0",
-      "lines": 4963,
+      "lines": 4914,
       "owner": "H8b"
     },
     "src/http/handlers/tests.rs": {
@@ -70,26 +100,6 @@
       "lines": 1593,
       "owner": "H15"
     },
-    "src/inference_queue.rs": {
-      "expires": "0.10.0",
-      "lines": 5307,
-      "owner": "H14"
-    },
-    "src/metrics/aggregator.rs": {
-      "expires": "0.10.0",
-      "lines": 1259,
-      "owner": "E7"
-    },
-    "src/metrics/prometheus.rs": {
-      "expires": "0.10.0",
-      "lines": 3381,
-      "owner": "E7"
-    },
-    "src/registry/mod.rs": {
-      "expires": "0.10.0",
-      "lines": 1386,
-      "owner": "H9"
-    },
     "src/server/watcher.rs": {
       "expires": "0.10.0",
       "lines": 1312,
@@ -97,18 +107,8 @@
     },
     "src/tls.rs": {
       "expires": "0.10.0",
-      "lines": 1129,
+      "lines": 1128,
       "owner": "H15"
-    },
-    "src/worker/lifecycle.rs": {
-      "expires": "0.10.0",
-      "lines": 4184,
-      "owner": "W10"
-    },
-    "src/worker/process.rs": {
-      "expires": "0.10.0",
-      "lines": 2740,
-      "owner": "W10"
     },
     "tests/audit_ensemble_stream.rs": {
       "expires": "0.10.0",

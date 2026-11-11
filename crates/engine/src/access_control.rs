@@ -82,13 +82,13 @@ struct CellPolicy {
 /// engine must not depend on the HTTP adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedOrigin {
-    pub(crate) scheme: String,
-    pub(crate) host: String,
-    pub(crate) port: Option<u16>,
+    pub scheme: String,
+    pub host: String,
+    pub port: Option<u16>,
 }
 
 impl NormalizedOrigin {
-    pub(crate) fn canonical(&self) -> String {
+    pub fn canonical(&self) -> String {
         match self.port {
             Some(p) => format!("{}://{}:{}", self.scheme, self.host, p),
             None => format!("{}://{}", self.scheme, self.host),
@@ -129,7 +129,7 @@ pub fn normalize_origin(raw: &str) -> Option<NormalizedOrigin> {
 /// with no default). Single source for the normalization above and for the
 /// wildcard port comparison — they must agree, or an allowlist entry written
 /// with an explicit default port silently stops matching.
-pub(crate) fn default_port(scheme: &str) -> Option<u16> {
+pub fn default_port(scheme: &str) -> Option<u16> {
     match scheme {
         "https" => Some(443),
         "http" => Some(80),
@@ -149,7 +149,7 @@ pub(crate) fn default_port(scheme: &str) -> Option<u16> {
 /// `Host: h`. That is the right granularity for a CSRF guard — an attacker who
 /// already controls the other scheme of the same authority is not the threat
 /// model — and it is deliberately not a general-purpose same-origin check.
-pub(crate) fn origin_matches_host(announced: &str, host: &str) -> bool {
+pub fn origin_matches_host(announced: &str, host: &str) -> bool {
     let Some(origin) = normalize_origin(announced) else {
         return false;
     };
@@ -170,7 +170,7 @@ pub(crate) fn origin_matches_host(announced: &str, host: &str) -> bool {
 }
 
 /// `host` / `host:port` / `[ipv6]:port` → (host, Option<port>).
-pub(crate) fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+pub fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
     if let Some(close) = authority.find(']') {
         // `[ipv6]` or `[ipv6]:port`
         if !authority.starts_with('[') {
@@ -419,7 +419,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// matching byte and at the first matching key, so a correct key returns
 /// faster than a wrong one and leaks via timing. `ct_eq` is constant-time per
 /// byte; folding with `|=` (not `||`) never short-circuits across keys.
-pub(crate) fn ct_contains(keys: &[String], value: &str) -> bool {
+pub fn ct_contains(keys: &[String], value: &str) -> bool {
     let v = value.as_bytes();
     let mut found = false;
     for k in keys {
@@ -492,7 +492,7 @@ impl OpenaiAuthGate {
     }
 
     /// 401 归因消息用(不落密钥本体)。
-    pub(crate) fn header_name(&self) -> &str {
+    pub fn header_name(&self) -> &str {
         &self.header
     }
 }

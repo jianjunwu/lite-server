@@ -204,12 +204,13 @@ impl GrpcService {
                 deadline_client_specified: deadline.client_specified,
                 decoupled: false,
                 // E8-1 (D38): the dag selector rides the gRPC metadata.
-                dag_selector: crate::ensemble::dag_selector_from_grpc(&grpc_metadata).map_err(
-                    |e| crate::grpc::error::err(crate::grpc::error::app_error_to_grpc_status(&e)),
-                )?,
+                dag_selector: crate::grpc::ensemble_meta::dag_selector_from_grpc(&grpc_metadata)
+                    .map_err(|e| {
+                        crate::grpc::error::err(crate::grpc::error::app_error_to_grpc_status(&e))
+                    })?,
                 // D42 (R23) / D43 (R24): forwarding context — the gRPC request
                 // metadata and the element's data as received.
-                request_headers: crate::ensemble::header_pool_from_grpc(&grpc_metadata),
+                request_headers: crate::grpc::ensemble_meta::header_pool_from_grpc(&grpc_metadata),
                 request_body: Some(req.data.clone()),
                 // D43 (R24): None for a JSON content-type (HTTP parity), so a
                 // passthrough step parses the root instead of treating it as
