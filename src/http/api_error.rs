@@ -91,8 +91,6 @@ mod tests {
     use super::*;
     use crate::error::ModelErrorData;
     use axum::http::StatusCode;
-    use axum::response::IntoResponse;
-    use serde_json::json;
 
     #[tokio::test]
     async fn test_queue_full_has_retry_after_header() {

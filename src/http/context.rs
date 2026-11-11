@@ -79,7 +79,6 @@ impl<S: Send + Sync> FromRequestParts<S> for RequestContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client_ip::TrustedNetworks;
     use crate::request_context::{OtelParentContext, RequestId};
     use axum::body::Body;
     use axum::http::StatusCode;

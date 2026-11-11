@@ -1464,7 +1464,7 @@ mod tests {
         let err = finish_apply_reload(
             &state.worker_manager,
             *prepared,
-            Err(AppError::Config("worker refused".to_string()).into()),
+            Err(AppError::Config("worker refused".to_string())),
         )
         .await
         .unwrap_err();
@@ -1533,7 +1533,7 @@ mod tests {
         let _ = finish_apply_reload(
             &state.worker_manager,
             *prepared,
-            Err(AppError::Internal("boom".to_string()).into()),
+            Err(AppError::Internal("boom".to_string())),
         )
         .await;
         assert!(read_file(&repo, "m", "1", "config.yaml").is_none());
@@ -1918,7 +1918,7 @@ mod tests {
         let err = finish_apply_reload(
             &state.worker_manager,
             *prepared,
-            Err(AppError::Config("worker refused".to_string()).into()),
+            Err(AppError::Config("worker refused".to_string())),
         )
         .await
         .unwrap_err();
@@ -2033,7 +2033,7 @@ mod tests {
         let err = finish_apply_reload(
             &state.worker_manager,
             *prepared,
-            Err(AppError::Config("worker refused".to_string()).into()),
+            Err(AppError::Config("worker refused".to_string())),
         )
         .await
         .unwrap_err();
