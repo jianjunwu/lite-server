@@ -485,10 +485,10 @@ impl GrpcService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::state::AppState;
     use crate::callback::CallbackRunner;
     use crate::config::ModelConfig;
     use crate::grpc::GrpcServiceDeps;
-    use crate::http::state::AppState;
     use crate::inference_queue::InferenceQueue;
     use crate::rate_limit::RateLimiter;
     use crate::registry::types::{ModelType, WorkerInfo, WorkerStatus};

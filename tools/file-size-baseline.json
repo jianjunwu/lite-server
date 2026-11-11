@@ -45,6 +45,16 @@
       "lines": 2740,
       "owner": "W10"
     },
+    "crates/transport-grpc/src/grpc/admin.rs": {
+      "expires": "0.10.0",
+      "lines": 3084,
+      "owner": "H15"
+    },
+    "crates/transport-grpc/src/grpc/mod.rs": {
+      "expires": "0.10.0",
+      "lines": 3388,
+      "owner": "H15"
+    },
     "crates/transport-http/src/http/handlers/admin.rs": {
       "expires": "0.10.0",
       "lines": 1815,
@@ -90,19 +100,9 @@
       "lines": 1593,
       "owner": "H15"
     },
-    "src/grpc/admin.rs": {
-      "expires": "0.10.0",
-      "lines": 3084,
-      "owner": "H15"
-    },
-    "src/grpc/mod.rs": {
-      "expires": "0.10.0",
-      "lines": 3388,
-      "owner": "H15"
-    },
     "src/server/watcher.rs": {
       "expires": "0.10.0",
-      "lines": 1303,
+      "lines": 1300,
       "owner": "H9"
     },
     "tests/audit_ensemble_stream.rs": {

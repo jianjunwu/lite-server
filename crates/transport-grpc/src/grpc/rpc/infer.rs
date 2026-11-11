@@ -439,7 +439,7 @@ impl GrpcService {
                             },
                             status: u16::try_from(status_code)
                                 .ok()
-                                .filter(|status| axum::http::StatusCode::from_u16(*status).is_ok())
+                                .filter(|status| http::StatusCode::from_u16(*status).is_ok())
                                 .unwrap_or(200),
                             headers: ProtocolHeaders::new(
                                 single

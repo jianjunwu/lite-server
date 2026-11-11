@@ -2,106 +2,6 @@
   "version": 1,
   "edges": [
     [
-      "grpc",
-      "access_control"
-    ],
-    [
-      "grpc",
-      "admission"
-    ],
-    [
-      "grpc",
-      "application"
-    ],
-    [
-      "grpc",
-      "audit"
-    ],
-    [
-      "grpc",
-      "callback"
-    ],
-    [
-      "grpc",
-      "client_ip"
-    ],
-    [
-      "grpc",
-      "config"
-    ],
-    [
-      "grpc",
-      "deadline"
-    ],
-    [
-      "grpc",
-      "ensemble"
-    ],
-    [
-      "grpc",
-      "error"
-    ],
-    [
-      "grpc",
-      "http"
-    ],
-    [
-      "grpc",
-      "inference_queue"
-    ],
-    [
-      "grpc",
-      "metrics"
-    ],
-    [
-      "grpc",
-      "proto"
-    ],
-    [
-      "grpc",
-      "protocol"
-    ],
-    [
-      "grpc",
-      "rate_limit"
-    ],
-    [
-      "grpc",
-      "registry"
-    ],
-    [
-      "grpc",
-      "request_context"
-    ],
-    [
-      "grpc",
-      "server"
-    ],
-    [
-      "grpc",
-      "streaming"
-    ],
-    [
-      "grpc",
-      "telemetry"
-    ],
-    [
-      "grpc",
-      "tls"
-    ],
-    [
-      "grpc",
-      "transport"
-    ],
-    [
-      "grpc",
-      "validation"
-    ],
-    [
-      "grpc",
-      "worker"
-    ],
-    [
       "logging",
       "telemetry"
     ],
@@ -112,10 +12,6 @@
     [
       "preflight",
       "config"
-    ],
-    [
-      "python",
-      "worker"
     ],
     [
       "server",

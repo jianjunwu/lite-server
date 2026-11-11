@@ -1,0 +1,59 @@
+[package]
+name = "transport-grpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "gRPC transport adapter: tonic server, admin RPCs, and TLS incoming"
+publish = false
+
+[dependencies]
+engine = { workspace = true }
+transport-common = { workspace = true }
+client-protocol = { workspace = true }
+codec-native = { workspace = true }
+liteserver-proto = { workspace = true }
+
+tonic = { version = "0.13", features = ["gzip", "tls-ring"] }
+tonic-reflection = { version = "0.13" }
+tonic-types = "0.13"
+tonic-health = { version = "0.13" }
+prost = { workspace = true }
+prost-types = "0.13"
+tokio = { workspace = true }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+futures = { workspace = true }
+async-trait = { workspace = true }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+bytes = { workspace = true }
+http = { workspace = true }
+tower = { version = "0.4", features = ["util", "limit"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { version = "1.10", features = ["v4", "serde"] }
+sha2 = "0.10"
+mime = { workspace = true }
+libc = "0.2"
+ipnet = "2"
+prometheus = "0.13"
+tracing = { workspace = true }
+
+[build-dependencies]
+tonic-build = "0.13"
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+axum = { version = "0.7", features = ["ws", "multipart"] }
+tokio = { workspace = true, features = ["test-util"] }
+lite-server-testkit = { workspace = true }
+rcgen = "0.13"
+serial_test = "3"
+zmq = { workspace = true }
+serde_yaml = "0.9"
+rustls-pemfile = "2"
+tracing-subscriber = { workspace = true }
+opentelemetry = { version = "0.30", default-features = false, features = ["trace", "metrics"] }
+
+[lints]
+workspace = true

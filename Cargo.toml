@@ -15,6 +15,7 @@ members = [
     "crates/lite-server-testkit",
     "crates/transport-common",
     "crates/transport-http",
+    "crates/transport-grpc",
 ]
 # Test the worker crates alongside the core by default: the reference backend
 # binary is spawned by the core's Rust-backend e2e test, so `cargo test` must
@@ -36,6 +37,7 @@ default-members = [
     "crates/lite-server-testkit",
     "crates/transport-common",
     "crates/transport-http",
+    "crates/transport-grpc",
 ]
 resolver = "2"
 
@@ -62,6 +64,7 @@ liteserver-proto = { path = "crates/liteserver-proto", version = "0.8.13-rc1" }
 engine = { path = "crates/engine", version = "0.8.13-rc1" }
 transport-common = { path = "crates/transport-common", version = "0.8.13-rc1" }
 transport-http = { path = "crates/transport-http", version = "0.8.13-rc1" }
+transport-grpc = { path = "crates/transport-grpc", version = "0.8.13-rc1" }
 codec-native = { path = "crates/codec-native", version = "0.8.13-rc1" }
 codec-kserve = { path = "crates/codec-kserve", version = "0.8.13-rc1" }
 codec-openai = { path = "crates/codec-openai", version = "0.8.13-rc1" }
@@ -126,6 +129,7 @@ liteserver-proto = { workspace = true }
 engine = { workspace = true }
 transport-common = { workspace = true }
 transport-http = { workspace = true }
+transport-grpc = { workspace = true }
 codec-native = { workspace = true }
 codec-kserve = { workspace = true }
 codec-openai = { workspace = true }
@@ -285,10 +289,6 @@ python = ["dep:pyo3"]
 # 桥接。默认关——默认构建零 OTel 开销、CI 矩阵不受影响；运行时再由
 # `telemetry.enabled` opt-in。蓝图 §6.7 SDK/exporter feature-gated。
 telemetry = ["engine/telemetry"]
-
-[build-dependencies]
-tonic-build = "0.13"
-prost-build = { workspace = true }
 
 [dev-dependencies]
 lite-server-testkit = { workspace = true }

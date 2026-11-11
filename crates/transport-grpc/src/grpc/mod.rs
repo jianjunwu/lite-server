@@ -4,7 +4,7 @@
 // AppError 侧 adf47bb Box 化根治的决定不冲突——那里的 Err 是自控类型)。
 #![allow(clippy::result_large_err)]
 use crate::{access_control::EndpointClass, callback::CallbackRunner, error::AppError};
-use crate::{http::state::AppState, proto::liteserver as pb};
+use crate::{app::state::AppState, proto::liteserver as pb};
 use crate::{registry::ModelRegistry, worker::WorkerManager};
 use std::time::{Duration, Instant};
 use std::{path::PathBuf, sync::Arc};
@@ -1323,7 +1323,7 @@ mod tests {
             include_str!("rpc/bidi.rs"),
             // Task F: stream/decoupled/bidi now delegate worker selection to
             // `pick_streaming_worker`, which is where skip-ejected lives.
-            include_str!("../../crates/engine/src/worker/routing.rs"),
+            include_str!("../../../../crates/engine/src/worker/routing.rs"),
         ]
         .into_iter()
         .map(|s| {

@@ -15,9 +15,9 @@
 //! with the current HTTP admin surface, which is open to the bind address).
 
 use crate::access_control::AccessControl;
+use crate::app::state::AppState;
 use crate::callback::{ModelLifecycleContext, Protocol};
 use crate::error::AppError;
-use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
 use crate::registry::types::{VersionStatus, WorkerStatus};

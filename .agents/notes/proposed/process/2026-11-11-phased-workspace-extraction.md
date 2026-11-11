@@ -173,11 +173,16 @@ for the physical layout; application code depends downward on
   shutdown state, and the core re-exports the historical paths. The TLS split
   has also landed: the certificate store, principal extraction, and rotation
   driver live in `transport-common::tls`, while the axum-server accept and
-  tonic incoming adapters stay with their transports. `transport-http` now
-  owns the whole HTTP stack (`http` and `protocol` modules, admission slot,
-  TLS acceptors) and the core re-exports it, so `lite_server::http` and
-  `lite_server::protocol` keep working. Remaining: extract `transport-grpc`
-  the same way. H15 may slip to 0.9.x without blocking 0.9.0.
+  tonic incoming adapters stay with their transports. `transport-http` owns
+  the whole HTTP stack (`http` and `protocol` modules, admission slot, TLS
+  acceptors) and `transport-grpc` owns the gRPC stack (tonic server, RPCs,
+  reflection, proto stubs, TLS incoming). The core re-exports both, so
+  `lite_server::http`, `lite_server::grpc`, `lite_server::protocol`, and
+  `lite_server::proto` keep working, and the composition root only assembles.
+  H15 may slip to 0.9.x without blocking 0.9.0.
+  Follow-up: `tools/check_architecture.py` still scans only `src/`; now
+  that the codec, engine, and transport crates hold most modules, extend it
+  to scan the crate roots so the layering rules keep covering the moved code.
 - **H16**: file-size ratchet, described below.
 
 The H13a-d/H15/H16 slice IDs are recorded in the
