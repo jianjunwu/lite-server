@@ -42,9 +42,10 @@ impl InferUseCase {
     ///
     /// # Cancel Safety
     ///
-    /// Dropping the future abandons the queue wait. An item still queued when
-    /// its waiter disappears is skipped before dispatch; an already-dispatched
-    /// worker call runs to completion and its response is dropped.
+    /// Dropping the future cancels the attempt token and abandons the queue
+    /// wait. An item still queued when its waiter disappears or the token
+    /// fires is skipped before dispatch; an already-dispatched worker call
+    /// runs to completion and its response is dropped.
     pub async fn execute(
         &self,
         t1: &RequestContext,
@@ -88,6 +89,10 @@ impl InferUseCase {
         started_at: Instant,
         operation: Option<&str>,
     ) -> Result<pb::Response, AppError> {
+        // Dropping this future (client disconnect, task abort) must cancel the
+        // attempt, not just drop the response receiver: the queue observes the
+        // token and skips an item nobody can receive.
+        let _cancel_on_drop = t3.cancellation().clone().drop_guard();
         let uid = format!(
             "{}_{}-{}-{}",
             t2.model,
@@ -110,6 +115,7 @@ impl InferUseCase {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: Some(tracing::Span::current()),
+            cancellation: Some(t3.cancellation().clone()),
         };
 
         match self

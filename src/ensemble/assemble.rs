@@ -745,6 +745,7 @@ pub(crate) async fn execute_step(
             is_warmup: false,
             queue_depth_guard: None,
             request_span: Some(tracing::Span::current()),
+            cancellation: None,
         };
 
         match state

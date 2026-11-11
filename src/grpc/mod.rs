@@ -2263,6 +2263,7 @@ mod request_metrics_tests {
                     is_warmup: false,
                     queue_depth_guard: None,
                     request_span: None,
+                    cancellation: None,
                 },
             )
             .unwrap();

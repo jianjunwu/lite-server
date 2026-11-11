@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Notify};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 /// Pre-sized key for model_version lookups — single allocation, no reallocation.
@@ -77,6 +78,23 @@ pub struct QueueItem {
     /// span carries observability fields the transport cannot know. Internal
     /// and test traffic leaves it `None`.
     pub request_span: Option<tracing::Span>,
+    /// Attempt cancellation token. A cancelled or dropped waiter must not
+    /// consume worker compute, so the collector prunes these items exactly as
+    /// it prunes closed response channels. Internal and test traffic leaves it
+    /// `None`.
+    pub cancellation: Option<CancellationToken>,
+}
+
+impl QueueItem {
+    /// True once nobody can receive this item's response: the waiter dropped
+    /// the channel or the request's cancellation token fired.
+    fn is_abandoned(&self) -> bool {
+        self.response_tx.is_closed()
+            || self
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
 }
 
 /// RAII pair for the collector's dequeue-side queue-depth count
@@ -920,7 +938,7 @@ fn check_queue_timeout(
 /// deadline shorter than it is only caught here. Dropping the item releases
 /// its [`QueueDepthGuard`], same as check_queue_timeout.
 fn drop_if_waiter_gone(item: QueueItem) -> Option<QueueItem> {
-    if item.response_tx.is_closed() {
+    if item.is_abandoned() {
         debug!(uid = %item.uid, "dropping queued item: waiter already gone");
         None
     } else {
@@ -2210,6 +2228,10 @@ async fn send_batch_with_retry(
         version,
         ..
     } = &**dispatch;
+    // Prune anything abandoned between the collector's check and dispatch:
+    // a cancelled token or a closed response channel means no one can receive
+    // the result, so spending a worker slot on it is pure waste.
+    batch.retain(|item| !item.is_abandoned());
     if batch.is_empty() {
         return;
     }
@@ -2262,7 +2284,7 @@ async fn send_batch_with_retry(
         if attempt > 0 {
             // No caller is waiting any more: retrying only burns a worker on
             // a response nobody can receive.
-            if batch.iter().all(|item| item.response_tx.is_closed()) {
+            if batch.iter().all(QueueItem::is_abandoned) {
                 return;
             }
             if !all_warmup {
@@ -2988,6 +3010,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         };
         (item, rx)
     }
@@ -3258,6 +3281,59 @@ mod tests {
         );
     }
 
+    /// E1: a cancelled attempt token prunes its queued item exactly like a
+    /// dropped response channel. Without this, a disconnected client's request
+    /// would keep burning a batch slot and worker compute.
+    #[tokio::test]
+    async fn collector_must_not_dispatch_items_whose_token_cancelled() {
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(1));
+        let endpoint = drain_test_endpoint("cancelled-waiter-0");
+        let received = spawn_recording_worker(endpoint.clone());
+        let client = Arc::new(WorkerZmqClient::new(endpoint));
+        queue.register_model("m", "1", &config, vec![], vec![client], outlier, None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let token = CancellationToken::new();
+        let (mut cancelled, cancelled_rx) = hint_item_rx("cancelled", meta_with_headers(&[]));
+        cancelled.cancellation = Some(token.clone());
+        queue.try_submit("m", "1", cancelled).unwrap();
+        token.cancel();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let (live, live_rx) = hint_item_rx("live", meta_with_headers(&[]));
+        queue.try_submit("m", "1", live).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), live_rx)
+            .await
+            .expect("live request answered in time")
+            .expect("live channel open");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let got = received.lock().unwrap().clone();
+        assert!(
+            got.iter().any(|u| u == "live"),
+            "the live request must be dispatched; received: {got:?}"
+        );
+        assert!(
+            !got.iter().any(|u| u == "cancelled"),
+            "a cancelled item must be pruned before dispatch; received: {got:?}"
+        );
+        assert!(
+            cancelled_rx.await.is_err(),
+            "the cancelled request's waiter must observe no response"
+        );
+    }
+
     /// PAIR worker: records every received uid, replies with an empty Single.
     fn spawn_recording_worker(endpoint: String) -> Arc<std::sync::Mutex<Vec<String>>> {
         use prost::Message;
@@ -3456,6 +3532,7 @@ mod tests {
                     is_warmup: false,
                     queue_depth_guard: None,
                     request_span: None,
+                    cancellation: None,
                 },
             )
             .unwrap();
@@ -3477,6 +3554,7 @@ mod tests {
                     is_warmup: false,
                     queue_depth_guard: None,
                     request_span: None,
+                    cancellation: None,
                 },
             )
             .unwrap_err();
@@ -3576,6 +3654,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         };
         // Bytes::clone shares the same underlying buffer
         let cloned_data = item.data.clone();
@@ -3647,6 +3726,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         };
 
         // Cloning the item's data is zero-copy
@@ -3694,6 +3774,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         };
         tx.try_send(item, 0).unwrap();
 
@@ -3807,6 +3888,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         };
         // Cloning meta should be a refcount bump, not a deep copy
         let meta_clone = item.meta.clone();
@@ -5730,6 +5812,7 @@ mod tests {
                     is_warmup: false,
                     queue_depth_guard: None,
                     request_span: None,
+                    cancellation: None,
                 },
             )
             .unwrap();
@@ -5856,6 +5939,7 @@ mod tests {
                     is_warmup: false,
                     queue_depth_guard: None,
                     request_span: None,
+                    cancellation: None,
                 },
             )
             .unwrap();
@@ -6013,6 +6097,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         }
     }
 
@@ -6084,6 +6169,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         }
     }
 
@@ -6100,6 +6186,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         };
         let opt = check_queue_timeout(
             item,
@@ -6271,6 +6358,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         };
         tx.try_send(item, 0).unwrap();
         let collector = tokio::spawn(batch_collector(
@@ -6607,6 +6695,7 @@ mod tests {
                     is_warmup,
                     queue_depth_guard: None,
                     request_span: None,
+                    cancellation: None,
                 }];
                 send_batch_with_retry(batch, dispatch, inflight, Duration::from_millis(150), 2)
                     .await;
@@ -6738,6 +6827,7 @@ mod tests {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         }];
         let err = do_send_batch(
             &mut batch,
@@ -6857,6 +6947,7 @@ mod tests {
                 is_warmup: false,
                 queue_depth_guard: None,
                 request_span: Some(span.clone()),
+                cancellation: None,
             };
             record_dispatch_fields(&item, 2, 3);
         })

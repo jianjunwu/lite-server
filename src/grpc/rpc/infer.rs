@@ -288,6 +288,10 @@ impl GrpcService {
         // bypasses the queue too, so behavior stays consistent.)
         let start = Instant::now();
         let (response_tx, response_rx) = oneshot::channel();
+        // Abort/disconnect drops this future; the token lets the queue skip an
+        // item whose response nobody can receive.
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
         let item = crate::inference_queue::QueueItem {
             uid,
             data: meta.payload.clone(),
@@ -298,6 +302,7 @@ impl GrpcService {
             is_warmup: false,
             queue_depth_guard: None,
             request_span: Some(tracing::Span::current()),
+            cancellation: Some(cancellation),
         };
         let resp = match self.worker_manager.inference_queue().try_submit(
             model_name,

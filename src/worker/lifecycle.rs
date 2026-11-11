@@ -1439,6 +1439,7 @@ impl WorkerManager {
             is_warmup: true,
             queue_depth_guard: None,
             request_span: None,
+            cancellation: None,
         };
         if let Err(e) = self.inference_queue.try_submit(model_name, version, item) {
             // Keep the QueueError detail (full / invalid pin / no live
