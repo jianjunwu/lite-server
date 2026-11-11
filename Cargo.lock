@@ -1746,6 +1746,7 @@ dependencies = [
 name = "lite-server-testkit"
 version = "0.8.13-rc1"
 dependencies = [
+ "bytes",
  "futures",
  "lite-server-worker",
  "serde",

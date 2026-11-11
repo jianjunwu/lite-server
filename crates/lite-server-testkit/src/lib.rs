@@ -7,6 +7,11 @@
 
 pub mod fixture;
 pub mod scripted;
+pub mod worker;
 
 pub use fixture::{load_dir, load_fixture, Fixture, FixtureError};
 pub use scripted::ScriptedOpenAiBackend;
+pub use worker::{
+    stream_chunk, stream_done, stream_error, stream_start, unary_error, unary_json,
+    ScriptedHandshake,
+};
