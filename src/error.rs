@@ -488,17 +488,22 @@ fn model_error_http_status(code: u16) -> StatusCode {
 }
 
 impl AppError {
-    /// 迁移为与协议无关的错误值表(D11)。字段值按现状 `IntoResponse` 的    /// 映射**原样搬移**(P2.0 零行为变化,字节快照门禁),只移动 JSON 拼装
-    /// 不移动映射逻辑;wire 拼装全部迁入 `protocol::render` 分派。
+    /// Convert to the protocol-neutral error value (D11). Field values are
+    /// moved verbatim from the existing `IntoResponse` mapping (no behavior
+    /// change, byte snapshots gate it); only the JSON assembly moves, not the
+    /// mapping logic. All wire assembly lives in the `protocol::render`
+    /// dispatch.
     pub(crate) fn into_canonical(self) -> CanonicalError {
-        // ModelError:模型作者显式暴露的状态/消息/header(不 sanitize),
-        // 日志级别 info(模型主动拒绝,非服务器故障)。
+        // ModelError: the model author explicitly exposes status/message/header
+        // (not sanitized), logged at info because the model rejected the
+        // request rather than the server failing.
         if let AppError::ModelError(d) = &self {
             return CanonicalError {
                 status: ErrorStatus::from_u16(model_error_http_status(d.status_code).as_u16()),
                 error_type: d.error_type.clone(),
-                // Option 保留:模型未提供 code 时 wire 输出 "code": null
-                // (现状字节,快照门禁)。
+                // The Option is preserved: when the model supplies no code the
+                // wire carries `"code": null` (existing bytes, gated by the
+                // snapshot).
                 code: d.code.clone(),
                 message: d.detail.clone(),
                 param: d.param.clone(),
@@ -508,8 +513,9 @@ impl AppError {
                 log_detail: d.detail.clone(),
             };
         }
-        // PayloadTooLarge:413 + extra{max_size, actual_size}——各协议
-        // renderer 决定是否合入(Legacy 合入;Kserve 按规范丢弃)。
+        // PayloadTooLarge: 413 plus extra{max_size, actual_size}. Each protocol
+        // renderer decides whether to include it (Legacy includes it; KServe
+        // drops it per spec).
         if let AppError::PayloadTooLarge {
             max_size,
             actual_size,
@@ -613,6 +619,15 @@ impl From<codec_kserve::error::CodecError> for AppError {
 impl From<anyhow::Error> for AppError {
     fn from(err: anyhow::Error) -> Self {
         AppError::Internal(err.to_string())
+    }
+}
+
+/// A configuration failure reached while building a transport. Config errors
+/// are client/operator errors (HTTP 400), not internal failures, so they must
+/// not fall through the generic `anyhow` → `Internal` bridge.
+impl From<crate::config::ConfigError> for AppError {
+    fn from(err: crate::config::ConfigError) -> Self {
+        AppError::Config(err.to_string())
     }
 }
 

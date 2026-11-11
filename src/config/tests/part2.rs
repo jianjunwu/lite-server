@@ -843,7 +843,7 @@ fn tls_key_without_cert_is_error_http_and_grpc() {
 
 #[test]
 fn mtls_ca_alone_is_error_http_and_grpc() {
-    // 蓝图测试项：mtls_ca_path 单独配置报错（无 cert/key 的 mTLS 无意义）。
+    // A lone mtls_ca_path must fail: mTLS without cert/key is meaningless.
     let mut cfg = Config::default();
     cfg.server.mtls_ca_path = Some("/ca.pem".into());
     assert!(tls_err(&cfg).contains("server.mtls_ca_path"));
@@ -855,14 +855,14 @@ fn mtls_ca_alone_is_error_http_and_grpc() {
 
 #[test]
 fn tls_and_uds_are_mutually_exclusive() {
-    // HTTP: server.host 为 UDS + TLS → 报错。
+    // HTTP: a UDS server.host combined with TLS must fail.
     let mut cfg = Config::default();
     cfg.server.host = "unix:/tmp/x.sock".into();
     cfg.server.tls_cert_path = Some("/c.pem".into());
     cfg.server.tls_key_path = Some("/k.pem".into());
     assert!(tls_err(&cfg).contains("UDS"));
 
-    // gRPC: 显式 grpc.host unix: + mtls_ca → 报错（蓝图测试项 UDS+mtls_ca）。
+    // gRPC: an explicit `grpc.host: unix:` plus mtls_ca must fail.
     let mut cfg = Config::default();
     cfg.grpc.host = Some("unix:/tmp/g.sock".into());
     cfg.grpc.tls_cert_path = Some("/c.pem".into());
@@ -870,7 +870,8 @@ fn tls_and_uds_are_mutually_exclusive() {
     cfg.grpc.mtls_ca_path = Some("/ca.pem".into());
     assert!(tls_err(&cfg).contains("UDS"));
 
-    // server.host 为 UDS 时 gRPC 回退 TCP 127.0.0.1（P4-1）——gRPC TLS 合法。
+    // With a UDS server.host, gRPC falls back to TCP 127.0.0.1 (P4-1), so gRPC
+    // TLS is legal.
     let mut cfg = Config::default();
     cfg.server.host = "unix:/tmp/x.sock".into();
     cfg.grpc.tls_cert_path = Some("/c.pem".into());
@@ -1017,4 +1018,55 @@ fn unknown_model_config_key_is_ignored_but_warns() {
         assert_eq!(config.max_batch_size, 2, "known keys still parse");
     });
     assert_eq!(counts.warn, 1);
+}
+
+// --- E5: typed config error contract ---
+
+#[test]
+fn load_config_read_error_carries_the_path() {
+    let path = std::env::temp_dir().join("lite-server-e5-missing-config.yaml");
+    let _ = std::fs::remove_file(&path);
+    let err = load_config(path.to_str().unwrap()).unwrap_err();
+    match err {
+        ConfigError::Read { path: reported, .. } => {
+            assert_eq!(reported, path, "the error must carry the file it read");
+        }
+        other => panic!("expected ConfigError::Read, got {other:?}"),
+    }
+}
+
+#[test]
+fn load_config_parse_error_carries_path_and_source() {
+    let dir = std::env::temp_dir().join("lite-server-e5-parse-config");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.yaml");
+    std::fs::write(&path, "server: [unterminated\n").unwrap();
+    let err = load_config(path.to_str().unwrap()).unwrap_err();
+    match err {
+        ConfigError::Parse {
+            path: reported,
+            source,
+        } => {
+            assert_eq!(reported, path.display().to_string());
+            assert!(
+                !source.to_string().is_empty(),
+                "the YAML source must stay inspectable"
+            );
+        }
+        other => panic!("expected ConfigError::Parse, got {other:?}"),
+    }
+}
+
+#[test]
+fn validation_error_names_the_offending_field() {
+    let cfg = Config {
+        server: ServerConfig {
+            timeout: -1.0,
+            ..ServerConfig::default()
+        },
+        ..Config::default()
+    };
+    let err = cfg.validate().unwrap_err();
+    assert_eq!(err.field(), Some("server.timeout"));
+    assert!(err.to_string().contains("server.timeout"), "{err}");
 }

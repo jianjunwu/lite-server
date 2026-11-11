@@ -1,9 +1,81 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tracing::warn;
+
+/// A configuration load or validation failure.
+///
+/// Library callers get a concrete error type with the file path and, where
+/// the check knows it, the offending field. CLI entry points may still wrap
+/// it in `anyhow` for reporting; it never crosses an application port.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The configuration file could not be read.
+    #[error("failed to read config file {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The configuration content was not valid YAML for its schema.
+    #[error("failed to parse config {path}: {source}")]
+    Parse {
+        path: String,
+        #[source]
+        source: serde_yaml::Error,
+    },
+    /// A value failed a structural or range check.
+    #[error("{message}")]
+    Invalid {
+        /// Dot-path of the offending field when the check knows it.
+        field: Option<String>,
+        message: String,
+    },
+}
+
+impl ConfigError {
+    /// Build an invalid-value error whose message already names the field.
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid {
+            field: None,
+            message: message.into(),
+        }
+    }
+
+    /// Build an invalid-value error carrying the offending dot-path.
+    pub fn invalid_field(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Invalid {
+            field: Some(field.into()),
+            message: message.into(),
+        }
+    }
+
+    /// Dot-path of the offending field, when known.
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            Self::Invalid { field, .. } => field.as_deref(),
+            Self::Read { .. } | Self::Parse { .. } => None,
+        }
+    }
+}
+
+/// Result of a configuration load or validation.
+pub type ConfigResult<T> = Result<T, ConfigError>;
+
+macro_rules! config_error {
+    ($($arg:tt)*) => {
+        ConfigError::invalid(format!($($arg)*))
+    };
+}
+
+macro_rules! config_bail {
+    ($($arg:tt)*) => {
+        return Err(config_error!($($arg)*))
+    };
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -25,11 +97,14 @@ pub struct Config {
     /// public. Per-model `policies.auth` (enforce_auth) is a separate, finer
     /// gate that stacks on top of this coarse class gate.
     pub access_control: AccessControlConfig,
-    /// openai-compact(/v1) 专属配置:鉴权门只锁 /v1 5 端点,不影响其他协议。
+    /// Settings specific to the openai-compact (/v1) surface: the auth gate
+    /// covers only the five /v1 endpoints and leaves every other protocol
+    /// untouched.
     pub openai_compact: OpenaiCompactConfig,
-    /// P-TRACE (蓝图 §4.3): 全量 OTel——traces + metrics SDK（exemplars）经
-    /// OTLP/gRPC 导出。默认 `enabled=false`（opt-in，零开销）；SDK/exporter 本身
-    /// 经 cargo `telemetry` feature 门控。
+    /// P-TRACE: full OTel configuration — traces plus the metrics SDK
+    /// (exemplars) exported over OTLP/gRPC. Opt-in via `enabled=false` by
+    /// default (zero cost); the SDK/exporter is also gated behind the cargo
+    /// `telemetry` feature.
     pub telemetry: TelemetryConfig,
     /// C1 (resource-leak-plan): model-callback dispatch bounds.
     pub callbacks: CallbacksConfig,
@@ -81,7 +156,7 @@ impl Default for AlertsConfig {
     }
 }
 
-/// P7-1 access-control config (蓝图 §4.2). Three endpoint classes; admin and
+/// P7-1 access-control config. Three endpoint classes; admin and
 /// inference carry per-protocol controls, health carries a single control that
 /// applies to both protocols (`health: { mode: public }`). An unset cell falls
 /// back to its class default (admin → loopback fail-closed; inference/health →
@@ -111,7 +186,7 @@ pub struct ProtocolControl {
 pub struct HealthControl(pub Option<EndpointControl>);
 
 /// One endpoint-class × protocol cell. The explicit `mode` tag avoids serde's
-/// untagged-representation pitfalls (评审低#13).
+/// untagged-representation pitfalls.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "mode")]
 pub enum EndpointControl {
@@ -133,11 +208,13 @@ pub enum EndpointControl {
     },
 }
 
-/// openai-compact(/v1) 专属配置(server.yaml `openai_compact:` 节)。
-/// 与 access-control 同形状的 EndpointControl:`auth` 未配 = /v1 维持
-/// 现状公开;`{mode: public}` = 显式公开;`{mode: key}` = 要求 header 携带
-/// key(默认 `authorization`,接受 OpenAI 标准 `Bearer <key>` 形式),无
-/// loopback 豁免。门只挂载于 /v1 5 端点——v2/gRPC/自定义路由/admin 零影响。
+/// openai-compact (/v1) config (server.yaml `openai_compact:` section).
+/// Uses the same EndpointControl shape as access-control: unset `auth` keeps
+/// /v1 public as today, `{mode: public}` is explicitly public, and
+/// `{mode: key}` requires a header key (default `authorization`, accepting
+/// the OpenAI `Bearer <key>` form) with no loopback exemption. The gate is
+/// mounted only on the five /v1 endpoints — v2, gRPC, custom routes, and
+/// admin are unaffected.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OpenaiCompactConfig {
@@ -423,7 +500,7 @@ pub struct GrpcConfig {
     pub mtls_ca_path: Option<String>,
     /// Minimum TLS version (P5-1): "1.2" (default) or "1.3".
     pub tls_min_version: Option<String>,
-    /// gRPC server reflection (评审低#12, opt-in). Default false. When true, the
+    /// gRPC server reflection (opt-in). Default false. When true, the
     /// v1 reflection service is mounted (main router, and the admin router when
     /// `admin_bind` is set) so grpcurl/grpcui can discover LiteServer/Admin/
     /// health without a local proto copy. Carries the Admin access class
@@ -479,12 +556,17 @@ impl ServerConfig {
     /// P-XFF: parse `trusted_proxies` into CIDR networks, fail-fast on any
     /// unparseable entry (names the offending value in the error). Empty →
     /// empty vec (fail-safe: client proxy headers ignored, peer used).
-    pub fn trusted_networks(&self) -> anyhow::Result<Vec<ipnet::IpNet>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Invalid`] naming the entry when it is neither a
+    /// CIDR network nor an IP address.
+    pub fn trusted_networks(&self) -> ConfigResult<Vec<ipnet::IpNet>> {
         self.trusted_proxies
             .iter()
             .map(|entry| {
                 crate::client_ip::parse_network(entry).ok_or_else(|| {
-                    anyhow::anyhow!(
+                    config_error!(
                         "server.trusted_proxies entry \"{entry}\" is not a valid CIDR or IP address"
                     )
                 })
@@ -531,30 +613,30 @@ fn validate_tls_side(
     ca: Option<&str>,
     min_version: Option<&str>,
     is_uds: bool,
-) -> anyhow::Result<()> {
+) -> ConfigResult<()> {
     match (cert, key) {
-        (Some(_), None) => anyhow::bail!(
+        (Some(_), None) => config_bail!(
             "{side}.tls_cert_path is set but {side}.tls_key_path is not — TLS requires both"
         ),
-        (None, Some(_)) => anyhow::bail!(
+        (None, Some(_)) => config_bail!(
             "{side}.tls_key_path is set but {side}.tls_cert_path is not — TLS requires both"
         ),
         _ => {}
     }
     let tls_enabled = cert.is_some() && key.is_some();
     if ca.is_some() && !tls_enabled {
-        anyhow::bail!(
+        config_bail!(
             "{side}.mtls_ca_path requires {side}.tls_cert_path and {side}.tls_key_path (mTLS without a server certificate is meaningless)"
         );
     }
     if tls_enabled && is_uds {
-        anyhow::bail!(
+        config_bail!(
             "{side} TLS is mutually exclusive with a UDS bind — a Unix socket is already peer-credentialed; remove the unix: host or the TLS settings"
         );
     }
     if let Some(v) = min_version {
         if v != "1.2" && v != "1.3" {
-            anyhow::bail!("{side}.tls_min_version must be \"1.2\" or \"1.3\", got \"{v}\"");
+            config_bail!("{side}.tls_min_version must be \"1.2\" or \"1.3\", got \"{v}\"");
         }
     }
     Ok(())
@@ -570,9 +652,10 @@ pub struct MetricsConfig {
     /// value exposes every metric to anyone who can route to the port; set a
     /// loopback address (and scrape through a proxy) when that is not intended.
     pub host: Option<String>,
-    /// GIE/EPP 指标命名 namespace（P2-1 扩展，D32）：`{namespace}:total_queued_requests`
-    /// / `{namespace}:kv_cache_utilization` 暴露到 /metrics，兼容 `vllm` 模式。
-    /// 非法 namespace 在启动时快速失败（register_gie_metrics 校验）。
+    /// GIE/EPP metric namespace (P2-1 extension, D32):
+    /// `{namespace}:total_queued_requests` / `{namespace}:kv_cache_utilization`
+    /// are exposed on /metrics for vLLM-style scrapers. An invalid namespace
+    /// fails fast at startup (checked by register_gie_metrics).
     pub metric_namespace: String,
     /// Round2 B6: timeline ring capacity (points per model/version).
     pub timeline_max_points: usize,
@@ -600,7 +683,7 @@ impl Default for MetricsConfig {
     }
 }
 
-/// OTLP transport protocol (蓝图 §4.3 P-TRACE).
+/// OTLP transport protocol (P-TRACE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TelemetryProtocol {
@@ -609,46 +692,55 @@ pub enum TelemetryProtocol {
     Http,
 }
 
-/// P-TRACE (蓝图 §4.3): 全量 OpenTelemetry 配置。
+/// P-TRACE: full OpenTelemetry configuration.
 ///
-/// 两级 opt-in：① cargo `telemetry` feature（编译期，门控 SDK/exporter）；
-/// ② 运行时 `enabled`（默认 false，零开销）。`metrics_enabled` 单独门控 OTel
-/// metrics SDK + exemplars（叠加既有 prometheus 指标管线，不改默认）。
+/// Two opt-in levels: (1) the cargo `telemetry` feature (compile-time, gates
+/// the SDK/exporter); (2) the runtime `enabled` flag (false by default, zero
+/// cost). `metrics_enabled` separately gates the OTel metrics SDK plus
+/// exemplars (layered over the existing prometheus pipeline, defaults
+/// unchanged).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelemetryConfig {
-    /// 总开关。false → 不注册 OTel layer/propagator（零开销），行为与无 OTel 一致。
+    /// Master switch. False means no OTel layer/propagator is registered (zero
+    /// cost) and behavior matches a build without OTel.
     pub enabled: bool,
-    /// OTLP collector 端点（gRPC 默认 4317，HTTP 默认 4318）。
+    /// OTLP collector endpoint (gRPC default 4317, HTTP default 4318).
     pub otlp_endpoint: String,
-    /// OTLP 传输协议。本期 gRPC（tonic 0.13）；http 预留。
+    /// OTLP transport protocol. gRPC (tonic 0.13) this period; http reserved.
     pub protocol: TelemetryProtocol,
-    /// 通用采样率 `ParentBased(TraceIdRatioBased(sample_ratio))`。
+    /// General sample ratio: `ParentBased(TraceIdRatioBased(sample_ratio))`.
     pub sample_ratio: f64,
-    /// health/admin 探活高频，独立降采样（评审 2.2）；0 = 不采样探活 span。
+    /// Health/admin probes are frequent and sampled separately; 0 disables
+    /// probe spans.
     pub health_admin_sample_ratio: f64,
-    /// `service.name` 资源属性。
+    /// `service.name` resource attribute.
     pub service_name: String,
-    /// 附加资源属性（合并 `OTEL_RESOURCE_ATTRIBUTES` env）。
+    /// Additional resource attributes (merged with `OTEL_RESOURCE_ATTRIBUTES`).
     pub resource_attributes: std::collections::HashMap<String, String>,
-    /// OTLP exporter 认证 header/token（评审低#17），如 `{"Authorization":"Bearer ..."}`。
+    /// OTLP exporter auth headers/tokens, e.g. `{"Authorization":"Bearer ..."}`.
     pub otlp_headers: std::collections::HashMap<String, String>,
-    /// BatchSpanProcessor / PeriodicReader 导出间隔（毫秒）。
+    /// BatchSpanProcessor / PeriodicReader export interval (milliseconds).
     pub export_interval_millis: u64,
-    /// BatchSpanProcessor 最大队列长度。
+    /// BatchSpanProcessor maximum queue length.
     pub max_queue_size: usize,
-    /// OTel metrics SDK（C4 exemplars）开关：叠加记录 request-duration histogram
-    /// （在活跃 span 内观测→exemplars 挂 trace_id），经 OTLP/metrics 导出。不改默认
-    /// prometheus 指标管线。
+    /// OTel metrics SDK (C4 exemplars) switch: additionally records a
+    /// request-duration histogram (observed in the active span so exemplars
+    /// carry trace_id) exported over OTLP/metrics. The prometheus pipeline is
+    /// unchanged.
     pub metrics_enabled: bool,
-    /// metrics exemplar filter 开关（`trace_based`）：仅采样 span 的观测点挂 exemplar。
+    /// Metrics exemplar filter (`trace_based`): only sampled spans' observations
+    /// carry an exemplar.
     pub exemplars_enabled: bool,
-    /// 入站 baggage key 白名单（§4.0.7 评审 2.2；W3C 键为小写，精确匹配）。
-    /// 默认空 = 全拒（拓扑②默认不透传 baggage 到 worker）。
+    /// Inbound baggage key allowlist (W3C keys are lowercase and matched
+    /// exactly). Empty by default means reject all, so baggage is not forwarded
+    /// to workers.
     pub baggage_allowlist: Vec<String>,
-    /// 入站 baggage 最大保留条目数（白名单命中后按序截断）。
+    /// Maximum inbound baggage entries kept (truncated in order after the
+    /// allowlist match).
     pub baggage_max_entries: usize,
-    /// 入站 baggage 单条目（key+value）字节上限，超限条目丢弃。
+    /// Byte cap for one inbound baggage entry (key+value); oversized entries
+    /// are dropped.
     pub baggage_max_entry_bytes: usize,
 }
 
@@ -747,7 +839,7 @@ pub struct FeaturesConfig {
     pub grpc_streaming: bool,
     pub sse: bool,
     pub websocket_streaming: bool,
-    /// HTTP/2 bidirectional streaming endpoint (D3, 蓝图 HTTP bidi).
+    /// HTTP/2 bidirectional streaming endpoint (D3).
     /// Default true — gated on `streaming && http_bidi` for route mounting.
     pub http_bidi: bool,
     /// HTTP decoupled streaming (SSE + WebSocket). When true, the decoupled
@@ -763,9 +855,9 @@ pub struct FeaturesConfig {
     /// custom_metrics, which stays opt-in) and there is no background sampler
     /// (unlike timeline) — zero cost until a model reports.
     pub accelerator_metrics: bool,
-    /// P5-2 (蓝图 §4.4, D16): 允许 `x-lite-version` pin 绕过权重路由（HTTP 与
-    /// gRPC 双侧门控一致）。默认 false（breaking）——生产上 pin 可绕过灰度
-    /// 权重，仅灰度/调试环境显式开启。
+    /// P5-2 (D16): allow an `x-lite-version` pin to bypass weighted routing
+    /// with the same gate on HTTP and gRPC. False by default because a pin can
+    /// bypass canary weights in production; enable only in canary/debug setups.
     pub canary_override: bool,
 }
 
@@ -1106,10 +1198,13 @@ impl ModelPolicies {
 /// torch.compile / allocator pools) at load time, not on the first user
 /// request. Disabled by default.
 ///
-/// **M7（major 硬切换）**：旧 `dummy_input_ref`/`iterations` 单样本形态已移除，
-/// 由 `samples` 列表取代（覆盖生产输入形状/batch，Triton ModelWarmup 范式）。
-/// 旧字段仅作迁移哨兵保留——出现即 fail-fast 并点名 `docs/migration.md#M7`，
-/// 绝不静默忽略（静默不跑 warmup = 悄悄放回首请求尖峰）。
+/// **M7 (major hard switch):** the legacy single-sample
+/// `dummy_input_ref`/`iterations` form was removed and replaced by the
+/// `samples` list (covering production input shapes/batches, following the
+/// Triton ModelWarmup model). The old fields survive only as a migration
+/// sentinel: their presence fails fast and points at
+/// `docs/migration.md#M7`, never silently ignored (silently skipping warmup
+/// would quietly restore the first-request spike).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WarmupPolicy {
@@ -1240,28 +1335,34 @@ impl Default for WarmupPolicy {
 
 impl WarmupPolicy {
     /// Structural validation (M7 + sanity), invoked at model-config load.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Invalid`] when a removed field is still present,
+    /// warmup is enabled without samples, a sample path/route is malformed, or
+    /// a header key is not an HTTP token.
+    pub fn validate(&self) -> ConfigResult<()> {
         if self.dummy_input_ref.is_some() || self.iterations.is_some() {
-            anyhow::bail!(
+            config_bail!(
                 "policies.warmup: `dummy_input_ref`/`iterations` were removed in this major \
                  (M7) — migrate to `samples: [{{input_ref: warmup/input.json, iterations: N}}]`; \
                  see docs/migration.md#M7"
             );
         }
         if self.enabled && self.samples.is_empty() {
-            anyhow::bail!(
+            config_bail!(
                 "policies.warmup.enabled is true but `samples` is empty — add at least one \
                  {{input_ref}} sample or disable warmup"
             );
         }
         for (i, s) in self.samples.iter().enumerate() {
             if s.input_ref.trim().is_empty() {
-                anyhow::bail!("policies.warmup.samples[{i}].input_ref must not be empty");
+                config_bail!("policies.warmup.samples[{i}].input_ref must not be empty");
             }
             // G3a: route must be an absolute path; header keys must be HTTP
             // token chars (RFC 9110 tchar) — they ride RequestMeta verbatim.
             if !s.route.starts_with('/') {
-                anyhow::bail!(
+                config_bail!(
                     "policies.warmup.samples[{i}].route must be an absolute path starting with '/'"
                 );
             }
@@ -1269,14 +1370,14 @@ impl WarmupPolicy {
             // /predict); combining it with a custom route is unsupported —
             // reject loudly rather than silently warming the wrong thing.
             if s.mode == WarmupSampleMode::Stream && s.route != "/predict" {
-                anyhow::bail!(
+                config_bail!(
                     "policies.warmup.samples[{i}]: mode 'stream' cannot be combined with \
                      a custom route ({}) — streaming route warmup is not supported",
                     s.route
                 );
             }
             if s.completion.is_some() && s.mode != WarmupSampleMode::Stream {
-                anyhow::bail!(
+                config_bail!(
                     "policies.warmup.samples[{i}]: 'completion' is only meaningful with mode: stream"
                 );
             }
@@ -1289,7 +1390,7 @@ impl WarmupPolicy {
                             | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
                     });
                 if !valid {
-                    anyhow::bail!(
+                    config_bail!(
                         "policies.warmup.samples[{i}].headers key {k:?} is not a valid HTTP header name"
                     );
                 }
@@ -1476,12 +1577,18 @@ impl Default for ModelConfig {
 
 /// Reject float values that would later panic at `Duration::from_secs_f*`.
 /// A duration-like config field must be finite and non-negative (0 = disabled).
-fn check_duration_secs(name: &str, v: f32) -> anyhow::Result<()> {
+fn check_duration_secs(name: &str, v: f32) -> ConfigResult<()> {
     if !v.is_finite() {
-        anyhow::bail!("config field `{name}` must be a finite number of seconds, got {v}");
+        return Err(ConfigError::invalid_field(
+            name,
+            format!("config field `{name}` must be a finite number of seconds, got {v}"),
+        ));
     }
     if v < 0.0 {
-        anyhow::bail!("config field `{name}` must be >= 0 seconds, got {v}");
+        return Err(ConfigError::invalid_field(
+            name,
+            format!("config field `{name}` must be >= 0 seconds, got {v}"),
+        ));
     }
     Ok(())
 }
@@ -1490,7 +1597,13 @@ impl ModelConfig {
     /// Validate duration-like float fields so a YAML typo or negative CLI
     /// override fails fast here instead of panicking later at
     /// `Duration::from_secs_f*` when the inference queue / worker is built.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Invalid`] naming the first offending field: a
+    /// non-finite/negative duration, an out-of-range percentage, an unsupported
+    /// backend combination, an invalid device plan, or a bad warmup policy.
+    pub fn validate(&self) -> ConfigResult<()> {
         self.validate_backend()?;
         check_duration_secs("batch_timeout", self.batch_timeout)?;
         check_duration_secs("min_batch_timeout", self.min_batch_timeout)?;
@@ -1508,7 +1621,7 @@ impl ModelConfig {
         // 0 would silently floor to one concurrent recycle via .max(1); >100
         // could claim every slot at once (the herd the cap exists to prevent).
         if !(1..=100).contains(&self.recycle_max_percent) {
-            anyhow::bail!(
+            config_bail!(
                 "config field `recycle_max_percent` must be within 1-100, got {}",
                 self.recycle_max_percent
             );
@@ -1521,7 +1634,7 @@ impl ModelConfig {
         // `worker_id % devices` in the spawn loop and unrecognized values
         // silently resolved to 1 device.
         self.resolve_device_plan()?;
-        // M7 迁移哨兵（与 load_model_config 同一道闸）。
+        // M7 migration sentinel (same gate as load_model_config).
         if let Some(w) = &self.policies.warmup {
             w.validate()?;
         }
@@ -1531,10 +1644,10 @@ impl ModelConfig {
     /// Reject backend combinations the core cannot honor: the external runtime
     /// is reserved, and a Rust backend must name both a manifest and an
     /// executable inside the version directory.
-    fn validate_backend(&self) -> anyhow::Result<()> {
+    fn validate_backend(&self) -> ConfigResult<()> {
         match self.backend {
             crate::domain::BackendKind::Python => Ok(()),
-            crate::domain::BackendKind::External => anyhow::bail!(
+            crate::domain::BackendKind::External => config_bail!(
                 "config field `backend` = \"external\" is reserved and not supported; \
                  use \"python\" or \"rust\""
             ),
@@ -1561,11 +1674,18 @@ impl ModelConfig {
     /// device gets exactly one worker, mirroring the workers_per_device=1
     /// force. Every spawn path (initial load and respawn) uses this single
     /// resolver so a recycled/respawned worker lands on its original device.
-    pub fn resolve_device_plan(&self) -> anyhow::Result<Vec<usize>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Invalid`] when `workers_per_device` is zero, the
+    /// `devices` value is not one of the supported forms, a device index is
+    /// invalid or duplicated, or the map form is combined with
+    /// `workers_per_device > 1`.
+    pub fn resolve_device_plan(&self) -> ConfigResult<Vec<usize>> {
         use serde_json::Value;
         let wpd = self.workers_per_device.unwrap_or(1);
         if wpd == 0 {
-            anyhow::bail!(
+            config_bail!(
                 "config field `workers_per_device` must be >= 1 (0 would produce zero workers)"
             );
         }
@@ -1576,7 +1696,7 @@ impl ModelConfig {
             None => round_robin(&[0]),
             Some(Value::Number(n)) => {
                 let Some(n) = n.as_u64().filter(|d| *d >= 1) else {
-                    anyhow::bail!(
+                    config_bail!(
                         "config field `devices` must be a positive integer >= 1 \
                          (or \"auto\", a list of device indices, or a map of \
                          device index → worker count), got {n}"
@@ -1586,24 +1706,24 @@ impl ModelConfig {
             }
             Some(Value::String(s)) if s == "auto" => round_robin(&[0]),
             Some(Value::String(s)) => {
-                anyhow::bail!(
+                config_bail!(
                     "config field `devices` only supports the string \"auto\", got \"{s}\""
                 );
             }
             Some(Value::Array(items)) => {
                 if items.is_empty() {
-                    anyhow::bail!("config field `devices` must not be an empty list");
+                    config_bail!("config field `devices` must not be an empty list");
                 }
                 let mut devices = Vec::with_capacity(items.len());
                 for item in items {
                     let Some(d) = item.as_u64() else {
-                        anyhow::bail!(
+                        config_bail!(
                             "config field `devices` list entries must be a device index \
                              (non-negative integer), got {item}"
                         );
                     };
                     if devices.contains(&(d as usize)) {
-                        anyhow::bail!(
+                        config_bail!(
                             "config field `devices` list has duplicate device index {d}; \
                              for multiple workers on one device use the map form \
                              (e.g. devices: {{ \"{d}\": 2 }})"
@@ -1615,10 +1735,10 @@ impl ModelConfig {
             }
             Some(Value::Object(map)) => {
                 if map.is_empty() {
-                    anyhow::bail!("config field `devices` must not be an empty map");
+                    config_bail!("config field `devices` must not be an empty map");
                 }
                 if wpd != 1 {
-                    anyhow::bail!(
+                    config_bail!(
                         "config field `devices` map form carries explicit per-device \
                          worker counts and cannot be combined with \
                          workers_per_device > 1"
@@ -1627,13 +1747,13 @@ impl ModelConfig {
                 let mut slots: Vec<(usize, usize)> = Vec::with_capacity(map.len());
                 for (key, count) in map {
                     let d: usize = key.parse().map_err(|_| {
-                        anyhow::anyhow!(
+                        config_error!(
                             "config field `devices` map keys must be a device index \
                              (non-negative integer), got \"{key}\""
                         )
                     })?;
                     let Some(c) = count.as_u64().filter(|c| *c >= 1) else {
-                        anyhow::bail!(
+                        config_bail!(
                             "config field `devices` map values must be a positive integer \
                              worker count, got {count} for device \"{key}\""
                         );
@@ -1649,7 +1769,7 @@ impl ModelConfig {
                     .collect()
             }
             Some(other) => {
-                anyhow::bail!(
+                config_bail!(
                     "config field `devices` has unsupported value {other}; expected a \
                      positive integer, \"auto\", a list of device indices, or a map \
                      of device index → worker count"
@@ -1716,10 +1836,14 @@ impl Config {
 fn deserialize_with_unknown_key_warnings<T: serde::de::DeserializeOwned>(
     source: &str,
     content: &str,
-) -> anyhow::Result<T> {
+) -> ConfigResult<T> {
     let mut unknown = Vec::new();
     let value = serde_ignored::deserialize(serde_yaml::Deserializer::from_str(content), |path| {
         unknown.push(path.to_string());
+    })
+    .map_err(|error| ConfigError::Parse {
+        path: source.to_string(),
+        source: error,
     })?;
     for path in unknown {
         warn_unknown_key_once(source, &path);
@@ -1744,12 +1868,19 @@ fn warn_unknown_key_once(source: &str, path: &str) {
     }
 }
 
+fn read_config_file(path: &Path) -> ConfigResult<String> {
+    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// # Errors
 ///
 /// Returns an error when the file cannot be read, the YAML does not parse, or
 /// the resulting configuration fails validation.
-pub fn load_config(path: &str) -> anyhow::Result<Config> {
-    let content = std::fs::read_to_string(path)?;
+pub fn load_config(path: &str) -> ConfigResult<Config> {
+    let content = read_config_file(Path::new(path))?;
     let config: Config = deserialize_with_unknown_key_warnings(path, &content)?;
     config.validate()?;
     Ok(config)
@@ -1759,16 +1890,17 @@ pub fn load_config(path: &str) -> anyhow::Result<Config> {
 ///
 /// Returns an error when the file cannot be read or parsed, an auth key names
 /// an unset environment variable, or the warmup policy is invalid.
-pub fn load_model_config(path: &Path) -> anyhow::Result<ModelConfig> {
+pub fn load_model_config(path: &Path) -> ConfigResult<ModelConfig> {
     if !path.exists() {
         return Ok(ModelConfig::default());
     }
-    let content = std::fs::read_to_string(path)?;
+    let content = read_config_file(path)?;
     let mut config: ModelConfig =
         deserialize_with_unknown_key_warnings(&path.display().to_string(), &content)?;
     expand_policy_env_vars(&mut config)?;
-    // M7 迁移哨兵：旧 warmup 形态在此 fail-fast（调用方必须把 Err  surfaced——
-    // reconcile/ensemble 不再 unwrap_or_default 吞掉）。
+    // M7 migration sentinel: the legacy warmup shape fails fast here. Callers
+    // must surface the error; reconcile/ensemble no longer swallow it with
+    // unwrap_or_default.
     if let Some(w) = &config.policies.warmup {
         w.validate()?;
     }
@@ -1783,7 +1915,7 @@ pub fn load_model_config(path: &Path) -> anyhow::Result<ModelConfig> {
 ///
 /// Returns an error when the YAML cannot be parsed, an auth key names an unset
 /// environment variable, or the warmup/range validation fails.
-pub fn validate_model_config_yaml(content: &str) -> anyhow::Result<ModelConfig> {
+pub fn validate_model_config_yaml(content: &str) -> ConfigResult<ModelConfig> {
     let mut config: ModelConfig =
         deserialize_with_unknown_key_warnings("config.yaml (validation)", content)?;
     expand_policy_env_vars(&mut config)?;
@@ -1796,14 +1928,14 @@ pub fn validate_model_config_yaml(content: &str) -> anyhow::Result<ModelConfig> 
 
 /// Expand `${VAR}` entries in `policies.auth.keys` from the environment.
 /// Fail-closed: an unset variable is a load error, never an empty key.
-fn expand_policy_env_vars(config: &mut ModelConfig) -> anyhow::Result<()> {
+fn expand_policy_env_vars(config: &mut ModelConfig) -> ConfigResult<()> {
     let Some(auth) = config.policies.auth.as_mut() else {
         return Ok(());
     };
     for key in auth.keys.iter_mut() {
         if let Some(var) = key.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
             let value = std::env::var(var).map_err(|_| {
-                anyhow::anyhow!(
+                config_error!(
                     "policies.auth.keys references ${{{var}}} but the variable is not set"
                 )
             })?;
@@ -1817,7 +1949,7 @@ fn expand_policy_env_vars(config: &mut ModelConfig) -> anyhow::Result<()> {
             // server-level secret resolution already does this
             // (`access_control.rs`, `resolve_secret`).
             if value.is_empty() {
-                anyhow::bail!("policies.auth.keys references ${{{var}}} but the variable is empty");
+                config_bail!("policies.auth.keys references ${{{var}}} but the variable is empty");
             }
             *key = value;
         }
@@ -1856,10 +1988,13 @@ pub fn probe_model_backend(content: &str) -> ModelBackendProbe {
 /// Require a backend path to stay inside the version directory. Absolute paths
 /// and `..` traversal would escape the repository root that the model loader
 /// is allowed to read.
-fn check_backend_relative_path(field: &str, value: Option<&str>) -> anyhow::Result<()> {
+fn check_backend_relative_path(field: &str, value: Option<&str>) -> ConfigResult<()> {
     let value = value.unwrap_or("").trim();
     if value.is_empty() {
-        anyhow::bail!("config field `{field}` is required when `backend` is \"rust\"");
+        return Err(ConfigError::invalid_field(
+            field,
+            format!("config field `{field}` is required when `backend` is \"rust\""),
+        ));
     }
     let path = Path::new(value);
     if path.is_absolute()
@@ -1867,15 +2002,19 @@ fn check_backend_relative_path(field: &str, value: Option<&str>) -> anyhow::Resu
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        anyhow::bail!(
-            "config field `{field}` must be a relative path inside the version \
-             directory, got \"{value}\""
-        );
+        return Err(ConfigError::invalid_field(
+            field,
+            format!(
+                "config field `{field}` must be a relative path inside the version \
+                 directory, got \"{value}\""
+            ),
+        ));
     }
     Ok(())
 }
 
-/// CLI 参数覆盖集。None/bool 默认值 = 不覆盖（保持 YAML 或内置默认值）。
+/// CLI overrides. A None/bool default means "do not override" (keep the YAML
+/// or built-in default).
 #[derive(Debug, Clone, Default)]
 pub struct CliOverrides {
     pub port: Option<u16>,
@@ -1962,7 +2101,7 @@ impl CliOverrides {
 }
 
 impl Config {
-    /// 用 CLI 参数覆盖当前配置，未指定的字段保持不变。
+    /// Apply CLI overrides to this config; unspecified fields are unchanged.
     pub fn apply_overrides(&mut self, cli: &CliOverrides) {
         if let Some(p) = cli.port {
             self.server.http_port = p;
@@ -2027,7 +2166,12 @@ impl Config {
     /// Per-model fields are validated on `ModelConfig::validate` at load time;
     /// `model_defaults` reach a `ModelConfig` only through `apply_to`, so they are
     /// checked there rather than enumerated here.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Invalid`] naming the first offending server or
+    /// tunable field, or a TLS/access-control structural violation.
+    pub fn validate(&self) -> ConfigResult<()> {
         check_duration_secs("server.timeout", self.server.timeout)?;
         check_duration_secs("server.graceful_timeout", self.server.graceful_timeout)?;
         // The shutdown stream closer fires its wrap-up cancel
@@ -2041,7 +2185,7 @@ impl Config {
             && (self.server.shutdown_stream_grace_ms as f32 + 500.0)
                 >= self.server.graceful_timeout * 1000.0
         {
-            anyhow::bail!(
+            config_bail!(
                 "config field `server.shutdown_stream_grace_ms` ({} ms) must leave room inside \
                  `server.graceful_timeout` ({} s): grace + 500ms margin >= window means the \
                  negotiated stream close can never run",
@@ -2073,14 +2217,14 @@ impl Config {
         // non-empty, gRPC decode-fails every message) — almost certainly an
         // operator typo. Omit the field for the 64 MiB default.
         if self.server.max_request_body_bytes == Some(0) {
-            anyhow::bail!(
+            config_bail!(
                 "config field `server.max_request_body_bytes` must be >= 1 \
                  (0 rejects every request body); omit it for the 64 MiB default"
             );
         }
         if self.server.balance_rel_threshold < 0.0 || !self.server.balance_rel_threshold.is_finite()
         {
-            anyhow::bail!(
+            config_bail!(
                 "config field `server.balance_rel_threshold` must be a finite non-negative multiplier, got {}",
                 self.server.balance_rel_threshold
             );
@@ -2115,7 +2259,7 @@ impl Config {
         // instead of panicking per connection.
         if let Some(size) = self.grpc.http2_max_frame_size {
             if !(16_384..=16_777_215).contains(&size) {
-                anyhow::bail!(
+                config_bail!(
                     "config field `grpc.http2_max_frame_size` must be in [16384, 16777215], got {size}"
                 );
             }
@@ -2131,7 +2275,7 @@ impl Config {
         // - control_mode: a free-form string compared == "auto" at boot, so
         //   a typo silently disables the reconcile loop
         if !crate::metrics::prometheus::is_valid_metric_namespace(&self.metrics.metric_namespace) {
-            anyhow::bail!(
+            config_bail!(
                 "config field `metrics.metric_namespace` '{}' is not a valid Prometheus name segment",
                 self.metrics.metric_namespace
             );
@@ -2145,19 +2289,20 @@ impl Config {
             ),
         ] {
             if !(0.0..=1.0).contains(&ratio) {
-                anyhow::bail!("config field `{field}` must be in [0, 1], got {ratio}");
+                config_bail!("config field `{field}` must be in [0, 1], got {ratio}");
             }
         }
         match self.orchestration.control_mode.as_str() {
             "explicit" | "auto" | "all" => {}
-            other => anyhow::bail!(
+            other => config_bail!(
                 "config field `orchestration.control_mode` must be \"explicit\", \"auto\" or \"all\", got \"{other}\""
             ),
         }
-        // B6（蓝图 §4.3，本期 gRPC only）：protocol=http 被 serde 接受但未实现——
-        // 启动期 fail-fast，而非 warn 后 telemetry 整体静默关闭（docs 已标 reserved）。
+        // B6: serde accepts protocol=http but it is not implemented this
+        // period (gRPC only). Fail fast at startup instead of warning and
+        // silently disabling telemetry entirely; the docs mark it reserved.
         if self.telemetry.enabled && self.telemetry.protocol == TelemetryProtocol::Http {
-            anyhow::bail!(
+            config_bail!(
                 "config field `telemetry.protocol`: `http` is not implemented this period \
                  (reserved); use `grpc` (default) or set telemetry.enabled=false"
             );
@@ -2169,7 +2314,7 @@ impl Config {
     /// cert/key must be set as a pair; `mtls_ca_path` requires the pair;
     /// TLS is mutually exclusive with a UDS bind; `tls_min_version` is
     /// "1.2" or "1.3" only. File contents are checked later at TLS store load.
-    fn validate_tls(&self) -> anyhow::Result<()> {
+    fn validate_tls(&self) -> ConfigResult<()> {
         validate_tls_side(
             "server",
             self.server.tls_cert_path.as_deref(),
