@@ -6,7 +6,7 @@ use crate::{metrics::prometheus, registry::types::WorkerInfo};
 use bytes::Bytes;
 use dashmap::DashMap;
 use liteserver_proto::liteserver as pb;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -38,18 +38,6 @@ pub fn model_version_key(model: &str, version: &str) -> String {
 pub fn parse_model_version_key(key: &str) -> (&str, &str) {
     let mut parts = key.splitn(2, '\x00');
     (parts.next().unwrap_or(""), parts.next().unwrap_or(""))
-}
-
-/// Compute jittered max_requests to prevent thundering herd on worker recycle.
-/// When jitter > 0, the actual threshold is `max_requests ± random(0, jitter)`.
-/// When max_requests is 0 (disabled) or jitter is 0, returns the original value.
-pub fn compute_jittered_max_requests(max_requests: usize, jitter: usize) -> usize {
-    if max_requests == 0 || jitter == 0 {
-        return max_requests;
-    }
-    use rand::Rng;
-    let offset = rand::thread_rng().gen_range(-(jitter as i64)..=(jitter as i64));
-    (max_requests as i64 + offset).max(1) as usize
 }
 
 /// A single item waiting in the inference queue.
@@ -647,176 +635,15 @@ use picking::{batch_affinity, pick_worker, BalanceConfig};
 #[cfg(test)]
 use picking::{pick_worker_least_loaded, Affinity};
 
-/// Map one item of a worker BatchResponse to the pb::Response delivered to
-/// its caller.  `resp_item` of None means the worker omitted this uid.
-/// Per-item status / status_code / media_type / headers propagate so each
-/// caller of an aggregated batch sees its own response metadata.
-fn batch_item_to_single_response(
-    uid: String,
-    resp_item: Option<&pb::BatchItemResponse>,
-    metrics: Option<pb::Metrics>,
-) -> pb::Response {
-    match resp_item {
-        Some(item) => pb::Response {
-            uid,
-            payload: Some(pb::response::Payload::Single(pb::SingleResponse {
-                data: item.data.clone(),
-                headers: item.headers.clone(),
-                status: item.status.clone(),
-                status_code: item.status_code,
-                media_type: item.media_type.clone(),
-            })),
-            metrics,
-        },
-        None => pb::Response {
-            uid,
-            payload: Some(pb::response::Payload::Single(pb::SingleResponse {
-                status: Some(pb::Status {
-                    code: "Error".to_string(),
-                    message: "missing in batch response".to_string(),
-                }),
-                ..Default::default()
-            })),
-            metrics: None,
-        },
-    }
-}
+mod responses;
+use responses::{
+    batch_item_to_single_response, fail_batch_items, update_worker_saturation, BatchError,
+};
 
-/// Failure of one dispatch attempt against a specific worker. The failed
-/// items are left in the batch so the caller can retry them elsewhere.
-struct BatchError {
-    worker_idx: usize,
-    code: String,
-    message: String,
-    /// The worker's original error response, forwarded verbatim when retries
-    /// are exhausted so status_code / headers / metrics survive to the caller.
-    /// Present only for Single-response worker errors.
-    single: Option<(pb::SingleResponse, Option<pb::Metrics>)>,
-}
-
-/// Send an error response to every remaining item in `batch` and drain it.
-fn fail_batch_items(batch: &mut Vec<QueueItem>, err: &BatchError) {
-    for queue_item in batch.drain(..) {
-        let (single, metrics) = match &err.single {
-            Some((s, m)) => (s.clone(), m.clone()),
-            None => (
-                pb::SingleResponse {
-                    data: Default::default(),
-                    headers: Default::default(),
-                    status: Some(pb::Status {
-                        code: err.code.clone(),
-                        message: err.message.clone(),
-                    }),
-                    ..Default::default()
-                },
-                None,
-            ),
-        };
-        let _ = queue_item.response_tx.send(pb::Response {
-            uid: queue_item.uid,
-            payload: Some(pb::response::Payload::Single(single)),
-            metrics,
-        });
-    }
-}
-
-/// Send a batch to a single worker. Returns Err on transport/worker failure.
-/// On success, all items are drained and responses sent to callers.
-/// On worker-level failure (timeout, transport error, 5xx/no-status Error,
-/// malformed response), the items are LEFT in the batch for the caller to
-/// retry; the returned [`BatchError`] carries what to report if retries are
-/// exhausted. Errors that retrying cannot fix are NOT retried: a Single Error
-/// with a 4xx status_code (request-level) is forwarded verbatim, and a Batch
-/// response with per-item errors delivers each item's own response — both
-/// drain the batch.
-/// P2-1 扩缩指标：worker 饱和度 = 最热 worker 的并发 in-flight batch 数
-/// （label 白名单不含 worker_id，故以聚合 gauge 呈现，§6.5 约束 10）。
-/// 在 inflight 计数每次增/减后调用。
-fn update_worker_saturation(model_name: &str, version: &str, inflight: &[Arc<AtomicUsize>]) {
-    let max = inflight
-        .iter()
-        .map(|c| c.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    prometheus::set_worker_saturation(model_name, version, max as f64);
-}
-
-/// Per-slot rolling-recycle budget (max_requests): requests served by this
-/// worker since its last recycle, plus the jittered crossing threshold
-/// (`compute_jittered_max_requests` per slot at registration, so workers
-/// recycle at staggered times instead of in one herd).
-struct WorkerBudget {
-    count: AtomicUsize,
-    threshold: usize, // 0 = disabled
-    /// One-shot guard for the "waiting for a recycle ticket" log: set on the
-    /// first ticket-exhausted claim refusal of a crossed episode, re-armed
-    /// when the claim finally lands (the budget resets).
-    waiting_logged: AtomicBool,
-}
-
-/// G4: per-version stream concurrency cap. Streaming bypasses the queue, so
-/// without this a flood of concurrent streams (each = a ZMQ route + mpsc +
-/// worker-side generator/thread) has no memory bound — the ensemble DAG
-/// semaphore (max_concurrent_streaming_dags) never covered plain streams.
-/// limit 0 = unlimited (default, backward compatible).
-pub(crate) struct StreamConcurrency {
-    limit: usize,
-    in_use: AtomicUsize,
-}
-
-impl StreamConcurrency {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            in_use: AtomicUsize::new(0),
-        }
-    }
-
-    /// Take one slot. The fetch_add is the single atomic decision point: at
-    /// most `limit` callers ever observe prev < limit, so concurrent
-    /// acquires cannot overshoot; losers roll back and get None.
-    fn try_acquire(self: &Arc<Self>) -> Option<StreamPermit> {
-        if self.limit > 0 {
-            let prev = self.in_use.fetch_add(1, Ordering::Relaxed);
-            if prev >= self.limit {
-                self.in_use.fetch_sub(1, Ordering::Relaxed);
-                return None;
-            }
-        }
-        Some(StreamPermit {
-            owner: self.clone(),
-        })
-    }
-}
-
-/// RAII stream-concurrency slot: dropping returns it. Held by
-/// [`crate::streaming::StreamInflightGuard`] so every stream-exit shape
-/// releases the slot with no call-site bookkeeping.
-pub struct StreamPermit {
-    owner: Arc<StreamConcurrency>,
-}
-
-impl Drop for StreamPermit {
-    fn drop(&mut self) {
-        self.owner.in_use.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// Build the per-slot budget table: one independently jittered threshold per
-/// worker slot.
-fn build_worker_budgets(
-    num_workers: usize,
-    max_requests: usize,
-    max_requests_jitter: usize,
-) -> Vec<WorkerBudget> {
-    (0..num_workers)
-        .map(|_| WorkerBudget {
-            count: AtomicUsize::new(0),
-            threshold: compute_jittered_max_requests(max_requests, max_requests_jitter),
-            waiting_logged: AtomicBool::new(false),
-        })
-        .collect()
-}
+mod worker_budgets;
+pub use worker_budgets::compute_jittered_max_requests;
+pub use worker_budgets::StreamPermit;
+use worker_budgets::{build_worker_budgets, StreamConcurrency, WorkerBudget};
 
 /// Dispatch-side context for the batch send path (`do_send_batch` /
 /// `send_batch_with_retry`): worker pool + routing identity. Grouped so the
@@ -1316,142 +1143,11 @@ async fn send_batch_with_retry(
     }
 }
 
-/// Record the final worker selection and attempt index on the item's request
-/// span. The transport creates the span with these fields `Empty`; the queue
-/// is the only place that knows them.
-fn record_dispatch_fields(item: &QueueItem, worker_idx: usize, attempt: u32) {
-    if let Some(span) = &item.request_span {
-        span.record("worker_id", worker_idx as i64);
-        span.record("attempt", attempt);
-    }
-}
+mod recycle;
+use recycle::{record_dispatch_fields, recycle_worker};
 
-/// Rolling recycle of one worker slot (max_requests budget crossed): the slot
-/// is already claimed for recycle by the caller; wait for its in-flight
-/// batches to finish (bounded — late batches are still served before the stop
-/// message, which is FIFO-ordered behind them on the reused PAIR socket),
-/// then ask the worker manager for a graceful respawn.
-async fn recycle_worker(
-    dispatch: Arc<BatchDispatch>,
-    slot_inflight: Arc<AtomicUsize>,
-    worker_idx: usize,
-) {
-    let wait = async {
-        while slot_inflight.load(Ordering::Relaxed) > 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    if tokio::time::timeout(dispatch.recycle_drain_timeout, wait)
-        .await
-        .is_err()
-    {
-        warn!(
-            model = %dispatch.model_name, version = %dispatch.version, worker_idx,
-            "Recycle drain timed out; stopping worker with batches in flight"
-        );
-    }
-    // G1: streams bypass the queue, so the batch inflight counter above never
-    // sees them — wait for the slot's streams separately (G2 already keeps
-    // NEW streams off the recycling slot, so this only drains the ones open
-    // at claim time).
-    let wait_streams = async {
-        while dispatch.outlier.stream_inflight(worker_idx) > 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    if tokio::time::timeout(dispatch.recycle_stream_drain_timeout, wait_streams)
-        .await
-        .is_err()
-    {
-        // Q2: negotiated close — before evicting, give the slot's streams a
-        // grace window to wrap up and end themselves (client sees a normal
-        // Done; the routes stay open so wrap-up output still forwards).
-        if dispatch.outlier.stream_inflight(worker_idx) > 0
-            && dispatch.recycle_stream_grace > Duration::ZERO
-        {
-            dispatch.zmq_clients[worker_idx]
-                .graceful_cancel_all("recycle", dispatch.recycle_stream_grace.as_millis() as u32);
-            let grace_wait = async {
-                while dispatch.outlier.stream_inflight(worker_idx) > 0 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            };
-            let _ = tokio::time::timeout(dispatch.recycle_stream_grace, grace_wait).await;
-        }
-        let evicted = dispatch.outlier.stream_inflight(worker_idx);
-        if evicted > 0 {
-            warn!(
-                model = %dispatch.model_name, version = %dispatch.version, worker_idx, evicted,
-                "Recycle stream drain timed out; evicting in-flight streams"
-            );
-            crate::metrics::prometheus::record_recycle_streams_evicted(
-                &dispatch.model_name,
-                &dispatch.version,
-                evicted as u64,
-            );
-            // Client-visible eviction: every in-flight stream on the slot gets a
-            // bounded terminal Error frame (worker-side generators die with the
-            // graceful stop that follows). Idempotent when the worker already
-            // died (routes are gone).
-            dispatch.zmq_clients[worker_idx]
-                .fail_all("worker recycling: evicting in-flight streams");
-        }
-    }
-    let Some(tx) = &dispatch.respawn_tx else {
-        return; // unreachable: the trigger checked the channel exists
-    };
-    let _ = tx
-        .send(RespawnSignal {
-            model_name: dispatch.model_name.clone(),
-            version: dispatch.version.clone(),
-            worker_id: worker_idx as u32,
-            reason: "rolling_recycle",
-            graceful: true,
-        })
-        .await;
-}
-
-/// Compute adaptive batch timeout based on current batch size, queue depth, and config.
-///
-/// Algorithm:
-/// - If batch is already full -> return zero (dispatch immediately)
-/// - If batch is >50% full -> aggressively reduce timeout
-/// - Scale timeout by queue pressure: more pending requests = shorter timeout
-/// - Never go below min_timeout
-pub fn compute_adaptive_timeout(
-    batch_len: usize,
-    queue_depth: usize,
-    max_batch_size: usize,
-    base_timeout: Duration,
-    min_timeout: Duration,
-    queue_threshold: usize,
-) -> Duration {
-    if batch_len >= max_batch_size {
-        return Duration::ZERO;
-    }
-
-    // Fill ratio: how full is the current batch?
-    let fill_ratio = batch_len as f32 / max_batch_size.max(1) as f32;
-
-    // Queue pressure: how many items are waiting behind us?
-    let queue_pressure = if queue_threshold > 0 {
-        (queue_depth as f32 / queue_threshold as f32).min(1.0)
-    } else {
-        0.0
-    };
-
-    // Combined pressure: use the max of fill ratio and queue pressure
-    let pressure = fill_ratio.max(queue_pressure);
-
-    // Scale timeout inversely with pressure:
-    // pressure 0.0 -> full timeout
-    // pressure 0.5 -> half timeout
-    // pressure 1.0 -> min timeout
-    let scale = 1.0 - pressure * 0.99; // never go fully to 0, keep at least 1% for fairness
-    let scaled = base_timeout.mul_f32(scale.max(0.0));
-
-    scaled.max(min_timeout)
-}
+mod batching;
+pub use batching::compute_adaptive_timeout;
 
 /// Background task that collects requests into batches and dispatches them.
 async fn batch_collector(
@@ -1617,6 +1313,7 @@ mod tests {
     use super::*;
     use crate::transport::zmq::WorkerZmqClient;
     use bytes::Bytes;
+    use std::sync::atomic::AtomicBool;
 
     mod extra;
 
