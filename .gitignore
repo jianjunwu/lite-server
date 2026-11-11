@@ -1,6 +1,12 @@
 # Rust
 target/
 
+# Snapshot / fuzz tooling
+*.snap.new
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
+
 # Python
 __pycache__/
 *.py[cod]

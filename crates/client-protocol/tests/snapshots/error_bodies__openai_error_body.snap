@@ -1,0 +1,12 @@
+---
+source: crates/client-protocol/tests/error_bodies.rs
+expression: pretty(openai_error_value(&canonical()))
+---
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "bad request",
+    "param": "messages",
+    "type": "invalid_request_error"
+  }
+}

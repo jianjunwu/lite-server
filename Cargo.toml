@@ -71,6 +71,15 @@ tokio = { version = "1.40", features = ["full", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 zmq = "0.10"
+insta = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [package]
 name = "lite-server"
@@ -80,6 +89,9 @@ license.workspace = true
 rust-version.workspace = true
 # Demo videos and the WebUI bundle are not part of the published crate.
 exclude = [".assets/", "ui/", "docs/"]
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "lite-server-core"

@@ -8,3 +8,6 @@ description = "Public facade for the worker wire contract"
 
 [dependencies]
 worker-protocol = { workspace = true }
+
+[lints]
+workspace = true

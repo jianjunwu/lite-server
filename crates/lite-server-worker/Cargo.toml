@@ -11,3 +11,6 @@ worker-protocol = { workspace = true }
 worker-sdk = { workspace = true }
 worker-backend = { workspace = true }
 worker-runtime = { workspace = true }
+
+[lints]
+workspace = true

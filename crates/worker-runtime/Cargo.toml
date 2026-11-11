@@ -33,3 +33,6 @@ prost-build = { workspace = true }
 [[bin]]
 name = "echo-worker"
 path = "src/bin/echo-worker.rs"
+
+[lints]
+workspace = true

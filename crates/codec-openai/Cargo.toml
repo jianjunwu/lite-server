@@ -16,3 +16,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 lite-server-testkit = { workspace = true }
+
+[lints]
+workspace = true

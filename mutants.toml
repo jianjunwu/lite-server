@@ -1,0 +1,31 @@
+# cargo-mutants configuration.
+#
+# Mutation testing is a signal, not a per-commit gate: run it in-diff on PRs
+# and as a full nightly job. Generated code, fixtures, and the tooling scripts
+# are excluded; the protocol and worker crates are the primary targets.
+
+examine_globs = [
+    "src/**/*.rs",
+    "crates/client-protocol/src/**/*.rs",
+    "crates/codec-native/src/**/*.rs",
+    "crates/codec-kserve/src/**/*.rs",
+    "crates/codec-openai/src/**/*.rs",
+    "crates/worker-protocol/src/**/*.rs",
+    "crates/worker-sdk/src/**/*.rs",
+    "crates/worker-backend/src/**/*.rs",
+    "crates/worker-runtime/src/**/*.rs",
+]
+
+exclude_globs = [
+    "src/proto/**/*.rs",
+    "**/tests.rs",
+    "tests/**/*.rs",
+    "benches/**/*.rs",
+    "spikes/**/*.rs",
+    "fuzz/**/*.rs",
+    "**/snapshots/**",
+]
+
+# Integration tests boot processes and share ports; the unit suite is a faster
+# and more deterministic mutation oracle.
+test_args = ["--lib", "--test-threads=1"]
