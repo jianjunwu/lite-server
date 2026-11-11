@@ -75,6 +75,9 @@ class ModuleRule:
     sources: frozenset[str]
     crates: frozenset[str] = frozenset()
     forbidden_modules: frozenset[str] = frozenset()
+    # Path-precise intra-crate bans, e.g. `transport::zmq` while the
+    # `transport::WorkerTransport` port stays available.
+    forbidden_path_prefixes: frozenset[str] = frozenset()
     forbidden_crates: frozenset[str] = frozenset()
 
 
@@ -133,13 +136,13 @@ MODULE_RULES = (
         crates=ENGINE_CRATES,
         forbidden_modules=frozenset({"server"}),
     ),
-    # Documented 0.10 exception: the queue owns the concrete ZMQ client until
-    # the WorkerTransport port lands. The allowlist carries the exact path.
+    # The queue consumes the `transport::WorkerTransport` port; the concrete
+    # ZMQ client stays an adapter detail.
     ModuleRule(
         "queue-no-concrete-transport",
         frozenset({"inference_queue"}),
         crates=ENGINE_CRATES,
-        forbidden_modules=frozenset({"transport"}),
+        forbidden_path_prefixes=frozenset({"transport::zmq"}),
     ),
 )
 
@@ -609,7 +612,12 @@ def evaluate(
             if rule.crates and edge.crate not in rule.crates:
                 continue
             if edge.kind == "intra":
-                if target_top in rule.forbidden_modules:
+                banned_path = any(
+                    edge.target_path == prefix
+                    or edge.target_path.startswith(f"{prefix}::")
+                    for prefix in rule.forbidden_path_prefixes
+                )
+                if target_top in rule.forbidden_modules or banned_path:
                     module_names.append(rule.name)
             elif target_top in rule.forbidden_crates:
                 module_names.append(rule.name)

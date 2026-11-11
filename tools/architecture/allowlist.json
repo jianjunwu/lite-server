@@ -1,12 +1,4 @@
 {
   "version": 1,
-  "edges": [
-    {
-      "from": "inference_queue",
-      "to": "transport::zmq::WorkerZmqClient",
-      "reason": "The queue owns the concrete ZMQ client until the WorkerTransport port lands; H14 replaces it.",
-      "owner": "H14",
-      "expires": "0.10.0"
-    }
-  ]
+  "edges": []
 }

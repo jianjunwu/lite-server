@@ -1040,7 +1040,7 @@ impl WorkerManager {
             version,
             &model_config,
             worker_infos,
-            zmq_clients_for_model,
+            crate::transport::into_transports(zmq_clients_for_model),
             outlier.clone(),
             Some(self.respawn_tx.clone()),
         );

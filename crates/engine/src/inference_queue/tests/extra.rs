@@ -286,3 +286,89 @@ fn dispatch_records_worker_and_attempt_on_the_request_span() {
     assert_eq!(fields.get("worker_id"), Some(&"2"));
     assert_eq!(fields.get("attempt"), Some(&"3"));
 }
+
+/// In-memory transport used to prove the queue depends only on the
+/// `WorkerTransport` port, not on the ZMQ adapter.
+#[derive(Default)]
+struct FakeTransport {
+    seen: Mutex<Vec<pb::Request>>,
+}
+
+#[async_trait::async_trait]
+impl WorkerTransport for FakeTransport {
+    async fn send(&self, request: pb::Request) -> Result<pb::Response, AppError> {
+        self.seen.lock().unwrap().push(request.clone());
+        Ok(pb::Response {
+            uid: request.uid,
+            payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                data: Bytes::from_static(b"ok"),
+                status: Some(pb::Status {
+                    code: "Ok".to_string(),
+                    ..Default::default()
+                }),
+                status_code: 200,
+                ..Default::default()
+            })),
+            metrics: None,
+        })
+    }
+
+    async fn send_with_timeout(
+        &self,
+        request: pb::Request,
+        _timeout: Duration,
+    ) -> Result<pb::Response, AppError> {
+        self.send(request).await
+    }
+
+    async fn send_stream(
+        &self,
+        _request: pb::Request,
+        _stream_id: String,
+    ) -> Result<mpsc::Receiver<pb::StreamResponse>, AppError> {
+        unreachable!("the queue only opens streams through the streaming port")
+    }
+
+    fn fail_all(&self, _reason: &str) {}
+
+    fn graceful_cancel_all(&self, _reason: &str, _grace_ms: u32) {}
+}
+
+#[tokio::test]
+async fn queue_dispatches_through_the_worker_transport_port() {
+    let queue = InferenceQueue::new();
+    let config = ModelConfig {
+        max_queue_size: 10,
+        max_batch_size: 1,
+        batch_timeout: 0.0,
+        adaptive_batching: false,
+        min_batch_timeout: 0.0,
+        adaptive_queue_threshold: 0,
+        health_check_interval: 0.0,
+        ..Default::default()
+    };
+    let transport = Arc::new(FakeTransport::default());
+    queue.register_model(
+        "port",
+        "1",
+        &config,
+        vec![],
+        vec![transport.clone()],
+        Arc::new(OutlierState::new(1)),
+        None,
+    );
+
+    let (item, rx) = hint_item_rx("port-uid", meta_with_headers(&[]));
+    queue.try_submit("port", "1", item).unwrap();
+
+    let response = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("queued request must be dispatched")
+        .expect("response channel must stay open");
+    assert_eq!(response.uid, "port-uid");
+    assert_eq!(
+        transport.seen.lock().unwrap().len(),
+        1,
+        "the fake transport must receive exactly one dispatch"
+    );
+}

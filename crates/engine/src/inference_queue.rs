@@ -1,16 +1,14 @@
 use crate::config::ModelConfig;
 use crate::error::AppError;
-use crate::metrics::prometheus;
-use crate::registry::types::WorkerInfo;
 use crate::sequence::SequenceRegistry;
-use crate::transport::zmq::WorkerZmqClient;
+use crate::transport::WorkerTransport;
+use crate::{metrics::prometheus, registry::types::WorkerInfo};
 use bytes::Bytes;
 use dashmap::DashMap;
 use liteserver_proto::liteserver as pb;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
@@ -1018,7 +1016,7 @@ impl InferenceQueue {
         version: &str,
         config: &ModelConfig,
         workers: Vec<WorkerInfo>,
-        zmq_clients: Vec<Arc<WorkerZmqClient>>,
+        zmq_clients: Vec<Arc<dyn WorkerTransport>>,
         outlier: Arc<OutlierState>,
         respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
     ) {
@@ -1806,7 +1804,7 @@ fn build_worker_budgets(
 /// collector's per-dispatch spawns share one `Arc` clone instead of cloning
 /// seven fields (the `Vec<Arc<_>>` client list included) for every batch.
 struct BatchDispatch {
-    zmq_clients: Vec<Arc<WorkerZmqClient>>,
+    zmq_clients: Vec<Arc<dyn WorkerTransport>>,
     outlier: Arc<OutlierState>,
     model_name: String,
     version: String,
@@ -2622,7 +2620,7 @@ fn health_probe_request(uid: String) -> pb::Request {
 async fn health_checker(
     interval: Duration,
     probe_timeout: Duration,
-    zmq_clients: Vec<Arc<WorkerZmqClient>>,
+    zmq_clients: Vec<Arc<dyn WorkerTransport>>,
     outlier: Arc<OutlierState>,
     model_name: String,
     version: String,
@@ -2759,6 +2757,7 @@ async fn escalate_to_kill(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::zmq::WorkerZmqClient;
     use bytes::Bytes;
 
     mod extra;
@@ -3029,7 +3028,7 @@ mod tests {
             ..Default::default()
         };
         let outlier = Arc::new(OutlierState::new(2));
-        let mut clients = Vec::new();
+        let mut clients: Vec<Arc<dyn WorkerTransport>> = Vec::new();
         for (i, tag) in [b"w0".as_slice(), b"w1".as_slice()].iter().enumerate() {
             let endpoint = drain_test_endpoint(&format!("{name}-{i}"));
             spawn_tagged_worker(endpoint.clone(), tag.to_vec());
@@ -4734,9 +4733,9 @@ mod tests {
         let outlier = Arc::new(OutlierState::new(thresholds.len()));
         let clients = (0..thresholds.len())
             .map(|i| {
-                Arc::new(WorkerZmqClient::new(drain_test_endpoint(&format!(
-                    "budget-{tag}-{i}"
-                ))))
+                crate::transport::into_transport(Arc::new(WorkerZmqClient::new(
+                    drain_test_endpoint(&format!("budget-{tag}-{i}")),
+                )))
             })
             .collect();
         let dispatch = Arc::new(BatchDispatch {
@@ -5078,7 +5077,7 @@ mod tests {
         let outlier = Arc::new(OutlierState::new(1));
         let endpoint = drain_test_endpoint(name);
         spawn_tagged_worker(endpoint.clone(), b"w".to_vec());
-        let clients = vec![Arc::new(WorkerZmqClient::new(endpoint))];
+        let clients: Vec<Arc<dyn WorkerTransport>> = vec![Arc::new(WorkerZmqClient::new(endpoint))];
         let (tx, rx) = mpsc::channel::<RespawnSignal>(8);
         queue.register_model(
             "m",
@@ -5116,7 +5115,7 @@ mod tests {
         let outlier = Arc::new(OutlierState::new(1));
         let endpoint = drain_test_endpoint(name);
         spawn_tagged_worker(endpoint.clone(), b"w".to_vec());
-        let clients = vec![Arc::new(WorkerZmqClient::new(endpoint))];
+        let clients: Vec<Arc<dyn WorkerTransport>> = vec![Arc::new(WorkerZmqClient::new(endpoint))];
         let (tx, rx) = mpsc::channel::<RespawnSignal>(8);
         queue.register_model(
             "m",
@@ -6345,7 +6344,7 @@ mod tests {
             ..Default::default()
         };
         let outlier = Arc::new(OutlierState::new(2));
-        let mut clients = Vec::new();
+        let mut clients: Vec<Arc<dyn WorkerTransport>> = Vec::new();
         for (i, tag) in [b"w0".as_slice(), b"w1".as_slice()].iter().enumerate() {
             let endpoint = drain_test_endpoint(&format!("warmup-mute-{i}"));
             spawn_tagged_worker(endpoint.clone(), tag.to_vec());
@@ -6428,7 +6427,7 @@ mod tests {
         };
         let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
         let outlier = Arc::new(OutlierState::new(2));
-        let mut clients = Vec::new();
+        let mut clients: Vec<Arc<dyn WorkerTransport>> = Vec::new();
         for (i, tag) in [b"w0".as_slice(), b"w1".as_slice()].iter().enumerate() {
             let endpoint = drain_test_endpoint(&format!("warmup-maxreq-{i}"));
             spawn_tagged_worker(endpoint.clone(), tag.to_vec());
@@ -6601,7 +6600,7 @@ mod tests {
             ..Default::default()
         };
         let outlier = Arc::new(OutlierState::new(2));
-        let mut clients = Vec::new();
+        let mut clients: Vec<Arc<dyn WorkerTransport>> = Vec::new();
         for (i, tag) in [b"w0".as_slice(), b"w1".as_slice()].iter().enumerate() {
             let endpoint = drain_test_endpoint(&format!("warmup-nomix-{i}"));
             spawn_tagged_worker(endpoint.clone(), tag.to_vec());

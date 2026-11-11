@@ -305,6 +305,15 @@ class CrateScanTests(unittest.TestCase):
             errors,
         )
 
+    def test_queue_may_use_the_transport_port(self):
+        self.write_crate(
+            "engine",
+            {"inference_queue.rs": "use crate::transport::WorkerTransport;\n"},
+        )
+        errors, _, violations, _ = arch.check(self.root, self.allowlist)
+        self.assertEqual(violations, 0)
+        self.assertEqual(errors, [])
+
     def test_module_rule_allowlist_is_path_precise(self):
         self.write_crate(
             "engine",

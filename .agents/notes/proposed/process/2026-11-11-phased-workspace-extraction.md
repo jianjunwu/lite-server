@@ -183,9 +183,9 @@ for the physical layout; application code depends downward on
   The gate now scans the core `src/` tree and every `crates/*/src` root.
   Module rules are scoped to the crates that own the module, crate rules
   enforce the extracted-crate boundaries, and the checked-in module graph
-  qualifies crate modules and records workspace edges. The only baseline
-  exception is `inference_queue -> transport::zmq::WorkerZmqClient`, owned by
-  H14 and expiring with 0.10.0.
+  qualifies crate modules and records workspace edges. The queue consumes the
+  `transport::WorkerTransport` port, so the gate has no baseline exceptions;
+  the concrete ZMQ client is erased at the queue boundary.
 - **H16**: file-size ratchet, described below.
 
 The H13a-d/H15/H16 slice IDs are recorded in the
@@ -226,7 +226,8 @@ Add a baseline gate alongside the module-graph gate:
 ### Out of scope
 
 - `WorkerManager`, `InferenceQueue`, and the ZMQ actor decomposition (H14).
-- `connector-external` and `WorkerTransport` (0.10).
+- `connector-external` (0.10). The `WorkerTransport` port now exists; the
+  external connector is its second adapter.
 - Micro-crates for 100-700-line leaf modules (`tls`, `deadline`, `sequence`,
   `client_ip`, `validation`, `rate_limit` stay modules inside their owner).
 - Cargo features per codec or backend; the composition root wires concrete

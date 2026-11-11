@@ -712,6 +712,37 @@ impl WorkerZmqClient {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::transport::WorkerTransport for WorkerZmqClient {
+    async fn send(&self, request: pb::Request) -> Result<pb::Response, AppError> {
+        WorkerZmqClient::send(self, request).await
+    }
+
+    async fn send_with_timeout(
+        &self,
+        request: pb::Request,
+        timeout: Duration,
+    ) -> Result<pb::Response, AppError> {
+        WorkerZmqClient::send_with_timeout(self, request, timeout).await
+    }
+
+    async fn send_stream(
+        &self,
+        request: pb::Request,
+        stream_id: String,
+    ) -> Result<mpsc::Receiver<pb::StreamResponse>, AppError> {
+        WorkerZmqClient::send_stream(self, request, stream_id).await
+    }
+
+    fn fail_all(&self, reason: &str) {
+        WorkerZmqClient::fail_all(self, reason);
+    }
+
+    fn graceful_cancel_all(&self, reason: &str, grace_ms: u32) {
+        WorkerZmqClient::graceful_cancel_all(self, reason, grace_ms);
+    }
+}
+
 impl Drop for WorkerZmqClient {
     fn drop(&mut self) {
         // Close the command channel BEFORE waking the actor. The actor

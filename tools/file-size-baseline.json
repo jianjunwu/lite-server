@@ -17,7 +17,7 @@
     },
     "crates/engine/src/inference_queue.rs": {
       "expires": "0.10.0",
-      "lines": 5304,
+      "lines": 5303,
       "owner": "H14"
     },
     "crates/engine/src/metrics/prometheus.rs": {
