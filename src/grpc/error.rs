@@ -52,45 +52,18 @@ pub(crate) fn app_error_to_grpc_status(e: &AppError) -> Status {
     if let AppError::Conflict(_) = e {
         return Status::new(tonic::Code::FailedPrecondition, e.client_message());
     }
-    let http_status: u16 = match e {
-        AppError::ModelNotFound(_) | AppError::VersionNotFound(_, _) | AppError::RouteNotFound => {
-            404
-        }
-        AppError::ModelNotReady(_) | AppError::QueueFull(_) => 503,
-        AppError::VersionAlreadyLoaded(_, _) => 409,
-        AppError::InferenceTimeout(_) | AppError::IdleTimeout(_) => 504,
-        AppError::BadGateway(_) => 502,
-        AppError::Validation(_)
-        | AppError::Config(_)
-        | AppError::Serialization(_)
-        | AppError::InvalidRequestBody(_)
-        | AppError::InvalidQueryParam(_) => 400,
-        AppError::FrameTooLarge | AppError::PayloadTooLarge { .. } => 413,
-        AppError::RateLimitExceeded { .. } => 429,
-        AppError::StreamingCapacityExceeded(_) => 429,
-        AppError::Unauthorized(_) => 401,
-        AppError::MethodNotAllowed => 405,
-        AppError::NotImplemented(_) => 501,
-        _ => 500,
-    };
     // client_message, not pub_error_message: the passthrough variants
     // (InvalidRequestBody / InvalidQueryParam / Conflict / PayloadTooLarge /
     // UnsupportedMediaType / Unauthorized) carry client-safe detail — the
     // same message contract as the HTTP JSON `error` field.
-    let status = Status::new(http_status_to_grpc_code(http_status), e.client_message());
-    // §4.0.9 收口:瞬态错误 → retry-after(对齐 HTTP 侧 Retry-After: 1 的同一
-    // 集合,src/error.rs AppError::canonical:QueueFull / BadGateway /
-    // WorkerRecycling / StreamingCapacityExceeded,以及直连路径的
-    // with_retry_after)。这几个变体在 HTTP 与 gRPC 上是同一个瞬态事件,客户端的
-    // 退避决策不能因协议而异。
-    if matches!(
-        e,
-        AppError::QueueFull(_)
-            | AppError::BadGateway(_)
-            | AppError::WorkerRecycling(_)
-            | AppError::StreamingCapacityExceeded(_)
-    ) {
-        with_retry_after(status, 1)
+    let status = Status::new(
+        http_status_to_grpc_code(e.http_status().as_u16()),
+        e.client_message(),
+    );
+    // The HTTP and gRPC faces are the same transient event; a client's
+    // backoff decision must not depend on the protocol.
+    if let Some(secs) = e.retry_after_secs() {
+        with_retry_after(status, secs.min(u32::MAX as u64) as u32)
     } else {
         status
     }

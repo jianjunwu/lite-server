@@ -168,58 +168,257 @@ impl std::fmt::Display for ModelErrorData {
     }
 }
 
+/// One protocol-neutral error row. Keeping status, machine code, client-facing
+/// error type/message, and retryability together means adding a variant touches
+/// this table plus its constructor — not four parallel match blocks.
+struct ErrorMapping<'a> {
+    status: StatusCode,
+    code: &'a str,
+    error_type: &'a str,
+    message: &'static str,
+    retry_after: Option<u64>,
+}
+
 impl AppError {
-    /// Return a sanitized, public-facing error message.
-    /// Never includes file paths, stack traces, or other internal details.
-    pub fn pub_error_message(&self) -> &'static str {
+    fn mapping(&self) -> ErrorMapping<'_> {
         match self {
-            AppError::ModelNotFound(_) => "model not found",
-            AppError::ModelNotReady(_) => "model not ready",
-            AppError::VersionNotFound(_, _) => "model version not found",
-            AppError::VersionAlreadyLoaded(_, _) => "model version already loaded",
-            AppError::InferenceTimeout(_) => "inference timeout",
-            AppError::IdleTimeout(_) => "idle timeout",
-            AppError::QueueFull(_) => "queue full",
-            AppError::WorkerCrashed(_) => "service temporarily unavailable",
-            AppError::BadGateway(_) => "bad gateway",
-            AppError::Validation(_) => "validation error",
-            AppError::Conflict(_) => "conflict with current state",
-            AppError::Config(_) => "invalid configuration",
-            AppError::NotImplemented(_) => "capability not implemented",
-            AppError::Transport(_) => "transport error",
-            AppError::Python(_) => "internal server error",
-            AppError::Io(_) => "internal server error",
-            AppError::Serialization(_) => "serialization error",
-            AppError::FrameTooLarge => "message too large",
-            AppError::Internal(_) => "internal server error",
-            AppError::RouteNotFound => "route not found",
-            AppError::MethodNotAllowed => "method not allowed",
-            AppError::InvalidRequestBody(_) => "invalid request body",
-            AppError::InvalidQueryParam(_) => "invalid query parameter",
-            AppError::PayloadTooLarge { .. } => "payload too large",
-            AppError::RangeNotSatisfiable { .. } => "range not satisfiable",
-            AppError::UnsupportedMediaType(_) => "unsupported media type",
-            AppError::RateLimitExceeded { .. } => "rate limit exceeded",
-            AppError::WorkerRecycling(_) => "worker recycling",
-            AppError::StreamingCapacityExceeded(_) => "streaming capacity exceeded",
-            AppError::Unauthorized(_) => "unauthorized",
-            // ModelError is handled specially in IntoResponse
-            // and never reaches this point, but provide a fallback.
-            AppError::ModelError(_) => "model error",
+            AppError::ModelError(d) => ErrorMapping {
+                status: model_error_http_status(d.status_code),
+                code: d.code.as_deref().unwrap_or(d.error_type.as_str()),
+                error_type: d.error_type.as_str(),
+                message: "model error",
+                retry_after: None,
+            },
+            AppError::ModelNotFound(_) => ErrorMapping {
+                status: StatusCode::NOT_FOUND,
+                code: "model_not_found",
+                error_type: "not_found_error",
+                message: "model not found",
+                retry_after: None,
+            },
+            AppError::ModelNotReady(_) => ErrorMapping {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "model_not_ready",
+                error_type: "model_not_ready",
+                message: "model not ready",
+                retry_after: Some(1),
+            },
+            AppError::VersionNotFound(_, _) => ErrorMapping {
+                status: StatusCode::NOT_FOUND,
+                code: "version_not_found",
+                error_type: "not_found_error",
+                message: "model version not found",
+                retry_after: None,
+            },
+            AppError::VersionAlreadyLoaded(_, _) => ErrorMapping {
+                status: StatusCode::CONFLICT,
+                code: "version_already_loaded",
+                error_type: "conflict_error",
+                message: "model version already loaded",
+                retry_after: None,
+            },
+            AppError::InferenceTimeout(_) => ErrorMapping {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                code: "timeout",
+                error_type: "server_error",
+                message: "inference timeout",
+                retry_after: None,
+            },
+            AppError::IdleTimeout(_) => ErrorMapping {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                code: "idle_timeout",
+                error_type: "server_error",
+                message: "idle timeout",
+                retry_after: None,
+            },
+            AppError::QueueFull(_) => ErrorMapping {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "queue_full",
+                error_type: "queue_full",
+                message: "queue full",
+                retry_after: Some(1),
+            },
+            AppError::WorkerCrashed(_) => ErrorMapping {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "internal_error",
+                error_type: "server_error",
+                message: "service temporarily unavailable",
+                retry_after: None,
+            },
+            AppError::BadGateway(_) => ErrorMapping {
+                status: StatusCode::BAD_GATEWAY,
+                code: "bad_gateway",
+                error_type: "server_error",
+                message: "bad gateway",
+                retry_after: Some(1),
+            },
+            AppError::Validation(_) => ErrorMapping {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_parameter_value",
+                error_type: "invalid_request_error",
+                message: "validation error",
+                retry_after: None,
+            },
+            AppError::Conflict(_) => ErrorMapping {
+                status: StatusCode::CONFLICT,
+                code: "conflict",
+                error_type: "conflict_error",
+                message: "conflict with current state",
+                retry_after: None,
+            },
+            AppError::Config(_) => ErrorMapping {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_configuration",
+                error_type: "invalid_request_error",
+                message: "invalid configuration",
+                retry_after: None,
+            },
+            AppError::NotImplemented(_) => ErrorMapping {
+                status: StatusCode::NOT_IMPLEMENTED,
+                code: "not_implemented",
+                error_type: "not_implemented",
+                message: "capability not implemented",
+                retry_after: None,
+            },
+            AppError::Transport(_) => ErrorMapping {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "internal_error",
+                error_type: "server_error",
+                message: "transport error",
+                retry_after: None,
+            },
+            AppError::Python(_) => ErrorMapping {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "internal_error",
+                error_type: "server_error",
+                message: "internal server error",
+                retry_after: None,
+            },
+            AppError::Io(_) => ErrorMapping {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "internal_error",
+                error_type: "server_error",
+                message: "internal server error",
+                retry_after: None,
+            },
+            AppError::Serialization(_) => ErrorMapping {
+                status: StatusCode::BAD_REQUEST,
+                code: "parse_error",
+                error_type: "invalid_request_error",
+                message: "serialization error",
+                retry_after: None,
+            },
+            AppError::FrameTooLarge => ErrorMapping {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                code: "content_size_limit_exceeded",
+                error_type: "invalid_request_error",
+                message: "message too large",
+                retry_after: None,
+            },
+            AppError::Internal(_) => ErrorMapping {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "internal_error",
+                error_type: "server_error",
+                message: "internal server error",
+                retry_after: None,
+            },
+            AppError::RouteNotFound => ErrorMapping {
+                status: StatusCode::NOT_FOUND,
+                code: "route_not_found",
+                error_type: "not_found_error",
+                message: "route not found",
+                retry_after: None,
+            },
+            AppError::MethodNotAllowed => ErrorMapping {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                code: "method_not_allowed",
+                error_type: "method_not_allowed",
+                message: "method not allowed",
+                retry_after: None,
+            },
+            AppError::InvalidRequestBody(_) => ErrorMapping {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_request_body",
+                error_type: "invalid_request_error",
+                message: "invalid request body",
+                retry_after: None,
+            },
+            AppError::InvalidQueryParam(_) => ErrorMapping {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_query_param",
+                error_type: "invalid_request_error",
+                message: "invalid query parameter",
+                retry_after: None,
+            },
+            AppError::PayloadTooLarge { .. } => ErrorMapping {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                code: "payload_too_large",
+                error_type: "invalid_request_error",
+                message: "payload too large",
+                retry_after: None,
+            },
+            AppError::RangeNotSatisfiable { .. } => ErrorMapping {
+                status: StatusCode::RANGE_NOT_SATISFIABLE,
+                code: "range_not_satisfiable",
+                error_type: "invalid_request_error",
+                message: "range not satisfiable",
+                retry_after: None,
+            },
+            AppError::UnsupportedMediaType(_) => ErrorMapping {
+                status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                code: "unsupported_media_type",
+                error_type: "invalid_request_error",
+                message: "unsupported media type",
+                retry_after: None,
+            },
+            AppError::RateLimitExceeded { retry_after_secs } => ErrorMapping {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "rate_limit_exceeded",
+                error_type: "rate_limit_exceeded",
+                message: "rate limit exceeded",
+                retry_after: Some(*retry_after_secs),
+            },
+            AppError::WorkerRecycling(_) => ErrorMapping {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "worker_recycling",
+                error_type: "worker_recycling",
+                message: "worker recycling",
+                retry_after: Some(1),
+            },
+            AppError::StreamingCapacityExceeded(_) => ErrorMapping {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "streaming_capacity_exceeded",
+                error_type: "streaming_capacity_exceeded",
+                message: "streaming capacity exceeded",
+                retry_after: Some(1),
+            },
+            AppError::Unauthorized(_) => ErrorMapping {
+                status: StatusCode::UNAUTHORIZED,
+                code: "unauthorized",
+                error_type: "authentication_error",
+                message: "unauthorized",
+                retry_after: None,
+            },
         }
     }
 
+    /// Return a sanitized, public-facing error message.
+    /// Never includes file paths, stack traces, or other internal details.
+    pub fn pub_error_message(&self) -> &'static str {
+        self.mapping().message
+    }
+
     /// Return the message shown to the client. For most variants this is the
-    /// sanitized static message; InvalidRequestBody passes the parse detail
-    /// through because it describes the client's own request body. Also the
-    /// gRPC Status message source (grpc/error.rs) — same client contract.
+    /// sanitized static message; a few pass a client-facing detail through
+    /// because it describes the client's own request or server-generated
+    /// control-plane guidance. Also the gRPC Status message source
+    /// (grpc/error.rs) — same client contract.
     pub(crate) fn client_message(&self) -> String {
         match self {
             AppError::InvalidRequestBody(detail) => detail.clone(),
             AppError::InvalidQueryParam(detail) => detail.clone(),
-            // The detail is server-generated control-plane guidance (names
-            // the active version + the force override) — safe to pass
-            // through, same as InvalidRequestBody.
+            // Server-generated control-plane guidance (the active version and
+            // the force override) — safe to pass through.
             AppError::Conflict(detail) => detail.clone(),
             AppError::PayloadTooLarge {
                 max_size,
@@ -251,43 +450,10 @@ impl AppError {
         }
     }
 
-    /// Return a machine-readable error code for programmatic handling.
-    /// Follows OpenAI convention: snake_case string unique per error condition.
+    /// Return the machine-readable error code for programmatic handling.
+    /// Follows the OpenAI convention: a snake_case string unique per condition.
     pub fn error_code(&self) -> &str {
-        match self {
-            AppError::ModelNotFound(_) => "model_not_found",
-            AppError::ModelNotReady(_) => "model_not_ready",
-            AppError::VersionNotFound(_, _) => "version_not_found",
-            AppError::VersionAlreadyLoaded(_, _) => "version_already_loaded",
-            AppError::InferenceTimeout(_) => "timeout",
-            AppError::IdleTimeout(_) => "idle_timeout",
-            AppError::QueueFull(_) => "queue_full",
-            AppError::WorkerCrashed(_) => "internal_error",
-            AppError::BadGateway(_) => "bad_gateway",
-            AppError::Validation(_) => "invalid_parameter_value",
-            AppError::Conflict(_) => "conflict",
-            AppError::Config(_) => "invalid_configuration",
-            AppError::NotImplemented(_) => "not_implemented",
-            AppError::Serialization(_) => "parse_error",
-            AppError::FrameTooLarge => "content_size_limit_exceeded",
-            AppError::Transport(_) => "internal_error",
-            AppError::Python(_) => "internal_error",
-            AppError::Io(_) => "internal_error",
-            AppError::Internal(_) => "internal_error",
-            AppError::RouteNotFound => "route_not_found",
-            AppError::MethodNotAllowed => "method_not_allowed",
-            AppError::InvalidRequestBody(_) => "invalid_request_body",
-            AppError::InvalidQueryParam(_) => "invalid_query_param",
-            AppError::PayloadTooLarge { .. } => "payload_too_large",
-            AppError::RangeNotSatisfiable { .. } => "range_not_satisfiable",
-            AppError::UnsupportedMediaType(_) => "unsupported_media_type",
-            AppError::RateLimitExceeded { .. } => "rate_limit_exceeded",
-            AppError::WorkerRecycling(_) => "worker_recycling",
-            AppError::StreamingCapacityExceeded(_) => "streaming_capacity_exceeded",
-            AppError::Unauthorized(_) => "unauthorized",
-            // ModelError code comes from the Python worker; fallback to its error_type
-            AppError::ModelError(d) => d.code.as_deref().unwrap_or(d.error_type.as_str()),
-        }
+        self.mapping().code
     }
 
     /// Return the parameter name that caused the error, if applicable.
@@ -298,48 +464,15 @@ impl AppError {
         }
     }
 
-    /// S1(b)/D7:HTTP status 映射——`IntoResponse` 的 status 单源(流式早期
-    /// 拒绝的 family 判定与响应状态保持一致,两处不会漂移)。
+    /// HTTP status for this error. `IntoResponse` and the streaming early
+    /// rejection family both read this single source.
     pub fn http_status(&self) -> StatusCode {
-        if let AppError::ModelError(d) = self {
-            return model_error_http_status(d.status_code);
-        }
-        if matches!(self, AppError::PayloadTooLarge { .. }) {
-            return StatusCode::PAYLOAD_TOO_LARGE;
-        }
-        match self {
-            AppError::ModelNotFound(_) => StatusCode::NOT_FOUND,
-            AppError::ModelNotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
-            AppError::VersionNotFound(_, _) => StatusCode::NOT_FOUND,
-            AppError::VersionAlreadyLoaded(_, _) => StatusCode::CONFLICT,
-            AppError::InferenceTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
-            AppError::IdleTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
-            AppError::QueueFull(_) => StatusCode::SERVICE_UNAVAILABLE,
-            AppError::WorkerCrashed(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::BadGateway(_) => StatusCode::BAD_GATEWAY,
-            AppError::Validation(_) => StatusCode::BAD_REQUEST,
-            AppError::Conflict(_) => StatusCode::CONFLICT,
-            AppError::Config(_) => StatusCode::BAD_REQUEST,
-            AppError::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
-            AppError::Transport(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::Python(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::Serialization(_) => StatusCode::BAD_REQUEST,
-            AppError::FrameTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::RouteNotFound => StatusCode::NOT_FOUND,
-            AppError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            AppError::InvalidRequestBody(_) => StatusCode::BAD_REQUEST,
-            AppError::InvalidQueryParam(_) => StatusCode::BAD_REQUEST,
-            AppError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            AppError::RangeNotSatisfiable { .. } => StatusCode::RANGE_NOT_SATISFIABLE,
-            AppError::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            AppError::RateLimitExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
-            AppError::WorkerRecycling(_) => StatusCode::SERVICE_UNAVAILABLE,
-            AppError::StreamingCapacityExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
-            AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            AppError::ModelError(_) => unreachable!(), // 上面早返
-        }
+        self.mapping().status
+    }
+
+    /// Retry hint shared by the HTTP Retry-After header and gRPC metadata.
+    pub(crate) fn retry_after_secs(&self) -> Option<u64> {
+        self.mapping().retry_after
     }
 }
 
@@ -412,69 +545,17 @@ impl AppError {
                 log_detail: self.to_string(),
             };
         }
-        let status = ErrorStatus::from_u16(self.http_status().as_u16());
-        let error_type = match &self {
-            AppError::ModelNotFound(_) => "not_found_error",
-            AppError::ModelNotReady(_) => "model_not_ready",
-            AppError::VersionNotFound(_, _) => "not_found_error",
-            AppError::VersionAlreadyLoaded(_, _) => "conflict_error",
-            AppError::Conflict(_) => "conflict_error",
-            AppError::InferenceTimeout(_) => "server_error",
-            AppError::IdleTimeout(_) => "server_error",
-            AppError::QueueFull(_) => "queue_full",
-            AppError::StreamingCapacityExceeded(_) => "streaming_capacity_exceeded",
-            AppError::WorkerCrashed(_) => "server_error",
-            AppError::BadGateway(_) => "server_error",
-            AppError::Validation(_) => "invalid_request_error",
-            AppError::Config(_) => "invalid_request_error",
-            AppError::NotImplemented(_) => "not_implemented",
-            AppError::Transport(_) => "server_error",
-            AppError::Python(_) => "server_error",
-            AppError::Io(_) => "server_error",
-            AppError::Serialization(_) => "invalid_request_error",
-            AppError::FrameTooLarge => "invalid_request_error",
-            AppError::Internal(_) => "server_error",
-            AppError::RouteNotFound => "not_found_error",
-            AppError::MethodNotAllowed => "method_not_allowed",
-            AppError::InvalidRequestBody(_) => "invalid_request_error",
-            AppError::InvalidQueryParam(_) => "invalid_request_error",
-            AppError::PayloadTooLarge { .. } => "invalid_request_error",
-            AppError::RangeNotSatisfiable { .. } => "invalid_request_error",
-            AppError::UnsupportedMediaType(_) => "invalid_request_error",
-            AppError::RateLimitExceeded { .. } => "rate_limit_exceeded",
-            AppError::WorkerRecycling(_) => "worker_recycling",
-            AppError::Unauthorized(_) => "authentication_error",
-            // 上面早返,应不可达。
-            AppError::ModelError(_) => unreachable!(),
-        };
-        // Retry-After: transient capacity/availability rejections carry one
-        // second (matching the gRPC Unavailable + retry-after metadata); rate
-        // limiting carries its configured window. ModelNotReady is transient
-        // while a version loads, so it tells the client to retry too.
-        let headers = if matches!(
-            self,
-            AppError::QueueFull(_)
-                | AppError::BadGateway(_)
-                | AppError::WorkerRecycling(_)
-                | AppError::StreamingCapacityExceeded(_)
-                | AppError::ModelNotReady(_)
-        ) {
-            Some(HashMap::from([(
-                "retry-after".to_string(),
-                "1".to_string(),
-            )]))
-        } else if let AppError::RateLimitExceeded { retry_after_secs } = &self {
-            Some(HashMap::from([(
-                "retry-after".to_string(),
-                retry_after_secs.to_string(),
-            )]))
-        } else {
-            None
-        };
+        let mapping = self.mapping();
+        let status = ErrorStatus::from_u16(mapping.status.as_u16());
+        // Transient capacity/availability rejections carry Retry-After; rate
+        // limiting carries its configured window (the table supplies both).
+        let headers = mapping
+            .retry_after
+            .map(|secs| HashMap::from([("retry-after".to_string(), secs.to_string())]));
         CanonicalError {
             status,
-            error_type: error_type.to_string(),
-            code: Some(self.error_code().to_string()),
+            error_type: mapping.error_type.to_string(),
+            code: Some(mapping.code.to_string()),
             message: self.client_message(),
             param: self.param().map(String::from),
             extra: None,
@@ -487,15 +568,16 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        // Legacy shim(P2.0):全部既有调用点(测试、gRPC admin、fallback、单测
-        // 构造的 router)零改动、byte-identical。协议感知路径走 ProtocolError
-        // (axum IntoResponse 无请求上下文,协议须挂在错误上携带——D11)。
+        // Legacy shim: every existing call site (tests, gRPC admin, fallback,
+        // unit-built routers) stays byte-identical. Protocol-aware paths use
+        // ProtocolError, which carries the protocol because axum's IntoResponse
+        // has no request context.
         crate::protocol::render(self.into_canonical(), crate::protocol::ApiProtocol::Legacy)
     }
 }
 
-/// 协议感知的错误边界(D11):错误自身携带语义协议,render 分派在
-/// `src/protocol/`(protocol/ 不反向依赖核心)。
+/// Protocol-aware error boundary: the error carries its semantic protocol and
+/// `src/protocol/` dispatches rendering (protocol/ does not depend back on core).
 #[derive(Debug)]
 pub struct ProtocolError {
     pub error: AppError,

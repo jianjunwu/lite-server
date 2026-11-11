@@ -46,11 +46,6 @@ async fn test_protocol_openai_renderer_byte_identical() {
             r#"{"error":{"code":"model_not_found","message":"model not found","param":null,"type":"not_found_error"}}"#,
         ),
         (
-            AppError::ModelNotReady("m".to_string()),
-            StatusCode::SERVICE_UNAVAILABLE,
-            r#"{"error":{"code":"model_not_ready","message":"model not ready","param":null,"type":"model_not_ready"}}"#,
-        ),
-        (
             AppError::VersionNotFound("a".to_string(), "b".to_string()),
             StatusCode::NOT_FOUND,
             r#"{"error":{"code":"version_not_found","message":"model version not found","param":null,"type":"not_found_error"}}"#,
@@ -236,6 +231,15 @@ async fn test_protocol_openai_renderer_byte_identical_retry_after() {
     assert_eq!(
         String::from_utf8(body).unwrap(),
         r#"{"error":{"code":"queue_full","message":"queue full","param":null,"type":"queue_full"}}"#
+    );
+
+    let err = AppError::ModelNotReady("m".to_string());
+    let (status, headers, body) = render_canonical(err, ApiProtocol::Legacy).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers.get("retry-after").unwrap(), "1");
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        r#"{"error":{"code":"model_not_ready","message":"model not ready","param":null,"type":"model_not_ready"}}"#
     );
 
     let err = AppError::RateLimitExceeded {
