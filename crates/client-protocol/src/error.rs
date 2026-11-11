@@ -73,3 +73,33 @@ pub struct CanonicalError {
     /// Internal log detail (may contain internal state; never on the wire).
     pub log_detail: String,
 }
+
+/// Failure while encoding a protocol response.
+///
+/// Lives here rather than in a codec crate so the engine can convert it into
+/// its application error without depending on a concrete codec.
+#[derive(Debug)]
+pub enum CodecError {
+    /// The request or worker output violates the protocol shape.
+    Invalid(String),
+    /// JSON serialization failed while building the response head.
+    Serialization(serde_json::Error),
+}
+
+impl CodecError {
+    /// A client-visible invalid-request error.
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid(message.into())
+    }
+}
+
+impl std::fmt::Display for CodecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::Serialization(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CodecError {}

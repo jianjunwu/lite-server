@@ -8,7 +8,7 @@ pub mod error;
 pub mod ir;
 pub mod render;
 
-pub use error::{ApiProtocol, CanonicalError, ErrorStatus};
+pub use error::{ApiProtocol, CanonicalError, CodecError, ErrorStatus};
 pub use ir::*;
 pub use render::{kserve_error_value, openai_error_value};
 pub use worker_protocol::{CapabilitySet, OpenAiCapabilities, ProtocolCapabilities};

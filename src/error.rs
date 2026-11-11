@@ -1,4 +1,4 @@
-use crate::protocol::{CanonicalError, ErrorStatus};
+use client_protocol::{CanonicalError, ErrorStatus};
 use http::StatusCode;
 use serde_json::json;
 use std::collections::HashMap;
@@ -569,13 +569,11 @@ impl AppError {
     }
 }
 
-impl From<codec_kserve::error::CodecError> for AppError {
-    fn from(err: codec_kserve::error::CodecError) -> Self {
+impl From<client_protocol::CodecError> for AppError {
+    fn from(err: client_protocol::CodecError) -> Self {
         match err {
-            codec_kserve::error::CodecError::Invalid(message) => {
-                AppError::InvalidRequestBody(message)
-            }
-            codec_kserve::error::CodecError::Serialization(error) => AppError::Serialization(error),
+            client_protocol::CodecError::Invalid(message) => AppError::InvalidRequestBody(message),
+            client_protocol::CodecError::Serialization(error) => AppError::Serialization(error),
         }
     }
 }
