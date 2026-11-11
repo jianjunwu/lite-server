@@ -15,7 +15,7 @@ mod scanner;
 mod tmp_cleanup;
 mod watcher;
 
-pub(crate) use crate::application::model_repository::{parse_lenient_semver, pick_latest_version};
+pub(crate) use crate::application::model_repository::pick_latest_version;
 pub use runtime::LiteServer;
 
 /// Tracks in-flight requests during graceful shutdown.

@@ -138,4 +138,19 @@ impl AppState {
     pub fn inference_deps(&self) -> Arc<InferenceDeps> {
         self.inference.clone()
     }
+
+    /// Control-plane use-case handle over the current state.
+    ///
+    /// Built per call instead of stored so fields injected after
+    /// construction (CLI overrides, access control) are always current.
+    #[must_use]
+    pub fn admin(&self) -> crate::application::admin::AdminUseCase {
+        crate::application::admin::AdminUseCase::new(
+            self.registry.clone(),
+            self.worker_manager.clone(),
+            self.config.clone(),
+            self.repo_path.clone(),
+            self.cli_overrides.clone(),
+        )
+    }
 }

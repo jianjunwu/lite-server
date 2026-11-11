@@ -775,17 +775,18 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::DeleteVersionResponse>, Status> {
         let cx = req.extensions().get::<RequestContext>().cloned();
         let r = req.into_inner();
-        crate::http::handlers::admin::delete_version_impl(
-            &self.app_state,
-            &self.access_control,
-            cx.as_ref(),
-            Protocol::Grpc,
-            &r.model_name,
-            &r.version,
-            r.force,
-        )
-        .await
-        .map_err(to_status)?;
+        self.app_state
+            .admin()
+            .delete_version(
+                &self.access_control,
+                cx.as_ref(),
+                Protocol::Grpc,
+                &r.model_name,
+                &r.version,
+                r.force,
+            )
+            .await
+            .map_err(to_status)?;
         Ok(Response::new(pb::DeleteVersionResponse {
             success: true,
             message: format!("Model {} version {} deleted", r.model_name, r.version),
@@ -798,16 +799,17 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::DeleteModelResponse>, Status> {
         let cx = req.extensions().get::<RequestContext>().cloned();
         let r = req.into_inner();
-        crate::http::handlers::admin::delete_model_core(
-            &self.app_state,
-            &self.access_control,
-            cx.as_ref(),
-            Protocol::Grpc,
-            &r.model_name,
-            r.force,
-        )
-        .await
-        .map_err(to_status)?;
+        self.app_state
+            .admin()
+            .delete_model(
+                &self.access_control,
+                cx.as_ref(),
+                Protocol::Grpc,
+                &r.model_name,
+                r.force,
+            )
+            .await
+            .map_err(to_status)?;
         Ok(Response::new(pb::DeleteModelResponse {
             success: true,
             message: format!("Model {} deleted", r.model_name),
@@ -828,18 +830,20 @@ impl Admin for GrpcAdminService {
         } else {
             Some(r.versions)
         };
-        let (deleted, failed) = crate::http::handlers::admin::delete_versions_core(
-            &self.app_state,
-            &self.access_control,
-            cx.as_ref(),
-            Protocol::Grpc,
-            &r.model_name,
-            keep,
-            versions,
-            r.force,
-        )
-        .await
-        .map_err(to_status)?;
+        let (deleted, failed) = self
+            .app_state
+            .admin()
+            .delete_versions(
+                &self.access_control,
+                cx.as_ref(),
+                Protocol::Grpc,
+                &r.model_name,
+                keep,
+                versions,
+                r.force,
+            )
+            .await
+            .map_err(to_status)?;
         Ok(Response::new(pb::DeleteVersionsResponse {
             deleted,
             failed: failed
@@ -857,12 +861,12 @@ impl Admin for GrpcAdminService {
         if let Some(m) = &r.model_name {
             crate::validation::validate_identifier(m).map_err(to_status)?;
         }
-        let (missing, unconfigured) = crate::http::handlers::admin::repository_drift_core(
-            &self.app_state,
-            r.model_name.as_deref(),
-        )
-        .await
-        .map_err(to_status)?;
+        let (missing, unconfigured) = self
+            .app_state
+            .admin()
+            .repository_drift(r.model_name.as_deref())
+            .await
+            .map_err(to_status)?;
         Ok(Response::new(pb::RepositoryDriftResponse {
             configured_missing: missing
                 .into_iter()
@@ -928,9 +932,9 @@ impl Admin for GrpcAdminService {
         tokio::fs::create_dir_all(&staging)
             .await
             .map_err(|e| to_status(AppError::Io(e)))?;
-        let _staging_guard = crate::http::handlers::files::StagingGuard(staging.clone());
+        let _staging_guard = crate::application::admin::StagingGuard(staging.clone());
 
-        let mut staged: Vec<crate::http::handlers::files::StagedUploadFile> = Vec::new();
+        let mut staged: Vec<crate::application::admin::StagedUploadFile> = Vec::new();
         let mut total_bytes: u64 = 0;
         // Chunked writes: consecutive messages sharing a file_name append
         // to one staged file; re-using a name after switching away is
@@ -1020,7 +1024,7 @@ impl Admin for GrpcAdminService {
                         .map_err(|e| to_status(AppError::Io(e)))?;
                     open = Some((safe_name.clone(), file));
                     closed.insert(safe_name.clone());
-                    staged.push(crate::http::handlers::files::StagedUploadFile {
+                    staged.push(crate::application::admin::StagedUploadFile {
                         name: safe_name,
                         path: dest,
                         is_lma,
@@ -1040,17 +1044,19 @@ impl Admin for GrpcAdminService {
             )));
         }
 
-        let outcome = crate::http::handlers::files::finalize_upload(
-            &self.app_state,
-            &model_name,
-            &staging,
-            &staged,
-            url_version.as_deref(),
-            load,
-            force,
-        )
-        .await
-        .map_err(to_status)?;
+        let outcome = self
+            .app_state
+            .admin()
+            .finalize_upload(
+                &model_name,
+                &staging,
+                &staged,
+                url_version.as_deref(),
+                load,
+                force,
+            )
+            .await
+            .map_err(to_status)?;
 
         self.audit(
             &cx,
@@ -1099,14 +1105,11 @@ impl Admin for GrpcAdminService {
                 })?,
         };
 
-        let src = crate::http::handlers::files::resolve_download_source(
-            &self.app_state,
-            &r.model_name,
-            &version,
-            r.file.as_deref(),
-        )
-        .await
-        .map_err(to_status)?;
+        let admin = self.app_state.admin();
+        let src = admin
+            .resolve_download_source(&r.model_name, &version, r.file.as_deref())
+            .await
+            .map_err(to_status)?;
 
         self.audit(
             &cx,
@@ -1159,13 +1162,11 @@ impl Admin for GrpcAdminService {
         crate::validation::validate_identifier(&r.model_name).map_err(to_status)?;
         crate::validation::validate_version(&r.version).map_err(to_status)?;
         // Shared core with the HTTP handler — same redaction and etag.
-        let out = crate::http::handlers::config::model_version_config_json(
-            &self.app_state,
-            &r.model_name,
-            &r.version,
-        )
-        .await
-        .map_err(to_status)?;
+        let admin = self.app_state.admin();
+        let out = admin
+            .model_version_config_json(&r.model_name, &r.version)
+            .await
+            .map_err(to_status)?;
         Ok(Response::new(pb::GetModelConfigResponse {
             model: r.model_name.clone(),
             version: r.version.clone(),
@@ -1188,9 +1189,7 @@ impl Admin for GrpcAdminService {
         &self,
         req: Request<pb::UpdateModelConfigRequest>,
     ) -> Result<Response<pb::UpdateModelConfigResponse>, Status> {
-        use crate::http::handlers::config::{
-            ConfigPatchError, ConfigPatchMode, ConfigPatchRequest,
-        };
+        use crate::application::admin::{ConfigPatchError, ConfigPatchMode, ConfigPatchRequest};
         let cx = req.extensions().get::<RequestContext>().cloned();
         let r = req.into_inner();
         crate::validation::validate_identifier(&r.model_name).map_err(to_status)?;
@@ -1215,14 +1214,13 @@ impl Admin for GrpcAdminService {
         };
         // Shared core with the HTTP handler — same merge/validate/write/
         // reload-rollback semantics.
-        let out = crate::http::handlers::config::model_version_config_patch(
-            &self.app_state,
-            &r.model_name,
-            &r.version,
-            &preq,
-        )
-        .await
-        .map_err(|e| match e {
+        let out =
+            self.app_state
+                .admin()
+                .model_version_config_patch(&r.model_name, &r.version, &preq)
+                .await
+                .map_err(|e| {
+                    match e {
             ConfigPatchError::App(e) => to_status(e),
             ConfigPatchError::Conflict { .. } => Status::failed_precondition(
                 "config.yaml changed since the provided etag; re-read and retry, or set force",
@@ -1237,7 +1235,8 @@ impl Admin for GrpcAdminService {
             } else {
                 format!("reload failed: {message}")
             }),
-        })?;
+        }
+                })?;
         self.audit(
             &cx,
             "config_update",
@@ -1266,7 +1265,10 @@ impl Admin for GrpcAdminService {
         _req: Request<pb::GetServerConfigRequest>,
     ) -> Result<Response<pb::GetServerConfigResponse>, Status> {
         // Shared core with the HTTP handler — same redaction and sources.
-        let out = crate::http::handlers::config::server_config_json(&self.app_state)
+        let out = self
+            .app_state
+            .admin()
+            .server_config_json()
             .map_err(to_status)?;
         Ok(Response::new(pb::GetServerConfigResponse {
             config_json: out["config"].to_string(),
@@ -1294,13 +1296,11 @@ impl Admin for GrpcAdminService {
         req: Request<pb::ListFilesRequest>,
     ) -> Result<Response<pb::ListFilesResponse>, Status> {
         let r = req.into_inner();
-        let entries = crate::http::handlers::files::list_files_impl(
-            &self.app_state,
-            &r.model_name,
-            &r.version,
-        )
-        .await
-        .map_err(to_status)?;
+        let admin = self.app_state.admin();
+        let entries = admin
+            .list_files(&r.model_name, &r.version)
+            .await
+            .map_err(to_status)?;
         Ok(Response::new(pb::ListFilesResponse {
             model: r.model_name,
             version: r.version,
@@ -3208,7 +3208,7 @@ mod tests {
         tokio::fs::create_dir_all(&out).await.unwrap();
         let lma = out.join("mymodel_v1.lma");
         tokio::fs::write(&lma, &assembled).await.unwrap();
-        let unpack = crate::http::handlers::files::run_unpack(
+        let unpack = crate::application::admin::run_unpack(
             &crate::python::resolve_python_interpreter(),
             &lma,
             &out,

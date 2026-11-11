@@ -165,9 +165,13 @@ for the physical layout; application code depends downward on
   the current infrastructure and control plane; a 25-30k production-line
   `engine` crate is accepted. Do not split it further until a measured need.
 - **H15**: extract `transport-http` and `transport-grpc` after H8b/c, P8, and
-  the AdminUseCase extraction. The gRPC admin handlers still call
-  `crate::http::handlers::admin::*`, so the two transports cannot be separate
-  crates before that seam lands. H15 may slip to 0.9.x without blocking 0.9.0.
+  the AdminUseCase extraction. The AdminUseCase seam has landed:
+  `engine::application::admin::AdminUseCase` owns repository lifecycle,
+  upload/download, and config use cases, and the gRPC admin handlers no longer
+  call `crate::http::handlers::*`. Remaining before the transport crates can
+  split: settle `AppState` ownership and move the TLS acceptor/principal
+  adapter out of the shared layer. H15 may slip to 0.9.x without blocking
+  0.9.0.
 - **H16**: file-size ratchet, described below.
 
 The H13a-d/H15/H16 slice IDs are recorded in the

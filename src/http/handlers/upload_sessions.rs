@@ -11,7 +11,7 @@
 //! zip-bomb caps, swap commit, artifact retention and auto-load are all
 //! inherited from the multipart path.
 
-use super::files::{finalize_upload, StagedUploadFile, UploadQuery};
+use super::files::{StagedUploadFile, UploadQuery};
 use super::{ApiError, ApiJson, ApiQuery, AppError, AppState};
 use crate::http::context::HttpContext;
 use axum::{
@@ -641,8 +641,8 @@ async fn assemble_and_finalize(
     }
 
     let auto_load = query.load.unwrap_or(true);
-    let outcome = finalize_upload(
-        state,
+    let outcome = crate::application::admin::finalize_upload(
+        &state.admin(),
         model_name,
         &asm,
         &staged,

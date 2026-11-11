@@ -219,10 +219,6 @@
     ],
     [
       "http",
-      "python"
-    ],
-    [
-      "http",
       "rate_limit"
     ],
     [

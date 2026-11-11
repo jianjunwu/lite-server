@@ -1,4 +1,12 @@
 use super::{ApiError, ApiQuery, AppError, AppState};
+pub(crate) use crate::application::admin::StagedUploadFile;
+#[cfg(test)]
+pub(crate) use crate::application::admin::{
+    acquire_file_op_permit, declared_unpacked_bytes, enforce_unpacked_size_cap, model_op_lock,
+    retain_artifact, run_pack, run_unpack, version_op_lock,
+};
+use crate::application::admin::{DownloadCleanup, StagingGuard};
+
 use crate::http::context::HttpContext;
 use crate::request_context::RequestContext;
 use axum::{
@@ -11,7 +19,7 @@ use serde_json::{json, Value};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::info;
 
 // ===== Upload Model =====
 
@@ -21,50 +29,6 @@ pub struct UploadQuery {
     /// Overwrite guard: committing onto an existing version directory is
     /// refused with 409 unless force is set (see finalize_upload).
     pub force: Option<bool>,
-}
-
-/// Per-(model, version) mutex serializing directory-level mutations:
-/// finalize_upload's exists-check + commit + artifact housekeeping on one
-/// side, delete_version_impl's unload + removal on the other. Entries are
-/// insert-ONLY: the key space is bounded by repo contents, and removing an
-/// entry would reintroduce the classic dashmap removal/waiter race (a
-/// waiter on the old Arc and a newcomer on a fresh Arc could enter the
-/// critical section together).
-///
-/// Lock order everywhere: the per-model RwLock (below) first, then this
-/// version mutex — never the reverse.
-type VersionOpLocks = dashmap::DashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
-
-/// Per-model RwLock serializing whole-model deletes against in-flight
-/// uploads of any of its versions: delete_model_core holds the WRITE
-/// guard across unload + directory removal + artifact sweeps, while
-/// finalize_upload and delete_version_impl hold a READ guard. Insert-only
-/// for the same dashmap removal/waiter reason as VersionOpLocks.
-type ModelOpLocks = dashmap::DashMap<String, Arc<tokio::sync::RwLock<()>>>;
-
-/// Clone the Arc'd RwLock for one model; the caller holds a read or write
-/// guard across its critical section.
-pub(crate) fn model_op_lock(model: &str) -> Arc<tokio::sync::RwLock<()>> {
-    static LOCKS: std::sync::OnceLock<ModelOpLocks> = std::sync::OnceLock::new();
-    LOCKS
-        .get_or_init(dashmap::DashMap::new)
-        .entry(model.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
-        .clone()
-}
-
-pub(crate) fn version_op_locks() -> &'static VersionOpLocks {
-    static LOCKS: std::sync::OnceLock<VersionOpLocks> = std::sync::OnceLock::new();
-    LOCKS.get_or_init(dashmap::DashMap::new)
-}
-
-/// Clone the Arc'd mutex for one (model, version) op; the caller holds the
-/// guard across its critical section.
-pub(crate) async fn version_op_lock(model: &str, version: &str) -> Arc<tokio::sync::Mutex<()>> {
-    version_op_locks()
-        .entry((model.to_string(), version.to_string()))
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
 }
 
 pub async fn upload_model_handler(
@@ -183,16 +147,17 @@ pub async fn upload_model_handler(
     // Optionally auto-load after upload; `loaded` reports the real outcome
     // instead of echoing the ?load= query param.
     let auto_load = query.load.unwrap_or(true);
-    let outcome = finalize_upload(
-        &state,
-        &model_name,
-        &staging,
-        &staged,
-        Some(&version),
-        auto_load,
-        query.force.unwrap_or(false),
-    )
-    .await?;
+    let outcome = state
+        .admin()
+        .finalize_upload(
+            &model_name,
+            &staging,
+            &staged,
+            Some(&version),
+            auto_load,
+            query.force.unwrap_or(false),
+        )
+        .await?;
 
     info!(
         model = %model_name,
@@ -216,387 +181,7 @@ pub async fn upload_model_handler(
     Ok(Json(response))
 }
 
-/// Auto-load an uploaded version (shared by both upload endpoints and the
-/// gRPC UploadModel RPC). Returns the load error detail (None when not
-/// requested or on success).
-pub(crate) async fn auto_load_uploaded(
-    state: &AppState,
-    model_name: &str,
-    version: &str,
-    auto_load: bool,
-) -> Option<String> {
-    if !auto_load {
-        return None;
-    }
-    let load_dir = state.repo_path.join(model_name).join(version);
-    let config_path = load_dir.join("config.yaml");
-    // A config.yaml that fails to load must be visible (same rule as
-    // reconcile and the ensemble sub-model load): silently substituting
-    // ModelConfig::default() drops `policies`, which leaves the version
-    // with NO auth/rate-limit gate while reporting a successful load.
-    let mut config = match crate::config::load_model_config(&config_path) {
-        Ok(c) => c,
-        Err(e) => {
-            warn!("Auto-load after upload failed: invalid config.yaml: {}", e);
-            return Some(format!("invalid config.yaml for {version}: {e}"));
-        }
-    };
-    state.config.apply_model_defaults(&mut config);
-    if let Err(e) = state
-        .worker_manager
-        .load_model(model_name, version, &config)
-        .await
-    {
-        warn!("Auto-load after upload failed: {}", e);
-        return Some(e.to_string());
-    }
-    let active = state.registry.get_active_version(model_name);
-    if active.is_none() {
-        // A discarded activation result reports success while the version
-        // is not actually active (Ok(false) = not Ready; Err = unknown
-        // model/version). Surface both instead of returning None.
-        match state.registry.activate_version(model_name, version) {
-            Ok(true) => {}
-            Ok(false) => {
-                warn!(
-                    "Auto-load after upload: version {} is not Ready; active version unchanged",
-                    version
-                );
-                return Some(format!(
-                    "version {} loaded but is not Ready; no active version was set",
-                    version
-                ));
-            }
-            Err(e) => {
-                warn!("Auto-activation after upload failed: {}", e);
-                return Some(e.to_string());
-            }
-        }
-    }
-    None
-}
-
 // ===== Shared upload tail (HTTP handlers + gRPC UploadModel RPC) =====
-
-/// A file staged during upload ingestion (multipart field or gRPC chunk
-/// group) — sanitized name plus its location inside the staging dir.
-pub(crate) struct StagedUploadFile {
-    pub(crate) name: String,
-    pub(crate) path: std::path::PathBuf,
-    pub(crate) is_lma: bool,
-}
-
-/// Result of a finalized upload (both HTTP endpoints + gRPC UploadModel).
-pub(crate) struct UploadOutcome {
-    pub(crate) version: String,
-    pub(crate) files: Vec<String>,
-    pub(crate) load_error: Option<String>,
-}
-
-/// Unpack one staged .lma artifact into the staging root (H1 timeout via
-/// the shared tunable + H2 subprocess semaphore), failing on nonzero exit.
-async fn unpack_artifact(
-    tmp_file: &std::path::Path,
-    staging: &std::path::Path,
-    expect_version: Option<&str>,
-    unpack_timeout: std::time::Duration,
-) -> Result<(), AppError> {
-    let _permit = acquire_file_op_permit(unpack_timeout).await?;
-    let output = run_unpack(
-        &crate::python::resolve_python_interpreter(),
-        tmp_file,
-        staging,
-        expect_version,
-        unpack_timeout,
-    )
-    .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Validation(format!(
-            "artifact unpack failed: {}",
-            stderr.trim()
-        )));
-    }
-    Ok(())
-}
-
-/// The unpacked total an artifact manifest declares, or None when the
-/// manifest yields no usable size (no `files` object, or every entry
-/// declaring 0). `size` and `sha256` are INDEPENDENT manifest fields, and
-/// the unpacker verifies each declared size against the bytes it writes —
-/// so a usable declaration is evidence, while a missing/zero one is not
-/// evidence of an empty unpack and must never read as "under the cap".
-fn declared_unpacked_bytes(manifest: &Value) -> Option<u64> {
-    let total: u64 = manifest["files"]
-        .as_object()?
-        .values()
-        .filter_map(|e| e["size"].as_u64())
-        .sum();
-    (total > 0).then_some(total)
-}
-
-/// F11b: reject an upload whose declared unpacked size exceeds `max`, and
-/// fail closed when the declaration is unusable — a cap that silently
-/// passes what it cannot measure is no cap (max_upload_bytes defaults to
-/// None and the upload routes disable the body limit, so when an operator
-/// configures it, this is the only real bound).
-async fn enforce_unpacked_size_cap(
-    manifest_path: &std::path::Path,
-    max: u64,
-) -> Result<(), AppError> {
-    let unusable = |detail: &str| {
-        AppError::Validation(format!(
-            "cannot enforce max_upload_bytes={max}: artifact manifest {detail}"
-        ))
-    };
-    let raw = tokio::fs::read_to_string(manifest_path)
-        .await
-        .map_err(|e| unusable(&format!("unreadable ({e})")))?;
-    let manifest: Value =
-        serde_json::from_str(&raw).map_err(|e| unusable(&format!("invalid ({e})")))?;
-    match declared_unpacked_bytes(&manifest) {
-        Some(declared) if declared > max => Err(AppError::PayloadTooLarge {
-            max_size: max as usize,
-            actual_size: Some(declared),
-        }),
-        Some(_) => Ok(()),
-        None => Err(unusable("declares no usable unpacked size")),
-    }
-}
-
-/// Shared upload tail — unpack staged .lma artifacts (with manifest
-/// verification), commit into the repo (swap semantics, H3), retain the
-/// original artifact (F10a), patch the drift the raw files introduce (C2)
-/// and auto-load. `url_version: None` = model-level (F8: exactly one
-/// .lma, version read from the manifest); `Some(v)` = versioned endpoint.
-pub(crate) async fn finalize_upload(
-    state: &AppState,
-    model_name: &str,
-    staging: &std::path::Path,
-    staged: &[StagedUploadFile],
-    url_version: Option<&str>,
-    load: bool,
-    force: bool,
-) -> Result<UploadOutcome, AppError> {
-    let unpack_timeout =
-        std::time::Duration::from_secs_f32(state.config.tunables.unpack_timeout_secs);
-    let has_raw = staged.iter().any(|f| !f.is_lma);
-    let has_lma = staged.iter().any(|f| f.is_lma);
-
-    let effective_version = match url_version {
-        None => {
-            // Model-level (F8): exactly one .lma and no raw files — there
-            // is no URL version to place raw content under.
-            if has_raw || staged.len() != 1 || !staged[0].is_lma {
-                Err(AppError::InvalidRequestBody(format!(
-                    "model-level upload accepts a single .lma artifact; \
-                     raw files need the versioned endpoint \
-                     /v2/repository/models/{}/versions/{{v}}/upload",
-                    model_name
-                )))?;
-            }
-            // Unpack without a version expectation — the version is read
-            // from the manifest below and validated against the URL model
-            // name.
-            unpack_artifact(&staged[0].path, staging, None, unpack_timeout).await?;
-
-            // The unpacked manifest.json sits at the staging root.
-            let manifest_raw = tokio::fs::read_to_string(staging.join("manifest.json"))
-                .await
-                .map_err(|_| AppError::Validation("artifact manifest.json missing".to_string()))?;
-            let manifest: Value = serde_json::from_str(&manifest_raw)
-                .map_err(|_| AppError::Validation("artifact manifest.json invalid".to_string()))?;
-            let manifest_name = manifest["name"].as_str().ok_or_else(|| {
-                AppError::Validation("artifact manifest lacks a name".to_string())
-            })?;
-            if manifest_name != model_name {
-                Err(AppError::InvalidRequestBody(format!(
-                    "artifact is for model '{}', not '{}'",
-                    manifest_name, model_name
-                )))?;
-            }
-            let mversion = manifest["version"].as_str().ok_or_else(|| {
-                AppError::Validation("artifact manifest lacks a version".to_string())
-            })?;
-            let v = mversion.strip_prefix('v').unwrap_or(mversion).to_string();
-            crate::validation::validate_version(&v)?;
-            v
-        }
-        Some(url_v) => {
-            // For .lma uploads the manifest version (always v-stripped by
-            // the packer) names the on-disk version directory; normalize
-            // the URL version the same way so unpack, load, and the
-            // response all agree. The artifact's internal layout carries
-            // the version directory prefix ({version}/...), so unpack
-            // --flat into the staging root — mirroring the scanner's
-            // repository-root auto-unpack — instead of the version
-            // directory (which would nest {name}/{v}/{v}/).
-            // --expect-version fails before extraction if the manifest
-            // version does not match the upload URL.
-            let effective = if staged.iter().any(|f| f.is_lma) {
-                url_v.strip_prefix('v').unwrap_or(url_v).to_string()
-            } else {
-                url_v.to_string()
-            };
-            for f in staged.iter().filter(|f| f.is_lma) {
-                unpack_artifact(&f.path, staging, Some(&effective), unpack_timeout).await?;
-            }
-            effective
-        }
-    };
-
-    // F11b (zip-bomb guard): max_upload_bytes counts COMPRESSED upload
-    // bytes — a small archive can unpack to an unbounded tree. The
-    // manifest's declared file sizes are the only statement of the unpacked
-    // total; the unpacker verifies every declaration against the bytes it
-    // actually wrote (so a usable declaration is trustworthy, not just
-    // attacker-asserted), and a manifest that yields NO usable size fails
-    // the upload instead of passing as "smaller than the cap". None = no
-    // check (default).
-    if has_lma {
-        if let Some(max) = state.config.server.max_upload_bytes {
-            enforce_unpacked_size_cap(&staging.join("manifest.json"), max).await?;
-        }
-    }
-
-    // R4: a MIXED raw + .lma upload with a v-prefixed URL version staged
-    // the raw files under the raw URL string while the artifact unpacked
-    // under the normalized version — merge the raw files into the
-    // effective version dir before commit so no phantom version dir (the
-    // scanner would collect it as a separate version) lands on disk.
-    if has_raw && has_lma {
-        if let Some(url_v) = url_version {
-            if url_v != effective_version {
-                let raw_dir = staging.join(url_v);
-                if raw_dir.is_dir() {
-                    let dst = staging.join(&effective_version);
-                    tokio::fs::create_dir_all(&dst)
-                        .await
-                        .map_err(AppError::Io)?;
-                    for f in staged.iter().filter(|f| !f.is_lma) {
-                        tokio::fs::rename(&f.path, dst.join(&f.name))
-                            .await
-                            .map_err(AppError::Io)?;
-                    }
-                    let _ = tokio::fs::remove_dir_all(&raw_dir).await;
-                }
-            }
-        }
-    }
-
-    // Overwrite guard + commit under the op locks. Lock order: the model
-    // READ guard first (held to the end of the function, across the
-    // auto-load below), then the version mutex — delete_model_core holds
-    // the model WRITE guard across unload + directory removal, so a
-    // whole-model delete cannot interleave between "version committed"
-    // and "model loaded" and resurrect the model on disk + registry.
-    // Without force, committing onto an existing version directory is
-    // refused — the committed content is someone's truth, never silently
-    // clobbered.
-    let model_lock = model_op_lock(model_name);
-    let _model_guard = model_lock.read().await;
-    let version_lock = version_op_lock(model_name, &effective_version).await;
-    let version_guard = version_lock.lock().await;
-
-    if !force
-        && state
-            .repo_path
-            .join(model_name)
-            .join(&effective_version)
-            .exists()
-    {
-        Err(AppError::Conflict(format!(
-            "version {} of model {} already exists; pass ?force=true to overwrite",
-            effective_version, model_name
-        )))?;
-    }
-
-    // H3: move staged content into place — version dirs via swap semantics
-    // (replaced wholesale, never partial), model-root files by overwrite.
-    commit_staging(&state.repo_path, model_name, staging).await?;
-
-    // F10a: retain the original artifact(s) so downloads can serve them
-    // back without repacking (preserving the author signature). Only after
-    // a successful commit (B2): a failed upload must leave no orphan
-    // artifact for F10b to serve as the version's truth. A retention
-    // failure (e.g. ENOSPC) is NON-FATAL: the version content is already
-    // the truth on disk and F10b falls back to repacking when the original
-    // is absent — warn loudly instead of lying with a 500 (R-F10a).
-    if has_lma {
-        let artifacts_dir = state.repo_path.join(".artifacts");
-        let artifact_name = format!("{}_v{}.lma", model_name, effective_version);
-        let retain = async {
-            for f in staged.iter().filter(|f| f.is_lma) {
-                retain_artifact(&f.path, &artifacts_dir, &artifact_name).await?;
-            }
-            Ok::<(), std::io::Error>(())
-        };
-        if let Err(e) = retain.await {
-            warn!(
-                model = %model_name,
-                version = %effective_version,
-                error = %e,
-                "original artifact retention failed — downloads fall back to repacking (F10b)"
-            );
-        }
-    }
-
-    // C2 (drift patch): a raw-ONLY upload replaced the version content —
-    // drop the stale original artifact (if any), or F10b would keep
-    // serving the old package as the truth. Downloads then fall back to
-    // repacking the new disk tree. A mixed upload carries a valid .lma
-    // whose artifact was just retained above — the patch must not delete
-    // it (R3). Only after a successful commit — a failed upload must not
-    // destroy the previous artifact.
-    if has_raw && !has_lma {
-        let _ = crate::http::handlers::admin::remove_linked_artifacts(
-            &state.repo_path,
-            model_name,
-            &effective_version,
-        )
-        .await;
-    }
-
-    // Artifact retention and the drift patch above stay INSIDE the version
-    // lock: delete_version_impl removes exactly those artifacts under the
-    // same lock, so a delete can never slip between commit and housekeeping
-    // and leave an orphan .lma that would resurrect the version on restart.
-    // Auto-load runs outside the version lock but still under the model
-    // read guard — delete_model_core cannot interleave here either.
-    drop(version_guard);
-
-    let load_error = auto_load_uploaded(state, model_name, &effective_version, load).await;
-
-    Ok(UploadOutcome {
-        version: effective_version,
-        files: staged.iter().map(|f| f.name.clone()).collect(),
-        load_error,
-    })
-}
-
-/// F2: retain one staged artifact atomically — copy to a temp name in the
-/// same directory (dot-prefixed: invisible to the scanner and never served
-/// by resolve_download_source), then rename over the final name. A partial
-/// copy (ENOSPC, cancellation) can therefore never become the served
-/// artifact; the temp file is removed best-effort on any failure.
-async fn retain_artifact(
-    src: &std::path::Path,
-    artifacts_dir: &std::path::Path,
-    artifact_name: &str,
-) -> Result<(), std::io::Error> {
-    tokio::fs::create_dir_all(artifacts_dir).await?;
-    let final_path = artifacts_dir.join(artifact_name);
-    let tmp_path = artifacts_dir.join(format!(".{}.tmp-{}", artifact_name, uuid::Uuid::new_v4()));
-    let result = async {
-        tokio::fs::copy(src, &tmp_path).await?;
-        tokio::fs::rename(&tmp_path, &final_path).await
-    }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-    }
-    result.map(|_| ())
-}
 
 /// F8: model-level upload — accepts exactly one `.lma` artifact; the
 /// version comes from the package manifest (the URL carries no version).
@@ -685,16 +270,17 @@ pub async fn upload_model_package_handler(
     }
 
     let auto_load = query.load.unwrap_or(true);
-    let outcome = finalize_upload(
-        &state,
-        &model_name,
-        &staging,
-        &staged,
-        None,
-        auto_load,
-        query.force.unwrap_or(false),
-    )
-    .await?;
+    let outcome = state
+        .admin()
+        .finalize_upload(
+            &model_name,
+            &staging,
+            &staged,
+            None,
+            auto_load,
+            query.force.unwrap_or(false),
+        )
+        .await?;
 
     info!(
         model = %model_name,
@@ -769,245 +355,11 @@ async fn stream_field_to_file(
     Ok(total)
 }
 
-/// H2/C7: bounds concurrent file-operation subprocesses (pack/unpack) —
-/// permit=4, acquire with a timeout so a busy server fails fast instead of
-/// queueing forever (starvation protection per the plan).
-static FILE_OP_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-
-fn file_op_sem() -> &'static tokio::sync::Semaphore {
-    FILE_OP_SEM.get_or_init(|| tokio::sync::Semaphore::new(4))
-}
-
-pub(crate) async fn acquire_file_op_permit(
-    timeout: std::time::Duration,
-) -> Result<tokio::sync::SemaphorePermit<'static>, AppError> {
-    match tokio::time::timeout(timeout, file_op_sem().acquire()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        Ok(Err(_)) => Err(AppError::Internal("file-op semaphore closed".to_string())),
-        Err(_) => Err(AppError::Internal(format!(
-            "file operation capacity exhausted after {:.0}s",
-            timeout.as_secs_f32()
-        ))),
-    }
-}
-
-/// H1: wait for a child process bounded by `timeout` — a hung subprocess
-/// is killed instead of holding the request open forever. R2: stdout and
-/// stderr are drained CONCURRENTLY with the wait — a child that writes more
-/// than the pipe buffer blocks until someone reads, so a wait-then-drain
-/// order turns every chatty-but-healthy child into a spurious timeout kill.
-async fn wait_child_bounded(
-    child: &mut tokio::process::Child,
-    timeout: std::time::Duration,
-    what: &str,
-) -> Result<std::process::Output, AppError> {
-    let mut stdout_handle = child.stdout.take();
-    let mut stderr_handle = child.stderr.take();
-    let drain_out = async move {
-        let mut buf = Vec::new();
-        if let Some(mut h) = stdout_handle.take() {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut h, &mut buf).await;
-        }
-        buf
-    };
-    let drain_err = async move {
-        let mut buf = Vec::new();
-        if let Some(mut h) = stderr_handle.take() {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut h, &mut buf).await;
-        }
-        buf
-    };
-    let wait_and_drain = async { tokio::join!(child.wait(), drain_out, drain_err) };
-    match tokio::time::timeout(timeout, wait_and_drain).await {
-        Ok((result, stdout, stderr)) => {
-            let status =
-                result.map_err(|e| AppError::Internal(format!("python {what} failed: {}", e)))?;
-            Ok(std::process::Output {
-                status,
-                stdout,
-                stderr,
-            })
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(AppError::Internal(format!(
-                "{what} timed out after {:.0}s",
-                timeout.as_secs_f32()
-            )))
-        }
-    }
-}
-
-/// Run the Python unpack CLI against `tmp_file`, extracting flat into
-/// `dest_root` and enforcing the manifest version. Bounded by `timeout`
-/// (H1) — a hung unpack is killed instead of holding the upload forever.
-/// `expect_version: None` skips the version check (F8 model-level upload
-/// reads the version from the manifest afterwards instead).
-pub(crate) async fn run_unpack(
-    interpreter: &str,
-    tmp_file: &std::path::Path,
-    dest_root: &std::path::Path,
-    expect_version: Option<&str>,
-    timeout: std::time::Duration,
-) -> Result<std::process::Output, AppError> {
-    let mut cmd = tokio::process::Command::new(interpreter);
-    cmd.args([
-        "-m",
-        "lite_server",
-        "unpack",
-        tmp_file.to_str().unwrap_or(""),
-        "--to",
-        dest_root.to_str().unwrap_or(""),
-        "--flat",
-    ]);
-    if let Some(v) = expect_version {
-        cmd.args(["--expect-version", v]);
-    }
-    // kill_on_drop: a dropped Child (e.g. future cancellation of the
-    // caller) must not orphan the python subprocess. The explicit
-    // kill+reap in wait_child_bounded's timeout path is unaffected.
-    cmd.kill_on_drop(true);
-    let mut child = cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("failed to run python unpack: {}", e)))?;
-    wait_child_bounded(&mut child, timeout, "artifact unpack").await
-}
-
-/// H1: run the Python pack CLI bounded by `timeout` (the download
-/// counterpart of run_unpack).
-async fn run_pack(
-    interpreter: &str,
-    model_dir: &std::path::Path,
-    version: &str,
-    output_dir: &std::path::Path,
-    timeout: std::time::Duration,
-) -> Result<std::process::Output, AppError> {
-    let mut child = tokio::process::Command::new(interpreter)
-        .args([
-            "-m",
-            "lite_server",
-            "pack",
-            model_dir.to_str().unwrap_or(""),
-            "--version",
-            version,
-            "--output",
-            output_dir.to_str().unwrap_or(""),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        // kill_on_drop: a dropped Child must not orphan the python
-        // subprocess (see run_unpack).
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("failed to run python pack: {}", e)))?;
-    wait_child_bounded(&mut child, timeout, "artifact pack").await
-}
-
-/// Move a staged version directory into place with swap semantics:
-/// the existing target is renamed aside (dot-prefixed, invisible to the
-/// scanner) and removed after the new directory lands; a failed rename
-/// rolls the old directory back.
-async fn swap_dir_into(src: &std::path::Path, dst: &std::path::Path) -> Result<(), AppError> {
-    if dst.exists() {
-        let backup = dst.with_file_name(format!(
-            ".{}.old-{}",
-            dst.file_name().unwrap_or_default().to_string_lossy(),
-            uuid::Uuid::new_v4()
-        ));
-        tokio::fs::rename(dst, &backup)
-            .await
-            .map_err(AppError::Io)?;
-        match tokio::fs::rename(src, dst).await {
-            Ok(()) => {
-                let _ = tokio::fs::remove_dir_all(&backup).await;
-                Ok(())
-            }
-            Err(e) => {
-                // Rollback: restore the previous version directory.
-                let _ = tokio::fs::rename(&backup, dst).await;
-                Err(AppError::Io(e))
-            }
-        }
-    } else {
-        tokio::fs::rename(src, dst).await.map_err(AppError::Io)
-    }
-}
-
-/// Move all staged content into the model directory: directories become
-/// version dirs (swap semantics), files (manifest.json, requirements.txt)
-/// overwrite their model-root counterparts.
-pub(crate) async fn commit_staging(
-    repo_path: &std::path::Path,
-    model_name: &str,
-    staging: &std::path::Path,
-) -> Result<(), AppError> {
-    let model_root = repo_path.join(model_name);
-    tokio::fs::create_dir_all(&model_root)
-        .await
-        .map_err(AppError::Io)?;
-
-    let mut entries = tokio::fs::read_dir(staging).await.map_err(AppError::Io)?;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let src = entry.path();
-        if src.is_dir() {
-            let dst = model_root.join(entry.file_name());
-            swap_dir_into(&src, &dst).await?;
-        } else {
-            // The staged upload artifact itself is not model content — it
-            // is retained into .artifacts/ separately (F10a) after the
-            // commit, and the staging guard removes what remains.
-            if entry.file_name().to_string_lossy().ends_with(".lma") {
-                continue;
-            }
-            let dst = model_root.join(entry.file_name());
-            // Overwrite semantics: rename replaces atomically on Unix but
-            // fails if the destination exists on Windows.
-            if dst.exists() {
-                tokio::fs::remove_file(&dst).await.map_err(AppError::Io)?;
-            }
-            tokio::fs::rename(&src, &dst).await.map_err(AppError::Io)?;
-        }
-    }
-    Ok(())
-}
-
-/// Removes the staging directory on drop. Drop cannot await, so the
-/// removal is spawned; a crashed process leaves the residue for startup
-/// cleanup (H7) — invisible to scanner/index via the dot-directory skip.
-pub(crate) struct StagingGuard(pub(crate) std::path::PathBuf);
-
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        let path = self.0.clone();
-        tokio::spawn(async move {
-            let _ = tokio::fs::remove_dir_all(&path).await;
-        });
-    }
-}
-
 // ===== Download Model =====
 
 #[derive(Deserialize)]
 pub struct DownloadQuery {
     pub file: Option<String>,
-}
-
-/// F2: removes the pack temp dir once the response body stream is dropped
-/// (completion or client abort) — the .lma file lives inside it, so
-/// removal must wait for the stream's end. Pre-response failure paths
-/// clean the dir directly instead.
-struct DownloadCleanup(std::path::PathBuf);
-
-impl Drop for DownloadCleanup {
-    fn drop(&mut self) {
-        let path = self.0.clone();
-        tokio::spawn(async move {
-            let _ = tokio::fs::remove_dir_all(&path).await;
-        });
-    }
 }
 
 /// F1: streams the packed .lma file as the response body (memory O(chunk)
@@ -1052,246 +404,6 @@ pub async fn download_model_handler(
     .map_err(ApiError::from)
 }
 
-/// Shared download resolution (HTTP versioned/model-level endpoints + the
-/// gRPC DownloadModel RPC). Resolves the file to stream: a single named
-/// file, or the whole version as one .lma — original artifact passthrough
-/// first (F10b), else a fresh pack into a temp dir whose cleanup guard
-/// rides along (dropped when the consumer finishes streaming).
-pub(crate) struct DownloadSource {
-    pub(crate) path: std::path::PathBuf,
-    pub(crate) size: u64,
-    /// ETag for If-Range resume validation — the content hash of a
-    /// representation whose bytes are stable (a single file, a retained
-    /// artifact). None when the bytes are NOT stable: the repacked temp .lma
-    /// gets a fresh `created_at` from the packer on every request, so
-    /// identical model content packs to different bytes and no validator can
-    /// be honoured. Such a source advertises neither ETag nor Accept-Ranges
-    /// (and serves no range) so a client cannot splice two representations.
-    pub(crate) etag: Option<String>,
-    /// Content-disposition file name.
-    pub(crate) file_name: String,
-    pub(crate) content_type: &'static str,
-    /// Audit detail suffix ("file=...", "full", "full (original artifact)").
-    pub(crate) audit_detail: String,
-    /// Pack temp-dir cleanup — None for retained files (single file and
-    /// artifact passthrough are not temp).
-    cleanup: Option<DownloadCleanup>,
-}
-
-pub(crate) async fn resolve_download_source(
-    state: &AppState,
-    model_name: &str,
-    version: &str,
-    file: Option<&str>,
-) -> Result<DownloadSource, AppError> {
-    let model_dir = crate::validation::resolve_model_dir(&state.repo_path, model_name, version)?;
-
-    if !model_dir.exists() {
-        Err(AppError::ModelNotFound(format!(
-            "{} version {} not found",
-            model_name, version
-        )))?;
-    }
-
-    // Single file download
-    if let Some(file_name) = file {
-        // Validate file name doesn't contain path separators
-        if file_name.contains("..") || file_name.contains('/') || file_name.contains('\\') {
-            Err(AppError::Validation("invalid file name".to_string()))?;
-        }
-        let file_path = model_dir.join(file_name);
-        // F6: a directory is not a downloadable file — 400, not the raw
-        // Io 500 the read path would produce. A missing file is a 404.
-        if file_path.is_dir() {
-            Err(AppError::Validation(format!(
-                "{} is a directory; ?file= must name a single file",
-                file_name
-            )))?;
-        }
-        if !file_path.exists() {
-            Err(AppError::ModelNotFound(format!(
-                "file {} not found in {} version {}",
-                file_name, model_name, version
-            )))?;
-        }
-        // Ensure resolved path is inside model_dir
-        let canonical_file = file_path.canonicalize().map_err(AppError::Io)?;
-        let canonical_dir = model_dir.canonicalize().map_err(AppError::Io)?;
-        if !canonical_file.starts_with(&canonical_dir) {
-            Err(AppError::Validation("path traversal rejected".to_string()))?;
-        }
-
-        let md = tokio::fs::metadata(&canonical_file)
-            .await
-            .map_err(AppError::Io)?;
-        let size = md.len();
-        let content_type = if file_name.ends_with(".py")
-            || file_name.ends_with(".yaml")
-            || file_name.ends_with(".yml")
-            || file_name.ends_with(".json")
-            || file_name.ends_with(".txt")
-            || file_name.ends_with(".md")
-        {
-            "text/plain; charset=utf-8"
-        } else {
-            "application/octet-stream"
-        };
-        let etag = Some(content_hash(&canonical_file).await?);
-        return Ok(DownloadSource {
-            path: canonical_file,
-            size,
-            etag,
-            file_name: file_name.to_string(),
-            content_type,
-            audit_detail: format!("file={}", file_name),
-            cleanup: None,
-        });
-    }
-
-    // Full directory download as .lma.
-
-    // F10b: serve the original artifact when one exists — byte-identical
-    // to what was uploaded/placed (author signature preserved) and free
-    // (no repack). The artifact is the record of truth; drift between it
-    // and the disk tree is surfaced by the E4 drift report.
-    let artifact_name = format!("{}_v{}.lma", model_name, version);
-    for dir in [
-        state.repo_path.to_path_buf(),
-        state.repo_path.join(".artifacts"),
-    ] {
-        let candidate = dir.join(&artifact_name);
-        if candidate.is_file() {
-            let md = tokio::fs::metadata(&candidate)
-                .await
-                .map_err(AppError::Io)?;
-            let etag = Some(content_hash(&candidate).await?);
-            return Ok(DownloadSource {
-                path: candidate,
-                size: md.len(),
-                etag,
-                file_name: artifact_name,
-                content_type: "application/octet-stream",
-                audit_detail: "full (original artifact)".to_string(),
-                cleanup: None,
-            });
-        }
-    }
-
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-download-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&tmp_dir)
-        .await
-        .map_err(AppError::Io)?;
-    // F2/B4: the cleanup guard is armed at creation — every early return
-    // below (semaphore timeout, pack failure, missing artifact, I/O error)
-    // removes the dir; the success path hands it to the stream consumer.
-    let cleanup = DownloadCleanup(tmp_dir.clone());
-
-    // H2: bound concurrent pack/unpack subprocesses; H1: bound this one
-    // in time.
-    let pack_timeout =
-        std::time::Duration::from_secs_f32(state.config.tunables.unpack_timeout_secs);
-    let _permit = acquire_file_op_permit(pack_timeout).await?;
-    let output = run_pack(
-        &crate::python::resolve_python_interpreter(),
-        &model_dir,
-        version,
-        &tmp_dir,
-        pack_timeout,
-    )
-    .await?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(AppError::Internal(format!(
-            "pack failed: {}",
-            stderr.trim()
-        )))?;
-    }
-
-    // Find the generated .lma file
-    let mut lma_file = None;
-    let mut entries = tokio::fs::read_dir(&tmp_dir).await.map_err(AppError::Io)?;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if entry
-            .path()
-            .extension()
-            .map(|e| e == "lma")
-            .unwrap_or(false)
-        {
-            lma_file = Some(entry.path());
-            break;
-        }
-    }
-
-    let Some(lma_path) = lma_file else {
-        return Err(AppError::Internal("pack produced no .lma file".to_string()))?;
-    };
-
-    let md = tokio::fs::metadata(&lma_path).await.map_err(AppError::Io)?;
-    let size = md.len();
-    let artifact_name = lma_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-
-    Ok(DownloadSource {
-        path: lma_path,
-        size,
-        // No validator: this .lma was packed on the fly, and the packer
-        // stamps `created_at` into the archive, so the same model content
-        // yields different bytes — and hence a different hash — on every
-        // request. Tagging it would let a resuming client splice two
-        // different representations together.
-        etag: None,
-        file_name: artifact_name,
-        content_type: "application/octet-stream",
-        audit_detail: "full".to_string(),
-        cleanup: Some(cleanup),
-    })
-}
-
-/// SHA-256 (hex) of a file's content — the ETag input for the download
-/// representations whose bytes are stable under the path (a single file, a
-/// retained artifact), so a matching `If-Range` really does mean the client's
-/// prefix belongs to this representation. The on-the-fly repacked `.lma` has no
-/// such claim and is served without a validator (see `DownloadSource::etag`).
-///
-/// Runs on the blocking pool. The cost is a full read per request, and that is
-/// DELIBERATE — do not add a metadata-keyed memo here. It was tried and the
-/// existing test caught it: two different files of equal length written
-/// back-to-back received the same mtime, so a cache keyed on
-/// (path, size, mtime) returned the first file's hash for the second, i.e. two
-/// representations sharing one validator — exactly the `If-Range` splice this
-/// content hash exists to prevent. Filesystem timestamp granularity is coarser
-/// than the write interval, so that false hit is easy to produce, and a
-/// metadata-keyed cache re-imports the very assumption the content hash
-/// removed. If this read ever needs to become cheap, the fix is to ETag from a
-/// digest the server already RECORDED at upload time, not to re-derive identity
-/// from metadata.
-async fn content_hash(path: &std::path::Path) -> Result<String, AppError> {
-    use sha2::{Digest, Sha256};
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || -> std::io::Result<String> {
-        use std::io::Read;
-        let mut file = std::fs::File::open(&path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Ok(format!("{:x}", hasher.finalize()))
-    })
-    .await
-    .map_err(|e| AppError::Internal(format!("etag hashing task failed: {e}")))?
-    .map_err(AppError::Io)
-}
-
 /// Shared download core (versioned endpoint + F9's model-level endpoint).
 /// Resumable: advertises Accept-Ranges/ETag on every response, serves a
 /// single byte range as 206, and falls back to the full 200 body when
@@ -1306,7 +418,10 @@ async fn download_version_impl(
 ) -> Result<Response, AppError> {
     use crate::http::range::{self, ByteRange};
 
-    let src = resolve_download_source(state, model_name, version, file).await?;
+    let src = state
+        .admin()
+        .resolve_download_source(model_name, version, file)
+        .await?;
 
     let range_header = headers
         .get(axum::http::header::RANGE)
@@ -1439,64 +554,11 @@ pub async fn download_model_package_handler(
 
 // ===== List Files =====
 
-/// A model-directory entry (HTTP handler + gRPC ListFiles RPC).
-pub(crate) struct FileEntryInfo {
-    pub(crate) name: String,
-    pub(crate) size: u64,
-    pub(crate) modified: Option<u64>,
-    pub(crate) is_dir: bool,
-}
-
-/// Shared list-files core — validated directory listing of one version.
-pub(crate) async fn list_files_impl(
-    state: &AppState,
-    model_name: &str,
-    version: &str,
-) -> Result<Vec<FileEntryInfo>, AppError> {
-    crate::validation::validate_identifier(model_name)?;
-    crate::validation::validate_version(version)?;
-
-    let model_dir = crate::validation::resolve_model_dir(&state.repo_path, model_name, version)?;
-
-    if !model_dir.exists() {
-        Err(AppError::ModelNotFound(format!(
-            "{} version {} not found",
-            model_name, version
-        )))?;
-    }
-
-    let mut files = Vec::new();
-    let mut entries = tokio::fs::read_dir(&model_dir)
-        .await
-        .map_err(AppError::Io)?;
-
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let metadata = entry.metadata().await.ok();
-        let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-        let modified = metadata
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
-
-        files.push(FileEntryInfo {
-            name,
-            size,
-            modified,
-            is_dir: path.is_dir(),
-        });
-    }
-
-    Ok(files)
-}
-
 pub async fn list_files_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let files = list_files_impl(&state, &model_name, &version).await?;
+    let files = state.admin().list_files(&model_name, &version).await?;
     Ok(Json(json!({
         "model": model_name,
         "version": version,

@@ -57,7 +57,7 @@
     },
     "src/http/handlers/admin.rs": {
       "expires": "0.10.0",
-      "lines": 2265,
+      "lines": 1815,
       "owner": "H15"
     },
     "src/http/handlers/bidi.rs": {
@@ -67,12 +67,12 @@
     },
     "src/http/handlers/config.rs": {
       "expires": "0.10.0",
-      "lines": 1750,
+      "lines": 1204,
       "owner": "H15"
     },
     "src/http/handlers/files.rs": {
       "expires": "0.10.0",
-      "lines": 3330,
+      "lines": 2664,
       "owner": "H15"
     },
     "src/http/handlers/inference.rs": {
