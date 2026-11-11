@@ -23,7 +23,8 @@
 
 use super::inference::{run_infer, run_openai_infer};
 use super::{ApiBody, RequestBody};
-use crate::error::{AppError, ProtocolError};
+use crate::error::AppError;
+use crate::http::api_error::ProtocolError;
 use crate::http::state::AppState;
 use crate::request_context::RequestContext;
 use axum::{

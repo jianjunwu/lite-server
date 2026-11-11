@@ -8,8 +8,8 @@
 //! PATCH.
 
 use crate::config::content_etag;
-use crate::error::AppError;
 use crate::http::state::AppState;
+use crate::{error::AppError, http::api_error::ApiError};
 use axum::extract::{Path, State};
 use axum::response::Json;
 use serde_json::{json, Value};
@@ -201,7 +201,7 @@ pub async fn model_version_config_json(
     let dir = state.repo_path.join(model_name).join(version);
     let loaded = state.registry.get(model_name, Some(version));
     if !dir.is_dir() && loaded.is_none() {
-        return Err(AppError::ModelNotFound(format!("{model_name}/{version}")));
+        Err(AppError::ModelNotFound(format!("{model_name}/{version}")))?;
     }
 
     let (mut config, etag, has_file) = match tokio::fs::read(dir.join("config.yaml")).await {
@@ -240,7 +240,7 @@ pub async fn model_version_config_json(
 pub async fn model_version_config_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     Ok(Json(
@@ -313,7 +313,7 @@ pub fn server_config_json(state: &AppState) -> Result<Value, AppError> {
 
 pub async fn server_config_handler(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     Ok(Json(server_config_json(&state)?))
 }
 
@@ -817,7 +817,7 @@ pub async fn model_version_config_patch_handler(
     Path((model_name, version)): Path<(String, String)>,
     cx: crate::request_context::RequestContext,
     Json(req): Json<ConfigPatchRequest>,
-) -> Result<axum::response::Response, AppError> {
+) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
@@ -834,7 +834,7 @@ pub async fn model_version_config_patch_handler(
             );
             Ok(Json(out).into_response())
         }
-        Err(ConfigPatchError::App(e)) => Err(e),
+        Err(ConfigPatchError::App(e)) => Err(e.into()),
         Err(ConfigPatchError::Conflict { current_etag }) => Ok((
             axum::http::StatusCode::CONFLICT,
             Json(json!({
@@ -1464,7 +1464,7 @@ mod tests {
         let err = finish_apply_reload(
             &state.worker_manager,
             *prepared,
-            Err(AppError::Config("worker refused".to_string())),
+            Err(AppError::Config("worker refused".to_string()).into()),
         )
         .await
         .unwrap_err();
@@ -1533,7 +1533,7 @@ mod tests {
         let _ = finish_apply_reload(
             &state.worker_manager,
             *prepared,
-            Err(AppError::Internal("boom".to_string())),
+            Err(AppError::Internal("boom".to_string()).into()),
         )
         .await;
         assert!(read_file(&repo, "m", "1", "config.yaml").is_none());
@@ -1918,7 +1918,7 @@ mod tests {
         let err = finish_apply_reload(
             &state.worker_manager,
             *prepared,
-            Err(AppError::Config("worker refused".to_string())),
+            Err(AppError::Config("worker refused".to_string()).into()),
         )
         .await
         .unwrap_err();
@@ -2033,7 +2033,7 @@ mod tests {
         let err = finish_apply_reload(
             &state.worker_manager,
             *prepared,
-            Err(AppError::Config("worker refused".to_string())),
+            Err(AppError::Config("worker refused".to_string()).into()),
         )
         .await
         .unwrap_err();

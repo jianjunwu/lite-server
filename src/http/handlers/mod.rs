@@ -1,15 +1,15 @@
-use crate::error::{AppError, ProtocolError};
-use crate::http::state::AppState;
-use crate::protocol::ApiProtocol;
-use axum::http::header::HeaderMap;
+use crate::{
+    error::AppError,
+    http::api_error::{map_body_rejection, ApiError, ProtocolError},
+};
+use crate::{http::state::AppState, protocol::ApiProtocol};
 #[cfg(test)]
 use axum::response::Response;
-use axum::{extract::Query, response::Json};
-use bytes::Bytes;
+use axum::{extract::Query, http::header::HeaderMap, response::Json};
 #[cfg(test)]
 use serde_json::Value;
-use std::sync::Arc;
 use tracing::warn;
+use {bytes::Bytes, std::sync::Arc};
 
 /// Map an HTTP status code to its Prometheus label family.
 ///
@@ -213,7 +213,7 @@ where
                 .map_err(|rejection| {
                     pe(
                         protocol,
-                        crate::error::map_body_rejection(rejection, max_size, content_length),
+                        map_body_rejection(rejection, max_size, content_length),
                     )
                 })?;
 

@@ -1,11 +1,11 @@
 use super::inference::resolve_version;
 use super::*;
 use crate::callback::Protocol;
-use crate::error::AppError;
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use crate::registry::types::ModelType;
 use crate::request_context::RequestContext;
+use crate::{error::AppError, http::api_error::ApiError};
 use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
@@ -46,7 +46,7 @@ async fn model_metadata_impl(state: &AppState, model_name: &str) -> Result<Json<
     crate::validation::validate_identifier(model_name)?;
     let versions = state.registry.list_versions(model_name);
     if versions.is_empty() {
-        return Err(AppError::ModelNotFound(model_name.to_string()));
+        Err(AppError::ModelNotFound(model_name.to_string()))?;
     }
     // platform 取 active 版本优先(admin ops 不跟加权路由),无 active 取首个。
     let model_type = state
@@ -68,25 +68,25 @@ async fn model_metadata_impl(state: &AppState, model_name: &str) -> Result<Json<
 pub async fn model_metadata_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
-) -> Result<Json<Value>, AppError> {
-    model_metadata_impl(&state, &model_name).await
+) -> Result<Json<Value>, ApiError> {
+    Ok(model_metadata_impl(&state, &model_name).await?)
 }
 
 /// G16:versioned 模型元数据(规范路径含可选 versions 段)。
 pub async fn model_metadata_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     if state.registry.get(&model_name, Some(&version)).is_none() {
-        return Err(AppError::ModelNotFound(format!("{model_name}/{version}")));
+        Err(AppError::ModelNotFound(format!("{model_name}/{version}")))?;
     }
     let json = model_metadata_impl(&state, &model_name).await?;
     // 请求的版本必须存在于 versions 列表(versioned 路径语义)
     let versions = json["versions"].as_array().cloned().unwrap_or_default();
     if !versions.iter().any(|v| v == &json!(version)) {
-        return Err(AppError::ModelNotFound(format!("{model_name}/{version}")));
+        Err(AppError::ModelNotFound(format!("{model_name}/{version}")))?;
     }
     Ok(json)
 }
@@ -117,11 +117,11 @@ pub async fn list_models_handler(State(state): State<Arc<AppState>>) -> impl Int
 pub async fn list_versions_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let versions = state.registry.list_versions(&model_name);
     if versions.is_empty() {
-        return Err(AppError::ModelNotFound(model_name));
+        return Err(AppError::ModelNotFound(model_name).into());
     }
     let active = state.registry.get_active_version(&model_name);
     let versions_json: Vec<Value> = versions
@@ -173,7 +173,7 @@ fn model_ready_json(state: &AppState, model_name: &str, version: &str) -> Json<V
 pub async fn model_ready_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let active_version = state.registry.get_active_version(&model_name);
     let ready = active_version
@@ -191,7 +191,7 @@ pub async fn model_ready_handler(
 pub async fn model_ready_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     Ok(model_ready_json(&state, &model_name, &version))
@@ -284,20 +284,20 @@ pub async fn model_health_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let (resolved_version, _) = resolve_version(&state, &model_name, None, &headers).await?;
-    model_health_json(&state, &model_name, &resolved_version)
+    model_health_json(&state, &model_name, &resolved_version).map_err(ApiError::from)
 }
 
 /// Versioned model health = the explicit version (§4.4).
 pub async fn model_health_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
-    model_health_json(&state, &model_name, &version)
+    model_health_json(&state, &model_name, &version).map_err(ApiError::from)
 }
 
 // ===== Repository Index =====
@@ -405,7 +405,7 @@ async fn scan_repository(repo_path: &std::path::Path) -> Vec<Value> {
 pub async fn bare_load_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     state
         .registry
@@ -420,7 +420,7 @@ pub async fn load_model_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     cx: RequestContext,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
 
@@ -438,7 +438,7 @@ pub async fn load_model_handler(
         Err(e) => {
             return Err(AppError::Config(format!(
                 "invalid config.yaml for {model_name}/{version}: {e}"
-            )));
+            )))?;
         }
     };
     // Apply CLI model-default overrides, same as initial load (server.rs) and
@@ -493,10 +493,10 @@ async fn unload_model_impl(
         .unload_model(model_name, Some(version))
         .await?;
     if !success {
-        return Err(AppError::ModelNotFound(format!(
+        Err(AppError::ModelNotFound(format!(
             "{} version {} not loaded",
             model_name, version
-        )));
+        )))?;
     }
 
     // Re-check if any loaded models still have hot_reload enabled
@@ -529,7 +529,7 @@ pub async fn unload_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     cx: RequestContext,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let active = state
         .registry
@@ -544,7 +544,7 @@ pub async fn unload_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     cx: RequestContext,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     unload_model_impl(&state, &cx, &model_name, &version).await?;
@@ -561,13 +561,13 @@ pub async fn reload_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     cx: RequestContext,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let active = state
         .registry
         .get_active_version(&model_name)
         .ok_or_else(|| AppError::ModelNotFound(format!("{} has no active version", model_name)))?;
-    reload_model_impl(&state, &cx, &model_name, &active).await
+    Ok(reload_model_impl(&state, &cx, &model_name, &active).await?)
 }
 
 /// Versioned reload targets the explicit version (§4.4).
@@ -575,10 +575,10 @@ pub async fn reload_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     cx: RequestContext,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
-    reload_model_impl(&state, &cx, &model_name, &version).await
+    Ok(reload_model_impl(&state, &cx, &model_name, &version).await?)
 }
 
 async fn reload_model_impl(
@@ -593,10 +593,10 @@ async fn reload_model_impl(
         .reload_model(model_name, Some(version))
         .await?;
     if !success {
-        return Err(AppError::ModelNotFound(format!(
+        Err(AppError::ModelNotFound(format!(
             "{} version {} not loaded",
             model_name, version
-        )));
+        )))?;
     }
     crate::audit::control_plane(
         Some(cx),
@@ -703,10 +703,10 @@ pub(crate) async fn delete_version_impl(
     // mutation — refuse by default, force overrides (G4 then logs the
     // resulting active state below).
     if was_active && !force {
-        return Err(AppError::Conflict(format!(
+        Err(AppError::Conflict(format!(
             "version {} of model {} is the active version; pass ?force=true to override",
             version, model_name
-        )));
+        )))?;
     }
     let was_loaded = state.registry.get(model_name, Some(version)).is_some();
 
@@ -809,7 +809,7 @@ pub async fn delete_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     Query(query): Query<DeleteQuery>,
     cx: RequestContext,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     delete_version_impl(
         &state,
         &state.access_control,
@@ -1020,7 +1020,7 @@ pub(crate) async fn repository_drift_core(
 
 pub async fn repository_drift_handler(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     let (missing, unconfigured) = repository_drift_core(&state, None).await?;
     Ok(Json(json!({
         "configured_missing": missing
@@ -1122,7 +1122,7 @@ pub(crate) async fn delete_versions_core(
     let to_delete: Vec<String> = match (keep, versions) {
         (Some(keep), None) => {
             if keep == 0 {
-                return Err(AppError::Validation("keep must be >= 1".to_string()));
+                Err(AppError::Validation("keep must be >= 1".to_string()))?;
             }
             versions_to_delete_keep(&disk_versions(&state.repo_path, model_name).await, keep)
         }
@@ -1135,7 +1135,7 @@ pub(crate) async fn delete_versions_core(
         _ => {
             return Err(AppError::Validation(
                 "body must contain either \"keep\" or \"versions\"".to_string(),
-            ))
+            ));
         }
     };
 
@@ -1164,11 +1164,11 @@ pub(crate) async fn delete_versions_core(
             .map(|(v, e)| format!("{}: {}", v, e))
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(AppError::Internal(format!(
+        Err(AppError::Internal(format!(
             "all {} version(s) failed to delete: {}",
             failed.len(),
             summary
-        )));
+        )))?;
     }
 
     Ok((deleted, failed))
@@ -1180,7 +1180,7 @@ pub async fn delete_versions_handler(
     Query(query): Query<DeleteQuery>,
     cx: RequestContext,
     ApiJson(body): ApiJson<DeleteVersionsRequest>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     let (deleted, failed) = delete_versions_core(
         &state,
         &state.access_control,
@@ -1276,10 +1276,10 @@ pub(crate) async fn delete_model_core(
     // E3: whole-model delete is the biggest accident surface — refuse while
     // an active version exists unless forced.
     if state.registry.get_active_version(model_name).is_some() && !force {
-        return Err(AppError::Conflict(format!(
+        Err(AppError::Conflict(format!(
             "model {} has an active version; pass ?force=true to override",
             model_name
-        )));
+        )))?;
     }
 
     // Unload every loaded version (registry-driven — disk-only versions are
@@ -1367,7 +1367,7 @@ pub async fn delete_model_handler(
     Path(model_name): Path<String>,
     Query(query): Query<DeleteQuery>,
     cx: RequestContext,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     delete_model_core(
         &state,
         &state.access_control,
@@ -1397,7 +1397,7 @@ pub async fn set_routing_handler(
     Path(model_name): Path<String>,
     cx: RequestContext,
     ApiJson(body): ApiJson<SetRoutingRequest>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     for v in body.weights.keys() {
         crate::validation::validate_version(v)?;
@@ -1435,7 +1435,7 @@ pub async fn activate_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     cx: RequestContext,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
 
@@ -1453,10 +1453,10 @@ pub async fn activate_version_handler(
             Some(&version),
             &format!("failed: not ready; previous_active={previous:?}"),
         );
-        return Err(AppError::ModelNotReady(format!(
+        Err(AppError::ModelNotReady(format!(
             "Model {} version {} is not ready",
             model_name, version
-        )));
+        )))?;
     }
     // Explicit activate is a hard cutover (§4.3): the target version gets all
     // weighted traffic. Registry-level activate stays pointer-only so
@@ -2845,7 +2845,7 @@ mod load_config_failure_tests {
         .await
         .expect_err("an invalid config.yaml must fail the load, not be dropped");
 
-        match err {
+        match err.0 {
             AppError::Config(msg) => assert!(
                 msg.contains("invalid config.yaml"),
                 "the error must name the config problem: {msg}"

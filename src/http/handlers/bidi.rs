@@ -8,7 +8,6 @@
 use super::inference::{build_request_meta, resolve_version};
 use super::{enforce_auth, enforce_rate_limit, is_json_content_type};
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
-use crate::error::{AppError, ProtocolError};
 use crate::http::protocol_adapter::{h2_error_frame, render_h2_frame};
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
@@ -19,6 +18,7 @@ use crate::streaming;
 use crate::streaming::lpm;
 #[cfg(test)]
 use crate::transport::zmq::WorkerZmqClient;
+use crate::{error::AppError, http::api_error::ProtocolError};
 use axum::{
     body::Body,
     extract::{Path, State},

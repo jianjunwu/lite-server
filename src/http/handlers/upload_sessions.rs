@@ -12,7 +12,7 @@
 //! inherited from the multipart path.
 
 use super::files::{finalize_upload, StagedUploadFile, UploadQuery};
-use super::{ApiJson, ApiQuery, AppError, AppState};
+use super::{ApiError, ApiJson, ApiQuery, AppError, AppState};
 use crate::request_context::RequestContext;
 use axum::{
     body::Body,
@@ -168,10 +168,10 @@ fn sanitize_upload_name(name: &str) -> Result<String, AppError> {
         .to_string_lossy()
         .to_string();
     if safe.is_empty() || safe.starts_with('.') {
-        return Err(AppError::Validation(format!(
+        Err(AppError::Validation(format!(
             "invalid upload file name: {}",
             name
-        )));
+        )))?;
     }
     Ok(safe)
 }
@@ -186,9 +186,9 @@ async fn load_session(
     let staging = staging_dir(&state.repo_path, sid)?;
     let meta = read_meta(&staging).await?;
     if meta.model != model || meta.version != version {
-        return Err(AppError::ModelNotFound(
+        Err(AppError::ModelNotFound(
             "upload session not found".to_string(),
-        ));
+        ))?;
     }
     Ok((staging, meta))
 }
@@ -210,15 +210,15 @@ pub async fn create_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     ApiJson(body): ApiJson<InitRequest>,
-) -> Result<(axum::http::StatusCode, Json<Value>), AppError> {
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
 
     if body.files.is_empty() || body.files.len() > MAX_SESSION_FILES {
-        return Err(AppError::Validation(format!(
+        Err(AppError::Validation(format!(
             "a session declares 1..={} files",
             MAX_SESSION_FILES
-        )));
+        )))?;
     }
 
     let mut files = Vec::with_capacity(body.files.len());
@@ -228,9 +228,9 @@ pub async fn create_upload_session(
         let is_lma = safe.ends_with(".lma");
         // Multipart parity: a version upload accepts a single .lma artifact.
         if is_lma && files.iter().any(|e: &SessionFile| e.is_lma) {
-            return Err(AppError::InvalidRequestBody(
+            Err(AppError::InvalidRequestBody(
                 "a version upload accepts a single .lma artifact".to_string(),
-            ));
+            ))?;
         }
         total = total.saturating_add(f.size);
         files.push(SessionFile {
@@ -244,10 +244,10 @@ pub async fn create_upload_session(
     // upload bytes), not after the bytes already landed.
     if let Some(max) = state.config.server.max_upload_bytes {
         if total > max {
-            return Err(AppError::PayloadTooLarge {
+            Err(AppError::PayloadTooLarge {
                 max_size: max as usize,
                 actual_size: Some(total),
-            });
+            })?;
         }
     }
 
@@ -268,10 +268,10 @@ pub async fn create_upload_session(
         }
     }
     if active >= MAX_ACTIVE_SESSIONS {
-        return Err(AppError::Conflict(format!(
+        Err(AppError::Conflict(format!(
             "too many active upload sessions for {}/{} (max {}); resume or delete one first",
             model_name, version, MAX_ACTIVE_SESSIONS
-        )));
+        )))?;
     }
 
     let sid = uuid::Uuid::new_v4().to_string();
@@ -301,7 +301,7 @@ pub async fn create_upload_session(
 pub async fn get_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version, sid)): Path<(String, String, String)>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     let (staging, meta) = load_session(&state, &model_name, &version, &sid).await?;
@@ -351,7 +351,7 @@ pub async fn put_session_chunk(
         u64,
     )>,
     body: Body,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     let (staging, meta) = load_session(&state, &model_name, &version, &sid).await?;
@@ -364,10 +364,10 @@ pub async fn put_session_chunk(
         .ok_or_else(|| AppError::Validation(format!("file index {} out of range", file_index)))?;
     let expected = expected_chunks(file.size, meta.chunk_size);
     if chunk_index >= expected {
-        return Err(AppError::Validation(format!(
+        Err(AppError::Validation(format!(
             "chunk index {} out of range (file {} expects {} chunks)",
             chunk_index, file_index, expected
-        )));
+        )))?;
     }
     // Strict per-chunk length: non-final chunks are exactly chunk_size, the
     // final one the remainder. `complete` re-verifies these lengths from
@@ -416,10 +416,10 @@ pub async fn put_session_chunk(
             .map_err(AppError::Io)?;
         file_out.sync_all().await.map_err(AppError::Io)?;
         if written != want {
-            return Err(AppError::InvalidRequestBody(format!(
+            Err(AppError::InvalidRequestBody(format!(
                 "chunk {} expects exactly {} bytes (got {})",
                 chunk_index, want, written
-            )));
+            )))?;
         }
         Ok(())
     }
@@ -427,7 +427,7 @@ pub async fn put_session_chunk(
     drop(file_out);
     if let Err(e) = write_result {
         let _ = tokio::fs::remove_file(&part).await;
-        return Err(e);
+        Err(e)?;
     }
 
     // Critical section: meta state check + the atomic rename. The body is
@@ -453,14 +453,14 @@ pub async fn put_session_chunk(
             if !meta_path(&staging).is_file() {
                 let _ = tokio::fs::remove_dir_all(&staging).await;
             }
-            return Err(e);
+            return Err(e.into());
         }
     };
     if meta.state != SessionState::Uploading {
         let _ = tokio::fs::remove_file(&part).await;
-        return Err(AppError::Conflict(
+        Err(AppError::Conflict(
             "session is completing; no further chunks accepted".to_string(),
-        ));
+        ))?;
     }
     tokio::fs::rename(&part, &final_path)
         .await
@@ -470,9 +470,9 @@ pub async fn put_session_chunk(
     // would linger as an orphan without session.json.
     if !meta_path(&staging).is_file() {
         let _ = tokio::fs::remove_dir_all(&staging).await;
-        return Err(AppError::ModelNotFound(
+        Err(AppError::ModelNotFound(
             "upload session not found".to_string(),
-        ));
+        ))?;
     }
     touch_meta(&staging).await;
 
@@ -487,7 +487,7 @@ pub async fn complete_upload_session(
     Path((model_name, version, sid)): Path<(String, String, String)>,
     ApiQuery(query): ApiQuery<UploadQuery>,
     cx: RequestContext,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     // Existence + model/version binding check (meta itself is re-read under
@@ -503,9 +503,9 @@ pub async fn complete_upload_session(
     // Re-read under the lock: a concurrent complete may have advanced state.
     let meta = read_meta(&staging).await?;
     if meta.state != SessionState::Uploading {
-        return Err(AppError::Conflict(
+        Err(AppError::Conflict(
             "session is already completing".to_string(),
-        ));
+        ))?;
     }
 
     // Every declared chunk must be on disk, WITH its strict length. The
@@ -517,11 +517,11 @@ pub async fn complete_upload_session(
         let expected = expected_chunks(f.size, meta.chunk_size);
         let received = scan_received(&staging, i).await;
         if received.len() as u64 != expected {
-            return Err(AppError::Conflict(format!(
+            Err(AppError::Conflict(format!(
                 "file '{}' is missing {} chunks",
                 f.name,
                 expected - received.len() as u64
-            )));
+            )))?;
         }
         verify_chunk_lengths(&staging, i, f, meta.chunk_size).await?;
     }
@@ -578,7 +578,7 @@ pub async fn complete_upload_session(
             let mut revert = completing;
             revert.state = SessionState::Uploading;
             let _ = write_meta(&staging, &revert).await;
-            Err(e)
+            Err(e.into())
         }
     }
 }
@@ -591,7 +591,7 @@ pub async fn complete_upload_session(
 async fn remove_completed_staging(staging: &std::path::Path) -> std::io::Result<()> {
     if let Err(e) = tokio::fs::remove_dir_all(staging.join(".chunks")).await {
         if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(e);
+            Err(e)?;
         }
     }
     tokio::fs::remove_dir_all(staging).await
@@ -631,7 +631,7 @@ async fn assemble_and_finalize(
         let assembled = assemble_file(staging, i, f, meta.chunk_size, &dest).await;
         if let Err(e) = assembled {
             let _ = tokio::fs::remove_file(&dest).await;
-            return Err(e);
+            Err(e)?;
         }
         staged.push(StagedUploadFile {
             name: f.name.clone(),
@@ -686,10 +686,10 @@ async fn verify_chunk_lengths(
             .map_err(AppError::Io)?
             .len();
         if got != want {
-            return Err(AppError::InvalidRequestBody(format!(
+            Err(AppError::InvalidRequestBody(format!(
                 "chunk {} of '{}' holds {} bytes, expected {} — re-upload it",
                 ci, file.name, got, want
-            )));
+            )))?;
         }
     }
     Ok(())
@@ -725,18 +725,18 @@ async fn assemble_file(
     out.sync_all().await.map_err(AppError::Io)?;
 
     if total != file.size {
-        return Err(AppError::InvalidRequestBody(format!(
+        Err(AppError::InvalidRequestBody(format!(
             "assembled size mismatch for '{}': declared {} bytes, got {}",
             file.name, file.size, total
-        )));
+        )))?;
     }
     if let (Some(h), Some(declared)) = (hasher, file.sha256.as_ref()) {
         let actual = format!("{:x}", h.finalize());
         if &actual != declared {
-            return Err(AppError::InvalidRequestBody(format!(
+            Err(AppError::InvalidRequestBody(format!(
                 "sha256 mismatch for '{}': declared {}, assembled {}",
                 file.name, declared, actual
-            )));
+            )))?;
         }
     }
     Ok(())
@@ -746,7 +746,7 @@ async fn assemble_file(
 pub async fn delete_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version, sid)): Path<(String, String, String)>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     let (staging, _meta) = load_session(&state, &model_name, &version, &sid).await?;
@@ -776,7 +776,7 @@ pub async fn delete_upload_session(
                 retries += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            Err(e) => return Err(AppError::Io(e)),
+            Err(e) => return Err(AppError::Io(e).into()),
         }
     }
 }

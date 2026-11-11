@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use crate::http::api_error::ApiError;
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
 use axum::{
@@ -183,7 +184,7 @@ fn timeline_headers() -> [(HeaderName, String); 2] {
 
 pub async fn timeline_handler(
     Query(query): Query<TimelineQuery>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<impl IntoResponse, ApiError> {
     let step = parse_step(&query)?;
     let snapshots: Vec<_> = crate::metrics::aggregator::TIMELINE
         .all_snapshots()
@@ -218,7 +219,7 @@ pub async fn timeline_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     Query(query): Query<TimelineQuery>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<impl IntoResponse, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let step = parse_step(&query)?;
     let version = state
@@ -232,7 +233,7 @@ pub async fn timeline_model_handler(
 pub async fn timeline_model_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     Query(query): Query<TimelineQuery>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<impl IntoResponse, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     let step = parse_step(&query)?;
@@ -262,7 +263,7 @@ pub async fn accelerator_handler() -> impl IntoResponse {
 
 pub async fn compare_versions_handler(
     Path(model_name): Path<String>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     match crate::metrics::aggregator::VersionComparator::compare(
         &crate::metrics::aggregator::TIMELINE,
@@ -271,9 +272,8 @@ pub async fn compare_versions_handler(
     .await
     {
         Some(comp) => Ok(Json(json!(comp))),
-        None => Err(AppError::ModelNotFound(format!(
-            "No timeline data for model {}",
-            model_name
-        ))),
+        None => Err(
+            AppError::ModelNotFound(format!("No timeline data for model {}", model_name)).into(),
+        ),
     }
 }

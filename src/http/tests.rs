@@ -835,7 +835,8 @@ async fn test_observability_headers_on_error_responses() {
         .route(
             "/test",
             axum::routing::get(|| async {
-                let err: AppError = AppError::ModelNotFound("test".into());
+                let err =
+                    crate::http::api_error::ApiError::from(AppError::ModelNotFound("test".into()));
                 err.into_response()
             }),
         )

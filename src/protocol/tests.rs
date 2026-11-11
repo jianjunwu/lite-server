@@ -7,7 +7,8 @@
 
 use super::detect;
 use super::{render, ApiProtocol, ErrorStatus};
-use crate::error::{AppError, ModelErrorData, ProtocolError};
+use crate::error::{AppError, ModelErrorData};
+use crate::http::api_error::ProtocolError;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 
@@ -503,7 +504,7 @@ fn test_protocol_error_from_apperror_defaults_legacy() {
 #[tokio::test]
 async fn test_protocol_error_matches_apperror_shim() {
     let shim_body = axum::body::to_bytes(
-        AppError::ModelNotFound("bert".into())
+        crate::http::api_error::ApiError::from(AppError::ModelNotFound("bert".into()))
             .into_response()
             .into_body(),
         4096,

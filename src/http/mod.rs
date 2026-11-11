@@ -1,3 +1,4 @@
+pub mod api_error;
 pub mod context;
 pub mod cors;
 pub(crate) mod decompress;
@@ -9,7 +10,8 @@ pub mod routes;
 pub mod state;
 
 use crate::config::{unix_socket_path, Config};
-use crate::error::{AppError, ProtocolError};
+use crate::error::AppError;
+use crate::http::api_error::{ApiError, ProtocolError};
 use crate::http::routes::create_routes;
 use crate::http::state::AppState;
 use crate::inference_queue::InferenceQueue;
@@ -414,7 +416,7 @@ async fn access_control_middleware(
         },
         is_loopback,
     ) {
-        return AppError::Unauthorized("access denied".into()).into_response();
+        return ApiError::from(AppError::Unauthorized("access denied".into())).into_response();
     }
     if admin_request_is_cross_site(class, &ac, &request) {
         tracing::warn!(
@@ -424,9 +426,9 @@ async fn access_control_middleware(
             "rejected a cross-site admin request: the loopback peer admits the connection, \
              but the announced Origin/Referer names a different site"
         );
-        return AppError::Unauthorized(
+        return ApiError::from(AppError::Unauthorized(
             "cross-site admin request denied (Origin/Referer does not match Host)".into(),
-        )
+        ))
         .into_response();
     }
     next.run(request).await

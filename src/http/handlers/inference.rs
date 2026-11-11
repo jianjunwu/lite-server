@@ -1,10 +1,10 @@
 use super::*;
 use crate::application::ir::ProtocolCodec;
-use crate::error::{AppError, ProtocolError};
 use crate::http::state::AppState;
 use crate::registry::types::ModelType;
 use crate::request_context::{ProtocolHint, RequestContext};
 use crate::worker::protocol::WorkerResponseStatus;
+use crate::{error::AppError, http::api_error::ProtocolError};
 use crate::{metrics::prometheus, proto::liteserver as pb};
 use axum::{
     extract::{Path, State},

@@ -4,7 +4,6 @@ use crate::application::ir::{ClientProtocol, ProtocolCodec};
 use crate::application::stream_port::{
     StreamRecvElapsed, WorkerStreamHandle, WorkerStreamOpen, WorkerStreamSession,
 };
-use crate::error::{AppError, ProtocolError};
 use crate::http::protocol_adapter::{
     render_sse_frame, render_ws_frame, sse_error_event, ws_coded_error_frame, ws_error_frame,
 };
@@ -14,6 +13,7 @@ use crate::proto::liteserver as pb;
 use crate::request_context::{ProtocolHint, RequestContext};
 use crate::streaming;
 use crate::transport::zmq::WorkerZmqClient;
+use crate::{error::AppError, http::api_error::ProtocolError};
 use axum::extract::ws::{Message, WebSocket};
 use axum::response::sse::{Event, Sse};
 use axum::{

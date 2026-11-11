@@ -1,4 +1,4 @@
-use super::{ApiQuery, AppError, AppState};
+use super::{ApiError, ApiQuery, AppError, AppState};
 use crate::request_context::RequestContext;
 use axum::{
     extract::{Multipart, Path, State},
@@ -71,7 +71,7 @@ pub async fn upload_model_handler(
     Path((model_name, version)): Path<(String, String)>,
     ApiQuery(query): ApiQuery<UploadQuery>,
     mut multipart: Multipart,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
 
@@ -114,9 +114,9 @@ pub async fn upload_model_handler(
             // packages merged into one staging dir have no defined
             // placement/retention semantics.
             if staged.iter().any(|f| f.is_lma) {
-                return Err(AppError::InvalidRequestBody(
+                Err(AppError::InvalidRequestBody(
                     "a version upload accepts a single .lma artifact".to_string(),
-                ));
+                ))?;
             }
             // B1: strip any path components (same rule as the raw branch)
             // — multer returns the filename unsanitized, so a `../` or
@@ -127,10 +127,9 @@ pub async fn upload_model_handler(
                 .to_string_lossy()
                 .to_string();
             if safe_name.is_empty() || safe_name.starts_with('.') || !safe_name.ends_with(".lma") {
-                return Err(AppError::Validation(format!(
-                    "invalid .lma file name: {}",
-                    filename
-                )));
+                return Err(
+                    AppError::Validation(format!("invalid .lma file name: {}", filename)).into(),
+                );
             }
             let tmp_file = staging.join(&safe_name);
             total_bytes = stream_field_to_file(
@@ -177,7 +176,7 @@ pub async fn upload_model_handler(
     }
 
     if staged.is_empty() {
-        return Err(AppError::Validation("no files uploaded".to_string()));
+        Err(AppError::Validation("no files uploaded".to_string()))?;
     }
 
     // Optionally auto-load after upload; `loaded` reports the real outcome
@@ -388,12 +387,12 @@ pub(crate) async fn finalize_upload(
             // Model-level (F8): exactly one .lma and no raw files — there
             // is no URL version to place raw content under.
             if has_raw || staged.len() != 1 || !staged[0].is_lma {
-                return Err(AppError::InvalidRequestBody(format!(
+                Err(AppError::InvalidRequestBody(format!(
                     "model-level upload accepts a single .lma artifact; \
                      raw files need the versioned endpoint \
                      /v2/repository/models/{}/versions/{{v}}/upload",
                     model_name
-                )));
+                )))?;
             }
             // Unpack without a version expectation — the version is read
             // from the manifest below and validated against the URL model
@@ -410,10 +409,10 @@ pub(crate) async fn finalize_upload(
                 AppError::Validation("artifact manifest lacks a name".to_string())
             })?;
             if manifest_name != model_name {
-                return Err(AppError::InvalidRequestBody(format!(
+                Err(AppError::InvalidRequestBody(format!(
                     "artifact is for model '{}', not '{}'",
                     manifest_name, model_name
-                )));
+                )))?;
             }
             let mversion = manifest["version"].as_str().ok_or_else(|| {
                 AppError::Validation("artifact manifest lacks a version".to_string())
@@ -505,10 +504,10 @@ pub(crate) async fn finalize_upload(
             .join(&effective_version)
             .exists()
     {
-        return Err(AppError::Conflict(format!(
+        Err(AppError::Conflict(format!(
             "version {} of model {} already exists; pass ?force=true to overwrite",
             effective_version, model_name
-        )));
+        )))?;
     }
 
     // H3: move staged content into place — version dirs via swap semantics
@@ -607,7 +606,7 @@ pub async fn upload_model_package_handler(
     ApiQuery(query): ApiQuery<UploadQuery>,
     cx: RequestContext,
     mut multipart: Multipart,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
 
     let staging = state
@@ -638,17 +637,17 @@ pub async fn upload_model_package_handler(
             .to_string();
 
         if !filename.ends_with(".lma") {
-            return Err(AppError::InvalidRequestBody(format!(
+            Err(AppError::InvalidRequestBody(format!(
                 "model-level upload accepts a single .lma artifact (got '{}'); \
                  raw files need the versioned endpoint \
                  /v2/repository/models/{}/versions/{{v}}/upload",
                 filename, model_name
-            )));
+            )))?;
         }
         if !staged.is_empty() {
-            return Err(AppError::InvalidRequestBody(
+            Err(AppError::InvalidRequestBody(
                 "model-level upload accepts a single .lma artifact".to_string(),
-            ));
+            ))?;
         }
 
         // B1: strip any path components (same rule as the raw branch of
@@ -661,10 +660,9 @@ pub async fn upload_model_package_handler(
             .to_string_lossy()
             .to_string();
         if safe_name.is_empty() || safe_name.starts_with('.') || !safe_name.ends_with(".lma") {
-            return Err(AppError::Validation(format!(
-                "invalid .lma file name: {}",
-                filename
-            )));
+            return Err(
+                AppError::Validation(format!("invalid .lma file name: {}", filename)).into(),
+            );
         }
         let tmp_file = staging.join(&safe_name);
         total_bytes = stream_field_to_file(
@@ -682,7 +680,7 @@ pub async fn upload_model_package_handler(
     }
 
     if staged.is_empty() {
-        return Err(AppError::Validation("no files uploaded".to_string()));
+        Err(AppError::Validation("no files uploaded".to_string()))?;
     }
 
     let auto_load = query.load.unwrap_or(true);
@@ -753,10 +751,10 @@ async fn stream_field_to_file(
         let new_total = total + chunk.len() as u64;
         if let Some(max) = max_total {
             if new_total > max {
-                return Err(AppError::PayloadTooLarge {
+                Err(AppError::PayloadTooLarge {
                     max_size: max as usize,
                     actual_size: Some(new_total),
-                });
+                })?;
             }
         }
         tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
@@ -1038,7 +1036,7 @@ pub async fn download_model_handler(
     ApiQuery(query): ApiQuery<DownloadQuery>,
     cx: RequestContext,
     headers: axum::http::HeaderMap,
-) -> Result<Response, AppError> {
+) -> Result<Response, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
     download_version_impl(
@@ -1050,6 +1048,7 @@ pub async fn download_model_handler(
         &headers,
     )
     .await
+    .map_err(ApiError::from)
 }
 
 /// Shared download resolution (HTTP versioned/model-level endpoints + the
@@ -1087,38 +1086,38 @@ pub(crate) async fn resolve_download_source(
     let model_dir = crate::validation::resolve_model_dir(&state.repo_path, model_name, version)?;
 
     if !model_dir.exists() {
-        return Err(AppError::ModelNotFound(format!(
+        Err(AppError::ModelNotFound(format!(
             "{} version {} not found",
             model_name, version
-        )));
+        )))?;
     }
 
     // Single file download
     if let Some(file_name) = file {
         // Validate file name doesn't contain path separators
         if file_name.contains("..") || file_name.contains('/') || file_name.contains('\\') {
-            return Err(AppError::Validation("invalid file name".to_string()));
+            Err(AppError::Validation("invalid file name".to_string()))?;
         }
         let file_path = model_dir.join(file_name);
         // F6: a directory is not a downloadable file — 400, not the raw
         // Io 500 the read path would produce. A missing file is a 404.
         if file_path.is_dir() {
-            return Err(AppError::Validation(format!(
+            Err(AppError::Validation(format!(
                 "{} is a directory; ?file= must name a single file",
                 file_name
-            )));
+            )))?;
         }
         if !file_path.exists() {
-            return Err(AppError::ModelNotFound(format!(
+            Err(AppError::ModelNotFound(format!(
                 "file {} not found in {} version {}",
                 file_name, model_name, version
-            )));
+            )))?;
         }
         // Ensure resolved path is inside model_dir
         let canonical_file = file_path.canonicalize().map_err(AppError::Io)?;
         let canonical_dir = model_dir.canonicalize().map_err(AppError::Io)?;
         if !canonical_file.starts_with(&canonical_dir) {
-            return Err(AppError::Validation("path traversal rejected".to_string()));
+            Err(AppError::Validation("path traversal rejected".to_string()))?;
         }
 
         let md = tokio::fs::metadata(&canonical_file)
@@ -1203,10 +1202,10 @@ pub(crate) async fn resolve_download_source(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Internal(format!(
+        Err(AppError::Internal(format!(
             "pack failed: {}",
             stderr.trim()
-        )));
+        )))?;
     }
 
     // Find the generated .lma file
@@ -1225,7 +1224,7 @@ pub(crate) async fn resolve_download_source(
     }
 
     let Some(lma_path) = lma_file else {
-        return Err(AppError::Internal("pack produced no .lma file".to_string()));
+        return Err(AppError::Internal("pack produced no .lma file".to_string()))?;
     };
 
     let md = tokio::fs::metadata(&lma_path).await.map_err(AppError::Io)?;
@@ -1334,7 +1333,7 @@ async fn download_version_impl(
             format!(" range={}-{}", start, end),
         ),
         ByteRange::Unsatisfiable => {
-            return Err(AppError::RangeNotSatisfiable { size: src.size });
+            return Err(AppError::RangeNotSatisfiable { size: src.size })?;
         }
     };
 
@@ -1408,7 +1407,7 @@ pub async fn download_model_package_handler(
     ApiQuery(query): ApiQuery<ModelDownloadQuery>,
     cx: RequestContext,
     headers: axum::http::HeaderMap,
-) -> Result<Response, AppError> {
+) -> Result<Response, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let version = match query.version {
         Some(v) => {
@@ -1434,6 +1433,7 @@ pub async fn download_model_package_handler(
         &headers,
     )
     .await
+    .map_err(ApiError::from)
 }
 
 // ===== List Files =====
@@ -1458,10 +1458,10 @@ pub(crate) async fn list_files_impl(
     let model_dir = crate::validation::resolve_model_dir(&state.repo_path, model_name, version)?;
 
     if !model_dir.exists() {
-        return Err(AppError::ModelNotFound(format!(
+        Err(AppError::ModelNotFound(format!(
             "{} version {} not found",
             model_name, version
-        )));
+        )))?;
     }
 
     let mut files = Vec::new();
@@ -1494,7 +1494,7 @@ pub(crate) async fn list_files_impl(
 pub async fn list_files_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, ApiError> {
     let files = list_files_impl(&state, &model_name, &version).await?;
     Ok(Json(json!({
         "model": model_name,

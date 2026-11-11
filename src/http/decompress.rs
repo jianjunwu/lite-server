@@ -66,7 +66,7 @@ pub(crate) async fn request_decompression_middleware(req: Request, next: Next) -
         _ => {
             tracing::debug!(encoding = %encoding, "rejecting unsupported content encoding");
             let protocol = crate::http::handlers::rejection_protocol(&req);
-            crate::error::ProtocolError {
+            crate::http::api_error::ProtocolError {
                 error: crate::error::AppError::UnsupportedMediaType(format!(
                     "unsupported content encoding '{encoding}'; only gzip is supported"
                 )),
@@ -116,8 +116,8 @@ mod tests {
     async fn bytes_or_envelope(body: Result<Bytes, BytesRejection>) -> Response {
         match body {
             Ok(b) => b.into_response(),
-            Err(rej) => crate::error::ProtocolError {
-                error: crate::error::map_body_rejection(rej, 1024, None),
+            Err(rej) => crate::http::api_error::ProtocolError {
+                error: crate::http::api_error::map_body_rejection(rej, 1024, None),
                 protocol: crate::protocol::ApiProtocol::Legacy,
             }
             .into_response(),
