@@ -53,29 +53,6 @@ enum ProtocolAxis {
     Grpc,
 }
 
-/// Abstract read-only header lookup so `check` is testable without coupling to
-/// axum/tonic header types. Impl'd for `axum::http::HeaderMap` (HTTP middleware)
-/// and `tonic::metadata::MetadataMap` (gRPC interceptor); `HashMap` in tests.
-pub trait HeaderLookup {
-    fn header(&self, name: &str) -> Option<String>;
-}
-
-impl HeaderLookup for axum::http::HeaderMap {
-    fn header(&self, name: &str) -> Option<String> {
-        self.get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from)
-    }
-}
-
-impl HeaderLookup for tonic::metadata::MetadataMap {
-    fn header(&self, name: &str) -> Option<String> {
-        self.get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from)
-    }
-}
-
 /// One resolved cell (class × protocol) after env/file/value resolution.
 #[derive(Debug, Clone, Default)]
 enum ResolvedControl {
@@ -261,13 +238,13 @@ impl AccessControl {
         &self,
         class: EndpointClass,
         protocol: Protocol,
-        headers: &dyn HeaderLookup,
+        headers: impl Fn(&str) -> Option<String>,
         is_loopback: bool,
     ) -> bool {
         let axis = protocol_axis(protocol);
         match self.cell(class, axis) {
             ResolvedControl::Public => true,
-            ResolvedControl::Key { header, secret, .. } => match headers.header(header) {
+            ResolvedControl::Key { header, secret, .. } => match headers(header) {
                 Some(presented) => ct_eq(presented.as_bytes(), secret),
                 None => false,
             },
@@ -500,8 +477,8 @@ impl OpenaiAuthGate {
     /// Authorize a /v1 request: `authorization` header → accept `Bearer <key>`
     /// (scheme case-insensitive) or the bare value; any other configured header
     /// → full-value comparison (access-control semantics).
-    pub fn check(&self, headers: &dyn HeaderLookup) -> bool {
-        let Some(presented) = headers.header(&self.header) else {
+    pub fn check(&self, headers: impl Fn(&str) -> Option<String>) -> bool {
+        let Some(presented) = headers(&self.header) else {
             return false;
         };
         if self.header.eq_ignore_ascii_case("authorization") {
@@ -619,11 +596,9 @@ mod tests {
     use crate::config::{AccessControlConfig, EndpointControl, HealthControl, ProtocolControl};
     use std::collections::HashMap;
 
-    // HashMap impl for tests (production uses HeaderMap / MetadataMap).
-    impl HeaderLookup for HashMap<String, String> {
-        fn header(&self, name: &str) -> Option<String> {
-            self.get(name).cloned()
-        }
+    /// Adapt a test map to the header-lookup closure the policy takes.
+    fn lookup(m: &HashMap<String, String>) -> impl Fn(&str) -> Option<String> + '_ {
+        |name| m.get(name).cloned()
     }
 
     fn hdrs(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -684,11 +659,11 @@ mod tests {
         let ac = AccessControl::default();
         let h: HashMap<String, String> = HashMap::new();
         assert!(
-            ac.check(EndpointClass::Admin, Protocol::Http, &h, true),
+            ac.check(EndpointClass::Admin, Protocol::Http, lookup(&h), true),
             "loopback admin passes"
         );
         assert!(
-            !ac.check(EndpointClass::Admin, Protocol::Http, &h, false),
+            !ac.check(EndpointClass::Admin, Protocol::Http, lookup(&h), false),
             "non-loopback admin denied (fail-closed)"
         );
     }
@@ -697,9 +672,9 @@ mod tests {
     fn default_inference_and_health_public() {
         let ac = AccessControl::default();
         let h: HashMap<String, String> = HashMap::new();
-        assert!(ac.check(EndpointClass::Inference, Protocol::Http, &h, false));
-        assert!(ac.check(EndpointClass::Health, Protocol::Http, &h, false));
-        assert!(ac.check(EndpointClass::Inference, Protocol::Grpc, &h, false));
+        assert!(ac.check(EndpointClass::Inference, Protocol::Http, lookup(&h), false));
+        assert!(ac.check(EndpointClass::Health, Protocol::Http, lookup(&h), false));
+        assert!(ac.check(EndpointClass::Inference, Protocol::Grpc, lookup(&h), false));
     }
 
     // ===== key mode =====
@@ -717,20 +692,20 @@ mod tests {
         assert!(ac.check(
             EndpointClass::Admin,
             Protocol::Http,
-            &hdrs(&[("x-api-key", "s3cr3t")]),
+            lookup(&hdrs(&[("x-api-key", "s3cr3t")])),
             false
         ));
         assert!(!ac.check(
             EndpointClass::Admin,
             Protocol::Http,
-            &hdrs(&[("x-api-key", "wrong")]),
+            lookup(&hdrs(&[("x-api-key", "wrong")])),
             false
         ));
         assert!(
             !ac.check(
                 EndpointClass::Admin,
                 Protocol::Http,
-                &HashMap::<String, String>::new(),
+                lookup(&HashMap::<String, String>::new()),
                 false
             ),
             "missing key denied"
@@ -739,13 +714,13 @@ mod tests {
         assert!(ac.check(
             EndpointClass::Admin,
             Protocol::Grpc,
-            &hdrs(&[("api-key", "s3cr3t")]),
+            lookup(&hdrs(&[("api-key", "s3cr3t")])),
             false
         ));
         assert!(!ac.check(
             EndpointClass::Admin,
             Protocol::Grpc,
-            &hdrs(&[("api-key", "nope")]),
+            lookup(&hdrs(&[("api-key", "nope")])),
             false
         ));
     }
@@ -764,7 +739,7 @@ mod tests {
         assert!(!ac.check(
             EndpointClass::Inference,
             Protocol::Http,
-            &HashMap::<String, String>::new(),
+            lookup(&HashMap::<String, String>::new()),
             true
         ));
     }
@@ -783,7 +758,7 @@ mod tests {
             ac.check(
                 EndpointClass::Admin,
                 Protocol::Http,
-                &HashMap::<String, String>::new(),
+                lookup(&HashMap::<String, String>::new()),
                 false
             ),
             "public admin open to non-loopback"
@@ -802,19 +777,19 @@ mod tests {
         assert!(ac.check(
             EndpointClass::Health,
             Protocol::Http,
-            &hdrs(&[("x-api-key", "h")]),
+            lookup(&hdrs(&[("x-api-key", "h")])),
             false
         ));
         assert!(ac.check(
             EndpointClass::Health,
             Protocol::Grpc,
-            &hdrs(&[("x-api-key", "h")]),
+            lookup(&hdrs(&[("x-api-key", "h")])),
             false
         ));
         assert!(!ac.check(
             EndpointClass::Health,
             Protocol::Http,
-            &HashMap::<String, String>::new(),
+            lookup(&HashMap::<String, String>::new()),
             false
         ));
     }
@@ -1104,11 +1079,11 @@ mod tests {
             .unwrap()
             .expect("key 模式必须产出 gate");
         // 官方 openai SDK 的标准形式:Authorization: Bearer <key>。
-        assert!(gate.check(&hdrs(&[("authorization", "Bearer sk-secret")])));
+        assert!(gate.check(lookup(&hdrs(&[("authorization", "Bearer sk-secret")]))));
         // RFC 6750 scheme 大小写不敏感。
-        assert!(gate.check(&hdrs(&[("authorization", "bearer sk-secret")])));
+        assert!(gate.check(lookup(&hdrs(&[("authorization", "bearer sk-secret")]))));
         // 裸值等值保留(直接配完整 "Bearer xxx" 的兼容)。
-        assert!(gate.check(&hdrs(&[("authorization", "sk-secret")])));
+        assert!(gate.check(lookup(&hdrs(&[("authorization", "sk-secret")]))));
     }
 
     #[test]
@@ -1116,10 +1091,10 @@ mod tests {
         let gate = OpenaiAuthGate::build(Some(&gate_ctrl("authorization", "sk-secret")))
             .unwrap()
             .unwrap();
-        assert!(!gate.check(&hdrs(&[("authorization", "Bearer wrong")])));
-        assert!(!gate.check(&hdrs(&[("authorization", "Bearer ")])));
-        assert!(!gate.check(&hdrs(&[])), "缺 header 必须拒绝");
-        assert!(!gate.check(&hdrs(&[("authorization", "")])));
+        assert!(!gate.check(lookup(&hdrs(&[("authorization", "Bearer wrong")]))));
+        assert!(!gate.check(lookup(&hdrs(&[("authorization", "Bearer ")]))));
+        assert!(!gate.check(lookup(&hdrs(&[]))), "缺 header 必须拒绝");
+        assert!(!gate.check(lookup(&hdrs(&[("authorization", "")]))));
     }
 
     #[test]
@@ -1129,8 +1104,8 @@ mod tests {
         let gate = OpenaiAuthGate::build(Some(&gate_ctrl("x-api-key", "k")))
             .unwrap()
             .unwrap();
-        assert!(gate.check(&hdrs(&[("x-api-key", "k")])));
-        assert!(!gate.check(&hdrs(&[("x-api-key", "Bearer k")])));
+        assert!(gate.check(lookup(&hdrs(&[("x-api-key", "k")]))));
+        assert!(!gate.check(lookup(&hdrs(&[("x-api-key", "Bearer k")]))));
     }
 
     #[test]
@@ -1141,8 +1116,8 @@ mod tests {
         let gate = OpenaiAuthGate::build(Some(&gate_ctrl("Authorization", "sk-x")))
             .unwrap()
             .unwrap();
-        assert!(gate.check(&hdrs(&[("Authorization", "Bearer sk-x")])));
-        assert!(gate.check(&hdrs(&[("Authorization", "bearer sk-x")])));
+        assert!(gate.check(lookup(&hdrs(&[("Authorization", "Bearer sk-x")]))));
+        assert!(gate.check(lookup(&hdrs(&[("Authorization", "bearer sk-x")]))));
     }
 
     #[test]

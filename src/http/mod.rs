@@ -398,7 +398,13 @@ async fn access_control_middleware(
     if !ac.check(
         class,
         crate::callback::Protocol::Http,
-        request.headers(),
+        |name| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+        },
         is_loopback,
     ) {
         return AppError::Unauthorized("access denied".into()).into_response();

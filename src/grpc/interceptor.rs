@@ -98,7 +98,18 @@ pub fn service_interceptor(
             cx.request_id = Uuid::new_v4().to_string();
         }
         let is_loopback = remote.map(|a| a.ip().is_loopback()).unwrap_or(true);
-        if !access_control.check(class, Protocol::Grpc, request.metadata(), is_loopback) {
+        if !access_control.check(
+            class,
+            Protocol::Grpc,
+            |name| {
+                request
+                    .metadata()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from)
+            },
+            is_loopback,
+        ) {
             return Err(Status::unauthenticated("access denied"));
         }
         request.extensions_mut().insert(cx);

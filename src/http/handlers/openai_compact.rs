@@ -62,7 +62,12 @@ fn check_openai_gate(state: &AppState, headers: &HeaderMap) -> Result<(), AppErr
     let Some(gate) = state.openai_auth.as_ref() else {
         return Ok(());
     };
-    if gate.check(headers) {
+    if gate.check(|name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from)
+    }) {
         return Ok(());
     }
     let missing = headers
