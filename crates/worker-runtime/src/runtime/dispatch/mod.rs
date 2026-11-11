@@ -10,16 +10,18 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::StreamExt;
-use worker_protocol::{ChatRequest, CompletionRequest, EmbeddingRequest};
 use prost::Message;
 use tokio::sync::mpsc;
+use worker_protocol::{ChatRequest, CompletionRequest, EmbeddingRequest};
 
+use crate::pb::liteserver as pb;
 use worker_backend::backend::Backend;
 use worker_backend::callback::{Callback, StreamCloseReason};
-use worker_sdk::context::{Cancellation, ChangeContext, ChangeOutcome, RequestContext, TeardownContext};
+use worker_sdk::context::{
+    Cancellation, ChangeContext, ChangeOutcome, RequestContext, TeardownContext,
+};
 use worker_sdk::error::BackendError;
 use worker_sdk::metrics::{AcceleratorReading, MetricsHandle};
-use crate::pb::liteserver as pb;
 use worker_sdk::sender::{
     ActiveSequence, BidiChunk, BidiCommand, BidiOpen, BidiSender, DecoupledEvent, DecoupledSender,
     SequenceId,
@@ -178,7 +180,6 @@ impl<B: Backend> RuntimeState<B> {
             )),
         }
     }
-
 }
 
 /// Run the lifecycle teardown sequence while the builder still owns `B`.

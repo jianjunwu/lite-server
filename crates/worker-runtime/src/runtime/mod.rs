@@ -15,21 +15,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use worker_protocol::{
-    BackendKind, CapabilitySet, MetricSpec, RouteDecl, WorkerHandshakeV2, WorkerMetadata,
-    WORKER_PROTOCOL_VERSION_V2,
-};
 use prost::Message;
 use tokio::sync::mpsc;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
+use worker_protocol::{
+    BackendKind, CapabilitySet, MetricSpec, RouteDecl, WorkerHandshakeV2, WorkerMetadata,
+    WORKER_PROTOCOL_VERSION_V2,
+};
 
+use crate::pb::liteserver as pb;
 use worker_backend::backend::Backend;
 use worker_backend::callback::Callback;
 use worker_sdk::context::{Cancellation, SetupContext, WorkerConfig};
 use worker_sdk::metrics::MetricsHandle;
-use crate::pb::liteserver as pb;
 use worker_sdk::wire::Method;
 
 use dispatch::{CbState, Outcome, RuntimeState};

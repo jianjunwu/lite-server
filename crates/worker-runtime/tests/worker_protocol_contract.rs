@@ -14,13 +14,13 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use worker_runtime::pb::liteserver as pb;
+use prost::Message;
+use serde_json::json;
 use worker_protocol::{
     ChatMessage, ChatRequest, ChatResponse, CompletionRequest, CompletionResponse,
     EmbeddingRequest, EmbeddingResponse,
 };
-use prost::Message;
-use serde_json::json;
+use worker_runtime::pb::liteserver as pb;
 
 fn worker_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_echo-worker"))

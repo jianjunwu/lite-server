@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use futures::stream::BoxStream;
 use futures::FutureExt;
+use serde_json::{json, Value};
 use worker_backend::chat::OpenAiFuture;
 use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend};
 use worker_protocol::{
@@ -20,10 +21,8 @@ use worker_protocol::{
 use worker_sdk::{
     AcceleratorReading, ActiveSequence, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession,
     DecoupledSender, InboundPayload, InboundRequest, Method, MetricId, MetricKind, RequestContext,
-    RouteContext, RouteRequest, RouteResponse, RouteSpec, SequenceId, SetupContext,
-    WorkerResponse,
+    RouteContext, RouteRequest, RouteResponse, RouteSpec, SequenceId, SetupContext, WorkerResponse,
 };
-use serde_json::{json, Value};
 
 #[derive(Default)]
 struct Echo {

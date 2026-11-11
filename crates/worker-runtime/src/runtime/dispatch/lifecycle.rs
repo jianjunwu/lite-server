@@ -140,5 +140,4 @@ impl<B: Backend> RuntimeState<B> {
             .unwrap_or_else(|_| worker_sdk::wire::WorkerResponse::new(Bytes::new(), 200));
         ok_response(uid, response, None)
     }
-
 }

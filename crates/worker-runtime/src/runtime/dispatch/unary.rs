@@ -15,9 +15,9 @@ impl<B: Backend> RuntimeState<B> {
         if meta.is_health_probe() {
             return ok_response(
                 uid,
-                worker_sdk::wire::WorkerResponse::json(&serde_json::json!({})).unwrap_or_else(|_| {
-                    worker_sdk::wire::WorkerResponse::new(Bytes::from_static(b"{}"), 200)
-                }),
+                worker_sdk::wire::WorkerResponse::json(&serde_json::json!({})).unwrap_or_else(
+                    |_| worker_sdk::wire::WorkerResponse::new(Bytes::from_static(b"{}"), 200),
+                ),
                 None,
             );
         }
@@ -177,5 +177,4 @@ impl<B: Backend> RuntimeState<B> {
             Err(error) => Outcome::Reply(error_response(uid, &error)),
         }
     }
-
 }

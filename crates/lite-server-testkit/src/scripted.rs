@@ -4,11 +4,11 @@ use futures::stream::BoxStream;
 use futures::FutureExt;
 use lite_server_worker::chat::{ChatBackend, OpenAiFuture};
 use lite_server_worker::{BackendError, RequestContext};
+use serde_json::Value;
 use worker_protocol::{
     ChatChunk, ChatRequest, ChatResponse, CompletionChunk, CompletionRequest, CompletionResponse,
     EmbeddingRequest, EmbeddingResponse, OpenAiCapabilities,
 };
-use serde_json::Value;
 
 use crate::fixture::Fixture;
 

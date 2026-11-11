@@ -48,9 +48,7 @@ pub use worker_backend::{backend, callback, chat};
 pub use worker_runtime::{pb, runtime};
 pub use worker_sdk::{context, error, metrics, routes, sender, wire};
 
-pub use worker_backend::{
-    Backend, Callback, CallbackFlow, ChatBackend, StreamCloseReason,
-};
+pub use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend, StreamCloseReason};
 pub use worker_protocol::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
     ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse,
@@ -62,6 +60,6 @@ pub use worker_sdk::{
     BidiSender, BidiSession, Cancellation, ChangeContext, ChangeOutcome, DecoupledSender,
     ErrorKind, Headers, InboundPayload, InboundRequest, Method, MetricId, MetricKind,
     MetricsHandle, MetricsSnapshot, ModelInfo, RequestContext, RequestMeta, RouteContext,
-    RouteRequest, RouteResponse, RouteSpec, SequenceId, ServerProxy, SetupContext,
-    TeardownContext, WorkerConfig, WorkerResponse,
+    RouteRequest, RouteResponse, RouteSpec, SequenceId, ServerProxy, SetupContext, TeardownContext,
+    WorkerConfig, WorkerResponse,
 };

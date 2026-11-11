@@ -145,5 +145,4 @@ impl<B: Backend> RuntimeState<B> {
             state.remove_stream(&sid);
         });
     }
-
 }
