@@ -50,9 +50,10 @@ pub use worker_sdk::{context, error, metrics, routes, sender, wire};
 
 pub use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend, StreamCloseReason};
 pub use worker_protocol::{
-    ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
-    ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse,
-    EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, StreamOptions,
+    CapabilitySet, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest,
+    ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
+    CompletionResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
+    StreamOptions,
 };
 pub use worker_runtime::{run, WorkerBuilder, WorkerError};
 pub use worker_sdk::{
