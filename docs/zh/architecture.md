@@ -593,7 +593,7 @@ before_decode_request → [decode_request] → after_decode_request → [predict
 
 `tools/check_architecture.py` 在每个 PR 上执行 0.9.0 依赖规则。domain /
 application（模块落地后）不得依赖 `axum`/`tonic`/`zmq` 或
-`http`/`grpc`/`transport` 模块；`src/protocol` 中的客户端协议 codec 保持与
+`http`/`grpc`/`transport` 模块；`client-protocol`/`codec-*` 中的客户端协议 codec 保持与
 传输无关；`worker` 与 `ensemble` 不得 import `http`；`registry` 不得 import
 `server`；`InferenceQueue` 只能通过已记录的 0.10 例外使用具体 ZMQ 客户端。
 

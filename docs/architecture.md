@@ -637,7 +637,8 @@ Driven when a request fails; exception-isolated, never masks the original error.
 `tools/check_architecture.py` enforces the 0.9.0 dependency rule on every PR.
 Domain and application code, when those modules land, must not depend on
 `axum`/`tonic`/`zmq` or the `http`/`grpc`/`transport` modules; the client
-protocol codecs in `src/protocol` stay transport-free; `worker` and `ensemble`
+protocol codecs in `client-protocol` and `codec-*` stay transport-free, while
+`src/protocol` is the core's rendering adapter; `worker` and `ensemble`
 must not import `http`; `registry` must not import `server`; and
 `InferenceQueue` may use the concrete ZMQ client only through its documented
 0.10 exception.
