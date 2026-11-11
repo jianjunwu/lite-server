@@ -1689,6 +1689,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "indexmap",
+ "insta",
  "ipnet",
  "lazy_static",
  "libc",

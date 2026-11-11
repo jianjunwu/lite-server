@@ -209,6 +209,7 @@ impl LiteServer for GrpcService {
         let span = tracing::info_span!(
             "inference",
             protocol = "grpc",
+            route = "/predict",
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
@@ -300,6 +301,7 @@ impl LiteServer for GrpcService {
         let span = tracing::info_span!(
             "inference",
             protocol = "grpc",
+            route = "/predict",
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
@@ -405,6 +407,7 @@ impl LiteServer for GrpcService {
         let span = tracing::info_span!(
             "inference",
             protocol = "grpc",
+            route = "/predict",
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
@@ -511,6 +514,7 @@ impl LiteServer for GrpcService {
         let span = tracing::info_span!(
             "inference",
             protocol = "grpc",
+            route = "/predict",
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
