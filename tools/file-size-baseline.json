@@ -2,7 +2,7 @@
   "files": {
     "src/config.rs": {
       "expires": "0.10.0",
-      "lines": 1449,
+      "lines": 1448,
       "owner": "H11"
     },
     "src/ensemble/exec.rs": {
@@ -22,7 +22,7 @@
     },
     "src/grpc/mod.rs": {
       "expires": "0.10.0",
-      "lines": 3427,
+      "lines": 3420,
       "owner": "H15"
     },
     "src/http/handlers/admin.rs": {
@@ -37,7 +37,7 @@
     },
     "src/http/handlers/config.rs": {
       "expires": "0.10.0",
-      "lines": 1754,
+      "lines": 1750,
       "owner": "H15"
     },
     "src/http/handlers/files.rs": {
@@ -92,7 +92,7 @@
     },
     "src/server/watcher.rs": {
       "expires": "0.10.0",
-      "lines": 1315,
+      "lines": 1312,
       "owner": "H9"
     },
     "src/tls.rs": {
