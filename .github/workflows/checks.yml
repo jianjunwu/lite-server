@@ -44,7 +44,11 @@ jobs:
           python-version: '3.10'
       - name: Verify notes
         env:
-          AGENT_NOTES_ARCHIVE_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # A force-push's `before` SHA is usually unreachable after the
+          # rewrite, so the seal diff has no baseline to compare against.
+          # The gate treats the all-zeros sentinel as "no baseline" and skips
+          # only the baseline comparison, not the structural checks.
+          AGENT_NOTES_ARCHIVE_BASE_REF: ${{ github.event.forced && '0' || github.event.pull_request.base.sha || github.event.before }}
         run: python tools/verify_agent_notes.py
 
   # 蓝图 §6.7 评审 2.4：依赖安全公告扫描（RUSTSEC）。
