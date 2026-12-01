@@ -15,7 +15,9 @@ jobs:
   # 测试栈给出反馈。
   rust-lint:
     name: cargo fmt + clippy (-D warnings)
-    runs-on: ubuntu-latest
+    # Pin 24.04: ubuntu-latest moved to 26.04, whose amd64v3 libzmq3-dev
+    # (4.3.5-1build3) SIGSEGVs the Rust test process in ZMQ paths.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install the pinned toolchain
@@ -31,7 +33,7 @@ jobs:
   # .agents/notes/README.md; the gate checks structure and hashes, not prose.
   agent-notes:
     name: Agent Notes structure + archive seals
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,7 +50,7 @@ jobs:
   # 蓝图 §6.7 评审 2.4：依赖安全公告扫描（RUSTSEC）。
   cargo-audit:
     name: cargo audit (RUSTSEC advisories)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install cargo-audit
@@ -77,7 +79,7 @@ jobs:
   # mTLS ServerConfig 类型不匹配；aws-lc-rs 混入致 rustls builder() 歧义 panic。
   rustls-guard:
     name: rustls single-version + ring-only provider
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -106,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -140,7 +142,7 @@ jobs:
   # python-test job.
   ui:
     name: lite-ui test & build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -166,7 +168,7 @@ jobs:
   # grpcio-tools 1.62.x，无 runtime_version guard；脚本内置 guard 检查）。
   proto-drift:
     name: pb2/proto drift check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5

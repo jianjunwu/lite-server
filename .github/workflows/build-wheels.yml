@@ -21,7 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Pin 24.04: ubuntu-latest moved to 26.04, whose amd64v3 libzmq3-dev
+        # (4.3.5-1build3) SIGSEGVs the Rust test process in ZMQ paths.
+        os: [ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -63,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -119,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -162,7 +164,7 @@ jobs:
   # gencode imports across every protobuf major we claim to support (>=5.0).
   proto-smoke:
     name: Proto gencode smoke (protobuf ${{ matrix.pb_major }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -210,7 +212,7 @@ jobs:
           PY
 
   get-version:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.get_version.outputs.version }}
     steps:
@@ -233,7 +235,7 @@ jobs:
       matrix:
         include:
           # Linux x86_64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             platform: manylinux_2_28
             before-script: |
@@ -249,7 +251,7 @@ jobs:
               unzip -oq /tmp/protoc.zip -d /opt/protoc && /opt/protoc/bin/protoc --version
             interpreter: /opt/miniconda/bin/python3.10
           # Linux aarch64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: aarch64-unknown-linux-gnu
             platform: manylinux_2_28
             before-script: |
@@ -367,7 +369,7 @@ jobs:
   release:
     name: Release
     needs: [get-version, build-wheels]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Manual approval gate: tag pushes still auto-build all wheels, but the
     # GitHub Release is NOT created until a reviewer approves this job. Bound
     # to the `required reviewers` environment (Settings → Environments) which
