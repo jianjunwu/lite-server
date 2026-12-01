@@ -1360,6 +1360,10 @@ pub struct ModelConfig {
     /// exit after the stop message before SIGKILL; also the OS reap wait after
     /// the kill.
     pub worker_kill_timeout: f32,
+    /// Retries after a failed worker respawn (startup timeout, crash, spawn
+    /// error) before the slot is left out of rotation. Delay doubles from a
+    /// 2s base. 0 = no retry.
+    pub respawn_max_retries: usize,
     /// P-FLOW B1 (§4.0.9): max seconds a request may wait in the queue before
     /// `queue_timeout_action` applies. 0 = disabled (default).
     pub queue_timeout_secs: f32,
@@ -1408,6 +1412,7 @@ impl Default for ModelConfig {
             health_check_timeout: 5.0,
             health_check_kill_threshold: 0,
             worker_kill_timeout: 10.0,
+            respawn_max_retries: 2,
             queue_timeout_secs: 0.0,
             queue_timeout_action: QueueTimeoutAction::default(),
         }

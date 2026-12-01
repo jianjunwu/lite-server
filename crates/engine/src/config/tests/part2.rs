@@ -145,6 +145,39 @@ fn test_apply_model_defaults_health_check_kill_threshold() {
     assert_eq!(model.health_check_kill_threshold, 4);
 }
 
+// --- respawn_max_retries ---
+
+#[test]
+fn test_respawn_max_retries_default() {
+    assert_eq!(
+        ModelConfig::default().respawn_max_retries,
+        2,
+        "a failed replacement start is retried twice by default"
+    );
+}
+
+#[test]
+fn test_respawn_max_retries_yaml_roundtrip() {
+    let cfg: ModelConfig = serde_yaml::from_str("respawn_max_retries: 0\n").unwrap();
+    assert_eq!(cfg.respawn_max_retries, 0, "0 disables respawn retries");
+    let cfg: ModelConfig = serde_yaml::from_str("respawn_max_retries: 5\n").unwrap();
+    assert_eq!(cfg.respawn_max_retries, 5);
+}
+
+#[test]
+fn test_apply_model_defaults_respawn_max_retries() {
+    let cfg = Config {
+        model_defaults: ModelTunables {
+            respawn_max_retries: Some(5),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut model = ModelConfig::default();
+    cfg.apply_model_defaults(&mut model);
+    assert_eq!(model.respawn_max_retries, 5);
+}
+
 // --- per-model policies ---
 
 // ===== P-CORS: CorsPolicy extended fields + server.cors =====

@@ -9,7 +9,10 @@ use super::launch::{
 use super::{HookTasks, WorkerManager, WorkerProcess};
 use crate::registry::types::*;
 use crate::worker::protocol::*;
-use crate::{error::AppError, inference_queue::model_version_key};
+use crate::{
+    error::AppError,
+    inference_queue::{model_version_key, RespawnSignal},
+};
 
 /// Await a worker's natural exit, bounded by its `kill_timeout`; escalate to
 /// the monitor's SIGKILL (via `shutdown_tx`) only when the worker is hung
@@ -205,6 +208,66 @@ pub(super) fn emit_stderr_line(
             tracing::debug!(worker_id = worker_id, model = %model, version = %version, "{}", msg);
         }
     }
+}
+
+/// Bounded self-heal for a failed replacement start. Once a respawn fails the
+/// slot has no process, and with the default `health_check_kill_threshold = 0`
+/// nothing else re-spawns it: one environmental hiccup (load spike, slow
+/// network disk) would strand the slot until an operator reloads the model.
+/// The retry count is per-model config (`respawn_max_retries`); transient
+/// failures back off from `RESPAWN_RETRY_BASE_DELAY`, while a stale signal or
+/// a registry/config error is never retried.
+#[cfg(not(test))]
+const RESPAWN_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const RESPAWN_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+
+/// Spawn/handshake failures are allowed to be transient. `Internal` covers
+/// the stale-signal drop and JSON handshake corruption — deterministic, so
+/// retrying only burns the budget.
+fn is_retryable_respawn_error(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::InferenceTimeout(_)
+            | AppError::WorkerCrashed(_)
+            | AppError::Io(_)
+            | AppError::Python(_)
+    )
+}
+
+/// Delay before retry `attempt` (1-based), or `None` when the error is
+/// permanent or `max_retries` is exhausted (0 disables retrying).
+fn respawn_retry_delay(err: &AppError, attempt: u32, max_retries: u32) -> Option<Duration> {
+    if attempt == 0 || attempt > max_retries || !is_retryable_respawn_error(err) {
+        return None;
+    }
+    Some(RESPAWN_RETRY_BASE_DELAY * 2u32.pow(attempt - 1))
+}
+
+/// Build the diagnosis attached to a startup timeout: the replacement's
+/// bounded stderr tail plus whatever partial ready line it had written (a
+/// worker that prints without a newline before hanging would otherwise leave
+/// no trace at all).
+fn startup_timeout_message(stderr_tail: &str, ready_line: &str) -> String {
+    const PARTIAL_CAP: usize = 512;
+    let mut msg = String::from("worker startup timeout");
+    let stderr_tail = stderr_tail.trim();
+    if !stderr_tail.is_empty() {
+        msg.push_str("; stderr tail: ");
+        msg.push_str(stderr_tail);
+    }
+    let partial = ready_line.trim();
+    if !partial.is_empty() {
+        let len = partial.chars().count();
+        let tail: String = if len > PARTIAL_CAP {
+            partial.chars().skip(len - PARTIAL_CAP).collect()
+        } else {
+            partial.to_string()
+        };
+        msg.push_str("; partial stdout: ");
+        msg.push_str(&tail);
+    }
+    msg
 }
 
 // ===== spawn / monitor helpers =====
@@ -593,6 +656,9 @@ impl WorkerManager {
                                         worker_id = signal.worker_id,
                                         "Worker respawn failed: {}", e
                                     );
+                                    wm.schedule_respawn_retry(&signal, &e).await;
+                                } else {
+                                    wm.clear_respawn_retry(&signal);
                                 }
                             } else {
                                 break; // WorkerManager dropped
@@ -657,6 +723,114 @@ impl WorkerManager {
             }
         }
         result
+    }
+
+    /// Schedule a bounded retry after a failed replacement start.
+    ///
+    /// Runs on the serial respawn listener, so the wait must not block it:
+    /// the re-send happens from a detached task. The resend is skipped when
+    /// the slot regained a live process in the meantime (another recovery
+    /// path won the race), so a retry can never kill a healthy replacement.
+    async fn schedule_respawn_retry(self: &Arc<Self>, signal: &RespawnSignal, err: &AppError) {
+        let slot = (
+            signal.model_name.clone(),
+            signal.version.clone(),
+            signal.worker_id,
+        );
+        // Config is read once per failure: a reload that changes the count
+        // takes effect on the next failure, not mid-streak.
+        let max_retries = self
+            .registry
+            .get(&signal.model_name, Some(&signal.version))
+            .map(|mv| mv.config.respawn_max_retries.min(u32::MAX as usize) as u32)
+            .unwrap_or(0);
+        let (delay, attempt) = {
+            let mut retries = self
+                .respawn_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let next = retries.get(&slot).copied().unwrap_or(0) + 1;
+            match respawn_retry_delay(err, next, max_retries) {
+                Some(delay) => {
+                    retries.insert(slot.clone(), next);
+                    (delay, next)
+                }
+                None => {
+                    retries.remove(&slot);
+                    if is_retryable_respawn_error(err) && next > max_retries {
+                        error!(
+                            model = %signal.model_name, version = %signal.version,
+                            worker_id = signal.worker_id, max_retries,
+                            "Respawn retry budget exhausted; slot stays out of rotation"
+                        );
+                    }
+                    return;
+                }
+            }
+        };
+        info!(
+            model = %signal.model_name, version = %signal.version,
+            worker_id = signal.worker_id, attempt, retry_in = ?delay,
+            "Scheduling respawn retry"
+        );
+
+        let wm = Arc::downgrade(self);
+        let model_name = signal.model_name.clone();
+        let version = signal.version.clone();
+        let worker_id = signal.worker_id;
+        let reason = signal.reason;
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(wm) = wm.upgrade() else { return };
+            if wm.shutdown_token.is_cancelled() {
+                return;
+            }
+            if wm.registry.get(&model_name, Some(&version)).is_none() {
+                // Unloaded while the retry slept: no slot left to recover.
+                return;
+            }
+            let key = model_version_key(&model_name, &version);
+            let slot_live = wm
+                .workers
+                .read()
+                .await
+                .get(&key)
+                .map(|procs| procs.iter().any(|p| p.worker_id == worker_id))
+                .unwrap_or(false);
+            if slot_live {
+                wm.respawn_retries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(model_name, version, worker_id));
+                return;
+            }
+            let _ = wm
+                .respawn_tx
+                .send(RespawnSignal {
+                    model_name,
+                    version,
+                    worker_id,
+                    reason,
+                    // The old process is already gone, so the retry is a plain
+                    // kill respawn, not a graceful recycle. Non-graceful also
+                    // re-checks the recycling claim, so a retry can never race
+                    // a fresh rolling recycle of the same slot.
+                    graceful: false,
+                })
+                .await;
+        });
+    }
+
+    /// Clear the retry streak after a successful respawn of the slot.
+    fn clear_respawn_retry(&self, signal: &RespawnSignal) {
+        self.respawn_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(
+                signal.model_name.clone(),
+                signal.version.clone(),
+                signal.worker_id,
+            ));
     }
 
     /// Derive the version state to leave behind when THIS slot's spawn fails,
@@ -933,14 +1107,35 @@ impl WorkerManager {
         // Wait for "ready" signal
         let mut reader = BufReader::new(stdout);
         let mut ready_line = String::new();
-        let n = timeout(spec.startup_timeout, reader.read_line(&mut ready_line))
-            .await
-            .map_err(|_| AppError::InferenceTimeout("worker startup timeout".to_string()))
-            .and_then(|r| r.map_err(AppError::Io))
-            .inspect_err(|_| {
+        let n = match timeout(spec.startup_timeout, reader.read_line(&mut ready_line)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
                 self.set_version_status(model_name, version, status);
-            })?;
+                return Err(AppError::Io(e));
+            }
+            Err(_) => {
+                let status = self.derive_spawn_failure_status(model_name, version, worker_id);
+                self.set_version_status(model_name, version, status);
+                // A replacement that hangs before ready leaves no trace in the
+                // server log: its stderr is not streamed until the handshake
+                // succeeds. Kill it first (so the pipe reaches EOF instead of
+                // waiting out the drain deadline), retain the bounded stderr
+                // tail, and attach it to the timeout so the operator can see
+                // where the start got stuck.
+                let _ = child.start_kill();
+                let _ = timeout(
+                    Duration::from_secs_f32(model_config.worker_kill_timeout),
+                    child.wait(),
+                )
+                .await;
+                let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
+                return Err(AppError::InferenceTimeout(startup_timeout_message(
+                    &stderr_tail,
+                    &ready_line,
+                )));
+            }
+        };
         if n == 0 {
             let status = self.derive_spawn_failure_status(model_name, version, worker_id);
             self.set_version_status(model_name, version, status);
@@ -2222,6 +2417,218 @@ mod tests {
             "the failure path must re-derive from the facts at failure time: \
              the sibling died mid-window, so zero usable workers remain. A \
              stale `Impaired` re-assert would admit traffic and 503 every request"
+        );
+    }
+
+    /// Unix-only harness for respawn tests: a temp repo with one stub model
+    /// plus a fake interpreter script. Returns (repo, model_dir, shim).
+    #[cfg(unix)]
+    fn respawn_shim_fixture(
+        tag: &str,
+        model: &str,
+        script: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = std::env::temp_dir().join(format!(
+            "lite-server-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&repo);
+        let model_dir = repo.join(model).join("1");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("model.py"), "# stub\n").unwrap();
+        std::fs::write(model_dir.join("config.yaml"), "max_batch_size: 1\n").unwrap();
+
+        let shim = repo.join("shim-python.sh");
+        std::fs::write(&shim, script).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (repo, model_dir, shim)
+    }
+
+    /// A replacement that never prints the ready line is killed at
+    /// `startup_timeout`. Its stderr tail must ride on the timeout error:
+    /// otherwise the only trace of a silently stuck start is the bare
+    /// "worker startup timeout" — no way to tell "still importing" from
+    /// "blocked on an external dependency" without reproducing it by hand.
+    #[cfg(unix)]
+    #[serial_test::serial(python_shim)]
+    #[tokio::test]
+    async fn startup_timeout_surfaces_replacement_stderr() {
+        let (repo, model_dir, shim) = respawn_shim_fixture(
+            "timeout-stderr",
+            "mstderr",
+            "#!/bin/sh\necho 'REPLACEMENT-STDERR-MARKER: loading weights' >&2\nexec sleep 300\n",
+        );
+
+        let registry = std::sync::Arc::new(crate::registry::ModelRegistry::new());
+        let queue = std::sync::Arc::new(crate::inference_queue::InferenceQueue::new());
+        let cb = std::sync::Arc::new(crate::callback::CallbackRunner::new());
+        let wm = std::sync::Arc::new(WorkerManager::new(
+            registry.clone(),
+            repo.clone(),
+            queue,
+            "warn".to_string(),
+            cb,
+        ));
+        let model_config = crate::config::ModelConfig {
+            startup_timeout: 3.0,
+            ..Default::default()
+        };
+        registry
+            .register("mstderr", "1", model_config, ModelType::LitAPI, model_dir)
+            .unwrap();
+        registry.mark_ready("mstderr", "1").unwrap();
+
+        std::env::set_var("LITESERVER_PYTHON", &shim);
+        let err = wm
+            .respawn_worker("mstderr", "1", 0, "health_check", false)
+            .await
+            .expect_err("a replacement that never signals ready must fail");
+        std::env::remove_var("LITESERVER_PYTHON");
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("worker startup timeout"),
+            "the timeout must still be reported, got: {msg}"
+        );
+        assert!(
+            msg.contains("REPLACEMENT-STDERR-MARKER"),
+            "the replacement's stderr must be attached to the timeout error so a \
+             hung start is diagnosable; got: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A failed replacement start must be retried a bounded number of times:
+    /// the slot has no process once the respawn fails, and with the default
+    /// `health_check_kill_threshold = 0` nothing else re-spawns it — one
+    /// environmental hiccup would strand the slot until an operator reloads
+    /// the model.
+    #[cfg(unix)]
+    #[serial_test::serial(python_shim)]
+    #[tokio::test]
+    async fn failed_respawn_is_retried_up_to_the_budget() {
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let model = format!("mretry-{unique}");
+        let (repo, model_dir, shim) = respawn_shim_fixture(
+            "retry-budget",
+            &model,
+            "#!/bin/sh\necho 'boot failed' >&2\nexit 1\n",
+        );
+
+        let registry = std::sync::Arc::new(crate::registry::ModelRegistry::new());
+        let queue = std::sync::Arc::new(crate::inference_queue::InferenceQueue::new());
+        let cb = std::sync::Arc::new(crate::callback::CallbackRunner::new());
+        let wm = std::sync::Arc::new(WorkerManager::new(
+            registry.clone(),
+            repo.clone(),
+            queue,
+            "warn".to_string(),
+            cb,
+        ));
+        wm.start_respawn_listener().await;
+        registry
+            .register(
+                &model,
+                "1",
+                crate::config::ModelConfig {
+                    startup_timeout: 1.0,
+                    respawn_max_retries: 2,
+                    ..Default::default()
+                },
+                ModelType::LitAPI,
+                model_dir,
+            )
+            .unwrap();
+        registry.mark_ready(&model, "1").unwrap();
+
+        std::env::set_var("LITESERVER_PYTHON", &shim);
+        wm.respawn_tx
+            .send(crate::inference_queue::RespawnSignal {
+                model_name: model.clone(),
+                version: "1".to_string(),
+                worker_id: 0,
+                reason: "health_check",
+                graceful: false,
+            })
+            .await
+            .unwrap();
+
+        let expected = 1.0 + 2.0; // initial failure + respawn_max_retries
+        let metric = crate::metrics::prometheus::WORKER_RESPAWN_FAILURES_TOTAL
+            .with_label_values(&[&model, "1", "health_check"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while metric.get() < expected && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        std::env::remove_var("LITESERVER_PYTHON");
+        assert_eq!(
+            metric.get(),
+            expected,
+            "the initial failure plus respawn_max_retries retries must all run"
+        );
+
+        // The budget must cap the loop: no unbounded respawn storm.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            metric.get(),
+            expected,
+            "respawn retries must stop once the budget is exhausted"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Retry policy: transient start failures are retried with a growing
+    /// delay; a stale signal or a registry/config error is not, so a retry
+    /// can never turn a permanent condition into a spawn loop.
+    #[test]
+    fn respawn_retry_policy_is_bounded_and_skips_permanent_errors() {
+        let timeout = AppError::InferenceTimeout("worker startup timeout".to_string());
+        let max = 2;
+        let first = respawn_retry_delay(&timeout, 1, max).expect("timeout is retryable");
+        let second = respawn_retry_delay(&timeout, 2, max).expect("second retry is retryable");
+        assert!(second >= first, "retry delay must not shrink");
+        assert_eq!(
+            respawn_retry_delay(&timeout, max + 1, max),
+            None,
+            "the configured retry budget must be enforced"
+        );
+        assert_eq!(
+            respawn_retry_delay(&timeout, 1, 0),
+            None,
+            "respawn_max_retries = 0 disables retrying"
+        );
+
+        assert!(respawn_retry_delay(&AppError::WorkerCrashed("x".into()), 1, max).is_some());
+        assert!(respawn_retry_delay(&AppError::Python("x".into()), 1, max).is_some());
+        assert!(respawn_retry_delay(&AppError::Io(std::io::Error::other("x")), 1, max).is_some());
+
+        assert_eq!(
+            respawn_retry_delay(&AppError::ModelNotFound("m".into()), 1, max),
+            None,
+            "a signal for a model that no longer exists must not be retried"
+        );
+        assert_eq!(
+            respawn_retry_delay(&AppError::Config("bad model config".into()), 1, max),
+            None,
+            "a config error is deterministic — retrying only burns the budget"
+        );
+        assert_eq!(
+            respawn_retry_delay(&AppError::Internal("stale respawn signal".into()), 1, max),
+            None,
+            "a stale signal must be dropped, never retried"
         );
     }
 

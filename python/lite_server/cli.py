@@ -55,6 +55,7 @@ def main(argv=None):
     serve_parser.add_argument("--health-check-timeout", type=float, help="Seconds per health-check probe before timeout")
     serve_parser.add_argument("--health-check-kill-threshold", type=int, help="Consecutive probe failures before kill + respawn (0=never)")
     serve_parser.add_argument("--worker-kill-timeout", type=float, help="Seconds to wait for the OS to reap a killed worker")
+    serve_parser.add_argument("--respawn-max-retries", type=int, help="Retries after a failed worker respawn before the slot is left out (0=disable)")
     serve_parser.add_argument("--hook-http-timeout", type=float, help="Seconds for a worker lifecycle HTTP hook request")
 
     # config-check
@@ -453,6 +454,7 @@ def _cmd_serve(args):
             health_check_timeout=args.health_check_timeout,
             health_check_kill_threshold=args.health_check_kill_threshold,
             worker_kill_timeout=args.worker_kill_timeout,
+            respawn_max_retries=args.respawn_max_retries,
             hook_http_timeout=args.hook_http_timeout,
         )
     except KeyboardInterrupt:

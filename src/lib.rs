@@ -79,6 +79,7 @@ pub struct ServerOptions {
     pub health_check_timeout: Option<f32>,
     pub health_check_kill_threshold: Option<usize>,
     pub worker_kill_timeout: Option<f32>,
+    pub respawn_max_retries: Option<usize>,
     pub hook_http_timeout: Option<f32>,
 }
 
@@ -119,6 +120,7 @@ pub fn run_server(
         health_check_timeout,
         health_check_kill_threshold,
         worker_kill_timeout,
+        respawn_max_retries,
         hook_http_timeout,
     } = opts;
     let cli_overrides = config::CliOverrides {
@@ -160,6 +162,7 @@ pub fn run_server(
             health_check_timeout,
             health_check_kill_threshold,
             worker_kill_timeout,
+            respawn_max_retries,
             hook_http_timeout,
         },
     };
@@ -314,6 +317,7 @@ impl Drop for ServeSlotGuard {
     health_check_timeout=None,
     health_check_kill_threshold=None,
     worker_kill_timeout=None,
+    respawn_max_retries=None,
     hook_http_timeout=None,
 ))]
 #[allow(clippy::too_many_arguments)] // CLI-arg bundle; a struct would only rewrap the pyfunction signature
@@ -350,6 +354,7 @@ fn serve(
     health_check_timeout: Option<f32>,
     health_check_kill_threshold: Option<usize>,
     worker_kill_timeout: Option<f32>,
+    respawn_max_retries: Option<usize>,
     hook_http_timeout: Option<f32>,
 ) -> PyResult<()> {
     // Re-entrancy guard + stop trigger. Claim the process-global slot before
@@ -409,6 +414,7 @@ fn serve(
                             health_check_timeout,
                             health_check_kill_threshold,
                             worker_kill_timeout,
+                            respawn_max_retries,
                             hook_http_timeout,
                         },
                         Some(shutdown_rx),

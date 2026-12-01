@@ -30,6 +30,7 @@ macro_rules! for_each_tunable {
         $m!($($arg,)* health_check_timeout, f32);
         $m!($($arg,)* health_check_kill_threshold, usize);
         $m!($($arg,)* worker_kill_timeout, f32);
+        $m!($($arg,)* respawn_max_retries, usize);
     };
 }
 
@@ -91,6 +92,8 @@ pub struct ModelTunables {
     /// Consecutive health-probe failures before killing + respawning the worker.
     pub health_check_kill_threshold: Option<usize>,
     pub worker_kill_timeout: Option<f32>,
+    /// Retries after a failed worker respawn (see ModelConfig).
+    pub respawn_max_retries: Option<usize>,
     pub hook_http_timeout: Option<f32>,
 }
 

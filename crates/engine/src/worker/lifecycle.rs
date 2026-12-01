@@ -1862,6 +1862,15 @@ impl WorkerManager {
             (workers.remove(&key), clients)
         };
 
+        // Bounded-respawn retry state is per version: a removed version must
+        // not leave entries behind that would throttle a later reload of the
+        // same slot. A retry already sleeping for this slot is dropped at
+        // fire time (no live process / no registry entry).
+        self.respawn_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(m, v, _), _| !(m == model_name && v == version));
+
         if let Some(mut procs) = procs {
             // Phase 1 — graceful: send each worker the ZMQ stop message.
             // Ordered after any in-flight request on the same PAIR socket, so
@@ -1958,6 +1967,15 @@ impl WorkerManager {
             routes.remove(&key);
             (workers.remove(&key), clients)
         };
+
+        // Bounded-respawn retry state is per version: a removed version must
+        // not leave entries behind that would throttle a later reload of the
+        // same slot. A retry already sleeping for this slot is dropped at
+        // fire time (no live process / no registry entry).
+        self.respawn_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(m, v, _), _| !(m == model_name && v == version));
 
         // RN-10: force-unload skips the graceful phases but the actor
         // teardown must still precede the socket-file delete.

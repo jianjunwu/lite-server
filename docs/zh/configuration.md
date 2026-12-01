@@ -189,6 +189,7 @@ model_defaults:                # CLI 级别默认值，应用于所有模型
   health_check_timeout: null   # 覆盖所有模型的 health_check_timeout
   health_check_kill_threshold: null  # 覆盖所有模型的 health_check_kill_threshold
   worker_kill_timeout: null    # 覆盖所有模型的 worker_kill_timeout
+  respawn_max_retries: null    # 覆盖所有模型的 respawn_max_retries
   hook_http_timeout: null      # 覆盖所有模型的 hook_http_timeout
 
 tunables:                      # 服务器级旋钮（默认值即下列值，一般无需调整）
@@ -435,7 +436,10 @@ ejection_timeout: 30.0         # 熔断基础退避秒数；连续熔断按 ×2 
                                #（每次退避期满进入半开：一次成功即闭合，一次失败即更久重熔断）
 ejection_max_timeout: 300.0    # per-worker 熔断器退避上限（B1）
 ejection_max_percent: 50       # 同时最多剔除的 worker 比例（1-100）
-startup_timeout: 60.0          # 等待 worker "ready" 握手的最大秒数
+startup_timeout: 60.0          # 等待 worker "ready" 握手的最大秒数；超时的替补进程会被杀掉，
+                               # 其 stderr 尾部随错误一并上报
+respawn_max_retries: 2         # respawn 失败（超时/崩溃/spawn 错误）后的重试次数，之后该 slot
+                               # 保持不可用；退避从 2s 起翻倍。0 = 不重试
 health_check_timeout: 5.0      # 单次健康探测超时秒数
 health_check_kill_threshold: 0 # [实验性] 连续探测失败达到此次数后杀死并重启 worker（0 = 从不）；respawn 有已知缺陷（inference-queue 客户端快照变孤儿、死 slot 卫生），0.9 修复
 worker_kill_timeout: 10.0      # 优雅停止预算：卸载/关闭时 worker 收到 stop 消息后须在此秒数内
@@ -613,6 +617,7 @@ lite-server serve [参数]
 | `--health-check-timeout` | 健康探测超时（秒） | `model_defaults.health_check_timeout` |
 | `--health-check-kill-threshold` | 连续探测失败 N 次后杀死并重启 worker（0=禁用） | `model_defaults.health_check_kill_threshold` |
 | `--worker-kill-timeout` | 优雅停止/teardown 预算，超时 SIGKILL；兼作杀死后 OS 回收等待（秒） | `model_defaults.worker_kill_timeout` |
+| `--respawn-max-retries` | worker respawn 失败后的重试次数，超过后该 slot 保持不可用（0=禁用） | `model_defaults.respawn_max_retries` |
 | `--hook-http-timeout` | 生命周期 HTTP 钩子超时（秒） | `model_defaults.hook_http_timeout` |
 
 ## 优先级
