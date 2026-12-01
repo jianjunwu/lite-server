@@ -365,6 +365,11 @@ jobs:
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         with:
+          # Pin 1.15.0: the action bootstraps its binary inside the cross
+          # container from the release assets; the v1.16.0 x86_64-musl
+          # download returns a 430-byte error page (not gzip), failing the
+          # aarch64-linux cross build. 1.15.0 was the last release built here.
+          maturin-version: v1.15.0
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.platform }}
           args: --release --interpreter ${{ matrix.interpreter }}
