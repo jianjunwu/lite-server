@@ -144,6 +144,10 @@ enum Commands {
         #[arg(long)]
         worker_kill_timeout: Option<f32>,
 
+        /// Retries after a failed worker respawn before the slot is left out (0 = disable, overrides model config)
+        #[arg(long)]
+        respawn_max_retries: Option<usize>,
+
         /// Seconds for a worker lifecycle HTTP hook request (overrides model config)
         #[arg(long)]
         hook_http_timeout: Option<f32>,
@@ -205,6 +209,7 @@ fn main() {
             health_check_timeout,
             health_check_kill_threshold,
             worker_kill_timeout,
+            respawn_max_retries,
             hook_http_timeout,
             graceful_timeout,
             keepalive_timeout,
@@ -262,6 +267,7 @@ fn main() {
                     health_check_timeout,
                     health_check_kill_threshold,
                     worker_kill_timeout,
+                    respawn_max_retries,
                     hook_http_timeout,
                 },
             };
