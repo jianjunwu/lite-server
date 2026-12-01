@@ -56,6 +56,7 @@ def _render_config_yaml() -> str:
         "# startup_timeout: 60.0         # max seconds for a worker 'ready' handshake",
         "# health_check_timeout: 5.0     # seconds per health probe before timeout",
         "# worker_kill_timeout: 10.0     # seconds to wait for OS to reap a killed worker",
+        "# respawn_max_retries: 2        # retries after a failed worker respawn (0=disable)",
         "# hook_http_timeout: 5.0        # seconds for a lifecycle HTTP hook request",
         "",
         "# ===== Callbacks =====",
@@ -123,6 +124,7 @@ CONFIG_YAML_EXAMPLE = textwrap.dedent("""\
     # health_check_timeout: 5.0     # Seconds per health-check probe before timing out
     # health_check_kill_threshold: 0 # probe failures before kill+respawn (0=disabled); respawn reuses the worker's bound ZMQ socket
     # worker_kill_timeout: 10.0     # Seconds to wait for the OS to reap a killed worker
+    # respawn_max_retries: 2        # Retries after a failed worker respawn (0 = disable)
     # hook_http_timeout: 5.0        # Seconds for a worker lifecycle HTTP hook request
 
     # ===== Worker Lifecycle Hooks =====
@@ -368,6 +370,7 @@ SERVER_YAML = textwrap.dedent("""\
       # health_check_timeout: null    # Override per-model per-probe timeout
       # health_check_kill_threshold: null  # Override per-model probe failures before kill+respawn
       # worker_kill_timeout: null     # Override per-model OS reap wait after kill
+      # respawn_max_retries: null     # Override per-model respawn retry count
       # hook_http_timeout: null       # Override per-model lifecycle HTTP hook timeout
 
     # Server-level knobs (defaults shown; uncomment to tune).

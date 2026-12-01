@@ -52,6 +52,11 @@ pub struct WorkerManager {
     // Respawn channel for health-check-kill / rolling-recycle worker restarts
     respawn_tx: mpsc::Sender<RespawnSignal>,
     respawn_rx: tokio::sync::Mutex<Option<mpsc::Receiver<RespawnSignal>>>,
+    // Bounded respawn-retry bookkeeping: (model, version, worker_id) → number
+    // of retries scheduled since the last successful replacement start.
+    // Lives here rather than on RespawnSignal so the signal's public shape
+    // stays stable; cleared on success and on version teardown.
+    respawn_retries: std::sync::Mutex<HashMap<(String, String, u32), u32>>,
     // Log level passed to Python workers
     log_level: String,
     // Callback runner for lifecycle events
@@ -149,6 +154,7 @@ impl WorkerManager {
             route_table: Arc::new(RwLock::new(HashMap::new())),
             respawn_tx,
             respawn_rx: tokio::sync::Mutex::new(Some(respawn_rx)),
+            respawn_retries: std::sync::Mutex::new(HashMap::new()),
             log_level,
             callback_runner,
             status_coordinators: Arc::new(RwLock::new(HashMap::new())),

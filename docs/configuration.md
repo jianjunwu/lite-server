@@ -213,6 +213,7 @@ model_defaults:                # CLI-level defaults applied to all models
   health_check_timeout: null   # Override health_check_timeout for all models
   health_check_kill_threshold: null  # Override health_check_kill_threshold for all models
   worker_kill_timeout: null    # Override worker_kill_timeout for all models
+  respawn_max_retries: null    # Override respawn_max_retries for all models
   hook_http_timeout: null      # Override hook_http_timeout for all models
 
 tunables:                      # Server-level knobs (defaults shown; rarely need tuning)
@@ -507,12 +508,17 @@ ejection_timeout: 30.0         # Base seconds an ejected worker stays out; backo
                                # backoff: one success closes, one failure re-opens longer)
 ejection_max_timeout: 300.0    # Cap for the per-worker circuit-breaker backoff (B1)
 ejection_max_percent: 50       # Max % of workers ejectable at once (1-100)
-startup_timeout: 60.0          # Max seconds to wait for a worker "ready" handshake
+startup_timeout: 60.0          # Max seconds to wait for a worker "ready" handshake;
+                               # a timed-out replacement is killed and its stderr tail is
+                               # attached to the error
 health_check_timeout: 5.0      # Seconds per health-check probe before timing out
 health_check_kill_threshold: 0 # probe failures before kill+respawn (0=disabled); on reaching it the worker is killed and respawned, reusing its bound ZMQ socket
 worker_kill_timeout: 10.0      # Graceful-stop budget: on unload/shutdown the worker receives a
                                # stop message and has this long to run teardown() and exit before
                                # SIGKILL; also the OS reap wait after the kill
+respawn_max_retries: 2         # Retries after a failed worker respawn (timeout/crash/spawn
+                               # error) before the slot is left out; delay doubles from 2s.
+                               # 0 = no retry
 
 # Worker Lifecycle Hooks
 hooks:
@@ -759,6 +765,7 @@ lite-server serve [flags]
 | `--health-check-timeout` | Health probe timeout (s) | `model_defaults.health_check_timeout` |
 | `--health-check-kill-threshold` | Probe failures before kill + respawn (0=disable) | `model_defaults.health_check_kill_threshold` |
 | `--worker-kill-timeout` | Graceful-stop/teardown budget before SIGKILL; also OS reap wait after kill (s) | `model_defaults.worker_kill_timeout` |
+| `--respawn-max-retries` | Retries after a failed worker respawn before the slot is left out (0=disable) | `model_defaults.respawn_max_retries` |
 | `--hook-http-timeout` | Lifecycle HTTP hook timeout (s) | `model_defaults.hook_http_timeout` |
 
 ## Precedence

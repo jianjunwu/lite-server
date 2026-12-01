@@ -842,6 +842,8 @@ pub struct ModelTunables {
     /// Consecutive health-probe failures before killing + respawning the worker.
     pub health_check_kill_threshold: Option<usize>,
     pub worker_kill_timeout: Option<f32>,
+    /// Retries after a failed worker respawn (see ModelConfig).
+    pub respawn_max_retries: Option<usize>,
     pub hook_http_timeout: Option<f32>,
 }
 
@@ -904,6 +906,9 @@ impl ModelTunables {
         }
         if let Some(v) = self.worker_kill_timeout {
             model.worker_kill_timeout = v;
+        }
+        if let Some(v) = self.respawn_max_retries {
+            model.respawn_max_retries = v;
         }
         if let Some(v) = self.hook_http_timeout {
             model.hooks.hook_http_timeout = v;
@@ -969,6 +974,9 @@ impl ModelTunables {
         }
         if other.worker_kill_timeout.is_some() {
             self.worker_kill_timeout = other.worker_kill_timeout;
+        }
+        if other.respawn_max_retries.is_some() {
+            self.respawn_max_retries = other.respawn_max_retries;
         }
         if other.hook_http_timeout.is_some() {
             self.hook_http_timeout = other.hook_http_timeout;
@@ -1458,6 +1466,10 @@ pub struct ModelConfig {
     /// exit after the stop message before SIGKILL; also the OS reap wait after
     /// the kill.
     pub worker_kill_timeout: f32,
+    /// Retries after a failed worker respawn (startup timeout, crash, spawn
+    /// error) before the slot is left out of rotation. Delay doubles from a
+    /// 2s base. 0 = no retry.
+    pub respawn_max_retries: usize,
     /// P-FLOW B1 (§4.0.9): max seconds a request may wait in the queue before
     /// `queue_timeout_action` applies. 0 = disabled (default).
     pub queue_timeout_secs: f32,
@@ -1503,6 +1515,7 @@ impl Default for ModelConfig {
             health_check_timeout: 5.0,
             health_check_kill_threshold: 0,
             worker_kill_timeout: 10.0,
+            respawn_max_retries: 2,
             queue_timeout_secs: 0.0,
             queue_timeout_action: QueueTimeoutAction::default(),
         }
@@ -1919,6 +1932,7 @@ impl CliOverrides {
             t.health_check_kill_threshold.is_some(),
         );
         tunable("worker_kill_timeout", t.worker_kill_timeout.is_some());
+        tunable("respawn_max_retries", t.respawn_max_retries.is_some());
         tunable("hook_http_timeout", t.hook_http_timeout.is_some());
         out
     }
@@ -3311,6 +3325,39 @@ mod tests {
         let mut model = ModelConfig::default();
         cfg.apply_model_defaults(&mut model);
         assert_eq!(model.health_check_kill_threshold, 4);
+    }
+
+    // --- respawn_max_retries ---
+
+    #[test]
+    fn test_respawn_max_retries_default() {
+        assert_eq!(
+            ModelConfig::default().respawn_max_retries,
+            2,
+            "a failed replacement start is retried twice by default"
+        );
+    }
+
+    #[test]
+    fn test_respawn_max_retries_yaml_roundtrip() {
+        let cfg: ModelConfig = serde_yaml::from_str("respawn_max_retries: 0\n").unwrap();
+        assert_eq!(cfg.respawn_max_retries, 0, "0 disables respawn retries");
+        let cfg: ModelConfig = serde_yaml::from_str("respawn_max_retries: 5\n").unwrap();
+        assert_eq!(cfg.respawn_max_retries, 5);
+    }
+
+    #[test]
+    fn test_apply_model_defaults_respawn_max_retries() {
+        let cfg = Config {
+            model_defaults: ModelTunables {
+                respawn_max_retries: Some(5),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut model = ModelConfig::default();
+        cfg.apply_model_defaults(&mut model);
+        assert_eq!(model.respawn_max_retries, 5);
     }
 
     // --- per-model policies ---

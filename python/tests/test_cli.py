@@ -798,6 +798,7 @@ class TestServeArgs:
             "health_check_timeout": 8.0,
             "health_check_kill_threshold": 3,
             "worker_kill_timeout": 15.0,
+            "respawn_max_retries": 4,
             "hook_http_timeout": 7.0,
         })()
         assert cli._cmd_serve(args) == 0
@@ -811,6 +812,7 @@ class TestServeArgs:
         assert called_with["startup_timeout"] == 90.0
         assert called_with["ejection_error_threshold"] == 5
         assert called_with["ejection_max_timeout"] == 30.0
+        assert called_with["respawn_max_retries"] == 4
         assert called_with["hook_http_timeout"] == 7.0
         assert called_with["shutdown_stream_grace_ms"] == 0
         assert "transport" not in called_with
