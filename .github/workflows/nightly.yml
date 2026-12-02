@@ -20,13 +20,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+      # Pass the tool explicitly: the @cargo-fuzz tag no longer carries the
+      # tool default, so the action warns "no tool specified" and installs
+      # nothing, leaving `cargo fuzz` missing.
       - uses: taiki-e/install-action@cargo-fuzz
+        with:
+          tool: cargo-fuzz
       - uses: actions/cache@v4
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
       - name: Fuzz the codec parsers
+        # RUSTUP_TOOLCHAIN overrides rust-toolchain.toml's stable pin:
+        # cargo-fuzz builds with nightly-only -Z sanitizer flags.
+        env:
+          RUSTUP_TOOLCHAIN: nightly
         run: |
           mkdir -p /tmp/fuzz-artifacts
           cargo fuzz run codec_parsers -- \
@@ -44,13 +53,22 @@ jobs:
   # signal rather than a per-commit gate.
   mutants:
     name: mutation testing (full)
-    runs-on: ubuntu-latest
+    # Pin 24.04: ubuntu-26.04's libzmq SIGSEGVs the Rust test process in ZMQ
+    # paths; the baseline runs the full lib suite.
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install system dependencies (Linux)
         run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      # The baseline's scanner/watcher tests shell out to `python3 -m
+      # lite_server...`, so the package must be importable.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install Python dependencies
+        run: pip install -e ".[dev]"
       - uses: taiki-e/install-action@cargo-mutants
       - name: Run mutation testing
         run: cargo mutants --timeout 120 --jobs 2

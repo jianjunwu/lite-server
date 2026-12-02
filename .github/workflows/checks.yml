@@ -176,7 +176,9 @@ jobs:
   mutants-in-diff:
     name: mutation testing (in-diff)
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    # Pin 24.04: ubuntu-26.04's libzmq SIGSEGVs the Rust test process in ZMQ
+    # paths (see rust-lint), and the baseline runs the full lib suite.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -184,10 +186,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install system dependencies (Linux)
         run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      # The baseline's scanner/watcher tests shell out to `python3 -m
+      # lite_server...`, so the package must be importable or the unmutated
+      # baseline fails before any mutant runs.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install Python dependencies
+        run: pip install -e ".[dev]"
       - uses: taiki-e/install-action@cargo-mutants
       - name: Mutate only the changed lines
         run: |
-          git fetch origin "${{ github.event.pull_request.base.ref }}" --depth=1
+          # Full fetch: after a history rewrite the merge-base with the base
+          # branch is not the base tip, and a shallow fetch can leave
+          # `origin/<base>...HEAD` without a merge base to diff against.
+          git fetch origin "${{ github.event.pull_request.base.ref }}"
           git diff "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/pr.diff
           cargo mutants --in-diff /tmp/pr.diff --timeout 120 --jobs 2
 
@@ -199,8 +212,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+      # Pass the tool explicitly: the @cargo-fuzz tag no longer carries the
+      # tool default, so the action warns "no tool specified" and installs
+      # nothing, leaving `cargo fuzz` missing.
       - uses: taiki-e/install-action@cargo-fuzz
+        with:
+          tool: cargo-fuzz
       - name: Build the codec fuzzers
+        # RUSTUP_TOOLCHAIN overrides rust-toolchain.toml's stable pin:
+        # cargo-fuzz builds with nightly-only -Z sanitizer flags.
+        env:
+          RUSTUP_TOOLCHAIN: nightly
         run: cargo fuzz build
 
   # Worker parity matrix: every reference capability has a row, every fixture
