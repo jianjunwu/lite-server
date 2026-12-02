@@ -15,7 +15,9 @@
 
 use std::sync::Arc;
 
-use crate::application::stream_port::{OpenedWorkerStream, WorkerStreamOpen, WorkerStreamPort};
+use crate::application::stream_port::{
+    BidiStreamOpen, OpenedWorkerStream, WorkerStreamOpen, WorkerStreamPort,
+};
 use crate::config::{AuthPolicy, RateLimitPolicy};
 use crate::domain::CapabilitySet;
 use crate::error::AppError;
@@ -45,6 +47,11 @@ impl StreamUseCase {
     /// Open one direct worker stream.
     pub async fn open(&self, request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError> {
         self.port.open(request).await
+    }
+
+    /// Open one bidirectional worker stream (h2 bidi).
+    pub async fn open_bidi(&self, request: BidiStreamOpen) -> Result<OpenedWorkerStream, AppError> {
+        self.port.open_bidi(request).await
     }
 
     /// A2 (leak-gap-audit-0821): raw rejection-metric labels are only emitted
@@ -101,6 +108,12 @@ mod tests {
     #[async_trait::async_trait]
     impl WorkerStreamPort for UnusedPort {
         async fn open(&self, _request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError> {
+            Err(AppError::Internal(
+                "port not exercised by these tests".to_string(),
+            ))
+        }
+
+        async fn open_bidi(&self, _request: BidiStreamOpen) -> Result<OpenedWorkerStream, AppError> {
             Err(AppError::Internal(
                 "port not exercised by these tests".to_string(),
             ))

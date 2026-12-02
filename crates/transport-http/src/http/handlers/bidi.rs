@@ -8,6 +8,9 @@
 use super::inference::{build_request_meta, resolve_version};
 use super::{enforce_auth, enforce_rate_limit, is_json_content_type};
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
+use crate::application::stream_port::{
+    BidiStreamOpen, StreamRecvElapsed, WorkerStreamHandle, WorkerStreamSession,
+};
 use crate::http::context::{HttpContext, HttpProtocolHint};
 use crate::http::protocol_adapter::{h2_error_frame, render_h2_frame};
 use crate::http::state::AppState;
@@ -16,7 +19,6 @@ use crate::proto::liteserver as pb;
 use crate::registry::types::ModelType;
 use crate::streaming;
 use crate::streaming::lpm;
-#[cfg(test)]
 use crate::transport::zmq::WorkerZmqClient;
 use crate::{error::AppError, http::api_error::ProtocolError};
 use axum::{
@@ -63,6 +65,67 @@ async fn send_frame_bounded(
             crate::streaming::send_bounded(deadline, idle, tx.send(frame)).await,
             crate::streaming::SendOutcome::Sent(Ok(()))
         ),
+    }
+}
+
+/// One frame source for the bidi forward loop.
+///
+/// The direct worker path is the application's `WorkerStreamSession`; the
+/// ensemble path keeps the DAG executor's receiver. Both yield the same
+/// worker frames, so the rendering loop is unchanged.
+enum BidiSource {
+    Direct(Box<dyn WorkerStreamSession>),
+    Ensemble(mpsc::Receiver<pb::StreamResponse>),
+}
+
+impl BidiSource {
+    async fn recv(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+        idle: Option<std::time::Duration>,
+    ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed> {
+        match self {
+            Self::Direct(session) => session.recv(deadline, idle).await,
+            Self::Ensemble(rx) => {
+                streaming::recv_chunk(rx, deadline, idle)
+                    .await
+                    .map_err(|elapsed| match elapsed {
+                        streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
+                        streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
+                    })
+            }
+        }
+    }
+}
+
+/// Cancel path for a bidi session. The direct variant delegates to the
+/// worker-stream port's handle; the ensemble variant keeps the D18 chain
+/// broadcast.
+#[derive(Clone)]
+enum BidiCancel {
+    Direct(Arc<dyn WorkerStreamHandle>),
+    Ensemble {
+        client: Arc<WorkerZmqClient>,
+        chain: Option<Arc<std::sync::Mutex<Vec<crate::ensemble::StreamHandle>>>>,
+        abort: Option<tokio::task::AbortHandle>,
+    },
+}
+
+impl BidiCancel {
+    /// Targeted cancel: the owning worker (direct) or the DAG chain
+    /// (ensemble).
+    async fn cancel(&self, stream_id: &str) {
+        match self {
+            Self::Direct(handle) => handle.cancel().await,
+            Self::Ensemble {
+                client,
+                chain,
+                abort,
+            } => {
+                crate::ensemble::cancel_chain(chain.as_ref(), abort.as_ref(), stream_id, client)
+                    .await;
+            }
+        }
     }
 }
 
@@ -134,10 +197,10 @@ async fn h2_bidi_entry(
         // A2 (leak-gap-audit-0821): raw labels only for a (model, version)
         // that resolved to a registry entry — a never-registered pair records
         // under the constant label (its series would otherwise be permanent).
-        let registered = state
-            .registry
-            .get(model_name, Some(&label_version))
-            .is_some();
+        let registered =
+            crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
+                .model_version(model_name, Some(&label_version))
+                .is_some();
         let (m, v) = prometheus::reject_labels(registered, model_name, &label_version);
         prometheus::record_stream_rejected(
             m,
@@ -201,7 +264,8 @@ async fn h2_bidi_entry_impl(
     // F-03: policy checks BEFORE the readiness check (auth first, then rate
     // limit) — an unauthenticated probe must get 401 whether the model is
     // missing, not ready, or fine. Unary do_infer parity.
-    if let Some(mv) = state.registry.get(model_name, Some(&resolved_version)) {
+    let infer = crate::application::infer_use_case::InferUseCase::new(state.inference_deps());
+    if let Some(mv) = infer.model_version(model_name, Some(&resolved_version)) {
         enforce_auth(mv.policies.auth.as_ref(), &headers)?;
         enforce_rate_limit(
             &state,
@@ -211,15 +275,14 @@ async fn h2_bidi_entry_impl(
         )
         .await?;
     }
-    if !state.registry.is_ready(model_name, Some(&resolved_version)) {
+    if !infer.is_ready(model_name, &resolved_version) {
         return Err(AppError::ModelNotReady(format!(
             "{} version {} is not ready",
             model_name, resolved_version
         )));
     }
-    if let Some(capabilities) = state
-        .registry
-        .get(model_name, Some(&resolved_version))
+    if let Some(capabilities) = infer
+        .model_version(model_name, Some(&resolved_version))
         .and_then(|mv| mv.capabilities)
     {
         use crate::application::capability_gate::{ensure_capability, RequestCapability};
@@ -288,9 +351,8 @@ async fn h2_bidi_entry_impl(
     // upstream is AGGREGATED into one root input (D17), the trigger is
     // half-close (body EOF, D33), and the DAG's tail stream replaces the
     // worker stream below (same outgoing forward loop).
-    let is_ensemble = state
-        .registry
-        .get(model_name, Some(&resolved_version))
+    let is_ensemble = infer
+        .model_version(model_name, Some(&resolved_version))
         .map(|mv| mv.model_type == ModelType::Ensemble)
         .unwrap_or(false);
 
@@ -300,11 +362,6 @@ async fn h2_bidi_entry_impl(
     // dispatch (which precedes the stream_deadline computation) and folded
     // into the recv overall bound below.
     let mut ensemble_step_deadline: Option<std::time::Instant> = None;
-    // D18: chain handles + chain-tree abort held for the outgoing task's
-    // cancellation (pipeline chains broadcast over every streaming step).
-    let mut ensemble_chain: Option<Arc<std::sync::Mutex<Vec<crate::ensemble::StreamHandle>>>> =
-        None;
-    let mut ensemble_abort: Option<tokio::task::AbortHandle> = None;
     // §4.1 指标行: streaming-step latency is recorded at stream close.
     let mut ensemble_tail: Option<(String, String, String)> = None;
 
@@ -321,8 +378,8 @@ async fn h2_bidi_entry_impl(
     // EOF) ends input, so no frames can follow (h2 semantics, D33).
     // Set by the direct-worker branch so the request span can carry the
     // selected worker once the stream is open.
-    let mut opened_worker_id: Option<usize> = None;
-    let (worker_client, mut chunk_rx, incoming_task, inflight_guard) = if is_ensemble {
+    let mut opened_worker_id: Option<u32> = None;
+    let (mut source, cancel, incoming_task, inflight_guard) = if is_ensemble {
         let max_body = state
             .config
             .server
@@ -498,8 +555,6 @@ async fn h2_bidi_entry_impl(
             crate::ensemble::EnsembleOutcome::Stream(mut s) => {
                 ensemble_step_deadline = s.step_deadline;
                 ensemble_permit = s.permit.take();
-                ensemble_chain = Some(s.chain.clone());
-                ensemble_abort = Some(s.abort.clone());
                 ensemble_tail = Some((
                     s.tail_step.clone(),
                     s.tail_model.clone(),
@@ -507,7 +562,20 @@ async fn h2_bidi_entry_impl(
                 ));
                 // Ensemble streams are counted per DAG node at the worker
                 // open inside the executor; the guard rides EnsembleStream.
-                (s.cancel_client, s.chunk_rx, None, s.inflight_guard)
+                // D18: chain handles + chain-tree abort ride the cancel for
+                // the outgoing task's teardown (pipeline chains broadcast
+                // over every streaming step).
+                let cancel = BidiCancel::Ensemble {
+                    client: s.cancel_client,
+                    chain: Some(s.chain.clone()),
+                    abort: Some(s.abort.clone()),
+                };
+                (
+                    BidiSource::Ensemble(s.chunk_rx),
+                    cancel,
+                    None,
+                    s.inflight_guard,
+                )
             }
             crate::ensemble::EnsembleOutcome::Unary(..) => {
                 return Err(AppError::InvalidRequestBody(
@@ -516,20 +584,24 @@ async fn h2_bidi_entry_impl(
             }
         }
     } else {
-        let (wc, rx, inflight_guard, worker_id) = super::bidi_worker::open_worker_stream_bidi(
-            &state,
-            model_name,
-            &resolved_version,
-            meta,
-            &stream_id,
-        )
-        .await?;
-        opened_worker_id = Some(worker_id);
+        let opened = state
+            .stream_use_case
+            .open_bidi(BidiStreamOpen {
+                model: model_name.to_string(),
+                version: resolved_version.clone(),
+                payload: meta.payload.clone(),
+                meta,
+                stream_id: stream_id.clone(),
+            })
+            .await?;
+        opened_worker_id = Some(opened.worker_id);
+        let handle = opened.session.handle();
         // Incoming task: decode LPM frames from the request body → worker
-        // (fire-and-forget). The body stream is OWNED here for the whole
-        // session — frames may arrive long after Open (full-duplex).
+        // (fire-and-forget) through the port handle. The body stream is
+        // OWNED here for the whole session — frames may arrive long after
+        // Open (full-duplex).
+        let incoming_handle = Arc::clone(&handle);
         let stream_id_inc = stream_id.clone();
-        let incoming_client = Arc::clone(&wc);
         let incoming_task = tokio::spawn(async move {
             let mut buf = remainder_buf;
             let mut body_stream = body_stream;
@@ -539,13 +611,10 @@ async fn h2_bidi_entry_impl(
                     Ok(Some(chunk)) => {
                         match chunk.payload {
                             Some(pb::bidi_chunk::Payload::Data(data)) => {
-                                let req =
-                                    streaming::build_stream_chunk(stream_id_inc.clone(), data.data);
-                                let _ = incoming_client.send_raw(req).await;
+                                incoming_handle.send_chunk(data.data).await;
                             }
                             Some(pb::bidi_chunk::Payload::Close(_)) => {
-                                let req = streaming::build_stream_close(stream_id_inc.clone());
-                                let _ = incoming_client.send_raw(req).await;
+                                incoming_handle.close().await;
                                 close_sent = true;
                                 break; // graceful close
                             }
@@ -577,12 +646,17 @@ async fn h2_bidi_entry_impl(
             // frame → gracefully end worker input (same half-close
             // semantics as gRPC bidi, PR-1).
             if !close_sent {
-                let _ = incoming_client
-                    .send_raw(streaming::build_stream_close(stream_id_inc))
-                    .await;
+                incoming_handle.close().await;
             }
         });
-        (wc, rx, Some(incoming_task), inflight_guard)
+        // The in-flight guard rides inside the session (dropped with it at
+        // the end of the forward task).
+        (
+            BidiSource::Direct(opened.session),
+            BidiCancel::Direct(handle),
+            Some(incoming_task),
+            None,
+        )
     };
 
     // Task D: fire InferenceRequest.
@@ -654,7 +728,6 @@ async fn h2_bidi_entry_impl(
         None
     };
     let stream_id_out = stream_id.clone();
-    let cancel_client = Arc::clone(&worker_client);
     let metrics_model = model_name.to_string();
     let metrics_version = resolved_version.clone();
 
@@ -706,10 +779,8 @@ async fn h2_bidi_entry_impl(
     // 仍记 Panic 终态指标 + 取消 worker 流(对齐 WS 适配器的 join 臂)。
     let panic_model = metrics_model.clone();
     let panic_version = metrics_version.clone();
-    let panic_chain = ensemble_chain.clone();
-    let panic_abort = ensemble_abort.clone();
+    let panic_cancel = cancel.clone();
     let panic_stream_id = stream_id_out.clone();
-    let panic_cancel_client = cancel_client.clone();
     let panic_incoming_abort = incoming_task.as_ref().map(|t| t.abort_handle());
     let panic_violation_abort = violation_task.as_ref().map(|t| t.abort_handle());
     let panic_open_time = std::time::Instant::now();
@@ -750,13 +821,7 @@ async fn h2_bidi_entry_impl(
                     let mut chunks: u64 = 0;
 
                     loop {
-                        let chunk = match streaming::recv_chunk(
-                            &mut chunk_rx,
-                            stream_deadline,
-                            stream_idle,
-                        )
-                        .await
-                        {
+                        let chunk = match source.recv(stream_deadline, stream_idle).await {
                             Ok(Some(c)) => c,
                             Ok(None) => {
                                 // G5: the worker died mid-stream — terminal: an
@@ -790,11 +855,11 @@ async fn h2_bidi_entry_impl(
                                 // truncated output is distinguishable from the
                                 // worker's normal EOF.
                                 let msg = match elapsed {
-                                    crate::streaming::RecvElapsed::Deadline => {
+                                    StreamRecvElapsed::Deadline => {
                                         reason = prometheus::StreamCloseReason::Deadline;
                                         "stream closed: deadline exceeded"
                                     }
-                                    crate::streaming::RecvElapsed::Idle => {
+                                    StreamRecvElapsed::Idle => {
                                         reason = prometheus::StreamCloseReason::Idle;
                                         "stream closed: idle timeout"
                                     }
@@ -941,18 +1006,7 @@ async fn h2_bidi_entry_impl(
                     }
 
                     // Targeted cancel.
-                    if is_ensemble {
-                        crate::ensemble::cancel_chain(
-                            ensemble_chain.as_ref(),
-                            ensemble_abort.as_ref(),
-                            &stream_id_out,
-                            &cancel_client,
-                        )
-                        .await;
-                    } else {
-                        let cancel_req = streaming::build_stream_cancel(stream_id_out);
-                        let _ = cancel_client.send_raw(cancel_req).await;
-                    }
+                    cancel.cancel(&stream_id_out).await;
 
                     if let Some(task) = incoming_task {
                         streaming::observe_or_abort(task).await;
@@ -978,18 +1032,7 @@ async fn h2_bidi_entry_impl(
                         0,
                         0,
                     );
-                    if is_ensemble {
-                        crate::ensemble::cancel_chain(
-                            panic_chain.as_ref(),
-                            panic_abort.as_ref(),
-                            &panic_stream_id,
-                            &panic_cancel_client,
-                        )
-                        .await;
-                    } else {
-                        let cancel_req = streaming::build_stream_cancel(panic_stream_id);
-                        let _ = panic_cancel_client.send_raw(cancel_req).await;
-                    }
+                    panic_cancel.cancel(&panic_stream_id).await;
                     if let Some(h) = panic_violation_abort {
                         h.abort();
                     }
@@ -1284,129 +1327,6 @@ mod tests {
             }
         });
         (handle, action_rx)
-    }
-
-    /// PAIR worker: Open → `chunks` data frames, then a Done. Used to overflow
-    /// the 64-slot outgoing channel so a stalled (not-reading) client wedges the
-    /// forwarder's bare `tx.send` (H2B-1).
-    fn spawn_flood_worker(
-        endpoint: String,
-        chunks: usize,
-    ) -> (
-        std::thread::JoinHandle<()>,
-        std::sync::mpsc::Receiver<String>,
-    ) {
-        let (action_tx, action_rx) = std::sync::mpsc::channel::<String>();
-        let handle = std::thread::spawn(move || {
-            let ctx = zmq::Context::new();
-            let s = ctx.socket(zmq::PAIR).expect("worker socket");
-            s.connect(&endpoint).expect("worker connect");
-            let _ = s.set_rcvtimeo(10000);
-            while let Ok(bytes) = s.recv_bytes(0) {
-                let req = match pb::Request::decode(bytes.as_slice()) {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-                let Some(pb::request::Payload::Stream(st)) = req.payload else {
-                    let _ = s.send(
-                        pb::Response {
-                            uid: req.uid,
-                            ..Default::default()
-                        }
-                        .encode_to_vec(),
-                        0,
-                    );
-                    continue;
-                };
-                let mk = |payload| pb::Response {
-                    payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
-                        stream_id: st.stream_id.clone(),
-                        payload: Some(payload),
-                    })),
-                    ..Default::default()
-                };
-                match st.action {
-                    Some(pb::stream_request::Action::Open(_)) => {
-                        let _ = action_tx.send("open".to_string());
-                        for _ in 0..chunks {
-                            let _ = s.send(
-                                mk(pb::stream_response::Payload::Chunk(
-                                    pb::StreamChunkResponse {
-                                        data: Bytes::from_static(b"{}"),
-                                        is_final: false,
-                                    },
-                                ))
-                                .encode_to_vec(),
-                                0,
-                            );
-                        }
-                        let _ = s.send(
-                            mk(pb::stream_response::Payload::Done(pb::StreamDone::default()))
-                                .encode_to_vec(),
-                            0,
-                        );
-                    }
-                    Some(pb::stream_request::Action::Chunk(_)) => {
-                        let _ = action_tx.send("chunk".to_string());
-                    }
-                    Some(pb::stream_request::Action::Close(_)) => {
-                        let _ = action_tx.send("close".to_string());
-                    }
-                    Some(pb::stream_request::Action::Cancel(_)) => {
-                        let _ = action_tx.send("cancel".to_string());
-                    }
-                    None => {}
-                }
-            }
-        });
-        (handle, action_rx)
-    }
-
-    /// PAIR worker: Open → ONE chunk, then stall (no Done / close) — for the
-    /// client-disconnect (cancel) test: the forwarder reaches tx.send with the
-    /// downstream already dropped → send Err → break(cancel), without waiting
-    /// out the idle reclaim.
-    fn spawn_stall_chunk_worker(endpoint: String) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            let ctx = zmq::Context::new();
-            let s = ctx.socket(zmq::PAIR).expect("worker socket");
-            s.connect(&endpoint).expect("worker connect");
-            let _ = s.set_rcvtimeo(5000);
-            while let Ok(bytes) = s.recv_bytes(0) {
-                let req = match pb::Request::decode(bytes.as_slice()) {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-                let Some(pb::request::Payload::Stream(st)) = req.payload else {
-                    let _ = s.send(
-                        pb::Response {
-                            uid: req.uid,
-                            ..Default::default()
-                        }
-                        .encode_to_vec(),
-                        0,
-                    );
-                    continue;
-                };
-                if !matches!(st.action, Some(pb::stream_request::Action::Open(_))) {
-                    continue;
-                }
-                let chunk = pb::Response {
-                    payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
-                        stream_id: st.stream_id.clone(),
-                        payload: Some(pb::stream_response::Payload::Chunk(
-                            pb::StreamChunkResponse {
-                                data: Bytes::from_static(b"{}"),
-                                is_final: false,
-                            },
-                        )),
-                    })),
-                    ..Default::default()
-                };
-                let _ = s.send(chunk.encode_to_vec(), 0);
-                // STALL: send no Done / close.
-            }
-        })
     }
 
     /// PAIR worker: Open → Error frame, then nothing.

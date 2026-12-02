@@ -339,7 +339,6 @@ pub mod stream;
 pub use stream::*;
 pub mod bidi;
 pub use bidi::*;
-mod bidi_worker;
 pub mod files;
 pub use files::*;
 pub mod upload_sessions;

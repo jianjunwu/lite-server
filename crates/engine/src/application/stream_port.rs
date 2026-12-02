@@ -25,6 +25,20 @@ pub struct WorkerStreamOpen {
     pub decoupled: bool,
 }
 
+/// Bidirectional worker-stream open request (h2 bidi).
+///
+/// Two differences from [`WorkerStreamOpen`]: the open frame sets
+/// `StreamOpen.bidi` so the worker routes to its bidi backend, and the
+/// transport owns the stream id — the h2 `http-bidi-<uuid>` form is
+/// documented on the wire (`docs/streaming.md`), so the caller generates it.
+pub struct BidiStreamOpen {
+    pub model: String,
+    pub version: String,
+    pub payload: Bytes,
+    pub meta: pb::RequestMeta,
+    pub stream_id: String,
+}
+
 /// Why a receive call stopped waiting instead of yielding a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamRecvElapsed {
@@ -87,4 +101,9 @@ pub struct OpenedWorkerStream {
 #[async_trait::async_trait]
 pub trait WorkerStreamPort: Send + Sync {
     async fn open(&self, request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError>;
+
+    /// Open one bidirectional worker stream. Selection, permits, and guard
+    /// semantics are identical to [`Self::open`]; only the open frame
+    /// (`StreamOpen.bidi = true`) and the stream-id ownership differ.
+    async fn open_bidi(&self, request: BidiStreamOpen) -> Result<OpenedWorkerStream, AppError>;
 }
