@@ -113,7 +113,10 @@ mod tests {
             ))
         }
 
-        async fn open_bidi(&self, _request: BidiStreamOpen) -> Result<OpenedWorkerStream, AppError> {
+        async fn open_bidi(
+            &self,
+            _request: BidiStreamOpen,
+        ) -> Result<OpenedWorkerStream, AppError> {
             Err(AppError::Internal(
                 "port not exercised by these tests".to_string(),
             ))
