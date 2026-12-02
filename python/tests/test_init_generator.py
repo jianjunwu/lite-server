@@ -543,6 +543,17 @@ class TestRustTemplate:
         with pytest.raises(ValueError, match="model-only"):
             gen.generate_model_only()
 
+    def test_cargo_dependency_version_is_semver(self, tmp_path, monkeypatch):
+        # PEP 440 pre/dev/post markers ("0.9.0rc1") are not valid cargo
+        # version requirements; the rendered requirement must be semver.
+        import lite_server
+
+        monkeypatch.setattr(lite_server, "__version__", "0.9.0rc1")
+        gen = ProjectGenerator("rustproj", tmp_path, template="rust")
+        root = gen.generate()
+        cargo = (root / "Cargo.toml").read_text()
+        assert 'lite-server-worker = "0.9.0-rc1"' in cargo
+
     def test_unknown_template_is_rejected(self, tmp_path):
         with pytest.raises(ValueError, match="unknown template"):
             ProjectGenerator("p", tmp_path, template="go")

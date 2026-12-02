@@ -838,7 +838,16 @@ class ProjectGenerator:
 
     def _generate_rust(self, root: Path) -> None:
         """Write a Rust worker project (the server still owns the wire)."""
+        import re
+
         from lite_server import __version__
+
+        # Cargo version requirements are semver; PEP 440 pre/dev/post markers
+        # ("0.9.0rc1", "0.9.0.dev3") are rejected by cargo, so normalize them
+        # to a semver pre-release ("0.9.0-rc1") before rendering.
+        cargo_version = re.sub(
+            r"\.?(rc|a|b|dev|post)(\d+)$", r"-\1\2", __version__
+        )
 
         def render(name: str) -> str:
             return (
@@ -847,7 +856,7 @@ class ProjectGenerator:
                 .replace("{{BIN}}", self.model_name)
                 .replace("{{MODEL}}", self.model_name)
                 .replace("{{PROJECT}}", self.project_name)
-                .replace("{{VERSION}}", __version__)
+                .replace("{{VERSION}}", cargo_version)
             )
 
         (root / "src").mkdir()
