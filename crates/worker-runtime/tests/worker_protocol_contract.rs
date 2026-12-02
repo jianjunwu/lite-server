@@ -30,12 +30,13 @@ fn worker_binary() -> PathBuf {
 }
 
 fn endpoint() -> (String, PathBuf) {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+    // Wall-clock nanos are too coarse on some platforms (µs on macOS): tests
+    // starting in the same tick would bind the same ipc path and fail with
+    // EADDRINUSE. A process-local counter makes every endpoint unique.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "lite-server-contract-{}-{nanos}.sock",
+        "lite-server-contract-{}-{seq}.sock",
         std::process::id()
     ));
     (format!("ipc://{}", path.display()), path)
@@ -485,6 +486,44 @@ fn fake_core_sees_model_initiated_bidi_error() {
             other => panic!("unexpected bidi payload: {other:?}"),
         }
     }
+
+    let _ = std::fs::remove_file(socket_path);
+}
+
+#[test]
+fn fake_core_bidi_close_then_error_does_not_hang() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let _worker = spawn_worker(&endpoint, &socket);
+
+    // The model issues close() and error() back to back: the first terminal
+    // signal wins, and delivering the second must never block the drain
+    // (a full terminal channel would otherwise deadlock the session).
+    open_bidi_and_chunk(&socket, "b-close-error", "__close_error__");
+
+    let mut closed_chunks = 0;
+    let mut saw_done = false;
+    while !saw_done {
+        let response = recv(&socket);
+        let Some(pb::response::Payload::Stream(stream)) = response.payload else {
+            panic!("expected a stream frame");
+        };
+        match stream.payload {
+            Some(pb::stream_response::Payload::Chunk(chunk)) => {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&chunk.data).expect("bidi chunk JSON");
+                if value.get("closed").is_some() {
+                    closed_chunks += 1;
+                }
+            }
+            Some(pb::stream_response::Payload::Done(_)) => saw_done = true,
+            other => panic!("unexpected bidi payload: {other:?}"),
+        }
+    }
+    assert_eq!(closed_chunks, 1, "on_close must run exactly once");
 
     let _ = std::fs::remove_file(socket_path);
 }

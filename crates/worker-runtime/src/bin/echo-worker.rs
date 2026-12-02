@@ -414,6 +414,14 @@ impl BidiSession<Value> for EchoBidi {
                 .error(BackendError::invalid_request("bidi failed by model"))
                 .await;
         }
+        if text == json!("__close_error__") {
+            // Back-to-back terminal signals: the second one races the session
+            // loop still consuming the first.
+            out.close().await?;
+            return out
+                .error(BackendError::invalid_request("bidi failed by model"))
+                .await;
+        }
         out.send(json!({ "chunk": text })).await
     }
 

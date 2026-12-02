@@ -84,6 +84,10 @@ impl<B: Backend> RuntimeState<B> {
             let drain_sid = sid.clone();
             let (terminal_tx, mut terminal_rx) = mpsc::channel::<BidiTerminal>(1);
             let mut drain = tokio::spawn(async move {
+                // The first terminal signal wins: a close still flushes the
+                // on_close balance, and a later error must not cut that
+                // flush short by ending the drain.
+                let mut terminal_seen = false;
                 while let Some(event) = output_rx.recv().await {
                     if drain_cancel.is_cancelled() {
                         return None;
@@ -97,11 +101,17 @@ impl<B: Backend> RuntimeState<B> {
                             }
                         }
                         BidiEvent::Close => {
-                            // Keep draining: the `on_close` balance may still
-                            // push a final chunk before the Done frame.
-                            let _ = terminal_tx.send(BidiTerminal::Close).await;
+                            if !terminal_seen {
+                                terminal_seen = true;
+                                // Keep draining: the `on_close` balance may
+                                // still push a final chunk before Done.
+                                let _ = terminal_tx.send(BidiTerminal::Close).await;
+                            }
                         }
                         BidiEvent::Error(event_error) => {
+                            if terminal_seen {
+                                continue;
+                            }
                             // An error ends the session immediately; chunks
                             // queued behind it are dropped (decoupled parity).
                             let _ = terminal_tx.send(BidiTerminal::Error(event_error)).await;
