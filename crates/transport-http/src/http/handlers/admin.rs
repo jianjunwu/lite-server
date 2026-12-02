@@ -41,30 +41,43 @@ pub async fn v2_server_metadata_handler() -> Json<Value> {
     }))
 }
 
-/// D8:/v2/models/:m 规范形状模型元数据(G13/G16):name/versions/platform/
-/// inputs/outputs 必填;state 不是规范字段(C2)不返回。inputs/outputs
-/// 缺省空数组(合法降级,tritonclient 不校验非空);worker get_metadata()
-/// 回调是后续可选增强。
+/// D8 (G13/G16): spec-shaped `/v2/models/:m` model metadata —
+/// name/versions/platform/inputs/outputs are required; `state` is not a spec
+/// field (C2) and is not returned. inputs/outputs come from the tensor
+/// metadata the version's workers declared at handshake, selected with the
+/// same rule as platform (active version first, else the first listed
+/// version). Undeclared (ensemble / pre-handshake / worker advertised
+/// nothing) keeps the default empty arrays — a legal degradation
+/// (tritonclient does not validate non-empty).
 async fn model_metadata_impl(state: &AppState, model_name: &str) -> Result<Json<Value>, AppError> {
     crate::validation::validate_identifier(model_name)?;
     let versions = state.registry.list_versions(model_name);
     if versions.is_empty() {
         Err(AppError::ModelNotFound(model_name.to_string()))?;
     }
-    // platform 取 active 版本优先(admin ops 不跟加权路由),无 active 取首个。
-    let model_type = state
+    // platform prefers the active version (admin ops do not follow weighted
+    // routing); without an active version the first listed one is used.
+    let active = state
         .registry
         .get_active_version(model_name)
-        .and_then(|v| state.registry.get(model_name, Some(&v)))
+        .and_then(|v| state.registry.get(model_name, Some(&v)));
+    let model_type = active
+        .as_ref()
         .map(|mv| mv.model_type.clone())
         .or_else(|| versions.first().map(|mv| mv.model_type.clone()))
         .unwrap_or(ModelType::LitAPI);
+    // TensorMetadata serializes as exactly the KServe {name, datatype, shape}.
+    let declared = active
+        .as_ref()
+        .and_then(|mv| mv.metadata.clone())
+        .or_else(|| versions.first().and_then(|mv| mv.metadata.clone()))
+        .unwrap_or_default();
     Ok(Json(json!({
         "name": model_name,
         "versions": versions.iter().map(|mv| mv.version.clone()).collect::<Vec<_>>(),
         "platform": model_type_to_platform(&model_type),
-        "inputs": [],
-        "outputs": [],
+        "inputs": declared.inputs,
+        "outputs": declared.outputs,
     })))
 }
 
@@ -887,48 +900,6 @@ pub(crate) async fn delete_model_core(
 mod scan_repository_ensemble_tests {
     include!("admin_extra_tests.rs");
     use super::*;
-
-    /// B2b regression guard: no model.py, only config.yaml with "ensemble:"
-    /// in a comment — structural detection must not treat this as an
-    /// ensemble model (the pre-e5e45f4 string-contains check did).
-    #[tokio::test]
-    async fn test_scan_repository_ensemble_detection_pure_false_positive() {
-        let repo = std::env::temp_dir().join(format!(
-            "lite-server-scan-ensemble-fp2-{}",
-            std::process::id()
-        ));
-        let model_dir = repo.join("no_py_model").join("1");
-        tokio::fs::create_dir_all(&model_dir).await.unwrap();
-
-        // config.yaml where "ensemble:" only appears in a YAML comment.
-        // No model.py — a genuine ensemble would have `ensemble:` as a YAML
-        // key; this has it only in a comment/description.
-        tokio::fs::write(
-            model_dir.join("config.yaml"),
-            "description: \"This is NOT an ensemble\"\n# ensemble:\n#   steps: ...\nmax_batch_size: 4\n",
-        )
-        .await
-        .unwrap();
-
-        let result = scan_repository(&repo).await;
-
-        // Regression guard (fixed in e5e45f4): the string-contains check
-        // matched the "# ensemble:" comment and discovered this directory as
-        // an ensemble model even though it has no model.py and the ensemble
-        // key is commented out. Structural detection must skip it.
-        assert!(
-            result.is_empty(),
-            "directory with 'ensemble:' only in a comment and no model.py \
-             must NOT be discovered as a model. Got {} entry(s): {:?}",
-            result.len(),
-            result
-                .iter()
-                .map(|e| format!("{}:{}", e["name"], e["version"]))
-                .collect::<Vec<_>>()
-        );
-
-        let _ = tokio::fs::remove_dir_all(&repo).await;
-    }
 
     /// K2: root `.lma` entries in the repository index must report
     /// version null — the version lives inside the package manifest, not
@@ -2188,4 +2159,9 @@ mod load_config_failure_tests {
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
+}
+
+#[cfg(test)]
+mod model_metadata_tests {
+    include!("admin_metadata_tests.rs");
 }

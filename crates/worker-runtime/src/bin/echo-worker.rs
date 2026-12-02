@@ -16,7 +16,7 @@ use worker_protocol::{
     CapabilitySet, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest,
     ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
     CompletionResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
-    OpenAiCapabilities, WorkerMetadata,
+    OpenAiCapabilities, TensorMetadata, WorkerMetadata,
 };
 use worker_sdk::{
     AcceleratorReading, ActiveSequence, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession,
@@ -61,7 +61,20 @@ impl Backend for Echo {
     };
 
     fn metadata() -> WorkerMetadata {
-        WorkerMetadata::default()
+        // Declared so e2e tests can watch the handshake metadata flow into
+        // the KServe model-metadata endpoints.
+        WorkerMetadata {
+            inputs: vec![TensorMetadata {
+                name: "input".to_string(),
+                datatype: "INT64".to_string(),
+                shape: vec![-1],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "output".to_string(),
+                datatype: "INT64".to_string(),
+                shape: vec![-1],
+            }],
+        }
     }
 
     async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {

@@ -121,6 +121,14 @@ pub struct ModelVersion {
     /// handshake has recorded a set.
     #[serde(default)]
     pub capabilities: Option<crate::domain::CapabilitySet>,
+    /// Tensor input/output metadata advertised by the version's workers at
+    /// handshake, surfaced on the KServe model-metadata endpoints. `None`
+    /// means no worker declared any (ensemble, a version that has not
+    /// handshaken yet, or workers advertising nothing); the endpoints then
+    /// return empty arrays. Multi-worker merge policy lives in
+    /// [`super::ModelRegistry::record_worker_metadata`].
+    #[serde(default)]
+    pub metadata: Option<crate::domain::WorkerMetadata>,
     pub model_dir: PathBuf,
     pub workers: Vec<WorkerInfo>,
     /// When the version first entered `Ready` (handshake completed). `None`

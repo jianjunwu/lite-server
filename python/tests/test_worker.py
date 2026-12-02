@@ -158,6 +158,53 @@ class TestInferenceModule:
         assert not hasattr(inference, "run_standard_loop")
 
 
+class TestWorkerMetadata:
+    """inference.worker_metadata — handshake tensor declaration normalization."""
+
+    class _Model(LitAPI):
+        def predict(self, x):
+            return x
+
+    def _model_with(self, declaration):
+        model = self._Model()
+        model.metadata = lambda: declaration
+        return model
+
+    def test_default_litapi_declaration_is_empty(self):
+        assert inference.worker_metadata(self._Model()) == {"inputs": [], "outputs": []}
+
+    def test_valid_declaration_passes_through(self):
+        declared = {
+            "inputs": [{"name": "input", "datatype": "FP32", "shape": [-1, 4]}],
+            "outputs": [{"name": "output", "datatype": "INT64", "shape": [1]}],
+        }
+        assert inference.worker_metadata(self._model_with(declared)) == declared
+
+    def test_missing_sections_default_to_empty(self):
+        model = self._model_with({"inputs": [{"name": "x", "datatype": "FP32", "shape": []}]})
+        result = inference.worker_metadata(model)
+        assert result["outputs"] == []
+        assert result["inputs"][0]["name"] == "x"
+
+    def test_non_dict_declaration_rejected(self):
+        with pytest.raises(TypeError, match="must return a dict"):
+            inference.worker_metadata(self._model_with(["not", "a", "dict"]))
+
+    def test_unknown_top_level_key_rejected(self):
+        with pytest.raises(ValueError, match="unknown keys"):
+            inference.worker_metadata(self._model_with({"tensors": []}))
+
+    def test_unknown_tensor_key_rejected(self):
+        declared = {"inputs": [{"name": "x", "datatype": "FP32", "shape": [], "dtype": "FP32"}]}
+        with pytest.raises(ValueError, match="unknown keys"):
+            inference.worker_metadata(self._model_with(declared))
+
+    def test_non_int_shape_rejected(self):
+        declared = {"inputs": [{"name": "x", "datatype": "FP32", "shape": ["-1"]}]}
+        with pytest.raises(TypeError, match="shape"):
+            inference.worker_metadata(self._model_with(declared))
+
+
 class TestLoadModelConfig:
     def test_loads_valid_yaml(self, tmp_path):
         cfg = tmp_path / "config.yaml"

@@ -51,6 +51,85 @@ fn test_register_and_get() {
     assert_eq!(mv.loaded_at, None);
 }
 
+// --- Handshake tensor metadata recording (0.9.0) ---
+
+fn declared_metadata(name: &str) -> crate::domain::WorkerMetadata {
+    crate::domain::WorkerMetadata {
+        inputs: vec![crate::domain::TensorMetadata {
+            name: name.to_string(),
+            datatype: "FP32".to_string(),
+            shape: vec![-1, 4],
+        }],
+        outputs: vec![crate::domain::TensorMetadata {
+            name: "output".to_string(),
+            datatype: "FP32".to_string(),
+            shape: vec![-1, 1],
+        }],
+    }
+}
+
+#[test]
+fn worker_metadata_starts_undeclared() {
+    let reg = ModelRegistry::new();
+    reg.register("m1", "1", test_config(), ModelType::LitAPI, tmp_dir())
+        .unwrap();
+    assert_eq!(reg.get("m1", Some("1")).unwrap().metadata, None);
+}
+
+#[test]
+fn record_worker_metadata_keeps_the_first_non_empty_declaration() {
+    let reg = ModelRegistry::new();
+    reg.register("m1", "1", test_config(), ModelType::LitAPI, tmp_dir())
+        .unwrap();
+
+    // An empty declaration is "nothing declared": it must neither be stored
+    // nor block a later real declaration.
+    reg.record_worker_metadata("m1", "1", crate::domain::WorkerMetadata::default());
+    assert_eq!(reg.get("m1", Some("1")).unwrap().metadata, None);
+
+    let first = declared_metadata("input");
+    reg.record_worker_metadata("m1", "1", first.clone());
+    assert_eq!(
+        reg.get("m1", Some("1")).unwrap().metadata,
+        Some(first.clone())
+    );
+
+    // A matching later declaration (every worker of the version runs the
+    // same model) is accepted silently.
+    reg.record_worker_metadata("m1", "1", first.clone());
+    assert_eq!(
+        reg.get("m1", Some("1")).unwrap().metadata,
+        Some(first.clone())
+    );
+
+    // A conflicting later declaration is ignored: first-handshake-wins.
+    reg.record_worker_metadata("m1", "1", declared_metadata("other"));
+    assert_eq!(reg.get("m1", Some("1")).unwrap().metadata, Some(first));
+}
+
+#[test]
+fn record_worker_metadata_ignores_unknown_versions() {
+    let reg = ModelRegistry::new();
+    reg.register("m1", "1", test_config(), ModelType::LitAPI, tmp_dir())
+        .unwrap();
+    // No registry entry for these — must be a no-op, not a panic.
+    reg.record_worker_metadata("ghost", "1", declared_metadata("input"));
+    reg.record_worker_metadata("m1", "9", declared_metadata("input"));
+    assert_eq!(reg.get("m1", Some("1")).unwrap().metadata, None);
+}
+
+#[test]
+fn model_version_without_metadata_deserializes_for_compatibility() {
+    // Snapshots written before the field existed must keep loading.
+    let reg = ModelRegistry::new();
+    reg.register("m1", "1", test_config(), ModelType::LitAPI, tmp_dir())
+        .unwrap();
+    let mut value = serde_json::to_value(reg.get("m1", Some("1")).unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("metadata");
+    let mv: ModelVersion = serde_json::from_value(value).unwrap();
+    assert_eq!(mv.metadata, None);
+}
+
 #[test]
 fn test_register_duplicate_version_rejected() {
     let reg = ModelRegistry::new();

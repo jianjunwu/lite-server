@@ -516,6 +516,49 @@ def _protect_stdout():
         os.close(saved)
 
 
+def worker_metadata(lit_api) -> dict:
+    """Normalize the model's handshake tensor-metadata declaration.
+
+    The core handshake schema is closed (unknown keys or wrong types fail the
+    whole handshake parse and the worker is treated as crashed), so a malformed
+    ``LitAPI.metadata()`` declaration is rejected here with a message that
+    names the model-side cause instead of surfacing as an opaque core-side
+    parse error.
+    """
+    declared = lit_api.metadata()
+    if not isinstance(declared, dict):
+        raise TypeError(
+            f"metadata() must return a dict, got {type(declared).__name__}"
+        )
+    unknown = set(declared) - {"inputs", "outputs"}
+    if unknown:
+        raise ValueError(f"metadata() returned unknown keys: {sorted(unknown)}")
+    return {
+        kind: [_tensor_metadata(t, kind) for t in declared.get(kind) or []]
+        for kind in ("inputs", "outputs")
+    }
+
+
+def _tensor_metadata(tensor, kind: str) -> dict:
+    if not isinstance(tensor, dict):
+        raise TypeError(
+            f"metadata() {kind} entries must be dicts, got {type(tensor).__name__}"
+        )
+    unknown = set(tensor) - {"name", "datatype", "shape"}
+    if unknown:
+        raise ValueError(
+            f"metadata() {kind} entries have unknown keys: {sorted(unknown)}"
+        )
+    name = tensor.get("name", "")
+    datatype = tensor.get("datatype", "")
+    shape = tensor.get("shape", [])
+    if not isinstance(name, str) or not isinstance(datatype, str):
+        raise TypeError("metadata() tensor name/datatype must be strings")
+    if not isinstance(shape, list) or not all(isinstance(d, int) for d in shape):
+        raise TypeError("metadata() tensor shape must be a list of ints")
+    return {"name": name, "datatype": datatype, "shape": shape}
+
+
 def _run_teardown(lit_api, log):
     # Fire callback teardown hooks
     pipe = getattr(lit_api, "_pipeline", None)
@@ -553,6 +596,9 @@ def worker_main():
     try:
         config = load_model_config(args.config)
         lit_api = load_litapi(args.model_py, config, device=args.device)
+        # Inside the try: a malformed metadata() declaration fails the load
+        # with the same error handshake as any other startup failure.
+        declared_metadata = worker_metadata(lit_api)
         log.info("Model loaded successfully")
     except Exception as e:
         log.error(f"Failed to load model: {e}")
@@ -604,7 +650,7 @@ def worker_main():
         "status": "ready",
         "worker_id": args.worker_id,
         "capabilities": capabilities,
-        "metadata": {"inputs": [], "outputs": []},
+        "metadata": declared_metadata,
         "metric_specs": specs,
         "custom_routes": custom_routes,
     })

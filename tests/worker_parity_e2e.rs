@@ -64,6 +64,12 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
     def setup(self, device):
         self._hits = self.register_metric("parity_hits", "counter")
 
+    def metadata(self):
+        return {
+            "inputs": [{"name": "input", "datatype": "INT64", "shape": [-1]}],
+            "outputs": [{"name": "output", "datatype": "INT64", "shape": [-1]}],
+        }
+
     def _report(self):
         self.report_metric(self._hits, 1)
         self.report_accelerator_metrics(
@@ -197,82 +203,8 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
         )
 "#;
 
-const MODEL_ROUTE_PY: &str = r#"
-from lite_server import LitAPI, route
-
-
-class Model(LitAPI):
-    def setup(self, device):
-        self.ready = True
-        self.generation = 0
-
-    def on_file_changed(self, changed):
-        self.generation += 1
-        return "handled"
-
-    def predict(self, x):
-        return {"output": x}
-
-    @route.get("/echo/status")
-    def status(self, ctx):
-        return {"status": "ok"}
-
-    @route.get("/echo/lifecycle")
-    def lifecycle(self, ctx):
-        return {"ready": self.ready, "generation": self.generation}
-"#;
-
-const MODEL_BIDI_PY: &str = r#"
-from lite_server import BidiStreamHandler, LitAPI
-
-
-class Handler(BidiStreamHandler):
-    def on_open(self, initial, ctx=None):
-        return {"open": initial}
-
-    def on_chunk(self, chunk, ctx=None):
-        if isinstance(chunk, dict):
-            return {"chunk": chunk.get("text")}
-        return {"chunk": chunk}
-
-    def on_close(self, ctx=None):
-        return {"closed": True}
-
-
-class Model(LitAPI):
-    def predict(self, x):
-        return {"output": x}
-
-    def bidi_stream(self, ctx=None):
-        return Handler()
-"#;
-
-const MODEL_CB_PY: &str = r#"
-from lite_server import LitAPI
-
-
-class Model(LitAPI):
-    def setup(self, device):
-        self.limits = {}
-
-    def decode_request(self, request, ctx=None):
-        return request
-
-    def predict(self, x):
-        return {"output": x}
-
-    def prefill(self, uid, decoded_input):
-        self.limits[uid] = decoded_input.get("max_tokens", 3)
-
-    def step(self, active_sequences):
-        return ["tok" for _ in active_sequences]
-
-    def has_finished(self, uid, token, generated):
-        return len(generated) >= self.limits.get(uid, 3)
-
-    async def encode_response(self, output, ctx=None):
-        return {"count": len(output), "text": " ".join(output), "tokens": output}
-"#;
+// Fixture sources moved to keep this file under the size ratchet.
+include!("parity/models.rs");
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -779,6 +711,46 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     .await;
     assert_eq!(python, rust, "native unary wire diverged");
     assert_eq!(python["output"], 42);
+
+    // Handshake tensor metadata flows into the KServe model-metadata
+    // endpoints for both runtimes (py_echo declares via LitAPI.metadata(),
+    // rust_echo via the Backend::metadata fixture declaration).
+    let expected_tensors = json!([{"name": "input", "datatype": "INT64", "shape": [-1]}]);
+    let expected_outputs = json!([{"name": "output", "datatype": "INT64", "shape": [-1]}]);
+    for model in ["py_echo", "rust_echo"] {
+        let body: Value = client
+            .get(format!("{base}/v2/models/{model}"))
+            .send()
+            .await
+            .expect("model metadata request")
+            .json()
+            .await
+            .expect("model metadata JSON");
+        assert_eq!(body["inputs"], expected_tensors, "{model} inputs");
+        assert_eq!(body["outputs"], expected_outputs, "{model} outputs");
+    }
+    let body: Value = client
+        .get(format!("{base}/v2/models/py_echo/versions/1"))
+        .send()
+        .await
+        .expect("versioned model metadata request")
+        .json()
+        .await
+        .expect("versioned model metadata JSON");
+    assert_eq!(body["inputs"], expected_tensors);
+    assert_eq!(body["outputs"], expected_outputs);
+
+    // No declaration → the endpoints keep returning empty arrays.
+    let body: Value = client
+        .get(format!("{base}/v2/models/py_cb"))
+        .send()
+        .await
+        .expect("undeclared model metadata request")
+        .json()
+        .await
+        .expect("undeclared model metadata JSON");
+    assert_eq!(body["inputs"], json!([]));
+    assert_eq!(body["outputs"], json!([]));
 
     // Sequence affinity and trace propagation reach both runtimes.
     let python: Value = client

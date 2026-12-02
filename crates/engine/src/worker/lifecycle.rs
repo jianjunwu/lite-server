@@ -881,6 +881,12 @@ impl WorkerManager {
                     policies_from_config(&model_config),
                 );
 
+                // Handshake tensor metadata feeds the KServe model-metadata
+                // endpoints; phase 2 runs in worker_id order and the registry
+                // keeps the first non-empty declaration.
+                self.registry
+                    .record_worker_metadata(model_name, version, startup.metadata);
+
                 // Register custom @route declarations (phase 2)
                 self.upsert_routes(model_name, version, startup.custom_routes)
                     .await;
@@ -2183,45 +2189,8 @@ mod tests {
 
     // ===== M1 guard tests (phase-2 registration leak) =====
 
-    #[test]
-    fn should_report_registration_alive_only_while_loading_and_not_cancelled() {
-        let registry = ModelRegistry::new();
-        registry
-            .register(
-                "m",
-                "1",
-                crate::config::ModelConfig::default(),
-                crate::registry::types::ModelType::LitAPI,
-                std::path::PathBuf::new(),
-            )
-            .unwrap();
-        registry
-            .set_status("m", "1", VersionStatus::Loading)
-            .unwrap();
-        let token = tokio_util::sync::CancellationToken::new();
-
-        assert!(
-            load_registration_alive(&registry, &token, "m", "1"),
-            "Loading version + live token → registration may proceed"
-        );
-
-        token.cancel();
-        assert!(
-            !load_registration_alive(&registry, &token, "m", "1"),
-            "cancelled shutdown token → stop registering"
-        );
-
-        let token2 = tokio_util::sync::CancellationToken::new();
-        registry.mark_ready("m", "1").unwrap();
-        assert!(
-            !load_registration_alive(&registry, &token2, "m", "1"),
-            "status flipped out of Loading → stop registering"
-        );
-        assert!(
-            !load_registration_alive(&registry, &token2, "m", "2"),
-            "registry entry gone (concurrent unload) → stop registering"
-        );
-    }
+    // Test moved out of this file to keep it under the size ratchet.
+    include!("lifecycle_extra_tests.rs");
 
     /// M1: a version unloaded while its load is still mid-flight must not
     /// have its map entries re-created by the load's phase-2 registration

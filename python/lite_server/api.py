@@ -509,6 +509,29 @@ class LitAPI:
 
     # ===== Lifecycle Hooks =====
 
+    def metadata(self) -> dict[str, Any]:
+        """Declare the model's input/output tensors for the worker handshake.
+
+        The declaration is advertised in the v2 handshake (mirroring the Rust
+        SDK's ``WorkerBuilder::metadata``) and surfaced by the KServe
+        model-metadata endpoints (``GET /v2/models/{model}``) as
+        ``inputs``/``outputs``. Each tensor is a dict with exactly ``name``,
+        ``datatype`` and ``shape`` keys::
+
+            def metadata(self):
+                return {
+                    "inputs": [
+                        {"name": "input", "datatype": "FP32", "shape": [-1, 4]},
+                    ],
+                    "outputs": [
+                        {"name": "output", "datatype": "FP32", "shape": [-1, 1]},
+                    ],
+                }
+
+        Default: no declaration — the endpoints report empty inputs/outputs.
+        """
+        return {"inputs": [], "outputs": []}
+
     def on_file_changed(self, changed_files: list[str]) -> Any:
         """Called when files in the model directory change (hot reload).
 

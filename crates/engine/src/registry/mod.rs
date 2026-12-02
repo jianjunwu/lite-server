@@ -306,6 +306,7 @@ impl ModelRegistry {
             model_type,
             backend,
             capabilities: None,
+            metadata: None,
             model_dir,
             workers: vec![],
             loaded_at: None,
@@ -640,6 +641,42 @@ impl ModelRegistry {
         if let Some(mut entry) = self.models.get_mut(model_name) {
             if let Some(mv) = entry.versions.get_mut(version) {
                 mv.capabilities = Some(capabilities);
+            }
+        }
+    }
+
+    /// Record the tensor metadata one of a version's workers advertised at
+    /// handshake.
+    ///
+    /// Multi-worker merge policy: the first non-empty declaration wins and
+    /// later ones are ignored — every worker of a version runs the same
+    /// model, so a conflicting declaration is a model bug, not something to
+    /// merge; it is surfaced as a warning. Empty declarations never displace
+    /// a recorded value and are not stored, keeping `None` = "no worker
+    /// declared any" (the KServe endpoints then return empty arrays).
+    pub fn record_worker_metadata(
+        &self,
+        model_name: &str,
+        version: &str,
+        metadata: crate::domain::WorkerMetadata,
+    ) {
+        if metadata.inputs.is_empty() && metadata.outputs.is_empty() {
+            return;
+        }
+        if let Some(mut entry) = self.models.get_mut(model_name) {
+            if let Some(mv) = entry.versions.get_mut(version) {
+                match &mv.metadata {
+                    None => mv.metadata = Some(metadata),
+                    Some(existing) if *existing != metadata => {
+                        tracing::warn!(
+                            model = %model_name,
+                            version = %version,
+                            "worker advertised tensor metadata conflicting with the \
+                             recorded declaration; keeping the first declaration"
+                        );
+                    }
+                    Some(_) => {}
+                }
             }
         }
     }

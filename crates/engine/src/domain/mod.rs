@@ -6,6 +6,9 @@
 //! `axum`/`tonic`/`zmq` dependency (enforced by `tools/check_architecture.py`).
 
 pub use hints::RequestHints;
-pub use worker_protocol::{BackendKind, CapabilitySet, OpenAiCapabilities, ProtocolCapabilities};
+pub use worker_protocol::{
+    BackendKind, CapabilitySet, OpenAiCapabilities, ProtocolCapabilities, TensorMetadata,
+    WorkerMetadata,
+};
 
 pub mod hints;

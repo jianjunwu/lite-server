@@ -293,6 +293,42 @@ async fn rust_worker_serves_unary_and_reports_ready() {
 
 #[tokio::test]
 #[serial]
+async fn rust_worker_tensor_metadata_surfaces_on_model_endpoints() {
+    let (server, base) = boot("rust_meta").await;
+    let client = reqwest::Client::new();
+
+    // The echo-worker declares its tensors at handshake; the KServe
+    // model-metadata endpoints must project them (bare and versioned).
+    let expected_inputs = json!([{"name": "input", "datatype": "INT64", "shape": [-1]}]);
+    let expected_outputs = json!([{"name": "output", "datatype": "INT64", "shape": [-1]}]);
+
+    let body: Value = client
+        .get(format!("{base}/v2/models/rust_meta"))
+        .send()
+        .await
+        .expect("model metadata request")
+        .json()
+        .await
+        .expect("model metadata JSON");
+    assert_eq!(body["inputs"], expected_inputs);
+    assert_eq!(body["outputs"], expected_outputs);
+
+    let body: Value = client
+        .get(format!("{base}/v2/models/rust_meta/versions/1"))
+        .send()
+        .await
+        .expect("versioned model metadata request")
+        .json()
+        .await
+        .expect("versioned model metadata JSON");
+    assert_eq!(body["inputs"], expected_inputs);
+    assert_eq!(body["outputs"], expected_outputs);
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
 async fn rust_worker_serves_aggregated_batch() {
     let (server, base, _repo) =
         boot_with("rust_batch", "max_batch_size: 2\nbatch_timeout: 0.2\n").await;
