@@ -396,6 +396,14 @@ impl<B: Backend> RuntimeState<B> {
             let mut reason = StreamCloseReason::Done;
             let mut error: Option<BackendError> = None;
             let mut predict_done = false;
+            // # Cancel Safety
+            //
+            // Every arm wakes on the cancellation token, so a cancel reclaims
+            // the session even when the model holds a sender clone and stops
+            // pushing. A cancelled stream emits no terminal frame; `predict`
+            // is aborted after the loop, which releases the model's own
+            // sender clones. Chunks queued behind a terminal decision are
+            // dropped.
             loop {
                 if cancellation.is_cancelled() {
                     reason = StreamCloseReason::Cancel;

@@ -55,7 +55,17 @@ impl Drop for Worker {
 }
 
 fn spawn_worker(endpoint: &str, socket: &zmq::Socket) -> Worker {
-    let mut child = Command::new(worker_binary())
+    spawn_worker_opts(endpoint, socket, &[], &[])
+}
+
+fn spawn_worker_opts(
+    endpoint: &str,
+    socket: &zmq::Socket,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> Worker {
+    let mut command = Command::new(worker_binary());
+    command
         .args([
             "--model-name",
             "echo",
@@ -68,10 +78,13 @@ fn spawn_worker(endpoint: &str, socket: &zmq::Socket) -> Worker {
             "--log-level",
             "warn",
         ])
+        .args(extra_args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn echo-worker");
+        .stderr(Stdio::inherit());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("spawn echo-worker");
     let stdout = child.stdout.take().expect("worker stdout");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -524,6 +537,156 @@ fn fake_core_bidi_close_then_error_does_not_hang() {
         }
     }
     assert_eq!(closed_chunks, 1, "on_close must run exactly once");
+
+    let _ = std::fs::remove_file(socket_path);
+}
+
+#[test]
+fn fake_core_bidi_close_with_held_sender_completes() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let _worker = spawn_worker(&endpoint, &socket);
+
+    // The model stores a sender clone (`__hold__`) and never sends through
+    // it. A client close must still finish the session: dropping the session
+    // releases the clone, the drain sees the channel close, and the terminal
+    // Done is emitted. Before the fix the drain join parked forever on the
+    // held clone and no Done ever arrived.
+    open_bidi_and_chunk(&socket, "b-hold-close", "__hold__");
+    send(
+        &socket,
+        pb::Request {
+            uid: "b-hold-close-close".to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
+                stream_id: "b-hold-close".to_string(),
+                action: Some(pb::stream_request::Action::Close(pb::StreamClose {})),
+            })),
+        },
+    );
+
+    let mut closed_chunks = 0;
+    let mut saw_done = false;
+    while !saw_done {
+        let response = recv(&socket);
+        let Some(pb::response::Payload::Stream(stream)) = response.payload else {
+            panic!("expected a stream frame");
+        };
+        match stream.payload {
+            Some(pb::stream_response::Payload::Chunk(chunk)) => {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&chunk.data).expect("bidi chunk JSON");
+                if value.get("closed").is_some() {
+                    closed_chunks += 1;
+                }
+            }
+            Some(pb::stream_response::Payload::Done(_)) => saw_done = true,
+            other => panic!("unexpected bidi payload: {other:?}"),
+        }
+    }
+    assert_eq!(
+        closed_chunks, 1,
+        "on_close must run exactly once when the model holds a sender clone"
+    );
+
+    let _ = std::fs::remove_file(socket_path);
+}
+
+/// Read `/echo/lifecycle` through a route-call frame and return the reported
+/// stream-close count.
+fn lifecycle_stream_closes(socket: &zmq::Socket, uid: &str) -> u64 {
+    send(
+        socket,
+        pb::Request {
+            uid: uid.to_string(),
+            meta: Some(pb::RequestMeta {
+                route: "/echo/lifecycle".to_string(),
+                method: "GET".to_string(),
+                ..Default::default()
+            }),
+            payload: Some(pb::request::Payload::RouteCall(pb::SingleRequest {
+                data: Bytes::new(),
+            })),
+        },
+    );
+    let response = loop {
+        let response = recv(socket);
+        // Stream frames from the session under test may still be in flight;
+        // the route reply is the Single frame.
+        if matches!(response.payload, Some(pb::response::Payload::Single(_))) {
+            break response;
+        }
+    };
+    let Some(pb::response::Payload::Single(single)) = response.payload else {
+        panic!("expected a single response, got {:?}", response.payload);
+    };
+    let value: serde_json::Value = serde_json::from_slice(&single.data).expect("lifecycle JSON");
+    value["stream_closes"]
+        .as_u64()
+        .expect("stream_closes field")
+}
+
+#[test]
+fn fake_core_bidi_cancel_with_held_sender_reaps_session() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let _worker = spawn_worker(&endpoint, &socket);
+
+    // The model holds a sender clone and stops sending; the core cancels the
+    // stream. The drain must wake on the cancellation token (not on the next
+    // chunk) so the session task finishes and `on_stream_close` fires. Before
+    // the fix the drain parked on `recv` forever and the close callback never
+    // ran.
+    open_bidi_and_chunk(&socket, "b-hold-cancel", "__hold__");
+    // Wait for the on_open chunk: it is emitted after the session registered,
+    // so the cancel below cannot race the open and be dropped.
+    loop {
+        let response = recv(&socket);
+        let Some(pb::response::Payload::Stream(stream)) = response.payload else {
+            panic!("expected a stream frame");
+        };
+        if let Some(pb::stream_response::Payload::Chunk(chunk)) = stream.payload {
+            let value: serde_json::Value =
+                serde_json::from_slice(&chunk.data).expect("bidi chunk JSON");
+            if value.get("open").is_some() {
+                break;
+            }
+        }
+    }
+    send(
+        &socket,
+        pb::Request {
+            uid: "b-hold-cancel-cancel".to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
+                stream_id: "b-hold-cancel".to_string(),
+                action: Some(pb::stream_request::Action::Cancel(pb::StreamCancel {
+                    grace_ms: None,
+                    reason: None,
+                })),
+            })),
+        },
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut closes = 0;
+    while std::time::Instant::now() < deadline {
+        closes = lifecycle_stream_closes(&socket, "lifecycle-poll");
+        if closes >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        closes, 1,
+        "a cancelled bidi session must be reaped (on_stream_close fired)"
+    );
 
     let _ = std::fs::remove_file(socket_path);
 }

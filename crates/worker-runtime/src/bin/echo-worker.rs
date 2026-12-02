@@ -35,6 +35,9 @@ struct Echo {
     hits: Option<MetricId>,
     /// Set by `setup`; exposed on the lifecycle route.
     ready: bool,
+    /// Incremented by the stream-close callback; exposed on the lifecycle
+    /// route so tests can observe that a cancelled stream was reaped.
+    stream_closes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Backend for Echo {
@@ -80,6 +83,18 @@ impl Backend for Echo {
     async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
         self.hits = Some(ctx.metrics.register("parity_hits", MetricKind::Counter));
         self.ready = true;
+        Ok(())
+    }
+
+    async fn teardown(
+        &mut self,
+        _ctx: &mut worker_sdk::TeardownContext<'_>,
+    ) -> Result<(), BackendError> {
+        // Contract-test probe: teardown only runs when every runtime task
+        // released its state clone, so the marker proves an orderly stop.
+        if let Ok(marker) = std::env::var("ECHO_TEARDOWN_MARKER") {
+            let _ = std::fs::write(marker, b"teardown");
+        }
         Ok(())
     }
 
@@ -257,7 +272,7 @@ impl Backend for Echo {
         &self,
         _ctx: &RequestContext,
     ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
-        Ok(Box::new(EchoBidi))
+        Ok(Box::new(EchoBidi::default()))
     }
 
     async fn prefill(
@@ -345,6 +360,9 @@ impl Backend for Echo {
                 let response = WorkerResponse::json(&json!({
                     "ready": self.ready,
                     "generation": self.generation,
+                    "stream_closes": self
+                        .stream_closes
+                        .load(std::sync::atomic::Ordering::SeqCst),
                 }))
                 .map_err(|error| BackendError::internal(error.to_string()))?;
                 Ok(RouteResponse::Unary(response))
@@ -391,7 +409,14 @@ impl Backend for Echo {
 
 /// Bidi session used by the e2e tests: echoes the open payload, every client
 /// chunk, and a final marker on close.
-struct EchoBidi;
+#[derive(Default)]
+struct EchoBidi {
+    /// Set by the `__hold__` magic chunk: a sender clone the session keeps
+    /// without ever sending through it. Contract tests use it to prove a
+    /// cancel/close still reaps the session — the runtime's drain must not
+    /// wait for this clone.
+    held: Option<BidiSender<Value>>,
+}
 
 #[async_trait::async_trait]
 impl BidiSession<Value> for EchoBidi {
@@ -434,6 +459,13 @@ impl BidiSession<Value> for EchoBidi {
             return out
                 .error(BackendError::invalid_request("bidi failed by model"))
                 .await;
+        }
+        if text == json!("__hold__") {
+            // Keep a sender clone without sending: the session outlives its
+            // last chunk, so only the runtime's cancellation/close teardown
+            // can release the output channel.
+            self.held = Some(out.clone());
+            return Ok(());
         }
         out.send(json!({ "chunk": text })).await
     }
@@ -696,7 +728,12 @@ impl ChatBackend for EchoOpenAi {
 
 /// Records the data-callback order into a response header so the parity suite
 /// can compare it without a side channel.
-struct EchoCallbacks;
+#[derive(Default)]
+struct EchoCallbacks {
+    /// Shared with `Echo`: counts `on_stream_close` so tests can observe
+    /// that a cancelled stream was reaped.
+    stream_closes: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 fn mark(ctx: &mut RequestContext, name: &str) {
     let current = ctx
@@ -760,11 +797,25 @@ impl Callback<Echo> for EchoCallbacks {
         response.headers.insert("x-callback-events", value);
         Ok(())
     }
+
+    async fn on_stream_close(
+        &self,
+        _ctx: &RequestContext,
+        _reason: worker_backend::callback::StreamCloseReason,
+    ) {
+        self.stream_closes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn main() {
-    let builder = worker_runtime::WorkerBuilder::new(Echo::default())
-        .callbacks(vec![Arc::new(EchoCallbacks)])
+    let stream_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = Echo {
+        stream_closes: Arc::clone(&stream_closes),
+        ..Echo::default()
+    };
+    let builder = worker_runtime::WorkerBuilder::new(backend)
+        .callbacks(vec![Arc::new(EchoCallbacks { stream_closes })])
         .openai(Arc::new(EchoOpenAi));
     if let Err(error) = builder.run() {
         eprintln!("[ERROR] echo worker failed: {error}");

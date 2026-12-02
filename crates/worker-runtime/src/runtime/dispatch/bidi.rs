@@ -21,6 +21,15 @@ enum SessionEvent {
 
 impl<B: Backend> RuntimeState<B> {
     /// Open a bidirectional session (`Backend::bidi`).
+    ///
+    /// # Cancel Safety
+    ///
+    /// A cancel (stream removed from the table, token flipped) ends the
+    /// session without a terminal frame: the session loop runs `on_close`
+    /// once, the drain stops at the token, and model-held sender clones are
+    /// released when the session drops — none of them can park the teardown.
+    /// The spawned session task always terminates; it is the sole owner of
+    /// the drain task and joins it before finishing.
     pub(super) async fn open_bidi(
         self: &Arc<Self>,
         stream_id: String,
@@ -88,7 +97,24 @@ impl<B: Backend> RuntimeState<B> {
                 // on_close balance, and a later error must not cut that
                 // flush short by ending the drain.
                 let mut terminal_seen = false;
-                while let Some(event) = output_rx.recv().await {
+                loop {
+                    // # Cancel Safety
+                    //
+                    // The recv is raced against the session token: a model
+                    // that holds a sender clone but stops sending must not
+                    // park this drain past a cancel — the session task joins
+                    // this task before it can finish. Events already queued
+                    // when the cancel lands are dropped (a cancelled session
+                    // emits no terminal frame). This task owns no cleanup of
+                    // its own: `on_close` and the close notification run in
+                    // the session task.
+                    let event = tokio::select! {
+                        _ = drain_cancel.cancelled() => return None,
+                        event = output_rx.recv() => match event {
+                            Some(event) => event,
+                            None => return None,
+                        },
+                    };
                     if drain_cancel.is_cancelled() {
                         return None;
                     }
@@ -119,7 +145,6 @@ impl<B: Backend> RuntimeState<B> {
                         }
                     }
                 }
-                None
             });
 
             tracing::debug!(stream_id = %sid, "bidi on_open");
@@ -202,7 +227,11 @@ impl<B: Backend> RuntimeState<B> {
                 }
             }
 
-            // Drop the sender so the encoder task can finish flushing.
+            // Drop the session before joining the drain: a model that stored
+            // a sender clone (e.g. for background pushes) keeps the output
+            // channel open, and the drain join below would never return.
+            // Dropping the sender lets the encoder task finish flushing.
+            drop(session);
             drop(sender);
             if !drain_joined {
                 let drain_error = match drain.await {
