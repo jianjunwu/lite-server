@@ -217,6 +217,17 @@ mod tests {
 
         let mut violations = Vec::new();
         for path in files {
+            // Standalone test modules (`tests.rs`, `*_tests.rs`) are declared
+            // `#[cfg(test)]` in their parent mod.rs — the attribute lives
+            // outside the file, so production_prefix cannot see it. Skip them
+            // by the repo's test-file naming convention instead.
+            let file_name = path
+                .file_name()
+                .expect("source files have a name")
+                .to_string_lossy();
+            if file_name == "tests.rs" || file_name.ends_with("_tests.rs") {
+                continue;
+            }
             let rel = path
                 .strip_prefix(env!("CARGO_MANIFEST_DIR"))
                 .expect("src files live under the crate root")

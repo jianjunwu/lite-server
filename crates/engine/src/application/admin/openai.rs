@@ -52,10 +52,14 @@ impl AdminUseCase {
             return None;
         }
         let active = self.registry.get(model, None);
+        let mut versions: Vec<String> = versions.iter().map(|mv| mv.version.clone()).collect();
+        // The registry's version map has no iteration order; keep the wire
+        // projection deterministic.
+        versions.sort();
         Some(OpenAiModelDetail {
             name: model.to_string(),
             created: epoch_secs(active.as_ref().and_then(|mv| mv.loaded_at)),
-            versions: versions.iter().map(|mv| mv.version.clone()).collect(),
+            versions,
             backend: active.as_ref().map(|mv| mv.backend.as_str().to_string()),
             capabilities: active.and_then(|mv| mv.capabilities),
         })
