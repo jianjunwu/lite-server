@@ -4,6 +4,7 @@ use crate::application::ir::{ClientProtocol, ProtocolCodec};
 use crate::application::stream_port::{
     StreamRecvElapsed, WorkerStreamHandle, WorkerStreamOpen, WorkerStreamSession,
 };
+use crate::application::stream_use_case::StreamUseCase;
 use crate::http::context::{HttpContext, HttpProtocolHint};
 use crate::http::protocol_adapter::{
     render_sse_frame, render_ws_frame, sse_error_event, ws_coded_error_frame, ws_error_frame,
@@ -333,15 +334,12 @@ impl CompletionStreamState {
 /// keeps the legacy thin-forward stream unchanged. A model that advertises the
 /// surface but not streaming is rejected by the capability gate.
 fn first_class_chat_request(
-    state: &AppState,
+    stream_use_case: &StreamUseCase,
     model_name: &str,
     resolved_version: &str,
     body: &RequestBody,
 ) -> Result<Option<crate::application::ir::ChatRequest>, AppError> {
-    let Some(mv) = state.registry.get(model_name, Some(resolved_version)) else {
-        return Ok(None);
-    };
-    let Some(capabilities) = mv.capabilities else {
+    let Some(capabilities) = stream_use_case.capabilities(model_name, resolved_version) else {
         return Ok(None);
     };
     if !capabilities.openai.chat {
@@ -372,15 +370,12 @@ fn first_class_chat_request(
 
 /// Detect and decode a first-class streaming completion request.
 fn first_class_completion_request(
-    state: &AppState,
+    stream_use_case: &StreamUseCase,
     model_name: &str,
     resolved_version: &str,
     body: &RequestBody,
 ) -> Result<Option<crate::application::ir::CompletionRequest>, AppError> {
-    let Some(mv) = state.registry.get(model_name, Some(resolved_version)) else {
-        return Ok(None);
-    };
-    let Some(capabilities) = mv.capabilities else {
+    let Some(capabilities) = stream_use_case.capabilities(model_name, resolved_version) else {
         return Ok(None);
     };
     if !capabilities.openai.completions {
@@ -533,9 +528,8 @@ async fn generate_stream_entry(
         // that resolved to a registry entry — a never-registered pair records
         // under the constant label (its series would otherwise be permanent).
         let registered = state
-            .registry
-            .get(model_name, Some(&label_version))
-            .is_some();
+            .stream_use_case
+            .is_registered(model_name, &label_version);
         let (m, v) = prometheus::reject_labels(registered, model_name, &label_version);
         prometheus::record_stream_rejected(
             m,
@@ -623,9 +617,8 @@ pub(crate) async fn openai_stream_entry(
         // that resolved to a registry entry — a never-registered pair records
         // under the constant label (its series would otherwise be permanent).
         let registered = state
-            .registry
-            .get(model_name, Some(&label_version))
-            .is_some();
+            .stream_use_case
+            .is_registered(model_name, &label_version);
         let (m, v) = prometheus::reject_labels(registered, model_name, &label_version);
         prometheus::record_stream_rejected(
             m,
@@ -674,9 +667,8 @@ async fn sse_infer_entry(
         // that resolved to a registry entry — a never-registered pair records
         // under the constant label (its series would otherwise be permanent).
         let registered = state
-            .registry
-            .get(model_name, Some(&label_version))
-            .is_some();
+            .stream_use_case
+            .is_registered(model_name, &label_version);
         let (m, v) = prometheus::reject_labels(registered, model_name, &label_version);
         prometheus::record_stream_rejected(
             m,
@@ -727,27 +719,24 @@ async fn sse_infer_entry_impl(
     // probe must get 401 whether the model is missing, not ready, or fine
     // (auth first, then rate limit). Unary do_infer parity.
     // Auth + rate limit (rate limit shares the /predict bucket with unary infer).
-    if let Some(mv) = state.registry.get(model_name, Some(&resolved_version)) {
-        enforce_auth(mv.policies.auth.as_ref(), &headers)?;
+    let stream_uc = &state.stream_use_case;
+    if let Some(policies) = stream_uc.policies(model_name, &resolved_version) {
+        enforce_auth(policies.auth.as_ref(), &headers)?;
         enforce_rate_limit(
             state,
-            mv.policies.rate_limit.as_ref(),
+            policies.rate_limit.as_ref(),
             model_name,
             &cx.client_ip,
         )
         .await?;
     }
-    if !state.registry.is_ready(model_name, Some(&resolved_version)) {
+    if !stream_uc.is_ready(model_name, &resolved_version) {
         return Err(AppError::ModelNotReady(format!(
             "{} version {} is not ready",
             model_name, resolved_version
         )));
     }
-    if let Some(capabilities) = state
-        .registry
-        .get(model_name, Some(&resolved_version))
-        .and_then(|mv| mv.capabilities)
-    {
+    if let Some(capabilities) = stream_uc.capabilities(model_name, &resolved_version) {
         use crate::application::capability_gate::{ensure_capability, RequestCapability};
         let protocol = match frame {
             SseFrameStyle::OpenaiChat | SseFrameStyle::OpenaiCompletions => {
@@ -834,13 +823,14 @@ async fn sse_infer_impl(
     // A model that advertises `openai.chat` receives the serialized typed
     // request under the `chat` operation; every other model keeps the raw
     // body and the legacy stream pipeline.
+    let stream_uc = &state.stream_use_case;
     let chat_request = if frame == SseFrameStyle::OpenaiChat {
-        first_class_chat_request(state.as_ref(), &model_name, &resolved_version, &body)?
+        first_class_chat_request(stream_uc, &model_name, &resolved_version, &body)?
     } else {
         None
     };
     let completion_request = if frame == SseFrameStyle::OpenaiCompletions {
-        first_class_completion_request(state.as_ref(), &model_name, &resolved_version, &body)?
+        first_class_completion_request(stream_uc, &model_name, &resolved_version, &body)?
     } else {
         None
     };
@@ -903,10 +893,7 @@ async fn sse_infer_impl(
     // outcome here means the DAG has no streaming step (§4.4 "unsupported
     // combination" row → 400). This call site sits before any 200/headers are
     // emitted (M1: pre-layer failures still map to real HTTP status codes).
-    let is_ensemble = match state.registry.get(&model_name, Some(&resolved_version)) {
-        Some(mv) => mv.model_type == crate::registry::types::ModelType::Ensemble,
-        None => false,
-    };
+    let is_ensemble = stream_uc.is_ensemble(&model_name, &resolved_version);
     // P10 (D40): the stream's semaphore permit must live as long as the
     // forward task — it is captured by the spawn below and released when the
     // task ends (terminal frame / idle / disconnect), the D18 teardown path.
@@ -1940,16 +1927,17 @@ async fn handle_ws_stream(
     // Rate limit (same logic as HTTP infer). client_ip comes from the
     // RequestContext filled once by context_middleware (including the
     // direct-connection peer fallback), so key="ip" limits per real client.
-    if let Some(mv) = state.registry.get(&model_name, Some(&resolved_version)) {
+    let stream_uc = &state.stream_use_case;
+    if let Some(policies) = stream_uc.policies(&model_name, &resolved_version) {
         // Auth is checked before rate limiting (short-circuit), and each
         // failure reports its OWN reason — the handshake already upgraded to
         // 101 so there's no HTTP status to set; send an accurate error frame
         // then close (§4.4 note ②, B3).
-        let rejected = match enforce_auth(mv.policies.auth.as_ref(), &headers) {
+        let rejected = match enforce_auth(policies.auth.as_ref(), &headers) {
             Err(e) => Some(e),
             Ok(()) => enforce_rate_limit(
                 &state,
-                mv.policies.rate_limit.as_ref(),
+                policies.rate_limit.as_ref(),
                 &model_name,
                 &cx.client_ip,
             )
@@ -1970,10 +1958,7 @@ async fn handle_ws_stream(
         }
     }
 
-    if !state
-        .registry
-        .is_ready(&model_name, Some(&resolved_version))
-    {
+    if !stream_uc.is_ready(&model_name, &resolved_version) {
         // 未就绪 → 5xx。
         prometheus::record_stream_rejected(
             &model_name,
@@ -1990,11 +1975,7 @@ async fn handle_ws_stream(
         return;
     }
 
-    if let Some(capabilities) = state
-        .registry
-        .get(&model_name, Some(&resolved_version))
-        .and_then(|mv| mv.capabilities)
-    {
+    if let Some(capabilities) = stream_uc.capabilities(&model_name, &resolved_version) {
         use crate::application::capability_gate::{ensure_capability, RequestCapability};
         let mode = if decoupled {
             RequestCapability::Decoupled
@@ -2176,11 +2157,7 @@ async fn handle_ws_stream(
     // app-level close frame (coupled; D33) or the single first frame
     // (decoupled), and the DAG's tail stream replaces the worker stream
     // below (same writer loop).
-    let is_ensemble = state
-        .registry
-        .get(&model_name, Some(&resolved_version))
-        .map(|mv| mv.model_type == crate::registry::types::ModelType::Ensemble)
-        .unwrap_or(false);
+    let is_ensemble = stream_uc.is_ensemble(&model_name, &resolved_version);
 
     // P10 (D40): semaphore permit held for the writer task's lifetime.
     let mut ensemble_permit = None;

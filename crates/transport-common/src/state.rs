@@ -104,15 +104,18 @@ impl AppState {
         let protocols = Arc::new(crate::state::codec_registry());
         // Direct worker streams go through the application use case; the
         // worker adapter owns selection, permits, and the in-flight guard.
-        let stream_use_case = engine::application::stream_use_case::StreamUseCase::new(Arc::new(
-            engine::worker::stream_port::DirectWorkerStreamPort::new(
+        // The registry handle backs the pre-dispatch model reads (policies,
+        // readiness, capabilities, ensemble dispatch decision).
+        let stream_use_case = engine::application::stream_use_case::StreamUseCase::new(
+            Arc::new(engine::worker::stream_port::DirectWorkerStreamPort::new(
                 engine::worker::stream_port::StreamDeps {
                     registry: registry.clone(),
                     worker_manager: worker_manager.clone(),
                     inference_queue: inference_queue.clone(),
                 },
-            ),
-        ));
+            )),
+            registry.clone(),
+        );
         Self {
             registry,
             worker_manager,
