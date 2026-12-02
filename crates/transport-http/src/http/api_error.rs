@@ -299,7 +299,7 @@ mod tests {
             AppError::Transport("x".into()).error_code(),
             "internal_error"
         );
-        assert_eq!(AppError::Python("x".into()).error_code(), "internal_error");
+        assert_eq!(AppError::Backend("x".into()).error_code(), "internal_error");
         assert_eq!(
             AppError::Serialization(
                 serde_json::from_str::<serde_json::Value>("invalid").unwrap_err()

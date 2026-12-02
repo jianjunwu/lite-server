@@ -273,7 +273,7 @@ impl WorkerManager {
             .spawn()
             .map_err(|e| {
                 warn!(model = %model_name, version = %version, worker_id, "failed to spawn worker: {}", e);
-                AppError::Python(format!("failed to spawn worker: {}", e))
+                AppError::Backend(format!("failed to spawn worker: {}", e))
             })?;
 
         let stdout = child

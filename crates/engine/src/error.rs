@@ -62,8 +62,8 @@ pub enum AppError {
     #[error("transport error: {0}")]
     Transport(String),
 
-    #[error("python error: {0}")]
-    Python(String),
+    #[error("backend error: {0}")]
+    Backend(String),
 
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
@@ -284,7 +284,7 @@ impl AppError {
                 message: "transport error",
                 retry_after: None,
             },
-            AppError::Python(_) => ErrorMapping {
+            AppError::Backend(_) => ErrorMapping {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal_error",
                 error_type: "server_error",
@@ -690,7 +690,7 @@ mod tests {
             "transport error"
         );
         assert_eq!(
-            AppError::Python("x".to_string()).pub_error_message(),
+            AppError::Backend("x".to_string()).pub_error_message(),
             "internal server error"
         );
         assert_eq!(

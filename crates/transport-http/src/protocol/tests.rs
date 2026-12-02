@@ -82,7 +82,7 @@ async fn test_protocol_openai_renderer_byte_identical() {
             r#"{"error":{"code":"internal_error","message":"transport error","param":null,"type":"server_error"}}"#,
         ),
         (
-            AppError::Python("p".to_string()),
+            AppError::Backend("p".to_string()),
             StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"error":{"code":"internal_error","message":"internal server error","param":null,"type":"server_error"}}"#,
         ),

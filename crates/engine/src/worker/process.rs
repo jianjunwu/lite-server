@@ -231,7 +231,7 @@ fn is_retryable_respawn_error(err: &AppError) -> bool {
         AppError::InferenceTimeout(_)
             | AppError::WorkerCrashed(_)
             | AppError::Io(_)
-            | AppError::Python(_)
+            | AppError::Backend(_)
     )
 }
 
@@ -1081,7 +1081,7 @@ impl WorkerManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| AppError::Python(format!("failed to spawn worker: {}", e)))
+            .map_err(|e| AppError::Backend(format!("failed to spawn worker: {}", e)))
             .inspect_err(|_| {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
                 self.set_version_status(model_name, version, status);
@@ -2612,7 +2612,7 @@ mod tests {
         );
 
         assert!(respawn_retry_delay(&AppError::WorkerCrashed("x".into()), 1, max).is_some());
-        assert!(respawn_retry_delay(&AppError::Python("x".into()), 1, max).is_some());
+        assert!(respawn_retry_delay(&AppError::Backend("x".into()), 1, max).is_some());
         assert!(respawn_retry_delay(&AppError::Io(std::io::Error::other("x")), 1, max).is_some());
 
         assert_eq!(
