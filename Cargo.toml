@@ -42,7 +42,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.8.13-rc1"
+version = "0.8.14"
 edition = "2021"
 license = "Apache-2.0"
 # MSRV is bounded by the highest `rust-version` in the resolved dependency
@@ -52,22 +52,22 @@ rust-version = "1.95"
 # Single source of truth for dependency versions shared across the workspace.
 # Features stay at the use site so each crate pulls only what it needs.
 [workspace.dependencies]
-lite-server-worker-protocol = { path = "crates/lite-server-worker-protocol", version = "0.8.13-rc1" }
-lite-server-worker = { path = "crates/lite-server-worker", version = "0.8.13-rc1" }
+lite-server-worker-protocol = { path = "crates/lite-server-worker-protocol", version = "0.8.14" }
+lite-server-worker = { path = "crates/lite-server-worker", version = "0.8.14" }
 lite-server-testkit = { path = "crates/lite-server-testkit" }
-worker-protocol = { path = "crates/worker-protocol", version = "0.8.13-rc1" }
-worker-sdk = { path = "crates/worker-sdk", version = "0.8.13-rc1" }
-worker-backend = { path = "crates/worker-backend", version = "0.8.13-rc1" }
-worker-runtime = { path = "crates/worker-runtime", version = "0.8.13-rc1" }
-client-protocol = { path = "crates/client-protocol", version = "0.8.13-rc1" }
-liteserver-proto = { path = "crates/liteserver-proto", version = "0.8.13-rc1" }
-engine = { path = "crates/engine", version = "0.8.13-rc1" }
-transport-common = { path = "crates/transport-common", version = "0.8.13-rc1" }
-transport-http = { path = "crates/transport-http", version = "0.8.13-rc1" }
-transport-grpc = { path = "crates/transport-grpc", version = "0.8.13-rc1" }
-codec-native = { path = "crates/codec-native", version = "0.8.13-rc1" }
-codec-kserve = { path = "crates/codec-kserve", version = "0.8.13-rc1" }
-codec-openai = { path = "crates/codec-openai", version = "0.8.13-rc1" }
+worker-protocol = { path = "crates/worker-protocol", version = "0.8.14" }
+worker-sdk = { path = "crates/worker-sdk", version = "0.8.14" }
+worker-backend = { path = "crates/worker-backend", version = "0.8.14" }
+worker-runtime = { path = "crates/worker-runtime", version = "0.8.14" }
+client-protocol = { path = "crates/client-protocol", version = "0.8.14" }
+liteserver-proto = { path = "crates/liteserver-proto", version = "0.8.14" }
+engine = { path = "crates/engine", version = "0.8.14" }
+transport-common = { path = "crates/transport-common", version = "0.8.14" }
+transport-http = { path = "crates/transport-http", version = "0.8.14" }
+transport-grpc = { path = "crates/transport-grpc", version = "0.8.14" }
+codec-native = { path = "crates/codec-native", version = "0.8.14" }
+codec-kserve = { path = "crates/codec-kserve", version = "0.8.14" }
+codec-openai = { path = "crates/codec-openai", version = "0.8.14" }
 
 async-trait = "0.1"
 bytes = { version = "1.8", features = ["serde"] }
