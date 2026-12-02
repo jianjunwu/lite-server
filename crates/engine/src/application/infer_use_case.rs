@@ -1,13 +1,15 @@
 //! Unary inference use case.
 //!
-//! The transport adapter resolves the model/version, authenticates, applies
-//! policy, and builds T2/T3; this use case owns what happens next: assemble
-//! the worker metadata, submit to the inference queue, and wait for the
-//! worker's response under the attempt's deadline and cancellation token.
+//! The transport adapter validates identifiers, extracts the version pin,
+//! authenticates, applies rate limits, and builds T2/T3; this use case owns
+//! the registry-facing decisions in between — model/version resolution, the
+//! readiness and capability gates' registry reads — plus what happens next:
+//! assemble the worker metadata, submit to the inference queue, and wait for
+//! the worker's response under the attempt's deadline and cancellation token.
 //!
-//! It is a strangler seam (H8a): the handler no longer reaches the queue or
-//! worker meta construction directly, so a later slice can substitute a fake
-//! queue in application-level tests.
+//! It is a strangler seam (H8a): the handler no longer reaches the registry,
+//! the queue, or worker meta construction directly, so a later slice can
+//! substitute a fake queue in application-level tests.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,11 +20,24 @@ use crate::application::deps::InferenceDeps;
 use crate::application::execution_context::ExecutionContext;
 use crate::application::request_meta::build_request_meta_resolved;
 use crate::application::resolved_request::ResolvedRequest;
+use crate::config::AuthPolicy;
+use crate::domain::CapabilitySet;
 use crate::error::AppError;
 use crate::inference_queue::{QueueError, QueueItem};
+use crate::registry::types::ModelVersion;
 use crate::request_context::RequestContext;
 use bytes::Bytes;
 use liteserver_proto::liteserver as pb;
+
+/// Outcome of pre-dispatch version resolution.
+#[derive(Debug)]
+pub struct ResolvedVersion {
+    /// The version the request will be dispatched to.
+    pub version: String,
+    /// The `x-lite-version` pin when it was honored (P5-2); callers record it
+    /// on their inference span.
+    pub honored_pin: Option<String>,
+}
 
 /// Unary inference orchestration.
 pub struct InferUseCase {
@@ -32,6 +47,106 @@ pub struct InferUseCase {
 impl InferUseCase {
     pub fn new(deps: Arc<InferenceDeps>) -> Self {
         Self { deps }
+    }
+
+    /// Pre-dispatch version resolution.
+    ///
+    /// Precedence (§4.3/§4.4): explicit version > `x-lite-version` pin
+    /// (features.canary_override=on, P5-2) > weighted routing pick > active
+    /// version. The pin arrives already extracted from the transport headers;
+    /// resolution itself is transport-neutral. The only side effect is the
+    /// coarse LRU touch (§4.2), a no-op for unknown versions.
+    pub fn resolve_version(
+        &self,
+        model_name: &str,
+        requested: Option<String>,
+        pin: Option<&str>,
+    ) -> Result<ResolvedVersion, AppError> {
+        // P5-2 (D16): with the feature off, the pin takes no part in
+        // resolution (debug log, not even validated), matching gRPC
+        // canary_pin.
+        let pin = match pin {
+            Some(p) if !self.deps.config.features.canary_override => {
+                tracing::debug!(
+                    model = %model_name,
+                    pinned_version = %p,
+                    "x-lite-version pin ignored (features.canary_override=false)"
+                );
+                None
+            }
+            other => other,
+        };
+        let (resolved, honored_pin) = match requested {
+            Some(v) => (v, None),
+            None => {
+                if let Some(pin) = pin {
+                    // Same guard as versioned URL paths — an invalid pin is
+                    // rejected (400), not silently honored or fallen back.
+                    crate::validation::validate_version(pin)?;
+                    // P5-2: a missing pinned version is a 404, distinct from
+                    // the 503 used for a version that exists but is not ready.
+                    if self.deps.registry.get(model_name, Some(pin)).is_none() {
+                        return Err(AppError::ModelNotFound(format!(
+                            "{} version {} not found",
+                            model_name, pin
+                        )));
+                    }
+                    (pin.to_string(), Some(pin.to_string()))
+                } else if let Some(picked) = self.deps.registry.routing_pick(model_name) {
+                    (picked, None)
+                } else {
+                    (
+                        self.deps
+                            .registry
+                            .get_active_version(model_name)
+                            .ok_or_else(|| {
+                                AppError::ModelNotFound(format!(
+                                    "{} has no active version",
+                                    model_name
+                                ))
+                            })?,
+                        None,
+                    )
+                }
+            }
+        };
+        self.deps.registry.touch_last_used(model_name, &resolved);
+        Ok(ResolvedVersion {
+            version: resolved,
+            honored_pin,
+        })
+    }
+
+    /// The registry entry for a resolved (model, version) pair. The
+    /// transport's policy, capability, and worker-count gates read the
+    /// returned snapshot instead of reaching into the registry.
+    pub fn model_version(&self, model_name: &str, version: Option<&str>) -> Option<ModelVersion> {
+        self.deps.registry.get(model_name, version)
+    }
+
+    /// Readiness gate for a resolved (model, version) pair.
+    pub fn is_ready(&self, model_name: &str, version: &str) -> bool {
+        self.deps.registry.is_ready(model_name, Some(version))
+    }
+
+    /// Capabilities advertised by the model's active version. `None` when the
+    /// model is unknown or no worker has declared a set — both mean the typed
+    /// OpenAI branch must not engage.
+    pub fn active_capabilities(&self, model_name: &str) -> Option<CapabilitySet> {
+        self.deps
+            .registry
+            .get(model_name, None)
+            .and_then(|mv| mv.capabilities)
+    }
+
+    /// Auth policy of the model's active version. `None` when the model is
+    /// unknown or declares none; both mean there is no per-model gate to
+    /// enforce.
+    pub fn active_auth_policy(&self, model_name: &str) -> Option<AuthPolicy> {
+        self.deps
+            .registry
+            .get(model_name, None)
+            .and_then(|mv| mv.policies.auth)
     }
 
     /// Submit one resolved request and await the worker's unary response.
@@ -212,5 +327,159 @@ fn status_family(status: u16) -> &'static str {
         3 => "3xx",
         4 => "4xx",
         _ => "5xx",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::callback::CallbackRunner;
+    use crate::config::{Config, ModelConfig, ModelPolicies};
+    use crate::inference_queue::InferenceQueue;
+    use crate::registry::types::ModelType;
+    use crate::registry::ModelRegistry;
+    use crate::worker::WorkerManager;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn use_case(registry: Arc<ModelRegistry>, canary_override: bool) -> InferUseCase {
+        let queue = Arc::new(InferenceQueue::new());
+        let callback_runner = Arc::new(CallbackRunner::new());
+        let worker_manager = Arc::new(WorkerManager::new(
+            registry.clone(),
+            PathBuf::new(),
+            queue.clone(),
+            "warn".to_string(),
+            callback_runner,
+        ));
+        let mut config = Config::default();
+        config.features.canary_override = canary_override;
+        InferUseCase::new(Arc::new(InferenceDeps::new(
+            registry,
+            worker_manager,
+            queue,
+            config,
+            PathBuf::new(),
+        )))
+    }
+
+    fn register_ready(registry: &ModelRegistry, model: &str, versions: &[&str]) {
+        for version in versions {
+            registry
+                .register(
+                    model,
+                    version,
+                    ModelConfig::default(),
+                    ModelType::LitAPI,
+                    PathBuf::new(),
+                )
+                .unwrap();
+            registry.mark_ready(model, version).unwrap();
+        }
+    }
+
+    #[test]
+    fn explicit_version_wins_over_pin_and_weights() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1", "2"]);
+        registry
+            .set_weights("m", &HashMap::from([("2".to_string(), 100u32)]))
+            .unwrap();
+        let uc = use_case(registry, true);
+        let resolved = uc.resolve_version("m", Some("1".to_string()), Some("2"));
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.version, "1");
+        assert_eq!(resolved.honored_pin, None);
+    }
+
+    #[test]
+    fn pin_is_honored_only_with_the_feature_on() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1", "2"]);
+        registry
+            .set_weights("m", &HashMap::from([("2".to_string(), 100u32)]))
+            .unwrap();
+
+        let on = use_case(registry.clone(), true);
+        let resolved = on.resolve_version("m", None, Some("1")).unwrap();
+        assert_eq!(resolved.version, "1");
+        assert_eq!(resolved.honored_pin.as_deref(), Some("1"));
+
+        let off = use_case(registry, false);
+        let resolved = off.resolve_version("m", None, Some("1")).unwrap();
+        assert_eq!(resolved.version, "2", "switch off → weights decide");
+        assert_eq!(resolved.honored_pin, None);
+    }
+
+    #[test]
+    fn invalid_pin_is_rejected_only_with_the_feature_on() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        registry.activate_version("m", "1").unwrap();
+
+        let on = use_case(registry.clone(), true);
+        let err = on.resolve_version("m", None, Some("a/b")).unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
+
+        // Switch off: the pin is ignored entirely, not even validated.
+        let off = use_case(registry, false);
+        let resolved = off.resolve_version("m", None, Some("a/b")).unwrap();
+        assert_eq!(resolved.version, "1");
+        assert_eq!(resolved.honored_pin, None);
+    }
+
+    #[test]
+    fn unknown_pinned_version_is_not_found() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        registry.activate_version("m", "1").unwrap();
+        let uc = use_case(registry, true);
+        let err = uc.resolve_version("m", None, Some("2")).unwrap_err();
+        assert!(matches!(err, AppError::ModelNotFound(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn active_fallback_and_unknown_model() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        registry.activate_version("m", "1").unwrap();
+        let uc = use_case(registry, false);
+        let resolved = uc.resolve_version("m", None, None).unwrap();
+        assert_eq!(resolved.version, "1");
+        assert_eq!(resolved.honored_pin, None);
+
+        let err = uc.resolve_version("ghost", None, None).unwrap_err();
+        assert!(matches!(err, AppError::ModelNotFound(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn registry_gates_read_the_resolved_pair() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        registry.activate_version("m", "1").unwrap();
+        registry.set_policies(
+            "m",
+            "1",
+            Some(ModelPolicies {
+                auth: Some(AuthPolicy {
+                    header: "x-api-key".to_string(),
+                    keys: vec!["secret".to_string()],
+                }),
+                ..Default::default()
+            }),
+        );
+        let uc = use_case(registry, false);
+
+        assert!(uc.model_version("m", Some("1")).is_some());
+        assert!(uc.model_version("m", Some("2")).is_none());
+        assert!(uc.model_version("ghost", None).is_none());
+        assert!(uc.is_ready("m", "1"));
+        assert!(!uc.is_ready("m", "2"));
+        assert_eq!(
+            uc.active_auth_policy("m").map(|p| p.header),
+            Some("x-api-key".to_string())
+        );
+        assert!(uc.active_auth_policy("ghost").is_none());
+        assert!(uc.active_capabilities("m").is_none());
     }
 }

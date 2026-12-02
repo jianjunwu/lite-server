@@ -137,10 +137,8 @@ fn validation_error(error: crate::protocol::CanonicalError) -> ProtocolError {
 }
 
 fn capabilities_for(state: &AppState, model: &str) -> Option<crate::domain::CapabilitySet> {
-    state
-        .registry
-        .get(model, None)
-        .and_then(|mv| mv.capabilities)
+    crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
+        .active_capabilities(model)
 }
 
 /// Whether the active version serves the first-class typed chat surface.
@@ -159,12 +157,12 @@ fn advertises_embeddings(state: &AppState, model: &str) -> bool {
 /// Authenticate a typed request before validation so a probe cannot use
 /// validation errors to learn that a model exists.
 fn authenticate(state: &AppState, model: &str, headers: &HeaderMap) -> Result<(), ProtocolError> {
-    if let Some(mv) = state.registry.get(model, None) {
-        super::enforce_auth(mv.policies.auth.as_ref(), headers).map_err(|error| ProtocolError {
-            error,
-            protocol: crate::protocol::ApiProtocol::OpenaiCompact,
-        })?;
-    }
+    let auth = crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
+        .active_auth_policy(model);
+    super::enforce_auth(auth.as_ref(), headers).map_err(|error| ProtocolError {
+        error,
+        protocol: crate::protocol::ApiProtocol::OpenaiCompact,
+    })?;
     Ok(())
 }
 
@@ -368,24 +366,19 @@ pub async fn v1_models_handler(
     let protocol = crate::protocol::ApiProtocol::OpenaiCompact;
     check_openai_gate(&state, &headers).map_err(|error| ProtocolError { error, protocol })?;
     let models: Vec<Value> = state
-        .registry
-        .list_loaded()
+        .admin()
+        .openai_model_summaries()
         .into_iter()
-        .map(|(name, version, mv)| {
-            let created = mv
-                .loaded_at
-                .and_then(|loaded| loaded.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0);
+        .map(|entry| {
             json!({
-                "id": name,
+                "id": entry.name,
                 "object": "model",
-                "created": created,
+                "created": entry.created,
                 "owned_by": "lite-server",
-                "version": version,
+                "version": entry.version,
                 "metadata": {
-                    "backend": mv.backend.as_str(),
-                    "capabilities": mv.capabilities,
+                    "backend": entry.backend,
+                    "capabilities": entry.capabilities,
                 },
             })
         })
@@ -404,29 +397,21 @@ pub async fn v1_model_retrieve_handler(
     check_openai_gate(&state, &headers).map_err(|error| ProtocolError { error, protocol })?;
     crate::validation::validate_identifier(&model)
         .map_err(|error| ProtocolError { error, protocol })?;
-    let versions = state.registry.list_versions(&model);
-    if versions.is_empty() {
+    let Some(detail) = state.admin().openai_model_detail(&model) else {
         return Err(ProtocolError {
             error: AppError::ModelNotFound(model),
             protocol,
         });
-    }
-    let active = state.registry.get(&model, None);
-    let created = active
-        .as_ref()
-        .and_then(|mv| mv.loaded_at)
-        .and_then(|loaded| loaded.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+    };
     Ok(Json(json!({
-        "id": model,
+        "id": detail.name,
         "object": "model",
-        "created": created,
+        "created": detail.created,
         "owned_by": "lite-server",
-        "versions": versions.iter().map(|mv| mv.version.clone()).collect::<Vec<_>>(),
+        "versions": detail.versions,
         "metadata": {
-            "backend": active.as_ref().map(|mv| mv.backend.as_str()),
-            "capabilities": active.and_then(|mv| mv.capabilities),
+            "backend": detail.backend,
+            "capabilities": detail.capabilities,
         },
     })))
 }

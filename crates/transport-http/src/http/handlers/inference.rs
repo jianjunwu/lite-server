@@ -406,7 +406,8 @@ async fn do_infer(
         // F-03: policy checks BEFORE the readiness check — an unauthenticated
         // probe must get 401 whether the model is missing, not ready, or fine
         // (auth first, then rate limit).
-        let Some(mv) = state.registry.get(&model_name, Some(&resolved_version)) else {
+        let infer = crate::application::infer_use_case::InferUseCase::new(state.inference_deps());
+        let Some(mv) = infer.model_version(&model_name, Some(&resolved_version)) else {
             let e = auth_gate_for_unknown_model(
                 &state,
                 &headers,
@@ -432,10 +433,7 @@ async fn do_infer(
         }
 
         // Check ready
-        if !state
-            .registry
-            .is_ready(&model_name, Some(&resolved_version))
-        {
+        if !infer.is_ready(&model_name, &resolved_version) {
             let e = AppError::ModelNotReady(format!(
                 "{} version {} is not ready",
                 model_name, resolved_version
@@ -647,10 +645,9 @@ async fn do_infer(
 
         // H8a: queue submission and the deadline/cancellation wait live in the
         // use case; the handler only translates transport and renders the reply.
-        let response =
-            crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
-                .execute(&cx, &resolved, &exec, payload_bytes, start)
-                .await?;
+        let response = infer
+            .execute(&cx, &resolved, &exec, payload_bytes, start)
+            .await?;
 
         let duration = start.elapsed().as_secs_f64();
 
@@ -1204,59 +1201,15 @@ pub(super) async fn resolve_version(
     // version. Returns (resolved, honored pin) — callers record the pin on
     // their inference span, which for SSE/WS/h2 bidi is created AFTER this
     // resolves (Span::current() here is the handler span; gRPC bidi pattern,
-    // grpc/rpc/bidi.rs).
+    // grpc/rpc/bidi.rs). Extracting the pin header is the only transport
+    // concern here; the resolution itself lives in the use case.
     let pin = headers
         .get("x-lite-version")
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty());
-    // P5-2 (D16): with the feature off, the pin takes no part in resolution
-    // (debug log, not even validated), matching gRPC canary_pin.
-    let pin = match pin {
-        Some(p) if !state.config.features.canary_override => {
-            tracing::debug!(
-                model = %model_name,
-                pinned_version = %p,
-                "x-lite-version pin ignored (features.canary_override=false)"
-            );
-            None
-        }
-        other => other,
-    };
-    let (resolved, honored_pin) = match version {
-        Some(v) => (v, None),
-        None => {
-            if let Some(pin) = pin {
-                // Same guard as versioned URL paths — an invalid pin is
-                // rejected (400), not silently honored or fallen back.
-                crate::validation::validate_version(pin)?;
-                // P5-2: a missing pinned version is a 404, distinct from the
-                // 503 used for a version that exists but is not ready.
-                if state.registry.get(model_name, Some(pin)).is_none() {
-                    return Err(AppError::ModelNotFound(format!(
-                        "{} version {} not found",
-                        model_name, pin
-                    )));
-                }
-                let v = pin.to_string();
-                (v, Some(pin.to_string()))
-            } else if let Some(picked) = state.registry.routing_pick(model_name) {
-                (picked, None)
-            } else {
-                (
-                    state
-                        .registry
-                        .get_active_version(model_name)
-                        .ok_or_else(|| {
-                            AppError::ModelNotFound(format!("{} has no active version", model_name))
-                        })?,
-                    None,
-                )
-            }
-        }
-    };
-    // LRU touch (§4.2): coarse, no-op for unknown versions.
-    state.registry.touch_last_used(model_name, &resolved);
-    Ok((resolved, honored_pin))
+    let resolved = crate::application::infer_use_case::InferUseCase::new(state.inference_deps())
+        .resolve_version(model_name, version, pin)?;
+    Ok((resolved.version, resolved.honored_pin))
 }
 
 /// HTTP transport adapter over the single worker-meta builder.
