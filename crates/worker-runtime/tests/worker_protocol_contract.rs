@@ -691,6 +691,55 @@ fn fake_core_bidi_cancel_with_held_sender_reaps_session() {
     let _ = std::fs::remove_file(socket_path);
 }
 
+#[test]
+fn fake_core_cb_worker_runs_teardown_on_stop() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let marker = std::env::temp_dir().join(format!(
+        "lite-server-teardown-marker-{}",
+        socket_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let marker_str = marker.display().to_string();
+    let mut worker = spawn_worker_opts(
+        &endpoint,
+        &socket,
+        &["--continuous-batching"],
+        &[("ECHO_TEARDOWN_MARKER", marker_str.as_str())],
+    );
+
+    // The continuous-batching step loop is a process-lifetime task; the
+    // shutdown path must abort it so its state clone releases and backend
+    // teardown runs. Before the fix the live clone made the state unwrap
+    // fail and teardown was silently skipped.
+    send(
+        &socket,
+        pb::Request {
+            uid: "stop".to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Stop(pb::StopRequest {})),
+        },
+    );
+    let status = worker
+        .child
+        .wait_timeout(Duration::from_secs(10))
+        .expect("wait for worker exit");
+    assert!(status.success(), "worker must stop cleanly");
+    assert!(
+        marker.exists(),
+        "backend teardown must run on stop in continuous-batching mode"
+    );
+
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(socket_path);
+}
+
 trait WaitTimeout {
     fn wait_timeout(&mut self, timeout: Duration) -> std::io::Result<std::process::ExitStatus>;
 }

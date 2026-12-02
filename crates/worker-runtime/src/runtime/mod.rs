@@ -326,11 +326,13 @@ fn socket_loop<B: Backend>(
         wake: Arc::new(std::sync::Mutex::new(wake_tx)),
     };
 
-    if state.config.continuous_batching {
+    let cb_task = if state.config.continuous_batching {
         let cb_state = state.clone();
         let cb_out = outbound.clone();
-        handle.spawn(dispatch::run_cb_loop(cb_state, cb_out));
-    }
+        Some(handle.spawn(dispatch::run_cb_loop(cb_state, cb_out)))
+    } else {
+        None
+    };
 
     let mut pending: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let result = (|| -> Result<(), WorkerError> {
@@ -424,6 +426,14 @@ fn socket_loop<B: Backend>(
     }
     while let Ok(bytes) = outbound_rx.try_recv() {
         let _ = socket.send(&bytes, 0);
+    }
+
+    // The step loop has no shutdown signal of its own: abort it and wait for
+    // the drop so its `RuntimeState` clone releases before `run_with_args`
+    // unwraps the state for teardown (a live clone skips teardown entirely).
+    if let Some(task) = cb_task {
+        task.abort();
+        let _ = handle.block_on(task);
     }
 
     result
