@@ -41,3 +41,33 @@
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
+
+    /// State plus an owned registry handle for the tests that seed versions
+    /// directly (register/mark_ready/activate) — handlers reach the registry
+    /// only through the use case, so tests hold their own reference instead
+    /// of reaching through the composition state.
+    fn test_app_state_with_registry(
+        repo_path: std::path::PathBuf,
+    ) -> (Arc<AppState>, Arc<ModelRegistry>) {
+        let registry = Arc::new(ModelRegistry::new());
+        let inference_queue = Arc::new(InferenceQueue::new());
+        let callback_runner = Arc::new(crate::callback::CallbackRunner::new());
+        let worker_manager = Arc::new(WorkerManager::new(
+            registry.clone(),
+            repo_path.clone(),
+            inference_queue.clone(),
+            "warn".to_string(),
+            callback_runner.clone(),
+        ));
+        let state = Arc::new(AppState::new(
+            registry.clone(),
+            worker_manager,
+            inference_queue,
+            Config::default(),
+            repo_path,
+            callback_runner,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(crate::rate_limit::RateLimiter::default()),
+        ));
+        (state, registry)
+    }

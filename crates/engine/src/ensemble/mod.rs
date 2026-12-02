@@ -13,6 +13,8 @@ mod exec;
 mod plan_cache;
 mod refs;
 #[cfg(test)]
+mod step_meta_tests;
+#[cfg(test)]
 mod tests;
 mod types;
 
