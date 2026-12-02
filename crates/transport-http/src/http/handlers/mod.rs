@@ -432,7 +432,7 @@ fn auth_gate_for_unknown_model(
     headers: &HeaderMap,
     original: AppError,
 ) -> AppError {
-    let policies = state.registry.all_auth_policies();
+    let policies = state.admin().all_auth_policies();
     if policies.is_empty() {
         return original;
     }

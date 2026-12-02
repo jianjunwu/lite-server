@@ -530,15 +530,12 @@ pub async fn download_model_package_handler(
             crate::validation::validate_version(&v)?;
             v
         }
-        None => state
-            .registry
-            .get_active_version(&model_name)
-            .ok_or_else(|| {
-                AppError::ModelNotFound(format!(
-                    "{} has no active version; pass ?version= explicitly",
-                    model_name
-                ))
-            })?,
+        None => state.admin().active_version(&model_name).ok_or_else(|| {
+            AppError::ModelNotFound(format!(
+                "{} has no active version; pass ?version= explicitly",
+                model_name
+            ))
+        })?,
     };
     download_version_impl(
         &state,
@@ -588,6 +585,16 @@ mod upload_download_tests {
     use tower::ServiceExt;
 
     fn test_app_state(repo_path: std::path::PathBuf) -> Arc<AppState> {
+        test_app_state_with_registry(repo_path).0
+    }
+
+    /// State plus an owned registry handle for the tests that seed versions
+    /// directly (register/mark_ready/activate) — handlers reach the registry
+    /// only through the use case, so tests hold their own reference instead
+    /// of reaching through the composition state.
+    fn test_app_state_with_registry(
+        repo_path: std::path::PathBuf,
+    ) -> (Arc<AppState>, Arc<ModelRegistry>) {
         let registry = Arc::new(ModelRegistry::new());
         let inference_queue = Arc::new(InferenceQueue::new());
         let callback_runner = Arc::new(crate::callback::CallbackRunner::new());
@@ -598,8 +605,8 @@ mod upload_download_tests {
             "warn".to_string(),
             callback_runner.clone(),
         ));
-        Arc::new(AppState::new(
-            registry,
+        let state = Arc::new(AppState::new(
+            registry.clone(),
             worker_manager,
             inference_queue,
             Config::default(),
@@ -607,7 +614,8 @@ mod upload_download_tests {
             callback_runner,
             Arc::new(AtomicBool::new(false)),
             Arc::new(crate::rate_limit::RateLimiter::default()),
-        ))
+        ));
+        (state, registry)
     }
 
     fn test_router(state: Arc<AppState>) -> Router {
@@ -2388,15 +2396,14 @@ mod upload_download_tests {
     // ===== F9: model-level download =====
 
     async fn model_dl_state(tmp: &std::path::Path) -> Arc<AppState> {
-        let state = test_app_state(tmp.to_path_buf());
+        let (state, registry) = test_app_state_with_registry(tmp.to_path_buf());
         for v in ["1", "2"] {
             let dir = tmp.join("mymodel").join(v);
             tokio::fs::create_dir_all(&dir).await.unwrap();
             tokio::fs::write(dir.join("model.py"), format!("VERSION {v} CONTENT\n"))
                 .await
                 .unwrap();
-            state
-                .registry
+            registry
                 .register(
                     "mymodel",
                     v,
@@ -2405,9 +2412,9 @@ mod upload_download_tests {
                     dir,
                 )
                 .unwrap();
-            state.registry.mark_ready("mymodel", v).unwrap();
+            registry.mark_ready("mymodel", v).unwrap();
         }
-        state.registry.activate_version("mymodel", "2").unwrap();
+        registry.activate_version("mymodel", "2").unwrap();
         state
     }
 

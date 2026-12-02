@@ -1,13 +1,15 @@
 //! Admin control-plane use cases shared by the HTTP and gRPC adapters.
 //!
 //! Repository lifecycle (delete/retire/drift), the upload and download
-//! pipeline, and the model/server config reads and patches live here so both
-//! transports run one implementation and neither reaches through the other's
-//! handler module. Transport adapters render the results; this module carries
-//! no axum or tonic types.
+//! pipeline, the model/server config reads and patches, and the server
+//! health/readiness aggregation live here so both transports run one
+//! implementation and neither reaches through the other's handler module.
+//! Transport adapters render the results; this module carries no axum or
+//! tonic types.
 
 mod config;
 mod downloads;
+mod health;
 mod lifecycle;
 mod uploads;
 
@@ -17,6 +19,7 @@ pub use config::{
     REDACTED_SUBTREES, SERVER_REDACTED_SUBTREES,
 };
 pub use downloads::{run_pack, DownloadCleanup, DownloadSource, FileEntryInfo};
+pub use health::{HealthSummary, ModelHealth, Readiness, VersionHealth};
 pub use lifecycle::{
     configured_versions, dir_size_bytes, remove_linked_artifacts, remove_model_artifacts,
     versions_to_delete_keep, DriftDiskEntry, DriftMissingEntry,
@@ -65,5 +68,12 @@ impl AdminUseCase {
             repo_path,
             cli_overrides,
         }
+    }
+
+    /// F-03: every declared model auth policy, for the unknown-model gate —
+    /// a probe that fails model resolution must not distinguish "no such
+    /// model" from "no credentials" when any model declares `policies.auth`.
+    pub fn all_auth_policies(&self) -> Vec<crate::config::AuthPolicy> {
+        self.registry.all_auth_policies()
     }
 }

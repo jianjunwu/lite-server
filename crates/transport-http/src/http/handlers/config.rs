@@ -251,6 +251,17 @@ mod tests {
     // ===== handler tests with a temp repository =====
 
     fn test_state(repo_path: PathBuf) -> Arc<AppState> {
+        test_state_with_handles(repo_path).0
+    }
+
+    /// State plus owned handles for the tests that drive or inspect the
+    /// worker manager / registry directly (synthetic reload outcomes, the
+    /// watcher write ledger). Handlers reach these only through the use
+    /// case; tests hold their own references instead of reaching through
+    /// the composition state.
+    fn test_state_with_handles(
+        repo_path: PathBuf,
+    ) -> (Arc<AppState>, Arc<WorkerManager>, Arc<ModelRegistry>) {
         let registry = Arc::new(ModelRegistry::new());
         let inference_queue = Arc::new(InferenceQueue::new());
         let callback_runner = Arc::new(crate::callback::CallbackRunner::new());
@@ -261,16 +272,17 @@ mod tests {
             "warn".to_string(),
             callback_runner.clone(),
         ));
-        Arc::new(AppState::new(
-            registry,
-            worker_manager,
+        let state = Arc::new(AppState::new(
+            registry.clone(),
+            worker_manager.clone(),
             inference_queue,
             Config::default(),
             repo_path,
             callback_runner,
             Arc::new(AtomicBool::new(false)),
             Arc::new(crate::rate_limit::RateLimiter::default()),
-        ))
+        ));
+        (state, worker_manager, registry)
     }
 
     fn temp_repo(name: &str) -> PathBuf {
@@ -732,7 +744,7 @@ mod tests {
     async fn reload_failure_rolls_file_back() {
         let repo = temp_repo("rollback");
         write_config(&repo, "m", "1", "max_batch_size: 16\n");
-        let state = test_state(repo.clone());
+        let (state, worker_manager, _registry) = test_state_with_handles(repo.clone());
 
         // Drive the write through prepare+write, then feed finish_apply_reload
         // a synthetic reload failure (a real reload spawns Python workers —
@@ -751,7 +763,7 @@ mod tests {
         };
         write_prepared(&prepared).await.unwrap();
         let err = finish_apply_reload(
-            &state.worker_manager,
+            &worker_manager,
             *prepared,
             Err(AppError::Config("worker refused".to_string())),
         )
@@ -776,7 +788,7 @@ mod tests {
     async fn reload_success_marks_reloaded() {
         let repo = temp_repo("reload-ok");
         write_config(&repo, "m", "1", "max_batch_size: 16\n");
-        let state = test_state(repo.clone());
+        let (state, worker_manager, _registry) = test_state_with_handles(repo.clone());
 
         let prepared = match prepare_config_patch(
             &state,
@@ -791,7 +803,7 @@ mod tests {
             PrepareOutcome::DryRun(_) => panic!("apply_reload never yields a dry-run report"),
         };
         write_prepared(&prepared).await.unwrap();
-        let out = finish_apply_reload(&state.worker_manager, *prepared, Ok(true))
+        let out = finish_apply_reload(&worker_manager, *prepared, Ok(true))
             .await
             .unwrap();
         assert_eq!(out["reloaded"], json!(true));
@@ -803,7 +815,7 @@ mod tests {
     async fn rollback_removes_file_created_by_patch() {
         let repo = temp_repo("rollback-create");
         std::fs::create_dir_all(repo.join("m").join("1")).unwrap();
-        let state = test_state(repo.clone());
+        let (state, worker_manager, _registry) = test_state_with_handles(repo.clone());
 
         let prepared = match prepare_config_patch(
             &state,
@@ -820,7 +832,7 @@ mod tests {
         write_prepared(&prepared).await.unwrap();
         assert!(read_file(&repo, "m", "1", "config.yaml").is_some());
         let _ = finish_apply_reload(
-            &state.worker_manager,
+            &worker_manager,
             *prepared,
             Err(AppError::Internal("boom".to_string())),
         )
@@ -1187,7 +1199,7 @@ mod tests {
     async fn rollback_failure_is_surfaced_in_the_error() {
         let repo = temp_repo("rollback-fail");
         write_config(&repo, "m", "1", "max_batch_size: 16\n");
-        let state = test_state(repo.clone());
+        let (state, worker_manager, _registry) = test_state_with_handles(repo.clone());
         let prepared = match prepare_config_patch(
             &state,
             "m",
@@ -1205,7 +1217,7 @@ mod tests {
         std::fs::remove_dir_all(repo.join("m").join("1")).unwrap();
 
         let err = finish_apply_reload(
-            &state.worker_manager,
+            &worker_manager,
             *prepared,
             Err(AppError::Config("worker refused".to_string())),
         )
@@ -1265,7 +1277,7 @@ mod tests {
     async fn write_only_patch_records_control_plane_write() {
         let repo = temp_repo("h3-ledger-write");
         write_config(&repo, "m", "1", "max_batch_size: 16\n");
-        let state = test_state(repo.clone());
+        let (state, worker_manager, _registry) = test_state_with_handles(repo.clone());
 
         model_version_config_patch(
             &state,
@@ -1287,11 +1299,11 @@ mod tests {
             .join("config.yaml");
         let etag = content_etag(&std::fs::read(&path).unwrap());
         assert!(
-            state.worker_manager.take_config_write(&path, &etag),
+            worker_manager.take_config_write(&path, &etag),
             "the PATCH's write must be recorded for watcher suppression"
         );
         // Consumed on match — a second lookup does not match.
-        assert!(!state.worker_manager.take_config_write(&path, &etag));
+        assert!(!worker_manager.take_config_write(&path, &etag));
 
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -1303,7 +1315,7 @@ mod tests {
     async fn rollback_write_is_recorded_for_watcher_suppression() {
         let repo = temp_repo("h3-ledger-rollback");
         write_config(&repo, "m", "1", "max_batch_size: 16\n");
-        let state = test_state(repo.clone());
+        let (state, worker_manager, _registry) = test_state_with_handles(repo.clone());
         let original_etag = content_etag(b"max_batch_size: 16\n");
 
         let prepared = match prepare_config_patch(
@@ -1320,7 +1332,7 @@ mod tests {
         };
         write_prepared(&prepared).await.unwrap();
         let err = finish_apply_reload(
-            &state.worker_manager,
+            &worker_manager,
             *prepared,
             Err(AppError::Config("worker refused".to_string())),
         )
@@ -1342,9 +1354,7 @@ mod tests {
             .join("1")
             .join("config.yaml");
         assert!(
-            state
-                .worker_manager
-                .take_config_write(&path, &original_etag),
+            worker_manager.take_config_write(&path, &original_etag),
             "the rollback write must be recorded for watcher suppression"
         );
 
@@ -1387,13 +1397,9 @@ class TestAPI(LitAPI):
             "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\n";
         std::fs::write(dir.join("config.yaml"), good).unwrap();
 
-        let state = test_state(repo.clone());
+        let (state, worker_manager, registry) = test_state_with_handles(repo.clone());
         let config = crate::config::load_model_config(&dir.join("config.yaml")).unwrap();
-        state
-            .worker_manager
-            .load_model("m", "1", &config)
-            .await
-            .unwrap();
+        worker_manager.load_model("m", "1", &config).await.unwrap();
 
         // Patch in a warmup policy whose sample file does not exist — the
         // merged config is valid, but the reload fails after the old
@@ -1431,8 +1437,7 @@ class TestAPI(LitAPI):
         );
         // …and the version is SERVING again with the previous config — not
         // left Failed with no workers.
-        let mv = state
-            .registry
+        let mv = registry
             .get("m", Some("1"))
             .expect("H2: the version must be restored, not left Failed/removed");
         assert_eq!(
@@ -1445,7 +1450,7 @@ class TestAPI(LitAPI):
             "H2: the restored version must run the PREVIOUS config (no warmup)"
         );
 
-        let _ = state.worker_manager.unload_model("m", Some("1")).await;
+        let _ = worker_manager.unload_model("m", Some("1")).await;
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

@@ -39,11 +39,11 @@ pub async fn readyz_handler(State(state): State<Arc<AppState>>) -> Response {
         )
             .into_response();
     }
-    let status = state.registry.server_status();
-    if status.has_serving() {
+    let readiness = state.admin().readiness();
+    if readiness.serving {
         (
             StatusCode::OK,
-            Json(json!({"status": "ready", "models": status.serving_model_names()})),
+            Json(json!({"status": "ready", "models": readiness.serving_models})),
         )
             .into_response()
     } else {
@@ -58,13 +58,7 @@ pub async fn readyz_handler(State(state): State<Arc<AppState>>) -> Response {
 /// Startup: 503 while any version is Pending/Loading so slow model loads
 /// don't trip liveness (pair with K8s startupProbe.failureThreshold).
 pub async fn startupz_handler(State(state): State<Arc<AppState>>) -> Response {
-    let pending: Vec<String> = state
-        .registry
-        .server_status()
-        .initializing()
-        .into_iter()
-        .map(|(name, version)| format!("{}/{}", name, version))
-        .collect();
+    let pending = state.admin().startup_pending();
     if pending.is_empty() {
         (StatusCode::OK, Json(json!({"status": "started"}))).into_response()
     } else {
@@ -79,38 +73,36 @@ pub async fn startupz_handler(State(state): State<Arc<AppState>>) -> Response {
 /// Combined summary: always 200 (informational), per-version status and
 /// loaded_at. `status` mirrors the readyz predicate.
 pub async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let status = state.registry.server_status();
-    // §4.5: group per-version entries under their model, carrying the
-    // active_version pointer. Entries are sorted by (name, version), so a
-    // model's versions are contiguous.
-    let mut models: Vec<Value> = Vec::new();
-    for e in &status.entries {
-        let version_json = json!({
-            "version": e.version,
-            "status": e.status,
-            "workers": e.workers,
-            "loaded_at": e.loaded_at
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs()),
-            // P-WARM / KServe ModelStatus: failure reason when status == failed.
-            "last_failure": e.last_failure,
-        });
-        if let Some(last) = models.last_mut() {
-            if last["name"] == e.name {
-                if let Some(versions) = last["versions"].as_array_mut() {
-                    versions.push(version_json);
-                    continue;
-                }
-            }
-        }
-        models.push(json!({
-            "name": e.name,
-            "active_version": state.registry.get_active_version(&e.name),
-            "versions": [version_json],
-        }));
-    }
+    let summary = state.admin().health_summary();
+    // §4.5: per-version entries grouped under their model, carrying the
+    // active_version pointer; the use case owns the grouping.
+    let models: Vec<Value> = summary
+        .models
+        .iter()
+        .map(|m| {
+            let versions: Vec<Value> = m
+                .versions
+                .iter()
+                .map(|v| {
+                    json!({
+                        "version": v.version,
+                        "status": v.status,
+                        "workers": v.workers,
+                        "loaded_at": v.loaded_at,
+                        // P-WARM / KServe ModelStatus: failure reason when status == failed.
+                        "last_failure": v.last_failure,
+                    })
+                })
+                .collect();
+            json!({
+                "name": m.name,
+                "active_version": m.active_version,
+                "versions": versions,
+            })
+        })
+        .collect();
     Json(json!({
-        "status": if status.has_serving() { "ready" } else { "not_ready" },
+        "status": if summary.serving { "ready" } else { "not_ready" },
         "models": models,
     }))
 }
@@ -118,10 +110,11 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
 // ===== Info =====
 
 pub async fn info_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let models = state.registry.list_loaded();
-    let loaded: Vec<String> = models
+    let loaded: Vec<String> = state
+        .admin()
+        .loaded_model_versions()
         .iter()
-        .map(|(n, v, _)| format!("{}/{}", n, v))
+        .map(|(n, v)| format!("{}/{}", n, v))
         .collect();
     Json(json!({
         "server": "lite-server",
@@ -223,8 +216,8 @@ pub async fn timeline_model_handler(
     crate::validation::validate_identifier(&model_name)?;
     let step = parse_step(&query)?;
     let version = state
-        .registry
-        .get_active_version(&model_name)
+        .admin()
+        .active_version(&model_name)
         .ok_or_else(|| AppError::ModelNotFound(format!("{} has no active version", model_name)))?;
     Ok(timeline_json(&model_name, &version, step).await)
 }
