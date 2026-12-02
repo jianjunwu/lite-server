@@ -33,6 +33,7 @@ pub struct RequestMetaInput<'a> {
 }
 
 /// The one wire builder.
+#[must_use]
 pub fn build_request_meta(input: RequestMetaInput<'_>) -> pb::RequestMeta {
     let mut headers: HashMap<String, String> = input
         .headers
@@ -63,6 +64,7 @@ pub fn build_request_meta(input: RequestMetaInput<'_>) -> pb::RequestMeta {
 }
 
 /// Sequence affinity from the HTTP `x-sequence-id` header (empty = absent).
+#[must_use]
 pub fn sequence_id_from_headers(headers: &ProtocolHeaders) -> Option<String> {
     headers
         .get("x-sequence-id")
@@ -71,6 +73,7 @@ pub fn sequence_id_from_headers(headers: &ProtocolHeaders) -> Option<String> {
 }
 
 /// Build the wire metadata from T1 + T2 + T3.
+#[must_use]
 pub fn build_request_meta_resolved(
     t1: &RequestContext,
     t2: &ResolvedRequest,

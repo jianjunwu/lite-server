@@ -415,6 +415,7 @@ pub async fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
 /// Per-config-path write locks: serialize writers of the same file so the
 /// etag re-check in `write_prepared` and the rename are one atomic
 /// check-and-set. Weak entries so idle paths don't accumulate.
+#[must_use]
 pub fn config_write_lock(path: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
     use dashmap::DashMap;
     use std::sync::Weak;

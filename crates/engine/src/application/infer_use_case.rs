@@ -120,11 +120,13 @@ impl InferUseCase {
     /// The registry entry for a resolved (model, version) pair. The
     /// transport's policy, capability, and worker-count gates read the
     /// returned snapshot instead of reaching into the registry.
+    #[must_use]
     pub fn model_version(&self, model_name: &str, version: Option<&str>) -> Option<ModelVersion> {
         self.deps.registry.get(model_name, version)
     }
 
     /// Readiness gate for a resolved (model, version) pair.
+    #[must_use]
     pub fn is_ready(&self, model_name: &str, version: &str) -> bool {
         self.deps.registry.is_ready(model_name, Some(version))
     }
@@ -132,6 +134,7 @@ impl InferUseCase {
     /// Capabilities advertised by the model's active version. `None` when the
     /// model is unknown or no worker has declared a set — both mean the typed
     /// OpenAI branch must not engage.
+    #[must_use]
     pub fn active_capabilities(&self, model_name: &str) -> Option<CapabilitySet> {
         self.deps
             .registry
@@ -142,6 +145,7 @@ impl InferUseCase {
     /// Auth policy of the model's active version. `None` when the model is
     /// unknown or declares none; both mean there is no per-model gate to
     /// enforce.
+    #[must_use]
     pub fn active_auth_policy(&self, model_name: &str) -> Option<AuthPolicy> {
         self.deps
             .registry

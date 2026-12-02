@@ -58,12 +58,14 @@ impl StreamUseCase {
     /// for a (model, version) that resolves to a registry entry — a
     /// never-registered pair records under the constant label because its
     /// series would otherwise be permanent.
+    #[must_use]
     pub fn is_registered(&self, model: &str, version: &str) -> bool {
         self.registry.get(model, Some(version)).is_some()
     }
 
     /// Policies for the pre-dispatch auth/rate-limit gate; `None` when the
     /// pair is not registered (the F-03 ordering already gated that path).
+    #[must_use]
     pub fn policies(&self, model: &str, version: &str) -> Option<StreamPolicies> {
         self.registry
             .get(model, Some(version))
@@ -74,11 +76,13 @@ impl StreamUseCase {
     }
 
     /// Readiness gate: the version must be serving.
+    #[must_use]
     pub fn is_ready(&self, model: &str, version: &str) -> bool {
         self.registry.is_ready(model, Some(version))
     }
 
     /// The declared capability set, if the model advertised one.
+    #[must_use]
     pub fn capabilities(&self, model: &str, version: &str) -> Option<CapabilitySet> {
         self.registry
             .get(model, Some(version))
@@ -89,6 +93,7 @@ impl StreamUseCase {
     /// adapter dispatches through the DAG executor instead of the stream
     /// port. Unknown pairs report `false` (the direct path's open then
     /// produces the canonical not-found error).
+    #[must_use]
     pub fn is_ensemble(&self, model: &str, version: &str) -> bool {
         self.registry
             .get(model, Some(version))

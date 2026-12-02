@@ -232,6 +232,14 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         .fallback(crate::http::route_fallback)
         .method_not_allowed_fallback(crate::http::method_not_allowed_fallback);
 
+    // Panic containment (0.9.0 gate): every unary route — static admin
+    // plane, codec data plane, and the custom-route fallback — renders a
+    // panicking handler as the canonical 500 instead of dropping the
+    // connection. Streaming routes are excluded inside the layer (their
+    // bodies own containment); see http::panic_guard. Mounted inside
+    // access_log so a contained 500 is still logged, and inside the outer
+    // observability stack so it carries x-request-id.
+    let router = crate::http::panic_guard::with_unary_panic_containment(router);
     router
         .layer(axum::middleware::from_fn_with_state(
             shared.clone(),

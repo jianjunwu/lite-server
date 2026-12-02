@@ -43,6 +43,7 @@ pub struct HealthSummary {
 
 impl AdminUseCase {
     /// /readyz rollup: 200 while at least one version can serve.
+    #[must_use]
     pub fn readiness(&self) -> Readiness {
         let status = self.registry.server_status();
         Readiness {
@@ -53,6 +54,7 @@ impl AdminUseCase {
 
     /// /startupz pending list: versions still initializing, as
     /// `name/version` labels.
+    #[must_use]
     pub fn startup_pending(&self) -> Vec<String> {
         self.registry
             .server_status()
@@ -63,6 +65,7 @@ impl AdminUseCase {
     }
 
     /// /health summary: per-version entries grouped under their model.
+    #[must_use]
     pub fn health_summary(&self) -> HealthSummary {
         let status = self.registry.server_status();
         let mut models: Vec<ModelHealth> = Vec::new();
@@ -98,6 +101,7 @@ impl AdminUseCase {
     }
 
     /// (name, version) of every loaded version, for /info.
+    #[must_use]
     pub fn loaded_model_versions(&self) -> Vec<(String, String)> {
         self.registry
             .list_loaded()
@@ -107,6 +111,7 @@ impl AdminUseCase {
     }
 
     /// The active version pointer for a model (the bare-timeline default).
+    #[must_use]
     pub fn active_version(&self, model_name: &str) -> Option<String> {
         self.registry.get_active_version(model_name)
     }

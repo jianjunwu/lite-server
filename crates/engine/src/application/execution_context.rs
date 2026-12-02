@@ -40,10 +40,12 @@ impl ExecutionContext {
         }
     }
 
+    #[must_use]
     pub fn deadline_unix_ns(&self) -> Option<i64> {
         self.deadline_unix_ns
     }
 
+    #[must_use]
     pub fn deadline_client_specified(&self) -> bool {
         self.deadline_client_specified
     }
@@ -55,19 +57,23 @@ impl ExecutionContext {
     }
 
     /// Zero-based retry attempt for this request.
+    #[must_use]
     pub fn attempt(&self) -> u32 {
         self.attempt
     }
 
+    #[must_use]
     pub fn worker_id(&self) -> Option<u32> {
         self.worker_id
     }
 
+    #[must_use]
     pub fn stream_id(&self) -> Option<&str> {
         self.stream_id.as_deref()
     }
 
     /// Derive the next attempt's context, carrying deadline and identity.
+    #[must_use]
     pub fn next_attempt(&self) -> Self {
         Self {
             deadline_unix_ns: self.deadline_unix_ns,

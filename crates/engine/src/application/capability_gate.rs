@@ -103,6 +103,7 @@ pub fn ensure_capability(
 /// The surface itself (`openai.chat`) plus every requested sub-feature; a
 /// backend that declares chat without tools must reject a tools request with
 /// an explicit `501` rather than ignoring the tools.
+#[must_use]
 pub fn chat_request_requirements(
     request: &crate::application::ir::ChatRequest,
 ) -> Vec<RequestCapability> {

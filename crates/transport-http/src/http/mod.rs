@@ -4,6 +4,7 @@ pub mod cors;
 pub(crate) mod decompress;
 pub mod handlers;
 pub mod kserve;
+pub(crate) mod panic_guard;
 pub mod protocol_adapter;
 pub mod range;
 pub mod routes;

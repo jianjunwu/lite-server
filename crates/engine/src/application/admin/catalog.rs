@@ -152,11 +152,13 @@ impl AdminUseCase {
 
     /// Whether an explicit (model, version) is loaded — the versioned
     /// metadata path's existence gate.
+    #[must_use]
     pub fn has_version(&self, model_name: &str, version: &str) -> bool {
         self.registry.get(model_name, Some(version)).is_some()
     }
 
     /// Every loaded (model, version) with its summary fields.
+    #[must_use]
     pub fn loaded_model_summaries(&self) -> Vec<LoadedModelSummary> {
         self.registry
             .list_loaded()
@@ -210,6 +212,7 @@ impl AdminUseCase {
 
     /// Readiness (§4.4): bare = the active version, versioned = the
     /// explicit version.
+    #[must_use]
     pub fn model_ready(&self, model_name: &str, version: Option<&str>) -> ModelReadyState {
         let active_version = self.registry.get_active_version(model_name);
         match version {
@@ -233,6 +236,7 @@ impl AdminUseCase {
 
     /// Bare model-health resolution: the router's pick, else the active
     /// pointer (admin ops follow routing, not a per-request canary pin).
+    #[must_use]
     pub fn routing_or_active_version(&self, model_name: &str) -> Option<String> {
         self.registry
             .routing_pick(model_name)
