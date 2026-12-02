@@ -51,6 +51,11 @@ impl Cancellation {
     /// Resolve once the token flips; returns immediately when already
     /// cancelled. Model-controlled streams select on this so a cancel reclaims
     /// an idle session without waiting for the next pushed chunk.
+    ///
+    /// # Cancel Safety
+    ///
+    /// Dropping the returned future is safe: no permit is consumed unless the
+    /// token already flipped, and a later call observes the same state.
     pub async fn cancelled(&self) {
         loop {
             let notified = self.0.notify.notified();

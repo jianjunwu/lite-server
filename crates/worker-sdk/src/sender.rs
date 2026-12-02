@@ -35,6 +35,14 @@ pub enum DecoupledEvent<O> {
 /// and a cancelled stream makes further sends fail. The sender is cloneable so
 /// a model can hand it to a background task and return (the channel stays open
 /// until `close()` or the server's idle reclaim).
+///
+/// # Cancel Safety
+///
+/// After the stream is cancelled, `send`/`close` fail fast without enqueueing;
+/// items already queued may still be dropped by the runtime. `error` is
+/// best-effort and always reports success. Dropping every clone closes the
+/// channel; the runtime's terminal decision (Done/Error/cancel) is unaffected
+/// by clones a background task forgot to drop.
 #[derive(Debug)]
 pub struct DecoupledSender<O> {
     tx: mpsc::Sender<DecoupledEvent<O>>,
@@ -126,6 +134,15 @@ pub enum BidiEvent<O> {
 }
 
 /// Sender handed to a [`BidiSession`].
+///
+/// # Cancel Safety
+///
+/// After the session is cancelled, `send`/`close` fail fast without
+/// enqueueing; items already queued may still be dropped by the runtime.
+/// `error` is best-effort and always reports success. Clones kept by the
+/// model do NOT keep the session alive: the runtime drops the session and
+/// its own sender on close/cancel and stops waiting for the channel, so a
+/// forgotten clone can no longer wedge the session teardown.
 #[derive(Debug)]
 pub struct BidiSender<O> {
     tx: mpsc::Sender<BidiEvent<O>>,
