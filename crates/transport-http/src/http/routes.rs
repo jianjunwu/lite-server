@@ -13,7 +13,7 @@
 //!   `generate_stream`), codec-native owns the LiteServer streaming surfaces
 //!   (`events`, `stream`, `decoupled`, `decoupled-stream`, `bidi`), and
 //!   codec-openai owns `/v1/*`. Codecs stay transport-neutral; this module's
-//!   handler table ([`route_handler_table`]) resolves each `RouteHandler`
+//!   handler table (`route_handler_table`) resolves each `RouteHandler`
 //!   key to the axum handler and applies the `features.*` mount gates.
 
 use crate::access_control::access_log_target;

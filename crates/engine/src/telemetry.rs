@@ -10,7 +10,7 @@
 //! 行为与无 OTel 逐字节一致。
 //!
 //! **D21 单一提取不变式**：HTTP [`extract`]（observability 最外）/ gRPC
-//! [`extract_grpc`]（interceptor）各一次提取 OTel parent context；HTTP 侧 stash
+//! `extract_grpc`（interceptor）各一次提取 OTel parent context；HTTP 侧 stash
 //! 入 `OtelParentContext` extension 供 `context_middleware` 读 `trace_cx`，禁止二次 extract。
 //!
 //! **入站 baggage 清洗（§4.0.7 评审 2.2）**：入站 baggage 不受信——extract 出口

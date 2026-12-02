@@ -169,7 +169,7 @@ pub fn origin_matches_host(announced: &str, host: &str) -> bool {
     }
 }
 
-/// `host` / `host:port` / `[ipv6]:port` → (host, Option<port>).
+/// `host` / `host:port` / `[ipv6]:port` → `(host, Option<port>)`.
 pub fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
     if let Some(close) = authority.find(']') {
         // `[ipv6]` or `[ipv6]:port`
