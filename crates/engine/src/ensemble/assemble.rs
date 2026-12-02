@@ -39,10 +39,20 @@ pub(crate) fn passthrough_payload(
     })
 }
 
-/// Shared step RequestMeta (unary + streaming): request_id `{parent}:{step}`
-/// suffix, trace-injected headers, deadline cascade, content-type passthrough
-/// (B3/E7). `payload` is the serialized body — empty for streaming, where the
-/// body rides StreamOpen.data.
+/// Shared step RequestMeta (unary + streaming): a thin adapter over the
+/// single wire builder (`application::request_meta::build_request_meta`) with
+/// the step-specific defaults — route `/predict`, no sequence affinity, no
+/// typed operation. `payload` is the serialized body — empty for streaming,
+/// where the body rides StreamOpen.data.
+///
+/// P-TRACE: the builder injects the ACTIVE span's trace context, so callers
+/// MUST invoke this while the step's `ensemble.step` span is entered — that is
+/// what makes the worker a child of the step span (and overwrites any
+/// client-supplied traceparent with the step's).
+///
+/// The request_id passed in is ALREADY the full step-scoped id (callers append
+/// `:{step}` or `:{step}:{chunk_seq}` for pipeline sub-calls, D20) — no
+/// suffixing here so pipeline chunk calls can carry their own seq.
 pub(crate) fn build_step_meta(
     request_id: &str,
     client_ip: &str,
@@ -50,25 +60,20 @@ pub(crate) fn build_step_meta(
     step_headers: HashMap<String, String>,
     payload: bytes::Bytes,
 ) -> pb::RequestMeta {
-    pb::RequestMeta {
-        route: "/predict".to_string(),
-        headers: step_headers,
-        client_ip: client_ip.to_string(),
-        // The request_id passed in is ALREADY the full step-scoped id
-        // (callers append `:{step}` or `:{step}:{chunk_seq}` for pipeline
-        // sub-calls, D20) — no suffixing here so pipeline chunk calls can
-        // carry their own seq.
-        request_id: request_id.to_string(),
-        timestamp_ns: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as i64,
-        payload,
-        // P-DEADLINE cascade: child step shares the parent deadline so a single
-        // step cannot exceed it (budget = parent − already elapsed).
-        deadline_unix_ns,
-        ..Default::default()
-    }
+    crate::application::request_meta::build_request_meta(
+        crate::application::request_meta::RequestMetaInput {
+            route: "/predict",
+            headers: &crate::application::ir::ProtocolHeaders::new(step_headers),
+            client_ip,
+            request_id,
+            // P-DEADLINE cascade: child step shares the parent deadline so a
+            // single step cannot exceed it (budget = parent − elapsed).
+            deadline_unix_ns,
+            sequence_id: None,
+            operation: None,
+            payload,
+        },
+    )
 }
 
 /// P9: cheap size estimate for with_capacity — recursive walk, no allocation
@@ -684,7 +689,8 @@ pub(crate) async fn execute_step(
     // P-TRACE (蓝图 §4.3 ensemble 接线，防 trace 断裂): the sub-step RequestMeta
     // would otherwise carry empty headers, orphaning every step span from the
     // parent request trace. Build a child `ensemble.step` span linked to the
-    // current (parent) trace and inject its context into the step headers so the
+    // current (parent) trace and build the meta INSIDE the span — the single
+    // builder injects the active span's context into the step headers, so the
     // worker spans land as children of the step (request_id is already
     // `{parent}:{step}`, trace follows the same shape).
     let mut step_headers = HashMap::new();
@@ -695,7 +701,7 @@ pub(crate) async fn execute_step(
     if let Some(ref ct) = content_type_for_step {
         step_headers.insert("content-type".to_string(), ct.clone());
     }
-    {
+    let meta = {
         let step_span = tracing::info_span!(
             "ensemble.step",
             step = %step.name,
@@ -707,16 +713,14 @@ pub(crate) async fn execute_step(
         );
         crate::telemetry::link_parent(&step_span, &opentelemetry::Context::current());
         let _guard = step_span.enter();
-        crate::telemetry::inject(&mut step_headers);
-    }
-
-    let meta = build_step_meta(
-        &format!("{}:{}", request_id, step.name),
-        client_ip,
-        step_deadline,
-        step_headers,
-        payload_bytes.clone(),
-    );
+        build_step_meta(
+            &format!("{}:{}", request_id, step.name),
+            client_ip,
+            step_deadline,
+            step_headers,
+            payload_bytes.clone(),
+        )
+    };
 
     // E6 (batch 4): worker-inference retry loop — submit → bounded wait →
     // classify. Retryable errors (5xx/timeout, is_retryable_error) re-enter

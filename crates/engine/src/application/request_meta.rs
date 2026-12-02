@@ -189,4 +189,104 @@ mod tests {
         let meta = build_request_meta_resolved(&t1(), &t2(), &t3(), Bytes::new(), Some("chat"));
         assert_eq!(meta.operation.as_deref(), Some("chat"));
     }
+
+    /// 0.9.0 invariant: exactly ONE `RequestMeta` assembly site. Every client
+    /// request path (unary/stream/bidi/batch, HTTP + gRPC, ensemble steps)
+    /// goes through `build_request_meta`; a new `RequestMeta { .. }` literal
+    /// in production code forks header projection / trace injection /
+    /// timestamp semantics and must instead become a builder input (or earn a
+    /// documented whitelist entry below).
+    #[test]
+    fn request_meta_has_a_single_assembly_site() {
+        // Production code that legitimately assembles the wire message without
+        // the builder. These are NOT client request paths; the count is a
+        // ratchet — a new literal in one of these files fails the test too.
+        const ALLOWED: &[(&str, usize)] = &[
+            // The single builder itself.
+            ("src/application/request_meta.rs", 1),
+            // Internal health probe (empty-body `x-lite-probe` ping).
+            ("src/inference_queue/health.rs", 1),
+            // Warmup synthesis (inference/route/stream warmups).
+            ("src/worker/lifecycle.rs", 3),
+        ];
+
+        let src_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_root, &mut files);
+        files.sort();
+
+        let mut violations = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+                .expect("src files live under the crate root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = std::fs::read_to_string(&path).expect("source file readable");
+            let count = count_request_meta_literals(&production_prefix(&content));
+            if count == 0 {
+                continue;
+            }
+            match ALLOWED.iter().find(|(f, _)| *f == rel) {
+                Some((_, allowed)) if *allowed == count => {}
+                _ => violations.push(format!("{rel}: {count} literal(s)")),
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "new RequestMeta assembly site(s) outside the single builder — route them \
+             through application::request_meta::build_request_meta instead: {violations:?}"
+        );
+    }
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("src dir readable") {
+            let path = entry.expect("dir entry readable").path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                // Test-only subtrees never assemble production wire messages.
+                if name != "tests" {
+                    collect_rs_files(&path, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") && name != "tests.rs" {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Everything before the first `#[cfg(test)]`-gated `mod` item — inline
+    /// test modules legitimately build `RequestMeta` literals as fixtures.
+    fn production_prefix(content: &str) -> String {
+        let lines: Vec<&str> = content.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim_start();
+            let same_line_mod = t.starts_with("#[cfg(test)]") && t.contains("mod ");
+            let attr_is_test = t.starts_with("#[cfg(test)]") || t.starts_with("#[cfg(all(test");
+            if same_line_mod {
+                return lines[..i].join("\n");
+            }
+            if attr_is_test {
+                // Look past further attributes for the annotated item.
+                for next in lines.iter().skip(i + 1).take(4) {
+                    let nt = next.trim_start();
+                    if nt.is_empty() || nt.starts_with("#[") {
+                        continue;
+                    }
+                    if nt.starts_with("mod ") {
+                        return lines[..i].join("\n");
+                    }
+                    break;
+                }
+            }
+        }
+        content.to_string()
+    }
+
+    /// Struct-literal assemblies of the wire message; a `-> pb::RequestMeta {`
+    /// return-type position is a function signature, not an assembly site.
+    fn count_request_meta_literals(code: &str) -> usize {
+        code.lines()
+            .filter(|l| l.contains("RequestMeta {") && !l.contains("-> "))
+            .count()
+    }
 }

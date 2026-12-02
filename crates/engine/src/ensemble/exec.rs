@@ -1181,7 +1181,8 @@ async fn tail_stream_preflight(
         })?;
 
     // P-TRACE: step-level span + trace injection (content-type is patched in
-    // after assembly — it depends on the payload shape).
+    // after assembly — it depends on the payload shape). The meta is built
+    // INSIDE the span: the single builder injects the active span's context.
     let mut step_headers = HashMap::new();
     // D42 (R23): the step's allowlist seeds from the parent request pool
     // FIRST. Everything below overwrites, so a server-set header (trace
@@ -1192,7 +1193,12 @@ async fn tail_stream_preflight(
         &step.forward_headers,
         &opts.request_headers,
     );
-    {
+    // E5 (batch 3): the preflight meta carries the STEP deadline — the same
+    // min(parent, now + timeout_secs) formula the serial path would compute.
+    // B8 (cluster C): request_id arrives COMPLETE from the caller (the
+    // execute_ensemble_inner preflight call site suffixes `{parent}:{step}`).
+    let preflight_deadline = step_effective_deadline(deadline_unix_ns, step.timeout_secs);
+    let meta = {
         let step_span = tracing::info_span!(
             "ensemble.step",
             step = %step.name,
@@ -1202,20 +1208,14 @@ async fn tail_stream_preflight(
         );
         crate::telemetry::link_parent(&step_span, &opentelemetry::Context::current());
         let _guard = step_span.enter();
-        crate::telemetry::inject(&mut step_headers);
-    }
-    // E5 (batch 3): the preflight meta carries the STEP deadline — the same
-    // min(parent, now + timeout_secs) formula the serial path would compute.
-    // B8 (cluster C): request_id arrives COMPLETE from the caller (the
-    // execute_ensemble_inner preflight call site suffixes `{parent}:{step}`).
-    let preflight_deadline = step_effective_deadline(deadline_unix_ns, step.timeout_secs);
-    let meta = build_step_meta(
-        request_id,
-        &opts.client_ip,
-        preflight_deadline,
-        step_headers,
-        bytes::Bytes::new(),
-    );
+        build_step_meta(
+            request_id,
+            &opts.client_ip,
+            preflight_deadline,
+            step_headers,
+            bytes::Bytes::new(),
+        )
+    };
     let outlier = state
         .worker_manager
         .get_outlier_state(&step.model, &resolved_version)
@@ -2123,11 +2123,12 @@ async fn execute_stream_step(
                 })?;
 
             // P-TRACE (同 execute_step): step-level span links to the parent
-            // trace and injects its context into the step headers so the
-            // worker spans land as children of the step.
+            // trace; the meta is built INSIDE the span so the single builder
+            // injects the step's context and the worker spans land as children
+            // of the step.
             let mut step_headers = HashMap::new();
             // D42 (R23): seed from the parent pool first — content-type (below)
-            // and trace propagation (in the span block) then overwrite, so a
+            // and trace propagation (the builder's inject) then overwrite, so a
             // forwarded header can never win over a server-set one.
             seed_forwarded_headers(
                 &mut step_headers,
@@ -2137,7 +2138,13 @@ async fn execute_stream_step(
             if let Some(ct) = &content_type_for_step {
                 step_headers.insert("content-type".to_string(), ct.clone());
             }
-            {
+
+            // Streaming meta carries no payload — the body rides StreamOpen.data.
+            // B8 (cluster C): the request_id arrives COMPLETE from the caller
+            // (single suffix point — tail: `{parent}:{step}` at the
+            // open_tail_stream call site; chain: `{parent}:{step}:{seq}` in
+            // consume_stream_consumer) — this function never re-suffixes.
+            let meta = {
                 let step_span = tracing::info_span!(
                     "ensemble.step",
                     step = %step.name,
@@ -2147,21 +2154,14 @@ async fn execute_stream_step(
                 );
                 crate::telemetry::link_parent(&step_span, &opentelemetry::Context::current());
                 let _guard = step_span.enter();
-                crate::telemetry::inject(&mut step_headers);
-            }
-
-            // Streaming meta carries no payload — the body rides StreamOpen.data.
-            // B8 (cluster C): the request_id arrives COMPLETE from the caller
-            // (single suffix point — tail: `{parent}:{step}` at the
-            // open_tail_stream call site; chain: `{parent}:{step}:{seq}` in
-            // consume_stream_consumer) — this function never re-suffixes.
-            let meta = build_step_meta(
-                request_id,
-                &opts.client_ip,
-                step_deadline,
-                step_headers,
-                bytes::Bytes::new(),
-            );
+                build_step_meta(
+                    request_id,
+                    &opts.client_ip,
+                    step_deadline,
+                    step_headers,
+                    bytes::Bytes::new(),
+                )
+            };
 
             let outlier = state
                 .worker_manager
