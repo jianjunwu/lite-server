@@ -5,6 +5,7 @@
 
 #![no_main]
 
+use client_protocol::ProtocolCodec;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
