@@ -1,24 +1,34 @@
 //! Admin control-plane use cases shared by the HTTP and gRPC adapters.
 //!
 //! Repository lifecycle (delete/retire/drift), the upload and download
-//! pipeline, the model/server config reads and patches, and the server
-//! health/readiness aggregation live here so both transports run one
-//! implementation and neither reaches through the other's handler module.
-//! Transport adapters render the results; this module carries no axum or
-//! tonic types.
+//! pipeline, the model/server config reads and patches, the server
+//! health/readiness aggregation, the model/version catalog projections
+//! (metadata, listings, readiness, worker-health facts, repository index),
+//! and the load/unload/reload/activate/routing mutations live here so both
+//! transports run one implementation and neither reaches through the
+//! other's handler module. Transport adapters render the results; this
+//! module carries no axum or tonic types.
 
+mod catalog;
 mod config;
+mod control;
 mod downloads;
 mod health;
 mod lifecycle;
 mod openai;
 mod uploads;
 
+pub use catalog::{
+    scan_repository, LoadedModelSummary, ModelMetadata, ModelReadyState, ModelVersionList,
+    RepositoryEntry, RepositoryEntryKind, VersionSummary, VersionWorkerEjections,
+    VersionWorkerHealth, WorkerHealthFact,
+};
 pub use config::{
     atomic_write, config_write_lock, finish_apply_reload, merge_patch, redact_tree, write_prepared,
     ConfigPatchError, ConfigPatchMode, ConfigPatchRequest, PrepareOutcome, PreparedPatch, REDACTED,
     REDACTED_SUBTREES, SERVER_REDACTED_SUBTREES,
 };
+pub use control::{ActivateOutcome, CanaryWeightsError, LoadOutcome};
 pub use downloads::{run_pack, DownloadCleanup, DownloadSource, FileEntryInfo};
 pub use health::{HealthSummary, ModelHealth, Readiness, VersionHealth};
 pub use lifecycle::{
@@ -32,10 +42,12 @@ pub use uploads::{
     StagingGuard, UploadOutcome,
 };
 
+use crate::callback::CallbackRunner;
 use crate::config::{CliOverrides, Config};
 use crate::registry::ModelRegistry;
 use crate::worker::WorkerManager;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 /// Control-plane use case handle.
@@ -52,6 +64,10 @@ pub struct AdminUseCase {
     pub(crate) config: Config,
     pub(crate) repo_path: PathBuf,
     pub(crate) cli_overrides: CliOverrides,
+    /// File-watcher flag shared with the composition state: load/unload
+    /// re-evaluate it so the watcher picks up hot-reload models.
+    pub(crate) has_hot_reload: Arc<AtomicBool>,
+    pub(crate) callback_runner: Arc<CallbackRunner>,
 }
 
 impl AdminUseCase {
@@ -62,6 +78,8 @@ impl AdminUseCase {
         config: Config,
         repo_path: PathBuf,
         cli_overrides: CliOverrides,
+        has_hot_reload: Arc<AtomicBool>,
+        callback_runner: Arc<CallbackRunner>,
     ) -> Self {
         Self {
             registry,
@@ -69,6 +87,8 @@ impl AdminUseCase {
             config,
             repo_path,
             cli_overrides,
+            has_hot_reload,
+            callback_runner,
         }
     }
 

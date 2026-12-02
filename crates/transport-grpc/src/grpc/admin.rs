@@ -1,9 +1,9 @@
 //! P6 Admin gRPC service (蓝图 §4.1).
 //!
 //! Mirrors the HTTP admin REST handlers as a thin translation layer (D3):
-//! parse proto → call `ModelRegistry` / `WorkerManager` / prometheus →
-//! serialize response. Control-plane mutations (Load / Unload / Reload /
-//! Activate / SetRouting) emit a structured audit log (D27, target
+//! parse proto → invoke the shared `AdminUseCase` → serialize response.
+//! Control-plane mutations (Load / Unload / Reload / Activate /
+//! SetRouting) emit a structured audit log from the use case (D27, target
 //! `lite_server::audit` — underscore form so the default `lite_server=<level>`
 //! EnvFilter prefix matches it) carrying principal / peer / request_id /
 //! operation /
@@ -16,16 +16,15 @@
 
 use crate::access_control::AccessControl;
 use crate::app::state::AppState;
-use crate::callback::{ModelLifecycleContext, Protocol};
+use crate::callback::Protocol;
 use crate::error::AppError;
 use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
-use crate::registry::types::{VersionStatus, WorkerStatus};
+use crate::registry::types::VersionStatus;
 use crate::request_context::RequestContext;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -178,10 +177,10 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::GetInfoResponse>, Status> {
         let loaded_models = self
             .app_state
-            .registry
-            .list_loaded()
+            .admin()
+            .loaded_model_versions()
             .into_iter()
-            .map(|(n, v, _)| format!("{}/{}", n, v))
+            .map(|(n, v)| format!("{}/{}", n, v))
             .collect();
         Ok(Response::new(pb::GetInfoResponse {
             server: "lite-server".to_string(),
@@ -196,15 +195,15 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::ListModelsResponse>, Status> {
         let models = self
             .app_state
-            .registry
-            .list_loaded()
+            .admin()
+            .loaded_model_summaries()
             .into_iter()
-            .map(|(name, version, mv)| pb::ModelSummary {
-                name,
-                version,
-                status: version_status_str(&mv.status).to_string(),
-                model_type: format!("{:?}", mv.model_type),
-                workers: mv.workers.len() as u32,
+            .map(|m| pb::ModelSummary {
+                name: m.name,
+                version: m.version,
+                status: version_status_str(&m.status).to_string(),
+                model_type: format!("{:?}", m.model_type),
+                workers: m.workers as u32,
             })
             .collect();
         Ok(Response::new(pb::ListModelsResponse { models }))
@@ -216,36 +215,27 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::ListVersionsResponse>, Status> {
         let model_name = req.get_ref().model_name.clone();
         crate::validation::validate_identifier(&model_name).map_err(to_status)?;
-        let versions = self.app_state.registry.list_versions(&model_name);
-        if versions.is_empty() {
-            return Err(to_status(AppError::ModelNotFound(model_name)));
-        }
-        let active = self.app_state.registry.get_active_version(&model_name);
-        let versions_v: Vec<pb::VersionSummary> = versions
+        let list = self
+            .app_state
+            .admin()
+            .version_summaries(&model_name)
+            .map_err(to_status)?;
+        let versions_v: Vec<pb::VersionSummary> = list
+            .versions
             .iter()
-            .map(|mv| {
-                let ready_workers = mv
-                    .workers
-                    .iter()
-                    .filter(|w| w.status == WorkerStatus::Ready)
-                    .count() as u32;
-                pb::VersionSummary {
-                    version: mv.version.clone(),
-                    status: version_status_str(&mv.status).to_string(),
-                    active: active.as_deref() == Some(mv.version.as_str()),
-                    weight: mv.weight,
-                    ready_workers,
-                    total_workers: mv.workers.len() as u32,
-                    loaded_at: mv
-                        .loaded_at
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs()),
-                }
+            .map(|v| pb::VersionSummary {
+                version: v.version.clone(),
+                status: version_status_str(&v.status).to_string(),
+                active: v.active,
+                weight: v.weight,
+                ready_workers: v.ready_workers as u32,
+                total_workers: v.total_workers as u32,
+                loaded_at: v.loaded_at,
             })
             .collect();
         Ok(Response::new(pb::ListVersionsResponse {
-            name: model_name,
-            active_version: active,
+            name: list.name,
+            active_version: list.active_version,
             versions: versions_v,
         }))
     }
@@ -257,28 +247,18 @@ impl Admin for GrpcAdminService {
         let model_name = req.get_ref().model_name.clone();
         crate::validation::validate_identifier(&model_name).map_err(to_status)?;
         // Bare (version absent) → active version; versioned → explicit version.
-        let (version, ready) = match req.get_ref().version.as_deref() {
-            Some(v) => {
-                crate::validation::validate_version(v).map_err(to_status)?;
-                (
-                    Some(v.to_string()),
-                    self.app_state.registry.is_ready(&model_name, Some(v)),
-                )
-            }
-            None => {
-                let active = self.app_state.registry.get_active_version(&model_name);
-                let ready = active
-                    .as_deref()
-                    .is_some_and(|v| self.app_state.registry.is_ready(&model_name, Some(v)));
-                (active.clone(), ready)
-            }
-        };
-        let active_version = self.app_state.registry.get_active_version(&model_name);
+        if let Some(v) = req.get_ref().version.as_deref() {
+            crate::validation::validate_version(v).map_err(to_status)?;
+        }
+        let ready = self
+            .app_state
+            .admin()
+            .model_ready(&model_name, req.get_ref().version.as_deref());
         Ok(Response::new(pb::ModelReadyResponse {
             name: model_name,
-            version,
-            ready,
-            active_version,
+            version: ready.version,
+            ready: ready.ready,
+            active_version: ready.active_version,
         }))
     }
 
@@ -298,9 +278,8 @@ impl Admin for GrpcAdminService {
             }
             None => self
                 .app_state
-                .registry
-                .routing_pick(&model_name)
-                .or_else(|| self.app_state.registry.get_active_version(&model_name))
+                .admin()
+                .routing_or_active_version(&model_name)
                 .ok_or_else(|| {
                     to_status(AppError::ModelNotFound(format!(
                         "{} has no active version",
@@ -308,51 +287,24 @@ impl Admin for GrpcAdminService {
                     )))
                 })?,
         };
-        let mv = self
+        let health = self
             .app_state
-            .registry
-            .get(&model_name, Some(&resolved))
-            .ok_or_else(|| {
-                to_status(AppError::ModelNotFound(format!(
-                    "{} version {}",
-                    model_name, resolved
-                )))
-            })?;
-        let total = mv.workers.len();
-        let outlier = self
-            .app_state
-            .worker_manager
-            .inference_queue()
-            .get_outlier_state(&model_name, &resolved);
-        let (workers, healthy_workers) = match outlier {
-            Some(out) => {
-                let mut ws = Vec::with_capacity(total);
-                let mut healthy = 0u32;
-                for i in 0..total {
-                    let ejected = out.is_ejected(i);
-                    if !ejected {
-                        healthy += 1;
-                    }
-                    ws.push(pb::WorkerHealth {
-                        worker_id: i as u32,
-                        healthy: !ejected,
-                        ejected,
-                    });
-                }
-                (ws, healthy)
-            }
-            // No outlier state → no active queue; report all healthy (HTTP parity).
-            None => {
-                let ws: Vec<pb::WorkerHealth> = (0..total)
-                    .map(|i| pb::WorkerHealth {
-                        worker_id: i as u32,
-                        healthy: true,
-                        ejected: false,
-                    })
-                    .collect();
-                (ws, total as u32)
-            }
-        };
+            .admin()
+            .version_worker_health(&model_name, &resolved)
+            .map_err(to_status)?;
+        let total = health.workers.len();
+        // The gRPC surface reports ejection only (no dead/Stopped rollup).
+        let workers: Vec<pb::WorkerHealth> = health
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(i, fact)| pb::WorkerHealth {
+                worker_id: i as u32,
+                healthy: !fact.ejected,
+                ejected: fact.ejected,
+            })
+            .collect();
+        let healthy_workers = workers.iter().filter(|w| w.healthy).count() as u32;
         Ok(Response::new(pb::ModelHealthResponse {
             name: model_name,
             version: resolved,
@@ -372,53 +324,19 @@ impl Admin for GrpcAdminService {
         crate::validation::validate_identifier(&model_name).map_err(to_status)?;
         crate::validation::validate_version(&version).map_err(to_status)?;
 
-        // Read config.yaml from the model repository (mirrors HTTP
-        // load_model_handler); WorkerManager.load_model re-resolves model_dir.
-        let config_path = std::path::PathBuf::from(&self.app_state.config.model_repository.path)
-            .join(&model_name)
-            .join(&version)
-            .join("config.yaml");
-        // M7 (fail-closed): a config.yaml that fails to load must fail the
-        // RPC, not silently substitute `ModelConfig::default()` — that drops
-        // `policies` (auth / rate-limit gates) while the model still loads and
-        // serves. Mirrors the HTTP load path (http/handlers/admin.rs) and the
-        // ensemble autoload site.
-        let mut config = match crate::config::load_model_config(&config_path) {
-            Ok(c) => c,
-            Err(e) => {
-                return Err(to_status(AppError::Config(format!(
-                    "invalid config.yaml for {model_name}/{version}: {e}"
-                ))));
-            }
-        };
-        self.app_state.config.apply_model_defaults(&mut config);
-
+        // Shared core with the HTTP handler (M7 fail-closed config read,
+        // hot-reload flag, auto-activate, audit).
         self.app_state
-            .worker_manager
-            .load_model(&model_name, &version, &config)
+            .admin()
+            .load_model(
+                &self.access_control,
+                cx.as_ref(),
+                Protocol::Grpc,
+                &model_name,
+                &version,
+            )
             .await
             .map_err(to_status)?;
-
-        // File-watcher flag: enable if this model opts into hot reload.
-        if config.hot_reload {
-            self.app_state.has_hot_reload.store(true, Ordering::Relaxed);
-        }
-
-        // Auto-activate if no active version (mirrors HTTP).
-        let prev_active = self.app_state.registry.get_active_version(&model_name);
-        if prev_active.is_none() {
-            self.app_state
-                .registry
-                .activate_version(&model_name, &version)
-                .map_err(to_status)?;
-        }
-        self.audit(
-            &cx,
-            "load",
-            &model_name,
-            Some(&version),
-            &format!("loaded; auto_activated={}", prev_active.is_none()),
-        );
         Ok(Response::new(pb::LoadModelResponse {
             success: true,
             message: format!("Model {} version {} loaded", model_name, version),
@@ -439,8 +357,8 @@ impl Admin for GrpcAdminService {
             }
             None => self
                 .app_state
-                .registry
-                .get_active_version(&model_name)
+                .admin()
+                .active_version(&model_name)
                 .ok_or_else(|| {
                     to_status(AppError::ModelNotFound(format!(
                         "{} has no active version",
@@ -448,29 +366,17 @@ impl Admin for GrpcAdminService {
                     )))
                 })?,
         };
-        let success = self
-            .app_state
-            .worker_manager
-            .unload_model(&model_name, Some(&version))
+        self.app_state
+            .admin()
+            .unload_model(
+                &self.access_control,
+                cx.as_ref(),
+                Protocol::Grpc,
+                &model_name,
+                &version,
+            )
             .await
             .map_err(to_status)?;
-        if !success {
-            return Err(to_status(AppError::ModelNotFound(format!(
-                "{} version {} not loaded",
-                model_name, version
-            ))));
-        }
-        // Recompute the file-watcher flag (mirrors HTTP unload_model_impl).
-        let any_hot_reload = self
-            .app_state
-            .registry
-            .list_loaded()
-            .iter()
-            .any(|(_, _, mv)| mv.config.hot_reload);
-        self.app_state
-            .has_hot_reload
-            .store(any_hot_reload, Ordering::Relaxed);
-        self.audit(&cx, "unload", &model_name, Some(&version), "unloaded");
         Ok(Response::new(pb::UnloadModelResponse {
             success: true,
             message: format!("Model {} version {} unloaded", model_name, version),
@@ -491,8 +397,8 @@ impl Admin for GrpcAdminService {
             }
             None => self
                 .app_state
-                .registry
-                .get_active_version(&model_name)
+                .admin()
+                .active_version(&model_name)
                 .ok_or_else(|| {
                     to_status(AppError::ModelNotFound(format!(
                         "{} has no active version",
@@ -500,19 +406,17 @@ impl Admin for GrpcAdminService {
                     )))
                 })?,
         };
-        let success = self
-            .app_state
-            .worker_manager
-            .reload_model(&model_name, Some(&version))
+        self.app_state
+            .admin()
+            .reload_model(
+                &self.access_control,
+                cx.as_ref(),
+                Protocol::Grpc,
+                &model_name,
+                &version,
+            )
             .await
             .map_err(to_status)?;
-        if !success {
-            return Err(to_status(AppError::ModelNotFound(format!(
-                "{} version {} not loaded",
-                model_name, version
-            ))));
-        }
-        self.audit(&cx, "reload", &model_name, Some(&version), "reloaded");
         Ok(Response::new(pb::ReloadModelResponse {
             success: true,
             message: format!("Model {} version {} reloaded", model_name, version),
@@ -529,55 +433,19 @@ impl Admin for GrpcAdminService {
         crate::validation::validate_identifier(&model_name).map_err(to_status)?;
         crate::validation::validate_version(&version).map_err(to_status)?;
 
-        let previous = self.app_state.registry.get_active_version(&model_name);
-        let success = self
-            .app_state
-            .registry
-            .activate_version(&model_name, &version)
-            .map_err(to_status)?;
-        if !success {
-            self.audit(
-                &cx,
-                "activate",
+        // Shared core with the HTTP handler (hard cutover to 100% weight,
+        // switch metric, activate callback, success/failure audit).
+        self.app_state
+            .admin()
+            .activate_version(
+                &self.access_control,
+                cx.as_ref(),
+                Protocol::Grpc,
                 &model_name,
-                Some(&version),
-                &format!("failed: not ready; previous_active={:?}", previous),
-            );
-            return Err(to_status(AppError::ModelNotReady(format!(
-                "Model {} version {} is not ready",
-                model_name, version
-            ))));
-        }
-        // Explicit activate is a hard cutover (§4.3): target gets 100% weight.
-        // Registry activate is pointer-only so internal re-activations don't
-        // clobber a canary split.
-        self.app_state
-            .registry
-            .set_weights(&model_name, &HashMap::from([(version.clone(), 100u32)]))
+                &version,
+            )
+            .await
             .map_err(to_status)?;
-        for mv in self.app_state.registry.list_versions(&model_name) {
-            prometheus::set_version_weight(&model_name, &mv.version, mv.weight as f64);
-        }
-        if let Some(from) = &previous {
-            if from != &version {
-                prometheus::record_version_switch(&model_name, from, &version);
-            }
-        }
-        self.app_state
-            .callback_runner
-            .on_model_activate(&ModelLifecycleContext {
-                model_name: model_name.clone(),
-                version: version.clone(),
-                device: None,
-            })
-            .await;
-        self.audit(
-            &cx,
-            "activate",
-            &model_name,
-            Some(&version),
-            &format!("previous_active={:?} -> {}", previous, version),
-        );
         Ok(Response::new(pb::ActivateVersionResponse {
             success: true,
             message: format!("Model {} version {} is now active", model_name, version),
@@ -589,6 +457,7 @@ impl Admin for GrpcAdminService {
         &self,
         req: Request<pb::SetRoutingRequest>,
     ) -> Result<Response<pb::SetRoutingResponse>, Status> {
+        use crate::application::admin::CanaryWeightsError;
         let model_name = req.get_ref().model_name.clone();
         let cx = req.extensions().get::<RequestContext>().cloned();
         crate::validation::validate_identifier(&model_name).map_err(to_status)?;
@@ -622,57 +491,38 @@ impl Admin for GrpcAdminService {
                     "SetRouting: `canary_percent` must be 0..=100",
                 )));
             }
-            if self
-                .app_state
-                .registry
-                .get(&model_name, Some(canary_version))
-                .is_none()
-            {
-                return Err(to_status(AppError::VersionNotFound(
-                    model_name.clone(),
-                    canary_version.to_string(),
-                )));
-            }
             // Stable side = currently active version (must exist and differ).
-            let stable = self.app_state.registry.get_active_version(&model_name).ok_or_else(|| {
-                super::err(Status::failed_precondition(format!(
-                    "SetRouting: model `{}` has no active version to use as the stable side of the canary split",
-                    model_name
-                )))
-            })?;
-            if stable == canary_version {
-                return Err(super::err(Status::invalid_argument(
-                    "SetRouting: `canary_version` must differ from the active version",
-                )));
-            }
-            let mut w = HashMap::new();
-            w.insert(canary_version.to_string(), canary_percent);
-            w.insert(stable, 100 - canary_percent);
-            w
+            self.app_state
+                .admin()
+                .resolve_canary_weights(&model_name, canary_version, canary_percent)
+                .map_err(|e| match e {
+                    CanaryWeightsError::VersionNotFound => to_status(AppError::VersionNotFound(
+                        model_name.clone(),
+                        canary_version.to_string(),
+                    )),
+                    CanaryWeightsError::NoActiveVersion => {
+                        super::err(Status::failed_precondition(format!(
+                            "SetRouting: model `{}` has no active version to use as the stable side of the canary split",
+                            model_name
+                        )))
+                    }
+                    CanaryWeightsError::SameAsActive => super::err(Status::invalid_argument(
+                        "SetRouting: `canary_version` must differ from the active version",
+                    )),
+                })?
         };
 
-        // Capture old weights for the audit before/after.
-        let old: HashMap<String, u32> = self
-            .app_state
-            .registry
-            .list_versions(&model_name)
-            .into_iter()
-            .map(|mv| (mv.version, mv.weight))
-            .collect();
+        // Shared core with the HTTP handler (before/after audit, gauge sync).
         self.app_state
-            .registry
-            .set_weights(&model_name, &effective)
+            .admin()
+            .set_routing(
+                &self.access_control,
+                cx.as_ref(),
+                Protocol::Grpc,
+                &model_name,
+                &effective,
+            )
             .map_err(to_status)?;
-        for mv in self.app_state.registry.list_versions(&model_name) {
-            prometheus::set_version_weight(&model_name, &mv.version, mv.weight as f64);
-        }
-        self.audit(
-            &cx,
-            "set_routing",
-            &model_name,
-            None,
-            &format!("weights {:?} -> {:?}", old, effective),
-        );
         Ok(Response::new(pb::SetRoutingResponse {
             success: true,
             weights: effective,
@@ -685,31 +535,18 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::GetModelStatsResponse>, Status> {
         let model_name = req.get_ref().model_name.clone();
         crate::validation::validate_identifier(&model_name).map_err(to_status)?;
-        let target_versions: Vec<String> = match req.get_ref().version.as_deref() {
-            Some(v) => {
-                crate::validation::validate_version(v).map_err(to_status)?;
-                if self.app_state.registry.get(&model_name, Some(v)).is_none() {
-                    return Err(to_status(AppError::VersionNotFound(
-                        model_name,
-                        v.to_string(),
-                    )));
-                }
-                vec![v.to_string()]
-            }
-            None => self
-                .app_state
-                .registry
-                .list_versions(&model_name)
-                .into_iter()
-                .map(|mv| mv.version)
-                .collect(),
-        };
+        if let Some(v) = req.get_ref().version.as_deref() {
+            crate::validation::validate_version(v).map_err(to_status)?;
+        }
+        let targets = self
+            .app_state
+            .admin()
+            .model_worker_ejections(&model_name, req.get_ref().version.as_deref())
+            .map_err(to_status)?;
 
-        let mut stats = Vec::with_capacity(target_versions.len());
-        for version in target_versions {
-            let Some(mv) = self.app_state.registry.get(&model_name, Some(&version)) else {
-                continue;
-            };
+        let mut stats = Vec::with_capacity(targets.len());
+        for target in targets {
+            let version = target.version;
             // inference_count = Σ REQUESTS_TOTAL across status families.
             let mut inference_count = 0u64;
             for fam in ["2xx", "3xx", "4xx", "5xx"] {
@@ -728,22 +565,16 @@ impl Admin for GrpcAdminService {
                 .with_label_values(&[&model_name, &version])
                 .get() as i64;
 
-            let outlier = self
-                .app_state
-                .worker_manager
-                .inference_queue()
-                .get_outlier_state(&model_name, &version);
-            let workers: Vec<pb::WorkerStats> = (0..mv.workers.len() as u32)
-                .map(|i| {
-                    let healthy = outlier
-                        .as_ref()
-                        .map(|o| !o.is_ejected(i as usize))
-                        .unwrap_or(true);
+            let workers: Vec<pb::WorkerStats> = target
+                .ejected
+                .iter()
+                .enumerate()
+                .map(|(i, ejected)| {
                     let worker_inferences =
-                        prometheus::worker_inference_count(&model_name, &version, i as usize);
+                        prometheus::worker_inference_count(&model_name, &version, i);
                     pb::WorkerStats {
-                        worker_id: i,
-                        healthy,
+                        worker_id: i as u32,
+                        healthy: !ejected,
                         inference_count: worker_inferences,
                     }
                 })
@@ -1095,8 +926,8 @@ impl Admin for GrpcAdminService {
             }
             None => self
                 .app_state
-                .registry
-                .get_active_version(&r.model_name)
+                .admin()
+                .active_version(&r.model_name)
                 .ok_or_else(|| {
                     to_status(AppError::ModelNotFound(format!(
                         "{} has no active version; pass version explicitly",

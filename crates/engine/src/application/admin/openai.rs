@@ -93,7 +93,7 @@ mod tests {
             PathBuf::new(),
             queue,
             "warn".to_string(),
-            callback_runner,
+            callback_runner.clone(),
         ));
         AdminUseCase::new(
             registry,
@@ -101,6 +101,8 @@ mod tests {
             Config::default(),
             PathBuf::new(),
             CliOverrides::default(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            callback_runner,
         )
     }
 
@@ -157,7 +159,10 @@ mod tests {
 
         let detail = uc.openai_model_detail("m").expect("registered model");
         assert_eq!(detail.name, "m");
-        assert_eq!(detail.versions, vec!["1".to_string(), "2".to_string()]);
+        // Registry listing order is not deterministic — compare sorted.
+        let mut versions = detail.versions.clone();
+        versions.sort();
+        assert_eq!(versions, vec!["1".to_string(), "2".to_string()]);
         assert!(detail.created > 0, "created comes from the active version");
         assert_eq!(detail.backend.as_deref(), Some("python"));
     }

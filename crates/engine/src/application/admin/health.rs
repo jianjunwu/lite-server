@@ -132,7 +132,7 @@ mod tests {
             PathBuf::new(),
             queue,
             "warn".to_string(),
-            callback_runner,
+            callback_runner.clone(),
         ));
         AdminUseCase::new(
             registry,
@@ -140,6 +140,8 @@ mod tests {
             Config::default(),
             PathBuf::new(),
             CliOverrides::default(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            callback_runner,
         )
     }
 

@@ -155,6 +155,8 @@ impl AppState {
             self.config.clone(),
             self.repo_path.clone(),
             self.cli_overrides.clone(),
+            self.has_hot_reload.clone(),
+            self.callback_runner.clone(),
         )
     }
 }

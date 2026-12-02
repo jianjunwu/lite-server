@@ -28,18 +28,18 @@
         assert_eq!(result.len(), 1, "model with model.py must be discovered");
 
         let entry = &result[0];
-        assert_eq!(entry["name"], "test_model");
-        assert_eq!(entry["version"], "1");
+        assert_eq!(entry.name, "test_model");
+        assert_eq!(entry.version.as_deref(), Some("1"));
 
         // Regression guard (fixed in e5e45f4): the string-contains check
         // would have matched the "ensemble:" comment and reported the type
         // as "ensemble"; structural detection reports "litapi".
         assert_eq!(
-            entry["type"].as_str().unwrap(),
+            entry.kind.as_str(),
             "litapi",
             "model with model.py and 'ensemble:' only in a comment must be \
              classified as 'litapi', not '{}'.",
-            entry["type"].as_str().unwrap_or("")
+            entry.kind.as_str()
         );
 
         let _ = tokio::fs::remove_dir_all(&repo).await;
@@ -80,7 +80,7 @@
             result.len(),
             result
                 .iter()
-                .map(|e| format!("{}:{}", e["name"], e["version"]))
+                .map(|e| format!("{}:{:?}", e.name, e.version))
                 .collect::<Vec<_>>()
         );
 

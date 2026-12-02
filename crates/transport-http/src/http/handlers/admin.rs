@@ -3,8 +3,8 @@ use super::*;
 use crate::callback::Protocol;
 use crate::http::context::HttpContext;
 use crate::http::state::AppState;
-use crate::metrics::prometheus;
 use crate::registry::types::ModelType;
+#[cfg(test)]
 use crate::request_context::RequestContext;
 use crate::{error::AppError, http::api_error::ApiError};
 use axum::{
@@ -16,9 +16,7 @@ use serde_json::{json, Value};
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tracing::info;
 
 // ===== KServe V2 管理面(阶段 3,批次 3) =====
 
@@ -51,33 +49,13 @@ pub async fn v2_server_metadata_handler() -> Json<Value> {
 /// (tritonclient does not validate non-empty).
 async fn model_metadata_impl(state: &AppState, model_name: &str) -> Result<Json<Value>, AppError> {
     crate::validation::validate_identifier(model_name)?;
-    let versions = state.registry.list_versions(model_name);
-    if versions.is_empty() {
-        Err(AppError::ModelNotFound(model_name.to_string()))?;
-    }
-    // platform prefers the active version (admin ops do not follow weighted
-    // routing); without an active version the first listed one is used.
-    let active = state
-        .registry
-        .get_active_version(model_name)
-        .and_then(|v| state.registry.get(model_name, Some(&v)));
-    let model_type = active
-        .as_ref()
-        .map(|mv| mv.model_type.clone())
-        .or_else(|| versions.first().map(|mv| mv.model_type.clone()))
-        .unwrap_or(ModelType::LitAPI);
-    // TensorMetadata serializes as exactly the KServe {name, datatype, shape}.
-    let declared = active
-        .as_ref()
-        .and_then(|mv| mv.metadata.clone())
-        .or_else(|| versions.first().and_then(|mv| mv.metadata.clone()))
-        .unwrap_or_default();
+    let meta = state.admin().model_metadata(model_name)?;
     Ok(Json(json!({
-        "name": model_name,
-        "versions": versions.iter().map(|mv| mv.version.clone()).collect::<Vec<_>>(),
-        "platform": model_type_to_platform(&model_type),
-        "inputs": declared.inputs,
-        "outputs": declared.outputs,
+        "name": meta.name,
+        "versions": meta.versions,
+        "platform": model_type_to_platform(&meta.model_type),
+        "inputs": meta.declared.inputs,
+        "outputs": meta.declared.outputs,
     })))
 }
 
@@ -95,7 +73,7 @@ pub async fn model_metadata_version_handler(
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
-    if state.registry.get(&model_name, Some(&version)).is_none() {
+    if !state.admin().has_version(&model_name, &version) {
         Err(AppError::ModelNotFound(format!("{model_name}/{version}")))?;
     }
     let json = model_metadata_impl(&state, &model_name).await?;
@@ -110,16 +88,17 @@ pub async fn model_metadata_version_handler(
 // ===== List Models =====
 
 pub async fn list_models_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let models = state.registry.list_loaded();
-    let models_json: Vec<Value> = models
+    let models_json: Vec<Value> = state
+        .admin()
+        .loaded_model_summaries()
         .into_iter()
-        .map(|(name, version, mv)| {
+        .map(|m| {
             json!({
-                "name": name,
-                "version": version,
-                "status": mv.status,
-                "model_type": format!("{:?}", mv.model_type),
-                "workers": mv.workers.len(),
+                "name": m.name,
+                "version": m.version,
+                "status": m.status,
+                "model_type": format!("{:?}", m.model_type),
+                "workers": m.workers,
             })
         })
         .collect();
@@ -135,37 +114,27 @@ pub async fn list_versions_handler(
     Path(model_name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
-    let versions = state.registry.list_versions(&model_name);
-    if versions.is_empty() {
-        return Err(AppError::ModelNotFound(model_name).into());
-    }
-    let active = state.registry.get_active_version(&model_name);
-    let versions_json: Vec<Value> = versions
+    let list = state.admin().version_summaries(&model_name)?;
+    let versions_json: Vec<Value> = list
+        .versions
         .iter()
-        .map(|mv| {
-            let ready_workers = mv
-                .workers
-                .iter()
-                .filter(|w| w.status == crate::registry::types::WorkerStatus::Ready)
-                .count();
+        .map(|v| {
             json!({
-                "version": mv.version,
-                "status": mv.status,
-                "active": active.as_deref() == Some(mv.version.as_str()),
-                "weight": mv.weight,
+                "version": v.version,
+                "status": v.status,
+                "active": v.active,
+                "weight": v.weight,
                 "workers": {
-                    "ready": ready_workers,
-                    "total": mv.workers.len(),
+                    "ready": v.ready_workers,
+                    "total": v.total_workers,
                 },
-                "loaded_at": mv.loaded_at
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()),
+                "loaded_at": v.loaded_at,
             })
         })
         .collect();
     Ok(Json(json!({
-        "name": model_name,
-        "active_version": active,
+        "name": list.name,
+        "active_version": list.active_version,
         "versions": versions_json,
     })))
 }
@@ -173,13 +142,12 @@ pub async fn list_versions_handler(
 // ===== Model Ready =====
 
 fn model_ready_json(state: &AppState, model_name: &str, version: &str) -> Json<Value> {
-    let ready = state.registry.is_ready(model_name, Some(version));
-    let active_version = state.registry.get_active_version(model_name);
+    let ready = state.admin().model_ready(model_name, Some(version));
     Json(json!({
         "name": model_name,
         "version": version,
-        "ready": ready,
-        "active_version": active_version,
+        "ready": ready.ready,
+        "active_version": ready.active_version,
     }))
 }
 
@@ -191,15 +159,12 @@ pub async fn model_ready_handler(
     Path(model_name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
-    let active_version = state.registry.get_active_version(&model_name);
-    let ready = active_version
-        .as_deref()
-        .is_some_and(|v| state.registry.is_ready(&model_name, Some(v)));
+    let ready = state.admin().model_ready(&model_name, None);
     Ok(Json(json!({
         "name": model_name,
-        "version": active_version.clone(),
-        "ready": ready,
-        "active_version": active_version,
+        "version": ready.version,
+        "ready": ready.ready,
+        "active_version": ready.active_version,
     })))
 }
 
@@ -220,79 +185,35 @@ fn model_health_json(
     model_name: &str,
     resolved_version: &str,
 ) -> Result<Json<Value>, AppError> {
-    let mv = state
-        .registry
-        .get(model_name, Some(resolved_version))
-        .ok_or_else(|| {
-            AppError::ModelNotFound(format!("{} version {}", model_name, resolved_version))
-        })?;
+    let health = state
+        .admin()
+        .version_worker_health(model_name, resolved_version)?;
 
-    let total_workers = mv.workers.len();
-
-    // A Stopped registry entry means the crash monitor observed the worker
-    // PROCESS exit (mark_dead + mark_worker_stopped); routing skips such a
-    // slot, so it is never healthy — ejection, which lags behind it and can
-    // be disabled outright, is not the only liveness signal.
-    let stopped = |i: usize| {
-        mv.workers
-            .get(i)
-            .is_some_and(|w| w.status == crate::registry::types::WorkerStatus::Stopped)
-    };
-
-    if let Some(outlier) = state
-        .inference_queue
-        .get_outlier_state(model_name, resolved_version)
-    {
-        let mut workers_json = Vec::with_capacity(total_workers);
-        let mut healthy_count = 0usize;
-        for i in 0..total_workers {
-            let ejected = outlier.is_ejected(i);
-            // Dead (crashed, never auto-revived) and Stopped are unusable
-            // just like an ejected slot: a version with some workers gone is
-            // Impaired (still serving), with all gone it is Degraded.
-            let healthy = !ejected && !outlier.is_dead(i) && !stopped(i);
-            if healthy {
-                healthy_count += 1;
-            }
-            workers_json.push(json!({
-                "worker_id": i,
-                "healthy": healthy,
-                "ejected": ejected,
-            }));
+    // A slot is healthy only when it is neither ejected, dead (the crash
+    // monitor observed the worker PROCESS exit — mark_dead + Stopped —
+    // which lags nothing and cannot be disabled), nor Stopped. With no
+    // outlier state (no active queue) ejection/death carry no evidence and
+    // the facts stay false, so this one predicate covers both branches.
+    let mut workers_json = Vec::with_capacity(health.workers.len());
+    let mut healthy_count = 0usize;
+    for (i, fact) in health.workers.iter().enumerate() {
+        let healthy = !fact.ejected && !fact.dead && !fact.stopped;
+        if healthy {
+            healthy_count += 1;
         }
-        Ok(Json(json!({
-            "name": model_name,
-            "version": resolved_version,
-            "healthy_workers": healthy_count,
-            "total_workers": total_workers,
-            "workers": workers_json,
-        })))
-    } else {
-        // No outlier state means no active queue: routing gives no evidence
-        // about this version's slots, so only the registry's own view can
-        // speak — a Stopped worker is known dead, and a slot with no
-        // registry entry to vouch for it is not claimed healthy either.
-        let mut workers_json = Vec::with_capacity(total_workers);
-        let mut healthy_count = 0usize;
-        for i in 0..total_workers {
-            let healthy = mv.workers.get(i).is_some() && !stopped(i);
-            if healthy {
-                healthy_count += 1;
-            }
-            workers_json.push(json!({
-                "worker_id": i,
-                "healthy": healthy,
-                "ejected": false,
-            }));
-        }
-        Ok(Json(json!({
-            "name": model_name,
-            "version": resolved_version,
-            "healthy_workers": healthy_count,
-            "total_workers": total_workers,
-            "workers": workers_json,
-        })))
+        workers_json.push(json!({
+            "worker_id": i,
+            "healthy": healthy,
+            "ejected": fact.ejected,
+        }));
     }
+    Ok(Json(json!({
+        "name": model_name,
+        "version": resolved_version,
+        "healthy_workers": healthy_count,
+        "total_workers": health.workers.len(),
+        "workers": workers_json,
+    })))
 }
 
 /// Bare model health = the version the router would serve (§4.3/§4.5).
@@ -319,96 +240,26 @@ pub async fn model_health_version_handler(
 // ===== Repository Index =====
 
 pub async fn repository_index_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let models = scan_repository(&state.repo_path).await;
+    let models: Vec<Value> = state
+        .admin()
+        .repository_index()
+        .await
+        .into_iter()
+        .map(|e| {
+            let mut row = json!({
+                "name": e.name,
+                "version": e.version,
+                "path": e.path,
+                "has_config": e.has_config,
+                "type": e.kind.as_str(),
+            });
+            if let Some(source) = e.artifact_source {
+                row["artifact_source"] = json!(source);
+            }
+            row
+        })
+        .collect();
     Json(json!({"models": models}))
-}
-
-async fn scan_repository(repo_path: &std::path::Path) -> Vec<Value> {
-    let mut models = Vec::new();
-    let mut entries = match tokio::fs::read_dir(repo_path).await {
-        Ok(e) => e,
-        Err(_) => return models,
-    };
-
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let model_dir = entry.path();
-        if !model_dir.is_dir() {
-            continue;
-        }
-        let model_name = model_dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        // Legal model names cannot start with a dot (IDENTIFIER_RE in
-        // validation.rs), so dot directories (.artifacts, .git, staging
-        // dirs) can never be models — skip them.
-        if model_name.starts_with('.') {
-            continue;
-        }
-
-        let mut versions = Vec::new();
-        if let Ok(mut version_entries) = tokio::fs::read_dir(&model_dir).await {
-            while let Ok(Some(ventry)) = version_entries.next_entry().await {
-                let version_dir = ventry.path();
-                if !version_dir.is_dir() {
-                    continue;
-                }
-                let version = version_dir
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                // Same rule as model dirs: dot-prefixed names are staging or
-                // backup leftovers, never model versions.
-                if version.starts_with('.') {
-                    continue;
-                }
-                let model_py = version_dir.join("model.py");
-                let config_yaml = version_dir.join("config.yaml");
-
-                let mut is_ensemble = false;
-                if config_yaml.exists() {
-                    if let Ok(content) = tokio::fs::read_to_string(&config_yaml).await {
-                        is_ensemble = crate::config::config_content_is_ensemble(&content);
-                    }
-                }
-
-                if model_py.exists() || is_ensemble {
-                    versions.push(json!({
-                        "name": model_name.clone(),
-                        "version": version,
-                        "path": version_dir.to_string_lossy().to_string(),
-                        "has_config": config_yaml.exists(),
-                        "type": if is_ensemble { "ensemble" } else { "litapi" },
-                    }));
-                }
-            }
-        }
-
-        models.extend(versions);
-    }
-
-    // Scan .lma artifacts
-    if let Ok(mut entries) = tokio::fs::read_dir(repo_path).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if path.extension().map(|e| e == "lma").unwrap_or(false) {
-                // K2: the version lives inside the package manifest, not
-                // the filename — report null instead of a fake "1".
-                models.push(json!({
-                    "name": path.file_stem().unwrap_or_default().to_string_lossy().to_string(),
-                    "version": Value::Null,
-                    "path": path.to_string_lossy().to_string(),
-                    "has_config": false,
-                    "type": "artifact",
-                    "artifact_source": path.to_string_lossy().to_string(),
-                }));
-            }
-        }
-    }
-
-    models
 }
 
 // ===== Load Model =====
@@ -424,8 +275,8 @@ pub async fn bare_load_model_handler(
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     state
-        .registry
-        .get_active_version(&model_name)
+        .admin()
+        .active_version(&model_name)
         .ok_or_else(|| AppError::ModelNotFound(format!("{} has no active version", model_name)))?;
     Ok(Json(json!({"name": model_name, "load": true})))
 }
@@ -440,54 +291,16 @@ pub async fn load_model_handler(
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
 
-    // Load model config. A parse/validation failure must be visible: the
-    // reconcile and ensemble paths fail closed the same way, and
-    // unwrap_or_default() would silently drop `policies` (auth keys,
-    // rate limits) while the model loads and serves with no gate.
-    let config_path = state
-        .repo_path
-        .join(&model_name)
-        .join(&version)
-        .join("config.yaml");
-    let mut config = match crate::config::load_model_config(&config_path) {
-        Ok(c) => c,
-        Err(e) => {
-            return Err(AppError::Config(format!(
-                "invalid config.yaml for {model_name}/{version}: {e}"
-            )))?;
-        }
-    };
-    // Apply CLI model-default overrides, same as initial load (server.rs) and
-    // hot reload — otherwise --max-queue-size etc. silently don't apply here.
-    state.config.apply_model_defaults(&mut config);
-
-    info!(model = %model_name, version = %version, "load model requested");
     state
-        .worker_manager
-        .load_model(&model_name, &version, &config)
+        .admin()
+        .load_model(
+            &state.access_control,
+            Some(&cx),
+            Protocol::Http,
+            &model_name,
+            &version,
+        )
         .await?;
-
-    // Update hot reload flag so watcher picks up events for this model
-    if config.hot_reload {
-        state.has_hot_reload.store(true, Ordering::Relaxed);
-    }
-
-    // Auto-activate if no active version
-    let active = state.registry.get_active_version(&model_name);
-    let auto_activated = active.is_none();
-    if auto_activated {
-        state.registry.activate_version(&model_name, &version)?;
-    }
-
-    crate::audit::control_plane(
-        Some(&cx),
-        &state.access_control,
-        Protocol::Http,
-        "load",
-        &model_name,
-        Some(&version),
-        &format!("loaded; auto_activated={auto_activated}"),
-    );
 
     Ok(Json(json!({
         "success": true,
@@ -496,47 +309,6 @@ pub async fn load_model_handler(
 }
 
 // ===== Unload Model =====
-
-async fn unload_model_impl(
-    state: &AppState,
-    cx: &RequestContext,
-    model_name: &str,
-    version: &str,
-) -> Result<(), AppError> {
-    info!(model = %model_name, version = %version, "unload model requested");
-    let success = state
-        .worker_manager
-        .unload_model(model_name, Some(version))
-        .await?;
-    if !success {
-        Err(AppError::ModelNotFound(format!(
-            "{} version {} not loaded",
-            model_name, version
-        )))?;
-    }
-
-    // Re-check if any loaded models still have hot_reload enabled
-    let any_hot_reload = state
-        .registry
-        .list_loaded()
-        .iter()
-        .any(|(_, _, mv)| mv.config.hot_reload);
-    state
-        .has_hot_reload
-        .store(any_hot_reload, Ordering::Relaxed);
-
-    crate::audit::control_plane(
-        Some(cx),
-        &state.access_control,
-        Protocol::Http,
-        "unload",
-        model_name,
-        Some(version),
-        "unloaded",
-    );
-
-    Ok(())
-}
 
 /// Bare unload targets the **active** version (§4.4): admin ops never follow
 /// the weighted routing pick. 响应 KServe 形状 {"name","unload":true}(J2,
@@ -548,10 +320,19 @@ pub async fn unload_model_handler(
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let active = state
-        .registry
-        .get_active_version(&model_name)
+        .admin()
+        .active_version(&model_name)
         .ok_or_else(|| AppError::ModelNotFound(format!("{} has no active version", model_name)))?;
-    unload_model_impl(&state, &cx, &model_name, &active).await?;
+    state
+        .admin()
+        .unload_model(
+            &state.access_control,
+            Some(&cx),
+            Protocol::Http,
+            &model_name,
+            &active,
+        )
+        .await?;
     Ok(Json(json!({"name": model_name, "unload": true})))
 }
 
@@ -563,7 +344,16 @@ pub async fn unload_version_handler(
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
-    unload_model_impl(&state, &cx, &model_name, &version).await?;
+    state
+        .admin()
+        .unload_model(
+            &state.access_control,
+            Some(&cx),
+            Protocol::Http,
+            &model_name,
+            &version,
+        )
+        .await?;
     Ok(Json(json!({
         "success": true,
         "message": format!("Model {} version {} unloaded", model_name, version),
@@ -580,10 +370,23 @@ pub async fn reload_model_handler(
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     let active = state
-        .registry
-        .get_active_version(&model_name)
+        .admin()
+        .active_version(&model_name)
         .ok_or_else(|| AppError::ModelNotFound(format!("{} has no active version", model_name)))?;
-    Ok(reload_model_impl(&state, &cx, &model_name, &active).await?)
+    state
+        .admin()
+        .reload_model(
+            &state.access_control,
+            Some(&cx),
+            Protocol::Http,
+            &model_name,
+            &active,
+        )
+        .await?;
+    Ok(Json(json!({
+        "success": true,
+        "message": format!("Model {} version {} reloaded", model_name, active),
+    })))
 }
 
 /// Versioned reload targets the explicit version (§4.4).
@@ -594,35 +397,16 @@ pub async fn reload_version_handler(
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
-    Ok(reload_model_impl(&state, &cx, &model_name, &version).await?)
-}
-
-async fn reload_model_impl(
-    state: &AppState,
-    cx: &RequestContext,
-    model_name: &str,
-    version: &str,
-) -> Result<Json<Value>, AppError> {
-    info!(model = %model_name, version = %version, "reload model requested");
-    let success = state
-        .worker_manager
-        .reload_model(model_name, Some(version))
+    state
+        .admin()
+        .reload_model(
+            &state.access_control,
+            Some(&cx),
+            Protocol::Http,
+            &model_name,
+            &version,
+        )
         .await?;
-    if !success {
-        Err(AppError::ModelNotFound(format!(
-            "{} version {} not loaded",
-            model_name, version
-        )))?;
-    }
-    crate::audit::control_plane(
-        Some(cx),
-        &state.access_control,
-        Protocol::Http,
-        "reload",
-        model_name,
-        Some(version),
-        "reloaded",
-    );
     Ok(Json(json!({
         "success": true,
         "message": format!("Model {} version {} reloaded", model_name, version),
@@ -759,29 +543,13 @@ pub async fn set_routing_handler(
     for v in body.weights.keys() {
         crate::validation::validate_version(v)?;
     }
-    info!(model = %model_name, weights = ?body.weights, "set routing weights requested");
-    // D27 前后值：变更前的权重分布（list_versions 只含已加载版本；未列出的
-    // 版本权重为 0）。
-    let before: HashMap<String, u32> = state
-        .registry
-        .list_versions(&model_name)
-        .into_iter()
-        .map(|mv| (mv.version.clone(), mv.weight))
-        .collect();
-    state.registry.set_weights(&model_name, &body.weights)?;
-    // The gauge mirrors every loaded version; unlisted ones were zeroed.
-    for mv in state.registry.list_versions(&model_name) {
-        prometheus::set_version_weight(&model_name, &mv.version, mv.weight as f64);
-    }
-    crate::audit::control_plane(
-        Some(&cx),
+    state.admin().set_routing(
         &state.access_control,
+        Some(&cx),
         Protocol::Http,
-        "set_routing",
         &model_name,
-        None,
-        &format!("weights {before:?} -> {:?}", body.weights),
-    );
+        &body.weights,
+    )?;
     Ok(Json(json!({
         "success": true,
         "weights": body.weights,
@@ -796,58 +564,16 @@ pub async fn activate_version_handler(
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
 
-    info!(model = %model_name, version = %version, "activate version requested");
-    let previous = state.registry.get_active_version(&model_name);
-    let success = state.registry.activate_version(&model_name, &version)?;
-    if !success {
-        // D27 失败也审计（与 gRPC Admin activate 对齐）。
-        crate::audit::control_plane(
-            Some(&cx),
+    state
+        .admin()
+        .activate_version(
             &state.access_control,
+            Some(&cx),
             Protocol::Http,
-            "activate",
             &model_name,
-            Some(&version),
-            &format!("failed: not ready; previous_active={previous:?}"),
-        );
-        Err(AppError::ModelNotReady(format!(
-            "Model {} version {} is not ready",
-            model_name, version
-        )))?;
-    }
-    // Explicit activate is a hard cutover (§4.3): the target version gets all
-    // weighted traffic. Registry-level activate stays pointer-only so
-    // internal re-activations (auto-recycle reload) never clobber a canary.
-    state
-        .registry
-        .set_weights(&model_name, &HashMap::from([(version.clone(), 100u32)]))?;
-    for mv in state.registry.list_versions(&model_name) {
-        prometheus::set_version_weight(&model_name, &mv.version, mv.weight as f64);
-    }
-    // A switch is counted only when a different version was active before —
-    // first activation and re-activation of the same version are not switches.
-    if let Some(from) = previous.as_ref() {
-        if from != &version {
-            prometheus::record_version_switch(&model_name, from, &version);
-        }
-    }
-    state
-        .callback_runner
-        .on_model_activate(&crate::callback::ModelLifecycleContext {
-            model_name: model_name.clone(),
-            version: version.clone(),
-            device: None,
-        })
-        .await;
-    crate::audit::control_plane(
-        Some(&cx),
-        &state.access_control,
-        Protocol::Http,
-        "activate",
-        &model_name,
-        Some(&version),
-        &format!("previous_active={previous:?} -> {version}"),
-    );
+            &version,
+        )
+        .await?;
     Ok(Json(json!({
         "success": true,
         "message": format!("Model {} version {} is now active", model_name, version),
@@ -862,7 +588,8 @@ pub async fn activate_version_handler(
 /// composition `AppState`.
 #[cfg(test)]
 pub(crate) use crate::application::admin::{
-    configured_versions, dir_size_bytes, remove_model_artifacts, versions_to_delete_keep,
+    configured_versions, dir_size_bytes, remove_model_artifacts, scan_repository,
+    versions_to_delete_keep,
 };
 
 #[cfg(test)]
@@ -919,11 +646,12 @@ mod scan_repository_ensemble_tests {
         let result = scan_repository(&repo).await;
         let entry = result
             .iter()
-            .find(|e| e["type"] == "artifact")
+            .find(|e| e.kind == crate::application::admin::RepositoryEntryKind::Artifact)
             .expect("artifact entry must be listed");
         assert!(
-            entry["version"].is_null(),
-            "artifact entries must report version null: {entry}"
+            entry.version.is_none(),
+            "artifact entries must report version null: {}",
+            entry.path
         );
 
         let _ = tokio::fs::remove_dir_all(&repo).await;
@@ -967,10 +695,10 @@ mod scan_repository_ensemble_tests {
             "dot directories must be skipped, got {:?}",
             result
                 .iter()
-                .map(|e| format!("{}:{}", e["name"], e["version"]))
+                .map(|e| format!("{}:{:?}", e.name, e.version))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(result[0]["name"], "real_model");
+        assert_eq!(result[0].name, "real_model");
 
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
