@@ -322,10 +322,53 @@ pub enum RouteMethod {
     Options,
 }
 
+/// Transport-handler key named by a [`RouteSpec`].
+///
+/// The key identifies WHICH transport handler serves the route; the handler
+/// functions themselves live in the transport adapters (`transport-http`'s
+/// handler table resolves the key), so codecs stay free of axum/tonic types.
+/// The enum is closed: a codec declaring a key the adapter does not know is a
+/// startup error, not a silently unmounted route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteHandler {
+    // KServe V2 dataplane (unary).
+    Infer,
+    InferVersion,
+    Generate,
+    GenerateVersion,
+    GenerateStream,
+    GenerateStreamVersion,
+    // LiteServer-native streaming surfaces.
+    SseInfer,
+    SseInferVersion,
+    SseDecoupled,
+    SseDecoupledVersion,
+    WsStream,
+    WsStreamVersion,
+    WsDecoupled,
+    WsDecoupledVersion,
+    H2Bidi,
+    H2BidiVersion,
+    // OpenAI-compatible `/v1` surface.
+    OpenAiChatCompletions,
+    OpenAiCompletions,
+    OpenAiEmbeddings,
+    OpenAiModels,
+    OpenAiModelRetrieve,
+}
+
+/// One declared protocol route. The app-owned registry returns these and the
+/// transport adapters mount them.
+///
+/// `path` is a transport-neutral template: parameters use `{name}`
+/// placeholders (never axum's `:name` spelling — the adapter converts).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteSpec {
     pub path: String,
     pub methods: Vec<RouteMethod>,
+    /// Which transport handler serves this route.
+    pub handler: RouteHandler,
 }
 
 /// Stream framing supplied by a codec.
@@ -506,8 +549,9 @@ mod tests {
 
         fn routes(&self) -> Vec<RouteSpec> {
             vec![RouteSpec {
-                path: "/v2/models/:model/infer".to_string(),
+                path: "/v2/models/{model}/infer".to_string(),
                 methods: vec![RouteMethod::Post],
+                handler: RouteHandler::Infer,
             }]
         }
 
@@ -647,7 +691,8 @@ mod tests {
             .decode(Bytes::from_static(b"{}"), meta(ClientProtocol::Native))
             .unwrap();
         assert_eq!(envelope.schema_version, IR_SCHEMA_VERSION);
-        assert_eq!(codec.routes()[0].path, "/v2/models/:model/infer");
+        assert_eq!(codec.routes()[0].path, "/v2/models/{model}/infer");
+        assert_eq!(codec.routes()[0].handler, RouteHandler::Infer);
 
         let error = codec.encode_error(canonical("bad body"));
         assert_eq!(error.status, 400);

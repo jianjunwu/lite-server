@@ -58,9 +58,38 @@ impl ProtocolCodec for OpenAiCodec {
     }
 
     fn routes(&self) -> Vec<RouteSpec> {
-        // The `/v1` routes are mounted by the transport handler until the
-        // app-owned route mount can express per-endpoint request validation.
-        Vec::new()
+        // The whole `/v1` surface. The transport handler table resolves each
+        // key to the axum handler (which owns the `openai_compact.auth` gate
+        // check at handler entry).
+        use client_protocol::{RouteHandler, RouteMethod};
+        let route = |path: &str, method: RouteMethod, handler: RouteHandler| RouteSpec {
+            path: path.to_string(),
+            methods: vec![method],
+            handler,
+        };
+        vec![
+            route(
+                "/v1/chat/completions",
+                RouteMethod::Post,
+                RouteHandler::OpenAiChatCompletions,
+            ),
+            route(
+                "/v1/completions",
+                RouteMethod::Post,
+                RouteHandler::OpenAiCompletions,
+            ),
+            route(
+                "/v1/embeddings",
+                RouteMethod::Post,
+                RouteHandler::OpenAiEmbeddings,
+            ),
+            route("/v1/models", RouteMethod::Get, RouteHandler::OpenAiModels),
+            route(
+                "/v1/models/{model}",
+                RouteMethod::Get,
+                RouteHandler::OpenAiModelRetrieve,
+            ),
+        ]
     }
 
     fn decode(&self, body: Bytes, meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError> {

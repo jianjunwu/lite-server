@@ -45,7 +45,36 @@ impl client_protocol::ProtocolCodec for KserveCodec {
     }
 
     fn routes(&self) -> Vec<RouteSpec> {
-        Vec::new()
+        // The KServe V2 dataplane paths. Native requests share these paths —
+        // the request-level protocol is resolved by detection, so the path
+        // vocabulary is declared once, here. Streaming endpoints are gated by
+        // the transport's feature table, not by the codec.
+        use client_protocol::{RouteHandler, RouteMethod};
+        let post = |path: &str, handler: RouteHandler| RouteSpec {
+            path: path.to_string(),
+            methods: vec![RouteMethod::Post],
+            handler,
+        };
+        vec![
+            post("/v2/models/{model_name}/infer", RouteHandler::Infer),
+            post(
+                "/v2/models/{model_name}/versions/{version}/infer",
+                RouteHandler::InferVersion,
+            ),
+            post("/v2/models/{model_name}/generate", RouteHandler::Generate),
+            post(
+                "/v2/models/{model_name}/versions/{version}/generate",
+                RouteHandler::GenerateVersion,
+            ),
+            post(
+                "/v2/models/{model_name}/generate_stream",
+                RouteHandler::GenerateStream,
+            ),
+            post(
+                "/v2/models/{model_name}/versions/{version}/generate_stream",
+                RouteHandler::GenerateStreamVersion,
+            ),
+        ]
     }
 
     fn decode(&self, body: Bytes, meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError> {

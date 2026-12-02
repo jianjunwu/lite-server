@@ -611,50 +611,171 @@ fn test_detect_resolve_precedence() {
     assert_eq!(detect::resolve(None, b"not-json"), ApiProtocol::Legacy);
 }
 
-// ===== P2.2 路由 seam(mount no-op,G17) =====
+// ===== P2.2 路由 seam(codec registry 挂载) =====
 
-/// mount 后既有路由零变化(阶段 2 ROUTE_MODULES 为空表);未匹配路径
-/// 仍走 router 级 fallback(404)。
-#[tokio::test]
-async fn test_protocol_mount_noop() {
+/// Stub handler table: every key the registry's codecs declare resolves to a
+/// trivial `ok` handler (state type `()`), so mount behavior is testable
+/// without an AppState.
+fn stub_table(registry: &client_protocol::CodecRegistry) -> super::RouteHandlerTable<()> {
+    let mut table = super::RouteHandlerTable::new();
+    for codec in registry.iter() {
+        for route in codec.routes() {
+            table.insert(
+                route.handler,
+                Some(|methods| super::method_router(methods, || async { "ok" })),
+            );
+        }
+    }
+    table
+}
+
+async fn probe(app: &axum::Router, method: &str, uri: &str) -> StatusCode {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
 
-    let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
-    let mounted = super::mount(app.clone(), &super::codec_registry());
-
-    let resp = mounted
-        .clone()
+    app.clone()
         .oneshot(
             Request::builder()
-                .uri("/health")
+                .method(method)
+                .uri(uri)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-    assert_eq!(body, "ok", "既有路由行为必须零变化");
+        .unwrap()
+        .status()
+}
 
-    let resp = mounted
-        .oneshot(Request::builder().uri("/nope").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "未匹配路径仍 404");
+/// mount 挂载 codec 声明的全部数据面路由(路径模板 `{param}` 转 axum
+/// `:param`),未声明路径仍 404。
+#[tokio::test]
+async fn test_protocol_mount_serves_codec_routes() {
+    let registry = super::codec_registry();
+    let table = stub_table(&registry);
+    let app = super::mount(axum::Router::new(), &registry, &table);
 
-    // 未挂载的对照:行为一致(no-op 语义)
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        probe(&app, "POST", "/v2/models/m/infer").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        probe(&app, "POST", "/v2/models/m/versions/1/generate_stream").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        probe(&app, "GET", "/v2/models/m/stream").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        probe(&app, "POST", "/v2/models/m/bidi").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        probe(&app, "POST", "/v1/chat/completions").await,
+        StatusCode::OK
+    );
+    assert_eq!(probe(&app, "GET", "/v1/models/m").await, StatusCode::OK);
+    // 方法不匹配 → 405(路径已注册);未声明路径 → 404。
+    assert_eq!(
+        probe(&app, "GET", "/v2/models/m/infer").await,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(probe(&app, "GET", "/nope").await, StatusCode::NOT_FOUND);
+}
+
+/// fail-closed:codec 声明的 handler key 不在表中 → 启动错误(panic),
+/// 绝不静默 404。
+#[test]
+#[should_panic(expected = "no such key")]
+fn test_protocol_mount_missing_handler_key_fails_closed() {
+    let registry = super::codec_registry();
+    let mut table = stub_table(&registry);
+    table.insert(super::RouteHandler::OpenAiModels, None);
+    table
+        .entries
+        .remove(&super::RouteHandler::OpenAiChatCompletions);
+    let _ = super::mount(axum::Router::new(), &registry, &table);
+}
+
+/// 特性门关闭的条目(Some→None)不挂载:路径 404,其余路由不受影响。
+#[tokio::test]
+async fn test_protocol_mount_feature_gated_entry_stays_unmounted() {
+    let registry = super::codec_registry();
+    let mut table = stub_table(&registry);
+    table.insert(super::RouteHandler::SseInfer, None);
+    let app = super::mount(axum::Router::new(), &registry, &table);
+
+    assert_eq!(
+        probe(&app, "POST", "/v2/models/m/events").await,
+        StatusCode::NOT_FOUND,
+        "gated-off route must not be mounted"
+    );
+    assert_eq!(
+        probe(&app, "POST", "/v2/models/m/infer").await,
+        StatusCode::OK
+    );
+}
+
+/// 路径模板校验:axum 风格的 `:` 参数是 IR 泄漏,fail-closed。
+#[test]
+#[should_panic(expected = "not axum")]
+fn test_protocol_mount_rejects_axum_style_template() {
+    struct BadCodec;
+    impl client_protocol::ProtocolCodec for BadCodec {
+        fn protocol(&self) -> client_protocol::ClientProtocol {
+            client_protocol::ClientProtocol::Native
+        }
+        fn detect(
+            &self,
+            _path: &str,
+            _headers: &client_protocol::ProtocolHeaders,
+            _body: &[u8],
+        ) -> Option<client_protocol::ClientProtocol> {
+            None
+        }
+        fn routes(&self) -> Vec<client_protocol::RouteSpec> {
+            vec![client_protocol::RouteSpec {
+                path: "/v2/models/:model/infer".to_string(),
+                methods: vec![client_protocol::RouteMethod::Post],
+                handler: super::RouteHandler::Infer,
+            }]
+        }
+        fn decode(
+            &self,
+            _body: bytes::Bytes,
+            _meta: client_protocol::EnvelopeMeta,
+        ) -> Result<client_protocol::InferEnvelope, super::CanonicalError> {
+            unreachable!("mount panics before any decode")
+        }
+        fn encode(
+            &self,
+            _output: client_protocol::InferOutput,
+        ) -> client_protocol::ProtocolResponse {
+            unreachable!("mount panics before any encode")
+        }
+        fn encode_error(
+            &self,
+            _error: super::CanonicalError,
+        ) -> client_protocol::ProtocolErrorResponse {
+            unreachable!("mount panics before any encode_error")
+        }
+        fn stream_frames(&self) -> &dyn client_protocol::StreamCodec {
+            unreachable!("mount panics before any stream_frames")
+        }
+        fn capabilities(&self) -> client_protocol::CapabilitySet {
+            client_protocol::CapabilitySet::default()
+        }
+    }
+
+    let mut registry = client_protocol::CodecRegistry::new();
+    registry.register(Box::new(BadCodec));
+    let mut table = super::RouteHandlerTable::<()>::new();
+    table.insert(
+        super::RouteHandler::Infer,
+        Some(|methods| super::method_router(methods, || async { "ok" })),
+    );
+    let _ = super::mount(axum::Router::new(), &registry, &table);
 }
 
 #[test]

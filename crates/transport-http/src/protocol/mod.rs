@@ -34,7 +34,9 @@ pub(crate) fn api_protocol_label(protocol: ApiProtocol) -> &'static str {
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::routing::MethodRouter;
 use client_protocol::{CodecRegistry, ProtocolBody, ProtocolCodec, ProtocolErrorResponse};
+pub(crate) use client_protocol::{RouteHandler, RouteMethod};
 use std::collections::HashMap;
 
 /// Build the app-owned client-protocol registry (composition lives in
@@ -42,25 +44,95 @@ use std::collections::HashMap;
 #[cfg(test)]
 pub(crate) use transport_common::codec_registry;
 
+/// Builds the axum `MethodRouter` serving one codec route from its declared
+/// method list.
+pub(crate) type RouteBuilder<S> = fn(&[RouteMethod]) -> MethodRouter<S>;
+
+/// Transport handler table: the adapter's half of the route-mount seam.
+///
+/// Codecs name *which* handler serves a route (`RouteHandler`); the table
+/// resolves the key to the axum handler registration. `Some(builder)` mounts
+/// the route, `None` keeps it unmounted under the active feature set (the
+/// handler exists but a `features.*` toggle disables the surface). A key
+/// absent from the table is a startup error — a codec declaring a route no
+/// transport handler can serve must fail closed, never silently 404.
+pub(crate) struct RouteHandlerTable<S> {
+    entries: HashMap<RouteHandler, Option<RouteBuilder<S>>>,
+}
+
+impl<S> RouteHandlerTable<S> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: RouteHandler, builder: Option<RouteBuilder<S>>) {
+        self.entries.insert(key, builder);
+    }
+}
+
+/// Build a `MethodRouter` from a codec route's method list and the transport
+/// handler that serves it.
+pub(crate) fn method_router<S, T, H>(methods: &[RouteMethod], handler: H) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    H: axum::handler::Handler<T, S>,
+    T: 'static,
+{
+    let mut router = MethodRouter::new();
+    for method in methods {
+        router = match method {
+            RouteMethod::Get => router.get(handler.clone()),
+            RouteMethod::Post => router.post(handler.clone()),
+            RouteMethod::Put => router.put(handler.clone()),
+            RouteMethod::Patch => router.patch(handler.clone()),
+            RouteMethod::Delete => router.delete(handler.clone()),
+            RouteMethod::Head => router.head(handler.clone()),
+            RouteMethod::Options => router.options(handler.clone()),
+        };
+    }
+    router
+}
+
+/// Convert a codec path template (`{param}` placeholders) to axum syntax
+/// (`:param`). Codecs stay transport-neutral, so axum's own `:` spelling is
+/// rejected here rather than silently accepted into the IR.
+fn axum_path(template: &str) -> String {
+    assert!(
+        !template.contains(':'),
+        "codec route templates use {{param}} placeholders, not axum `:` syntax: {template}"
+    );
+    template.replace('{', ":").replace('}', "")
+}
+
 /// Protocol route-mount seam (D11): `create_routes` calls this before the
-/// fallback. Built-in codecs declare no paths today; a protocol that adds
-/// routes must also add the transport handler that renders its frames.
+/// fallback. The app-owned codec registry is the single protocol registration
+/// point: each codec declares its data-plane `RouteSpec`s, and this adapter
+/// mounts them through the handler table. Management-plane routes (health,
+/// info, metrics, KServe server metadata, model admin) stay static in
+/// `create_routes` — they are not codec concerns.
 pub(crate) fn mount<S: Clone + Send + Sync + 'static>(
-    router: axum::Router<S>,
+    mut router: axum::Router<S>,
     registry: &CodecRegistry,
+    table: &RouteHandlerTable<S>,
 ) -> axum::Router<S> {
-    // Built-in codecs declare no routes: their paths are static routes in
-    // `create_routes` because each needs a transport handler with its own
-    // extractors. A protocol that adds routes must also add the transport
-    // handler that renders its neutral frames; the registry is the single
-    // place where the codec becomes visible to the router.
     for codec in registry.iter() {
         for route in codec.routes() {
-            tracing::debug!(
-                protocol = codec.protocol().as_str(),
-                path = %route.path,
-                "codec route declared; transport adapter owns its handler"
-            );
+            let builder = match table.entries.get(&route.handler) {
+                Some(Some(builder)) => *builder,
+                // Known handler, disabled by the active feature set.
+                Some(None) => continue,
+                None => panic!(
+                    "codec '{}' declares {} {:?} served by handler key {:?}, \
+                     but the transport handler table has no such key",
+                    codec.protocol().as_str(),
+                    route.path,
+                    route.methods,
+                    route.handler,
+                ),
+            };
+            router = router.route(&axum_path(&route.path), builder(&route.methods));
         }
     }
     router

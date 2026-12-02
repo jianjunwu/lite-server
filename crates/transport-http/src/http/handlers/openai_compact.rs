@@ -3,7 +3,9 @@
 //! Five endpoints: `/v1/chat/completions`, `/v1/completions`,
 //! `/v1/embeddings`, `/v1/models`, and `/v1/models/{model}`. Streaming uses
 //! `data: {json}` frames plus a terminal `data: [DONE]` over the shared SSE
-//! pipeline.
+//! pipeline. The routes are declared by codec-openai (`routes()`) and mounted
+//! by `protocol::mount` through the transport handler table in
+//! `http::routes`; this module owns only the handlers.
 //!
 //! A model that advertises the typed OpenAI surfaces is served by the
 //! first-class path: the body decodes into `ChatRequest`, `CompletionRequest`,
@@ -17,9 +19,8 @@
 //! routes, or admin. It is independent of per-model `policies.auth`; when both
 //! are configured they apply in addition to each other. The check lives in the
 //! handlers rather than in `route_layer`: axum 0.7.9 applies route layers only
-//! to paths registered on the router at call time, and `mount` runs mid
-//! assembly after the system routes exist, so a route layer would cover
-//! `/health` and `/v2` too.
+//! to paths registered on the router at call time, so a route layer around
+//! the codec-mounted routes would cover `/health` and `/v2` too.
 
 use super::inference::{run_infer, run_openai_infer};
 use super::{ApiBody, RequestBody};
@@ -34,25 +35,6 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
-
-/// Mount the five `/v1` routes. Handlers take state through the
-/// `State<Arc<AppState>>` extractor, so the router state type is inferred from
-/// the handler; the outer `.with_state` call erases it before `create_routes`
-/// returns.
-pub fn mount(router: axum::Router<Arc<AppState>>) -> axum::Router<Arc<AppState>> {
-    router
-        .route(
-            "/v1/chat/completions",
-            axum::routing::post(chat_completions_handler),
-        )
-        .route("/v1/completions", axum::routing::post(completions_handler))
-        .route("/v1/embeddings", axum::routing::post(embeddings_handler))
-        .route("/v1/models", axum::routing::get(v1_models_handler))
-        .route(
-            "/v1/models/:model",
-            axum::routing::get(v1_model_retrieve_handler),
-        )
-}
 
 /// The `/v1` gate (`openai_compact.auth`), called at every handler entry.
 ///
@@ -527,7 +509,21 @@ mod audit_tests {
     }
 
     fn v1_router(state: Arc<AppState>) -> axum::Router {
-        mount(axum::Router::new()).with_state(state)
+        // Mirrors the codec-openai route declarations mounted in production
+        // by `protocol::mount` (tests build the router directly).
+        axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(chat_completions_handler),
+            )
+            .route("/v1/completions", axum::routing::post(completions_handler))
+            .route("/v1/embeddings", axum::routing::post(embeddings_handler))
+            .route("/v1/models", axum::routing::get(v1_models_handler))
+            .route(
+                "/v1/models/:model",
+                axum::routing::get(v1_model_retrieve_handler),
+            )
+            .with_state(state)
     }
 
     /// F-33: a non-boolean `stream` field must be rejected 400 — previously

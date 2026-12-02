@@ -47,9 +47,69 @@ impl ProtocolCodec for NativeCodec {
     }
 
     fn routes(&self) -> Vec<RouteSpec> {
-        // The core's static routes remain owned by `create_routes` until the
-        // app-owned registry (P9) mounts codec routes.
-        Vec::new()
+        // LiteServer-native streaming surfaces (SSE events, WebSocket stream,
+        // decoupled variants, h2 bidi). The KServe V2 dataplane paths
+        // (infer/generate) are declared by the KServe codec; native requests
+        // reach them through detection. Feature gates (streaming/sse/ws/bidi/
+        // decoupled) are resolved by the transport's handler table.
+        use client_protocol::{RouteHandler, RouteMethod};
+        let route = |path: &str, method: RouteMethod, handler: RouteHandler| RouteSpec {
+            path: path.to_string(),
+            methods: vec![method],
+            handler,
+        };
+        vec![
+            route(
+                "/v2/models/{model_name}/events",
+                RouteMethod::Post,
+                RouteHandler::SseInfer,
+            ),
+            route(
+                "/v2/models/{model_name}/versions/{version}/events",
+                RouteMethod::Post,
+                RouteHandler::SseInferVersion,
+            ),
+            route(
+                "/v2/models/{model_name}/decoupled",
+                RouteMethod::Post,
+                RouteHandler::SseDecoupled,
+            ),
+            route(
+                "/v2/models/{model_name}/versions/{version}/decoupled",
+                RouteMethod::Post,
+                RouteHandler::SseDecoupledVersion,
+            ),
+            route(
+                "/v2/models/{model_name}/stream",
+                RouteMethod::Get,
+                RouteHandler::WsStream,
+            ),
+            route(
+                "/v2/models/{model_name}/versions/{version}/stream",
+                RouteMethod::Get,
+                RouteHandler::WsStreamVersion,
+            ),
+            route(
+                "/v2/models/{model_name}/decoupled-stream",
+                RouteMethod::Get,
+                RouteHandler::WsDecoupled,
+            ),
+            route(
+                "/v2/models/{model_name}/versions/{version}/decoupled-stream",
+                RouteMethod::Get,
+                RouteHandler::WsDecoupledVersion,
+            ),
+            route(
+                "/v2/models/{model_name}/bidi",
+                RouteMethod::Post,
+                RouteHandler::H2Bidi,
+            ),
+            route(
+                "/v2/models/{model_name}/versions/{version}/bidi",
+                RouteMethod::Post,
+                RouteHandler::H2BidiVersion,
+            ),
+        ]
     }
 
     fn decode(&self, body: Bytes, meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError> {

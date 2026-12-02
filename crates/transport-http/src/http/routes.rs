@@ -1,6 +1,26 @@
+//! HTTP route assembly.
+//!
+//! Route ownership is split in two:
+//!
+//! - The management plane is static in [`create_routes`]: health probes
+//!   (`/health`, `/livez`, `/readyz`, `/startupz`), `/info`, `/metrics`,
+//!   KServe server metadata (`/v2`, `/v2/health/*`), and the model admin
+//!   surface (load/unload/repository/config/files/routing). These are not
+//!   codec concerns.
+//! - The inference data plane is declared by the codecs in the app-owned
+//!   registry (`AppState::protocols`) and mounted by `protocol::mount`:
+//!   codec-kserve owns the KServe V2 dataplane paths (`infer`, `generate`,
+//!   `generate_stream`), codec-native owns the LiteServer streaming surfaces
+//!   (`events`, `stream`, `decoupled`, `decoupled-stream`, `bidi`), and
+//!   codec-openai owns `/v1/*`. Codecs stay transport-neutral; this module's
+//!   handler table ([`route_handler_table`]) resolves each `RouteHandler`
+//!   key to the axum handler and applies the `features.*` mount gates.
+
 use crate::access_control::access_log_target;
+use crate::config::FeaturesConfig;
 use crate::http::handlers::*;
 use crate::http::state::AppState;
+use crate::protocol::{method_router, RouteBuilder, RouteHandler, RouteHandlerTable};
 use axum::{
     extract::{Request, State},
     middleware::Next,
@@ -156,13 +176,12 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         // (fail-closed to loopback when access_control is unconfigured).
         .route("/v2/server/config", get(server_config_handler))
         // Admin: weighted/canary routing weights (§4.3)
-        .route("/v2/models/:model_name/routing", put(set_routing_handler))
-        // Inference (P-CORS: preflight handled by cors_middleware, no per-route .options())
-        .route("/v2/models/:model_name/infer", post(infer_handler))
-        .route("/v2/models/:model_name/versions/:version/infer", post(infer_version_handler))
-        // 批次 4:/generate unary 别名,无 gate(J3:unary 即 infer 别名)
-        .route("/v2/models/:model_name/generate", post(generate_handler))
-        .route("/v2/models/:model_name/versions/:version/generate", post(generate_version_handler));
+        .route("/v2/models/:model_name/routing", put(set_routing_handler));
+
+    // The inference data plane (infer/generate, SSE/WS/h2 streaming, /v1/*)
+    // is NOT static here: the codecs declare it and `protocol::mount` below
+    // mounts it through `route_handler_table` (P-CORS: preflight is handled
+    // by cors_middleware, no per-route .options()).
 
     // Feature-gated routes: mounted only when their toggle is on, so a disabled
     // feature 404s at the router. Handlers are untouched — tests that build
@@ -189,65 +208,6 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
             get(compare_versions_handler),
         );
     }
-    // `streaming` is the master switch for the two streaming transports; each
-    // transport also has its own toggle, so e.g. sse=false unmounts SSE while
-    // WS keeps flowing (as long as streaming + websocket_streaming are on).
-    if features.streaming && features.sse {
-        router = router
-            .route("/v2/models/:model_name/events", post(sse_infer_handler))
-            .route(
-                "/v2/models/:model_name/versions/:version/events",
-                post(sse_infer_version_handler),
-            )
-            // 批次 4:/generate_stream 随同一开关族(J3,与 /events 同批挂载)
-            .route(
-                "/v2/models/:model_name/generate_stream",
-                post(generate_stream_handler),
-            )
-            .route(
-                "/v2/models/:model_name/versions/:version/generate_stream",
-                post(generate_stream_version_handler),
-            );
-    }
-    if features.streaming && features.sse && features.decoupled {
-        router = router
-            .route(
-                "/v2/models/:model_name/decoupled",
-                post(sse_decoupled_handler),
-            )
-            .route(
-                "/v2/models/:model_name/versions/:version/decoupled",
-                post(sse_decoupled_version_handler),
-            );
-    }
-    if features.streaming && features.websocket_streaming {
-        router = router
-            .route("/v2/models/:model_name/stream", get(ws_stream_handler))
-            .route(
-                "/v2/models/:model_name/versions/:version/stream",
-                get(ws_stream_version_handler),
-            );
-    }
-    if features.streaming && features.websocket_streaming && features.decoupled {
-        router = router
-            .route(
-                "/v2/models/:model_name/decoupled-stream",
-                get(ws_decoupled_handler),
-            )
-            .route(
-                "/v2/models/:model_name/versions/:version/decoupled-stream",
-                get(ws_decoupled_version_handler),
-            );
-    }
-    // D3: h2 bidi endpoints — gated on streaming + http_bidi (default true).
-    if features.streaming && features.http_bidi {
-        router = router
-            .route("/v2/models/:model_name/bidi", post(h2_bidi_handler))
-            .route(
-                "/v2/models/:model_name/versions/:version/bidi",
-                post(h2_bidi_version_handler),
-            );
-    }
     // Custom @route dispatch (phase 2) is handled by the fallback handler
     // (see http::route_fallback): exact system leaves above are matched by
     // axum; any other `/v2/models/:m/<tail>` path falls through to it and is
@@ -255,24 +215,22 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
     // `/{*tail}` route is rejected by matchit because `:model_name` already
     // has deeper registered children.)
 
-    // D11 P2.2:协议路由模块经 mount 注册(阶段 2 空表,no-op;openai-compact
-    // 批次 5 在此挂载)。须在 with_state 之前 merge——Router 此时无状态,
-    // 挂载路由与既有系统路由共享 fallback。
-    router = crate::protocol::mount(router, &shared.protocols);
+    // D11 P2.2: the app-owned codec registry is the single protocol
+    // registration point — codecs declare the data-plane RouteSpecs and mount
+    // resolves each RouteHandler key in the transport handler table (missing
+    // key = startup error; a feature-gated entry stays unmounted). Must run
+    // before with_state — the router is still stateless here.
+    router = crate::protocol::mount(
+        router,
+        &shared.protocols,
+        &route_handler_table(&shared.config.features),
+    );
 
     // Standardized error bodies for unmatched routes (404) and
     // unmatched methods (405) — axum defaults are empty/plain-text.
     router = router
         .fallback(crate::http::route_fallback)
         .method_not_allowed_fallback(crate::http::method_not_allowed_fallback);
-
-    // 批次 5(openai-compact):/v1 路由注册(with_state 之前,与协议 seam
-    // mount 同点;handler 的 State 由外层 with_state 统一绑定)。专属鉴权门
-    // 在 handler 入口检查(check_openai_gate),不经 route_layer——route_layer
-    // 套住调用时已注册的全部显式路由(/health、/v2 系统路由此刻均已注册),
-    // 实测泄漏到 /v2 与 /health;fallback 不受影响(axum 0.7.9 源码
-    // routing/mod.rs:307)。
-    router = crate::http::handlers::openai_compact::mount(router);
 
     router
         .layer(axum::middleware::from_fn_with_state(
@@ -282,9 +240,353 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         .with_state(shared)
 }
 
+/// Transport handler table for the codec-declared data plane: each
+/// `RouteHandler` key a codec may name resolves to its axum handler. A `None`
+/// entry keeps the route unmounted under the active feature set (same gates
+/// the static table applied before the codec mount); the openai_compact.auth
+/// gate stays inside the `/v1` handlers, so it needs no table entry.
+fn route_handler_table(features: &FeaturesConfig) -> RouteHandlerTable<Arc<AppState>> {
+    /// `Some(builder)` when the feature gate is on, `None` (mounted: never)
+    /// when it is off — the codec still declares the route; the transport
+    /// decides whether the active config serves it.
+    fn gated(
+        on: bool,
+        builder: RouteBuilder<Arc<AppState>>,
+    ) -> Option<RouteBuilder<Arc<AppState>>> {
+        on.then_some(builder)
+    }
+
+    let mut table = RouteHandlerTable::new();
+    // KServe V2 dataplane (unary) — always mounted.
+    table.insert(
+        RouteHandler::Infer,
+        Some(|m| method_router(m, infer_handler)),
+    );
+    table.insert(
+        RouteHandler::InferVersion,
+        Some(|m| method_router(m, infer_version_handler)),
+    );
+    table.insert(
+        RouteHandler::Generate,
+        Some(|m| method_router(m, generate_handler)),
+    );
+    table.insert(
+        RouteHandler::GenerateVersion,
+        Some(|m| method_router(m, generate_version_handler)),
+    );
+    // `streaming` is the master switch for the streaming transports; each
+    // transport also has its own toggle, so e.g. sse=false unmounts SSE while
+    // WS keeps flowing (as long as streaming + websocket_streaming are on).
+    let sse = features.streaming && features.sse;
+    table.insert(
+        RouteHandler::GenerateStream,
+        gated(sse, |m| method_router(m, generate_stream_handler)),
+    );
+    table.insert(
+        RouteHandler::GenerateStreamVersion,
+        gated(sse, |m| method_router(m, generate_stream_version_handler)),
+    );
+    table.insert(
+        RouteHandler::SseInfer,
+        gated(sse, |m| method_router(m, sse_infer_handler)),
+    );
+    table.insert(
+        RouteHandler::SseInferVersion,
+        gated(sse, |m| method_router(m, sse_infer_version_handler)),
+    );
+    let sse_decoupled = sse && features.decoupled;
+    table.insert(
+        RouteHandler::SseDecoupled,
+        gated(sse_decoupled, |m| method_router(m, sse_decoupled_handler)),
+    );
+    table.insert(
+        RouteHandler::SseDecoupledVersion,
+        gated(sse_decoupled, |m| {
+            method_router(m, sse_decoupled_version_handler)
+        }),
+    );
+    let ws = features.streaming && features.websocket_streaming;
+    table.insert(
+        RouteHandler::WsStream,
+        gated(ws, |m| method_router(m, ws_stream_handler)),
+    );
+    table.insert(
+        RouteHandler::WsStreamVersion,
+        gated(ws, |m| method_router(m, ws_stream_version_handler)),
+    );
+    let ws_decoupled = ws && features.decoupled;
+    table.insert(
+        RouteHandler::WsDecoupled,
+        gated(ws_decoupled, |m| method_router(m, ws_decoupled_handler)),
+    );
+    table.insert(
+        RouteHandler::WsDecoupledVersion,
+        gated(ws_decoupled, |m| {
+            method_router(m, ws_decoupled_version_handler)
+        }),
+    );
+    // D3: h2 bidi endpoints — gated on streaming + http_bidi (default true).
+    let bidi = features.streaming && features.http_bidi;
+    table.insert(
+        RouteHandler::H2Bidi,
+        gated(bidi, |m| method_router(m, h2_bidi_handler)),
+    );
+    table.insert(
+        RouteHandler::H2BidiVersion,
+        gated(bidi, |m| method_router(m, h2_bidi_version_handler)),
+    );
+    // OpenAI-compatible `/v1` surface — always mounted.
+    table.insert(
+        RouteHandler::OpenAiChatCompletions,
+        Some(|m| method_router(m, openai_compact::chat_completions_handler)),
+    );
+    table.insert(
+        RouteHandler::OpenAiCompletions,
+        Some(|m| method_router(m, openai_compact::completions_handler)),
+    );
+    table.insert(
+        RouteHandler::OpenAiEmbeddings,
+        Some(|m| method_router(m, openai_compact::embeddings_handler)),
+    );
+    table.insert(
+        RouteHandler::OpenAiModels,
+        Some(|m| method_router(m, openai_compact::v1_models_handler)),
+    );
+    table.insert(
+        RouteHandler::OpenAiModelRetrieve,
+        Some(|m| method_router(m, openai_compact::v1_model_retrieve_handler)),
+    );
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use crate::access_control::access_log_target;
+
+    use super::create_routes;
+    use crate::app::AppState;
+    use crate::config::Config;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    /// Minimal AppState (empty registry / no workers), mirroring
+    /// `http::tests::test_state`.
+    fn test_state(config: Config) -> Arc<AppState> {
+        use crate::callback::CallbackRunner;
+        use crate::inference_queue::InferenceQueue;
+        use crate::rate_limit::RateLimiter;
+        use crate::registry::ModelRegistry;
+        use crate::worker::WorkerManager;
+        use std::path::PathBuf;
+        let registry = Arc::new(ModelRegistry::new());
+        let inference_queue = Arc::new(InferenceQueue::new());
+        let callback_runner = Arc::new(CallbackRunner::new());
+        let worker_manager = Arc::new(WorkerManager::new(
+            registry.clone(),
+            PathBuf::new(),
+            inference_queue.clone(),
+            "info".to_string(),
+            callback_runner.clone(),
+        ));
+        Arc::new(AppState::new(
+            registry,
+            worker_manager,
+            inference_queue,
+            config,
+            PathBuf::new(),
+            callback_runner,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(RateLimiter::new(1024)),
+        ))
+    }
+
+    /// The full route table served by `create_routes` under default features
+    /// (path with parameters filled, expected methods). The registry-mounted
+    /// data plane (codec routes) and the static management plane must add up
+    /// to exactly this set — the mount refactor is behavior-preserving only
+    /// if nothing here changes.
+    const EXPECTED_ROUTES: &[(&str, &[&str])] = &[
+        // Health probes + info/metrics (static).
+        ("/health", &["GET"]),
+        ("/livez", &["GET"]),
+        ("/readyz", &["GET"]),
+        ("/startupz", &["GET"]),
+        ("/info", &["GET"]),
+        ("/metrics", &["GET"]),
+        ("/metrics/alerts", &["GET"]),
+        ("/metrics/accelerator", &["GET"]),
+        // KServe server metadata + health aliases (static).
+        ("/v2", &["GET"]),
+        ("/v2/health/live", &["GET"]),
+        ("/v2/health/ready", &["GET"]),
+        // Model admin (static).
+        ("/v2/models", &["GET"]),
+        ("/v2/models/m", &["GET", "DELETE"]),
+        ("/v2/models/m/versions", &["GET", "DELETE"]),
+        ("/v2/models/m/versions/1", &["GET", "DELETE"]),
+        ("/v2/models/m/ready", &["GET"]),
+        ("/v2/models/m/versions/1/ready", &["GET"]),
+        ("/v2/models/m/health", &["GET"]),
+        ("/v2/models/m/versions/1/health", &["GET"]),
+        ("/v2/models/m/reload", &["POST"]),
+        ("/v2/models/m/versions/1/reload", &["POST"]),
+        ("/v2/models/m/versions/1/activate", &["POST"]),
+        ("/v2/models/m/versions/1/config", &["GET", "PATCH"]),
+        ("/v2/models/m/routing", &["PUT"]),
+        ("/v2/server/config", &["GET"]),
+        ("/v2/repository/index", &["POST"]),
+        ("/v2/repository/drift", &["GET"]),
+        ("/v2/repository/models/m/load", &["POST"]),
+        ("/v2/repository/models/m/versions/1/load", &["POST"]),
+        ("/v2/repository/models/m/unload", &["POST"]),
+        ("/v2/repository/models/m/versions/1/unload", &["POST"]),
+        ("/v2/repository/models/m/versions/1/upload", &["POST"]),
+        ("/v2/repository/models/m/versions/1/download", &["GET"]),
+        ("/v2/repository/models/m/versions/1/files", &["GET"]),
+        (
+            "/v2/repository/models/m/versions/1/upload-sessions",
+            &["POST"],
+        ),
+        (
+            "/v2/repository/models/m/versions/1/upload-sessions/s1",
+            &["GET", "DELETE"],
+        ),
+        (
+            "/v2/repository/models/m/versions/1/upload-sessions/s1/complete",
+            &["POST"],
+        ),
+        (
+            "/v2/repository/models/m/versions/1/upload-sessions/s1/files/0/chunks/0",
+            &["PUT"],
+        ),
+        ("/v2/repository/models/m/upload", &["POST"]),
+        ("/v2/repository/models/m/download", &["GET"]),
+        // KServe V2 dataplane (codec-kserve).
+        ("/v2/models/m/infer", &["POST"]),
+        ("/v2/models/m/versions/1/infer", &["POST"]),
+        ("/v2/models/m/generate", &["POST"]),
+        ("/v2/models/m/versions/1/generate", &["POST"]),
+        ("/v2/models/m/generate_stream", &["POST"]),
+        ("/v2/models/m/versions/1/generate_stream", &["POST"]),
+        // LiteServer-native streaming surfaces (codec-native).
+        ("/v2/models/m/events", &["POST"]),
+        ("/v2/models/m/versions/1/events", &["POST"]),
+        ("/v2/models/m/decoupled", &["POST"]),
+        ("/v2/models/m/versions/1/decoupled", &["POST"]),
+        ("/v2/models/m/stream", &["GET"]),
+        ("/v2/models/m/versions/1/stream", &["GET"]),
+        ("/v2/models/m/decoupled-stream", &["GET"]),
+        ("/v2/models/m/versions/1/decoupled-stream", &["GET"]),
+        ("/v2/models/m/bidi", &["POST"]),
+        ("/v2/models/m/versions/1/bidi", &["POST"]),
+        // OpenAI-compatible surface (codec-openai).
+        ("/v1/chat/completions", &["POST"]),
+        ("/v1/completions", &["POST"]),
+        ("/v1/embeddings", &["POST"]),
+        ("/v1/models", &["GET"]),
+        ("/v1/models/m", &["GET"]),
+    ];
+
+    async fn status(app: &axum::Router, method: &str, uri: &str) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Assert the served route table equals `EXPECTED_ROUTES`: every listed
+    /// path exists (OPTIONS → 405, not the 404 fallback), every listed method
+    /// is mounted (the method itself never yields 405), and no unlisted
+    /// method is mounted (OPTIONS covers that).
+    async fn assert_route_table(app: &axum::Router, expected: &[(&str, &[&str])]) {
+        for (path, methods) in expected {
+            assert_eq!(
+                status(app, "OPTIONS", path).await,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "path {path} must be registered"
+            );
+            for method in *methods {
+                assert_ne!(
+                    status(app, method, path).await,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{method} {path} must be mounted"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_route_table_contract_default_features() {
+        let app = create_routes(test_state(Config::default()));
+        assert_route_table(&app, EXPECTED_ROUTES).await;
+
+        // Negative probes: unmounted paths still hit the 404 fallback.
+        for (method, path) in [
+            ("GET", "/nope"),
+            ("GET", "/v1/nope"),
+            ("GET", "/v2/models/m/nope"),
+            // Default-off features stay unmounted.
+            ("GET", "/metrics/timeline"),
+            ("GET", "/v2/models/m/compare"),
+        ] {
+            assert_eq!(
+                status(&app, method, path).await,
+                StatusCode::NOT_FOUND,
+                "{method} {path} must 404"
+            );
+        }
+    }
+
+    /// Feature gates survive the codec mount: `streaming=false` unmounts the
+    /// streaming data plane while the unary dataplane and `/v1` stay up.
+    #[tokio::test]
+    async fn test_route_table_contract_streaming_gate() {
+        let mut config = Config::default();
+        config.features.streaming = false;
+        let app = create_routes(test_state(config));
+
+        for path in [
+            "/v2/models/m/events",
+            "/v2/models/m/decoupled",
+            "/v2/models/m/stream",
+            "/v2/models/m/decoupled-stream",
+            "/v2/models/m/bidi",
+            "/v2/models/m/generate_stream",
+            "/v2/models/m/versions/1/events",
+        ] {
+            assert_eq!(
+                status(&app, "OPTIONS", path).await,
+                StatusCode::NOT_FOUND,
+                "streaming=false must unmount {path}"
+            );
+        }
+        for (path, method) in [
+            ("/v2/models/m/infer", "POST"),
+            ("/v2/models/m/generate", "POST"),
+            ("/v1/chat/completions", "POST"),
+            ("/v1/models", "GET"),
+        ] {
+            assert_eq!(
+                status(&app, "OPTIONS", path).await,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{path} must stay mounted"
+            );
+            assert_ne!(
+                status(&app, method, path).await,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path} must stay mounted"
+            );
+        }
+    }
 
     #[test]
     fn test_access_log_target_inference_endpoints() {
