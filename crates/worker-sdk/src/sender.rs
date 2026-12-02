@@ -114,10 +114,21 @@ pub enum BidiCommand {
     Close,
 }
 
+/// One event from a bidi session to the runtime.
+///
+/// `Close` and `Error` are protocol signals, not payloads: the runtime emits
+/// the terminal Done/Error frame when it sees them.
+#[doc(hidden)]
+pub enum BidiEvent<O> {
+    Item(O),
+    Close,
+    Error(BackendError),
+}
+
 /// Sender handed to a [`BidiSession`].
 #[derive(Debug)]
 pub struct BidiSender<O> {
-    tx: mpsc::Sender<O>,
+    tx: mpsc::Sender<BidiEvent<O>>,
     cancellation: Cancellation,
 }
 
@@ -133,7 +144,7 @@ impl<O> Clone for BidiSender<O> {
 impl<O> BidiSender<O> {
     #[doc(hidden)]
     #[must_use]
-    pub fn new(tx: mpsc::Sender<O>, cancellation: Cancellation) -> Self {
+    pub fn new(tx: mpsc::Sender<BidiEvent<O>>, cancellation: Cancellation) -> Self {
         Self { tx, cancellation }
     }
 
@@ -142,17 +153,27 @@ impl<O> BidiSender<O> {
             return Err(BackendError::invalid_request("session cancelled"));
         }
         self.tx
-            .send(output)
+            .send(BidiEvent::Item(output))
             .await
             .map_err(|_| BackendError::invalid_request("session closed by runtime"))
     }
 
+    /// End the session: the runtime runs `on_close` once more and then emits
+    /// the terminal Done frame after the chunks already sent.
     pub async fn close(&self) -> Result<(), BackendError> {
-        Ok(())
+        if self.cancellation.is_cancelled() {
+            return Err(BackendError::invalid_request("session cancelled"));
+        }
+        self.tx
+            .send(BidiEvent::Close)
+            .await
+            .map_err(|_| BackendError::invalid_request("session closed by runtime"))
     }
 
+    /// Fail the session: the runtime emits an error frame and closes it.
     pub async fn error(&self, error: BackendError) -> Result<(), BackendError> {
-        Err(error)
+        let _ = self.tx.send(BidiEvent::Error(error)).await;
+        Ok(())
     }
 }
 
@@ -172,5 +193,43 @@ pub trait BidiSession<O: Send + 'static>: Send {
 
     async fn on_close(&mut self, _out: &BidiSender<O>) -> Result<(), BackendError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bidi_send_wraps_items_and_close_sends_the_close_signal() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sender = BidiSender::new(tx, Cancellation::default());
+        sender.send(7u8).await.unwrap();
+        sender.close().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(BidiEvent::Item(7))));
+        assert!(matches!(rx.recv().await, Some(BidiEvent::Close)));
+    }
+
+    #[tokio::test]
+    async fn bidi_error_sends_the_error_signal_and_returns_ok() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sender = BidiSender::<u8>::new(tx, Cancellation::default());
+        sender
+            .error(BackendError::invalid_request("boom"))
+            .await
+            .expect("error() reports delivery, not the session failure");
+        match rx.recv().await {
+            Some(BidiEvent::Error(error)) => assert_eq!(error.message(), "boom"),
+            _ => panic!("expected an error event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bidi_close_after_cancellation_fails_without_sending() {
+        let (tx, mut rx) = mpsc::channel::<BidiEvent<u8>>(4);
+        let sender = BidiSender::new(tx, Cancellation::default());
+        sender.cancellation.cancel();
+        assert!(sender.close().await.is_err());
+        assert!(rx.try_recv().is_err(), "a cancelled close must not send");
     }
 }

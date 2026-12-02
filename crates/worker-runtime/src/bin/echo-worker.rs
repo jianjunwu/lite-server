@@ -404,6 +404,16 @@ impl BidiSession<Value> for EchoBidi {
         let value: Value = serde_json::from_slice(&chunk.data)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&chunk.data).into_owned()));
         let text = value.get("text").cloned().unwrap_or(value);
+        // Magic payloads let the protocol contract tests drive the
+        // model-initiated close/error paths.
+        if text == json!("__close__") {
+            return out.close().await;
+        }
+        if text == json!("__error__") {
+            return out
+                .error(BackendError::invalid_request("bidi failed by model"))
+                .await;
+        }
         out.send(json!({ "chunk": text })).await
     }
 

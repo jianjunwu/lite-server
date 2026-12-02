@@ -368,6 +368,127 @@ fn fake_core_drives_bidi_frames() {
     let _ = std::fs::remove_file(socket_path);
 }
 
+/// Send a bidi open for `stream_id` plus one `{"text": text}` chunk.
+fn open_bidi_and_chunk(socket: &zmq::Socket, stream_id: &str, text: &str) {
+    send(
+        socket,
+        pb::Request {
+            uid: format!("{stream_id}-open"),
+            meta: None,
+            payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
+                stream_id: stream_id.to_string(),
+                action: Some(pb::stream_request::Action::Open(pb::StreamOpen {
+                    data: Bytes::from(serde_json::to_vec(&json!({"hello": "world"})).unwrap()),
+                    meta: Some(pb::RequestMeta::default()),
+                    bidi: Some(true),
+                    ..Default::default()
+                })),
+            })),
+        },
+    );
+    send(
+        socket,
+        pb::Request {
+            uid: format!("{stream_id}-chunk"),
+            meta: None,
+            payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
+                stream_id: stream_id.to_string(),
+                action: Some(pb::stream_request::Action::Chunk(pb::StreamChunk {
+                    data: Bytes::from(serde_json::to_vec(&json!({"text": text})).unwrap()),
+                })),
+            })),
+        },
+    );
+}
+
+#[test]
+fn fake_core_sees_model_initiated_bidi_close() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let _worker = spawn_worker(&endpoint, &socket);
+
+    // The model calls `BidiSender::close()` instead of the client sending a
+    // close frame: the session must still end with the on_close balance and
+    // a terminal Done.
+    open_bidi_and_chunk(&socket, "b-close", "__close__");
+
+    let mut closed_chunks = 0;
+    let mut saw_done = false;
+    while !saw_done {
+        let response = recv(&socket);
+        let Some(pb::response::Payload::Stream(stream)) = response.payload else {
+            panic!("expected a stream frame");
+        };
+        match stream.payload {
+            Some(pb::stream_response::Payload::Chunk(chunk)) => {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&chunk.data).expect("bidi chunk JSON");
+                if value.get("closed").is_some() {
+                    closed_chunks += 1;
+                }
+            }
+            Some(pb::stream_response::Payload::Done(_)) => saw_done = true,
+            other => panic!("unexpected bidi payload: {other:?}"),
+        }
+    }
+    assert_eq!(
+        closed_chunks, 1,
+        "on_close must run exactly once after a model-initiated close"
+    );
+
+    let _ = std::fs::remove_file(socket_path);
+}
+
+#[test]
+fn fake_core_sees_model_initiated_bidi_error() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let _worker = spawn_worker(&endpoint, &socket);
+
+    // The model calls `BidiSender::error()`: the session must end with an
+    // error frame, no Done, and no on_close final chunk (same shape as a
+    // failing on_chunk).
+    open_bidi_and_chunk(&socket, "b-error", "__error__");
+
+    let mut saw_error = false;
+    while !saw_error {
+        let response = recv(&socket);
+        let Some(pb::response::Payload::Stream(stream)) = response.payload else {
+            panic!("expected a stream frame");
+        };
+        match stream.payload {
+            Some(pb::stream_response::Payload::Chunk(chunk)) => {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&chunk.data).expect("bidi chunk JSON");
+                assert!(
+                    value.get("closed").is_none(),
+                    "on_close must not run after a model-initiated error"
+                );
+            }
+            Some(pb::stream_response::Payload::Error(error)) => {
+                assert!(
+                    error.message.contains("bidi failed by model"),
+                    "error frame carries the model message: {}",
+                    error.message
+                );
+                saw_error = true;
+            }
+            Some(pb::stream_response::Payload::Done(_)) => {
+                panic!("a model-initiated error must not emit Done")
+            }
+            other => panic!("unexpected bidi payload: {other:?}"),
+        }
+    }
+
+    let _ = std::fs::remove_file(socket_path);
+}
+
 trait WaitTimeout {
     fn wait_timeout(&mut self, timeout: Duration) -> std::io::Result<std::process::ExitStatus>;
 }

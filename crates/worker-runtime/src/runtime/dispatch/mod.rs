@@ -23,8 +23,8 @@ use worker_sdk::context::{
 use worker_sdk::error::BackendError;
 use worker_sdk::metrics::{AcceleratorReading, MetricsHandle};
 use worker_sdk::sender::{
-    ActiveSequence, BidiChunk, BidiCommand, BidiOpen, BidiSender, DecoupledEvent, DecoupledSender,
-    SequenceId,
+    ActiveSequence, BidiChunk, BidiCommand, BidiEvent, BidiOpen, BidiSender, DecoupledEvent,
+    DecoupledSender, SequenceId,
 };
 use worker_sdk::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
 

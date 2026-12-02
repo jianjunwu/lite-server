@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// Terminal signal a bidi session raises through its sender: `close()` ends
+/// the session cleanly, `error()` fails it. Mirrors `DecoupledEvent`.
+enum BidiTerminal {
+    Close,
+    Error(BackendError),
+}
+
+/// What the session loop waits on: a core command, or a terminal signal from
+/// the model side (delivered out of band so the drain never blocks behind an
+/// in-flight `on_chunk`).
+enum SessionEvent {
+    Command(Option<BidiCommand>),
+    Terminal(BidiTerminal),
+    /// The encoder task ended without a terminal signal.
+    DrainEnded,
+}
+
 impl<B: Backend> RuntimeState<B> {
     /// Open a bidirectional session (`Backend::bidi`).
     pub(super) async fn open_bidi(
@@ -46,7 +63,7 @@ impl<B: Backend> RuntimeState<B> {
             }
         };
 
-        let (output_tx, mut output_rx) = mpsc::channel::<B::Output>(16);
+        let (output_tx, mut output_rx) = mpsc::channel::<BidiEvent<B::Output>>(16);
         let sender = BidiSender::new(output_tx, cancellation.clone());
         let state = Arc::clone(self);
         let out = outbound.clone();
@@ -65,52 +82,106 @@ impl<B: Backend> RuntimeState<B> {
             let drain_out = out.clone();
             let drain_cancel = cancellation.clone();
             let drain_sid = sid.clone();
-            let drain = tokio::spawn(async move {
-                while let Some(output) = output_rx.recv().await {
+            let (terminal_tx, mut terminal_rx) = mpsc::channel::<BidiTerminal>(1);
+            let mut drain = tokio::spawn(async move {
+                while let Some(event) = output_rx.recv().await {
                     if drain_cancel.is_cancelled() {
                         return None;
                     }
-                    match encode_stream_output(&drain_state, output, &drain_ctx).await {
-                        Ok(response) => {
-                            drain_out.send(stream_chunk_frame(&drain_sid, response).encode_to_vec())
+                    match event {
+                        BidiEvent::Item(output) => {
+                            match encode_stream_output(&drain_state, output, &drain_ctx).await {
+                                Ok(response) => drain_out
+                                    .send(stream_chunk_frame(&drain_sid, response).encode_to_vec()),
+                                Err(encode_error) => return Some(encode_error),
+                            }
                         }
-                        Err(encode_error) => return Some(encode_error),
+                        BidiEvent::Close => {
+                            // Keep draining: the `on_close` balance may still
+                            // push a final chunk before the Done frame.
+                            let _ = terminal_tx.send(BidiTerminal::Close).await;
+                        }
+                        BidiEvent::Error(event_error) => {
+                            // An error ends the session immediately; chunks
+                            // queued behind it are dropped (decoupled parity).
+                            let _ = terminal_tx.send(BidiTerminal::Error(event_error)).await;
+                            return None;
+                        }
                     }
                 }
                 None
             });
 
             tracing::debug!(stream_id = %sid, "bidi on_open");
+            // Set once the encoder task has been joined inside the loop, so
+            // the shared flush below does not await it twice.
+            let mut drain_joined = false;
             if let Err(open_error) = session.on_open(initial, &sender).await {
                 tracing::debug!(stream_id = %sid, error = %open_error, "bidi on_open failed");
                 error = Some(open_error);
                 reason = StreamCloseReason::Error;
             } else {
                 loop {
-                    let command = if cancellation.is_cancelled() {
+                    let event = if cancellation.is_cancelled() {
                         // The session was removed from the table: the core
                         // cancelled it. Balance on_close without a terminal
                         // frame.
-                        None
+                        SessionEvent::Command(None)
                     } else {
-                        commands_rx.recv().await
+                        tokio::select! {
+                            command = commands_rx.recv() => SessionEvent::Command(command),
+                            terminal = terminal_rx.recv() => match terminal {
+                                Some(terminal) => SessionEvent::Terminal(terminal),
+                                None => SessionEvent::DrainEnded,
+                            },
+                        }
                     };
-                    match command {
-                        Some(BidiCommand::Chunk(chunk)) => {
+                    match event {
+                        SessionEvent::Command(Some(BidiCommand::Chunk(chunk))) => {
                             if let Err(chunk_error) = session.on_chunk(chunk, &sender).await {
                                 error = Some(chunk_error);
                                 reason = StreamCloseReason::Error;
                                 break;
                             }
                         }
-                        Some(BidiCommand::Close) => {
+                        SessionEvent::Command(Some(BidiCommand::Close))
+                        | SessionEvent::Terminal(BidiTerminal::Close) => {
+                            // Client close and model `close()` share the clean
+                            // path: `on_close` runs exactly once, then Done.
                             if let Err(close_error) = session.on_close(&sender).await {
                                 error = Some(close_error);
                                 reason = StreamCloseReason::Error;
                             }
                             break;
                         }
-                        None => {
+                        SessionEvent::Terminal(BidiTerminal::Error(event_error)) => {
+                            error = Some(event_error);
+                            reason = StreamCloseReason::Error;
+                            break;
+                        }
+                        SessionEvent::Command(None) => {
+                            let _ = session.on_close(&sender).await;
+                            if cancellation.is_cancelled() {
+                                reason = StreamCloseReason::Cancel;
+                            }
+                            break;
+                        }
+                        SessionEvent::DrainEnded => {
+                            drain_joined = true;
+                            let result = match (&mut drain).await {
+                                Ok(error) => error,
+                                Err(join_error) => Some(BackendError::internal(format!(
+                                    "bidi encoder task failed: {join_error}"
+                                ))),
+                            };
+                            if let Some(drain_error) = result {
+                                error = Some(drain_error);
+                                reason = StreamCloseReason::Error;
+                                break;
+                            }
+                            // A clean encoder exit without a signal only
+                            // happens under cancellation: same shape as the
+                            // commands channel closing.
                             let _ = session.on_close(&sender).await;
                             if cancellation.is_cancelled() {
                                 reason = StreamCloseReason::Cancel;
@@ -123,15 +194,17 @@ impl<B: Backend> RuntimeState<B> {
 
             // Drop the sender so the encoder task can finish flushing.
             drop(sender);
-            let drain_error = match drain.await {
-                Ok(error) => error,
-                Err(join_error) => Some(BackendError::internal(format!(
-                    "bidi encoder task failed: {join_error}"
-                ))),
-            };
-            if let Some(drain_error) = drain_error {
-                error = Some(drain_error);
-                reason = StreamCloseReason::Error;
+            if !drain_joined {
+                let drain_error = match drain.await {
+                    Ok(error) => error,
+                    Err(join_error) => Some(BackendError::internal(format!(
+                        "bidi encoder task failed: {join_error}"
+                    ))),
+                };
+                if let Some(drain_error) = drain_error {
+                    error = Some(drain_error);
+                    reason = StreamCloseReason::Error;
+                }
             }
             if cancellation.is_cancelled() {
                 reason = StreamCloseReason::Cancel;
