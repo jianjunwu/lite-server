@@ -432,8 +432,8 @@ pub fn ct_contains(keys: &[String], value: &str) -> bool {
 /// 5 端点,不影响其他协议。与 access-control Key 模式共享 EndpointControl
 /// 形状与常量时间比对,差异:header 为 `authorization` 时接受 `Bearer <key>`
 /// (RFC 6750 剥前缀后比对,官方 openai SDK 的标准形式),无 loopback 豁免
-/// (配了就要 key,本地开发不配即可)。由 openai_compact::mount 独家挂载
-/// 为 /v1 路由的 route_layer;解析在启动期完成(缺 secret 源 fail-fast)。
+/// (配了就要 key,本地开发不配即可)。由 /v1 路由 handler 入口的
+/// check_openai_gate 独家消费;解析在启动期完成(缺 secret 源 fail-fast)。
 ///
 /// 常量时间性质:header 缺失/scheme 存在性在线上本就可见,提前返回不泄漏
 /// secret;secret 字节始终经 `ct_eq` 全量比对。
@@ -1054,7 +1054,8 @@ mod tests {
     //
     // 与 access-control Key 模式共享 EndpointControl 形状与常量时间比对,
     // 差异:header 为 authorization 时接受 `Bearer <key>`(RFC 6750 剥前缀),
-    // 无 loopback 豁免(配了就要 key),由 openai_compact::mount 独家挂载。
+    // 无 loopback 豁免(配了就要 key),由 /v1 路由 handler 入口的
+    // check_openai_gate 独家消费。
 
     fn gate_ctrl(header: &str, secret: &str) -> EndpointControl {
         EndpointControl::Key {

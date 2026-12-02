@@ -584,7 +584,7 @@ pub async fn start_http_server(
 
     // openai-compact(/v1) 专属鉴权门:与 access_control 同模式,启动期解析
     // (value_env/value_file 缺源 fail-fast);None = 不启用(/v1 维持公开)。
-    // 只被 openai_compact::mount 的 route_layer 消费。
+    // 只被 /v1 路由 handler 入口的 check_openai_gate 消费。
     state.openai_auth =
         crate::access_control::OpenaiAuthGate::build(config.openai_compact.auth.as_ref())?
             .map(std::sync::Arc::new);

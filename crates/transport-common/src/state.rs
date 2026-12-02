@@ -52,8 +52,8 @@ pub struct AppState {
     pub access_control: Arc<engine::access_control::AccessControl>,
     /// openai-compact(/v1) 专属鉴权门。默认 None（不启用，/v1 现状公开）；
     /// 启动路径经 OpenaiAuthGate::build 解析后覆盖（http/mod.rs）——单测
-    /// 直构 AppState 后自行注入。只被 openai_compact::mount 的 route_layer
-    /// 消费，其他路由不读。
+    /// 直构 AppState 后自行注入。只被 /v1 路由 handler 入口的
+    /// check_openai_gate 消费，其他路由不读。
     pub openai_auth: Option<Arc<engine::access_control::OpenaiAuthGate>>,
     /// The single client-protocol registry. Codecs are registered here by the
     /// composition root; handlers resolve detection, decoding, encoding, and
