@@ -24,7 +24,7 @@ pub fn spawn_ensemble_warm(
     model_name: String,
     version: String,
 ) {
-    tokio::spawn(async move {
+    crate::task_scope::spawn_observed("ensemble-warm", async move {
         let Some(plans) = plans else {
             return;
         };

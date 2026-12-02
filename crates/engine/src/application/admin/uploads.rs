@@ -634,7 +634,7 @@ pub struct StagingGuard(pub std::path::PathBuf);
 impl Drop for StagingGuard {
     fn drop(&mut self) {
         let path = self.0.clone();
-        tokio::spawn(async move {
+        crate::task_scope::spawn_observed("staging-cleanup", async move {
             let _ = tokio::fs::remove_dir_all(&path).await;
         });
     }

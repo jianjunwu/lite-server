@@ -334,7 +334,7 @@ pub fn fire_inference_request(runner: &Arc<CallbackRunner>, ctx: &InferenceConte
     };
     let runner = Arc::clone(runner);
     let ctx = ctx.clone();
-    tokio::spawn(async move {
+    crate::task_scope::spawn_observed("callback-dispatch", async move {
         let _permit = permit;
         runner.on_inference_request(&ctx).await;
     });
@@ -366,7 +366,7 @@ pub fn fire_inference_response(
         return;
     };
     let runner = Arc::clone(runner);
-    tokio::spawn(async move {
+    crate::task_scope::spawn_observed("callback-dispatch", async move {
         let _permit = permit;
         runner.on_inference_response(&resp_ctx).await;
     });

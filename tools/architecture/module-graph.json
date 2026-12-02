@@ -115,6 +115,10 @@
     ],
     [
       "engine::application",
+      "engine::task_scope"
+    ],
+    [
+      "engine::application",
       "engine::telemetry"
     ],
     [
@@ -144,6 +148,10 @@
     [
       "engine::callback",
       "engine::metrics"
+    ],
+    [
+      "engine::callback",
+      "engine::task_scope"
     ],
     [
       "engine::config",
@@ -192,6 +200,10 @@
     [
       "engine::ensemble",
       "engine::streaming"
+    ],
+    [
+      "engine::ensemble",
+      "engine::task_scope"
     ],
     [
       "engine::ensemble",
@@ -323,6 +335,10 @@
     ],
     [
       "engine::transport",
+      "engine::task_scope"
+    ],
+    [
+      "engine::transport",
       "liteserver_proto"
     ],
     [
@@ -372,6 +388,10 @@
     [
       "engine::worker",
       "engine::streaming"
+    ],
+    [
+      "engine::worker",
+      "engine::task_scope"
     ],
     [
       "engine::worker",

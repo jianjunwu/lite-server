@@ -398,7 +398,7 @@ impl WorkerZmqClient {
                                                         warn!("Stream channel full for {} — delivering truncation error", sid);
                                                         let sid_t = sid.clone();
                                                         let tx2 = tx.clone();
-                                                        tokio::spawn(async move {
+                                                        crate::task_scope::spawn_observed("stream-overflow-delivery", async move {
                                                             let term = pb::StreamResponse {
                                                                 stream_id: sid_t,
                                                                 payload: Some(pb::stream_response::Payload::Error(pb::StreamError {
@@ -917,7 +917,7 @@ fn release_stream_routes(
                 message: reason.to_string(),
             })),
         };
-        tokio::spawn(async move {
+        crate::task_scope::spawn_observed("stream-release-delivery", async move {
             let _ = tokio::time::timeout(OVERFLOW_DELIVERY_TIMEOUT, tx.send(term)).await;
         });
     }

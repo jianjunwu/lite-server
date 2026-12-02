@@ -398,7 +398,7 @@ impl WorkerManager {
     fn queue_grpc_health_sync(&self) {
         let registry = self.registry.clone();
         let handle = self.grpc_health.clone();
-        tokio::spawn(async move {
+        crate::task_scope::spawn_observed("grpc-health-sync", async move {
             sync_grpc_health(&registry, &handle).await;
         });
     }
