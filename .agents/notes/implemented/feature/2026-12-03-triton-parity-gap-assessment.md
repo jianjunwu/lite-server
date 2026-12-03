@@ -1,6 +1,6 @@
 # Agent Note: Triton parity gap assessment
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -23,18 +23,18 @@ restarts the audit. `docs/protocol.md` also carries a stale deviation claim:
 deviation ④ says `/config` is not implemented, while the versioned path
 `GET/PATCH /v2/models/{m}/versions/{v}/config` exists.
 
-## Proposal
+## Decision
 
-Write a **report-only** assessment against a pinned Triton reference. No
-runtime code changes and no compatibility shims land in this change. The
-report classifies each surface and assigns a severity and a disposition so a
-future proposal can pick up the work without re-auditing.
+This note is a **report-only** assessment against a pinned Triton reference. No
+runtime code changes and no compatibility shims landed. The report classifies
+each surface and assigns a severity and a disposition so a future proposal can
+pick up the work without re-auditing.
 
 Implementation work, if ever approved, would be a separate L-sized proposal
 for a `tritonclient.grpc` compatibility layer; it is explicitly **not** part of
 0.9.0. The E4/E5 re-scope is recorded in
-[the typed-boundary note](../architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
-and [the error-contract note](../process/2026-12-03-error-and-rustdoc-contracts.md).
+[the typed-boundary note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+and [the error-contract note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md).
 
 ## Reference baseline
 
@@ -204,9 +204,9 @@ forcing one wave.
 incomplete (no gRPC matrix) and stale for `/config`, so it cannot answer the
 compatibility question. A pinned report is the durable record.
 
-## Acceptance criteria
+## Verification
 
-- This note states the Triton reference version (2.76.0dev, commit f6b2e138).
+- The note states the Triton reference version (2.76.0dev, commit f6b2e138).
 - The gRPC matrix covers all 20 `inference.GRPCInferenceService` RPCs with a
   class, severity, and disposition.
 - The HTTP matrices cover core dataplane, repository, observability,
@@ -214,15 +214,15 @@ compatibility question. A pinned report is the durable record.
   dispositioned.
 - The note states that `tritonclient.grpc`/KServe gRPC clients cannot
   interoperate and that only `grpc.health.v1.Health` is common.
-- The note recommends the gRPC compatibility layer as a separate L-sized
-  proposal, not 0.9.0 work.
+- The gRPC compatibility layer is recommended as a separate L-sized proposal,
+  not 0.9.0 work.
 - Explicit non-goals are recorded (shared memory, Triton backend API, Triton
   repository layout).
 - The stale `docs/protocol.md` deviation ④ and its `src/protocol/` reference
-  are corrected in the same change; no runtime code is edited.
+  were corrected in the same change; no runtime code was edited.
 - `python tools/verify_agent_notes.py` passes.
 
-## Risks
+## Consequences
 
 - **Version drift.** Triton 2.76.0dev is a moving target. Mitigation: pin the
   version and commit; re-audit when the reference is bumped.
@@ -240,5 +240,3 @@ compatibility question. A pinned report is the durable record.
   reference change.
 - **Scope creep.** The matrix makes easy wins tempting. Mitigation: non-goals
   and per-row dispositions; nothing is implemented from this note.
-- **The stale `/config` deviation is forgotten.** Mitigation: called out as a
-  required separate docs change in the acceptance criteria.
