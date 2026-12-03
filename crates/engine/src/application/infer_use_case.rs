@@ -98,7 +98,7 @@ impl InferUseCase {
                     (
                         self.deps
                             .registry
-                            .get_active_version(model_name)
+                            .active_version(model_name)
                             .ok_or_else(|| {
                                 AppError::ModelNotFound(format!(
                                     "{} has no active version",

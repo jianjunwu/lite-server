@@ -29,6 +29,7 @@
 | M18 | 0.9.0 | Rust 公共 API：`AppError::VersionNotFound`/`VersionAlreadyLoaded` 改为携带 `{ model: ModelId, version: VersionId }` 类型化字段的结构体变体；`AppError`、`QueueError`、`PickError`、`LpmError`、`ConfigPatchError`、`CanaryWeightsError`、`CodecError`、`HandshakeParseError`、`ArgsError` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
 | M19 | 0.9.0 | Rust 公共 API：`run_server` 返回 `Result<(), AppError>`，不再返回装箱的 `dyn Error`；`anyhow` 仅保留在 CLI/二进制边界，不再是 engine 库依赖；HTTP/gRPC wire 不变 |
 | M20 | 0.9.0 | Rust 公共 API：`RetryClass` 移至无依赖的 `ids` crate，并在原路径 `client_protocol::RetryClass` 原样再导出；`BackendError` 新增 `retry_class()`，`retryable()` 保留为兼容 shim；ensemble 步骤重试策略命名为 `ensemble_step_retry_class`；重试行为与 HTTP/gRPC wire 均不变 |
+| M21 | 0.9.0 | Rust 公共 API：访问器更名去掉 `get_` 前缀（`InferenceQueue::get_outlier_state` → `outlier_state`，`ModelRegistry::get_active_version` → `active_version`，`ModelRegistry::get_strategy` → `strategy`；`WorkerManager::get_outlier_state` 同步更名为 `outlier_state`）；常用类型在 `engine` crate 根部再导出，`AppError` 在 `lite_server` 根部再导出；`Headers::get`/`get_all` 为对齐 `http::HeaderMap` 保留原名；HTTP/gRPC wire 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -663,3 +664,51 @@ engine 映射表仍是 wire 权威。
 后续请优先使用规范路径 `ids::RetryClass`。
 
 **Wire 影响：** 无——重试行为、退避提示与所有 HTTP/gRPC 响应逐字节不变。
+
+## M21 — 访问器更名、crate 根部再导出与 doctest 风格（0.9.0）
+
+**变更内容：** 按 Rust API 规范，三个 engine 公开访问器去掉 `get_` 前缀
+（`get_` 仅保留给对齐 std 约定的廉价内部查找）：
+
+- `InferenceQueue::get_outlier_state` → `InferenceQueue::outlier_state`
+- `ModelRegistry::get_active_version` → `ModelRegistry::active_version`
+- `ModelRegistry::get_strategy` → `ModelRegistry::strategy`
+
+流式选择使用的异步变体 `WorkerManager::get_outlier_state` 同步更名为
+`outlier_state`。`worker_sdk::Headers::get` / `get_all` 刻意保留原名：
+它们对齐 `http::HeaderMap`，是唯一获准的例外。不提供废弃别名——旧名称
+直接移除。
+
+`engine` crate 根部新增常用类型再导出——`RequestId`、`ModelId`、
+`VersionId`、`WorkerId`、`StreamId`、`RouteId`、`SequenceId`、
+`RetryClass`（均来自 `ids` 叶子 crate）、`AppError` 以及
+`ServerConfig`/`ServerConfigBuilder`；`lite_server` facade 在其根部再导出
+`AppError`。所有模块路径保持规范地位，根部路径为新增别名。`worker-sdk`
+根部此前已导出 `SequenceId`、`BackendError`、`ErrorKind`、`RetryClass`。
+
+`worker-runtime` 与 `lite-server-worker` 的 crate 级 doctest 现在示范
+推荐写法：`Backend` 方法携带简短有效的 echo 实现（不再是
+`unimplemented!()`），`main` 返回 `Result<(), WorkerError>` 并用 `?`
+传播错误（不再是 `.expect("worker")`）。示例保持 `no_run`，不会真正启动
+worker。
+
+**影响人群：** 调用上述三个更名访问器的 Rust 使用方——重命名调用点即可
+（行为不变）。PyO3 测试支撑方法 `PyModelRegistry.get_active_version`
+保留其 Python 侧名称，Python 调用方不受影响。
+
+**迁移方式：**
+
+```rust
+// old
+let version = registry.get_active_version("m");
+let strategy = registry.get_strategy("m");
+let outlier = queue.get_outlier_state("m", "1");
+
+// new
+let version = registry.active_version("m");
+let strategy = registry.strategy("m");
+let outlier = queue.outlier_state("m", "1");
+```
+
+**Wire 影响：** 无——仅方法名与再导出路径变化；运行时行为、worker 协议
+与所有 HTTP/gRPC 响应均不变。

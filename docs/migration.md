@@ -31,6 +31,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M18 | 0.9.0 | Rust public API: `AppError::VersionNotFound`/`VersionAlreadyLoaded` are struct variants with typed `{ model: ModelId, version: VersionId }` fields; the public `AppError`, `QueueError`, `PickError`, `LpmError`, `ConfigPatchError`, `CanaryWeightsError`, `CodecError`, `HandshakeParseError`, and `ArgsError` enums are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
 | M19 | 0.9.0 | Rust public API: `run_server` returns `Result<(), AppError>` instead of a boxed `dyn Error`; `anyhow` stays at the CLI/binary boundary and is no longer a dependency of the engine library; no HTTP/gRPC wire change |
 | M20 | 0.9.0 | Rust public API: `RetryClass` moved to the dependency-free `ids` crate and is re-exported unchanged at `client_protocol::RetryClass`; `BackendError` gains `retry_class()` with `retryable()` kept as a shim; the ensemble step retry policy is named `ensemble_step_retry_class`; no retry behavior or HTTP/gRPC wire change |
+| M21 | 0.9.0 | Rust public API: accessor renames drop the `get_` prefix (`InferenceQueue::get_outlier_state` → `outlier_state`, `ModelRegistry::get_active_version` → `active_version`, `ModelRegistry::get_strategy` → `strategy`; `WorkerManager::get_outlier_state` → `outlier_state` likewise); common types are re-exported at the `engine` crate root and `AppError` at the `lite_server` root; `Headers::get`/`get_all` keep their names to mirror `http::HeaderMap`; no HTTP/gRPC wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -768,3 +769,55 @@ keeps working, and `ids::RetryClass` is the canonical path going forward.
 
 **Wire impact:** none — retry behavior, backoff hints, and every HTTP/gRPC
 response are byte-identical.
+
+## M21 — Accessor renames, crate-root re-exports, and doctest style (0.9.0)
+
+**What changed:** three public engine accessors drop the `get_` prefix per
+the Rust API guidelines (`get_` is reserved for cheap interior lookups that
+mirror std conventions):
+
+- `InferenceQueue::get_outlier_state` → `InferenceQueue::outlier_state`
+- `ModelRegistry::get_active_version` → `ModelRegistry::active_version`
+- `ModelRegistry::get_strategy` → `ModelRegistry::strategy`
+
+`WorkerManager::get_outlier_state` (the async streaming-selection variant)
+is renamed to `outlier_state` for consistency. `worker_sdk::Headers::get` /
+`get_all` deliberately keep their names: they mirror `http::HeaderMap` and
+are the one sanctioned exception. There are no deprecated aliases — the old
+names are gone.
+
+The `engine` crate root now re-exports the types callers name most often —
+`RequestId`, `ModelId`, `VersionId`, `WorkerId`, `StreamId`, `RouteId`,
+`SequenceId`, `RetryClass` (all from the `ids` leaf), `AppError`, and
+`ServerConfig`/`ServerConfigBuilder` — and the `lite_server` facade
+re-exports `AppError` at its root. All module paths stay canonical; the
+root paths are additive aliases. The `worker-sdk` root already exported
+`SequenceId`, `BackendError`, `ErrorKind`, and `RetryClass`.
+
+The crate-level doctests in `worker-runtime` and `lite-server-worker` now
+model the expected style: the `Backend` methods carry small valid echo
+bodies instead of `unimplemented!()`, and `main` returns
+`Result<(), WorkerError>` and propagates with `?` instead of
+`.expect("worker")`. The examples stay `no_run`, so no worker is launched.
+
+**Who is affected:** Rust consumers calling the three renamed accessors —
+rename the call sites (behavior is unchanged). The PyO3 test-support method
+`PyModelRegistry.get_active_version` keeps its Python-facing name, so
+Python callers are unaffected.
+
+**Migrate:**
+
+```rust
+// old
+let version = registry.get_active_version("m");
+let strategy = registry.get_strategy("m");
+let outlier = queue.get_outlier_state("m", "1");
+
+// new
+let version = registry.active_version("m");
+let strategy = registry.strategy("m");
+let outlier = queue.outlier_state("m", "1");
+```
+
+**Wire impact:** none — method names and re-export paths only; runtime
+behavior, the worker protocol, and every HTTP/gRPC response are unchanged.

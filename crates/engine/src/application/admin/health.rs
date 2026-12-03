@@ -90,7 +90,7 @@ impl AdminUseCase {
             }
             models.push(ModelHealth {
                 name: e.name.to_string(),
-                active_version: self.registry.get_active_version(e.name.as_str()),
+                active_version: self.registry.active_version(e.name.as_str()),
                 versions: vec![version],
             });
         }
@@ -113,7 +113,7 @@ impl AdminUseCase {
     /// The active version pointer for a model (the bare-timeline default).
     #[must_use]
     pub fn active_version(&self, model_name: &str) -> Option<String> {
-        self.registry.get_active_version(model_name)
+        self.registry.active_version(model_name)
     }
 }
 

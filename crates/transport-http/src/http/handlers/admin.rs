@@ -980,7 +980,7 @@ pub(super) mod audit_tests {
             .expect("forced delete must succeed");
             assert_eq!(resp["success"], true);
             assert_eq!(
-                state.registry.get_active_version("audit_del_force"),
+                state.registry.active_version("audit_del_force"),
                 Some("2".to_string()),
                 "active pointer must fall back to another ready version"
             );

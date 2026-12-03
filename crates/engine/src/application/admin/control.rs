@@ -95,7 +95,7 @@ impl AdminUseCase {
         }
 
         // Auto-activate if no active version.
-        let auto_activated = self.registry.get_active_version(model_name).is_none();
+        let auto_activated = self.registry.active_version(model_name).is_none();
         if auto_activated {
             self.registry.activate_version(model_name, version)?;
         }
@@ -203,7 +203,7 @@ impl AdminUseCase {
         version: &str,
     ) -> Result<ActivateOutcome, AppError> {
         info!(model = %model_name, version = %version, "activate version requested");
-        let previous = self.registry.get_active_version(model_name);
+        let previous = self.registry.active_version(model_name);
         let success = self.registry.activate_version(model_name, version)?;
         if !success {
             crate::audit::control_plane(
@@ -308,7 +308,7 @@ impl AdminUseCase {
         }
         let stable = self
             .registry
-            .get_active_version(model_name)
+            .active_version(model_name)
             .ok_or(CanaryWeightsError::NoActiveVersion)?;
         if stable == canary_version {
             return Err(CanaryWeightsError::SameAsActive);

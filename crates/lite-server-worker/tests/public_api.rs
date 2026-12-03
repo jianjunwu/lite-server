@@ -19,4 +19,8 @@ fn public_paths_are_stable() {
     let err = lite_server_worker::BackendError::unavailable("restarting");
     assert_eq!(err.retry_class(), lite_server_worker::RetryClass::Retryable);
     assert_eq!(err.retryable(), err.retry_class().is_retryable());
+
+    // `SequenceId` and `ErrorKind` are also reachable at the facade root.
+    let _sequence: Option<lite_server_worker::SequenceId> = None;
+    let _kind = lite_server_worker::ErrorKind::Unavailable;
 }

@@ -3219,7 +3219,7 @@ class TestAPI(LitAPI):
             "a successful re-warm returns the version to Ready"
         );
         let outlier = wm
-            .get_outlier_state("g2_rewarm", "1")
+            .outlier_state("g2_rewarm", "1")
             .await
             .expect("outlier state");
         assert!(
@@ -3359,7 +3359,7 @@ class TestAPI(LitAPI):
         // The re-warm (and thus the force-eject) runs in a background
         // task — poll for the ejection.
         let outlier = wm
-            .get_outlier_state("g2_rewarm_fail", "1")
+            .outlier_state("g2_rewarm_fail", "1")
             .await
             .expect("outlier state");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);

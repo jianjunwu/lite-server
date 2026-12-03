@@ -32,7 +32,7 @@ fn registry_get_is_sync_no_await() {
     // This must compile without .await — proves DashMap not RwLock
     let _ = reg.get("m1", Some("1"));
     let _ = reg.is_ready("m1", Some("1"));
-    let _ = reg.get_active_version("m1");
+    let _ = reg.active_version("m1");
     let _ = reg.list_loaded();
     let _ = reg.list_versions("m1");
 }
@@ -667,7 +667,7 @@ fn removing_the_active_version_picks_the_highest_serving_replacement() {
     reg.remove("m1", "2").unwrap();
 
     assert_eq!(
-        reg.get_active_version("m1").as_deref(),
+        reg.active_version("m1").as_deref(),
         Some("3"),
         "the replacement must be the highest serving version"
     );
@@ -692,7 +692,7 @@ fn removing_the_active_version_prefers_the_configured_default() {
     reg.remove("m1", "2").unwrap();
 
     assert_eq!(
-        reg.get_active_version("m1").as_deref(),
+        reg.active_version("m1").as_deref(),
         Some("1"),
         "deleting the active version must restore the configured default_version while it \
              is still serving"
@@ -810,7 +810,7 @@ fn test_activate_version() {
 
     let ok = reg.activate_version("m1", "1").unwrap();
     assert!(ok);
-    assert_eq!(reg.get_active_version("m1"), Some("1".to_string()));
+    assert_eq!(reg.active_version("m1"), Some("1".to_string()));
 }
 
 #[test]
@@ -821,7 +821,7 @@ fn test_activate_not_ready_fails() {
 
     let ok = reg.activate_version("m1", "1").unwrap();
     assert!(!ok);
-    assert_eq!(reg.get_active_version("m1"), None);
+    assert_eq!(reg.active_version("m1"), None);
 }
 
 #[test]
@@ -842,7 +842,7 @@ fn test_deactivate() {
     reg.activate_version("m1", "1").unwrap();
 
     reg.deactivate("m1");
-    assert_eq!(reg.get_active_version("m1"), None);
+    assert_eq!(reg.active_version("m1"), None);
 }
 
 // --- Multiple versions ---
@@ -869,10 +869,10 @@ fn test_activate_switches_version() {
     }
 
     reg.activate_version("m1", "1").unwrap();
-    assert_eq!(reg.get_active_version("m1"), Some("1".to_string()));
+    assert_eq!(reg.active_version("m1"), Some("1".to_string()));
 
     reg.activate_version("m1", "2").unwrap();
-    assert_eq!(reg.get_active_version("m1"), Some("2".to_string()));
+    assert_eq!(reg.active_version("m1"), Some("2".to_string()));
 }
 
 // --- Remove ---
@@ -899,7 +899,7 @@ fn test_remove_auto_activates_another_ready() {
 
     reg.remove("m1", "1").unwrap();
     // Should auto-activate v2
-    assert_eq!(reg.get_active_version("m1"), Some("2".to_string()));
+    assert_eq!(reg.active_version("m1"), Some("2".to_string()));
 }
 
 #[test]
@@ -911,7 +911,7 @@ fn test_remove_active_no_other_ready_clears_active() {
     reg.activate_version("m1", "1").unwrap();
 
     reg.remove("m1", "1").unwrap();
-    assert_eq!(reg.get_active_version("m1"), None);
+    assert_eq!(reg.active_version("m1"), None);
 }
 
 #[test]
@@ -994,7 +994,7 @@ fn test_get_returns_none_when_no_active() {
 // --- Strategy ---
 
 #[test]
-fn test_set_and_get_strategy() {
+fn test_set_strategy_roundtrip() {
     let reg = ModelRegistry::new();
     let strategy = ModelStrategyConfig {
         name: "m1".to_string(),
@@ -1004,7 +1004,7 @@ fn test_set_and_get_strategy() {
     };
 
     reg.set_strategy("m1", &strategy).unwrap();
-    let got = reg.get_strategy("m1").unwrap();
+    let got = reg.strategy("m1").unwrap();
     assert_eq!(got.load_policy, "latest");
     assert_eq!(got.max_loaded_versions, Some(2));
 }
@@ -1071,7 +1071,7 @@ async fn test_concurrent_reads_and_writes() {
             for _ in 0..100 {
                 assert!(r.is_ready("m1", Some("1")));
                 let _ = r.get("m1", None);
-                let _ = r.get_active_version("m1");
+                let _ = r.active_version("m1");
             }
         }));
     }

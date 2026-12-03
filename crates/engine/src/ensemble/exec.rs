@@ -61,7 +61,7 @@ impl VersionSnapshot {
         if let Some(v) = snapshot.get(&step.model) {
             return Ok(v.clone());
         }
-        let resolved = registry.get_active_version(&step.model).ok_or_else(|| {
+        let resolved = registry.active_version(&step.model).ok_or_else(|| {
             AppError::ModelNotFound(format!(
                 "sub-model '{}' has no active version (step version omitted or \"latest\")",
                 step.model
@@ -1217,7 +1217,7 @@ async fn tail_stream_preflight(
     };
     let outlier = state
         .worker_manager
-        .get_outlier_state(&step.model, &resolved_version)
+        .outlier_state(&step.model, &resolved_version)
         .await;
     let seq_registry = state.inference_queue.sequence_registry();
     let worker_id = crate::worker::pick_streaming_worker(
@@ -1901,7 +1901,7 @@ async fn streaming_worker_ready(
     if clients.is_empty() {
         return false;
     }
-    let outlier = state.worker_manager.get_outlier_state(model, version).await;
+    let outlier = state.worker_manager.outlier_state(model, version).await;
     let seq = state.inference_queue.sequence_registry();
     match crate::worker::pick_streaming_worker(
         meta,
@@ -2080,7 +2080,7 @@ async fn execute_stream_step(
                 // spinning the readiness poll to exhaustion.
                 if let Some(o) = state
                     .worker_manager
-                    .get_outlier_state(&step.model, &resolved_version)
+                    .outlier_state(&step.model, &resolved_version)
                     .await
                 {
                     if o.all_dead() {
@@ -2165,7 +2165,7 @@ async fn execute_stream_step(
 
             let outlier = state
                 .worker_manager
-                .get_outlier_state(&step.model, &resolved_version)
+                .outlier_state(&step.model, &resolved_version)
                 .await;
             let seq_registry = state.inference_queue.sequence_registry();
             let worker_id = crate::worker::pick_streaming_worker(
@@ -2244,7 +2244,7 @@ async fn execute_stream_step(
         // Count the in-flight stream on its slot (per DAG node).
         let guard = state
             .worker_manager
-            .get_outlier_state(&step.model, &resolved_version)
+            .outlier_state(&step.model, &resolved_version)
             .await
             .map(|o| crate::streaming::StreamInflightGuard::new(o, worker_id).with_permit(permit));
         (chunk_rx, stream_id.into(), client.clone(), None, guard)
@@ -2393,7 +2393,7 @@ async fn open_stream_with_retry(
         // only at the commit points below.
         let attempt_guard = state
             .worker_manager
-            .get_outlier_state(&step.model, resolved_version)
+            .outlier_state(&step.model, resolved_version)
             .await
             .map(|o| crate::streaming::StreamInflightGuard::new(o, worker_id));
 
@@ -2495,7 +2495,7 @@ async fn repick_streaming_worker(
         })?;
     let outlier = state
         .worker_manager
-        .get_outlier_state(&step.model, resolved_version)
+        .outlier_state(&step.model, resolved_version)
         .await;
     let seq_registry = state.inference_queue.sequence_registry();
     let worker_id = crate::worker::pick_streaming_worker(

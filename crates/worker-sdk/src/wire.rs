@@ -72,6 +72,8 @@ impl Headers {
     }
 
     /// First value for `name`, compared case-insensitively.
+    ///
+    /// The `get` name deliberately mirrors `http::HeaderMap::get`.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0
             .iter()
@@ -79,6 +81,10 @@ impl Headers {
             .map(|(_, value)| value.as_str())
     }
 
+    /// All values for `name`, compared case-insensitively.
+    ///
+    /// The `get_all` name deliberately mirrors `http::HeaderMap::get_all`; it
+    /// is the one sanctioned exception to the no-`get_`-prefix convention.
     pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         self.0
             .iter()

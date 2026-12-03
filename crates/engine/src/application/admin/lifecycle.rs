@@ -98,7 +98,7 @@ impl AdminUseCase {
         info!(model = %model_name, version = %version, "delete version requested");
         // Capture the active pin BEFORE unload — unload clears it via
         // registry.remove (auto-fallback may already have moved the pointer).
-        let was_active = self.registry.get_active_version(model_name).as_deref() == Some(version);
+        let was_active = self.registry.active_version(model_name).as_deref() == Some(version);
         // Deleting the active version is an accident-prone, traffic-shaping
         // mutation — refuse by default, force overrides (then logs the
         // resulting active state below).
@@ -151,7 +151,7 @@ impl AdminUseCase {
         // Deleting the active version is a traffic-shaping event — make the
         // resulting active state explicit in the logs.
         if was_active {
-            match self.registry.get_active_version(model_name) {
+            match self.registry.active_version(model_name) {
                 Some(v) => info!(
                     model = %model_name, version = %version, new_active = %v,
                     "deleted active version; active pointer fell back to another ready version"
@@ -593,7 +593,7 @@ impl AdminUseCase {
         info!(model = %model_name, "delete model requested");
         // Whole-model delete is the biggest accident surface — refuse while
         // an active version exists unless forced.
-        if self.registry.get_active_version(model_name).is_some() && !force {
+        if self.registry.active_version(model_name).is_some() && !force {
             Err(AppError::Conflict(format!(
                 "model {} has an active version; pass ?force=true to override",
                 model_name

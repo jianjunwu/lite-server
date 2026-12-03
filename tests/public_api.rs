@@ -177,3 +177,43 @@ fn server_config_builder_is_reachable_and_checked() {
         lite_server::config::ServerConfigBuilder::from_config(built);
     assert_eq!(builder.build().unwrap().http_port, 9100);
 }
+
+/// Crate-root re-exports added in 0.9.0: the engine root names the common
+/// boundary types, and the facade re-exports `AppError` at its own root. The
+/// module paths stay canonical; these bindings freeze the additive root paths.
+#[test]
+fn crate_root_reexports_are_reachable() {
+    let model = engine::ModelId::try_new("m").unwrap();
+    assert_eq!(model.as_str(), "m");
+    let _request: Option<engine::RequestId> = None;
+    let _version: Option<engine::VersionId> = None;
+    let _worker = engine::WorkerId::new(0);
+    let _stream: Option<engine::StreamId> = None;
+    let _route: Option<engine::RouteId> = None;
+    let _sequence: Option<engine::SequenceId> = None;
+    assert!(engine::RetryClass::Retryable.is_retryable());
+    let _config = engine::ServerConfig::default();
+    let _builder: engine::ServerConfigBuilder = engine::ServerConfig::builder();
+    let _error = engine::AppError::ModelNotFound("m".into());
+
+    // The facade root aliases the application error type.
+    let _facade_error = lite_server::AppError::ModelNotFound("m".into());
+}
+
+/// The 0.9.0 accessor renames dropped the `get_` prefix; fn-pointer bindings
+/// freeze the exact signatures without booting anything.
+#[test]
+fn renamed_accessors_keep_their_signatures() {
+    let _active: fn(&engine::registry::ModelRegistry, &str) -> Option<String> =
+        engine::registry::ModelRegistry::active_version;
+    let _strategy: fn(
+        &engine::registry::ModelRegistry,
+        &str,
+    ) -> Option<engine::config::ModelStrategyConfig> = engine::registry::ModelRegistry::strategy;
+    let _outlier: fn(
+        &engine::inference_queue::InferenceQueue,
+        &str,
+        &str,
+    ) -> Option<std::sync::Arc<engine::inference_queue::OutlierState>> =
+        engine::inference_queue::InferenceQueue::outlier_state;
+}

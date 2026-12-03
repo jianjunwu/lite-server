@@ -307,11 +307,11 @@ mod tests {
         let reg2 = ModelRegistry::new();
         let restored = restore(&reg2, &repo_path).await;
         assert_eq!(restored, 1, "one model strategy restored");
-        let s = reg2.get_strategy("m1").expect("strategy restored");
+        let s = reg2.strategy("m1").expect("strategy restored");
         assert_eq!(s.load_policy, "all");
         assert_eq!(s.max_loaded_versions, Some(2));
         assert_eq!(s.weights.as_ref().unwrap().get("1"), Some(&5));
-        assert_eq!(reg2.get_active_version("m1").as_deref(), Some("1"));
+        assert_eq!(reg2.active_version("m1").as_deref(), Some("1"));
     }
 
     #[tokio::test]
@@ -379,9 +379,9 @@ mod tests {
         let reg = ModelRegistry::new();
         let restored = restore(&reg, repo.path()).await;
         assert_eq!(restored, 1, "only m1 (dir present) restored");
-        assert_eq!(reg.get_active_version("m1").as_deref(), Some("1"));
+        assert_eq!(reg.active_version("m1").as_deref(), Some("1"));
         assert!(
-            reg.get_active_version("m2").is_none(),
+            reg.active_version("m2").is_none(),
             "stale pin for deleted m2 must not be seeded"
         );
     }

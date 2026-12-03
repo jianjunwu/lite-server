@@ -166,7 +166,7 @@ impl GrpcService {
                 None => self
                     .registry
                     .routing_pick(model_name)
-                    .or_else(|| self.registry.get_active_version(model_name))
+                    .or_else(|| self.registry.active_version(model_name))
                     .ok_or_else(|| {
                         // Gate unknown-model probes (see
                         // gate_unknown_model_grpc) — unary `infer` parity.
@@ -319,7 +319,7 @@ impl GrpcService {
 
         let worker_id = match self
             .worker_manager
-            .get_outlier_state(model_name, &resolved_version)
+            .outlier_state(model_name, &resolved_version)
             .await
         {
             Some(outlier) => crate::worker::pick_worker_skip_ejected(clients.len(), &outlier),

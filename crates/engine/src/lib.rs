@@ -35,3 +35,9 @@ pub mod telemetry;
 pub mod transport;
 pub mod validation;
 pub mod worker;
+
+// Crate-root re-exports for the types callers name most often; the module
+// paths above stay the canonical homes.
+pub use config::{ServerConfig, ServerConfigBuilder};
+pub use error::AppError;
+pub use ids::{ModelId, RequestId, RetryClass, RouteId, SequenceId, StreamId, VersionId, WorkerId};

@@ -368,7 +368,7 @@ mod version_routing_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(state.registry.get_active_version("m").as_deref(), Some("2"));
+        assert_eq!(state.registry.active_version("m").as_deref(), Some("2"));
         assert_eq!(state.registry.get("m", Some("1")).unwrap().weight, 0);
         assert_eq!(state.registry.get("m", Some("2")).unwrap().weight, 100);
     }

@@ -512,7 +512,7 @@ impl InferenceQueue {
     }
 
     /// Get outlier detection state for a model version.
-    pub fn get_outlier_state(&self, model_name: &str, version: &str) -> Option<Arc<OutlierState>> {
+    pub fn outlier_state(&self, model_name: &str, version: &str) -> Option<Arc<OutlierState>> {
         let key = model_version_key(model_name, version);
         self.queues.get(&key).map(|entry| entry.outlier.clone())
     }
@@ -3368,7 +3368,7 @@ mod tests {
             None,
         );
 
-        let retrieved = queue.get_outlier_state("test_model", "1").unwrap();
+        let retrieved = queue.outlier_state("test_model", "1").unwrap();
         // Must be the same Arc
         assert!(Arc::ptr_eq(&outlier, &retrieved));
 
@@ -3385,9 +3385,9 @@ mod tests {
     }
 
     #[test]
-    fn test_get_outlier_state_nonexistent() {
+    fn test_outlier_state_nonexistent() {
         let queue = InferenceQueue::new();
-        assert!(queue.get_outlier_state("no_such_model", "1").is_none());
+        assert!(queue.outlier_state("no_such_model", "1").is_none());
     }
 
     // ===== Health checker tests =====

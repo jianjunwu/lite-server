@@ -72,7 +72,7 @@ impl GrpcService {
                 None => self
                     .registry
                     .routing_pick(model_name)
-                    .or_else(|| self.registry.get_active_version(model_name))
+                    .or_else(|| self.registry.active_version(model_name))
                     .ok_or_else(|| {
                         err(gate_unknown_model_grpc(
                             &self.registry,

@@ -175,7 +175,7 @@ pub async fn dispatch_custom_route(
         })?;
     let outlier = state
         .worker_manager
-        .get_outlier_state(model_name, &resolved_version)
+        .outlier_state(model_name, &resolved_version)
         .await;
     let worker_id = match &outlier {
         Some(o) => crate::worker::pick_worker_skip_ejected(num_workers, o),

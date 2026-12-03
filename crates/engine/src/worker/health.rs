@@ -112,7 +112,7 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
             continue; // already pushed this model
         }
         let serving = registry
-            .get_active_version(&e.name)
+            .active_version(&e.name)
             .and_then(|v| {
                 status
                     .entries
@@ -234,7 +234,7 @@ fn reconcile_version_status(
 
 impl WorkerManager {
     /// Get outlier detection state for a model version (used for streaming worker selection).
-    pub async fn get_outlier_state(
+    pub async fn outlier_state(
         &self,
         model_name: &str,
         version: &str,
@@ -270,7 +270,7 @@ impl WorkerManager {
     /// so a partially-impaired version lands on `Impaired` — still serving —
     /// and only a version with no usable worker left lands on `Degraded`.
     pub(super) async fn reconcile_status_now(&self, model_name: &str, version: &str) {
-        let outlier = self.get_outlier_state(model_name, version).await;
+        let outlier = self.outlier_state(model_name, version).await;
         match reconcile_version_status(&self.registry, model_name, version, outlier.as_deref()) {
             // `mark_ready` rather than `set_status` so a genuine recovery keeps
             // the original load timestamp and clears any stale failure reason.

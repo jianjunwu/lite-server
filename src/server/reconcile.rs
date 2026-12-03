@@ -448,7 +448,7 @@ mod tests {
 
         let outcome = activate_after_load(&registry, "m", Some("1"), &[]);
         assert_eq!(outcome, PostLoadActivation::Unchanged);
-        assert_eq!(registry.get_active_version("m").as_deref(), Some("1"));
+        assert_eq!(registry.active_version("m").as_deref(), Some("1"));
     }
 
     #[test]
@@ -457,7 +457,7 @@ mod tests {
 
         let outcome = activate_after_load(&registry, "m", Some("1"), &["1".to_string()]);
         assert_eq!(outcome, PostLoadActivation::DefaultActivated);
-        assert_eq!(registry.get_active_version("m").as_deref(), Some("1"));
+        assert_eq!(registry.active_version("m").as_deref(), Some("1"));
     }
 
     /// Genuine fallback (default not honourable, no usable active version)
@@ -476,7 +476,7 @@ mod tests {
             outcome,
             PostLoadActivation::FallbackActivated("2".to_string())
         );
-        assert_eq!(registry.get_active_version("m").as_deref(), Some("2"));
+        assert_eq!(registry.active_version("m").as_deref(), Some("2"));
     }
 
     /// The fallback must PREFER the configured default when it is already
@@ -495,7 +495,7 @@ mod tests {
         let outcome = activate_after_load(&registry, "m", Some("1"), &["3".to_string()]);
         assert_eq!(outcome, PostLoadActivation::DefaultReactivated);
         assert_eq!(
-            registry.get_active_version("m").as_deref(),
+            registry.active_version("m").as_deref(),
             Some("1"),
             "the fallback must re-activate the configured default, not versions_loaded[0]"
         );

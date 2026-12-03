@@ -162,7 +162,7 @@ impl ModelRegistry {
     /// fails to reload (corrupt model.py, missing dependency, worker crash →
     /// `Loading`/`Failed`) the pin is NOT usable. Callers that gate on "has a
     /// serving active version" (reconcile's auto-activate fallback) must use
-    /// this rather than `get_active_version(..).is_some()`, or a stale pin
+    /// this rather than `active_version(..).is_some()`, or a stale pin
     /// strands the model with no serving version and no self-heal path.
     ///
     /// `Impaired` counts as serving — the ordinary outlier ejection flips a
@@ -174,7 +174,7 @@ impl ModelRegistry {
     /// definition. The stranded-pin case this prevents
     /// (`Failed`/`Loading`/`WarmingUp`/`Pending`) still reads false.
     pub fn active_version_is_ready(&self, model_name: &str) -> bool {
-        match self.get_active_version(model_name) {
+        match self.active_version(model_name) {
             Some(v) => match self.get(model_name, Some(&v)) {
                 Some(mv) => mv.status.is_serving(),
                 None => false,
@@ -206,7 +206,7 @@ impl ModelRegistry {
         ServerStatus { entries }
     }
 
-    pub fn get_active_version(&self, model_name: &str) -> Option<String> {
+    pub fn active_version(&self, model_name: &str) -> Option<String> {
         self.active_versions.get(model_name).map(|r| r.clone())
     }
 
@@ -746,7 +746,7 @@ impl ModelRegistry {
         Ok(())
     }
 
-    pub fn get_strategy(&self, model_name: &str) -> Option<ModelStrategyConfig> {
+    pub fn strategy(&self, model_name: &str) -> Option<ModelStrategyConfig> {
         let entry = self.models.get(model_name)?;
         Some(ModelStrategyConfig {
             name: model_name.to_string(),
@@ -756,7 +756,7 @@ impl ModelRegistry {
                 LoadPolicy::Explicit => "explicit".to_string(),
             },
             versions_to_load: entry.versions.keys().cloned().collect(),
-            default_version: self.get_active_version(model_name),
+            default_version: self.active_version(model_name),
             max_loaded_versions: entry.max_loaded_versions,
             weights: Some(entry.weights.clone()),
         })

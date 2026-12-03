@@ -134,7 +134,7 @@ async fn prepare_stream(
     // mapped to a live worker is sticky.
     let outlier = deps
         .worker_manager
-        .get_outlier_state(model_name, resolved_version)
+        .outlier_state(model_name, resolved_version)
         .await;
     let seq_registry = deps.inference_queue.sequence_registry();
     let worker_id = pick_streaming_worker(

@@ -86,7 +86,7 @@ impl AdminUseCase {
             warn!("Auto-load after upload failed: {}", e);
             return Some(e.to_string());
         }
-        let active = self.registry.get_active_version(model_name);
+        let active = self.registry.active_version(model_name);
         if active.is_none() {
             // A discarded activation result reports success while the version
             // is not actually active (Ok(false) = not Ready; Err = unknown

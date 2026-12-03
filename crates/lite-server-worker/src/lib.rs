@@ -11,29 +11,44 @@
 //! #     type Output = serde_json::Value;
 //! #     type BatchedInput = ();
 //! #     type BatchedOutput = ();
-//! #     const CAPABILITIES: worker_protocol::CapabilitySet =
-//! #         worker_protocol::CapabilitySet {
+//! #     const CAPABILITIES: lite_server_worker::CapabilitySet =
+//! #         lite_server_worker::CapabilitySet {
 //! #             unary: true,
-//! #             ..worker_protocol::CapabilitySet::none()
+//! #             ..lite_server_worker::CapabilitySet::none()
 //! #         };
 //! #     async fn decode_request(
 //! #         &self,
-//! #         _request: lite_server_worker::InboundRequest,
+//! #         request: lite_server_worker::InboundRequest,
 //! #         _ctx: &lite_server_worker::RequestContext,
-//! #     ) -> Result<Self::Input, lite_server_worker::BackendError> { unimplemented!() }
+//! #     ) -> Result<Self::Input, lite_server_worker::BackendError> {
+//! #         match request.payload {
+//! #             lite_server_worker::InboundPayload::Json(value) => Ok(value),
+//! #             lite_server_worker::InboundPayload::TritonBinary { head, .. } => Ok(head),
+//! #             lite_server_worker::InboundPayload::Raw { bytes, .. } => Ok(
+//! #                 serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()),
+//! #             ),
+//! #         }
+//! #     }
 //! #     async fn predict(
 //! #         &self,
-//! #         _input: Self::Input,
+//! #         input: Self::Input,
 //! #         _ctx: &lite_server_worker::RequestContext,
-//! #     ) -> Result<Self::Output, lite_server_worker::BackendError> { unimplemented!() }
+//! #     ) -> Result<Self::Output, lite_server_worker::BackendError> {
+//! #         Ok(input)
+//! #     }
 //! #     async fn encode_response(
 //! #         &self,
-//! #         _output: Self::Output,
+//! #         output: Self::Output,
 //! #         _ctx: &lite_server_worker::RequestContext,
-//! #     ) -> Result<lite_server_worker::WorkerResponse, lite_server_worker::BackendError> { unimplemented!() }
+//! #     ) -> Result<lite_server_worker::WorkerResponse, lite_server_worker::BackendError> {
+//! #         lite_server_worker::WorkerResponse::json(&output).map_err(|error| {
+//! #             lite_server_worker::BackendError::internal(format!("encode response: {error}"))
+//! #         })
+//! #     }
 //! # }
-//! fn main() {
-//!     lite_server_worker::run(Echo).expect("worker");
+//! fn main() -> Result<(), lite_server_worker::WorkerError> {
+//!     WorkerBuilder::new(Echo).run()?;
+//!     Ok(())
 //! }
 //! ```
 //!

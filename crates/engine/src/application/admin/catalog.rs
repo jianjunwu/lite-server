@@ -128,7 +128,7 @@ impl AdminUseCase {
         // one is used.
         let active = self
             .registry
-            .get_active_version(model_name)
+            .active_version(model_name)
             .and_then(|v| self.registry.get(model_name, Some(&v)));
         let model_type = active
             .as_ref()
@@ -180,7 +180,7 @@ impl AdminUseCase {
         if versions.is_empty() {
             return Err(AppError::ModelNotFound(model_name.to_string()));
         }
-        let active = self.registry.get_active_version(model_name);
+        let active = self.registry.active_version(model_name);
         let versions = versions
             .iter()
             .map(|mv| {
@@ -214,7 +214,7 @@ impl AdminUseCase {
     /// explicit version.
     #[must_use]
     pub fn model_ready(&self, model_name: &str, version: Option<&str>) -> ModelReadyState {
-        let active_version = self.registry.get_active_version(model_name);
+        let active_version = self.registry.active_version(model_name);
         match version {
             Some(v) => ModelReadyState {
                 version: Some(v.to_string()),
@@ -240,7 +240,7 @@ impl AdminUseCase {
     pub fn routing_or_active_version(&self, model_name: &str) -> Option<String> {
         self.registry
             .routing_pick(model_name)
-            .or_else(|| self.registry.get_active_version(model_name))
+            .or_else(|| self.registry.active_version(model_name))
     }
 
     /// Per-slot liveness facts for a loaded version. A Stopped registry
@@ -263,7 +263,7 @@ impl AdminUseCase {
         let outlier = self
             .worker_manager
             .inference_queue()
-            .get_outlier_state(model_name, version);
+            .outlier_state(model_name, version);
         let workers = (0..mv.workers.len())
             .map(|i| WorkerHealthFact {
                 ejected: outlier.as_ref().is_some_and(|o| o.is_ejected(i)),
@@ -310,7 +310,7 @@ impl AdminUseCase {
             let outlier = self
                 .worker_manager
                 .inference_queue()
-                .get_outlier_state(model_name, &version);
+                .outlier_state(model_name, &version);
             let ejected = (0..mv.workers.len())
                 .map(|i| outlier.as_ref().is_some_and(|o| o.is_ejected(i)))
                 .collect();

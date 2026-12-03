@@ -71,7 +71,7 @@ impl GrpcService {
                 None => self
                     .registry
                     .routing_pick(model_name)
-                    .or_else(|| self.registry.get_active_version(model_name))
+                    .or_else(|| self.registry.active_version(model_name))
                     .ok_or_else(|| {
                         // Gate unknown-model probes (see
                         // gate_unknown_model_grpc) — an unauthenticated probe
@@ -267,7 +267,7 @@ impl GrpcService {
             // skip-ejected/random). A bad pin → InvalidArgument.
             let outlier = self
                 .worker_manager
-                .get_outlier_state(model_name.as_str(), &resolved_version)
+                .outlier_state(model_name.as_str(), &resolved_version)
                 .await;
             let seq_registry = self.app_state.inference_queue.sequence_registry();
             let worker_id = crate::worker::pick_streaming_worker(

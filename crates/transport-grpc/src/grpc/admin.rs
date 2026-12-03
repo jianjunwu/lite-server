@@ -1427,7 +1427,7 @@ mod tests {
         assert!(resp.success);
         assert_eq!(resp.active_version, "2");
         // Active pointer + weight 100 on v2, 0 on v1.
-        assert_eq!(reg.get_active_version("act_m").as_deref(), Some("2"));
+        assert_eq!(reg.active_version("act_m").as_deref(), Some("2"));
         assert_eq!(reg.get("act_m", Some("2")).unwrap().weight, 100);
         assert_eq!(reg.get("act_m", Some("1")).unwrap().weight, 0);
     }

@@ -45,7 +45,7 @@ async fn access_log_middleware(
     };
     let resolved = match version {
         Some(v) => Some(v.to_string()),
-        None => state.registry.get_active_version(model),
+        None => state.registry.active_version(model),
     };
     let enabled = resolved
         .as_deref()

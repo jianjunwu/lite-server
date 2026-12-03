@@ -110,7 +110,7 @@ impl PyModelRegistry {
 
     /// get_active_version(name) -> str | None
     fn get_active_version(&self, name: &str) -> PyResult<Option<String>> {
-        Ok(self.inner.get_active_version(name))
+        Ok(self.inner.active_version(name))
     }
 
     /// list_loaded() -> list[dict]

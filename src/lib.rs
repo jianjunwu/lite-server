@@ -25,6 +25,9 @@ pub mod error {
     pub use engine::error::*;
     pub use transport_http::http::api_error::ProtocolError;
 }
+/// Crate-root alias for the application error type; `lite_server::error::AppError`
+/// stays the canonical path.
+pub use engine::error::AppError;
 pub use engine::inference_queue;
 pub use engine::metrics;
 pub use transport_grpc::grpc;

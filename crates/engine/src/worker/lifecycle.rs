@@ -1736,7 +1736,7 @@ impl WorkerManager {
     async fn enforce_max_loaded_versions(&self, model_name: &str) -> Result<(), AppError> {
         let max = self
             .registry
-            .get_strategy(model_name)
+            .strategy(model_name)
             .and_then(|s| s.max_loaded_versions);
         let Some(max) = max else { return Ok(()) };
 
@@ -2060,7 +2060,7 @@ impl WorkerManager {
     ) -> Result<bool, AppError> {
         let v = match version {
             Some(v) => v.to_string(),
-            None => match self.registry.get_active_version(model_name) {
+            None => match self.registry.active_version(model_name) {
                 Some(v) => v,
                 None => return Ok(false),
             },
@@ -2073,8 +2073,7 @@ impl WorkerManager {
             return Ok(false);
         };
         let old_config = mv.config.clone();
-        let was_active =
-            self.registry.get_active_version(model_name).as_deref() == Some(v.as_str());
+        let was_active = self.registry.active_version(model_name).as_deref() == Some(v.as_str());
 
         // Validate-then-swap — re-read
         // config.yaml from disk and apply model_defaults; any failure returns
@@ -5211,7 +5210,7 @@ class TestAPI(LitAPI):
             "H2: the restored version must run the PREVIOUS config (no warmup)"
         );
         assert_eq!(
-            registry.get_active_version(tag).as_deref(),
+            registry.active_version(tag).as_deref(),
             Some("1"),
             "H2: the active pointer must be restored"
         );
@@ -5335,7 +5334,7 @@ class TestAPI(LitAPI):
             "H2: the standby version must be restored to Ready"
         );
         assert_eq!(
-            registry.get_active_version(tag).as_deref(),
+            registry.active_version(tag).as_deref(),
             Some("1"),
             "H2: restoring a standby version must not steal the active pointer"
         );

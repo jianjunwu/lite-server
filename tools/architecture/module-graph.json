@@ -54,6 +54,10 @@
       "client_protocol"
     ],
     [
+      "engine",
+      "ids"
+    ],
+    [
       "engine::access_control",
       "engine::callback"
     ],

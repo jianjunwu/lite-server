@@ -65,7 +65,7 @@ pub(super) fn canary_pin(
 /// eviction on the resolved version.
 ///
 /// The protocol layer only passes parameters — the actual routing decision
-/// is delegated to the registry (`routing_pick` / `get_active_version`).
+/// is delegated to the registry (`routing_pick` / `active_version`).
 pub(super) fn resolve_bidi_version(
     registry: &ModelRegistry,
     model_name: &str,
@@ -78,7 +78,7 @@ pub(super) fn resolve_bidi_version(
             Some(p) => p,
             None => registry
                 .routing_pick(model_name)
-                .or_else(|| registry.get_active_version(model_name))
+                .or_else(|| registry.active_version(model_name))
                 .ok_or_else(|| {
                     err(Status::not_found(format!(
                         "{} has no active version",
