@@ -21,8 +21,6 @@ exclude_globs = [
     "**/tests.rs",
     "tests/**/*.rs",
     "benches/**/*.rs",
-    "spikes/**/*.rs",
-    "fuzz/**/*.rs",
     "**/snapshots/**",
 ]
 

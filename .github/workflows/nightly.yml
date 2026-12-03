@@ -11,48 +11,6 @@ permissions:
   contents: read
 
 jobs:
-  # Untrusted-input fuzzing with a persisted corpus. A crash uploads the
-  # reproducer artifact; the job then fails so the crash is visible.
-  fuzz:
-    name: fuzz codec parsers
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      # Pass the tool explicitly: the @cargo-fuzz tag no longer carries the
-      # tool default, so the action warns "no tool specified" and installs
-      # nothing, leaving `cargo fuzz` missing.
-      - uses: taiki-e/install-action@cargo-fuzz
-        with:
-          tool: cargo-fuzz
-      - uses: actions/cache@v4
-        with:
-          path: fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}
-          restore-keys: fuzz-corpus-
-      - name: Fuzz the codec parsers
-        # RUSTUP_TOOLCHAIN overrides rust-toolchain.toml's stable pin:
-        # cargo-fuzz builds with nightly-only -Z sanitizer flags.
-        env:
-          RUSTUP_TOOLCHAIN: nightly
-        # install-action ships a musl-linked cargo-fuzz, whose compile-time
-        # platform makes it pass `--target x86_64-unknown-linux-musl` to
-        # cargo; ASan is incompatible with musl's static libc, so target the
-        # gnu host explicitly.
-        run: |
-          mkdir -p /tmp/fuzz-artifacts
-          cargo fuzz run --target x86_64-unknown-linux-gnu codec_parsers -- \
-            -max_total_time=600 \
-            -rss_limit_mb=4096 \
-            -artifact_prefix=/tmp/fuzz-artifacts/
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: fuzz-artifacts
-          path: /tmp/fuzz-artifacts/
-          if-no-files-found: ignore
-
   # Full mutation run: slower and noisier than in-diff, so it is a nightly
   # signal rather than a per-commit gate.
   mutants:

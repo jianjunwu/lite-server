@@ -419,7 +419,7 @@ and registered at startup. Same-`model.py` compatibility is not a goal.
 
 ### Spike findings (2026-11-10)
 
-A standalone spike (`spikes/w7-sdk`) implemented this surface with an echo
+A standalone spike implemented this surface with an echo
 backend, object-safety probes, and the `unary_json` fixture at C1/C2. It
 resolved the async spelling and exposed four follow-ups:
 
@@ -434,8 +434,6 @@ resolved the async spelling and exposed four follow-ups:
 - `stream` borrowing `&self` conflicts with `&mut self` continuous batching;
   W13/W14 must choose between a `'static` stream, interior mutability, or
   declaring `STREAM` and `CONTINUOUS_BATCHING` mutually exclusive.
-
-Detailed evidence: `spikes/w7-sdk/FINDINGS.md`.
 
 ## Alternatives considered
 
@@ -479,7 +477,7 @@ the macro would be brittle and the capability truth would still need tests.
 
 - `Backend` compiles on the pinned toolchain with default methods and an
   `echo` backend implementing the core pipeline.
-- The W7 spike (`spikes/w7-sdk`) compiles the full surface, proves the dynamic
+- The W7 spike compiles the full surface, proves the dynamic
   edges object-safe, and passes `unary_json` at C1/C2; its findings are folded
   into this note.
 - Every Python method/feature in the mapping table has a Rust method or context
