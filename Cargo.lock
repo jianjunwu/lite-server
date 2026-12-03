@@ -901,7 +901,6 @@ dependencies = [
 name = "engine"
 version = "0.9.0-rc0"
 dependencies = [
- "anyhow",
  "arc-swap",
  "async-trait",
  "base64 0.22.1",

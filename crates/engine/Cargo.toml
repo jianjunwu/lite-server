@@ -55,7 +55,6 @@ zmq = { workspace = true }
 
 # errors
 thiserror = { workspace = true }
-anyhow = "1.0"
 
 # logging
 tracing = { workspace = true }

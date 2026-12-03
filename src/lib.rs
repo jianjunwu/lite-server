@@ -107,10 +107,16 @@ pub struct ServerOptions {
     pub hook_http_timeout: Option<f32>,
 }
 
+/// Run the server to completion on a dedicated tokio runtime.
+///
+/// Returns the concrete [`error::AppError`]: configuration failures arrive as
+/// `AppError::Config`, runtime failures keep the `Server error: ...` message
+/// the Python CLI surfaces. `anyhow`/boxed errors are a CLI-boundary choice,
+/// not part of this library signature.
 pub fn run_server(
     opts: ServerOptions,
     shutdown_rx: Option<oneshot::Receiver<()>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), error::AppError> {
     let ServerOptions {
         config,
         port,
@@ -192,7 +198,8 @@ pub fn run_server(
     };
     // One resolver owns precedence and validation; a bad float tunable fails
     // here instead of panicking at Duration::from_secs_f* during model load.
-    let resolved = config::ResolvedConfig::load(config.as_deref(), &cli_overrides)?;
+    let resolved = config::ResolvedConfig::load(config.as_deref(), &cli_overrides)
+        .map_err(error::AppError::from)?;
     let cfg = resolved.config();
 
     // Build the OTel layer (if enabled + feature) BEFORE logging::init so
@@ -230,7 +237,9 @@ pub fn run_server(
 
     rt.block_on(async {
         server.run(shutdown_rx).await.map_err(|e| {
-            Box::<dyn std::error::Error + Send + Sync>::from(format!("Server error: {}", e))
+            // Keep the "Server error:" prefix the Python CLI surfaces verbatim
+            // on startup failure (asserted by the serve lifecycle tests).
+            error::AppError::Internal(format!("Server error: {}", e))
         })
     })
 }

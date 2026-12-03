@@ -29,6 +29,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M16 | 0.9.0 | Rust public API: the engine's internal ports (`WorkerTransport`, `MetricsSink`, `ModelRepository`, `WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`) are sealed — only the engine crate may implement them; `HealthReporter` stays open (its implementation lives in transport-grpc); `Backend`/`ChatBackend` stay open to model authors; no HTTP/gRPC wire change |
 | M17 | 0.9.0 | Rust public API (additive): `ServerConfig::builder()`/`ServerConfigBuilder` with a validating `build()`; the crate-private `WorkerLaunchSpec` and the request-part structs (`ResolvedRequestParts`, `ExecutionContextParts`) gain checked builders; public fields and `Default` still work; `ServerConfig`/`CorsPolicy` gain `PartialEq`; no HTTP/gRPC wire change |
 | M18 | 0.9.0 | Rust public API: `AppError::VersionNotFound`/`VersionAlreadyLoaded` are struct variants with typed `{ model: ModelId, version: VersionId }` fields; the public `AppError`, `QueueError`, `PickError`, `LpmError`, `ConfigPatchError`, `CanaryWeightsError`, `CodecError`, `HandshakeParseError`, and `ArgsError` enums are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
+| M19 | 0.9.0 | Rust public API: `run_server` returns `Result<(), AppError>` instead of a boxed `dyn Error`; `anyhow` stays at the CLI/binary boundary and is no longer a dependency of the engine library; no HTTP/gRPC wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -697,3 +698,41 @@ Add `_ => ...` to any `match` on `AppError`, `QueueError`, `PickError`,
 **Wire impact:** none — every `Display` string, HTTP status/error code,
 retry classification, and gRPC status mapping is byte-identical; the change
 is Rust API shape only.
+
+## M19 — `run_server` returns the concrete `AppError`; `anyhow` is CLI-only (0.9.0)
+
+**What changed:** `lite_server::run_server` changed its return type from
+`Result<(), Box<dyn std::error::Error + Send + Sync>>` to
+`Result<(), lite_server::error::AppError>`. Internally, configuration-load
+failures convert through the existing `From<ConfigError> for AppError`
+bridge (`AppError::Config`), and server-run failures are wrapped as
+`AppError::Internal` with the same `Server error: ...` message the Python
+CLI surfaces today. The blanket `From<anyhow::Error> for AppError` and
+`From<Box<dyn std::error::Error + Send + Sync>> for AppError` bridges were
+removed from the engine, and the engine crate no longer depends on
+`anyhow`: the library boundary speaks concrete errors, and `anyhow` (or a
+boxed error) remains a choice of the CLI/binary process boundary, which is
+unaffected.
+
+**Who is affected:** Rust embedders that called `lite_server::run_server`
+and matched on, or converted, the boxed error. Callers that only printed or
+logged the error (`Display`) keep working unchanged.
+
+**Migrate:**
+
+```rust
+// old
+let result: Result<(), Box<dyn std::error::Error + Send + Sync>> =
+    lite_server::run_server(opts, shutdown_rx);
+
+// new
+let result: Result<(), lite_server::error::AppError> =
+    lite_server::run_server(opts, shutdown_rx);
+```
+
+At a process boundary that still wants a boxed or `anyhow` error, convert
+explicitly (`Box::from(err)` / `anyhow::Error::from(err)`) — `AppError`
+implements `std::error::Error`.
+
+**Wire impact:** none — the change is Rust API shape only; HTTP/gRPC
+responses, status codes, and error text are unchanged.

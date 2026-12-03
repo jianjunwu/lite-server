@@ -650,24 +650,12 @@ impl From<client_protocol::CodecError> for AppError {
     }
 }
 
-impl From<anyhow::Error> for AppError {
-    fn from(err: anyhow::Error) -> Self {
-        AppError::Internal(err.to_string())
-    }
-}
-
 /// A configuration failure reached while building a transport. Config errors
-/// are client/operator errors (HTTP 400), not internal failures, so they must
-/// not fall through the generic `anyhow` → `Internal` bridge.
+/// are client/operator errors (HTTP 400), not internal failures, so they map
+/// to the dedicated `Config` variant instead of `Internal`.
 impl From<crate::config::ConfigError> for AppError {
     fn from(err: crate::config::ConfigError) -> Self {
         AppError::Config(err.to_string())
-    }
-}
-
-impl From<Box<dyn std::error::Error + Send + Sync>> for AppError {
-    fn from(err: Box<dyn std::error::Error + Send + Sync>) -> Self {
-        AppError::Internal(err.to_string())
     }
 }
 

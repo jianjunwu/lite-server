@@ -74,6 +74,17 @@ fn public_paths_and_constructors_are_stable() {
     assert!(lite_server::ids::RouteId::try_new("bad\nroute").is_err());
 }
 
+/// `run_server` is part of the published surface and returns the concrete
+/// `AppError` — anyhow/boxed errors stay at the CLI boundary. A fn-pointer
+/// binding freezes the exact signature without booting a server.
+#[test]
+fn run_server_returns_concrete_app_error() {
+    let _run: fn(
+        lite_server::ServerOptions,
+        Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<(), lite_server::error::AppError> = lite_server::run_server;
+}
+
 /// Paths that moved into workspace crates during the 0.9.0 split but must
 /// keep resolving through the facade with the same types. Each line is a
 /// compile-time assertion against facade drift.

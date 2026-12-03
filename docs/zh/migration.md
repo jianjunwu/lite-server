@@ -27,6 +27,7 @@
 | M16 | 0.9.0 | Rust 公共 API：引擎内部端口（`WorkerTransport`、`MetricsSink`、`ModelRepository`、`WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`）已密封——只有引擎 crate 能实现它们；`HealthReporter` 保持开放（其实现位于 transport-grpc）；`Backend`/`ChatBackend` 对模型作者保持开放；HTTP/gRPC wire 不变 |
 | M17 | 0.9.0 | Rust 公共 API（增量）：新增 `ServerConfig::builder()`/`ServerConfigBuilder`，`build()` 带校验；crate 内部的 `WorkerLaunchSpec` 与请求部件结构（`ResolvedRequestParts`、`ExecutionContextParts`）新增受检 builder；公共字段与 `Default` 照常可用；`ServerConfig`/`CorsPolicy` 新增 `PartialEq`；HTTP/gRPC wire 不变 |
 | M18 | 0.9.0 | Rust 公共 API：`AppError::VersionNotFound`/`VersionAlreadyLoaded` 改为携带 `{ model: ModelId, version: VersionId }` 类型化字段的结构体变体；`AppError`、`QueueError`、`PickError`、`LpmError`、`ConfigPatchError`、`CanaryWeightsError`、`CodecError`、`HandshakeParseError`、`ArgsError` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
+| M19 | 0.9.0 | Rust 公共 API：`run_server` 返回 `Result<(), AppError>`，不再返回装箱的 `dyn Error`；`anyhow` 仅保留在 CLI/二进制边界，不再是 engine 库依赖；HTTP/gRPC wire 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -601,3 +602,38 @@ match err {
 
 **Wire 影响：** 无——所有 `Display` 字符串、HTTP 状态码/错误码、重试分类
 与 gRPC 状态映射逐字节不变；本变更仅涉及 Rust API 形态。
+
+## M19 — `run_server` 返回具体的 `AppError`；`anyhow` 仅限 CLI（0.9.0）
+
+**变更内容：** `lite_server::run_server` 的返回类型由
+`Result<(), Box<dyn std::error::Error + Send + Sync>>` 改为
+`Result<(), lite_server::error::AppError>`。内部配置加载失败通过既有的
+`From<ConfigError> for AppError` 桥接转换（`AppError::Config`）；服务运行
+失败包装为 `AppError::Internal`，并保留 Python CLI 当前展示的
+`Server error: ...` 消息。engine 中泛化的
+`From<anyhow::Error> for AppError` 与
+`From<Box<dyn std::error::Error + Send + Sync>> for AppError` 桥接已删除，
+engine crate 不再依赖 `anyhow`：库边界使用具体错误类型，`anyhow`（或装箱
+错误）仍是 CLI/二进制进程边界的选择，该边界行为不变。
+
+**影响人群：** 调用了 `lite_server::run_server` 并对装箱错误做模式匹配或
+转换的 Rust 嵌入方。仅打印或记录错误（`Display`）的调用方无需改动。
+
+**迁移方式：**
+
+```rust
+// old
+let result: Result<(), Box<dyn std::error::Error + Send + Sync>> =
+    lite_server::run_server(opts, shutdown_rx);
+
+// new
+let result: Result<(), lite_server::error::AppError> =
+    lite_server::run_server(opts, shutdown_rx);
+```
+
+在仍需要装箱或 `anyhow` 错误的进程边界，请显式转换
+（`Box::from(err)` / `anyhow::Error::from(err)`）——`AppError` 实现了
+`std::error::Error`。
+
+**Wire 影响：** 无——本变更仅涉及 Rust API 形态；HTTP/gRPC 响应、状态码
+与错误文本均不变。
