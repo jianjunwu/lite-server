@@ -154,10 +154,20 @@ jobs:
 
   # Public API compatibility against the PR base ref. Internal crates are
   # publish=false and excluded; only the `lite-server` facade is checked.
+  #
+  # cargo-semver-checks cannot follow cross-crate `pub use` re-exports
+  # (obi1kenobi/cargo-semver-checks#638), so a plain run against the split
+  # workspace reports the entire re-exported API as missing. The job therefore
+  # generates rustdoc JSON for the whole workspace and splices the re-exported
+  # crates into the facade JSON with tools/semver_facade_rustdoc.py before
+  # running the check; the merged JSON is exactly the surface rustc resolves.
   semver:
     name: public API semver check
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    env:
+      RUSTC_BOOTSTRAP: "1"
+      RUSTDOCFLAGS: "-Z unstable-options --document-private-items --document-hidden-items --output-format=json --cap-lints=allow"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -165,10 +175,36 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install system dependencies (Linux)
         run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
-      - uses: obi1kenobi/cargo-semver-checks-action@v2
+      - uses: taiki-e/install-action@cargo-semver-checks
+      - name: Check out the baseline ref
+        uses: actions/checkout@v4
         with:
-          package: lite-server
-          baseline-rev: origin/${{ github.event.pull_request.base.ref }}
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .semver-baseline
+      - name: Generate the baseline rustdoc JSON
+        working-directory: .semver-baseline
+        run: cargo doc -p lite-server --all-features
+      - name: Generate the current workspace rustdoc JSON
+        run: cargo doc --workspace --no-deps --all-features
+      - name: Splice workspace re-exports into the facade JSON
+        run: |
+          deps=()
+          for f in target/doc/*.json; do
+            case "$f" in
+              *lite_server.json|*lite_server_core.json) ;;
+              *) deps+=(--dep "$f") ;;
+            esac
+          done
+          python3 tools/semver_facade_rustdoc.py \
+            --facade target/doc/lite_server.json \
+            "${deps[@]}" \
+            --baseline .semver-baseline/target/doc/lite_server.json \
+            --out target/semver-facade-merged.json
+      - name: Run cargo-semver-checks
+        run: |
+          cargo semver-checks check-release \
+            --current-rustdoc target/semver-facade-merged.json \
+            --baseline-rustdoc .semver-baseline/target/doc/lite_server.json
 
   # Test-effectiveness signal: run mutation testing only over the PR's changed
   # lines. In-diff keeps the PR feedback bounded; the full run lives in the
