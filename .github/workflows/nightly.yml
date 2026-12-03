@@ -78,6 +78,4 @@ jobs:
         # No fixed --timeout: it would also bound the baseline, which runs
         # the full lib + e2e suite. With only a multiplier the baseline is
         # unbounded and each mutant is capped at 2x the baseline test time.
-        # --test-workspace: the rust_worker e2e tests exec the echo-worker
-        # binary, which only exists when the whole workspace is built.
-        run: cargo mutants --jobs 2 --timeout-multiplier 2 --test-workspace=true
+        run: cargo mutants --jobs 2 --timeout-multiplier 2

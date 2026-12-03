@@ -35,11 +35,19 @@ fn echo_worker_bin() -> PathBuf {
         .join("target")
         .join("debug")
         .join("echo-worker");
-    assert!(
-        candidate.is_file(),
-        "missing {} — build it with `cargo build -p worker-runtime --bin echo-worker`",
-        candidate.display()
-    );
+    if !candidate.is_file() {
+        // Package-scoped runs (`cargo test -p lite-server`, cargo-mutants'
+        // baseline) build only this package's targets, so the sibling
+        // reference backend is missing; build it on demand. Nested cargo is
+        // safe here: the outer cargo is executing tests, not holding the
+        // target lock (same pattern as trybuild).
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-p", "worker-runtime", "--bin", "echo-worker"])
+            .current_dir(project_root())
+            .status()
+            .expect("spawn cargo build for echo-worker");
+        assert!(status.success(), "cargo build -p worker-runtime --bin echo-worker failed");
+    }
     candidate
 }
 
