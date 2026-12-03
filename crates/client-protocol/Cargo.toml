@@ -8,6 +8,7 @@ description = "Boundary IR, codec contract, and canonical errors for lite-server
 publish = false
 
 [dependencies]
+ids = { workspace = true }
 worker-protocol = { workspace = true }
 
 bytes = { workspace = true }

@@ -203,7 +203,7 @@ workspace crates and owns process wiring (`app/`, `server/`, `preflight`,
 | Crate | Role |
 |-------|------|
 | `engine` | Application core: use cases (infer / stream / admin), domain types, model registry, inference queue, metrics, worker supervision, config, errors |
-| `ids` | Shared typed identifiers; dependency-free leaf used by engine and worker crates |
+| `ids` | Shared scalar boundary vocabulary (typed IDs, `RetryClass`); dependency-free leaf used by engine and worker crates |
 | `client-protocol` | Boundary IR (`InferEnvelope` / `InferOutput`) and the `ProtocolCodec` contract; a transport-free leaf crate |
 | `codec-native` / `codec-kserve` / `codec-openai` | Client-protocol codecs: native `/v2`, KServe V2, OpenAI `/v1` |
 | `transport-common` | Shared adapter state (`AppState`), admission tiers, rate limiting, shutdown tracking |
@@ -251,8 +251,9 @@ outbound ports (traits in engine) ◄── implemented by adapters wired
   `Backend`/`ChatBackend` traits are a different axis and intentionally stay
   open to model authors, under an additive-only rule (new methods ship with
   defaults or capability gating).
-- Shared typed identifiers live in the dependency-free `ids` leaf so the
-  engine and worker axes can use the same types without an inverted edge.
+- Shared typed identifiers and the `RetryClass` retry vocabulary live in the
+  dependency-free `ids` leaf so the engine, transport, and worker axes can use
+  the same types without an inverted edge.
 
 ### Layered Request Context
 

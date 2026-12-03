@@ -2,6 +2,7 @@ use crate::application::InferenceDeps;
 use crate::error::{AppError, ModelErrorData};
 use crate::registry::types::ModelType;
 use crate::worker::protocol::WorkerResponseStatus;
+use client_protocol::RetryClass;
 use liteserver_proto::liteserver as pb;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -397,16 +398,19 @@ pub(crate) fn materialize_step_outputs(
     Ok(StepResults { values: out, meta })
 }
 
-/// Retry classification — only transient worker-side failures
-/// retry. 5xx model errors (upstream overload/crash race) and timeouts are
-/// transient; 4xx is a deterministic client contract (retrying cannot fix
-/// it), queue pressure retrying makes worse, and crashes/readiness belong to
-/// the autoload path, not the retry path.
-pub(crate) fn is_retryable_error(e: &AppError) -> bool {
+/// Ensemble step retry policy — deliberately narrower than the engine's
+/// general `AppError::retry_class` mapping table (the wire authority). Only
+/// transient worker-inference failures retry: 5xx model errors (upstream
+/// overload/crash race) and inference timeouts are transient; 4xx is a
+/// deterministic client contract (retrying cannot fix it), queue pressure
+/// retrying makes worse, and crashes/readiness belong to the autoload path,
+/// not the retry path. Pinned by a table-driven test so a later edit cannot
+/// silently widen or narrow the policy.
+pub(crate) fn ensemble_step_retry_class(e: &AppError) -> RetryClass {
     match e {
-        AppError::InferenceTimeout(_) => true,
-        AppError::ModelError(data) => data.status_code >= 500,
-        _ => false,
+        AppError::InferenceTimeout(_) => RetryClass::Retryable,
+        AppError::ModelError(data) if data.status_code >= 500 => RetryClass::Retryable,
+        _ => RetryClass::NotRetryable,
     }
 }
 
@@ -722,10 +726,10 @@ pub(crate) async fn execute_step(
     };
 
     // Worker-inference retry loop — submit → bounded wait →
-    // classify. Retryable errors (5xx/timeout, is_retryable_error) re-enter
-    // with exponential backoff and a fresh uid (queue identity) while the
-    // payload (Bytes refcount) and meta (Arc clone) are reused. 4xx, queue
-    // pressure and crashes fall through immediately.
+    // classify. Retryable errors (5xx/timeout, ensemble_step_retry_class)
+    // re-enter with exponential backoff and a fresh uid (queue identity)
+    // while the payload (Bytes refcount) and meta (Arc clone) are reused.
+    // 4xx, queue pressure and crashes fall through immediately.
     let mut attempt: u32 = 0;
     let mut backoff = Duration::from_millis(50);
     loop {
@@ -809,7 +813,7 @@ pub(crate) async fn execute_step(
         match result {
             Ok((value, meta)) => return materialize_step_outputs(step, value, meta),
             Err(e) => {
-                if attempt < step.retries && is_retryable_error(&e) {
+                if attempt < step.retries && ensemble_step_retry_class(&e).is_retryable() {
                     // Don't sleep past the step budget — the next attempt
                     // would fail immediately anyway (fast-fail, deadline
                     // row semantics).

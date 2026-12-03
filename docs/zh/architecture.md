@@ -218,7 +218,7 @@ sender.close()  ──►  DecoupledResponse{is_final=true}（终结帧）
 
 | Crate | 职责 |
 |-------|------|
-| `ids` | 共享类型化标识符；`engine` 与各 worker crate 共用的无依赖叶子 |
+| `ids` | 共享标量边界词汇（类型化 ID、`RetryClass`）；`engine` 与各 worker crate 共用的无依赖叶子 |
 
 ### Python 包（`python/lite_server/`）
 

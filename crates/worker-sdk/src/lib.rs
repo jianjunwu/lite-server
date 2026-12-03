@@ -15,7 +15,7 @@ pub use context::{
     BatchContext, Cancellation, ChangeContext, ChangeOutcome, RequestContext, SetupContext,
     TeardownContext, WorkerConfig,
 };
-pub use error::{BackendError, ErrorKind};
+pub use error::{BackendError, ErrorKind, RetryClass};
 pub use metrics::{AcceleratorReading, MetricId, MetricKind, MetricsHandle, MetricsSnapshot};
 pub use routes::{ModelInfo, RouteContext, RouteRequest, RouteResponse, RouteSpec, ServerProxy};
 pub use sender::{

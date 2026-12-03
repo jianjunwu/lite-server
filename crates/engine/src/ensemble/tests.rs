@@ -1,5 +1,6 @@
 use crate::error::{AppError, ModelErrorData};
 use bytes::Bytes;
+use client_protocol::RetryClass;
 use futures::stream::FuturesUnordered;
 use indexmap::IndexMap;
 use liteserver_proto::liteserver as pb;
@@ -2259,54 +2260,58 @@ ensemble:
     assert!(err.to_string().contains("on_error"), "got: {err}");
 }
 
-/// Retry classification — only 5xx worker errors and timeouts
-/// retry; 4xx (client contract), queue pressure and crashes never do
-/// (a 4xx is deterministic, a QueueFull retry makes pressure worse).
+/// The ensemble step retry policy is deliberately narrower than the engine's
+/// general `AppError::retry_class` wire table: only transient
+/// worker-inference failures (inference timeouts, 5xx model errors) retry.
+/// The table pins every arm — a model-author 429, an idle timeout, queue
+/// pressure, crashes, and readiness all stay non-retryable — so a later edit
+/// cannot silently widen or narrow the policy.
 #[test]
-fn e6_retryable_error_classification() {
-    let err_500 = AppError::ModelError(Box::new(ModelErrorData {
-        status_code: 500,
-        error_type: "model_error".into(),
-        detail: "boom".into(),
-        code: None,
-        param: None,
-        headers: None,
-    }));
-    let err_503 = AppError::ModelError(Box::new(ModelErrorData {
-        status_code: 503,
-        error_type: "model_error".into(),
-        detail: "overloaded".into(),
-        code: None,
-        param: None,
-        headers: None,
-    }));
-    let err_400 = AppError::ModelError(Box::new(ModelErrorData {
-        status_code: 400,
-        error_type: "invalid".into(),
-        detail: "bad input".into(),
-        code: None,
-        param: None,
-        headers: None,
-    }));
-    assert!(is_retryable_error(&err_500), "5xx must retry");
-    assert!(is_retryable_error(&err_503), "5xx must retry");
-    assert!(!is_retryable_error(&err_400), "4xx must NOT retry");
-    assert!(
-        is_retryable_error(&AppError::InferenceTimeout("t".into())),
-        "timeouts must retry"
-    );
-    assert!(
-        !is_retryable_error(&AppError::QueueFull("full".into())),
-        "queue pressure must NOT retry"
-    );
-    assert!(
-        !is_retryable_error(&AppError::WorkerCrashed("crash".into())),
-        "worker crashes must NOT retry"
-    );
-    assert!(
-        !is_retryable_error(&AppError::ModelNotReady("not ready".into())),
-        "readiness must NOT retry"
-    );
+fn ensemble_step_retry_class_policy_is_pinned() {
+    fn model_error(status_code: u16) -> AppError {
+        AppError::ModelError(Box::new(ModelErrorData {
+            status_code,
+            error_type: "model_error".into(),
+            detail: "boom".into(),
+            code: None,
+            param: None,
+            headers: None,
+        }))
+    }
+    let cases: Vec<(AppError, RetryClass)> = vec![
+        (
+            AppError::InferenceTimeout("t".into()),
+            RetryClass::Retryable,
+        ),
+        (model_error(500), RetryClass::Retryable),
+        (model_error(503), RetryClass::Retryable),
+        (model_error(599), RetryClass::Retryable),
+        (model_error(400), RetryClass::NotRetryable),
+        // The wire table classifies a model-author 429 retryable; the
+        // ensemble step policy retries 5xx only.
+        (model_error(429), RetryClass::NotRetryable),
+        (
+            AppError::IdleTimeout("idle".into()),
+            RetryClass::NotRetryable,
+        ),
+        (AppError::QueueFull("full".into()), RetryClass::NotRetryable),
+        (
+            AppError::WorkerCrashed("crash".into()),
+            RetryClass::NotRetryable,
+        ),
+        (
+            AppError::ModelNotReady("not ready".into()),
+            RetryClass::NotRetryable,
+        ),
+        (AppError::Validation("bad".into()), RetryClass::NotRetryable),
+    ];
+    for (err, expected) in cases {
+        assert_eq!(
+            ensemble_step_retry_class(&err),
+            expected,
+            "ensemble step retry policy drifted for {err:?}"
+        );
+    }
 }
 
 // === MIMO json aliases — path projection ===

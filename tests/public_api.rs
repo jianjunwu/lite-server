@@ -141,6 +141,13 @@ fn split_moved_paths_still_resolve() {
     // `engine::worker::interpreter`).
     #[allow(unused_imports)]
     use lite_server::python as _python_compat;
+
+    // `RetryClass` lives in the `ids` leaf but keeps resolving at its
+    // historical client-protocol path; both names are the same type.
+    let class: lite_server::ids::RetryClass = client_protocol::RetryClass::RetryAfter(2);
+    assert_eq!(class.retry_after_secs(), Some(2));
+    assert!(client_protocol::RetryClass::Retryable.is_retryable());
+    assert!(!client_protocol::RetryClass::NotRetryable.is_retryable());
 }
 
 /// `ServerConfig` keeps its public fields and `Default`, and the additive

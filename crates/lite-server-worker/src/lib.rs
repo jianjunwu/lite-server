@@ -60,7 +60,7 @@ pub use worker_sdk::{
     AcceleratorReading, ActiveSequence, BackendError, BatchContext, BidiChunk, BidiOpen,
     BidiSender, BidiSession, Cancellation, ChangeContext, ChangeOutcome, DecoupledSender,
     ErrorKind, Headers, InboundPayload, InboundRequest, Method, MetricId, MetricKind,
-    MetricsHandle, MetricsSnapshot, ModelInfo, RequestContext, RequestMeta, RouteContext,
-    RouteRequest, RouteResponse, RouteSpec, SequenceId, ServerProxy, SetupContext, TeardownContext,
-    WorkerConfig, WorkerResponse,
+    MetricsHandle, MetricsSnapshot, ModelInfo, RequestContext, RequestMeta, RetryClass,
+    RouteContext, RouteRequest, RouteResponse, RouteSpec, SequenceId, ServerProxy, SetupContext,
+    TeardownContext, WorkerConfig, WorkerResponse,
 };

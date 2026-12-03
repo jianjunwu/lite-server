@@ -5,6 +5,10 @@
 
 use crate::wire::Headers;
 
+// The shared retry vocabulary lives in the dependency-free `ids` leaf and is
+// re-exported here so worker authors name one type across both axes.
+pub use ids::RetryClass;
+
 /// Stable error class carried into the structured wire body.
 ///
 /// `#[non_exhaustive]`: new classes may be added, so downstream `match`es
@@ -146,8 +150,31 @@ impl BackendError {
         &self.headers
     }
 
+    /// Retryability classification in the shared [`RetryClass`] vocabulary.
+    ///
+    /// A retryable error carrying a parseable `Retry-After` header yields
+    /// [`RetryClass::RetryAfter`] with the hint in seconds; any other
+    /// retryable error yields [`RetryClass::Retryable`]; a non-retryable
+    /// error yields [`RetryClass::NotRetryable`]. The stored flag,
+    /// constructors, and wire rendering are unchanged.
+    pub fn retry_class(&self) -> RetryClass {
+        if !self.retryable {
+            return RetryClass::NotRetryable;
+        }
+        match self
+            .headers
+            .get("retry-after")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            Some(secs) => RetryClass::RetryAfter(secs),
+            None => RetryClass::Retryable,
+        }
+    }
+
+    /// Whether retrying the identical request can succeed — a compatibility
+    /// shim over [`BackendError::retry_class`].
     pub fn retryable(&self) -> bool {
-        self.retryable
+        self.retry_class().is_retryable()
     }
 
     /// Attach response headers to the error (for example `Retry-After`).
@@ -202,5 +229,45 @@ mod tests {
         assert_eq!(err.status_code(), Some(422));
         assert_eq!(err.code(), Some("too_long"));
         assert_eq!(err.kind(), ErrorKind::ModelError);
+    }
+
+    #[test]
+    fn retry_class_follows_the_stored_flag() {
+        assert_eq!(
+            BackendError::unavailable("worker restarting").retry_class(),
+            RetryClass::Retryable
+        );
+        for err in [
+            BackendError::invalid_request("bad shape"),
+            BackendError::not_found("no such model"),
+            BackendError::internal("boom"),
+            BackendError::deadline_exceeded("deadline elapsed"),
+            BackendError::unsupported("bidi"),
+            BackendError::model_error(503, "overloaded", "try later", Headers::new()),
+        ] {
+            assert_eq!(err.retry_class(), RetryClass::NotRetryable, "{err}");
+            assert!(!err.retryable(), "the shim agrees: {err}");
+        }
+    }
+
+    #[test]
+    fn retry_class_reads_a_parseable_retry_after_header() {
+        let mut headers = Headers::new();
+        headers.insert("Retry-After", "5");
+        let err = BackendError::unavailable("overloaded").with_headers(headers);
+        assert_eq!(err.retry_class(), RetryClass::RetryAfter(5));
+        assert!(err.retryable(), "the shim agrees with retry_class");
+
+        // An unparseable hint keeps the plain retryable class.
+        let mut headers = Headers::new();
+        headers.insert("retry-after", "soon");
+        let err = BackendError::unavailable("overloaded").with_headers(headers);
+        assert_eq!(err.retry_class(), RetryClass::Retryable);
+
+        // A hint on a non-retryable error does not make it retryable.
+        let mut headers = Headers::new();
+        headers.insert("retry-after", "5");
+        let err = BackendError::internal("boom").with_headers(headers);
+        assert_eq!(err.retry_class(), RetryClass::NotRetryable);
     }
 }

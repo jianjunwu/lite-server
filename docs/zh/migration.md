@@ -28,6 +28,7 @@
 | M17 | 0.9.0 | Rust 公共 API（增量）：新增 `ServerConfig::builder()`/`ServerConfigBuilder`，`build()` 带校验；crate 内部的 `WorkerLaunchSpec` 与请求部件结构（`ResolvedRequestParts`、`ExecutionContextParts`）新增受检 builder；公共字段与 `Default` 照常可用；`ServerConfig`/`CorsPolicy` 新增 `PartialEq`；HTTP/gRPC wire 不变 |
 | M18 | 0.9.0 | Rust 公共 API：`AppError::VersionNotFound`/`VersionAlreadyLoaded` 改为携带 `{ model: ModelId, version: VersionId }` 类型化字段的结构体变体；`AppError`、`QueueError`、`PickError`、`LpmError`、`ConfigPatchError`、`CanaryWeightsError`、`CodecError`、`HandshakeParseError`、`ArgsError` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
 | M19 | 0.9.0 | Rust 公共 API：`run_server` 返回 `Result<(), AppError>`，不再返回装箱的 `dyn Error`；`anyhow` 仅保留在 CLI/二进制边界，不再是 engine 库依赖；HTTP/gRPC wire 不变 |
+| M20 | 0.9.0 | Rust 公共 API：`RetryClass` 移至无依赖的 `ids` crate，并在原路径 `client_protocol::RetryClass` 原样再导出；`BackendError` 新增 `retry_class()`，`retryable()` 保留为兼容 shim；ensemble 步骤重试策略命名为 `ensemble_step_retry_class`；重试行为与 HTTP/gRPC wire 均不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -607,10 +608,9 @@ match err {
 
 **变更内容：** `lite_server::run_server` 的返回类型由
 `Result<(), Box<dyn std::error::Error + Send + Sync>>` 改为
-`Result<(), lite_server::error::AppError>`。内部配置加载失败通过既有的
-`From<ConfigError> for AppError` 桥接转换（`AppError::Config`）；服务运行
-失败包装为 `AppError::Internal`，并保留 Python CLI 当前展示的
-`Server error: ...` 消息。engine 中泛化的
+`Result<(), lite_server::error::AppError>`。配置加载与服务运行失败使用
+`AppError::Startup`，其 Display 不附加前缀（`Server error: ...`
+逐字节不变）；协议映射仍走 internal-error 行。engine 中泛化的
 `From<anyhow::Error> for AppError` 与
 `From<Box<dyn std::error::Error + Send + Sync>> for AppError` 桥接已删除，
 engine crate 不再依赖 `anyhow`：库边界使用具体错误类型，`anyhow`（或装箱
@@ -637,3 +637,29 @@ let result: Result<(), lite_server::error::AppError> =
 
 **Wire 影响：** 无——本变更仅涉及 Rust API 形态；HTTP/gRPC 响应、状态码
 与错误文本均不变。
+
+## M20 — 统一重试词汇：`RetryClass` 归入 `ids`（0.9.0）
+
+**变更内容：** `RetryClass`（`NotRetryable` / `Retryable` /
+`RetryAfter(secs)`）由 `client-protocol` 移至无依赖的 `ids` 叶子 crate，
+client 轴与 worker 轴自此共享同一套重试词汇。该类型在原路径
+（`client_protocol::RetryClass` 与 `client_protocol::error::RetryClass`）
+原样再导出，既有 import 无需改动即可继续编译。`BackendError`
+（worker-sdk）新增 `retry_class() -> RetryClass`：可重试且携带可解析
+`Retry-After` 头的错误归类为 `RetryAfter(seconds)`，其余可重试错误归类为
+`Retryable`，不可重试错误归类为 `NotRetryable`；
+`BackendError::retryable()` 保留为兼容 shim，以
+`retry_class().is_retryable()` 实现；`RetryClass` 同时从 `worker_sdk` 与
+`lite_server_worker` 再导出。ensemble 的步骤重试策略现命名为
+`ensemble_step_retry_class`，并刻意保持比 engine 通用
+`AppError::retry_class` wire 映射表更窄（仅推理超时与 5xx 模型错误重试）；
+engine 映射表仍是 wire 权威。
+
+**影响人群：** 按路径引用该枚举的 Rust 使用方——原路径仍可解析，绝大多数
+代码无需改动。此前读取布尔 `retryable()` 的 worker 作者可改用
+`BackendError::retry_class()` 获取含退避提示的完整分类。
+
+**迁移方式：** 无需修改代码；`use client_protocol::RetryClass` 照常可用，
+后续请优先使用规范路径 `ids::RetryClass`。
+
+**Wire 影响：** 无——重试行为、退避提示与所有 HTTP/gRPC 响应逐字节不变。

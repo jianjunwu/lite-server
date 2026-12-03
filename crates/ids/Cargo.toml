@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Shared typed identifiers for the lite-server core and worker boundaries"
+description = "Shared scalar boundary vocabulary (typed IDs, RetryClass) for the lite-server core and worker boundaries"
 publish = false
 
 [lints]

@@ -10,6 +10,10 @@
       "worker_protocol"
     ],
     [
+      "client_protocol::error",
+      "ids"
+    ],
+    [
       "client_protocol::ir",
       "client_protocol::error"
     ],
@@ -176,6 +180,10 @@
     [
       "engine::domain",
       "worker_protocol"
+    ],
+    [
+      "engine::ensemble",
+      "client_protocol"
     ],
     [
       "engine::ensemble",
@@ -1052,6 +1060,10 @@
     [
       "worker_sdk::context",
       "worker_sdk::wire"
+    ],
+    [
+      "worker_sdk::error",
+      "ids"
     ],
     [
       "worker_sdk::error",

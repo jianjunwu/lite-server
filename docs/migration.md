@@ -30,6 +30,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M17 | 0.9.0 | Rust public API (additive): `ServerConfig::builder()`/`ServerConfigBuilder` with a validating `build()`; the crate-private `WorkerLaunchSpec` and the request-part structs (`ResolvedRequestParts`, `ExecutionContextParts`) gain checked builders; public fields and `Default` still work; `ServerConfig`/`CorsPolicy` gain `PartialEq`; no HTTP/gRPC wire change |
 | M18 | 0.9.0 | Rust public API: `AppError::VersionNotFound`/`VersionAlreadyLoaded` are struct variants with typed `{ model: ModelId, version: VersionId }` fields; the public `AppError`, `QueueError`, `PickError`, `LpmError`, `ConfigPatchError`, `CanaryWeightsError`, `CodecError`, `HandshakeParseError`, and `ArgsError` enums are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
 | M19 | 0.9.0 | Rust public API: `run_server` returns `Result<(), AppError>` instead of a boxed `dyn Error`; `anyhow` stays at the CLI/binary boundary and is no longer a dependency of the engine library; no HTTP/gRPC wire change |
+| M20 | 0.9.0 | Rust public API: `RetryClass` moved to the dependency-free `ids` crate and is re-exported unchanged at `client_protocol::RetryClass`; `BackendError` gains `retry_class()` with `retryable()` kept as a shim; the ensemble step retry policy is named `ensemble_step_retry_class`; no retry behavior or HTTP/gRPC wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -703,11 +704,11 @@ is Rust API shape only.
 
 **What changed:** `lite_server::run_server` changed its return type from
 `Result<(), Box<dyn std::error::Error + Send + Sync>>` to
-`Result<(), lite_server::error::AppError>`. Internally, configuration-load
-failures convert through the existing `From<ConfigError> for AppError`
-bridge (`AppError::Config`), and server-run failures are wrapped as
-`AppError::Internal` with the same `Server error: ...` message the Python
-CLI surfaces today. The blanket `From<anyhow::Error> for AppError` and
+`Result<(), lite_server::error::AppError>`. Configuration-load and
+server-run failures use `AppError::Startup`, whose Display is the original
+startup text with no added prefix (`Server error: ...` stays byte-identical);
+its protocol mapping remains the internal-error row. The blanket
+`From<anyhow::Error> for AppError` and
 `From<Box<dyn std::error::Error + Send + Sync>> for AppError` bridges were
 removed from the engine, and the engine crate no longer depends on
 `anyhow`: the library boundary speaks concrete errors, and `anyhow` (or a
@@ -736,3 +737,34 @@ implements `std::error::Error`.
 
 **Wire impact:** none — the change is Rust API shape only; HTTP/gRPC
 responses, status codes, and error text are unchanged.
+
+## M20 — One retry vocabulary: `RetryClass` lives in `ids` (0.9.0)
+
+**What changed:** `RetryClass` (`NotRetryable` / `Retryable` /
+`RetryAfter(secs)`) moved from `client-protocol` to the dependency-free
+`ids` leaf crate, so the client and worker axes share a single retry
+vocabulary. The type is re-exported at its historical path
+(`client_protocol::RetryClass` and `client_protocol::error::RetryClass`),
+so existing imports keep compiling unchanged. `BackendError` (worker-sdk)
+gains `retry_class() -> RetryClass`: a retryable error carrying a parseable
+`Retry-After` header classifies as `RetryAfter(seconds)`, any other
+retryable error as `Retryable`, and a non-retryable error as
+`NotRetryable`; `BackendError::retryable()` remains as a compatibility shim
+implemented as `retry_class().is_retryable()`, and `RetryClass` is
+re-exported from `worker_sdk` and `lite_server_worker`. The ensemble's step
+retry policy is now named `ensemble_step_retry_class` and stays
+deliberately narrower than the engine's general `AppError::retry_class`
+wire table (only inference timeouts and 5xx model errors retry); the engine
+mapping table remains the wire authority.
+
+**Who is affected:** Rust consumers referencing the enum by path — the old
+path still resolves, so most code compiles unchanged. Worker authors that
+previously read the boolean `retryable()` can call
+`BackendError::retry_class()` for the full classification including the
+backoff hint.
+
+**Migrate:** no code change required; `use client_protocol::RetryClass`
+keeps working, and `ids::RetryClass` is the canonical path going forward.
+
+**Wire impact:** none — retry behavior, backoff hints, and every HTTP/gRPC
+response are byte-identical.
