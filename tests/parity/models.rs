@@ -54,10 +54,21 @@ class Model(LitAPI):
 "#;
 
 const MODEL_ROUTE_PY: &str = r#"
-from lite_server import LitAPI, route
+from lite_server import Callback, LitAPI, route
+
+
+class Audit(Callback):
+    stream_closes = 0
+
+    def on_stream_close(self, ctx, reason):
+        # Match the Rust echo-worker's lifecycle counter without relying on
+        # per-request state (which is intentionally scoped to one request).
+        type(self).stream_closes += 1
 
 
 class Model(LitAPI):
+    callbacks = (Audit(),)
+
     def setup(self, device):
         self.ready = True
         self.generation = 0
@@ -75,5 +86,9 @@ class Model(LitAPI):
 
     @route.get("/echo/lifecycle")
     def lifecycle(self, ctx):
-        return {"ready": self.ready, "generation": self.generation}
+        return {
+            "ready": self.ready,
+            "generation": self.generation,
+            "stream_closes": Audit.stream_closes,
+        }
 "#;
