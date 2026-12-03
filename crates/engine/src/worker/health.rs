@@ -103,7 +103,7 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
         current.insert(version_svc);
 
         // Per-model service "{model}": follows the active version.
-        if !seen_models.insert(e.name.clone()) {
+        if !seen_models.insert(e.name.to_string()) {
             continue; // already pushed this model
         }
         let serving = registry
@@ -112,7 +112,7 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
                 status
                     .entries
                     .iter()
-                    .find(|e2| e2.name == e.name && e2.version == v)
+                    .find(|e2| e2.name == e.name && e2.version.as_str() == v)
             })
             .map(|e2| e2.status.is_serving())
             .unwrap_or(false);
@@ -122,7 +122,7 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
             ServingState::NotServing
         };
         state.reporter.set_service_status(&e.name, svc_status).await;
-        current.insert(e.name.clone());
+        current.insert(e.name.to_string());
     }
 
     let stale: Vec<String> = state.known_models.difference(&current).cloned().collect();

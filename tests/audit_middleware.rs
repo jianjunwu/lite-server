@@ -79,7 +79,7 @@ fn test_audit_control_grpc_admin_interceptor_generates_request_id_when_absent() 
         .get::<RequestContext>()
         .expect("interceptor must fill RequestContext");
     assert!(
-        uuid::Uuid::parse_str(&cx.request_id).is_ok(),
+        uuid::Uuid::parse_str(cx.request_id.as_str()).is_ok(),
         "request_id 须 UUID v4 兜底（HTTP observability 与 gRPC \
          inference finalize 均如此）；Admin 审计需要可关联的 request_id，实际为空串 {:?}",
         cx.request_id

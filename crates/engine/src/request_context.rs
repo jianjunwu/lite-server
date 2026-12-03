@@ -37,16 +37,21 @@ pub struct TlsClientPrincipal(pub Option<String>);
 
 /// Newtype for the request ID stash in request extensions, written once by
 /// `observability_middleware` (outermost) and read by `context_middleware`
-/// when it builds the `RequestContext` (single-source). Defined in
-/// the context layer so engine consumers do not import the HTTP adapter; the
-/// HTTP module re-exports it for existing paths.
-#[derive(Clone, Debug)]
-pub struct RequestId(pub String);
+/// when it builds the `RequestContext` (single-source). Defined in the shared
+/// `ids` leaf so engine consumers do not import the HTTP adapter; the HTTP
+/// module re-exports it for existing paths.
+pub use ids::RequestId;
 
-impl std::fmt::Display for RequestId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
+/// Generate a fresh UUID v4 request ID.
+///
+/// Transport adapters use this as the fallback when no valid client-supplied
+/// request ID is present, so the generated value goes through the same
+/// validation as inbound ones.
+#[must_use]
+pub fn fresh_request_id() -> RequestId {
+    #[allow(clippy::expect_used)]
+    RequestId::try_new(Uuid::new_v4().to_string())
+        .expect("invariant: a UUID v4 string is non-empty ASCII and shorter than 512 bytes")
 }
 
 /// T1 request-level context: populated once, consumed everywhere.
@@ -59,8 +64,9 @@ impl std::fmt::Display for RequestId {
 #[derive(Clone, Debug)]
 pub struct RequestContext {
     /// Request ID (extracted once from an HTTP header / gRPC metadata, or a
-    /// UUID v4 fallback).
-    pub request_id: String,
+    /// UUID v4 fallback). On gRPC, post-decode finalize may substitute a valid
+    /// proto `headers` value when the metadata supplied none.
+    pub request_id: RequestId,
     /// Client IP (should be `IpAddr` after trusted-proxy cleansing; see the
     /// note above).
     pub client_ip: String,
@@ -166,8 +172,8 @@ impl RequestContext {
         let request_id = parts
             .extensions
             .get::<RequestId>()
-            .map(|r| r.0.clone())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+            .cloned()
+            .unwrap_or_else(fresh_request_id);
         let client_ip = http_client_ip(&parts.headers, peer, trusted);
         let trace_cx = parts
             .extensions

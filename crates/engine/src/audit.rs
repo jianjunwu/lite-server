@@ -88,7 +88,7 @@ mod tests {
 
     fn test_cx() -> RequestContext {
         RequestContext {
-            request_id: "rid-1".to_string(),
+            request_id: ids::RequestId::try_new("rid-1").unwrap(),
             client_ip: "10.0.0.9".to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: Protocol::Http,

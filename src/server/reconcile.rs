@@ -176,7 +176,7 @@ pub(super) async fn reconcile_models(
         let loaded: HashSet<String> = registry
             .list_versions(name)
             .into_iter()
-            .map(|v| v.version)
+            .map(|v| v.version.to_string())
             .collect();
         let target_set: HashSet<String> = target.iter().cloned().collect();
 

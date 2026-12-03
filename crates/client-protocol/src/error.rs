@@ -73,6 +73,7 @@ impl RetryClass {
 /// Distinct from `RequestContext.protocol`, which is the transport protocol
 /// (HTTP/gRPC/SSE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ApiProtocol {
     /// The original OpenAI-style error body (the byte-identical baseline).
     Legacy,
@@ -83,29 +84,147 @@ pub enum ApiProtocol {
 }
 
 /// Protocol-neutral error values: the single source for wire output.
+///
+/// Fields are private: construct with [`CanonicalError::new`] and the chainable
+/// `with_*` setters, and read through the accessors. The struct is
+/// `#[non_exhaustive]` so a new field stays source-compatible.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct CanonicalError {
-    pub status: ErrorStatus,
+    status: ErrorStatus,
     /// OpenAI-style `type` (for example `not_found_error`); unused by KServe.
-    pub error_type: String,
+    error_type: String,
     /// Machine code (for example `model_not_found`). `None` when a
     /// `ModelError` supplies none; the wire then carries `"code": null`.
-    pub code: Option<String>,
+    code: Option<String>,
     /// Client-visible message (sanitized, except for an explicit model-author
     /// message on `ModelError`).
-    pub message: String,
-    pub param: Option<String>,
+    message: String,
+    param: Option<String>,
     /// Protocol-neutral extra fields (today only `PayloadTooLarge`'s
     /// `max_size`/`actual_size`); each renderer decides whether to include
     /// them.
-    pub extra: Option<serde_json::Value>,
+    extra: Option<serde_json::Value>,
     /// Response headers forwarded verbatim (model headers / retry-after).
-    pub headers: Option<HashMap<String, String>>,
+    headers: Option<HashMap<String, String>>,
     /// `ModelError`: logged at info (a deliberate model rejection, not a
     /// server failure); the message is not sanitized.
-    pub from_model: bool,
+    from_model: bool,
     /// Internal log detail (may contain internal state; never on the wire).
-    pub log_detail: String,
+    log_detail: String,
+}
+
+impl CanonicalError {
+    /// Build an error with the mandatory status, type, and message; the
+    /// optional fields default to absent and `from_model` to `false`.
+    #[must_use]
+    pub fn new(
+        status: ErrorStatus,
+        error_type: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            error_type: error_type.into(),
+            code: None,
+            message: message.into(),
+            param: None,
+            extra: None,
+            headers: None,
+            from_model: false,
+            log_detail: String::new(),
+        }
+    }
+
+    /// Set the machine-readable code rendered as `"code"` (or `null` when
+    /// absent).
+    #[must_use]
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// Set the offending parameter rendered as `"param"` (or `null` when
+    /// absent).
+    #[must_use]
+    pub fn with_param(mut self, param: impl Into<String>) -> Self {
+        self.param = Some(param.into());
+        self
+    }
+
+    /// Merge protocol-neutral extra fields into the error object.
+    #[must_use]
+    pub fn with_extra(mut self, extra: serde_json::Value) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
+    /// Attach response headers forwarded verbatim to the client.
+    #[must_use]
+    pub fn with_headers(mut self, headers: HashMap<String, String>) -> Self {
+        self.headers = Some(headers);
+        self
+    }
+
+    /// Mark the error as a deliberate model rejection (logged at info).
+    #[must_use]
+    pub fn with_from_model(mut self) -> Self {
+        self.from_model = true;
+        self
+    }
+
+    /// Set internal log detail (may contain internal state; never rendered on
+    /// the wire).
+    #[must_use]
+    pub fn with_log_detail(mut self, detail: impl Into<String>) -> Self {
+        self.log_detail = detail.into();
+        self
+    }
+
+    /// The HTTP status carried by this error.
+    pub const fn status(&self) -> ErrorStatus {
+        self.status
+    }
+
+    /// OpenAI-style error type (for example `not_found_error`).
+    pub fn error_type(&self) -> &str {
+        &self.error_type
+    }
+
+    /// Machine code rendered as `"code"`, if any.
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    /// The client-visible message.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Offending parameter rendered as `"param"`, if any.
+    pub fn param(&self) -> Option<&str> {
+        self.param.as_deref()
+    }
+
+    /// Protocol-neutral extra fields, if any.
+    pub fn extra(&self) -> Option<&serde_json::Value> {
+        self.extra.as_ref()
+    }
+
+    /// Response headers forwarded verbatim, if any.
+    pub fn headers(&self) -> Option<&HashMap<String, String>> {
+        self.headers.as_ref()
+    }
+
+    /// Whether this is a deliberate model rejection logged at info.
+    pub const fn from_model(&self) -> bool {
+        self.from_model
+    }
+
+    /// Internal log detail (never on the wire).
+    pub fn log_detail(&self) -> &str {
+        &self.log_detail
+    }
 }
 
 /// Failure while encoding a protocol response.

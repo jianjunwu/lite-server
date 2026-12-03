@@ -24,6 +24,8 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M11 | 0.9.0 | Ensemble config schema denies unknown fields (new 0.9.0 fields fail to load on older servers — rolling back 0.9.0→0.8.5 requires rolling back the config too); `$inputs` is a reserved request key on legacy configs; streaming-DAG semantics (see M11 below) |
 | M12 | 0.9.0 | `lite_server.helpers.openai` is deprecated; implement the typed `ChatAPI` / `CompletionAPI` / `EmbeddingAPI` surface (see M12 below) |
 | M13 | 0.9.0 | `server.max_inflight` defaults to 4096 (was 0 = unlimited); an already-expired deadline fails with 504 BEFORE model dispatch; worker handshake v1 accepted with a deprecation warning (v2 required in 0.10) |
+| M14 | 0.9.0 | Rust public API: typed IDs (`SequenceId` has a private field and `new`/`as_u64`; `RequestId`, `ModelId`, and `VersionId` have private fields with `try_new`/`as_str`, and `RequestContext.request_id` is typed); no `From<String>`, no public tuple fields; no HTTP/gRPC wire change |
+| M15 | 0.9.0 | Rust public API: `CanonicalError` fields are private (construct with `new` + builder, read with accessors); `ApiProtocol` is `#[non_exhaustive]` so its matches need a `_` arm; no HTTP/gRPC wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -421,5 +423,106 @@ speak v2 — stock deployments are unaffected.
 (`lite-server-worker` for Rust, `miraserver` for Python) so the handshake
 declares `protocol_version: 2` with capabilities. **0.10 will reject v1
 workers at startup**, so migrate before upgrading.
+
+## M14 — Typed Rust IDs: private fields and checked construction (0.9.0)
+
+**What changed:** `worker_sdk::SequenceId` (also reachable as
+`worker_sdk::sender::SequenceId`) is now `ids::SequenceId`, a newtype with a
+private `u64` field. Construct it with `SequenceId::new(value)` and read it
+back with `as_u64()` (or the `From<u64>` / `From<SequenceId> for u64`
+conversions). The tuple constructor `SequenceId(n)` and public `.0` field
+access no longer compile.
+
+`RequestId` is now `ids::RequestId`, reachable as
+`lite_server::request_context::RequestId`. Its `String` field is private;
+construct it with `RequestId::try_new(value)`, which returns
+`Result<_, ids::IdError>` and keeps the existing rule (non-empty, at most 512
+bytes, ASCII only). Read it with `as_str()`, `Display`, `AsRef<str>`, or
+`Deref<Target = str>`. There is no `From<String>` / `From<&str>` and no
+`DerefMut`. `RequestContext.request_id` and the resolved-request fields are
+typed `RequestId`; inbound HTTP and gRPC values are validated at ingress and an
+invalid or absent value is replaced by a generated UUID v4.
+
+`ModelId` and `VersionId` follow the same shape, reachable as
+`lite_server::ids::ModelId` / `lite_server::ids::VersionId`. Their `String`
+field is private; construct with `try_new(value)` (returning
+`Result<_, ids::IdError>`) and read with `as_str()`, `Display`, `AsRef<str>`,
+or `Deref<Target = str>`. Model names allow only ASCII alphanumerics, `_`, and
+`-` (1-64 bytes). Versions allow those plus `.`, but reject `..` and a leading
+or trailing `.` (1-64 bytes). The engine's resolved-request fields and registry
+entries carry these typed values at their boundaries.
+
+The wire does not change: inbound HTTP/gRPC fields, protobuf messages, the
+codec IR, internal registry/queue map keys, and filesystem paths stay `String`.
+A validated incoming value is parsed into the typed form once at ingress and
+carried internally.
+
+Later ID newtypes (worker, stream, route) land in 0.9.0 under the same rules:
+no `From<String>`, no public tuple fields.
+
+**Who is affected:** Rust worker authors and embedders that constructed
+`SequenceId(...)` / `RequestId(...)` or read `.0`.
+
+**Migrate:** replace `SequenceId(n)` with `SequenceId::new(n)` and `id.0` with
+`id.as_u64()`; replace `RequestId(s)` with `RequestId::try_new(s)?` and
+`id.0`/string comparisons with `id.as_str()` or `Display`.
+
+The core-side parsed handshake (`engine::worker::protocol::WorkerHandshake`)
+now carries `status: WorkerHandshakeStatus` instead of a raw `String`, with
+`Ready`, `Error`, and an `Other(String)` catch-all that is never ready. The
+`legacy: bool` field is gone; call `is_legacy()` (derived from
+`protocol_version`) instead. The worker wire JSON is unchanged: `status` stays
+the same `"ready"` / `"error"` strings and the v2 schema is byte-identical.
+
+**Wire impact:** none — the HTTP/gRPC protocol is unchanged and protobuf
+fields stay `String` / `u32`.
+
+## M15 — `CanonicalError` fields are private, `ApiProtocol` is non-exhaustive (0.9.0)
+
+**What changed:** `CanonicalError` (`lite_server::protocol::CanonicalError`)
+fields are now private and the struct is `#[non_exhaustive]`. Construct it with
+`CanonicalError::new(status, error_type, message)` and the chainable setters
+`with_code` / `with_param` / `with_extra` / `with_headers` / `with_from_model` /
+`with_log_detail`; read it with `status()` / `error_type()` / `code()` /
+`message()` / `param()` / `extra()` / `headers()` / `from_model()` /
+`log_detail()`. Struct literals and direct field access no longer compile.
+
+`ApiProtocol` is `#[non_exhaustive]`: a `match` over its variants needs a
+wildcard `_` arm. An unknown future variant falls back to Legacy rendering.
+
+**Who is affected:** Rust code that built `CanonicalError` with a struct
+literal, read its fields directly, or exhaustively matched `ApiProtocol`.
+
+**Migrate:**
+
+```rust
+// old
+let error = CanonicalError {
+    status: ErrorStatus::BAD_REQUEST,
+    error_type: "invalid_request_error".into(),
+    code: Some("invalid_request".into()),
+    message: "bad request".into(),
+    param: Some("messages".into()),
+    extra: None,
+    headers: None,
+    from_model: false,
+    log_detail: "bad request".into(),
+};
+
+// new
+let error = CanonicalError::new(
+    ErrorStatus::BAD_REQUEST,
+    "invalid_request_error",
+    "bad request",
+)
+.with_code("invalid_request")
+.with_param("messages")
+.with_log_detail("bad request");
+```
+
+Add `_ => ...` to any `match` on `ApiProtocol`.
+
+**Wire impact:** none — the rendered HTTP/gRPC error body, status, and code
+stay byte-identical.
 
 

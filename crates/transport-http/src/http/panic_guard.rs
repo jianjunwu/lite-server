@@ -72,7 +72,7 @@ async fn unary_panic_containment(request: Request, next: Next) -> Response {
     let request_id = request
         .extensions()
         .get::<crate::request_context::RequestId>()
-        .map(|id| id.0.clone());
+        .map(|id| id.as_str().to_string());
     match AssertUnwindSafe(next.run(request)).catch_unwind().await {
         Ok(response) => response,
         Err(payload) => {

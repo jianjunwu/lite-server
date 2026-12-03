@@ -164,8 +164,7 @@ impl client_protocol::ProtocolCodec for KserveCodec {
 
     fn encode_error(&self, error: CanonicalError) -> ProtocolErrorResponse {
         let headers = error
-            .headers
-            .as_ref()
+            .headers()
             .map(|headers| {
                 ProtocolHeaders::new(
                     headers
@@ -175,7 +174,7 @@ impl client_protocol::ProtocolCodec for KserveCodec {
             })
             .unwrap_or_default();
         ProtocolErrorResponse {
-            status: error.status.as_u16(),
+            status: error.status().as_u16(),
             headers,
             body: ProtocolBody::Json(client_protocol::kserve_error_value(&error)),
         }
@@ -213,17 +212,13 @@ impl KserveCodec {
 }
 
 fn invalid_request(code: &str, message: String) -> CanonicalError {
-    CanonicalError {
-        status: client_protocol::ErrorStatus::BAD_REQUEST,
-        error_type: "invalid_request_error".to_string(),
-        code: Some(code.to_string()),
-        message: message.clone(),
-        param: None,
-        extra: None,
-        headers: None,
-        from_model: false,
-        log_detail: message,
-    }
+    CanonicalError::new(
+        client_protocol::ErrorStatus::BAD_REQUEST,
+        "invalid_request_error",
+        message.clone(),
+    )
+    .with_code(code)
+    .with_log_detail(message)
 }
 
 /// Triton binary split header (KServe V2 dataplane, constants.py:108).
@@ -656,7 +651,7 @@ impl StreamCodec for KserveStreamCodec {
 
     fn error(&self, error: CanonicalError) -> ProtocolFrame {
         ProtocolFrame::Error(ProtocolErrorResponse {
-            status: error.status.as_u16(),
+            status: error.status().as_u16(),
             headers: ProtocolHeaders::default(),
             body: ProtocolBody::Json(client_protocol::kserve_error_value(&error)),
         })

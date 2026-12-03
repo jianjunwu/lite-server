@@ -76,8 +76,8 @@ impl AdminUseCase {
         version: &str,
         force: bool,
     ) -> Result<String, AppError> {
-        crate::validation::validate_identifier(model_name)?;
-        crate::validation::validate_version(version)?;
+        crate::validation::model_id(model_name)?;
+        crate::validation::version_id(version)?;
 
         // Whole-model-delete serialization (lock order: model lock first, then
         // the version mutex — never the reverse): delete_model_core holds the
@@ -467,7 +467,7 @@ impl AdminUseCase {
         versions: Option<Vec<String>>,
         force: bool,
     ) -> Result<(Vec<String>, Vec<(String, String)>), AppError> {
-        crate::validation::validate_identifier(model_name)?;
+        crate::validation::model_id(model_name)?;
 
         let to_delete: Vec<String> = match (keep, versions) {
             (Some(keep), None) => {
@@ -478,7 +478,7 @@ impl AdminUseCase {
             }
             (None, Some(versions)) => {
                 for v in &versions {
-                    crate::validation::validate_version(v)?;
+                    crate::validation::version_id(v)?;
                 }
                 versions
             }
@@ -579,7 +579,7 @@ impl AdminUseCase {
         model_name: &str,
         force: bool,
     ) -> Result<String, AppError> {
-        crate::validation::validate_identifier(model_name)?;
+        crate::validation::model_id(model_name)?;
 
         // Serialize against in-flight uploads of any version of this model:
         // finalize_upload and delete_version_impl hold the model READ guard
@@ -606,7 +606,7 @@ impl AdminUseCase {
             .registry
             .list_versions(model_name)
             .iter()
-            .map(|mv| mv.version.clone())
+            .map(|mv| mv.version.to_string())
             .collect();
         for version in &loaded {
             // Parity with delete_version_impl: a failed graceful unload

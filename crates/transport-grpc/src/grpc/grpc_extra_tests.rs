@@ -260,3 +260,34 @@
         );
     }
 
+
+/// An invalid (over-length) client ID is replaced by a UUID v4 before echo,
+/// matching the HTTP observability fallback.
+#[tokio::test]
+async fn should_replace_invalid_request_id_with_uuid_on_echo() {
+    use crate::grpc::request_metrics_tests::{build_service, infer_request};
+    use crate::inference_queue::InferenceQueue;
+    use crate::registry::ModelRegistry;
+    use std::sync::Arc;
+
+    let service = build_service(
+        Arc::new(ModelRegistry::new()),
+        Arc::new(InferenceQueue::new()),
+    );
+
+    let mut req = infer_request("echo_invalid", "");
+    req.metadata_mut()
+        .insert("x-client-request-id", "x".repeat(513).parse().unwrap());
+
+    let err = service.infer(req).await.unwrap_err();
+    let echoed = err
+        .metadata()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-request-id must be echoed");
+    assert_eq!(echoed.len(), 36, "expected a UUID v4, got {echoed}");
+    assert!(
+        uuid::Uuid::parse_str(echoed).is_ok(),
+        "expected a UUID v4, got {echoed}"
+    );
+}

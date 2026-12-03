@@ -286,9 +286,10 @@ pub(crate) fn protocol_capability(
 ) -> crate::application::capability_gate::RequestCapability {
     use crate::application::capability_gate::RequestCapability;
     match protocol {
-        ApiProtocol::Legacy => RequestCapability::NativeProtocol,
         ApiProtocol::Kserve => RequestCapability::KserveProtocol,
         ApiProtocol::OpenaiCompact => RequestCapability::OpenAiProtocol,
+        // Legacy and any future variant default to the native capability.
+        _ => RequestCapability::NativeProtocol,
     }
 }
 

@@ -217,8 +217,7 @@ impl LiteServer for GrpcService {
         let span_rid = request
             .extensions()
             .get::<crate::request_context::RequestContext>()
-            .map(|rc| rc.request_id.clone())
-            .filter(|s| !s.is_empty())
+            .map(|rc| rc.request_id.as_str().to_string())
             .unwrap_or_else(|| metadata_request_id(request.metadata()));
         // Body fields on the inference span (HTTP handler parity).
         let body_bytes = request.get_ref().data.len() as i64;
@@ -305,8 +304,7 @@ impl LiteServer for GrpcService {
         let span_rid = request
             .extensions()
             .get::<crate::request_context::RequestContext>()
-            .map(|rc| rc.request_id.clone())
-            .filter(|s| !s.is_empty())
+            .map(|rc| rc.request_id.as_str().to_string())
             .unwrap_or_else(|| metadata_request_id(request.metadata()));
         // Body fields (batch body size = Σ items).
         let body_bytes = request
@@ -418,8 +416,7 @@ impl LiteServer for GrpcService {
         let span_rid = request
             .extensions()
             .get::<crate::request_context::RequestContext>()
-            .map(|rc| rc.request_id.clone())
-            .filter(|s| !s.is_empty())
+            .map(|rc| rc.request_id.as_str().to_string())
             .unwrap_or_else(|| metadata_request_id(request.metadata()));
         // Body fields on the inference span (HTTP handler parity).
         let body_bytes = request.get_ref().data.len() as i64;
@@ -526,8 +523,7 @@ impl LiteServer for GrpcService {
         let span_rid = request
             .extensions()
             .get::<crate::request_context::RequestContext>()
-            .map(|rc| rc.request_id.clone())
-            .filter(|s| !s.is_empty())
+            .map(|rc| rc.request_id.as_str().to_string())
             .unwrap_or_else(|| metadata_request_id(request.metadata()));
         // Body fields on the inference span (HTTP handler parity).
         let body_bytes = request.get_ref().data.len() as i64;
@@ -1267,7 +1263,10 @@ mod request_metrics_tests {
         }
     }
 
-    fn build_service(registry: Arc<ModelRegistry>, queue: Arc<InferenceQueue>) -> GrpcService {
+    pub(super) fn build_service(
+        registry: Arc<ModelRegistry>,
+        queue: Arc<InferenceQueue>,
+    ) -> GrpcService {
         build_service_with_canary(registry, queue, false)
     }
 
@@ -1365,7 +1364,7 @@ mod request_metrics_tests {
         service
     }
 
-    fn infer_request(model: &str, version: &str) -> Request<pb::InferRequest> {
+    pub(super) fn infer_request(model: &str, version: &str) -> Request<pb::InferRequest> {
         Request::new(pb::InferRequest {
             model_name: model.to_string(),
             version: version.to_string(),

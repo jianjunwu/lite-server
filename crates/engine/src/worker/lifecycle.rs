@@ -329,7 +329,7 @@ impl WorkerManager {
             )),
             HandshakeParseError::Json(_) => AppError::Internal(e.to_string()),
         })?;
-        if startup.legacy {
+        if startup.is_legacy() {
             warn!(
                 model = %model_name,
                 version = %version,
@@ -1722,11 +1722,9 @@ impl WorkerManager {
             self.unload_version(model_name, v).await?;
             Ok(true)
         } else {
-            let versions = self.registry.list_versions(model_name);
-            let version_strings: Vec<String> = versions.into_iter().map(|v| v.version).collect();
             let mut unloaded = false;
-            for v in version_strings {
-                self.unload_version(model_name, &v).await?;
+            for v in self.registry.list_versions(model_name) {
+                self.unload_version(model_name, v.version.as_str()).await?;
                 unloaded = true;
             }
             Ok(unloaded)

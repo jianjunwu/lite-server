@@ -52,7 +52,7 @@ impl<B: Backend> RuntimeState<B> {
                 &BackendError::unsupported("continuous batching"),
             ));
         };
-        let seq = SequenceId(cb.next_seq);
+        let seq = SequenceId::new(cb.next_seq);
         cb.next_seq += 1;
         cb.active.insert(
             uid.clone(),

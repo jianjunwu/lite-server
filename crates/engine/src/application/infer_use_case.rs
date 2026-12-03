@@ -82,7 +82,7 @@ impl InferUseCase {
                 if let Some(pin) = pin {
                     // Same guard as versioned URL paths — an invalid pin is
                     // rejected (400), not silently honored or fallen back.
-                    crate::validation::validate_version(pin)?;
+                    crate::validation::version_id(pin)?;
                     // A missing pinned version is a 404, distinct from
                     // the 503 used for a version that exists but is not ready.
                     if self.deps.registry.get(model_name, Some(pin)).is_none() {
@@ -240,7 +240,7 @@ impl InferUseCase {
         match self
             .deps
             .inference_queue
-            .try_submit(&t2.model, &t2.version, item)
+            .try_submit(t2.model.as_str(), t2.version.as_str(), item)
         {
             Ok(()) => {}
             Err(error) => {
@@ -307,15 +307,17 @@ impl InferUseCase {
             }
         };
 
-        self.deps
-            .metrics
-            .record_worker_metrics(&t2.model, &t2.version, response.metrics.as_ref());
+        self.deps.metrics.record_worker_metrics(
+            t2.model.as_str(),
+            t2.version.as_str(),
+            response.metrics.as_ref(),
+        );
         Ok(response)
     }
 
     fn record_failure(&self, t2: &ResolvedRequest, started_at: Instant, error: &AppError) {
         let (model, version) =
-            crate::metrics::prometheus::reject_labels(true, &t2.model, &t2.version);
+            crate::metrics::prometheus::reject_labels(true, t2.model.as_str(), t2.version.as_str());
         self.deps.metrics.record_request_end(
             model,
             version,

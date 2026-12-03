@@ -219,7 +219,9 @@ jobs:
             --out target/semver-facade-merged.json
       - name: Run cargo-semver-checks
         run: |
+          # A 0.x minor release accepts the documented public Rust API break.
           cargo semver-checks check-release \
+            --release-type minor \
             --current-rustdoc target/semver-facade-merged.json \
             --baseline-rustdoc "${{ runner.temp }}/semver-baseline/target/doc/lite_server.json"
 

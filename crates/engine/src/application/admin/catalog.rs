@@ -144,7 +144,7 @@ impl AdminUseCase {
             .unwrap_or_default();
         Ok(ModelMetadata {
             name: model_name.to_string(),
-            versions: versions.iter().map(|mv| mv.version.clone()).collect(),
+            versions: versions.iter().map(|mv| mv.version.to_string()).collect(),
             model_type,
             declared,
         })
@@ -190,7 +190,7 @@ impl AdminUseCase {
                     .filter(|w| w.status == WorkerStatus::Ready)
                     .count();
                 VersionSummary {
-                    version: mv.version.clone(),
+                    version: mv.version.to_string(),
                     status: mv.status,
                     active: active.as_deref() == Some(mv.version.as_str()),
                     weight: mv.weight,
@@ -302,7 +302,7 @@ impl AdminUseCase {
                 .registry
                 .list_versions(model_name)
                 .into_iter()
-                .map(|mv| mv.version)
+                .map(|mv| mv.version.to_string())
                 .collect(),
         };
         let mut out = Vec::with_capacity(targets.len());

@@ -148,6 +148,25 @@ MODULE_RULES = (
 
 CRATE_RULES = (
     CrateRule(
+        "ids-leaf",
+        frozenset({"ids"}),
+        forbidden_crates=TRANSPORT_CRATES
+        | ADAPTER_CRATES
+        | frozenset(
+            {
+                "engine",
+                "worker_protocol",
+                "worker_sdk",
+                "worker_backend",
+                "worker_runtime",
+                "client_protocol",
+                "codec_native",
+                "codec_kserve",
+                "codec_openai",
+            }
+        ),
+    ),
+    CrateRule(
         "client-protocol-pure",
         frozenset({"client_protocol"}),
         forbidden_crates=TRANSPORT_CRATES | ADAPTER_CRATES | frozenset({"engine"}),

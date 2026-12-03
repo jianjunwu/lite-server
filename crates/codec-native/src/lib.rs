@@ -160,8 +160,7 @@ impl ProtocolCodec for NativeCodec {
 
     fn encode_error(&self, error: CanonicalError) -> ProtocolErrorResponse {
         let headers = error
-            .headers
-            .as_ref()
+            .headers()
             .map(|headers| {
                 ProtocolHeaders::new(
                     headers
@@ -171,7 +170,7 @@ impl ProtocolCodec for NativeCodec {
             })
             .unwrap_or_default();
         ProtocolErrorResponse {
-            status: error.status.as_u16(),
+            status: error.status().as_u16(),
             headers,
             body: ProtocolBody::Json(client_protocol::openai_error_value(&error)),
         }
@@ -268,7 +267,7 @@ impl StreamCodec for NativeStreamCodec {
 
     fn error(&self, error: CanonicalError) -> ProtocolFrame {
         ProtocolFrame::Error(ProtocolErrorResponse {
-            status: error.status.as_u16(),
+            status: error.status().as_u16(),
             headers: ProtocolHeaders::default(),
             body: ProtocolBody::Json(client_protocol::openai_error_value(&error)),
         })
@@ -282,17 +281,13 @@ mod tests {
     use client_protocol::OutputBody;
 
     fn canonical(status: u16, code: &str, message: &str) -> CanonicalError {
-        CanonicalError {
-            status: ErrorStatus::from_u16(status),
-            error_type: "invalid_request_error".to_string(),
-            code: Some(code.to_string()),
-            message: message.to_string(),
-            param: None,
-            extra: None,
-            headers: None,
-            from_model: false,
-            log_detail: message.to_string(),
-        }
+        CanonicalError::new(
+            ErrorStatus::from_u16(status),
+            "invalid_request_error",
+            message,
+        )
+        .with_code(code)
+        .with_log_detail(message)
     }
 
     fn meta(headers: ProtocolHeaders) -> EnvelopeMeta {

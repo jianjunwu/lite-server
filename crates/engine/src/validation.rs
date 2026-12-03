@@ -1,14 +1,5 @@
-// Regex compilation is const initialization; a bad pattern must fail at
-// startup, not become a runtime error on every validation call.
-#![allow(clippy::unwrap_used)]
-
 use crate::error::AppError;
-use regex::Regex;
-
-lazy_static::lazy_static! {
-    static ref IDENTIFIER_RE: Regex = Regex::new(r"^[a-zA-Z0-9_-]+$").unwrap();
-    static ref VERSION_RE: Regex = Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$").unwrap();
-}
+use ids::{IdError, ModelId, VersionId};
 
 const MAX_IDENTIFIER_LEN: usize = 64;
 
@@ -16,54 +7,73 @@ const MAX_IDENTIFIER_LEN: usize = 64;
 /// headers — bound length and charset to keep them safe to handle.
 /// Rules: non-empty, ≤ 512 chars, ASCII only. Shared by HTTP and gRPC paths.
 pub fn is_valid_request_id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 512 && s.is_ascii()
+    ids::RequestId::try_new(s).is_ok()
+}
+
+/// Validate a model name and return the typed value in one step.
+///
+/// Allowed: alphanumeric, underscore, hyphen. Length: 1-64. The message stays
+/// byte-identical to [`validate_identifier`], which is implemented through this
+/// helper.
+pub fn model_id(value: &str) -> Result<ModelId, AppError> {
+    ModelId::try_new(value).map_err(identifier_error)
+}
+
+/// Validate a version string and return the typed value in one step.
+///
+/// Like [`model_id`] but also allows dots (for semantic versioning like
+/// `1.0.0`). Rejects `..` and leading/trailing dots to prevent path traversal.
+/// The messages stay byte-identical to [`validate_version`].
+pub fn version_id(value: &str) -> Result<VersionId, AppError> {
+    VersionId::try_new(value).map_err(|error| version_error(value, error))
+}
+
+fn identifier_error(error: IdError) -> AppError {
+    match error {
+        IdError::Empty { .. } => AppError::Validation("identifier cannot be empty".to_string()),
+        IdError::TooLong { .. } => AppError::Validation(format!(
+            "identifier exceeds maximum length of {} characters",
+            MAX_IDENTIFIER_LEN
+        )),
+        IdError::InvalidCharacters { .. } => AppError::Validation(
+            "identifier contains invalid characters; allowed: a-z, A-Z, 0-9, _, -".to_string(),
+        ),
+    }
+}
+
+fn version_error(value: &str, error: IdError) -> AppError {
+    match error {
+        IdError::Empty { .. } => AppError::Validation("version cannot be empty".to_string()),
+        IdError::TooLong { .. } => AppError::Validation(format!(
+            "version exceeds maximum length of {} characters",
+            MAX_IDENTIFIER_LEN
+        )),
+        IdError::InvalidCharacters { .. } => {
+            // The typed check folds traversal, edge dots, and the character
+            // set into one variant; the two historical messages are kept so
+            // the wire text does not change.
+            if value.contains("..") || value.starts_with('.') || value.ends_with('.') {
+                AppError::Validation("version contains invalid characters".to_string())
+            } else {
+                AppError::Validation(
+                    "version contains invalid characters; allowed: a-z, A-Z, 0-9, _, -, ."
+                        .to_string(),
+                )
+            }
+        }
+    }
 }
 
 /// Validate that a model name contains only safe characters.
 /// Allowed: alphanumeric, underscore, hyphen. Length: 1-64.
 pub fn validate_identifier(s: &str) -> Result<(), AppError> {
-    if s.is_empty() {
-        return Err(AppError::Validation(
-            "identifier cannot be empty".to_string(),
-        ));
-    }
-    if s.len() > MAX_IDENTIFIER_LEN {
-        return Err(AppError::Validation(format!(
-            "identifier exceeds maximum length of {} characters",
-            MAX_IDENTIFIER_LEN
-        )));
-    }
-    if !IDENTIFIER_RE.is_match(s) {
-        return Err(AppError::Validation(
-            "identifier contains invalid characters; allowed: a-z, A-Z, 0-9, _, -".to_string(),
-        ));
-    }
-    Ok(())
+    model_id(s).map(|_| ())
 }
 
 /// Validate a version string. Like validate_identifier but also allows dots
 /// (for semantic versioning like 1.0.0). Rejects ".." to prevent path traversal.
 pub fn validate_version(s: &str) -> Result<(), AppError> {
-    if s.is_empty() {
-        return Err(AppError::Validation("version cannot be empty".to_string()));
-    }
-    if s.len() > MAX_IDENTIFIER_LEN {
-        return Err(AppError::Validation(format!(
-            "version exceeds maximum length of {} characters",
-            MAX_IDENTIFIER_LEN
-        )));
-    }
-    if s.contains("..") || s.starts_with('.') || s.ends_with('.') {
-        return Err(AppError::Validation(
-            "version contains invalid characters".to_string(),
-        ));
-    }
-    if !VERSION_RE.is_match(s) {
-        return Err(AppError::Validation(
-            "version contains invalid characters; allowed: a-z, A-Z, 0-9, _, -, .".to_string(),
-        ));
-    }
-    Ok(())
+    version_id(s).map(|_| ())
 }
 
 /// Resolve a model directory under the repository root and ensure it does not
@@ -128,6 +138,57 @@ mod tests {
     #[test]
     fn test_validate_identifier_rejects_empty() {
         assert!(validate_identifier("").is_err());
+    }
+
+    fn message(error: AppError) -> String {
+        match error {
+            AppError::Validation(message) => message,
+            other => panic!("expected Validation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn model_id_helper_returns_the_typed_value_and_legacy_messages() {
+        assert_eq!(model_id("model-v1").unwrap().as_str(), "model-v1");
+        assert_eq!(
+            message(model_id("").unwrap_err()),
+            "identifier cannot be empty"
+        );
+        assert_eq!(
+            message(model_id(&"x".repeat(65)).unwrap_err()),
+            "identifier exceeds maximum length of 64 characters"
+        );
+        assert_eq!(
+            message(model_id("model/name").unwrap_err()),
+            "identifier contains invalid characters; allowed: a-z, A-Z, 0-9, _, -"
+        );
+    }
+
+    #[test]
+    fn version_id_helper_returns_the_typed_value_and_legacy_messages() {
+        assert_eq!(version_id("1.0.0").unwrap().as_str(), "1.0.0");
+        assert_eq!(
+            message(version_id("").unwrap_err()),
+            "version cannot be empty"
+        );
+        assert_eq!(
+            message(version_id(&"x".repeat(65)).unwrap_err()),
+            "version exceeds maximum length of 64 characters"
+        );
+        // Traversal and edge dots keep the shorter historical message.
+        assert_eq!(
+            message(version_id("..").unwrap_err()),
+            "version contains invalid characters"
+        );
+        assert_eq!(
+            message(version_id(".1").unwrap_err()),
+            "version contains invalid characters"
+        );
+        // A bad character set keeps the detailed historical message.
+        assert_eq!(
+            message(version_id("version/name").unwrap_err()),
+            "version contains invalid characters; allowed: a-z, A-Z, 0-9, _, -, ."
+        );
     }
 
     #[test]

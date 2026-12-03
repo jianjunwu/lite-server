@@ -477,17 +477,9 @@ mod tests {
     use crate::error::ErrorStatus;
 
     fn canonical(message: &str) -> CanonicalError {
-        CanonicalError {
-            status: ErrorStatus::BAD_REQUEST,
-            error_type: "invalid_request_error".to_string(),
-            code: Some("invalid_request".to_string()),
-            message: message.to_string(),
-            param: None,
-            extra: None,
-            headers: None,
-            from_model: false,
-            log_detail: message.to_string(),
-        }
+        CanonicalError::new(ErrorStatus::BAD_REQUEST, "invalid_request_error", message)
+            .with_code("invalid_request")
+            .with_log_detail(message)
     }
 
     fn meta(protocol: ClientProtocol) -> EnvelopeMeta {
@@ -523,8 +515,8 @@ mod tests {
 
         fn error(&self, error: CanonicalError) -> ProtocolFrame {
             ProtocolFrame::Error(ProtocolErrorResponse::new(
-                error.status.as_u16(),
-                ProtocolBody::Json(Value::String(error.message)),
+                error.status().as_u16(),
+                ProtocolBody::Json(Value::String(error.message().to_string())),
             ))
         }
     }
@@ -578,8 +570,8 @@ mod tests {
 
         fn encode_error(&self, error: CanonicalError) -> ProtocolErrorResponse {
             ProtocolErrorResponse::new(
-                error.status.as_u16(),
-                ProtocolBody::Json(Value::String(error.message)),
+                error.status().as_u16(),
+                ProtocolBody::Json(Value::String(error.message().to_string())),
             )
         }
 

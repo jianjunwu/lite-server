@@ -50,7 +50,7 @@ pub async fn v2_server_metadata_handler() -> Json<Value> {
 /// nothing) keeps the default empty arrays — a legal degradation
 /// (tritonclient does not validate non-empty).
 async fn model_metadata_impl(state: &AppState, model_name: &str) -> Result<Json<Value>, AppError> {
-    crate::validation::validate_identifier(model_name)?;
+    crate::validation::model_id(model_name)?;
     let meta = state.admin().model_metadata(model_name)?;
     Ok(Json(json!({
         "name": meta.name,
@@ -74,8 +74,8 @@ pub async fn model_metadata_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     if !state.admin().has_version(&model_name, &version) {
         Err(AppError::ModelNotFound(format!("{model_name}/{version}")))?;
     }
@@ -117,7 +117,7 @@ pub async fn list_versions_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     let list = state.admin().version_summaries(&model_name)?;
     let versions_json: Vec<Value> = list
         .versions
@@ -162,7 +162,7 @@ pub async fn model_ready_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     let ready = state.admin().model_ready(&model_name, None);
     Ok(Json(json!({
         "name": model_name,
@@ -177,8 +177,8 @@ pub async fn model_ready_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     Ok(model_ready_json(&state, &model_name, &version))
 }
 
@@ -226,7 +226,7 @@ pub async fn model_health_handler(
     Path(model_name): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     let (resolved_version, _) = resolve_version(&state, &model_name, None, &headers).await?;
     model_health_json(&state, &model_name, &resolved_version).map_err(ApiError::from)
 }
@@ -236,8 +236,8 @@ pub async fn model_health_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     model_health_json(&state, &model_name, &version).map_err(ApiError::from)
 }
 
@@ -278,7 +278,7 @@ pub async fn bare_load_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     state
         .admin()
         .active_version(&model_name)
@@ -293,8 +293,8 @@ pub async fn load_model_handler(
     Path((model_name, version)): Path<(String, String)>,
     cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
 
     state
         .admin()
@@ -323,7 +323,7 @@ pub async fn unload_model_handler(
     Path(model_name): Path<String>,
     cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     let active = state
         .admin()
         .active_version(&model_name)
@@ -347,8 +347,8 @@ pub async fn unload_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     state
         .admin()
         .unload_model(
@@ -373,7 +373,7 @@ pub async fn reload_model_handler(
     Path(model_name): Path<String>,
     cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     let active = state
         .admin()
         .active_version(&model_name)
@@ -400,8 +400,8 @@ pub async fn reload_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     state
         .admin()
         .reload_model(
@@ -544,9 +544,9 @@ pub async fn set_routing_handler(
     cx: HttpContext,
     ApiJson(body): ApiJson<SetRoutingRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     for v in body.weights.keys() {
-        crate::validation::validate_version(v)?;
+        crate::validation::version_id(v)?;
     }
     state.admin().set_routing(
         &state.access_control,
@@ -566,8 +566,8 @@ pub async fn activate_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
 
     state
         .admin()
@@ -822,7 +822,7 @@ pub(super) mod audit_tests {
 
     pub(crate) fn test_cx() -> HttpContext {
         HttpContext::from(crate::request_context::RequestContext {
-            request_id: "audit-rid".to_string(),
+            request_id: crate::request_context::RequestId::try_new("audit-rid").unwrap(),
             client_ip: "127.0.0.1".to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: Protocol::Http,

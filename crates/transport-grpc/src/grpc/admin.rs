@@ -215,7 +215,7 @@ impl Admin for GrpcAdminService {
         req: Request<pb::ListVersionsRequest>,
     ) -> Result<Response<pb::ListVersionsResponse>, Status> {
         let model_name = req.get_ref().model_name.clone();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
         let list = self
             .app_state
             .admin()
@@ -246,10 +246,10 @@ impl Admin for GrpcAdminService {
         req: Request<pb::ModelReadyRequest>,
     ) -> Result<Response<pb::ModelReadyResponse>, Status> {
         let model_name = req.get_ref().model_name.clone();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
         // Bare (version absent) → active version; versioned → explicit version.
         if let Some(v) = req.get_ref().version.as_deref() {
-            crate::validation::validate_version(v).map_err(to_status)?;
+            crate::validation::version_id(v).map_err(to_status)?;
         }
         let ready = self
             .app_state
@@ -268,13 +268,13 @@ impl Admin for GrpcAdminService {
         req: Request<pb::ModelHealthRequest>,
     ) -> Result<Response<pb::ModelHealthResponse>, Status> {
         let model_name = req.get_ref().model_name.clone();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
         // Bare → router-resolved version (admin ops follow routing, not the
         // per-request canary pin — which has no headers on this path); explicit
         // version passes through. Mirrors HTTP model_health_handler.
         let resolved = match req.get_ref().version.as_deref() {
             Some(v) => {
-                crate::validation::validate_version(v).map_err(to_status)?;
+                crate::validation::version_id(v).map_err(to_status)?;
                 v.to_string()
             }
             None => self
@@ -322,8 +322,8 @@ impl Admin for GrpcAdminService {
         let model_name = req.get_ref().model_name.clone();
         let version = req.get_ref().version.clone();
         let cx = req.extensions().get::<RequestContext>().cloned();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
-        crate::validation::validate_version(&version).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
+        crate::validation::version_id(&version).map_err(to_status)?;
 
         // Shared core with the HTTP handler (fail-closed config read,
         // hot-reload flag, auto-activate, audit).
@@ -350,10 +350,10 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::UnloadModelResponse>, Status> {
         let model_name = req.get_ref().model_name.clone();
         let cx = req.extensions().get::<RequestContext>().cloned();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
         let version = match req.get_ref().version.as_deref() {
             Some(v) => {
-                crate::validation::validate_version(v).map_err(to_status)?;
+                crate::validation::version_id(v).map_err(to_status)?;
                 v.to_string()
             }
             None => self
@@ -390,10 +390,10 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::ReloadModelResponse>, Status> {
         let model_name = req.get_ref().model_name.clone();
         let cx = req.extensions().get::<RequestContext>().cloned();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
         let version = match req.get_ref().version.as_deref() {
             Some(v) => {
-                crate::validation::validate_version(v).map_err(to_status)?;
+                crate::validation::version_id(v).map_err(to_status)?;
                 v.to_string()
             }
             None => self
@@ -431,8 +431,8 @@ impl Admin for GrpcAdminService {
         let model_name = req.get_ref().model_name.clone();
         let version = req.get_ref().version.clone();
         let cx = req.extensions().get::<RequestContext>().cloned();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
-        crate::validation::validate_version(&version).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
+        crate::validation::version_id(&version).map_err(to_status)?;
 
         // Shared core with the HTTP handler (hard cutover to 100% weight,
         // switch metric, activate callback, success/failure audit).
@@ -461,7 +461,7 @@ impl Admin for GrpcAdminService {
         use crate::application::admin::CanaryWeightsError;
         let model_name = req.get_ref().model_name.clone();
         let cx = req.extensions().get::<RequestContext>().cloned();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
 
         // Resolve effective weights: explicit `weights` XOR canary sugar.
         let effective: HashMap<String, u32> = if !req.get_ref().weights.is_empty() {
@@ -471,7 +471,7 @@ impl Admin for GrpcAdminService {
                 )));
             }
             for v in req.get_ref().weights.keys() {
-                crate::validation::validate_version(v).map_err(to_status)?;
+                crate::validation::version_id(v).map_err(to_status)?;
             }
             req.get_ref().weights.clone()
         } else {
@@ -486,7 +486,7 @@ impl Admin for GrpcAdminService {
                     "SetRouting: `canary_percent` required when `weights` is absent",
                 ))
             })?;
-            crate::validation::validate_version(canary_version).map_err(to_status)?;
+            crate::validation::version_id(canary_version).map_err(to_status)?;
             if canary_percent > 100 {
                 return Err(super::err(Status::invalid_argument(
                     "SetRouting: `canary_percent` must be 0..=100",
@@ -535,9 +535,9 @@ impl Admin for GrpcAdminService {
         req: Request<pb::GetModelStatsRequest>,
     ) -> Result<Response<pb::GetModelStatsResponse>, Status> {
         let model_name = req.get_ref().model_name.clone();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
         if let Some(v) = req.get_ref().version.as_deref() {
-            crate::validation::validate_version(v).map_err(to_status)?;
+            crate::validation::version_id(v).map_err(to_status)?;
         }
         let targets = self
             .app_state
@@ -691,7 +691,7 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::RepositoryDriftResponse>, Status> {
         let r = req.into_inner();
         if let Some(m) = &r.model_name {
-            crate::validation::validate_identifier(m).map_err(to_status)?;
+            crate::validation::model_id(m).map_err(to_status)?;
         }
         let (missing, unconfigured) = self
             .app_state
@@ -743,10 +743,10 @@ impl Admin for GrpcAdminService {
             )));
         }
         let model_name = first.model_name.clone();
-        crate::validation::validate_identifier(&model_name).map_err(to_status)?;
+        crate::validation::model_id(&model_name).map_err(to_status)?;
         let url_version = first.version.clone();
         if let Some(v) = &url_version {
-            crate::validation::validate_version(v).map_err(to_status)?;
+            crate::validation::version_id(v).map_err(to_status)?;
         }
         // Optional bool: absent → true, aligning with the HTTP ?load=
         // default.
@@ -918,11 +918,11 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<Self::DownloadModelStream>, Status> {
         let cx = req.extensions().get::<RequestContext>().cloned();
         let r = req.into_inner();
-        crate::validation::validate_identifier(&r.model_name).map_err(to_status)?;
+        crate::validation::model_id(&r.model_name).map_err(to_status)?;
         // Bare → active version (same semantics as bare ready).
         let version = match r.version {
             Some(v) => {
-                crate::validation::validate_version(&v).map_err(to_status)?;
+                crate::validation::version_id(&v).map_err(to_status)?;
                 v
             }
             None => self
@@ -991,8 +991,8 @@ impl Admin for GrpcAdminService {
         req: Request<pb::GetModelConfigRequest>,
     ) -> Result<Response<pb::GetModelConfigResponse>, Status> {
         let r = req.get_ref();
-        crate::validation::validate_identifier(&r.model_name).map_err(to_status)?;
-        crate::validation::validate_version(&r.version).map_err(to_status)?;
+        crate::validation::model_id(&r.model_name).map_err(to_status)?;
+        crate::validation::version_id(&r.version).map_err(to_status)?;
         // Shared core with the HTTP handler — same redaction and etag.
         let admin = self.app_state.admin();
         let out = admin
@@ -1024,8 +1024,8 @@ impl Admin for GrpcAdminService {
         use crate::application::admin::{ConfigPatchError, ConfigPatchMode, ConfigPatchRequest};
         let cx = req.extensions().get::<RequestContext>().cloned();
         let r = req.into_inner();
-        crate::validation::validate_identifier(&r.model_name).map_err(to_status)?;
-        crate::validation::validate_version(&r.version).map_err(to_status)?;
+        crate::validation::model_id(&r.model_name).map_err(to_status)?;
+        crate::validation::version_id(&r.version).map_err(to_status)?;
         let patch: serde_json::Value = serde_json::from_str(&r.patch_json)
             .map_err(|e| Status::invalid_argument(format!("patch_json is not valid JSON: {e}")))?;
         let mode = match r.mode.as_str() {
@@ -2781,7 +2781,7 @@ mod tests {
                     force: false,
                 });
                 req.extensions_mut().insert(RequestContext {
-                    request_id: "grpc-rid-1".to_string(),
+                    request_id: crate::request_context::RequestId::try_new("grpc-rid-1").unwrap(),
                     client_ip: "10.1.2.3".to_string(),
                     trace_cx: opentelemetry::Context::new(),
                     protocol: Protocol::Grpc,

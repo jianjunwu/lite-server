@@ -263,7 +263,7 @@ impl AdminUseCase {
             .registry
             .list_versions(model_name)
             .into_iter()
-            .map(|mv| (mv.version.clone(), mv.weight))
+            .map(|mv| (mv.version.to_string(), mv.weight))
             .collect();
         self.registry.set_weights(model_name, weights)?;
         // The gauge mirrors every loaded version; unlisted ones were zeroed.
@@ -431,7 +431,7 @@ mod tests {
         let weights: HashMap<String, u32> = registry
             .list_versions("m")
             .into_iter()
-            .map(|mv| (mv.version, mv.weight))
+            .map(|mv| (mv.version.to_string(), mv.weight))
             .collect();
         assert_eq!(weights.get("2"), Some(&100));
         assert_eq!(weights.get("1"), Some(&0));
@@ -455,7 +455,7 @@ mod tests {
         let weights: HashMap<String, u32> = registry
             .list_versions("m")
             .into_iter()
-            .map(|mv| (mv.version, mv.weight))
+            .map(|mv| (mv.version.to_string(), mv.weight))
             .collect();
         assert_eq!(weights.get("2"), Some(&100));
         assert_eq!(weights.get("1"), Some(&0));

@@ -37,8 +37,8 @@ pub async fn upload_model_handler(
     ApiQuery(query): ApiQuery<UploadQuery>,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
 
     // Everything lands in a staging dir first and is moved into place
     // atomically after the whole request succeeds. Failures and timeouts
@@ -193,7 +193,7 @@ pub async fn upload_model_package_handler(
     cx: HttpContext,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
 
     let staging = state
         .repo_path
@@ -389,8 +389,8 @@ pub async fn download_model_handler(
     cx: HttpContext,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     download_version_impl(
         &state,
         &cx,
@@ -523,10 +523,10 @@ pub async fn download_model_package_handler(
     cx: HttpContext,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     let version = match query.version {
         Some(v) => {
-            crate::validation::validate_version(&v)?;
+            crate::validation::version_id(&v)?;
             v
         }
         None => state.admin().active_version(&model_name).ok_or_else(|| {
@@ -2732,7 +2732,7 @@ mod upload_download_tests {
                     file: Some("model.py".to_string()),
                 }),
                 crate::http::context::HttpContext::from(crate::request_context::RequestContext {
-                    request_id: "audit-rid".to_string(),
+                    request_id: crate::request_context::RequestId::try_new("audit-rid").unwrap(),
                     client_ip: "127.0.0.1".to_string(),
                     trace_cx: opentelemetry::Context::new(),
                     protocol: crate::callback::Protocol::Http,

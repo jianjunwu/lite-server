@@ -214,7 +214,7 @@ pub async fn timeline_model_handler(
     Path(model_name): Path<String>,
     Query(query): Query<TimelineQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     let step = parse_step(&query)?;
     let version = state
         .admin()
@@ -228,8 +228,8 @@ pub async fn timeline_model_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     Query(query): Query<TimelineQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     let step = parse_step(&query)?;
     Ok(timeline_json(&model_name, &version, step).await)
 }
@@ -258,7 +258,7 @@ pub async fn accelerator_handler() -> impl IntoResponse {
 pub async fn compare_versions_handler(
     Path(model_name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
+    crate::validation::model_id(&model_name)?;
     match crate::metrics::aggregator::VersionComparator::compare(
         &crate::metrics::aggregator::TIMELINE,
         &model_name,

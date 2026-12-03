@@ -526,20 +526,26 @@ impl AppError {
         // (not sanitized), logged at info because the model rejected the
         // request rather than the server failing.
         if let AppError::ModelError(d) = &self {
-            return CanonicalError {
-                status: ErrorStatus::from_u16(model_error_http_status(d.status_code).as_u16()),
-                error_type: d.error_type.clone(),
-                // The Option is preserved: when the model supplies no code the
-                // wire carries `"code": null` (existing bytes, gated by the
-                // snapshot).
-                code: d.code.clone(),
-                message: d.detail.clone(),
-                param: d.param.clone(),
-                extra: None,
-                headers: d.headers.clone(),
-                from_model: true,
-                log_detail: d.detail.clone(),
-            };
+            // The Option is preserved: when the model supplies no code the
+            // wire carries `"code": null` (existing bytes, gated by the
+            // snapshot).
+            let mut error = CanonicalError::new(
+                ErrorStatus::from_u16(model_error_http_status(d.status_code).as_u16()),
+                d.error_type.clone(),
+                d.detail.clone(),
+            )
+            .with_from_model()
+            .with_log_detail(d.detail.clone());
+            if let Some(code) = &d.code {
+                error = error.with_code(code.clone());
+            }
+            if let Some(param) = &d.param {
+                error = error.with_param(param.clone());
+            }
+            if let Some(headers) = &d.headers {
+                error = error.with_headers(headers.clone());
+            }
+            return error;
         }
         // PayloadTooLarge: 413 plus extra{max_size, actual_size}. Each protocol
         // renderer decides whether to include it (Legacy includes it; KServe
@@ -549,35 +555,29 @@ impl AppError {
             actual_size,
         } = &self
         {
-            return CanonicalError {
-                status: ErrorStatus::PAYLOAD_TOO_LARGE,
-                error_type: "invalid_request_error".to_string(),
-                code: Some(self.error_code().to_string()),
-                message: self.client_message(),
-                param: None,
-                extra: Some(json!({ "max_size": max_size, "actual_size": actual_size })),
-                headers: None,
-                from_model: false,
-                log_detail: self.to_string(),
-            };
+            return CanonicalError::new(
+                ErrorStatus::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                self.client_message(),
+            )
+            .with_code(self.error_code())
+            .with_extra(json!({ "max_size": max_size, "actual_size": actual_size }))
+            .with_log_detail(self.to_string());
         }
         // RangeNotSatisfiable: 416 + Content-Range: bytes */size (RFC 9110
         // — the client needs the complete length to resume correctly).
         if let AppError::RangeNotSatisfiable { size } = &self {
-            return CanonicalError {
-                status: ErrorStatus::RANGE_NOT_SATISFIABLE,
-                error_type: "invalid_request_error".to_string(),
-                code: Some(self.error_code().to_string()),
-                message: self.client_message(),
-                param: None,
-                extra: None,
-                headers: Some(HashMap::from([(
-                    "content-range".to_string(),
-                    format!("bytes */{}", size),
-                )])),
-                from_model: false,
-                log_detail: self.to_string(),
-            };
+            return CanonicalError::new(
+                ErrorStatus::RANGE_NOT_SATISFIABLE,
+                "invalid_request_error",
+                self.client_message(),
+            )
+            .with_code(self.error_code())
+            .with_headers(HashMap::from([(
+                "content-range".to_string(),
+                format!("bytes */{}", size),
+            )]))
+            .with_log_detail(self.to_string());
         }
         let mapping = self.mapping();
         let status = ErrorStatus::from_u16(mapping.status.as_u16());
@@ -588,17 +588,16 @@ impl AppError {
             .retry
             .retry_after_secs()
             .map(|secs| HashMap::from([("retry-after".to_string(), secs.to_string())]));
-        CanonicalError {
-            status,
-            error_type: mapping.error_type.to_string(),
-            code: Some(mapping.code.to_string()),
-            message: self.client_message(),
-            param: self.param().map(String::from),
-            extra: None,
-            headers,
-            from_model: false,
-            log_detail: self.to_string(),
+        let mut error = CanonicalError::new(status, mapping.error_type, self.client_message())
+            .with_code(mapping.code)
+            .with_log_detail(self.to_string());
+        if let Some(param) = self.param() {
+            error = error.with_param(param);
         }
+        if let Some(headers) = headers {
+            error = error.with_headers(headers);
+        }
+        error
     }
 }
 
@@ -859,8 +858,7 @@ mod tests {
             let expected = e.retry_class().retry_after_secs().map(|s| s.to_string());
             let canonical = e.into_canonical();
             let header = canonical
-                .headers
-                .as_ref()
+                .headers()
                 .and_then(|h| h.get("retry-after"))
                 .cloned();
             assert_eq!(header, expected, "{canonical:?}");

@@ -80,7 +80,7 @@ fn readiness_and_the_request_gate_agree_on_every_state() {
         let entry = status_report
             .entries
             .iter()
-            .find(|e| e.name == "m" && e.version == "1")
+            .find(|e| e.name.as_str() == "m" && e.version.as_str() == "1")
             .expect("the registered version must appear in server_status");
         assert_eq!(
             entry.status, status,

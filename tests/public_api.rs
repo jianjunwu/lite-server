@@ -37,6 +37,15 @@ fn public_paths_and_constructors_are_stable() {
 
     // The protobuf data plane is part of the public surface.
     let _request = lite_server::proto::liteserver::Request::default();
+
+    // Typed model/version identities: checked construction is reachable at the
+    // facade path, and the wire/proto values stay plain strings.
+    let model = lite_server::ids::ModelId::try_new("model-v1").unwrap();
+    assert_eq!(model.as_str(), "model-v1");
+    let version = lite_server::ids::VersionId::try_new("1.0.0").unwrap();
+    assert_eq!(version.as_str(), "1.0.0");
+    assert!(lite_server::ids::ModelId::try_new("bad/name").is_err());
+    assert!(lite_server::ids::VersionId::try_new("..").is_err());
 }
 
 /// Paths that moved into workspace crates during the 0.9.0 split but must
@@ -83,6 +92,13 @@ fn split_moved_paths_still_resolve() {
 
     // HTTP request-context middleware.
     let _mw = lite_server::request_context::context_middleware;
+
+    // Typed request ID: validated construction is reachable at the historical
+    // facade path, and the checked accessor is stable.
+    let request_id = lite_server::request_context::RequestId::try_new("rid-42").unwrap();
+    assert_eq!(request_id.as_str(), "rid-42");
+    let _fresh: fn() -> lite_server::request_context::RequestId =
+        lite_server::request_context::fresh_request_id;
 
     // The pre-split `python` module path still exists (its helper moved to
     // `engine::worker::interpreter`).

@@ -7,9 +7,7 @@ use crate::context::Cancellation;
 use crate::error::BackendError;
 use crate::wire::{InboundPayload, RequestMeta};
 
-/// Stable sequence identity for continuous batching.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct SequenceId(pub u64);
+pub use ids::SequenceId;
 
 /// One in-flight sequence handed back to `Backend::step`.
 #[derive(Debug)]

@@ -251,9 +251,9 @@ async fn h2_bidi_entry_impl(
     }
 
     // 2. Path validation → resolve_version → auth → rate limit → ready.
-    crate::validation::validate_identifier(model_name)?;
+    crate::validation::model_id(model_name)?;
     if let Some(ref v) = version {
-        crate::validation::validate_version(v)?;
+        crate::validation::version_id(v)?;
     }
     let (resolved_version, pinned) =
         match resolve_version(&state, model_name, version, &headers).await {
@@ -668,7 +668,7 @@ async fn h2_bidi_entry_impl(
         version: resolved_version.clone(),
         route: "/predict".to_string(),
         protocol: crate::callback::Protocol::Http2,
-        request_id: cx.request_id.clone(),
+        request_id: cx.request_id.to_string(),
         client_ip: cx.client_ip.clone(),
         elapsed_us: None,
     };
@@ -1401,7 +1401,7 @@ mod tests {
 
     fn test_cx() -> HttpContext {
         HttpContext::from(crate::request_context::RequestContext {
-            request_id: "bidi-rid".to_string(),
+            request_id: crate::request_context::RequestId::try_new("bidi-rid").unwrap(),
             client_ip: "127.0.0.1".to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: crate::callback::Protocol::Http2,

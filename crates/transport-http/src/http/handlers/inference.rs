@@ -26,9 +26,10 @@ pub(crate) fn client_protocol(
     use crate::application::ir::ClientProtocol;
     use crate::protocol::ApiProtocol;
     match protocol {
-        ApiProtocol::Legacy => ClientProtocol::Native,
         ApiProtocol::Kserve => ClientProtocol::Kserve,
         ApiProtocol::OpenaiCompact => ClientProtocol::OpenAi,
+        // Legacy and any future variant fall back to the native IR protocol.
+        _ => ClientProtocol::Native,
     }
 }
 
@@ -259,12 +260,12 @@ pub async fn run_infer(
 ) -> Result<Response, ProtocolError> {
     // Early errors (validation, before envelope resolution) render with the
     // header pre-filter value.
-    crate::validation::validate_identifier(&model_name).map_err(|e| ProtocolError {
+    crate::validation::model_id(&model_name).map_err(|e| ProtocolError {
         error: e,
         protocol: hint.unwrap_or_legacy(),
     })?;
     if let Some(ref v) = version {
-        crate::validation::validate_version(v).map_err(|e| ProtocolError {
+        crate::validation::version_id(v).map_err(|e| ProtocolError {
             error: e,
             protocol: hint.unwrap_or_legacy(),
         })?;
@@ -315,8 +316,7 @@ pub(crate) async fn run_openai_infer(
     cx: HttpContext,
 ) -> Result<Response, ProtocolError> {
     let protocol = crate::protocol::ApiProtocol::OpenaiCompact;
-    crate::validation::validate_identifier(&model_name)
-        .map_err(|error| ProtocolError { error, protocol })?;
+    crate::validation::model_id(&model_name).map_err(|error| ProtocolError { error, protocol })?;
     do_infer(
         state,
         model_name,
@@ -450,8 +450,10 @@ async fn do_infer(
                 request_id: request_id.clone(),
                 client_ip: cx.client_ip.clone(),
                 protocol: client_protocol(protocol),
-                model: model_name.clone(),
-                version: resolved_version.clone(),
+                // Ingress already validated; parse once here so T2 carries the
+                // typed identity and every downstream API sees a checked value.
+                model: crate::validation::model_id(&model_name)?,
+                version: crate::validation::version_id(&resolved_version)?,
                 route: route.clone(),
                 ensemble: mv.model_type == ModelType::Ensemble,
                 config: mv.config,
@@ -622,11 +624,11 @@ async fn do_infer(
 
         // Fire InferenceRequest callback (before the payload is moved).
         let req_ctx = crate::callback::InferenceContext {
-            model_name: resolved.model.clone(),
-            version: resolved.version.clone(),
+            model_name: resolved.model.to_string(),
+            version: resolved.version.to_string(),
             route: resolved.route.clone(),
             protocol: crate::callback::Protocol::Http,
-            request_id: resolved.request_id.clone(),
+            request_id: resolved.request_id.to_string(),
             client_ip: cx.client_ip.clone(),
             elapsed_us: None,
         };
@@ -897,7 +899,7 @@ async fn run_openai_unary_dispatch(
             if chat.created == 0 {
                 chat.created = created_now();
             }
-            chat.model = resolved.model.clone();
+            chat.model = resolved.model.to_string();
             crate::application::ir::OutputPayload::OpenAiChat(chat)
         }
         OpenAiUnaryRequest::Completion(_) => {
@@ -912,7 +914,7 @@ async fn run_openai_unary_dispatch(
             if completion.created == 0 {
                 completion.created = created_now();
             }
-            completion.model = resolved.model.clone();
+            completion.model = resolved.model.to_string();
             crate::application::ir::OutputPayload::OpenAiCompletion(completion)
         }
         OpenAiUnaryRequest::Embedding(_) => {
@@ -924,7 +926,7 @@ async fn run_openai_unary_dispatch(
                     object.object = "embedding".to_string();
                 }
             }
-            embedding.model = resolved.model.clone();
+            embedding.model = resolved.model.to_string();
             crate::application::ir::OutputPayload::OpenAiEmbedding(embedding)
         }
     };
@@ -1234,7 +1236,7 @@ pub(super) fn build_request_meta(
             route,
             headers: &protocol_headers,
             client_ip: &cx.client_ip,
-            request_id: &cx.request_id,
+            request_id: cx.request_id.as_str(),
             deadline_unix_ns,
             sequence_id: sequence_id.as_deref(),
             operation: None,
@@ -1250,7 +1252,7 @@ mod streaming_tests {
 
     fn test_cx(request_id: &str, client_ip: &str) -> HttpContext {
         HttpContext::from(crate::request_context::RequestContext {
-            request_id: request_id.to_string(),
+            request_id: crate::request_context::RequestId::try_new(request_id).unwrap(),
             client_ip: client_ip.to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: crate::callback::Protocol::Http,
@@ -1288,7 +1290,7 @@ mod rejection_metrics_tests {
 
     fn test_cx() -> HttpContext {
         HttpContext::from(crate::request_context::RequestContext {
-            request_id: "a1-test".to_string(),
+            request_id: crate::request_context::RequestId::try_new("a1-test").unwrap(),
             client_ip: String::new(),
             trace_cx: opentelemetry::Context::new(),
             protocol: crate::callback::Protocol::Http,

@@ -308,8 +308,8 @@ impl AdminUseCase {
         model_name: &str,
         version: &str,
     ) -> Result<Vec<FileEntryInfo>, AppError> {
-        crate::validation::validate_identifier(model_name)?;
-        crate::validation::validate_version(version)?;
+        crate::validation::model_id(model_name)?;
+        crate::validation::version_id(version)?;
 
         let model_dir = crate::validation::resolve_model_dir(&self.repo_path, model_name, version)?;
 

@@ -45,7 +45,7 @@ pub(super) fn canary_pin(
         );
         return Ok(None);
     }
-    if let Err(e) = crate::validation::validate_version(&pin) {
+    if let Err(e) = crate::validation::version_id(&pin) {
         return Err(err(Status::invalid_argument(e.to_string())));
     }
     if registry.get(model_name, Some(&pin)).is_none() {

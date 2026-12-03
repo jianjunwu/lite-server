@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 /// `extra` (for example `max_size`/`actual_size`) is dropped by design: a
 /// KServe error body carries only the message string.
 pub fn kserve_error_value(err: &CanonicalError) -> Value {
-    json!({ "error": err.message })
+    json!({ "error": err.message() })
 }
 
 /// The OpenAI wire shape `{"error": {type, message, code, param[, extra…]}}`.
@@ -21,17 +21,21 @@ pub fn kserve_error_value(err: &CanonicalError) -> Value {
 /// into the error object.
 pub fn openai_error_value(err: &CanonicalError) -> Value {
     let mut error_obj = Map::new();
-    error_obj.insert("type".into(), Value::String(err.error_type.clone()));
-    error_obj.insert("message".into(), Value::String(err.message.clone()));
+    error_obj.insert("type".into(), Value::String(err.error_type().to_string()));
+    error_obj.insert("message".into(), Value::String(err.message().to_string()));
     error_obj.insert(
         "code".into(),
-        err.code.clone().map(Value::String).unwrap_or(Value::Null),
+        err.code()
+            .map(|code| Value::String(code.to_string()))
+            .unwrap_or(Value::Null),
     );
     error_obj.insert(
         "param".into(),
-        err.param.clone().map(Value::String).unwrap_or(Value::Null),
+        err.param()
+            .map(|param| Value::String(param.to_string()))
+            .unwrap_or(Value::Null),
     );
-    if let Some(Value::Object(extra)) = &err.extra {
+    if let Some(Value::Object(extra)) = err.extra() {
         for (key, value) in extra {
             error_obj.insert(key.clone(), value.clone());
         }

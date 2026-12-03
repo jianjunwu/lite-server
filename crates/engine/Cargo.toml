@@ -8,6 +8,7 @@ description = "Transport-neutral inference engine: use cases, ports, registry, q
 publish = false
 
 [dependencies]
+ids = { workspace = true }
 worker-protocol = { workspace = true }
 client-protocol = { workspace = true }
 liteserver-proto = { workspace = true }

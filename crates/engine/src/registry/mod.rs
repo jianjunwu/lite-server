@@ -200,7 +200,9 @@ impl ModelRegistry {
                 });
             }
         }
-        entries.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+        entries.sort_by(|a, b| {
+            (a.name.as_str(), a.version.as_str()).cmp(&(b.name.as_str(), b.version.as_str()))
+        });
         ServerStatus { entries }
     }
 
@@ -228,7 +230,7 @@ impl ModelRegistry {
             .iter()
             .map(|r| {
                 (
-                    r.name.clone(),
+                    r.name.to_string(),
                     r.load_policy.clone(),
                     r.max_loaded_versions,
                     r.weights.iter().map(|(k, v)| (k.clone(), *v)).collect(),
@@ -271,9 +273,9 @@ impl ModelRegistry {
         entry
             .versions
             .values()
-            .filter(|v| active.as_ref() != Some(&v.version))
+            .filter(|v| active.as_deref() != Some(v.version.as_str()))
             .min_by_key(|v| v.last_used_at)
-            .map(|v| v.version.clone())
+            .map(|v| v.version.to_string())
     }
 
     pub fn register(
@@ -284,10 +286,15 @@ impl ModelRegistry {
         model_type: ModelType,
         model_dir: PathBuf,
     ) -> Result<(), AppError> {
+        // The registry table is keyed by the raw strings; the typed values are
+        // built once here so the entry carries the invariant. Ingress already
+        // validates, so this never rejects a request that used to succeed.
+        let model_id = crate::validation::model_id(model_name)?;
+        let version_id = crate::validation::version_id(version)?;
         let mut entry = self
             .models
             .entry(model_name.to_string())
-            .or_insert_with(|| ModelEntry::new(model_name));
+            .or_insert_with(|| ModelEntry::new(model_id));
 
         // Refuse to silently overwrite: the old version's workers/queues would
         // be orphaned. Callers must unload first.
@@ -300,7 +307,7 @@ impl ModelRegistry {
 
         let backend = config.backend;
         let mv = ModelVersion {
-            version: version.to_string(),
+            version: version_id,
             status: VersionStatus::Pending,
             config,
             model_type,
@@ -706,10 +713,11 @@ impl ModelRegistry {
         model_name: &str,
         strategy: &ModelStrategyConfig,
     ) -> Result<(), AppError> {
+        let model_id = crate::validation::model_id(model_name)?;
         let mut entry = self
             .models
             .entry(model_name.to_string())
-            .or_insert_with(|| ModelEntry::new(model_name));
+            .or_insert_with(|| ModelEntry::new(model_id));
 
         entry.load_policy = match strategy.load_policy.as_str() {
             "all" => LoadPolicy::All,

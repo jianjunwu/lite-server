@@ -70,7 +70,7 @@ impl PyModelRegistry {
         match mv {
             Some(mv) => Python::with_gil(|py| {
                 let dict = PyDict::new(py);
-                dict.set_item("version", &mv.version)?;
+                dict.set_item("version", mv.version.as_str())?;
                 dict.set_item("status", format!("{:?}", mv.status))?;
                 dict.set_item("model_type", format!("{:?}", mv.model_type))?;
                 dict.set_item("model_dir", mv.model_dir.to_string_lossy().to_string())?;
@@ -136,7 +136,7 @@ impl PyModelRegistry {
             let mut result = Vec::with_capacity(versions.len());
             for mv in versions {
                 let dict = PyDict::new(py);
-                dict.set_item("version", &mv.version)?;
+                dict.set_item("version", mv.version.as_str())?;
                 dict.set_item("status", format!("{:?}", mv.status))?;
                 result.push(dict.into_any().unbind());
             }

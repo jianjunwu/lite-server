@@ -271,38 +271,38 @@ fn test_canonical_error_values_preserved() {
     // existing behavior; only QueueFull/RateLimitExceeded have a retry-after;
     // only ModelError sets from_model.
     let c = AppError::ModelNotFound("bert".into()).into_canonical();
-    assert_eq!(c.status, ErrorStatus::NOT_FOUND);
-    assert_eq!(c.error_type, "not_found_error");
-    assert_eq!(c.code.as_deref(), Some("model_not_found"));
-    assert_eq!(c.message, "model not found");
-    assert_eq!(c.param, None);
-    assert_eq!(c.extra, None);
-    assert_eq!(c.headers, None);
-    assert!(!c.from_model);
+    assert_eq!(c.status(), ErrorStatus::NOT_FOUND);
+    assert_eq!(c.error_type(), "not_found_error");
+    assert_eq!(c.code(), Some("model_not_found"));
+    assert_eq!(c.message(), "model not found");
+    assert_eq!(c.param(), None);
+    assert_eq!(c.extra(), None);
+    assert_eq!(c.headers(), None);
+    assert!(!c.from_model());
 
     let c = AppError::WorkerCrashed("boom".into()).into_canonical();
-    assert_eq!(c.status, ErrorStatus::INTERNAL_SERVER_ERROR);
-    assert_eq!(c.error_type, "server_error");
-    assert_eq!(c.code.as_deref(), Some("internal_error"));
-    assert_eq!(c.message, "service temporarily unavailable");
-    assert!(!c.from_model);
+    assert_eq!(c.status(), ErrorStatus::INTERNAL_SERVER_ERROR);
+    assert_eq!(c.error_type(), "server_error");
+    assert_eq!(c.code(), Some("internal_error"));
+    assert_eq!(c.message(), "service temporarily unavailable");
+    assert!(!c.from_model());
 
     let c = AppError::Validation("v".into()).into_canonical();
-    assert_eq!(c.status, ErrorStatus::BAD_REQUEST);
-    assert_eq!(c.error_type, "invalid_request_error");
-    assert_eq!(c.code.as_deref(), Some("invalid_parameter_value"));
+    assert_eq!(c.status(), ErrorStatus::BAD_REQUEST);
+    assert_eq!(c.error_type(), "invalid_request_error");
+    assert_eq!(c.code(), Some("invalid_parameter_value"));
 
     let c = AppError::RateLimitExceeded {
         retry_after_secs: 5,
     }
     .into_canonical();
-    assert_eq!(c.status, ErrorStatus::TOO_MANY_REQUESTS);
-    assert_eq!(c.error_type, "rate_limit_exceeded");
-    assert_eq!(c.headers.as_ref().unwrap()["retry-after"], "5");
+    assert_eq!(c.status(), ErrorStatus::TOO_MANY_REQUESTS);
+    assert_eq!(c.error_type(), "rate_limit_exceeded");
+    assert_eq!(c.headers().unwrap()["retry-after"], "5");
 
     let c = AppError::QueueFull("q".into()).into_canonical();
-    assert_eq!(c.status, ErrorStatus::SERVICE_UNAVAILABLE);
-    assert_eq!(c.headers.as_ref().unwrap()["retry-after"], "1");
+    assert_eq!(c.status(), ErrorStatus::SERVICE_UNAVAILABLE);
+    assert_eq!(c.headers().unwrap()["retry-after"], "1");
 
     // PayloadTooLarge:413 + extra{max_size, actual_size}
     let c = AppError::PayloadTooLarge {
@@ -310,15 +310,15 @@ fn test_canonical_error_values_preserved() {
         actual_size: Some(250),
     }
     .into_canonical();
-    assert_eq!(c.status, ErrorStatus::PAYLOAD_TOO_LARGE);
-    assert_eq!(c.error_type, "invalid_request_error");
-    assert_eq!(c.code.as_deref(), Some("payload_too_large"));
+    assert_eq!(c.status(), ErrorStatus::PAYLOAD_TOO_LARGE);
+    assert_eq!(c.error_type(), "invalid_request_error");
+    assert_eq!(c.code(), Some("payload_too_large"));
     assert_eq!(
-        c.extra.as_ref().unwrap(),
+        c.extra().unwrap(),
         &serde_json::json!({"max_size": 100, "actual_size": 250})
     );
     assert_eq!(
-        c.message,
+        c.message(),
         "request body too large: 250 bytes exceeds the 100 bytes limit"
     );
 
@@ -336,13 +336,13 @@ fn test_canonical_error_values_preserved() {
         )])),
     }))
     .into_canonical();
-    assert_eq!(c.status, ErrorStatus::SERVICE_UNAVAILABLE);
-    assert_eq!(c.error_type, "model_error");
-    assert_eq!(c.code.as_deref(), Some("overloaded_now"));
-    assert_eq!(c.message, "overloaded");
-    assert!(c.from_model);
-    assert_eq!(c.headers.as_ref().unwrap()["retry-after"], "5");
-    assert_eq!(c.log_detail, "overloaded");
+    assert_eq!(c.status(), ErrorStatus::SERVICE_UNAVAILABLE);
+    assert_eq!(c.error_type(), "model_error");
+    assert_eq!(c.code(), Some("overloaded_now"));
+    assert_eq!(c.message(), "overloaded");
+    assert!(c.from_model());
+    assert_eq!(c.headers().unwrap()["retry-after"], "5");
+    assert_eq!(c.log_detail(), "overloaded");
 
     let c = AppError::ModelError(Box::new(ModelErrorData {
         status_code: 400,
@@ -353,8 +353,12 @@ fn test_canonical_error_values_preserved() {
         headers: None,
     }))
     .into_canonical();
-    assert_eq!(c.code, None, "模型未提供 code 时保留 None(wire 输出 null)");
-    assert_eq!(c.param.as_deref(), Some("temperature"));
+    assert_eq!(
+        c.code(),
+        None,
+        "模型未提供 code 时保留 None(wire 输出 null)"
+    );
+    assert_eq!(c.param(), Some("temperature"));
 }
 
 // ===== test_protocol_openai_renderer_log_levels_c7 (gate) =====
@@ -539,15 +543,15 @@ async fn test_protocol_error_matches_apperror_shim() {
 #[test]
 fn test_canonical_error_fields_are_stable() {
     let c = AppError::InvalidRequestBody("bad".into()).into_canonical();
-    assert_eq!(c.status, ErrorStatus::BAD_REQUEST);
-    assert_eq!(c.error_type, "invalid_request_error");
-    assert_eq!(c.code.as_deref(), Some("invalid_request_body"));
-    assert_eq!(c.message, "bad");
-    assert_eq!(c.param, None);
-    assert_eq!(c.extra, None);
-    assert_eq!(c.headers, None);
-    assert!(!c.from_model);
-    assert!(c.log_detail.contains("invalid request body"));
+    assert_eq!(c.status(), ErrorStatus::BAD_REQUEST);
+    assert_eq!(c.error_type(), "invalid_request_error");
+    assert_eq!(c.code(), Some("invalid_request_body"));
+    assert_eq!(c.message(), "bad");
+    assert_eq!(c.param(), None);
+    assert_eq!(c.extra(), None);
+    assert_eq!(c.headers(), None);
+    assert!(!c.from_model());
+    assert!(c.log_detail().contains("invalid request body"));
 }
 
 // ===== Detection (detect) =====

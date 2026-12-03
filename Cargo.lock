@@ -913,6 +913,7 @@ dependencies = [
  "futures",
  "gethostname",
  "http",
+ "ids",
  "indexmap",
  "insta",
  "ipnet",
@@ -1534,6 +1535,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ids"
+version = "0.9.0-rc0"
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1750,6 +1755,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ids",
  "indexmap",
  "insta",
  "ipnet",
@@ -4784,6 +4790,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ids",
  "serde",
  "serde_json",
  "tokio",

@@ -235,11 +235,11 @@ mod tests {
         async fn stash_middleware(mut request: Request, next: Next) -> Response {
             request
                 .extensions_mut()
-                .insert(RequestId("stash-id-001".to_string()));
+                .insert(RequestId::try_new("stash-id-001").unwrap());
             next.run(request).await
         }
         async fn handler(cx: HttpContext) -> String {
-            cx.inner.request_id
+            cx.inner.request_id.to_string()
         }
         // The stash sits outside (added last) and context_middleware inside
         // (added first) — same order as the production stack.

@@ -20,8 +20,8 @@ pub async fn model_version_config_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     Ok(Json(
         state
             .admin()
@@ -47,8 +47,8 @@ pub async fn model_version_config_patch_handler(
     Json(req): Json<ConfigPatchRequest>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     match state
         .admin()
         .model_version_config_patch(&model_name, &version, &req)

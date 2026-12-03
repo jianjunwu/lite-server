@@ -32,7 +32,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{info, Instrument};
-use uuid::Uuid;
 
 async fn disable_keepalive_middleware(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
@@ -210,18 +209,16 @@ pub(crate) async fn method_not_allowed_fallback(uri: axum::http::Uri) -> Protoco
 async fn observability_middleware(mut request: Request, next: Next) -> Response {
     let start = Instant::now();
 
-    // Extract or generate request ID
+    // Extract or generate request ID. A client value is validated through the
+    // typed constructor; invalid or absent values fall back to a fresh UUID.
     let request_id = request
         .headers()
         .get("x-client-request-id")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| crate::validation::is_valid_request_id(s))
-        .map(String::from)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+        .and_then(|s| RequestId::try_new(s).ok())
+        .unwrap_or_else(crate::request_context::fresh_request_id);
 
-    request
-        .extensions_mut()
-        .insert(RequestId(request_id.clone()));
+    request.extensions_mut().insert(request_id.clone());
 
     // Single-source OTel parent extraction. The extracted context is stashed for
     // `context_middleware` → `trace_cx`, and links the http.server span to the
@@ -267,7 +264,7 @@ async fn observability_middleware(mut request: Request, next: Next) -> Response 
     );
 
     // Overwrite headers — middleware is the authoritative source for these.
-    if let Ok(v) = HeaderValue::from_str(&request_id) {
+    if let Ok(v) = HeaderValue::from_str(request_id.as_str()) {
         response.headers_mut().insert("x-request-id", v);
     }
     let elapsed_ms = start.elapsed().as_millis() as u64;

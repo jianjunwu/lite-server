@@ -784,9 +784,16 @@ async fn test_observability_middleware_sets_headers() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        response.headers().get("x-request-id").is_some(),
-        "x-request-id should be present"
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .expect("x-request-id should be present")
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        request_id.len(),
+        36,
+        "absent client ID should fall back to UUID v4"
     );
     assert!(
         response.headers().get("x-processing-time-ms").is_some(),
@@ -873,6 +880,14 @@ async fn test_x_client_request_id_empty_falls_back_to_uuid() {
         .unwrap();
     assert!(!returned.is_empty(), "empty client ID should be rejected");
     assert_eq!(returned.len(), 36, "should fall back to UUID v4 (36 chars)");
+}
+
+#[test]
+fn test_request_id_rejects_non_ascii() {
+    // Non-ASCII cannot be carried by an HTTP header value, so the type-level
+    // rule is the guard that also covers the gRPC metadata path.
+    assert!(crate::request_context::RequestId::try_new("trace-id-中文").is_err());
+    assert!(crate::request_context::RequestId::try_new("trace-id-é").is_err());
 }
 
 #[tokio::test]

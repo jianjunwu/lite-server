@@ -116,16 +116,16 @@ fn parse_route(body: &RequestBody) -> Result<OpenAiRoute, AppError> {
 /// Re-render one codec validation error through the OpenAI wire shape.
 ///
 /// `CanonicalError` is the codec's protocol-neutral form; the transport
-/// boundary only carries `AppError`, so the fields are moved across without
+/// boundary only carries `AppError`, so the fields are copied across without
 /// flattening `param`/`code` (SDKs surface them to the caller).
 pub(crate) fn validation_app_error(error: crate::protocol::CanonicalError) -> AppError {
     AppError::ModelError(Box::new(crate::error::ModelErrorData {
-        status_code: error.status.as_u16(),
-        error_type: error.error_type,
-        detail: error.message,
-        code: error.code,
-        param: error.param,
-        headers: error.headers,
+        status_code: error.status().as_u16(),
+        error_type: error.error_type().to_string(),
+        detail: error.message().to_string(),
+        code: error.code().map(str::to_string),
+        param: error.param().map(str::to_string),
+        headers: error.headers().cloned(),
     }))
 }
 
@@ -395,8 +395,7 @@ pub async fn v1_model_retrieve_handler(
 ) -> Result<Json<Value>, ProtocolError> {
     let protocol = crate::protocol::ApiProtocol::OpenaiCompact;
     check_openai_gate(&state, &headers).map_err(|error| ProtocolError { error, protocol })?;
-    crate::validation::validate_identifier(&model)
-        .map_err(|error| ProtocolError { error, protocol })?;
+    crate::validation::model_id(&model).map_err(|error| ProtocolError { error, protocol })?;
     let Some(detail) = state.admin().openai_model_detail(&model) else {
         return Err(ProtocolError {
             error: AppError::ModelNotFound(model),

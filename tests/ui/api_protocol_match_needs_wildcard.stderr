@@ -1,0 +1,18 @@
+error[E0004]: non-exhaustive patterns: `_` not covered
+ --> tests/ui/api_protocol_match_needs_wildcard.rs:5:11
+  |
+5 |     match protocol {
+  |           ^^^^^^^^ pattern `_` not covered
+  |
+note: `ApiProtocol` defined here
+ --> crates/client-protocol/src/error.rs
+  |
+  | pub enum ApiProtocol {
+  | ^^^^^^^^^^^^^^^^^^^^
+  = note: the matched value is of type `ApiProtocol`
+  = note: `ApiProtocol` is marked as non-exhaustive, so a wildcard `_` is necessary to match exhaustively
+help: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+  |
+8 ~         lite_server::protocol::ApiProtocol::OpenaiCompact => {},
+9 +         _ => todo!()
+  |

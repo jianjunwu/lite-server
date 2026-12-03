@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/ids",
     "crates/lite-server-worker-protocol",
     "crates/worker-protocol",
     "crates/worker-sdk",
@@ -22,6 +23,7 @@ members = [
 # build it too. The testkit is a dev-only crate.
 default-members = [
     ".",
+    "crates/ids",
     "crates/lite-server-worker-protocol",
     "crates/worker-protocol",
     "crates/worker-sdk",
@@ -52,6 +54,7 @@ rust-version = "1.95"
 # Single source of truth for dependency versions shared across the workspace.
 # Features stay at the use site so each crate pulls only what it needs.
 [workspace.dependencies]
+ids = { path = "crates/ids", version = "0.9.0-rc0" }
 lite-server-worker-protocol = { path = "crates/lite-server-worker-protocol", version = "0.9.0-rc0" }
 lite-server-worker = { path = "crates/lite-server-worker", version = "0.9.0-rc0" }
 lite-server-testkit = { path = "crates/lite-server-testkit" }
@@ -127,6 +130,7 @@ worker-protocol = { workspace = true }
 client-protocol = { workspace = true }
 liteserver-proto = { workspace = true }
 engine = { workspace = true }
+ids = { workspace = true }
 transport-common = { workspace = true }
 transport-http = { workspace = true }
 transport-grpc = { workspace = true }

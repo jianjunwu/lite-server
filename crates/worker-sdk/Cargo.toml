@@ -8,6 +8,7 @@ description = "Transport-independent worker SDK: contexts, wire types, senders, 
 publish = false
 
 [dependencies]
+ids = { workspace = true }
 worker-protocol = { workspace = true }
 
 async-trait = { workspace = true }

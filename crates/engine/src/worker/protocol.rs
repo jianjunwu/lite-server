@@ -94,27 +94,95 @@ pub fn is_error_response(response: &pb::Response) -> bool {
     })
 }
 
+/// Parsed worker startup status from the handshake line.
+///
+/// The wire keeps a free-form string for compatibility; this type is the single
+/// place the core interprets it, so callers compare states instead of literals.
+/// Unknown values are preserved for diagnostics and never count as ready.
+///
+/// `From<String>`/`From<&str>` are allowed here, unlike the boundary ID types,
+/// because this is a parsed diagnostic view of a value the wire already carries,
+/// not a validated identifier: the wire can produce any string, and the enum
+/// must not reject one during handshake parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerHandshakeStatus {
+    Ready,
+    Error,
+    /// Any other wire value, preserved so logs can show what the worker sent.
+    Other(String),
+}
+
+impl WorkerHandshakeStatus {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Ready => "ready",
+            Self::Error => "error",
+            Self::Other(raw) => raw,
+        }
+    }
+
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+impl From<String> for WorkerHandshakeStatus {
+    fn from(raw: String) -> Self {
+        match raw.as_str() {
+            "ready" => Self::Ready,
+            "error" => Self::Error,
+            _ => Self::Other(raw),
+        }
+    }
+}
+
+impl From<&str> for WorkerHandshakeStatus {
+    fn from(raw: &str) -> Self {
+        match raw {
+            "ready" => Self::Ready,
+            "error" => Self::Error,
+            _ => Self::Other(raw.to_owned()),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkerHandshakeStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One ready/failure handshake normalized across protocol versions.
 ///
 /// The core consumes this type and never branches on the wire version again.
-/// `legacy` is true for a v1 worker that declared no version or capabilities.
 #[derive(Debug, Clone)]
 pub struct WorkerHandshake {
     pub protocol_version: u32,
     pub backend_kind: BackendKind,
-    pub status: String,
+    pub status: WorkerHandshakeStatus,
     pub worker_id: u32,
     pub message: Option<String>,
     pub capabilities: CapabilitySet,
     pub metadata: WorkerMetadata,
     pub metric_specs: Option<Vec<MetricSpec>>,
     pub custom_routes: Vec<RouteDecl>,
-    pub legacy: bool,
 }
 
 impl WorkerHandshake {
     pub fn is_ready(&self) -> bool {
-        self.status == "ready"
+        self.status.is_ready()
+    }
+
+    /// True for a handshake normalized from the legacy v1 shape.
+    ///
+    /// `parse` records [`WORKER_PROTOCOL_VERSION_V1`] only on the legacy path,
+    /// so the version alone identifies the shape; a separate boolean would
+    /// duplicate a fact the parser already encodes.
+    #[must_use]
+    pub fn is_legacy(&self) -> bool {
+        self.protocol_version == WORKER_PROTOCOL_VERSION_V1
     }
 
     /// Parse a ready/failure line, accepting v2 and the legacy v1 shape.
@@ -148,14 +216,13 @@ impl WorkerHandshake {
         Self {
             protocol_version: v2.protocol_version,
             backend_kind: v2.backend_kind,
-            status: v2.status,
+            status: v2.status.into(),
             worker_id: v2.worker_id,
             message: v2.message,
             capabilities: v2.capabilities,
             metadata: v2.metadata,
             metric_specs: v2.metric_specs,
             custom_routes: v2.custom_routes,
-            legacy: false,
         }
     }
 
@@ -169,14 +236,13 @@ impl WorkerHandshake {
         Self {
             protocol_version: WORKER_PROTOCOL_VERSION_V1,
             backend_kind: BackendKind::Python,
-            status: v1.status,
+            status: v1.status.into(),
             worker_id: v1.worker_id,
             message: v1.message,
             capabilities,
             metadata: WorkerMetadata::default(),
             metric_specs: v1.metric_specs,
             custom_routes: v1.custom_routes,
-            legacy: true,
         }
     }
 }
@@ -467,7 +533,8 @@ mod tests {
         }"#;
         let handshake = WorkerHandshake::parse(line).unwrap();
 
-        assert!(!handshake.legacy);
+        assert!(!handshake.is_legacy());
+        assert_eq!(handshake.status, WorkerHandshakeStatus::Ready);
         assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V2);
         assert_eq!(handshake.backend_kind, BackendKind::Rust);
         assert_eq!(
@@ -493,7 +560,8 @@ mod tests {
         }"#;
         let handshake = WorkerHandshake::parse(line).unwrap();
 
-        assert!(handshake.legacy);
+        assert!(handshake.is_legacy());
+        assert_eq!(handshake.status, WorkerHandshakeStatus::Ready);
         assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V1);
         assert_eq!(handshake.backend_kind, BackendKind::Python);
         assert!(handshake.capabilities.unary);
@@ -507,9 +575,60 @@ mod tests {
     #[test]
     fn legacy_handshake_without_routes_or_metrics_is_narrower() {
         let handshake = WorkerHandshake::parse(r#"{"status":"ready","worker_id":0}"#).unwrap();
-        assert!(handshake.legacy);
+        assert!(handshake.is_legacy());
         assert!(!handshake.capabilities.custom_routes);
         assert!(!handshake.capabilities.custom_metrics);
+    }
+
+    #[test]
+    fn handshake_status_maps_wire_strings_to_states() {
+        assert_eq!(
+            WorkerHandshakeStatus::from("ready"),
+            WorkerHandshakeStatus::Ready
+        );
+        assert_eq!(
+            WorkerHandshakeStatus::from(String::from("error")),
+            WorkerHandshakeStatus::Error
+        );
+        assert_eq!(
+            WorkerHandshakeStatus::from("starting"),
+            WorkerHandshakeStatus::Other("starting".to_string())
+        );
+
+        assert!(WorkerHandshakeStatus::Ready.is_ready());
+        assert!(!WorkerHandshakeStatus::Error.is_ready());
+        assert!(!WorkerHandshakeStatus::Other("ready ".to_string()).is_ready());
+
+        assert_eq!(WorkerHandshakeStatus::Ready.as_str(), "ready");
+        assert_eq!(WorkerHandshakeStatus::Error.as_str(), "error");
+        assert_eq!(
+            WorkerHandshakeStatus::Other("starting".to_string()).as_str(),
+            "starting"
+        );
+        assert_eq!(WorkerHandshakeStatus::Ready.to_string(), "ready");
+        assert_eq!(
+            WorkerHandshakeStatus::Other("starting".to_string()).to_string(),
+            "starting"
+        );
+    }
+
+    #[test]
+    fn error_and_unknown_statuses_are_not_ready() {
+        let error =
+            WorkerHandshake::parse(r#"{"status":"error","worker_id":0,"message":"boom"}"#).unwrap();
+        assert_eq!(error.status, WorkerHandshakeStatus::Error);
+        assert!(!error.is_ready());
+
+        let v2 = WorkerHandshake::parse(
+            r#"{"protocol_version":2,"backend_kind":"rust","status":"starting","worker_id":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            v2.status,
+            WorkerHandshakeStatus::Other("starting".to_string())
+        );
+        assert!(!v2.is_ready());
+        assert!(!v2.is_legacy());
     }
 
     #[test]

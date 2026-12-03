@@ -93,7 +93,7 @@ mod fd_b {
 
     fn test_cx(request_id: &str, client_ip: &str) -> RequestContext {
         RequestContext {
-            request_id: request_id.to_string(),
+            request_id: lite_server::request_context::RequestId::try_new(request_id).unwrap(),
             client_ip: client_ip.to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: lite_server::callback::Protocol::Http,

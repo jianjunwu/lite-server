@@ -211,8 +211,8 @@ pub async fn create_upload_session(
     Path((model_name, version)): Path<(String, String)>,
     ApiJson(body): ApiJson<InitRequest>,
 ) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
 
     if body.files.is_empty() || body.files.len() > MAX_SESSION_FILES {
         Err(AppError::Validation(format!(
@@ -302,8 +302,8 @@ pub async fn get_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version, sid)): Path<(String, String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     let (staging, meta) = load_session(&state, &model_name, &version, &sid).await?;
 
     let mut files = Vec::new();
@@ -352,8 +352,8 @@ pub async fn put_session_chunk(
     )>,
     body: Body,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     let (staging, meta) = load_session(&state, &model_name, &version, &sid).await?;
 
     // Fast validation from the pre-lock meta: bounds are immutable for the
@@ -488,8 +488,8 @@ pub async fn complete_upload_session(
     ApiQuery(query): ApiQuery<UploadQuery>,
     cx: HttpContext,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     // Existence + model/version binding check (meta itself is re-read under
     // the lock below — a concurrent complete may have advanced it).
     let (staging, _meta) = load_session(&state, &model_name, &version, &sid).await?;
@@ -747,8 +747,8 @@ pub async fn delete_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version, sid)): Path<(String, String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::validation::validate_identifier(&model_name)?;
-    crate::validation::validate_version(&version)?;
+    crate::validation::model_id(&model_name)?;
+    crate::validation::version_id(&version)?;
     let (staging, _meta) = load_session(&state, &model_name, &version, &sid).await?;
     // Serialize against an in-flight complete: it holds this per-session
     // lock across assemble + finalize, so the delete must wait for it

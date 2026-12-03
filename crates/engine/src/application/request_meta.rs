@@ -87,7 +87,7 @@ pub fn build_request_meta_resolved(
         route: &t2.route,
         headers,
         client_ip: &t1.client_ip,
-        request_id: &t1.request_id,
+        request_id: t1.request_id.as_str(),
         deadline_unix_ns: t3.deadline_unix_ns(),
         sequence_id: sequence_id.as_deref(),
         operation,
@@ -110,7 +110,7 @@ mod tests {
 
     fn t1() -> RequestContext {
         RequestContext {
-            request_id: "rid-1".to_string(),
+            request_id: crate::request_context::RequestId::try_new("rid-1").unwrap(),
             client_ip: "10.0.0.7".to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: Protocol::Http,
@@ -123,11 +123,11 @@ mod tests {
         headers.insert("x-sequence-id", "seq-9");
         headers.insert("x-custom", "value");
         ResolvedRequest::resolve(ResolvedRequestParts {
-            request_id: "rid-1".to_string(),
+            request_id: crate::request_context::RequestId::try_new("rid-1").unwrap(),
             client_ip: "10.0.0.7".to_string(),
             protocol: ClientProtocol::Native,
-            model: "m".to_string(),
-            version: "1".to_string(),
+            model: ids::ModelId::try_new("m").unwrap(),
+            version: ids::VersionId::try_new("1").unwrap(),
             route: "/predict".to_string(),
             ensemble: false,
             config: ModelConfig::default(),

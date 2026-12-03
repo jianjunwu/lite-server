@@ -47,10 +47,10 @@ pub async fn resolve_custom_route(
     headers: &HeaderMap,
     client_ip: &str,
 ) -> Result<ResolvedCustomRoute, AppError> {
-    crate::validation::validate_identifier(model_name)?;
+    crate::validation::model_id(model_name)?;
     let (version, route_tail) = parse_route_tail(tail);
     if let Some(ref v) = version {
-        crate::validation::validate_version(v)?;
+        crate::validation::version_id(v)?;
     }
     let (resolved_version, _) = resolve_version(state, model_name, version, headers)
         .await
@@ -194,7 +194,7 @@ pub async fn dispatch_custom_route(
         version: resolved_version.clone(),
         route: route_pattern.clone(),
         protocol: crate::callback::Protocol::Http,
-        request_id: cx.request_id.clone(),
+        request_id: cx.request_id.to_string(),
         client_ip: cx.client_ip.clone(),
         elapsed_us: None,
     };

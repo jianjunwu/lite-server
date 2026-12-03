@@ -12,6 +12,7 @@ pub use engine::client_ip;
 pub use engine::config;
 pub use engine::deadline;
 pub use engine::domain;
+pub use ids;
 /// Ensemble orchestration plus the gRPC metadata adapters that lived here
 /// before the workspace split.
 pub mod ensemble {

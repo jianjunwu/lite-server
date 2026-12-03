@@ -258,7 +258,7 @@ impl AdminUseCase {
                     AppError::Validation("artifact manifest lacks a version".to_string())
                 })?;
                 let v = mversion.strip_prefix('v').unwrap_or(mversion).to_string();
-                crate::validation::validate_version(&v)?;
+                crate::validation::version_id(&v)?;
                 v
             }
             Some(url_v) => {

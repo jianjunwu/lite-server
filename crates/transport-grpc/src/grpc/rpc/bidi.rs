@@ -49,7 +49,7 @@ impl GrpcService {
             remote_addr,
             &self.trusted,
         );
-        let request_id = cx.request_id;
+        let request_id = cx.request_id.as_str().to_string();
         *request_id_out = request_id.clone();
         let client_ip = cx.client_ip;
         // Resolved here (grpc_metadata is in scope) and
@@ -122,7 +122,7 @@ impl GrpcService {
                             Some(open.version)
                         };
 
-                        if let Err(e) = crate::validation::validate_identifier(&model_name) {
+                        if let Err(e) = crate::validation::model_id(&model_name) {
                             return Err(err(Status::invalid_argument(e.to_string())));
                         }
 

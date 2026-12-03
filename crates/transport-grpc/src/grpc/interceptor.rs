@@ -14,19 +14,21 @@
 use crate::access_control::{AccessControl, EndpointClass};
 use crate::callback::Protocol;
 use crate::client_ip::{extract_client_ip, merge_xff, TrustedNetworks};
-use crate::request_context::RequestContext;
+use crate::request_context::{fresh_request_id, RequestContext, RequestId};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Status};
-use uuid::Uuid;
 
 /// gRPC pre-decode fill: extraction from transport metadata only.
-/// An empty `request_id` / `client_ip` means the metadata did not provide it;
-/// it is left for `finalize_context` to apply the proto `headers` map fallback,
-/// the peer fallback, or UUID generation — the interceptor cannot see the proto
-/// body, so it must not decide early.
+/// A valid `x-client-request-id` metadata value is used as-is; an invalid or
+/// absent one falls back to a fresh UUID v4 so the typed `RequestContext` is
+/// always valid before decode. Inference handlers later run `finalize_context`,
+/// which may replace that UUID with a valid proto `headers` value; a metadata
+/// value always wins. An empty `client_ip` means the metadata did not provide
+/// one and is left for `finalize_context` to apply the peer / proto `headers`
+/// fallback.
 ///
 /// client_ip is sanitized by the XFF fail-safe (`extract_client_ip`): the peer
 /// anchors it, and metadata XFF/X-Real-IP is trusted only from a trusted proxy.
@@ -39,13 +41,8 @@ pub(crate) fn from_grpc_metadata(
     let request_id = metadata
         .get("x-client-request-id")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| crate::validation::is_valid_request_id(s))
-        .map(String::from)
-        // Leaving it empty is deliberate: the proto headers fallback only takes
-        // effect when the field is empty (post-decode finalize's job); the UUID
-        // fallback is done by finalize_context (inference) or
-        // service_interceptor (Admin/health) according to their roles.
-        .unwrap_or_default();
+        .and_then(|s| RequestId::try_new(s).ok())
+        .unwrap_or_else(fresh_request_id);
     let xff = metadata_xff(metadata, "x-forwarded-for");
     let x_real_ip = metadata_first(metadata, "x-real-ip");
     let client_ip = extract_client_ip(
@@ -95,13 +92,9 @@ pub fn service_interceptor(
         let remote = request.remote_addr();
         let mut cx = from_grpc_metadata(request.metadata(), remote, &trusted);
         cx.principal = tls_principal(request.extensions());
-        // Admin/health handlers have no post-decode finalize step — request_id
-        // falls back to a UUID v4 here (otherwise the audit record would always
-        // be an empty string). Inference stays empty: the proto headers fallback
-        // precedence is maintained by finalize_context.
-        if cx.request_id.is_empty() && !matches!(class, EndpointClass::Inference) {
-            cx.request_id = Uuid::new_v4().to_string();
-        }
+        // Admin/health handlers have no post-decode finalize step. The metadata
+        // fill already supplies a UUID v4 when the client sent no valid ID, so
+        // the audit record always carries one.
         let is_loopback = remote.map(|a| a.ip().is_loopback()).unwrap_or(true);
         if !access_control.check(
             class,
@@ -153,9 +146,12 @@ fn tls_principal(extensions: &tonic::Extensions) -> Option<String> {
 /// decode.
 /// - When `cx` is None (the interceptor did not run, e.g. a test calling the
 ///   handler directly), synthesize it from metadata using the same rules as the
-///   interceptor;
-/// - request_id: keep it if already decided from metadata; otherwise use a
-///   valid proto headers value; otherwise a UUID v4;
+///   interceptor; the request ID is therefore always valid (metadata value or a
+///   fresh UUID);
+/// - request_id: a valid metadata value wins. When metadata supplied none, a
+///   valid proto headers value replaces the pre-decode UUID; otherwise the UUID
+///   is kept. The interceptor cannot see the body, so this is the only place the
+///   proto fallback can apply;
 /// - client_ip: keep it if already decided from metadata; otherwise apply the
 ///   XFF fail-safe to proto headers (`extract_client_ip`); otherwise the
 ///   transport peer address; finally the empty string.
@@ -167,12 +163,17 @@ pub(crate) fn finalize_context(
     trusted: &[ipnet::IpNet],
 ) -> RequestContext {
     let mut cx = cx.unwrap_or_else(|| from_grpc_metadata(metadata, remote_addr, trusted));
-    if cx.request_id.is_empty() {
-        cx.request_id = proto_headers
+    let metadata_request_id = metadata
+        .get("x-client-request-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| RequestId::try_new(s).ok());
+    if metadata_request_id.is_none() {
+        if let Some(proto_id) = proto_headers
             .get("x-client-request-id")
-            .filter(|s| crate::validation::is_valid_request_id(s))
-            .cloned()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+            .and_then(|s| RequestId::try_new(s).ok())
+        {
+            cx.request_id = proto_id;
+        }
     }
     if cx.client_ip.is_empty() {
         let xff = proto_headers.get("x-forwarded-for").map(String::as_str);
@@ -188,6 +189,7 @@ pub(crate) fn finalize_context(
 mod tests {
     use super::*;
     use tonic::metadata::MetadataKey;
+    use uuid::Uuid;
 
     fn md_with(pairs: &[(&str, &str)]) -> MetadataMap {
         let mut md = MetadataMap::new();
@@ -227,7 +229,7 @@ mod tests {
             .extensions()
             .get::<RequestContext>()
             .expect("RequestContext must be in extensions");
-        assert_eq!(cx.request_id, "from-metadata");
+        assert_eq!(cx.request_id.as_str(), "from-metadata");
         assert_eq!(cx.client_ip, "10.0.0.1");
         assert_eq!(cx.protocol, Protocol::Grpc);
         assert!(cx.principal.is_none());
@@ -255,13 +257,16 @@ mod tests {
     }
 
     #[test]
-    fn interceptor_leaves_fields_empty_when_metadata_absent() {
-        // No early UUID generation / no peer application: the proto headers
-        // fallback can only take effect when the field is empty (post-decode
-        // finalize's job).
+    fn interceptor_generates_uuid_and_leaves_client_ip_empty_when_metadata_absent() {
+        // No metadata request ID → a fresh UUID; client_ip is left for the
+        // post-decode finalize step.
         let request = context_interceptor(Request::new(())).unwrap();
         let cx = request.extensions().get::<RequestContext>().unwrap();
-        assert_eq!(cx.request_id, "");
+        assert!(
+            Uuid::parse_str(cx.request_id.as_str()).is_ok(),
+            "expected UUID, got {}",
+            cx.request_id
+        );
         assert_eq!(cx.client_ip, "");
     }
 
@@ -273,15 +278,19 @@ mod tests {
     fn metadata_request_id_valid_value() {
         let md = md_with(&[("x-client-request-id", "from-metadata")]);
         assert_eq!(
-            from_grpc_metadata(&md, None, &[]).request_id,
+            from_grpc_metadata(&md, None, &[]).request_id.as_str(),
             "from-metadata"
         );
     }
 
     #[test]
-    fn metadata_request_id_skips_invalid_value() {
+    fn metadata_request_id_replaces_invalid_value_with_uuid() {
         let md = md_with(&[("x-client-request-id", &"x".repeat(513))]);
-        assert_eq!(from_grpc_metadata(&md, None, &[]).request_id, "");
+        let request_id = from_grpc_metadata(&md, None, &[]).request_id;
+        assert!(
+            Uuid::parse_str(request_id.as_str()).is_ok(),
+            "expected UUID, got {request_id}"
+        );
     }
 
     #[test]
@@ -327,14 +336,14 @@ mod tests {
         let md = md_with(&[("x-client-request-id", "from-metadata")]);
         let proto = headers_with(&[("x-client-request-id", "from-headers")]);
         let cx = finalize_context(None, &md, &proto, None, &[]);
-        assert_eq!(cx.request_id, "from-metadata");
+        assert_eq!(cx.request_id.as_str(), "from-metadata");
     }
 
     #[test]
     fn finalize_falls_back_to_proto_headers_request_id() {
         let proto = headers_with(&[("x-client-request-id", "from-headers")]);
         let cx = finalize_context(None, &MetadataMap::new(), &proto, None, &[]);
-        assert_eq!(cx.request_id, "from-headers");
+        assert_eq!(cx.request_id.as_str(), "from-headers");
     }
 
     #[test]
@@ -342,14 +351,14 @@ mod tests {
         let md = md_with(&[("x-client-request-id", &"x".repeat(513))]);
         let proto = headers_with(&[("x-client-request-id", "from-headers")]);
         let cx = finalize_context(None, &md, &proto, None, &[]);
-        assert_eq!(cx.request_id, "from-headers");
+        assert_eq!(cx.request_id.as_str(), "from-headers");
     }
 
     #[test]
-    fn finalize_generates_uuid_when_request_id_absent() {
+    fn finalize_keeps_predecode_uuid_when_neither_source_has_an_id() {
         let cx = finalize_context(None, &MetadataMap::new(), &HashMap::new(), None, &[]);
         assert!(
-            Uuid::parse_str(&cx.request_id).is_ok(),
+            Uuid::parse_str(cx.request_id.as_str()).is_ok(),
             "expected UUID, got {}",
             cx.request_id
         );
@@ -447,7 +456,7 @@ mod tests {
             ("x-forwarded-for", "10.0.0.3"),
         ]);
         let cx = finalize_context(prefilled, &md, &proto, None, &[]);
-        assert_eq!(cx.request_id, "from-metadata");
+        assert_eq!(cx.request_id.as_str(), "from-metadata");
         assert_eq!(
             cx.client_ip, "10.0.0.3",
             "metadata 未给 client_ip 时 proto headers 生效"

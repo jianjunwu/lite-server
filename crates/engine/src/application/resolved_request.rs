@@ -8,18 +8,20 @@
 use crate::application::ir::{ClientProtocol, InferEnvelope};
 use crate::config::ModelConfig;
 use crate::domain::{CapabilitySet, RequestHints};
+use crate::request_context::RequestId;
+use ids::{ModelId, VersionId};
 
 /// A fully resolved inference request (T2).
 #[derive(Debug, Clone)]
 pub struct ResolvedRequest {
     /// Transport identity carried forward from T1.
-    pub request_id: String,
+    pub request_id: RequestId,
     /// Client IP carried forward from T1 (worker meta / callbacks).
     pub client_ip: String,
     /// Semantic client protocol selected for this request.
     pub protocol: ClientProtocol,
-    pub model: String,
-    pub version: String,
+    pub model: ModelId,
+    pub version: VersionId,
     /// Logical route the request maps to (`/predict`, a custom route tail, ...).
     pub route: String,
     /// True for an ensemble version: it has no workers of its own and its
@@ -38,11 +40,11 @@ pub struct ResolvedRequest {
 /// Inputs gathered by the transport adapter before T2 is built.
 #[derive(Debug)]
 pub struct ResolvedRequestParts {
-    pub request_id: String,
+    pub request_id: RequestId,
     pub client_ip: String,
     pub protocol: ClientProtocol,
-    pub model: String,
-    pub version: String,
+    pub model: ModelId,
+    pub version: VersionId,
     pub route: String,
     pub ensemble: bool,
     pub config: ModelConfig,
@@ -78,11 +80,11 @@ mod tests {
 
     fn parts() -> ResolvedRequestParts {
         ResolvedRequestParts {
-            request_id: "rid".to_string(),
+            request_id: RequestId::try_new("rid").unwrap(),
             client_ip: "10.0.0.1".to_string(),
             protocol: ClientProtocol::Native,
-            model: "m".to_string(),
-            version: "1".to_string(),
+            model: ModelId::try_new("m").unwrap(),
+            version: VersionId::try_new("1").unwrap(),
             route: "/predict".to_string(),
             ensemble: false,
             config: ModelConfig::default(),
@@ -107,8 +109,8 @@ mod tests {
     #[test]
     fn resolve_carries_every_layer() {
         let resolved = ResolvedRequest::resolve(parts());
-        assert_eq!(resolved.model, "m");
-        assert_eq!(resolved.version, "1");
+        assert_eq!(resolved.model.as_str(), "m");
+        assert_eq!(resolved.version.as_str(), "1");
         assert_eq!(resolved.protocol, ClientProtocol::Native);
         assert!(resolved.capabilities.unary);
         assert_eq!(resolved.envelope.meta.model.as_deref(), Some("m"));

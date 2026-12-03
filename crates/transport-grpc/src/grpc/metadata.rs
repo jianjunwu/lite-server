@@ -65,8 +65,7 @@ pub(super) fn echo_early_rejection<T>(mut status: Status, request: &tonic::Reque
     let rid = request
         .extensions()
         .get::<crate::request_context::RequestContext>()
-        .map(|rc| rc.request_id.clone())
-        .filter(|s| !s.is_empty())
+        .map(|rc| rc.request_id.as_str().to_string())
         .unwrap_or_else(|| metadata_request_id(request.metadata()));
     inject_echo_headers(
         status.metadata_mut(),
@@ -186,8 +185,8 @@ mod audit_tests {
         );
         let finalized = finalize_context(None, &md, &HashMap::new(), None, &[]);
         // Precondition check: the finalize chain indeed rejected the invalid value (generated a UUID).
-        assert!(uuid::Uuid::parse_str(&finalized.request_id).is_ok());
-        assert_ne!(finalized.request_id, oversized);
+        assert!(uuid::Uuid::parse_str(finalized.request_id.as_str()).is_ok());
+        assert_ne!(finalized.request_id.as_str(), oversized);
 
         let span_rid = metadata_request_id(&md);
         assert!(

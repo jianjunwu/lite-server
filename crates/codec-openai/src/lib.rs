@@ -142,8 +142,7 @@ impl ProtocolCodec for OpenAiCodec {
 
     fn encode_error(&self, error: CanonicalError) -> ProtocolErrorResponse {
         let headers = error
-            .headers
-            .as_ref()
+            .headers()
             .map(|headers| {
                 ProtocolHeaders::new(
                     headers
@@ -153,7 +152,7 @@ impl ProtocolCodec for OpenAiCodec {
             })
             .unwrap_or_default();
         ProtocolErrorResponse {
-            status: error.status.as_u16(),
+            status: error.status().as_u16(),
             headers,
             body: ProtocolBody::Json(client_protocol::openai_error_value(&error)),
         }
@@ -258,17 +257,16 @@ pub fn normalize_finish_reason(reason: Option<String>) -> Option<String> {
 }
 
 fn invalid_param(param: Option<&str>, message: String) -> CanonicalError {
-    CanonicalError {
-        status: client_protocol::ErrorStatus::BAD_REQUEST,
-        error_type: "invalid_request_error".to_string(),
-        code: Some("invalid_request".to_string()),
-        message: message.clone(),
-        param: param.map(str::to_string),
-        extra: None,
-        headers: None,
-        from_model: false,
-        log_detail: message,
+    let mut error = CanonicalError::new(
+        client_protocol::ErrorStatus::BAD_REQUEST,
+        "invalid_request_error",
+        message.clone(),
+    )
+    .with_code("invalid_request");
+    if let Some(param) = param {
+        error = error.with_param(param);
     }
+    error.with_log_detail(message)
 }
 
 /// OpenAI SSE framing: `data: <json>` chunks and a terminal `[DONE]`.
@@ -296,7 +294,7 @@ impl StreamCodec for OpenAiStreamCodec {
 
     fn error(&self, error: CanonicalError) -> ProtocolFrame {
         ProtocolFrame::Error(ProtocolErrorResponse {
-            status: error.status.as_u16(),
+            status: error.status().as_u16(),
             headers: ProtocolHeaders::default(),
             body: ProtocolBody::Json(client_protocol::openai_error_value(&error)),
         })
@@ -321,13 +319,13 @@ mod tests {
 
     fn assert_invalid(body: Value, param: &str, needle: &str) {
         let error = parse(body).expect_err("request must be rejected");
-        assert_eq!(error.status, client_protocol::ErrorStatus::BAD_REQUEST);
-        assert_eq!(error.error_type, "invalid_request_error");
-        assert_eq!(error.param.as_deref(), Some(param));
+        assert_eq!(error.status(), client_protocol::ErrorStatus::BAD_REQUEST);
+        assert_eq!(error.error_type(), "invalid_request_error");
+        assert_eq!(error.param(), Some(param));
         assert!(
-            error.message.contains(needle),
+            error.message().contains(needle),
             "message {:?} must contain {needle:?}",
-            error.message
+            error.message()
         );
     }
 
@@ -571,24 +569,24 @@ mod tests {
         let error = OpenAiCodec
             .decode(Bytes::from_static(b"{}"), meta("/v1/audio"))
             .unwrap_err();
-        assert_eq!(error.status, client_protocol::ErrorStatus::BAD_REQUEST);
+        assert_eq!(error.status(), client_protocol::ErrorStatus::BAD_REQUEST);
     }
 
     #[test]
     fn completion_and_embedding_validation() {
         let error = parse_completion_request(br#"{"model":"m"}"#).unwrap_err();
-        assert_eq!(error.param.as_deref(), Some("prompt"));
+        assert_eq!(error.param(), Some("prompt"));
 
         let error = parse_completion_request(br#"{"model":"m","prompt":"hi","n":2}"#).unwrap_err();
-        assert_eq!(error.param.as_deref(), Some("n"));
+        assert_eq!(error.param(), Some("n"));
 
         let error = parse_embedding_request(br#"{"model":"m","input":[]}"#).unwrap_err();
-        assert_eq!(error.param.as_deref(), Some("input"));
+        assert_eq!(error.param(), Some("input"));
 
         let error =
             parse_embedding_request(br#"{"model":"m","input":"a","encoding_format":"hex"}"#)
                 .unwrap_err();
-        assert_eq!(error.param.as_deref(), Some("encoding_format"));
+        assert_eq!(error.param(), Some("encoding_format"));
 
         let request = parse_embedding_request(br#"{"model":"m","input":["a","b"]}"#).unwrap();
         assert_eq!(request.input, json!(["a", "b"]));

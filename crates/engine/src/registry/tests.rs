@@ -46,7 +46,7 @@ fn test_register_and_get() {
         .unwrap();
 
     let mv = reg.get("m1", Some("1")).unwrap();
-    assert_eq!(mv.version, "1");
+    assert_eq!(mv.version.as_str(), "1");
     assert_eq!(mv.status, VersionStatus::Pending);
     assert_eq!(mv.loaded_at, None);
 }
@@ -338,7 +338,7 @@ fn server_status_carries_last_failure() {
     let e = status
         .entries
         .iter()
-        .find(|e| e.name == "m1" && e.version == "1")
+        .find(|e| e.name.as_str() == "m1" && e.version.as_str() == "1")
         .unwrap();
     assert_eq!(e.status, VersionStatus::Failed);
     assert_eq!(e.last_failure.as_deref(), Some("cuda oom during warmup"));
@@ -978,7 +978,7 @@ fn test_get_uses_active_version_when_none_specified() {
     reg.activate_version("m1", "1").unwrap();
 
     let mv = reg.get("m1", None).unwrap();
-    assert_eq!(mv.version, "1");
+    assert_eq!(mv.version.as_str(), "1");
 }
 
 #[test]

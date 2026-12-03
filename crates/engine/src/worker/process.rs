@@ -1161,7 +1161,7 @@ impl WorkerManager {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
                 self.set_version_status(model_name, version, status);
             })?;
-        if startup.legacy {
+        if startup.is_legacy() {
             warn!(
                 model = %model_name,
                 version = %version,

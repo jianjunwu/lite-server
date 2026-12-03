@@ -1,7 +1,50 @@
+use ids::{ModelId, VersionId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
+
+/// Serde adapters that keep the `ModelId`/`VersionId` invariants without
+/// teaching the dependency-free `ids` crate about serde. The wire/snapshot
+/// representation stays a plain JSON string.
+mod id_serde {
+    use super::{ModelId, VersionId};
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub mod model {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(value: &ModelId, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(value.as_str())
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<ModelId, D::Error> {
+            let raw = String::deserialize(deserializer)?;
+            ModelId::try_new(raw).map_err(D::Error::custom)
+        }
+    }
+
+    pub mod version {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &VersionId,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(value.as_str())
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<VersionId, D::Error> {
+            let raw = String::deserialize(deserializer)?;
+            VersionId::try_new(raw).map_err(D::Error::custom)
+        }
+    }
+}
 
 /// Explicit lifecycle state machine for a model version.
 ///
@@ -81,7 +124,10 @@ pub enum ModelType {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelEntry {
-    pub name: String,
+    #[serde(with = "id_serde::model")]
+    pub name: ModelId,
+    /// Internal map key: versions are keyed by the raw string so lookups do
+    /// not re-validate; the value carries the typed identity.
     pub versions: HashMap<String, ModelVersion>,
     pub load_policy: LoadPolicy,
     pub max_loaded_versions: Option<usize>,
@@ -108,7 +154,8 @@ pub enum LoadPolicy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelVersion {
-    pub version: String,
+    #[serde(with = "id_serde::version")]
+    pub version: VersionId,
     pub status: VersionStatus,
     pub config: crate::config::ModelConfig,
     pub model_type: ModelType,
@@ -192,9 +239,9 @@ pub enum WorkerStatus {
 }
 
 impl ModelEntry {
-    pub fn new(name: impl Into<String>) -> Self {
+    pub fn new(name: ModelId) -> Self {
         Self {
-            name: name.into(),
+            name,
             versions: HashMap::new(),
             load_policy: LoadPolicy::default(),
             max_loaded_versions: None,
@@ -207,8 +254,8 @@ impl ModelEntry {
 /// One model version's health summary (server-wide status rollup).
 #[derive(Debug, Clone)]
 pub struct ServerStatusEntry {
-    pub name: String,
-    pub version: String,
+    pub name: ModelId,
+    pub version: VersionId,
     pub status: VersionStatus,
     pub workers: usize,
     pub loaded_at: Option<SystemTime>,
@@ -244,7 +291,7 @@ impl ServerStatus {
                     VersionStatus::Pending | VersionStatus::Loading | VersionStatus::WarmingUp
                 )
             })
-            .map(|e| (e.name.clone(), e.version.clone()))
+            .map(|e| (e.name.to_string(), e.version.to_string()))
             .collect()
     }
 
@@ -254,7 +301,7 @@ impl ServerStatus {
             .entries
             .iter()
             .filter(|e| e.status.is_serving())
-            .map(|e| e.name.clone())
+            .map(|e| e.name.to_string())
             .collect();
         names.dedup(); // entries sorted by name, so dedup suffices
         names

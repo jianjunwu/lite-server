@@ -29,6 +29,9 @@ pub(crate) fn api_protocol_label(protocol: ApiProtocol) -> &'static str {
         ApiProtocol::Legacy => "native",
         ApiProtocol::Kserve => "kserve",
         ApiProtocol::OpenaiCompact => "openai",
+        // A future variant falls back to the Legacy label, matching the
+        // `unwrap_or_legacy` default used elsewhere.
+        _ => "native",
     }
 }
 
@@ -144,30 +147,30 @@ pub fn render(err: CanonicalError, protocol: ApiProtocol) -> Response {
     // limiter does not flood error logs; only server failures (5xx) are
     // operational errors. A model error is a deliberate rejection and logs at
     // info.
-    if err.from_model {
+    if err.from_model() {
         tracing::info!(
-            status = %err.status.as_u16(),
-            error_type = %err.error_type,
-            code = ?err.code,
-            detail = %err.log_detail,
+            status = %err.status().as_u16(),
+            error_type = %err.error_type(),
+            code = ?err.code(),
+            detail = %err.log_detail(),
             "model error"
         );
     } else {
         // Non-ModelError values always carry a code; only the model path may
         // produce None, so the fallback is a type placeholder.
-        let code = err.code.as_deref().unwrap_or("");
-        if err.status.is_server_error() {
+        let code = err.code().unwrap_or("");
+        if err.status().is_server_error() {
             tracing::error!(
-                error_type = %err.error_type,
+                error_type = %err.error_type(),
                 code = %code,
-                detail = %err.log_detail,
+                detail = %err.log_detail(),
                 "request error"
             );
         } else {
             tracing::info!(
-                error_type = %err.error_type,
+                error_type = %err.error_type(),
                 code = %code,
-                detail = %err.log_detail,
+                detail = %err.log_detail(),
                 "request error"
             );
         }
@@ -180,6 +183,9 @@ pub fn render(err: CanonicalError, protocol: ApiProtocol) -> Response {
         ApiProtocol::Legacy => native::NATIVE_CODEC.encode_error(err),
         ApiProtocol::Kserve => kserve_codec::KSERVE_CODEC.encode_error(err),
         ApiProtocol::OpenaiCompact => openai_codec::OPENAI_CODEC.encode_error(err),
+        // Unknown future variants render the Legacy (OpenAI-shaped) body,
+        // consistent with the `unwrap_or_legacy` fallback.
+        _ => native::NATIVE_CODEC.encode_error(err),
     };
     render_protocol_error(encoded)
 }

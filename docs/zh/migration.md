@@ -21,6 +21,9 @@
 | M10 | 0.8.3 | WebSocket Binary 首帧改为原始字节（原为 lossy UTF-8 解码当 JSON）——JSON 请用 Text 帧发送 |
 | M11 | 0.9.0 | ensemble 配置 schema 拒绝未知字段（0.9.0 新字段在旧版服务端加载即失败——0.9.0→0.8.5 回滚须同步回滚 config）；旧 config 收到 `$inputs` 保留键 → 400；流式 DAG 语义（见下文 M11） |
 | M12 | 0.9.0 | `lite_server.helpers.openai` 已弃用；改用类型化 `ChatAPI` / `CompletionAPI` / `EmbeddingAPI`（见下文 M12） |
+| M13 | 0.9.0 | `server.max_inflight` 默认改为 4096（原 0 = 不限）；已过期 deadline 在模型调度前返回 504；worker 握手 v1 仍接受但告警（0.10 起强制 v2） |
+| M14 | 0.9.0 | Rust 公共 API：类型化 ID（`SequenceId` 字段私有化，改用 `new`/`as_u64`；`RequestId`、`ModelId`、`VersionId` 字段私有化并提供 `try_new`/`as_str`，`RequestContext.request_id` 变为类型化）；不提供 `From<String>`，不暴露公开元组字段；HTTP/gRPC wire 不变 |
+| M15 | 0.9.0 | Rust 公共 API：`CanonicalError` 字段私有化（用 `new` + builder 构造，用访问器读取）；`ApiProtocol` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -303,4 +306,148 @@ ensemble 模型接受原始字节根输入（见[原始字节 / Tensor 请求](.
 路径：只有模型真正覆盖了某个方法，服务端才宣告 `openai.chat`。
 
 最小示例见 `examples/28_openai_typed`。
+
+## M13 — 在途上限默认值、调度前 deadline、worker 握手 v1 弃用（0.9.0）
+
+0.9.0 同时包含三项行为变化：
+
+**(a) `server.max_inflight` 默认改为 4096（原 0 = 不限）。**
+
+全局在途准入上限（P-FLOW）原默认 `0`（不限），现默认 `4096`：未显式配置的
+服务器在超过 4096 个并发推理请求时返回 `503` / gRPC `Unavailable` +
+`Retry-After`；健康检查与管理端点不受影响。
+
+**影响范围：** 依赖无上限并发且经常超过 4096 个在途推理请求的部署。多数部署
+无需处理。
+
+**恢复旧行为：**
+
+```yaml
+server:
+  max_inflight: 0        # 0 = 不限，0.9.0 之前的默认值
+```
+
+**(b) Unary 与 batch 在模型调度前强制检查 worker deadline。**
+
+请求到达调度点时若已解析的 deadline（`x-lite-timeout` / `grpc-timeout` /
+`server.timeout` 兜底）已过期，服务器在调用模型**之前**返回
+`504 Gateway Timeout` / gRPC `DEADLINE_EXCEEDED`。此前已过期的请求仍可能
+运行模型、之后再失败。Rust worker runtime 将同一情况报告为类型化
+`deadline_exceeded` 后端错误（"request deadline elapsed before
+dispatch"），由内核映射为相同的 504 / `DEADLINE_EXCEEDED`。
+
+**影响范围：** 发送紧 deadline 并依赖模型仍运行（例如为了副作用）的客户端。
+这不是契约；按上文 P-DEADLINE 语义将 504 视为"预算耗尽"。没有配置可以恢复
+旧行为。
+
+**(c) Worker 协议 v1 握手已弃用。**
+
+内核在本版本仍接受旧版 v1 握手（无 `protocol_version` / capabilities 声明），
+但在 worker 启动时记录 `warn`：
+
+```
+worker uses the legacy v1 handshake without capabilities; upgrade the worker
+to protocol v2 (v1 support is removed in 0.10)
+```
+
+**影响范围：** 早于 v2 握手的自定义或固定版本的 worker 二进制/镜像。随附的
+Python worker 与 Rust worker runtime 已使用 v2，标准部署不受影响。
+
+**迁移：** 使用 0.9.0 SDK（Rust 用 `lite-server-worker`，Python 用
+`miraserver`）重新构建/固定自定义 worker，使握手声明
+`protocol_version: 2` 与 capabilities。**0.10 将在启动时拒绝 v1 worker**，
+请在升级前完成迁移。
+
+## M14 — 类型化 Rust ID：字段私有化与校验构造（0.9.0）
+
+**变更内容：** `worker_sdk::SequenceId`（也可经 `worker_sdk::sender::SequenceId`
+访问）现为 `ids::SequenceId`，`u64` 字段私有。使用 `SequenceId::new(value)`
+构造，`as_u64()`（或 `From<u64>` / `From<SequenceId> for u64` 转换）读取。
+元组构造 `SequenceId(n)` 与公开 `.0` 字段访问不再编译。
+
+`RequestId` 现为 `ids::RequestId`，可经
+`lite_server::request_context::RequestId` 访问。`String` 字段私有；使用
+`RequestId::try_new(value)` 构造，返回 `Result<_, ids::IdError>`，规则保持
+不变（非空、至多 512 字节、仅 ASCII）。读取使用 `as_str()`、`Display`、
+`AsRef<str>` 或 `Deref<Target = str>`。不提供 `From<String>` /
+`From<&str>`，也不提供 `DerefMut`。`RequestContext.request_id` 与 resolved
+request 的对应字段均为类型化 `RequestId`；HTTP 与 gRPC 入口会校验客户端值，
+非法或缺省时替换为新生成的 UUID v4。
+
+`ModelId` 与 `VersionId` 遵循同一形态，可经
+`lite_server::ids::ModelId` / `lite_server::ids::VersionId` 访问。`String`
+字段私有；使用 `try_new(value)` 构造（返回 `Result<_, ids::IdError>`），读取
+使用 `as_str()`、`Display`、`AsRef<str>` 或 `Deref<Target = str>`。模型名
+仅允许 ASCII 字母数字、`_` 与 `-`（1-64 字节）。版本在同样字符集上额外允许
+`.`，但拒绝 `..` 以及开头或结尾的 `.`（1-64 字节）。engine 的 resolved
+request 字段与 registry 条目在边界处携带这些类型化值。
+
+wire 不变：入口的 HTTP/gRPC 字段、protobuf 消息、codec IR、内部
+registry/queue map key 与文件系统路径仍为 `String`。通过校验的入参在入口处
+解析为类型化形式并在内部传递。
+
+0.9.0 中后续 ID newtype（worker/stream/route）遵循同一规则：
+不提供 `From<String>`，不暴露公开元组字段。
+
+**影响范围：** 构造过 `SequenceId(...)` / `RequestId(...)` 或读取 `.0` 的
+Rust worker 作者与嵌入方。
+
+**迁移：** 将 `SequenceId(n)` 替换为 `SequenceId::new(n)`，`id.0` 替换为
+`id.as_u64()`；将 `RequestId(s)` 替换为 `RequestId::try_new(s)?`，`id.0`
+或字符串比较替换为 `id.as_str()` 或 `Display`。
+
+核心侧解析后的握手（`engine::worker::protocol::WorkerHandshake`）的
+`status` 现为 `WorkerHandshakeStatus`，不再是原始 `String`，包含 `Ready`、
+`Error` 与永不视为就绪的 `Other(String)` 兜底。`legacy: bool` 字段已移除，
+请改用 `is_legacy()`（由 `protocol_version` 推导）。worker wire JSON 不变：
+`status` 仍是相同的 `"ready"` / `"error"` 字符串，v2 schema 逐字节不变。
+
+**Wire 影响：** 无——HTTP/gRPC 协议不变，protobuf 字段仍为 `String` / `u32`。
+
+## M15 — `CanonicalError` 字段私有化、`ApiProtocol` 非穷尽（0.9.0）
+
+**变更内容：** `CanonicalError`（`lite_server::protocol::CanonicalError`）
+字段私有化，结构体标记 `#[non_exhaustive]`。使用
+`CanonicalError::new(status, error_type, message)` 构造，再链式调用
+`with_code` / `with_param` / `with_extra` / `with_headers` / `with_from_model` /
+`with_log_detail`；使用 `status()` / `error_type()` / `code()` / `message()` /
+`param()` / `extra()` / `headers()` / `from_model()` / `log_detail()` 读取。
+结构体字面量与直接字段访问不再编译。
+
+`ApiProtocol` 标记 `#[non_exhaustive]`：对其 `match` 需要通配 `_` 分支。
+未来未知变体按 Legacy 渲染回退。
+
+**影响范围：** 使用结构体字面量构造 `CanonicalError`、直接读取其字段，或对
+`ApiProtocol` 做穷尽匹配的 Rust 代码。
+
+**迁移：**
+
+```rust
+// 旧
+let error = CanonicalError {
+    status: ErrorStatus::BAD_REQUEST,
+    error_type: "invalid_request_error".into(),
+    code: Some("invalid_request".into()),
+    message: "bad request".into(),
+    param: Some("messages".into()),
+    extra: None,
+    headers: None,
+    from_model: false,
+    log_detail: "bad request".into(),
+};
+
+// 新
+let error = CanonicalError::new(
+    ErrorStatus::BAD_REQUEST,
+    "invalid_request_error",
+    "bad request",
+)
+.with_code("invalid_request")
+.with_param("messages")
+.with_log_detail("bad request");
+```
+
+对 `ApiProtocol` 的任何 `match` 补上 `_ => ...`。
+
+**Wire 影响：** 无——HTTP/gRPC 错误体、状态码与 code 逐字节不变。
 

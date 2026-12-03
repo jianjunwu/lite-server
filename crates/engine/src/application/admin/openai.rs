@@ -52,7 +52,7 @@ impl AdminUseCase {
             return None;
         }
         let active = self.registry.get(model, None);
-        let mut versions: Vec<String> = versions.iter().map(|mv| mv.version.clone()).collect();
+        let mut versions: Vec<String> = versions.iter().map(|mv| mv.version.to_string()).collect();
         // The registry's version map has no iteration order; keep the wire
         // projection deterministic.
         versions.sort();

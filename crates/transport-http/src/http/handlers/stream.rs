@@ -700,9 +700,9 @@ async fn sse_infer_entry_impl(
     label_version: &mut String,
     frame: SseFrameStyle,
 ) -> Result<Response, AppError> {
-    crate::validation::validate_identifier(model_name)?;
+    crate::validation::model_id(model_name)?;
     if let Some(ref v) = version {
-        crate::validation::validate_version(v)?;
+        crate::validation::version_id(v)?;
     }
     // SSE is a text channel and cannot carry binary output: a KServe envelope
     // request that sets the binary_data_output flag gets a 400 (both conditions
@@ -996,7 +996,7 @@ async fn sse_infer_impl(
         version: resolved_version.clone(),
         route: "/predict".to_string(),
         protocol: crate::callback::Protocol::Sse,
-        request_id: cx.request_id.clone(),
+        request_id: cx.request_id.to_string(),
         client_ip: cx.client_ip.clone(),
         elapsed_us: None,
     };
@@ -1444,7 +1444,7 @@ pub async fn ws_stream_handler(
     cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Response {
-    if let Err(e) = crate::validation::validate_identifier(&model_name) {
+    if let Err(e) = crate::validation::model_id(&model_name) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
@@ -1488,14 +1488,14 @@ pub async fn ws_stream_version_handler(
     cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Response {
-    if let Err(e) = crate::validation::validate_identifier(&model_name) {
+    if let Err(e) = crate::validation::model_id(&model_name) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
         )
             .into_response();
     }
-    if let Err(e) = crate::validation::validate_version(&version) {
+    if let Err(e) = crate::validation::version_id(&version) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
@@ -1536,7 +1536,7 @@ pub async fn ws_decoupled_handler(
     cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Response {
-    if let Err(e) = crate::validation::validate_identifier(&model_name) {
+    if let Err(e) = crate::validation::model_id(&model_name) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
@@ -1575,14 +1575,14 @@ pub async fn ws_decoupled_version_handler(
     cx: HttpContext,
     slot: crate::admission::AdmissionSlot,
 ) -> Response {
-    if let Err(e) = crate::validation::validate_identifier(&model_name) {
+    if let Err(e) = crate::validation::model_id(&model_name) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
         )
             .into_response();
     }
-    if let Err(e) = crate::validation::validate_version(&version) {
+    if let Err(e) = crate::validation::version_id(&version) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"error": e.to_string()})),
@@ -2542,7 +2542,7 @@ async fn handle_ws_stream(
         version: resolved_version.clone(),
         route: "/predict".to_string(),
         protocol: crate::callback::Protocol::WebSocket,
-        request_id: cx.request_id.clone(),
+        request_id: cx.request_id.to_string(),
         client_ip: cx.client_ip.clone(),
         elapsed_us: None,
     };
@@ -3321,7 +3321,7 @@ mod tests {
 
     fn test_cx() -> HttpContext {
         HttpContext::from(crate::request_context::RequestContext {
-            request_id: "sse-rid".to_string(),
+            request_id: crate::request_context::RequestId::try_new("sse-rid").unwrap(),
             client_ip: "127.0.0.1".to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: Protocol::Http,

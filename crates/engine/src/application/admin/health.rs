@@ -71,7 +71,7 @@ impl AdminUseCase {
         let mut models: Vec<ModelHealth> = Vec::new();
         for e in &status.entries {
             let version = VersionHealth {
-                version: e.version.clone(),
+                version: e.version.to_string(),
                 status: e.status,
                 workers: e.workers,
                 loaded_at: e
@@ -83,14 +83,14 @@ impl AdminUseCase {
             // Entries are sorted by (name, version), so a model's versions
             // are contiguous.
             if let Some(last) = models.last_mut() {
-                if last.name == e.name {
+                if last.name == e.name.as_str() {
                     last.versions.push(version);
                     continue;
                 }
             }
             models.push(ModelHealth {
-                name: e.name.clone(),
-                active_version: self.registry.get_active_version(&e.name),
+                name: e.name.to_string(),
+                active_version: self.registry.get_active_version(e.name.as_str()),
                 versions: vec![version],
             });
         }

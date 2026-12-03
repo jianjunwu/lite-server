@@ -131,6 +131,10 @@
     ],
     [
       "engine::application",
+      "ids"
+    ],
+    [
+      "engine::application",
       "liteserver_proto"
     ],
     [
@@ -294,6 +298,14 @@
       "engine::error"
     ],
     [
+      "engine::registry",
+      "engine::validation"
+    ],
+    [
+      "engine::registry",
+      "ids"
+    ],
+    [
       "engine::request_context",
       "engine::callback"
     ],
@@ -304,6 +316,10 @@
     [
       "engine::request_context",
       "engine::domain"
+    ],
+    [
+      "engine::request_context",
+      "ids"
     ],
     [
       "engine::streaming",
@@ -344,6 +360,10 @@
     [
       "engine::validation",
       "engine::error"
+    ],
+    [
+      "engine::validation",
+      "ids"
     ],
     [
       "engine::worker",
@@ -410,12 +430,28 @@
       "worker_protocol"
     ],
     [
+      "ids::model",
+      "ids::error"
+    ],
+    [
+      "ids::request",
+      "ids::error"
+    ],
+    [
+      "ids::version",
+      "ids::error"
+    ],
+    [
       "lite_server",
       "config"
     ],
     [
       "lite_server",
       "engine"
+    ],
+    [
+      "lite_server",
+      "ids"
     ],
     [
       "lite_server",
@@ -1004,6 +1040,10 @@
     [
       "worker_sdk::routes",
       "worker_sdk::wire"
+    ],
+    [
+      "worker_sdk::sender",
+      "ids"
     ],
     [
       "worker_sdk::sender",
