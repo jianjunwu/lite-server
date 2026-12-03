@@ -176,13 +176,16 @@ jobs:
       - name: Install system dependencies (Linux)
         run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
       - uses: taiki-e/install-action@cargo-semver-checks
+      # The baseline must live OUTSIDE the current workspace: a checkout
+      # nested under the repo root resolves the outer workspace and fails
+      # with "current package believes it's in a workspace when it's not".
       - name: Check out the baseline ref
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
-          path: .semver-baseline
+          path: ${{ runner.temp }}/semver-baseline
       - name: Generate the baseline rustdoc JSON
-        working-directory: .semver-baseline
+        working-directory: ${{ runner.temp }}/semver-baseline
         run: cargo doc -p lite-server --all-features
       - name: Generate the current workspace rustdoc JSON
         run: cargo doc --workspace --no-deps --all-features
@@ -198,13 +201,13 @@ jobs:
           python3 tools/semver_facade_rustdoc.py \
             --facade target/doc/lite_server.json \
             "${deps[@]}" \
-            --baseline .semver-baseline/target/doc/lite_server.json \
+            --baseline "${{ runner.temp }}/semver-baseline/target/doc/lite_server.json" \
             --out target/semver-facade-merged.json
       - name: Run cargo-semver-checks
         run: |
           cargo semver-checks check-release \
             --current-rustdoc target/semver-facade-merged.json \
-            --baseline-rustdoc .semver-baseline/target/doc/lite_server.json
+            --baseline-rustdoc "${{ runner.temp }}/semver-baseline/target/doc/lite_server.json"
 
   # Test-effectiveness signal: run mutation testing only over the PR's changed
   # lines. In-diff keeps the PR feedback bounded; the full run lives in the
