@@ -243,6 +243,14 @@ outbound ports (traits in engine) ◄── implemented by adapters wired
   transport-free; it depends on port traits, not adapters.
 - Ports are defined next to their consumer in `engine`; adapters live in the
   composition root and the transport crates.
+- The internal ports are sealed: `WorkerTransport`, `MetricsSink`,
+  `ModelRepository`, and the `WorkerStream*` traits name a crate-private
+  supertrait, so only the engine may implement them. The one exception is
+  `HealthReporter`, whose implementation lives in transport-grpc — sealing it
+  would force the engine to depend on tonic, an inverted edge. The worker-side
+  `Backend`/`ChatBackend` traits are a different axis and intentionally stay
+  open to model authors, under an additive-only rule (new methods ship with
+  defaults or capability gating).
 - Shared typed identifiers live in the dependency-free `ids` leaf so the
   engine and worker axes can use the same types without an inverted edge.
 

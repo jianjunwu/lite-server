@@ -51,8 +51,10 @@ pub enum StreamRecvElapsed {
 
 /// A live worker stream. Dropping it releases the worker slot's in-flight
 /// guard, so the forward task must own it for the stream's lifetime.
+///
+/// This trait is sealed: only the engine crate may implement it.
 #[async_trait::async_trait]
-pub trait WorkerStreamSession: Send {
+pub trait WorkerStreamSession: crate::sealed::Sealed + Send {
     fn stream_id(&self) -> &StreamId;
 
     /// Receive the next worker frame.
@@ -69,8 +71,10 @@ pub trait WorkerStreamSession: Send {
 }
 
 /// Cancellation handle for one opened stream.
+///
+/// This trait is sealed: only the engine crate may implement it.
 #[async_trait::async_trait]
-pub trait WorkerStreamHandle: Send + Sync {
+pub trait WorkerStreamHandle: crate::sealed::Sealed + Send + Sync {
     fn stream_id(&self) -> &StreamId;
 
     /// Forward one client chunk to the worker (WS bidirectional input).
@@ -99,8 +103,10 @@ pub struct OpenedWorkerStream {
 }
 
 /// Opens direct worker streams. Implemented by the worker outbound adapter.
+///
+/// This trait is sealed: only the engine crate may implement it.
 #[async_trait::async_trait]
-pub trait WorkerStreamPort: Send + Sync {
+pub trait WorkerStreamPort: crate::sealed::Sealed + Send + Sync {
     async fn open(&self, request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError>;
 
     /// Open one bidirectional worker stream. Selection, permits, and guard

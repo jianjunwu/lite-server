@@ -26,6 +26,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M13 | 0.9.0 | `server.max_inflight` defaults to 4096 (was 0 = unlimited); an already-expired deadline fails with 504 BEFORE model dispatch; worker handshake v1 accepted with a deprecation warning (v2 required in 0.10) |
 | M14 | 0.9.0 | Rust public API: typed IDs (`SequenceId` has a private field and `new`/`as_u64`; `RequestId`, `ModelId`, `VersionId`, `StreamId`, and `RouteId` have private fields with `try_new`/`as_str`; `WorkerId` has a private `u32` field with `new`/`as_u32`; request context, execution context, and resolved-request fields are typed); no `From<String>`, no public tuple fields; no HTTP/gRPC wire change |
 | M15 | 0.9.0 | Rust public API: `CanonicalError` fields are private (construct with `new` + builder, read with accessors); `ApiProtocol`, `ErrorKind`, and `WorkerStatus` are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
+| M16 | 0.9.0 | Rust public API: the engine's internal ports (`WorkerTransport`, `MetricsSink`, `ModelRepository`, `WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`) are sealed — only the engine crate may implement them; `HealthReporter` stays open (its implementation lives in transport-grpc); `Backend`/`ChatBackend` stay open to model authors; no HTTP/gRPC wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -554,5 +555,39 @@ Add `_ => ...` to any `match` on `ApiProtocol`, `ErrorKind`, or `WorkerStatus`.
 
 **Wire impact:** none — the rendered HTTP/gRPC error body, status, and code
 stay byte-identical.
+
+## M16 — The engine's internal ports are sealed (0.9.0)
+
+**What changed:** the engine's internal outbound ports are sealed with a
+private supertrait, so only the engine crate may implement them:
+`WorkerTransport` (`lite_server::transport`), `MetricsSink`
+(`lite_server::application::ports`), `ModelRepository`
+(`lite_server::application::model_repository`), and
+`WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`
+(`lite_server::application::stream_port`). A downstream `impl` of any of
+these traits no longer compiles; the traits remain public so callers can
+name them and hold `Arc<dyn ...>` values.
+
+Three exceptions stay open by design:
+
+- **`HealthReporter`** (`lite_server::worker`) is not sealed: its
+  implementation lives in transport-grpc, and sealing it would force the
+  engine to depend on tonic — a layering inversion.
+- **`Backend` / `ChatBackend`** (worker-backend, re-exported by
+  `lite-server-worker`) stay open because model authors implement them. New
+  methods on them must ship with a default implementation or be gated on a
+  declared capability, so existing backends keep compiling.
+
+**Who is affected:** Rust code that implemented one of the sealed traits
+outside the engine crate. In-tree adapters (the ZMQ client, the Prometheus
+metrics sink, the filesystem model repository, and the direct stream
+adapter) are unaffected.
+
+**Migrate:** remove the downstream implementation and use the engine's
+adapter, or wrap the port value behind your own type instead of implementing
+the engine trait.
+
+**Wire impact:** none — this is a Rust API visibility change only; the
+HTTP/gRPC wire and the worker protocol are unchanged.
 
 

@@ -24,6 +24,7 @@
 | M13 | 0.9.0 | `server.max_inflight` 默认改为 4096（原 0 = 不限）；已过期 deadline 在模型调度前返回 504；worker 握手 v1 仍接受但告警（0.10 起强制 v2） |
 | M14 | 0.9.0 | Rust 公共 API：类型化 ID（`SequenceId` 字段私有化，改用 `new`/`as_u64`；`RequestId`、`ModelId`、`VersionId`、`StreamId`、`RouteId` 字段私有化并提供 `try_new`/`as_str`；`WorkerId` 私有 `u32` 字段，提供 `new`/`as_u32`；request context、execution context 与 resolved request 字段变为类型化）；不提供 `From<String>`，不暴露公开元组字段；HTTP/gRPC wire 不变 |
 | M15 | 0.9.0 | Rust 公共 API：`CanonicalError` 字段私有化（用 `new` + builder 构造，用访问器读取）；`ApiProtocol`、`ErrorKind`、`WorkerStatus` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
+| M16 | 0.9.0 | Rust 公共 API：引擎内部端口（`WorkerTransport`、`MetricsSink`、`ModelRepository`、`WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`）已密封——只有引擎 crate 能实现它们；`HealthReporter` 保持开放（其实现位于 transport-grpc）；`Backend`/`ChatBackend` 对模型作者保持开放；HTTP/gRPC wire 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -474,4 +475,33 @@ let error = CanonicalError::new(
 对 `ApiProtocol`、`ErrorKind`、`WorkerStatus` 的任何 `match` 补上 `_ => ...`。
 
 **Wire 影响：** 无——HTTP/gRPC 错误体、状态码与 code 逐字节不变。
+
+## M16 — 引擎内部端口密封（0.9.0）
+
+**变更内容：** 引擎的内部出站端口通过私有 supertrait 密封，只有引擎
+crate 能实现它们：`WorkerTransport`（`lite_server::transport`）、
+`MetricsSink`（`lite_server::application::ports`）、`ModelRepository`
+（`lite_server::application::model_repository`）以及
+`WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`
+（`lite_server::application::stream_port`）。下游对这些 trait 的 `impl`
+不再编译；trait 本身保持公开，调用方仍可命名它们并持有
+`Arc<dyn ...>` 值。
+
+三个例外按设计保持开放：
+
+- **`HealthReporter`**（`lite_server::worker`）不密封：其实现位于
+  transport-grpc，密封会迫使引擎依赖 tonic——这是分层倒置。
+- **`Backend` / `ChatBackend`**（worker-backend，由 `lite-server-worker`
+  重导出）保持开放，因为由模型作者实现。它们的新增方法必须带默认实现
+  或以声明的能力做门控，保证既有 backend 持续编译。
+
+**影响范围：** 在引擎 crate 之外实现了上述密封 trait 的 Rust 代码。
+树内适配器（ZMQ client、Prometheus metrics sink、文件系统 model
+repository、直连 stream 适配器）不受影响。
+
+**迁移：** 移除下游实现并改用引擎自带的适配器；或者把这些端口的值包装
+进你自己的类型，而不是实现引擎的 trait。
+
+**Wire 影响：** 无——这只是 Rust API 可见性变更；HTTP/gRPC wire 与
+worker 协议均不变。
 

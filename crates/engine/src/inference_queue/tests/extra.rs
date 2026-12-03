@@ -295,6 +295,8 @@ struct FakeTransport {
     seen: Mutex<Vec<pb::Request>>,
 }
 
+impl crate::sealed::Sealed for FakeTransport {}
+
 #[async_trait::async_trait]
 impl WorkerTransport for FakeTransport {
     async fn send(&self, request: pb::Request) -> Result<pb::Response, AppError> {

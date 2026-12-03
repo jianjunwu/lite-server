@@ -42,6 +42,8 @@ impl DirectWorkerStreamPort {
     }
 }
 
+impl crate::sealed::Sealed for DirectWorkerStreamPort {}
+
 #[async_trait::async_trait]
 impl WorkerStreamPort for DirectWorkerStreamPort {
     async fn open(&self, request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError> {
@@ -216,6 +218,8 @@ struct DirectStreamSession {
     handle: Arc<DirectStreamHandle>,
 }
 
+impl crate::sealed::Sealed for DirectStreamSession {}
+
 #[async_trait::async_trait]
 impl WorkerStreamSession for DirectStreamSession {
     fn stream_id(&self) -> &StreamId {
@@ -247,6 +251,8 @@ struct DirectStreamHandle {
     version: String,
     worker_manager: Arc<WorkerManager>,
 }
+
+impl crate::sealed::Sealed for DirectStreamHandle {}
 
 #[async_trait::async_trait]
 impl WorkerStreamHandle for DirectStreamHandle {

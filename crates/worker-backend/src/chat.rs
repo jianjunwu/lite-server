@@ -28,6 +28,11 @@ use worker_sdk::error::BackendError;
 pub type OpenAiFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send + 'a>>;
 
 /// The first-class OpenAI surface.
+///
+/// This trait intentionally stays open: model authors implement it, so it is
+/// not sealed like the engine's internal ports. New methods must ship with a
+/// default implementation or be gated on a declared capability, so existing
+/// backends keep compiling unchanged.
 pub trait ChatBackend: Send + Sync + 'static {
     /// Capabilities this adapter actually implements.
     ///

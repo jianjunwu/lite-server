@@ -26,8 +26,10 @@ pub fn derive_port_from_path(path: &str) -> u16 {
 /// the concrete adapter lives in [`zmq`] (or a future external-backend
 /// connector) and is erased at the composition boundary with
 /// [`into_transport`].
+///
+/// This trait is sealed: only the engine crate may implement it.
 #[async_trait::async_trait]
-pub trait WorkerTransport: Send + Sync {
+pub trait WorkerTransport: crate::sealed::Sealed + Send + Sync {
     /// Send a unary/batch request and wait for one response.
     async fn send(&self, request: pb::Request) -> Result<pb::Response, AppError>;
 

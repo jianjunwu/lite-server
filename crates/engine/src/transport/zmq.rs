@@ -717,6 +717,8 @@ impl WorkerZmqClient {
     }
 }
 
+impl crate::sealed::Sealed for WorkerZmqClient {}
+
 #[async_trait::async_trait]
 impl crate::transport::WorkerTransport for WorkerZmqClient {
     async fn send(&self, request: pb::Request) -> Result<pb::Response, AppError> {

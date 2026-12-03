@@ -27,6 +27,7 @@ pub mod metrics;
 pub mod net;
 pub mod registry;
 pub mod request_context;
+mod sealed;
 pub mod sequence;
 pub mod streaming;
 mod task_scope;

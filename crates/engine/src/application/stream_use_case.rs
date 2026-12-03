@@ -110,6 +110,8 @@ mod tests {
 
     struct UnusedPort;
 
+    impl crate::sealed::Sealed for UnusedPort {}
+
     #[async_trait::async_trait]
     impl WorkerStreamPort for UnusedPort {
         async fn open(&self, _request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError> {

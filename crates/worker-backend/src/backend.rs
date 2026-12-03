@@ -24,6 +24,11 @@ use worker_sdk::wire::{InboundRequest, WorkerResponse};
 /// The single worker SDK trait.
 ///
 /// Not object-safe by design; the runtime is generic over `B`.
+///
+/// This trait intentionally stays open: model authors implement it, so it is
+/// not sealed like the engine's internal ports. New methods must ship with a
+/// default implementation or be gated on a declared capability, so existing
+/// backends keep compiling unchanged.
 pub trait Backend: Send + Sync + 'static {
     /// `Sync` is required because continuous batching holds `&Input` across
     /// the `prefill` await inside a spawned step-loop task.

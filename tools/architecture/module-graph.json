@@ -115,6 +115,10 @@
     ],
     [
       "engine::application",
+      "engine::sealed"
+    ],
+    [
+      "engine::application",
       "engine::task_scope"
     ],
     [
@@ -255,6 +259,10 @@
     ],
     [
       "engine::inference_queue",
+      "engine::sealed"
+    ],
+    [
+      "engine::inference_queue",
       "engine::sequence"
     ],
     [
@@ -347,6 +355,10 @@
     ],
     [
       "engine::transport",
+      "engine::sealed"
+    ],
+    [
+      "engine::transport",
       "engine::streaming"
     ],
     [
@@ -400,6 +412,10 @@
     [
       "engine::worker",
       "engine::registry"
+    ],
+    [
+      "engine::worker",
+      "engine::sealed"
     ],
     [
       "engine::worker",

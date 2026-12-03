@@ -11,7 +11,9 @@ use crate::metrics::prometheus;
 use liteserver_proto::liteserver as pb;
 
 /// Request and worker metrics emitted by the application layer.
-pub trait MetricsSink: Send + Sync {
+///
+/// This trait is sealed: only the engine crate may implement it.
+pub trait MetricsSink: crate::sealed::Sealed + Send + Sync {
     fn record_request_end(&self, model: &str, version: &str, status: &str, duration_secs: f64);
     fn record_worker_metrics(&self, model: &str, version: &str, metrics: Option<&pb::Metrics>);
 }
@@ -19,6 +21,8 @@ pub trait MetricsSink: Send + Sync {
 /// Production adapter over the process-global Prometheus registry.
 #[derive(Debug, Default)]
 pub struct PrometheusMetrics;
+
+impl crate::sealed::Sealed for PrometheusMetrics {}
 
 impl MetricsSink for PrometheusMetrics {
     fn record_request_end(&self, model: &str, version: &str, status: &str, duration_secs: f64) {
@@ -43,6 +47,9 @@ pub(crate) struct RecordingMetrics {
     pub request_ends: Mutex<Vec<(String, String, String, f64)>>,
     pub worker_metrics: Mutex<usize>,
 }
+
+#[cfg(test)]
+impl crate::sealed::Sealed for RecordingMetrics {}
 
 #[cfg(test)]
 impl MetricsSink for RecordingMetrics {

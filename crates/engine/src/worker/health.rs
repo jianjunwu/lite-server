@@ -19,6 +19,11 @@ pub enum ServingState {
 
 /// Sink for per-service health status. The gRPC adapter implements this over
 /// tonic's `HealthReporter`, so the worker supervisor never names tonic.
+///
+/// Unlike the engine's other internal ports, this trait is intentionally
+/// **not** sealed: its implementation lives in transport-grpc, and sealing it
+/// would force the engine to depend on tonic — a layering inversion the
+/// architecture gate forbids. It remains an open seam for transport adapters.
 #[async_trait::async_trait]
 pub trait HealthReporter: Send + Sync {
     async fn set_service_status(&self, service: &str, status: ServingState);

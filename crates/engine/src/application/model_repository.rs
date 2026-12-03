@@ -7,7 +7,9 @@
 use std::path::{Path, PathBuf};
 
 /// Version discovery and ordering.
-pub trait ModelRepository: Send + Sync {
+///
+/// This trait is sealed: only the engine crate may implement it.
+pub trait ModelRepository: crate::sealed::Sealed + Send + Sync {
     /// Version directories under an artifact root, in repository order.
     fn discover_versions(&self, artifact: &Path) -> std::io::Result<Vec<String>> {
         let mut versions = Vec::new();
@@ -47,6 +49,8 @@ impl FilesystemModelRepository {
         root.join(model)
     }
 }
+
+impl crate::sealed::Sealed for FilesystemModelRepository {}
 
 impl ModelRepository for FilesystemModelRepository {}
 
