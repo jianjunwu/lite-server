@@ -150,7 +150,7 @@ pub struct ModelVersion {
     pub last_failure: Option<String>,
     #[serde(default)]
     pub policies: crate::config::ModelPolicies,
-    /// P-CORS: cached per-version CORS policy (Arc for cheap hot-path clone).
+    /// Cached per-version CORS policy (Arc for cheap hot-path clone).
     /// ACAO depends on the request Origin so it cannot be pre-built into a
     /// HeaderMap; the `cors_middleware` reads this and reflects the matched
     /// origin. `#[serde(skip)]`: a Rust-side cache, never serialized.

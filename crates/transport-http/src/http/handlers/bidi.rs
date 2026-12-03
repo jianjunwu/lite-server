@@ -1745,7 +1745,7 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .as_deref(),
             Ok("close"),
-            "D4: body EOF must send StreamRequest::Close to the worker"
+            "body EOF must send StreamRequest::Close to the worker"
         );
     }
 
@@ -1993,7 +1993,7 @@ mod tests {
         assert_eq!(
             errs.get(),
             e_before + 1.0,
-            "S4: Error frame must count kind=worker_error"
+            "Error frame must count kind=worker_error"
         );
     }
 
@@ -2043,7 +2043,7 @@ mod tests {
         assert_eq!(
             counter.get(),
             before + 1.0,
-            "D7: early rejection must record 4xx"
+            "early rejection must record 4xx"
         );
     }
 
@@ -2069,11 +2069,7 @@ mod tests {
         drop(body_tx);
         drop(resp);
         wait_for(|| canc.get() >= before + 1.0, "bidi cancelled").await;
-        assert_eq!(
-            canc.get(),
-            before + 1.0,
-            "S2: h2 bidi disconnect must count"
-        );
+        assert_eq!(canc.get(), before + 1.0, "h2 bidi disconnect must count");
     }
 
     /// After an h2 bidi open succeeds, the per-worker dispatch count is +1.
@@ -2138,8 +2134,8 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .as_deref(),
             Ok("close"),
-            "F-09: a decode error in the incoming task must still deliver the \
-             D4 half-close (StreamRequest::Close) so the worker's generator \
+            "a decode error in the incoming task must still deliver the \
+             half-close (StreamRequest::Close) so the worker's generator \
              sees the input end; the current `Err(_) => return` skips it and \
              the worker waits until its own timeout"
         );

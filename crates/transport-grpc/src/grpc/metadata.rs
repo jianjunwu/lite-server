@@ -192,7 +192,7 @@ mod audit_tests {
         let span_rid = metadata_request_id(&md);
         assert!(
             span_rid.is_empty() || crate::validation::is_valid_request_id(&span_rid),
-            "P-MW §4.0.5（observability 读到同一 request_id / 无重复提取）：span 的 \
+            "observability 读到同一 request_id / 无重复提取：span 的 \
              request_id 来源必须与 interceptor 同源同校验；当前 span 读到被拒收的 \
              513 字符非法值，与回显的 UUID 不一致（HTTP 侧 span 读 context，无此分叉）"
         );

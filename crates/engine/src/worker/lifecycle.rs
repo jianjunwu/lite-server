@@ -1554,7 +1554,7 @@ impl WorkerManager {
                 biased;
                 frame = chunk_rx.recv() => match frame {
                     Some(_) => Err(WarmupFailure::failure(format!(
-                        "warmup: route {} returned a stream — streaming warmup is not supported (G3b)",
+                        "warmup: route {} returned a stream — streaming warmup is not supported",
                         sample.route
                     ))),
                     None => (&mut resp_rx).await.map_err(|_| {
@@ -2549,7 +2549,7 @@ class TestAPI(LitAPI):
         assert!(
             cache.plans.get(&key).is_none(),
             "force_unload_version must invalidate the ensemble plan cache, \
-             same as the graceful unload path (P0/D23)"
+             same as the graceful unload path"
         );
     }
 
@@ -2636,19 +2636,19 @@ class TestAPI(LitAPI):
         assert_eq!(
             registry.get(tag, Some("1")).map(|mv| mv.status),
             Some(VersionStatus::Failed),
-            "D33: the version stays visible as Failed"
+            "the version stays visible as Failed"
         );
 
         assert!(
             !crate::metrics::prometheus::custom_family_registered_for_test(key),
-            "B6: the failed version's custom family and phantom refs must be              deregistered"
+            "the failed version's custom family and phantom refs must be deregistered"
         );
         assert!(
             !crate::metrics::prometheus::REGISTRY
                 .gather()
                 .iter()
                 .any(|f| f.get_name() == "lite_server_loadfail_gauge"),
-            "B6: the family must not be exported after the failed load"
+            "the family must not be exported after the failed load"
         );
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -3935,7 +3935,7 @@ class TestAPI(LitAPI):
         let mv = registry.get("m", Some("1")).unwrap();
         assert_eq!(
             mv.config.max_queue_size, 500,
-            "B4 REGRESSION: model_defaults max_queue_size=500 was silently \
+            "regression: model_defaults max_queue_size=500 was silently \
              dropped by load_model re-reading config.yaml from disk. The \
              YAML file doesn't set max_queue_size, so the serde default \
              (1000) wins instead of the caller's override (500). Expected \
@@ -4516,7 +4516,7 @@ class TestAPI(LitAPI):
             ..Default::default()
         };
         let (wm, _registry, repo, result) = warmup_e2e_load("b4_noretry", &model_py, policy).await;
-        result.expect_err("no retries -> first failure fails the load (D33)");
+        result.expect_err("no retries -> first failure fails the load");
         assert_eq!(
             std::fs::read_to_string(&counter).unwrap(),
             "1",
@@ -5070,7 +5070,7 @@ class TestAPI(LitAPI):
                 .with_label_values(&["l5_model", "1", "failure"])
                 .get(),
             1.0,
-            "G6: the failed warmup must be counted with status=failure"
+            "the failed warmup must be counted with status=failure"
         );
 
         // The version is registered as Failed (load_model registered before
@@ -5117,7 +5117,7 @@ class TestAPI(LitAPI):
 
         assert!(
             alive.is_empty(),
-            "L5: warmup-failed workers still alive: {alive:?} — load_model \
+            "warmup-failed workers still alive: {alive:?} — load_model \
              spawned them before warmup and never reaped them on failure"
         );
     }

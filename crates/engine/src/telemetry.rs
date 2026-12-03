@@ -944,7 +944,7 @@ mod tests {
         let items: Vec<String> = cx.baggage().iter().map(|(k, _)| k.to_string()).collect();
         assert!(
             items.is_empty(),
-            "蓝图 §4.0.7: 未过 allowlist 的入站 baggage 必须被清洗（空 allowlist 下全拒），\
+            "未过 allowlist 的入站 baggage 必须被清洗（空 allowlist 下全拒），\
              实际原样透传 {items:?}"
         );
     }

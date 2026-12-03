@@ -5822,12 +5822,12 @@ async fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std
 }
 
 //
-// gRPC unary infer routes through the InferenceQueue (#1)
+// gRPC unary infer routes through the InferenceQueue
 //
 
 /// Two concurrent gRPC `Infer` RPCs against batch_model (max_batch_size=2,
 /// batch_timeout=0.1) must aggregate into ONE BatchRequest, so each response
-/// carries batch_size=2. Before #1, gRPC sent each request directly to a worker
+/// carries batch_size=2. Previously, gRPC sent each request directly to a worker
 /// via client.send(), bypassing the queue, so both would report batch_size=1.
 #[tokio::test]
 #[serial]
@@ -6855,9 +6855,9 @@ class SlowAPI(LitAPI):
 }
 
 /// A 3-step serial ensemble (a→b→c), each step sleeping 1.5s, runs ~4.5s total.
-/// With `--timeout 2.0` the outer total-timeout (#3) must abort it at ~2.0s
+/// With `--timeout 2.0` the outer total-timeout must abort it at ~2.0s
 /// with an error — whereas the per-step timeout (also 2.0s) never fires
-/// because no single step exceeds it. Before #3 there was no outer bound, so
+/// because no single step exceeds it. Previously there was no outer bound, so
 /// the chain completed successfully (~4.5s, HTTP 200).
 #[tokio::test]
 #[serial]
@@ -7182,7 +7182,7 @@ ensemble:
     assert_eq!(
         load_resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "cyclic DAG must fail at load time (§4.4 note ③)"
+        "cyclic DAG must fail at load time"
     );
 
     let channel = grpc_tcp_channel(grpc_port).await;
@@ -8463,8 +8463,7 @@ async fn test_p_flow_grpc_bidi_disconnect_propagates_cancel() {
     }
     assert!(
         marker.exists(),
-        "worker never received StreamCancel: bidi on_close marker missing \
-         (P-FLOW cancel-propagation gap on the bidi path)"
+        "worker never received StreamCancel: bidi on_close marker missing"
     );
 
     unload_model(&base, "bidi_model", "1").await;
@@ -8614,7 +8613,7 @@ class BidiAPI(LitAPI):
     }
     assert!(
         marker.exists(),
-        "D4 half-close: worker never received Close (on_close marker missing after client half-close)"
+        "worker never received Close (on_close marker missing after client half-close)"
     );
 
     // Drain remaining responses (on_chunk echo + close frame).
@@ -8982,7 +8981,7 @@ async fn test_h2_bidi_initial_data_framing_ct_invalid_json_400() {
     assert_eq!(
         resp.status(),
         400,
-        "framing CT must keep JSON-default dispatch (E1), got {}",
+        "framing CT must keep JSON-default dispatch, got {}",
         resp.status()
     );
 
@@ -9023,7 +9022,7 @@ async fn test_h2_bidi_initial_data_empty_skips_validation() {
     assert_eq!(
         resp.status(),
         200,
-        "empty initial_data must skip validation (E2), got {}",
+        "empty initial_data must skip validation, got {}",
         resp.status()
     );
     let data = h2_bidi_first_data(resp).await;
@@ -11208,7 +11207,7 @@ async fn test_unary_triton_binary_400_mismatch() {
     let v: Value = resp.json().await.unwrap();
     assert!(
         v["error"].is_string(),
-        "Triton 客户端(IHCL header → T1 Kserve)的错误体必须扁平(C9,批次 2): {v}"
+        "Triton 客户端(IHCL header → Kserve)的错误体必须扁平: {v}"
     );
 
     let _ = std::fs::remove_dir_all(&repo);
@@ -11462,7 +11461,7 @@ ensemble:
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400, "ensemble 必须显式拒绝 TritonBinary(C4)");
+    assert_eq!(resp.status(), 400, "ensemble 必须显式拒绝 TritonBinary");
     let v: Value = resp.json().await.unwrap();
     // Triton client (IHCL → Kserve) error body is flat
     let msg = v["error"].as_str().unwrap_or_default();
@@ -11562,13 +11561,13 @@ async fn test_v2_model_metadata_spec_shape() {
         assert_eq!(v["name"], MODEL);
         assert!(
             v["platform"].as_str().is_some_and(|p| !p.is_empty()),
-            "platform 必填(J1 兜底 custom 不空串): {v}"
+            "platform 必填(兜底 custom 不空串): {v}"
         );
         assert!(v["inputs"].is_array(), "inputs 必填(可空数组): {v}");
         assert!(v["outputs"].is_array(), "outputs 必填(可空数组): {v}");
         assert!(
             v.get("state").is_none(),
-            "state 不是 KServe 规范字段(C2),不得返回: {v}"
+            "state 不是 KServe 规范字段,不得返回: {v}"
         );
     }
     // Missing model → 404
@@ -11624,7 +11623,7 @@ async fn test_v2_bare_load_alias() {
         assert_eq!(resp.status(), 200, "bare load 必须幂等 200");
         let v: Value = resp.json().await.unwrap();
         assert_eq!(v["name"], MODEL);
-        assert_eq!(v["load"], true, "KServe 响应形状(J2): {v}");
+        assert_eq!(v["load"], true, "KServe 响应形状: {v}");
     }
 }
 
@@ -11642,7 +11641,7 @@ async fn test_new_routes_fallback_regression() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "模型元数据路径必须已注册(G17)");
+    assert_eq!(resp.status(), 200, "模型元数据路径必须已注册");
     // Bare path for a missing model → 404 (the route is registered, but the model does not exist)
     let resp = client
         .get(format!("{base}/v2/models/no-such-model"))
@@ -11742,7 +11741,7 @@ async fn test_generate_stream_binary_flag_400() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400, "SSE 不能携带二进制输出(D10)");
+    assert_eq!(resp.status(), 400, "SSE 不能携带二进制输出");
     let v: Value = resp.json().await.unwrap();
     assert!(
         v["error"].is_object() || v["error"].is_string(),
@@ -12653,7 +12652,7 @@ async fn should_send_terminal_error_frame_when_worker_dies_mid_stream() {
         .unwrap();
     assert!(
         body.contains("\"error\""),
-        "G5: a killed worker must surface as an error frame, not a silent EOF: {body}"
+        "a killed worker must surface as an error frame, not a silent EOF: {body}"
     );
     assert!(
         !body.contains("[DONE]"),
@@ -12748,7 +12747,7 @@ async fn should_roll_recycle_on_pure_streaming_load() {
     }
     assert!(
         recycled,
-        "G3: pure streaming load must trigger a rolling recycle"
+        "pure streaming load must trigger a rolling recycle"
     );
 
     // The escape-hatch model must NOT have recycled (the counted model's
@@ -12817,7 +12816,7 @@ async fn should_count_ensemble_streams_per_dag_node_toward_max_requests() {
     }
     assert!(
         recycled,
-        "T4b: ensemble streams must count per DAG node — the tail must roll-recycle"
+        "ensemble streams must count per DAG node — the tail must roll-recycle"
     );
 }
 

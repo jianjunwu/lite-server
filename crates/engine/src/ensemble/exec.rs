@@ -476,9 +476,9 @@ pub async fn execute_ensemble_inner(
     // cannot tell whether the value came from the header or the body).
     let plan = select_dag_set(&plan, opts.dag_selector.as_deref()).map_err(|e| {
         match (&e, &selector_source) {
-            (AppError::InvalidRequestBody(m), Some(src)) => AppError::InvalidRequestBody(format!(
-                "{m} — resolved from body field '{src}' (D41)"
-            )),
+            (AppError::InvalidRequestBody(m), Some(src)) => {
+                AppError::InvalidRequestBody(format!("{m} — resolved from body field '{src}'"))
+            }
             _ => e,
         }
     })?;
@@ -973,7 +973,7 @@ async fn run_layers(
 
 /// Open the tail stream — build/route the stream-open and return the
 /// stream handle. The tail's same-layer sibling unary steps run in
-/// parallel with the stream (rule 3: they produce no DAG output — results
+/// parallel with the stream (they produce no DAG output — results
 #[allow(clippy::too_many_arguments)] // layer-engine plumbing: state+plan+ctx+ids ride together by design
 /// dropped, failures warn only); the chain spawn replaces this body
 /// without touching the caller seam.
@@ -1307,7 +1307,7 @@ async fn forward_stream(
                 // reaches the client as an Error frame).
                 let msg = match elapsed {
                     crate::streaming::RecvElapsed::Deadline => {
-                        format!("pipeline step '{step_name}' exceeded its timeout (D35)")
+                        format!("pipeline step '{step_name}' exceeded its timeout")
                     }
                     crate::streaming::RecvElapsed::Idle => {
                         format!("pipeline step '{step_name}' idle timeout")
@@ -1346,7 +1346,7 @@ async fn forward_stream(
                         // in an unbounded send, defeating the deadline.
                         try_send_hop_error(
                             &tx,
-                            format!("pipeline step '{step_name}' exceeded its timeout (D35)"),
+                            format!("pipeline step '{step_name}' exceeded its timeout"),
                         );
                         let _ = cancel_client
                             .send_raw(crate::streaming::build_stream_cancel(stream_id))
@@ -2023,7 +2023,7 @@ async fn execute_stream_step(
                     // Streaming steps cannot be conditional — reaching
                     // here is an internal inconsistency.
                     return Err(AppError::Internal(format!(
-                        "streaming step '{}' resolved absent input '{}' (D34 violation)",
+                        "streaming step '{}' resolved absent input '{}'",
                         step.name, name
                     )));
                 }
@@ -2061,7 +2061,7 @@ async fn execute_stream_step(
             if mv.model_type == ModelType::Ensemble {
                 return Err(AppError::InvalidRequestBody(format!(
                     "streaming step '{}' calls ensemble model '{}' — ensembles have no \
-                     streaming form (D4)",
+                     streaming form",
                     step.name, step.model
                 )));
             }
@@ -2796,14 +2796,14 @@ mod audit_0822_tests {
         let err = match res {
             Err(e) => e,
             Ok(_) => panic!(
-                "D4: a streaming step calling an ensemble model must fail fast, not open a stream"
+                "a streaming step calling an ensemble model must fail fast, not open a stream"
             ),
         };
         assert!(
             matches!(err, AppError::InvalidRequestBody(_)),
-            "D4: a streaming step calling an ensemble model is an unsupported \
+            "a streaming step calling an ensemble model is an unsupported \
              combination and must fail fast with 400 InvalidRequestBody; got \
-             {err:?} (the D19 readiness poll can never succeed for a workerless \
+             {err:?} (the readiness poll can never succeed for a workerless \
              ensemble, so the fail-fast check behind it is unreachable)"
         );
     }
@@ -2964,7 +2964,7 @@ mod audit_0822_tests {
         );
         assert!(
             elapsed < Duration::from_millis(1800),
-            "D35: the build window (open + retries + first-frame peeks) must stay \
+            "the build window (open + retries + first-frame peeks) must stay \
              within the step wall-clock cap (1.5s); a stale per-entry peek bound \
              let the last attempt overshoot to {elapsed:?}"
         );
@@ -3033,7 +3033,7 @@ mod audit_0822_tests {
         .await;
         feeder.abort();
         let outcome = res.expect(
-            "D35: the hop wall-clock cap must fire even while the downstream send \
+            "the hop wall-clock cap must fire even while the downstream send \
              is backpressured; forward_stream hung past the 3s witness bound",
         );
         assert!(
@@ -3248,12 +3248,12 @@ mod audit_d42_d43_streaming_tests {
         assert_eq!(
             data,
             raw.to_vec(),
-            "D43: the stream payload must be the request root's exact bytes"
+            "the stream payload must be the request root's exact bytes"
         );
         assert_eq!(
             headers.get("x-tenant-id").map(String::as_str),
             Some("acme"),
-            "D42: an allowlisted header must reach the worker on the streaming path"
+            "an allowlisted header must reach the worker on the streaming path"
         );
         assert_eq!(
             headers.get("content-type").map(String::as_str),

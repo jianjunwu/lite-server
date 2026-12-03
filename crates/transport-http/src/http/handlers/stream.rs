@@ -3859,11 +3859,11 @@ mod tests {
         let fields = rec.records.get(&inference_id).cloned().unwrap_or_default();
         assert!(
             fields.iter().any(|(k, _)| k == "body_bytes"),
-            "inference span must record body_bytes (D11); got records: {fields:?}"
+            "inference span must record body_bytes; got records: {fields:?}"
         );
         assert!(
             fields.iter().any(|(k, v)| k == "body_kind" && v == "json"),
-            "inference span must record body_kind=json (D11); got records: {fields:?}"
+            "inference span must record body_kind=json; got records: {fields:?}"
         );
     }
 
@@ -5499,7 +5499,7 @@ mod tests {
         assert_eq!(
             req.get(),
             req_before + 1.0,
-            "D1: disconnect keeps 2xx family + separate cancel counter"
+            "disconnect keeps 2xx family + separate cancel counter"
         );
     }
 
@@ -5542,7 +5542,7 @@ mod tests {
         assert_eq!(
             counter.get(),
             before + 1.0,
-            "D7: early rejection must record 5xx"
+            "early rejection must record 5xx"
         );
     }
 
@@ -5671,7 +5671,7 @@ mod tests {
         assert_eq!(
             prometheus::worker_inference_count(model, "1", 0),
             before + 1,
-            "S8: pick-success must record per-worker dispatch (gRPC parity)"
+            "pick-success must record per-worker dispatch (gRPC parity)"
         );
     }
 
@@ -5776,7 +5776,7 @@ mod tests {
         assert_eq!(
             bytes.get(),
             bytes_before + 2.0,
-            "S6: chunk bytes must accumulate (b\"{{}}\" = 2 bytes)"
+            "chunk bytes must accumulate (b\"{{}}\" = 2 bytes)"
         );
     }
 
@@ -5848,7 +5848,7 @@ mod tests {
         assert_eq!(
             errs.get(),
             e_before + 1.0,
-            "S4: protocol violation must count kind=protocol"
+            "protocol violation must count kind=protocol"
         );
         let _ = ws.close(None).await;
     }
@@ -5952,7 +5952,7 @@ mod tests {
         assert!(
             terminated.is_ok(),
             "WS first-frame wait unbounded with server.timeout=0 — must fall \
-             back to decoupled_idle_timeout_secs (FD-5 parity)"
+             back to decoupled_idle_timeout_secs"
         );
         wait_for(|| counter.get() >= before + 1.0, "ws first-frame idle 4xx").await;
     }
@@ -5983,7 +5983,7 @@ mod tests {
             .expect("complete chunk must emit");
         assert!(
             !out.contains('\r'),
-            "M2: ensemble_chunk_utf8 must normalize \\r like direct_chunk_utf8 \
+            "ensemble_chunk_utf8 must normalize \\r like direct_chunk_utf8 \
              ({out:?}) — Event::data panics on a \\r, killing the forward task \
              without cancelling the worker"
         );

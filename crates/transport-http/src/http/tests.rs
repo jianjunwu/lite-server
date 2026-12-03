@@ -317,7 +317,7 @@ async fn l1_completed_connection_tasks_stay_bounded() {
 
     assert!(
         retained <= 2,
-        "L1: completed connection tasks not reaped from the JoinSet: \
+        "completed connection tasks not reaped from the JoinSet: \
              retained {retained} (expected bounded) — each completed connection \
              leaks a JoinHandle until shutdown"
     );
@@ -975,11 +975,11 @@ fn http_handlers_do_not_extract_inline() {
         let prod = &src[..boundary];
         assert!(
             !prod.contains("extract_client_ip"),
-            "P-MW: {name} must read RequestContext, not extract_client_ip inline"
+            "{name} must read RequestContext, not extract_client_ip inline"
         );
         assert!(
             !prod.contains("extract_request_id"),
-            "P-MW: {name} must read RequestContext, not extract_request_id inline"
+            "{name} must read RequestContext, not extract_request_id inline"
         );
     }
 }
@@ -992,6 +992,6 @@ fn http_server_span_stamps_endpoint_class() {
     let boundary = src.find("#[cfg(test)]").unwrap_or(src.len());
     assert!(
         src[..boundary].contains("\"endpoint.class\" = crate::access_control::classify_http_path"),
-        "B4: http.server span must stamp endpoint.class at creation"
+        "http.server span must stamp endpoint.class at creation"
     );
 }

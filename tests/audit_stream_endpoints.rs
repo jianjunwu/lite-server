@@ -4,24 +4,25 @@
 //! Evidence tests — ensemble streaming endpoint integration layer.
 //! Coverage:
 //! - Semaphore acquired only after open_tail_stream → on 429 the worker stream is already
-//!       open with no cancel, leaking an orphan stream (crates/engine/src/ensemble/exec.rs);
+//!   open with no cancel, leaking an orphan stream (crates/engine/src/ensemble/exec.rs);
 //! - WS aggregation idle/deadline timeout close contract (crates/transport-http/src/http/handlers/stream.rs vs the
-//!       contractual "close 1011 + {error:{code,message}}");
+//!   contractual "close 1011 + {error:{code,message}}");
 //! - WS multi-round violation close contract (crates/transport-http/src/http/handlers/stream.rs vs the
-//!       contractual "close 1003 + error JSON");
+//!   contractual "close 1003 + error JSON");
 //! - gRPC bidi declarative (envelope) model: multi-round frames only warn instead of
-//!       InvalidArgument (crates/transport-grpc/src/grpc/rpc/bidi.rs);
+//!   InvalidArgument (crates/transport-grpc/src/grpc/rpc/bidi.rs);
 //! - h2 bidi declarative model: multi-round frames are silently dropped, no error frame
-//!       (crates/transport-http/src/http/handlers/bidi.rs vs the contractual "h2 same-semantics error frame").
+//!   (crates/transport-http/src/http/handlers/bidi.rs vs the contractual "h2 same-semantics error frame").
 //! - WS pre-open early exits (model missing / not ready / first-frame timeout / invalid
-//!       first frame) close silently, with no error JSON and no close code
-//!       (crates/transport-http/src/http/handlers/stream.rs vs the close-frame contract: always emit a close
-//!       frame (code + error JSON));
+//!   first frame) close silently, with no error JSON and no close code
+//!   (crates/transport-http/src/http/handlers/stream.rs vs the close-frame contract: always emit a close
+//!   frame (code + error JSON));
 //! - WS aggregation-phase Ping/Pong resets the idle budget, so periodic pings prevent
-//!       reclamation forever (crates/transport-http/src/http/handlers/stream.rs vs the aggregation-phase idle constraint);
+//!   reclamation forever (crates/transport-http/src/http/handlers/stream.rs vs the aggregation-phase idle constraint);
 //! - WS aggregation idle/deadline reclamation both collapse their close reason to "timeout"
-//!       and are indistinguishable (crates/transport-http/src/http/handlers/stream.rs → crates/engine/src/error.rs vs
-//!       reason=idle_timeout/deadline).
+//!   and are indistinguishable (crates/transport-http/src/http/handlers/stream.rs → crates/engine/src/error.rs vs
+//!   reason=idle_timeout/deadline).
+//!
 //! Real server subprocess + model fixtures (same shape as tests/audit_ensemble_stream.rs);
 //! port block 23100-23199.
 
@@ -509,7 +510,7 @@ async fn test_audit_p10_reject_after_open_leaks_worker_stream() {
     assert_eq!(
         second.status(),
         reqwest::StatusCode::TOO_MANY_REQUESTS,
-        "P10 exhausted capacity must reject with 429"
+        "exhausted capacity must reject with 429"
     );
 
     // Let any leaked open settle, then count worker-side stream invocations.
@@ -595,12 +596,12 @@ async fn test_audit_ws_aggregation_idle_timeout_close_contract() {
     assert_eq!(
         close_code,
         Some(1011),
-        "§4.4 contract: aggregation idle timeout must close with 1011, got {close_code:?}"
+        "aggregation idle timeout must close with 1011, got {close_code:?}"
     );
     let err = error_json.expect("idle reclaim must send an error JSON before closing");
     assert!(
         err.get("error").and_then(|e| e.get("code")).is_some(),
-        "§4.4 contract: the error JSON must be {{error:{{code,message}}}}, got: {err}"
+        "the error JSON must be {{error:{{code,message}}}}, got: {err}"
     );
 }
 
@@ -670,12 +671,12 @@ async fn test_audit_ws_multi_round_close_contract() {
     assert_eq!(
         close_code,
         Some(1003),
-        "§4.4 contract: session-multi-round must close with 1003, got {close_code:?}"
+        "session-multi-round must close with 1003, got {close_code:?}"
     );
     let err = error_json.expect("multi-round violation must send an error JSON before closing");
     assert!(
         err.get("error").and_then(|e| e.get("code")).is_some(),
-        "§4.4 contract: the error JSON must be {{error:{{code,message}}}}, got: {err}"
+        "the error JSON must be {{error:{{code,message}}}}, got: {err}"
     );
 }
 
@@ -760,7 +761,7 @@ async fn test_audit_grpc_bidi_multi_round_invalid_argument() {
     assert_eq!(
         terminal_err,
         Some(tonic::Code::InvalidArgument),
-        "§4.3/§4.4: frames after the envelope trigger must fail the stream with \
+        "frames after the envelope trigger must fail the stream with \
          InvalidArgument (multi-round rejected), got {terminal_err:?}"
     );
 }
@@ -847,7 +848,7 @@ async fn test_audit_h2_bidi_multi_round_error_frame() {
     }
     assert!(
         saw_error_frame,
-        "§4.4 (组合不支持/会话式多轮): h2 bidi must emit an error frame for \
+        "h2 bidi must emit an error frame for \
          frames after the envelope trigger — currently they die silently with \
          the dropped body stream"
     );
@@ -906,7 +907,7 @@ async fn test_audit_ws_early_reject_must_send_error_json_and_coded_close() {
     }
 
     let err = error_json.expect(
-        "§4.4 note ②: a WS early reject must send an {error:{code,message}} frame \
+        "a WS early reject must send an {error:{code,message}} frame \
          before closing — the client currently learns nothing about why it was rejected",
     );
     assert!(
@@ -916,7 +917,7 @@ async fn test_audit_ws_early_reject_must_send_error_json_and_coded_close() {
     let close = close_frame.expect("the server must close the socket after rejecting");
     assert!(
         close.is_some(),
-        "§4.4 note ②: the close frame must carry a contractual code + reason, \
+        "the close frame must carry a contractual code + reason, \
          got a bare codeless Close"
     );
 }
@@ -991,7 +992,7 @@ async fn test_audit_ws_aggregation_ping_must_not_reset_idle_reclaim() {
     assert_eq!(
         close_code,
         Some(1011),
-        "D17: aggregation idle reclaim must fire (close 1011) even while the \
+        "aggregation idle reclaim must fire (close 1011) even while the \
          client keeps the transport alive with pings — ping/pong is liveness, \
          not aggregation activity"
     );
@@ -1053,7 +1054,7 @@ async fn test_audit_ws_aggregation_idle_close_reason_must_distinguish_idle() {
     assert_eq!(
         close_reason.as_deref(),
         Some("idle_timeout"),
-        "§4.4: an aggregation idle reclaim must close with reason=idle_timeout \
+        "an aggregation idle reclaim must close with reason=idle_timeout \
          (distinct from reason=deadline); both currently collapse to the \
          generic error_code \"timeout\", got {close_reason:?}"
     );

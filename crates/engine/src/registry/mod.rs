@@ -622,7 +622,7 @@ impl ModelRegistry {
         if let Some(p) = policies {
             if let Some(mut entry) = self.models.get_mut(model_name) {
                 if let Some(mv) = entry.versions.get_mut(version) {
-                    // P-CORS: cache the resolved CorsPolicy (Arc for cheap clone).
+                    // Cache the resolved CorsPolicy (Arc for cheap clone).
                     // ACAO depends on the request Origin, so no pre-built HeaderMap.
                     mv.cors = p.cors.clone().map(Arc::new);
                     mv.policies = p;
@@ -681,7 +681,7 @@ impl ModelRegistry {
         }
     }
 
-    /// P-CORS: active version's CORS policy (Arc-cloned, cheap on the hot path).
+    /// Active version's CORS policy (Arc-cloned, cheap on the hot path).
     pub fn active_cors_policy(&self, model_name: &str) -> Option<Arc<crate::config::CorsPolicy>> {
         let active_version = self.active_versions.get(model_name)?;
         let model = self.models.get(model_name)?;
@@ -689,7 +689,7 @@ impl ModelRegistry {
         mv.cors.clone()
     }
 
-    /// P-CORS: a specific version's CORS policy (versioned routes use the hit
+    /// A specific version's CORS policy (versioned routes use the hit
     /// version's policy, not the active one's).
     pub fn cors_policy_for(
         &self,

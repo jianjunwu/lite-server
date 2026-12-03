@@ -32,7 +32,7 @@
     },
     "crates/engine/src/worker/process.rs": {
       "expires": "0.10.0",
-      "lines": 3073,
+      "lines": 3065,
       "owner": "W10"
     },
     "crates/transport-grpc/src/grpc/admin.rs": {
@@ -52,7 +52,7 @@
     },
     "crates/transport-http/src/http/handlers/bidi.rs": {
       "expires": "0.10.0",
-      "lines": 1737,
+      "lines": 1733,
       "owner": "H8b"
     },
     "crates/transport-http/src/http/handlers/config.rs": {
@@ -92,7 +92,7 @@
     },
     "tests/integration_test.rs": {
       "expires": "0.10.0",
-      "lines": 10694,
+      "lines": 10693,
       "owner": "E6"
     },
     "tests/model_repository_test.rs": {

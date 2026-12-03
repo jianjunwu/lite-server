@@ -299,7 +299,7 @@ mod fd_b {
         assert_eq!(
             status,
             axum::http::StatusCode::BAD_GATEWAY,
-            "F-02: a worker response declaring application/json but containing invalid JSON \
+            "a worker response declaring application/json but containing invalid JSON \
              must surface as 502 Bad Gateway, not a silent 200 + empty object"
         );
     }
@@ -339,7 +339,7 @@ mod fd_b {
         assert_eq!(
             status,
             axum::http::StatusCode::UNAUTHORIZED,
-            "F-03: unauthenticated request for an unknown model must be 401 (auth must \
+            "unauthenticated request for an unknown model must be 401 (auth must \
              precede model existence lookup), not 404 — the 404-vs-401 differential \
              leaks model existence"
         );
@@ -369,7 +369,7 @@ mod fd_b {
         assert_eq!(
             err.code(),
             tonic::Code::Unauthenticated,
-            "F-03: gRPC auth must precede model resolution — expect Unauthenticated for an \
+            "gRPC auth must precede model resolution — expect Unauthenticated for an \
              unknown model, not NotFound"
         );
     }
@@ -417,7 +417,7 @@ mod fd_b {
         assert_eq!(
             err.code(),
             tonic::Code::Unavailable,
-            "F-18: response channel closed (worker crash/recycle) must map to Unavailable \
+            "response channel closed (worker crash/recycle) must map to Unavailable \
              (upstream unavailable, HTTP 502/504 family parity), not Internal"
         );
     }
@@ -751,7 +751,7 @@ mod fd_d {
 
         assert!(
             assembled.contains('\u{00E9}'),
-            "F-10(b): per-chunk from_utf8_lossy replaced the split multi-byte \
+            "per-chunk from_utf8_lossy replaced the split multi-byte \
              codepoint with U+FFFD (got {assembled:?}); the assembly must buffer \
              the incomplete tail and decode one logical UTF-8 sequence (ensemble \
              parity, stream.rs ensemble_chunk_utf8)"
@@ -971,7 +971,7 @@ mod fd_e {
         assert!(
             peer2.recv_bytes(zmq::DONTWAIT).is_err(),
             "bound PAIR must discard frames queued for the dead peer; the \
-             replacement received a stale frame (F-15 replay confirmed)"
+             replacement received a stale frame (replay confirmed)"
         );
     }
 

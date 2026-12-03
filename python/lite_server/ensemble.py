@@ -112,11 +112,11 @@ class InputDecl:
             )
         if self.type == "binary" and self.default is not None:
             raise ValueError(
-                "default is not allowed on type='binary' inputs (json only, R2)"
+                "default is not allowed on type='binary' inputs"
             )
         if self.required and self.default is not None:
             raise ValueError(
-                "required: true conflicts with a default (R2) — set "
+                "required: true conflicts with a default — set "
                 "required=False when a default is provided"
             )
         if self.type == "json" and any(
@@ -124,7 +124,7 @@ class InputDecl:
         ):
             raise ValueError(
                 "content_type/shape/datatype are not allowed on type='json' "
-                "inputs (binary only, R2)"
+                "inputs"
             )
         if self.shape is not None and (
             not isinstance(self.shape, list)
@@ -260,20 +260,20 @@ class Step:
                 if not _HEADER_NAME_RE.match(name):
                     raise ValueError(
                         f"forward_headers entry {raw!r} is not a valid HTTP header "
-                        "name (R23)"
+                        "name"
                     )
                 if name in _SERVER_MANAGED_STEP_HEADERS:
                     raise ValueError(
                         f"forward_headers entry {raw!r} is set by the server per step "
-                        "and cannot be forwarded (R23)"
+                        "and cannot be forwarded"
                     )
                 if name in _TRANSPORT_INVALID_FORWARD_HEADERS:
                     raise ValueError(
                         f"forward_headers entry {raw!r} describes the transport, not "
-                        "the payload — the downstream body is re-assembled (R23)"
+                        "the payload — the downstream body is re-assembled"
                     )
                 if name in seen:
-                    raise ValueError(f"duplicate forward_headers entry {raw!r} (R23)")
+                    raise ValueError(f"duplicate forward_headers entry {raw!r}")
                 seen.add(name)
             # Store the normalized names — the Rust loader lowercases at
             # load and keeps the normalized form, so emitting the raw spelling
@@ -287,12 +287,12 @@ class Step:
             if self.inputs:
                 raise ValueError(
                     "passthrough forbids 'inputs' — the payload is the request body "
-                    "verbatim (R24)"
+                    "verbatim"
                 )
             if self.params:
                 raise ValueError(
                     "passthrough forbids 'params' — the payload is the request body "
-                    "verbatim (R24)"
+                    "verbatim"
                 )
 
     def _config(self) -> dict[str, Any]:
@@ -390,11 +390,11 @@ class EnsembleDAG:
             raise ValueError("steps must be a list of Step")
         if self.dags is not None:
             if not self.dags:
-                raise ValueError("dags must declare at least one set (E8-1)")
+                raise ValueError("dags must declare at least one set")
             if self.steps:
                 raise ValueError(
                     "steps must be empty in the dags form — everything lives "
-                    "inside the sets (E8-1)"
+                    "inside the sets"
                 )
             if any(not isinstance(s, DagSet) for s in self.dags.values()):
                 raise ValueError("dags must be a dict of str -> DagSet")
@@ -404,14 +404,14 @@ class EnsembleDAG:
             if not isinstance(self.dag_selector, str):
                 raise ValueError("dag_selector must be a string ref")
             if self.dags is None:
-                raise ValueError("dag_selector requires the dags form (R20)")
+                raise ValueError("dag_selector requires the dags form")
             rest = self.dag_selector.removeprefix("$request.")
             if rest == self.dag_selector or any(
                 seg == "" for seg in rest.split(".")
             ):
                 raise ValueError(
                     "dag_selector must be a $request.<path> ref with non-empty "
-                    f"segments, got {self.dag_selector!r} (R21)"
+                    f"segments, got {self.dag_selector!r}"
                 )
             # `is not None`, not truthiness: the server deserializes
             # `inputs: {}` into Some(empty map), so an empty declaration
@@ -419,10 +419,10 @@ class EnsembleDAG:
             if any(s.inputs is not None for s in self.dags.values()):
                 raise ValueError(
                     "dag_selector requires anonymous-root sets — a set declares "
-                    "inputs (MIMO envelopes carry no $request root, R5) (R22)"
+                    "inputs (MIMO envelopes carry no $request root)"
                 )
         if self.output is not None and self.outputs is not None:
-            raise ValueError("output and outputs are mutually exclusive (E2/E7)")
+            raise ValueError("output and outputs are mutually exclusive")
         if self.outputs is not None and any(
             not isinstance(v, str) for v in self.outputs.values()
         ):
@@ -450,7 +450,7 @@ class EnsembleDAG:
             if forbidden:
                 raise ValueError(
                     f"ensemble.dags forbids top-level {'/'.join(forbidden)} "
-                    "(E8-1) — declare them inside each set instead"
+                    "— declare them inside each set instead"
                 )
             cfg: dict[str, Any] = {
                 "dags": {k: v._config() for k, v in self.dags.items()}

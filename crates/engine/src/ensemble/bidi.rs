@@ -80,7 +80,7 @@ impl BidiAggregator {
                 if !is_json {
                     return Err(AppError::InvalidRequestBody(
                         "bidi stream mixes JSON and binary frames; \
-                         aggregation requires a single kind (D17)"
+                         aggregation requires a single kind"
                             .to_string(),
                     ));
                 }
@@ -93,7 +93,7 @@ impl BidiAggregator {
                 if is_json {
                     return Err(AppError::InvalidRequestBody(
                         "bidi stream mixes JSON and binary frames; \
-                         aggregation requires a single kind (D17)"
+                         aggregation requires a single kind"
                             .to_string(),
                     ));
                 }

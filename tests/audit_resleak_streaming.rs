@@ -433,7 +433,7 @@ async fn test_k3_ws_no_server_ping_keepalive() {
     }
     assert!(
         saw_ping,
-        "K3: with stream_keepalive_interval_secs = 1.0 the WS server must emit a Ping \
+        "with stream_keepalive_interval_secs = 1.0 the WS server must emit a Ping \
          within 5s of an idle stream; none arrived"
     );
 }
@@ -466,7 +466,7 @@ async fn test_k3_ws_keepalive_disabled_sends_no_ping() {
         if let Ok(Some(Ok(Message::Ping(_)))) =
             tokio::time::timeout(Duration::from_secs(1), ws.next()).await
         {
-            panic!("K3: stream_keepalive_interval_secs = 0 must disable Ping keepalives")
+            panic!("stream_keepalive_interval_secs = 0 must disable Ping keepalives")
         }
     }
 }
@@ -517,7 +517,7 @@ async fn test_k4_sse_no_keepalive_comment() {
     }
     assert!(
         saw_keepalive,
-        "K4: with stream_keepalive_interval_secs = 1.0 the SSE feed must emit \
+        "with stream_keepalive_interval_secs = 1.0 the SSE feed must emit \
          `: keepalive` comment frames within 5s of an idle stream; none arrived"
     );
 }
@@ -590,7 +590,7 @@ async fn test_l1_ws_send_no_deadline_holds_connection() {
     drop(ws);
     assert!(
         reclaimed,
-        "L1: with a 2.0s armed deadline a stopped-reader flood must be reaped by \
+        "with a 2.0s armed deadline a stopped-reader flood must be reaped by \
          ~4.5s; liteserver_streaming_connections[flood,websocket] is still 1 — \
          ws_sink.send (stream.rs:1737) has no deadline and blocks the recv loop"
     );
@@ -652,7 +652,7 @@ async fn test_rn6_idle_zero_never_reclaims_stalled_stream() {
     }
     assert!(
         reclaimed,
-        "RN-6: with decoupled_idle_timeout_secs=0 a zero-traffic stream must be \
+        "with decoupled_idle_timeout_secs=0 a zero-traffic stream must be \
          reclaimed within 5s of the client disconnect; \
          liteserver_streaming_connections stays at 1 (stream.rs:510 recv_chunk \
          is a pure recv when idle_budget is None)"
@@ -699,7 +699,7 @@ async fn test_rn13_admission_slot_held_for_stream_lifetime() {
     assert_eq!(
         contender.status(),
         503,
-        "RN-13: with max_inflight=1 a second request must be rejected while \
+        "with max_inflight=1 a second request must be rejected while \
          the first stream holds the admission slot"
     );
     drop(contender);
@@ -720,7 +720,7 @@ async fn test_rn13_admission_slot_held_for_stream_lifetime() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "RN-13: the admission slot was not reclaimed within 15s of the \
+            "the admission slot was not reclaimed within 15s of the \
              client disconnect"
         );
         sleep(Duration::from_millis(500)).await;
@@ -762,14 +762,14 @@ async fn test_rn13_ws_admission_slot_held_for_stream_lifetime() {
         .expect("send first frame");
     match tokio_tungstenite::connect_async(&ws_url).await {
         Ok(_) => panic!(
-            "RN-13: with max_inflight=1 a second WS upgrade must be rejected \
+            "with max_inflight=1 a second WS upgrade must be rejected \
              while the first stream holds the admission slot"
         ),
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             assert_eq!(
                 resp.status(),
                 503,
-                "RN-13: the contending WS upgrade must be rejected with 503"
+                "the contending WS upgrade must be rejected with 503"
             );
         }
         Err(e) => panic!("unexpected WS connect error: {e}"),
@@ -787,7 +787,7 @@ async fn test_rn13_ws_admission_slot_held_for_stream_lifetime() {
             Err(_) => {
                 assert!(
                     tokio::time::Instant::now() < deadline,
-                    "RN-13: the admission slot was not reclaimed within 15s of \
+                    "the admission slot was not reclaimed within 15s of \
                      the WS disconnect"
                 );
                 sleep(Duration::from_millis(500)).await;
@@ -863,7 +863,7 @@ async fn test_rn13_h2_bidi_admission_slot_held_for_session_lifetime() {
     assert_eq!(
         contender.status(),
         503,
-        "RN-13: with max_inflight=1 a contender must be rejected while the \
+        "with max_inflight=1 a contender must be rejected while the \
          h2 bidi session holds the admission slot"
     );
     drop(contender);
@@ -889,7 +889,7 @@ async fn test_rn13_h2_bidi_admission_slot_held_for_session_lifetime() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "RN-13: the admission slot was not reclaimed within 15s of the \
+            "the admission slot was not reclaimed within 15s of the \
              bidi session teardown"
         );
         sleep(Duration::from_millis(500)).await;
@@ -953,12 +953,12 @@ async fn test_rn14_burst_truncated_by_64_slot_channel() {
     let saw_truncation = all.contains("\"error\"");
     assert_eq!(
         chunks, 500,
-        "RN-14: with stream_channel_size=1024 a paced burst of 500 chunks must all \
+        "with stream_channel_size=1024 a paced burst of 500 chunks must all \
          arrive; truncated at {chunks} chunks"
     );
     assert!(
         !saw_truncation,
-        "RN-14: with stream_channel_size=1024 no synthetic truncation Error frame may \
+        "with stream_channel_size=1024 no synthetic truncation Error frame may \
          be delivered; one was received"
     );
 }

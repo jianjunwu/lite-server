@@ -591,7 +591,7 @@ mod audit_tests {
         assert_eq!(
             status.code(),
             tonic::Code::Unavailable,
-            "§4.0.9: queue-full → Unavailable(落 5xx,ResourceExhausted 专给限流)"
+            "queue-full → Unavailable(落 5xx,ResourceExhausted 专给限流)"
         );
         assert!(
             status.metadata().get("retry-after").is_some(),

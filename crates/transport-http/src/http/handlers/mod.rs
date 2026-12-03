@@ -1161,7 +1161,7 @@ mod api_body_tests {
         assert_eq!(
             body["error"]["actual_size"],
             serde_json::json!(payload.len()),
-            "actual_size must be reported when Content-Length is known (plan §7.6 P1)"
+            "actual_size must be reported when Content-Length is known"
         );
     }
 
@@ -1187,7 +1187,7 @@ mod api_body_tests {
             let hv = axum::http::HeaderValue::from_str(v).unwrap();
             assert!(
                 !is_json_content_type(&hv),
-                "Rust (authoritative, D9) must dispatch {v:?} to raw"
+                "Rust (authoritative) must dispatch {v:?} to raw"
             );
         }
         // Strict-but-legal forms stay JSON (regression lock for the Python

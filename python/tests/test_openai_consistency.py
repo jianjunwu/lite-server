@@ -212,7 +212,7 @@ def test_client_deadline_reaches_the_openai_path(server):
 
 
 def test_unknown_model_keeps_the_openai_error_shape(server):
-    # The F-03 unknown-model gate hides model existence from unauthenticated
+    # The unknown-model gate hides model existence from unauthenticated
     # probes, so use a valid key to reach the real 404.
     status, _, body = _chat(server, "missing", "hi", {"x-api-key": "sk-test"})
     assert status == 404

@@ -1,9 +1,9 @@
 """Sticky routing + decoupled streaming model.
 
 Each response carries the worker's pid, so checks can prove that requests
-with the same ``x-sequence-id`` keep landing on the same worker (P8-1).
+with the same ``x-sequence-id`` keep landing on the same worker.
 
-``predict_decoupled`` (P9-1) pushes 3 chunks then closes the stream — the
+``predict_decoupled`` pushes 3 chunks then closes the stream — the
 channel lifetime is controlled by the model, not the worker.
 """
 

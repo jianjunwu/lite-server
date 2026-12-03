@@ -2943,7 +2943,7 @@ class TestAPI(LitAPI):
         );
         assert!(
             !crate::metrics::prometheus::custom_family_registered_for_test(key),
-            "B7: the mid-respawn unload must not leave re-registered metric state"
+            "the mid-respawn unload must not leave re-registered metric state"
         );
         assert!(
             wm.route_table
@@ -2951,7 +2951,7 @@ class TestAPI(LitAPI):
                 .await
                 .get(&model_version_key(tag, "1"))
                 .is_none(),
-            "B7: no route-table residue for the torn-down version"
+            "no route-table residue for the torn-down version"
         );
 
         // No worker of this model may survive (registered or not).
@@ -3186,11 +3186,7 @@ class TestAPI(LitAPI):
         let w0 = warmups();
         let (wm, registry, repo, marker) = rewarm_harness("g2_rewarm", 2).await;
         let wm = std::sync::Arc::new(wm);
-        assert_eq!(
-            warmups(),
-            w0 + 1.0,
-            "G6: the load-time warmup must be counted"
-        );
+        assert_eq!(warmups(), w0 + 1.0, "the load-time warmup must be counted");
         let lines = |p: &std::path::Path| {
             std::fs::read_to_string(p)
                 .unwrap_or_default()
@@ -3214,11 +3210,7 @@ class TestAPI(LitAPI):
         while (lines(&marker) < 4 || warmups() < w0 + 2.0) && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(
-            warmups(),
-            w0 + 2.0,
-            "G6: the respawn re-warm must be counted"
-        );
+        assert_eq!(warmups(), w0 + 2.0, "the respawn re-warm must be counted");
         assert_eq!(
             lines(&marker),
             4,

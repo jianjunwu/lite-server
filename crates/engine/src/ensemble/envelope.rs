@@ -50,7 +50,7 @@ pub fn parse_root_inputs(
                     .unwrap_or(false)
                 {
                     return Err(AppError::InvalidRequestBody(
-                        "'$inputs' is a reserved namespace (D14) — this ensemble has no \
+                        "'$inputs' is a reserved namespace — this ensemble has no \
                          inputs declaration; send a plain JSON body"
                             .to_string(),
                     ));
@@ -79,7 +79,7 @@ pub fn parse_root_inputs(
             return Err(AppError::InvalidRequestBody(
                 "this ensemble declares named inputs — requests must be a KServe \
                  envelope (JSON with inputs[], or JSON head + binary tail); raw \
-                 binary bodies have no envelope semantics (R18)"
+                 binary bodies have no envelope semantics"
                     .to_string(),
             ));
         }
@@ -90,7 +90,7 @@ pub fn parse_root_inputs(
         .ok_or_else(|| {
             AppError::InvalidRequestBody(
                 "declared-inputs ensemble requires a KServe envelope with an inputs[] \
-             array (R18/D31)"
+             array"
                     .to_string(),
             )
         })?;
@@ -120,19 +120,19 @@ pub fn parse_root_inputs(
                         let _ = tail.get(offset..end).ok_or_else(|| {
                             AppError::InvalidRequestBody(format!(
                                 "envelope input '{name}': binary_data_size {size} overruns \
-                                 the binary tail (R18)"
+                                 the binary tail"
                             ))
                         })?;
                         offset = end;
                     }
                     debug!(
                         input = %name,
-                        "envelope input ignored — not declared by the selected dag set (§5.5.8)"
+                        "envelope input ignored — not declared by the selected dag set"
                     );
                     continue;
                 }
                 return Err(AppError::InvalidRequestBody(format!(
-                    "envelope declares unknown input '{name}' (not in ensemble.inputs, R18)"
+                    "envelope declares unknown input '{name}' (not in ensemble.inputs)"
                 )));
             }
         };
@@ -159,7 +159,7 @@ pub fn parse_root_inputs(
                         .ok_or_else(|| {
                             AppError::InvalidRequestBody(format!(
                                 "envelope input '{name}' (type binary) needs \
-                                 parameters.binary_data_size or $binary_b64 data (R18)"
+                                 parameters.binary_data_size or $binary_b64 data"
                             ))
                         })? as usize;
                     let end = offset.checked_add(size).ok_or_else(|| {
@@ -168,7 +168,7 @@ pub fn parse_root_inputs(
                     let slice = tail.get(offset..end).ok_or_else(|| {
                         AppError::InvalidRequestBody(format!(
                             "envelope input '{name}': binary_data_size {size} overruns \
-                             the binary tail (R18)"
+                             the binary tail"
                         ))
                     })?;
                     offset = end;
@@ -187,14 +187,14 @@ pub fn parse_root_inputs(
         // overwrite would drop client data.
         if values.contains_key(name) {
             return Err(AppError::InvalidRequestBody(format!(
-                "envelope input '{name}' appears more than once (R18)"
+                "envelope input '{name}' appears more than once"
             )));
         }
         values.insert(name.to_string(), value);
     }
     if offset != tail.len() {
         return Err(AppError::InvalidRequestBody(format!(
-            "binary tail has {} byte(s) beyond the declared sizes (R18)",
+            "binary tail has {} byte(s) beyond the declared sizes",
             tail.len() - offset
         )));
     }
@@ -207,7 +207,7 @@ pub fn parse_root_inputs(
         match (d.required, &d.default) {
             (true, _) => {
                 return Err(AppError::InvalidRequestBody(format!(
-                    "envelope is missing required input '{name}' (R18)"
+                    "envelope is missing required input '{name}'"
                 )));
             }
             (false, Some(def)) => {
@@ -258,7 +258,7 @@ pub fn split_envelope(blob: &[u8]) -> Result<(serde_json::Value, Option<Bytes>),
     let malformed = || {
         AppError::InvalidRequestBody(
             "malformed LSBE-1 envelope container (expected 'LSB1' magic + u64 LE head \
-             length + JSON head + binary tail, D32)"
+             length + JSON head + binary tail)"
                 .to_string(),
         )
     };
@@ -275,11 +275,11 @@ pub fn split_envelope(blob: &[u8]) -> Result<(serde_json::Value, Option<Bytes>),
     let head_end = 12usize.checked_add(head_len).ok_or_else(malformed)?;
     if head_end > blob.len() {
         return Err(AppError::InvalidRequestBody(
-            "LSBE-1 envelope head length overruns the frame (D32)".to_string(),
+            "LSBE-1 envelope head length overruns the frame".to_string(),
         ));
     }
     let head: serde_json::Value = serde_json::from_slice(&blob[12..head_end]).map_err(|_| {
-        AppError::InvalidRequestBody("LSBE-1 envelope head is not valid JSON (D32)".to_string())
+        AppError::InvalidRequestBody("LSBE-1 envelope head is not valid JSON".to_string())
     })?;
     let tail = if head_end == blob.len() {
         None

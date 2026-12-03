@@ -465,7 +465,7 @@ mod tests {
         assert_eq!(
             acceptor.open_connections.load(Ordering::Acquire),
             1,
-            "refused handshake must not leak the D7 counter"
+            "refused handshake must not leak the counter"
         );
 
         drop(first);
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(
             acceptor.open_connections.load(Ordering::Acquire),
             0,
-            "failed handshake must not leak the D7 counter"
+            "failed handshake must not leak the counter"
         );
     }
 
@@ -532,7 +532,7 @@ mod tests {
         assert_eq!(
             acceptor.open_connections.load(Ordering::Acquire),
             0,
-            "timed-out handshake must not leak the D7 counter"
+            "timed-out handshake must not leak the counter"
         );
     }
 }

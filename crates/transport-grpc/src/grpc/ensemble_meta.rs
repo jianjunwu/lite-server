@@ -15,9 +15,7 @@ pub fn dag_selector_from_grpc(
         Some(v) => v
             .to_str()
             .map_err(|_| {
-                AppError::InvalidRequestBody(
-                    "x-lite-dag metadata is not valid ASCII (D22)".to_string(),
-                )
+                AppError::InvalidRequestBody("x-lite-dag metadata is not valid ASCII".to_string())
             })
             .and_then(crate::ensemble::validate_dag_selector)
             .map(Some),

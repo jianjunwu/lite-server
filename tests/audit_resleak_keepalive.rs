@@ -306,10 +306,10 @@ mod keepalive_server {
 
         let n = match outcome {
             Ok(Ok(n)) => n,
-            Ok(Err(e)) => panic!("K1: post-idle read failed: {e}"),
+            Ok(Err(e)) => panic!("post-idle read failed: {e}"),
             Err(_) => {
                 panic!(
-                    "K1 (resource-leak-plan.md): after {K1_IDLE:?} idle the read did not \
+                    "after {K1_IDLE:?} idle the read did not \
                      reach EOF within {K1_READ_TIMEOUT:?} — keepalive_timeout = 1.0 s must \
                      arm a hyper idle timer, but no serve path configures one (the \
                      keepalive middleware consumes only the <=0.0 branch; serve_unix has no \
@@ -319,7 +319,7 @@ mod keepalive_server {
         };
         assert_eq!(
             n, 0,
-            "K1 (resource-leak-plan.md): after {K1_IDLE:?} idle (keepalive_timeout = 1.0 s) \
+            "after {K1_IDLE:?} idle (keepalive_timeout = 1.0 s) \
              the server must close the connection — the post-idle read must return EOF (0 \
              bytes), got {n} bytes; no hyper idle timer arms on the UDS path"
         );
@@ -371,10 +371,10 @@ mod keepalive_server {
 
         let n = match outcome {
             Ok(Ok(n)) => n,
-            Ok(Err(e)) => panic!("K1/TCP: post-idle read failed: {e}"),
+            Ok(Err(e)) => panic!("post-idle read failed: {e}"),
             Err(_) => {
                 panic!(
-                    "K1/TCP (resource-leak-plan.md): after {K1_IDLE:?} idle the read did not \
+                    "after {K1_IDLE:?} idle the read did not \
                      reach EOF within {K1_READ_TIMEOUT:?} — serve_tcp must arm the hyper idle \
                      timer (TokioTimer + header_read_timeout)"
                 );
@@ -382,7 +382,7 @@ mod keepalive_server {
         };
         assert_eq!(
             n, 0,
-            "K1/TCP (resource-leak-plan.md): after {K1_IDLE:?} idle (keepalive_timeout = 1.0 s) \
+            "after {K1_IDLE:?} idle (keepalive_timeout = 1.0 s) \
              the server must close the connection — the post-idle read must return EOF (0 \
              bytes), got {n} bytes; no hyper idle timer arms on the TCP path"
         );
@@ -396,8 +396,8 @@ mod keepalive_server {
         assert_eq!(
             gauge(),
             gauge_baseline,
-            "L4: liteserver_http_connections{{transport=\"tcp\"}} must return to baseline \
-             after the K1 reaper closes the idle connection"
+            "liteserver_http_connections{{transport=\"tcp\"}} must return to baseline \
+             after the keepalive reaper closes the idle connection"
         );
     }
 
@@ -457,11 +457,11 @@ mod keepalive_server {
             // No bytes within the budget, or EOF without a single frame: the
             // server never spoke HTTP/2 — the required behavior.
             Err(_) => {}
-            Ok(Err(e)) => panic!("K2: read from the test connection failed: {e}"),
+            Ok(Err(e)) => panic!("read from the test connection failed: {e}"),
             Ok(Ok(got)) => {
                 assert!(
                     !(got.len() >= 4 && got[3] == 0x04),
-                    "K2 (resource-leak-plan.md): with keepalive_timeout = 0 the server must \
+                    "with keepalive_timeout = 0 the server must \
                      not accept h2c prior-knowledge (its keep-alive handling is h1-only via \
                      the `Connection: close` middleware and no serve path sets http1_only()); \
                      the hyper auto builder answered with an HTTP/2 SETTINGS frame — frame \
@@ -518,13 +518,13 @@ mod keepalive_server {
             Ok(Ok(n)) => n,
             Ok(Err(_)) => 0, // reset counts as closed
             Err(_) => panic!(
-                "D7: with max_connections=1 and one connection held, the second connection \
+                "with max_connections=1 and one connection held, the second connection \
                  must be closed at accept — the read timed out (connection left open)"
             ),
         };
         assert_eq!(
             n, 0,
-            "D7: over-cap connection must be closed at accept, got {n} bytes"
+            "over-cap connection must be closed at accept, got {n} bytes"
         );
 
         // Connection 1 is unaffected.
@@ -574,10 +574,10 @@ mod keepalive_server {
 
         match outcome {
             Ok(Ok(_n)) => {} // got an error response or EOF — reclaimed
-            Ok(Err(e)) => panic!("L2: probe read failed: {e}"),
+            Ok(Err(e)) => panic!("probe read failed: {e}"),
             Err(_) => {
                 panic!(
-                    "L2 (resource-leak-plan.md): a stalled request body must be reclaimed by \
+                    "a stalled request body must be reclaimed by \
                      request_body_timeout_secs = 1.0, but 3.5s passed with no response and no \
                      close — nothing bounds the body read (no RequestBodyTimeoutLayer anywhere)"
                 );
@@ -599,14 +599,14 @@ mod l3_probe {
         let model = ModelConfig::default();
         assert_eq!(
             model.request_timeout, 0.0,
-            "L3: the default model request_timeout must be 0.0 (unset = unbounded)"
+            "the default model request_timeout must be 0.0 (unset = unbounded)"
         );
 
         let warmup = WarmupPolicy::default();
         assert_eq!(
             warmup.effective_timeout(0.0),
             None,
-            "L3: effective_timeout(0.0) must be None — a zero request_timeout means an \
+            "effective_timeout(0.0) must be None — a zero request_timeout means an \
              unbounded wait"
         );
     }

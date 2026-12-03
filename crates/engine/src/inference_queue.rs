@@ -3600,14 +3600,14 @@ mod tests {
         };
         assert_eq!(
             code, "Ok",
-            "B1 REGRESSION: expected Ok (retry would forward to healthy worker 1), \
+            "regression: expected Ok (retry would forward to healthy worker 1), \
              got {code}. Retry mechanism is still dead code — do_send_batch \
              drains the batch before send_batch_with_retry can retry."
         );
         // Confirm worker 1 was never contacted — retry never fired.
         assert!(
             w1_contacted.load(Ordering::SeqCst),
-            "B1 REGRESSION: healthy worker 1 was never contacted — \
+            "regression: healthy worker 1 was never contacted — \
              send_batch_with_retry never retried after worker 0 failed"
         );
     }
@@ -3642,7 +3642,7 @@ mod tests {
         let actual_effective = std::cmp::min(request_timeout, zmq_timeout);
         assert_eq!(
             actual_effective, expected,
-            "B2 REGRESSION: effective timeout ({:?}) != configured request_timeout ({:?}). \
+            "regression: effective timeout ({:?}) != configured request_timeout ({:?}). \
              The ZMQ_RESPONSE_TIMEOUT backstop ({:?}) silently caps request_timeout — \
              it must stay above the maximum realistic request_timeout.",
             actual_effective, expected, zmq_timeout
@@ -4148,7 +4148,7 @@ mod tests {
         let depth = QUEUE_DEPTH.with_label_values(&["m4_m", "1"]).get();
         assert_eq!(
             depth, 0.0,
-            "M4: liteserver_queue_depth must return to 0 after a timeout reject \
+            "liteserver_queue_depth must return to 0 after a timeout reject \
              (dequeue inc paired with a dec); it reads {depth}"
         );
 

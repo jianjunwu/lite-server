@@ -730,7 +730,7 @@ pub(super) mod audit_tests {
     }
 
     /// Capture fields of events targeted at lite_server::audit (scoped dispatch
-    /// + rebuild_interest_cache, preventing the callsite interest cache from
+    /// and rebuild_interest_cache, preventing the callsite interest cache from
     /// short-circuiting to NEVER).
     struct AuditLayer(Arc<Mutex<Rec>>);
 

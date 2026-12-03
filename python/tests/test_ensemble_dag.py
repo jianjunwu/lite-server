@@ -443,7 +443,7 @@ def test_dag_selector_serializes_in_dags_form():
 
 
 def test_dag_selector_requires_dags_form():
-    with pytest.raises(ValueError, match="R20"):
+    with pytest.raises(ValueError, match="requires the dags form"):
         EnsembleDAG(
             steps=[Step(name="a", model="m", inputs={})],
             dag_selector="$request.modelName",
@@ -452,7 +452,7 @@ def test_dag_selector_requires_dags_form():
 
 def test_dag_selector_ref_shape():
     for bad in ("$inputs.x", "$request", "$request.", "$request..a", "request.x"):
-        with pytest.raises(ValueError, match="R21"):
+        with pytest.raises(ValueError, match="ref with non-empty segments"):
             EnsembleDAG(
                 dags={
                     "default": DagSet(
@@ -472,7 +472,7 @@ def test_dag_selector_ref_shape():
 
 
 def test_dag_selector_forbids_declared_inputs_sets():
-    with pytest.raises(ValueError, match="R22"):
+    with pytest.raises(ValueError, match="requires anonymous-root sets"):
         EnsembleDAG(
             dags={
                 "named": DagSet(
@@ -496,7 +496,7 @@ def test_dag_selector_forbids_empty_inputs_decl():
     # fails. The Python mirror must reject the same combination —
     # `any(s.inputs ...)` treats an empty dict as falsy and lets it
     # through, deferring the failure to server load time.
-    with pytest.raises(ValueError, match="R22"):
+    with pytest.raises(ValueError, match="requires anonymous-root sets"):
         EnsembleDAG(
             dags={
                 "named": DagSet(
@@ -513,16 +513,16 @@ def test_dag_selector_forbids_empty_inputs_decl():
 
 def test_r23_rejects_server_managed_and_transport_headers():
     for name in ("content-type", "Content-Type", "traceparent", "content-length", "host"):
-        with pytest.raises(ValueError, match="R23"):
+        with pytest.raises(ValueError, match="forward_headers entry"):
             Step(name="a", model="m", inputs={"q": "$request"}, forward_headers=[name])
 
 
 def test_r23_rejects_invalid_and_duplicate_names():
-    with pytest.raises(ValueError, match="R23"):
+    with pytest.raises(ValueError, match="not a valid HTTP header name"):
         Step(name="a", model="m", inputs={}, forward_headers=["not a header"])
     # Duplicates are detected after case folding — HTTP names are
     # case-insensitive, so these are the same header.
-    with pytest.raises(ValueError, match="R23"):
+    with pytest.raises(ValueError, match="duplicate forward_headers entry"):
         Step(name="a", model="m", inputs={}, forward_headers=["X-A", "x-a"])
 
 
@@ -541,9 +541,9 @@ def test_d43_passthrough_omits_inputs_key():
 
 
 def test_r24_passthrough_forbids_inputs_and_params():
-    with pytest.raises(ValueError, match="R24"):
+    with pytest.raises(ValueError, match="passthrough forbids"):
         Step(name="a", model="m", inputs={"q": "$request"}, passthrough=True)
-    with pytest.raises(ValueError, match="R24"):
+    with pytest.raises(ValueError, match="passthrough forbids"):
         Step(name="a", model="m", params={"k": 1}, passthrough=True)
 
 

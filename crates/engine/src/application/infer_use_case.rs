@@ -7,7 +7,7 @@
 //! assemble the worker metadata, submit to the inference queue, and wait for
 //! the worker's response under the attempt's deadline and cancellation token.
 //!
-//! It is a strangler seam (H8a): the handler no longer reaches the registry,
+//! It is a strangler seam: the handler no longer reaches the registry,
 //! the queue, or worker meta construction directly, so a later slice can
 //! substitute a fake queue in application-level tests.
 
@@ -264,7 +264,7 @@ impl InferUseCase {
             }
         }
 
-        // P-DEADLINE: bound the wait by the attempt deadline; no deadline
+        // Bound the wait by the attempt deadline; no deadline
         // means unbounded. The T3 token races the wait so a cancelled attempt
         // stops promptly.
         let remaining = crate::deadline::remaining(t3.deadline_unix_ns());

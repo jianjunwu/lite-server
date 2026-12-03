@@ -111,8 +111,8 @@ CONFIG_YAML_EXAMPLE = textwrap.dedent("""\
     # max_requests: 0              # Auto-restart worker after N requests (0 = disabled)
     # max_requests_jitter: 0       # Random jitter for max_requests (prevents thundering herd)
     # health_check_interval: 15.0  # Active health check interval in seconds (0 = disabled)
-    # queue_timeout_secs: 0.0      # P-FLOW B1: max queue-wait secs before queue_timeout_action (0 = off)
-    # queue_timeout_action: delay  # P-FLOW B1: delay | reject (reject = 503 once queue wait elapses)
+    # queue_timeout_secs: 0.0      # max queue-wait secs before queue_timeout_action (0 = off)
+    # queue_timeout_action: delay  # delay | reject (reject = 503 once queue wait elapses)
 
     # ===== Worker Resilience =====
     # max_retries: 3                # Retry a failed batch on another worker up to N times (0 = disable)
@@ -168,9 +168,9 @@ CONFIG_YAML_EXAMPLE = textwrap.dedent("""\
     #     allow_credentials: false   # true forbids ACAO:"*"
     #     max_age_secs: 7200         # Chrome caps at 7200
     #   request_log: {}
-    #   warmup:                      # P-WARM: warm the engine before READY
+    #   warmup:                      # warm the engine before READY
     #     enabled: false             # off = ready immediately (legacy behavior)
-    #     samples:                   # dummy inputs, consumed in order (M7 multi-sample)
+    #     samples:                   # dummy inputs, consumed in order
     #       - input_ref: "warmup_input.json"  # raw /predict body under the model dir
     #         iterations: 1          # dummy inferences for this sample
     #     timeout_secs: 0.0          # 0 = use request_timeout
@@ -229,7 +229,7 @@ SERVER_YAML = textwrap.dedent("""\
       http_port: 8000
       grpc_port: 8001
       metrics_port: 8002
-      # timeout: 30.0               # Per-request timeout in seconds (P-DEADLINE fallback)
+      # timeout: 30.0               # Per-request timeout in seconds (fallback)
       # threads: null               # Tokio worker threads (null = auto = CPU cores)
       # cache_registry: false       # Snapshot registry (strategy + active pins) on shutdown; restore on startup
       # graceful_timeout: 30.0      # Max seconds for graceful shutdown
@@ -245,52 +245,52 @@ SERVER_YAML = textwrap.dedent("""\
       # http2_keepalive_interval_secs: null  # HTTP h2 PING interval; null = off
       # http2_keepalive_timeout_secs: null   # h2 PING ack timeout (needs the interval)
       # max_connections: 0            # Hard cap on open HTTP connections; 0 = unlimited
-      # compression: false          # gzip HTTP responses (P1-4; SSE excluded)
-      # socket_mode: 0o666          # chmod for a unix: UDS host (P4-1); 0o600 on
+      # compression: false          # gzip HTTP responses (SSE excluded)
+      # socket_mode: 0o666          # chmod for a unix: UDS host; 0o600 on
       #                              # multi-tenant hosts (HTTP UDS also serves admin)
-      # trusted_proxies: []         # CIDRs whose XFF/X-Real-IP are honored (P-XFF);
+      # trusted_proxies: []         # CIDRs whose XFF/X-Real-IP are honored;
       #                              # empty = use direct peer (fail-safe). Fronting
       #                              # gateway must be listed for client-IP rate limiting.
-      # max_inflight: 0             # Global concurrent inference cap (P-FLOW); 0 = unlimited
-      # max_request_body_bytes: null # Per-request body cap (P-FLOW); null = platform default
-      # sequence_ttl_secs: 3600     # sequence_id affinity TTL (P8-1)
-      # max_sequences: 65536        # Max tracked sequence_id entries (P8-1)
-      # balance_abs_threshold: 2   # P8-1: in-flight gap to fall back from sticky affinity (0 = off)
-      # balance_rel_threshold: 1.5 # P8-1: relative load multiplier (1.5 = +50%; 0.0 = off)
-      # decoupled_idle_timeout_secs: 300 # Decoupled stream idle reclaim (P9-1)
-      # cors:                       # Global CORS policy (P-CORS); null = pass-through
+      # max_inflight: 0             # Global concurrent inference cap; 0 = unlimited
+      # max_request_body_bytes: null # Per-request body cap; null = platform default
+      # sequence_ttl_secs: 3600     # sequence_id affinity TTL
+      # max_sequences: 65536        # Max tracked sequence_id entries
+      # balance_abs_threshold: 2   # in-flight gap to fall back from sticky affinity (0 = off)
+      # balance_rel_threshold: 1.5 # relative load multiplier (1.5 = +50%; 0.0 = off)
+      # decoupled_idle_timeout_secs: 300 # Decoupled stream idle reclaim
+      # cors:                       # Global CORS policy; null = pass-through
       #   allow_origins: ["https://app.example.com"]
       #   allow_methods: [GET, POST, PUT, DELETE]
       #   allow_headers: [content-type, authorization, x-request-id, traceparent, baggage]
       #   expose_headers: [x-request-id, x-processing-time-ms, retry-after]
       #   allow_credentials: true
       #   max_age_secs: 7200
-      # tls_cert_path: null         # TLS cert (P5-1); set with tls_key_path to enable
-      # tls_key_path: null          # TLS key (P5-1)
-      # mtls_ca_path: null          # Client CA → require client certs (mTLS, P5-1)
-      # tls_min_version: "1.2"      # "1.2" or "1.3" (P5-1)
+      # tls_cert_path: null         # TLS cert; set with tls_key_path to enable
+      # tls_key_path: null          # TLS key
+      # mtls_ca_path: null          # Client CA → require client certs (mTLS)
+      # tls_min_version: "1.2"      # "1.2" or "1.3"
 
     grpc:
       enabled: {grpc}
 
-      # host: null                  # gRPC bind (null = follow server.host); unix:/path = UDS (P4-1)
-      # admin_bind: null            # Separate admin+health bind (P7-2); unix:/path forced 0o600
-      # socket_mode: 0o666          # chmod for a unix: gRPC UDS (P4-1)
-      # response_compression: false # gzip gRPC responses (P1-3)
-      # http2_keepalive_interval_secs: null # HTTP/2 keepalive (P1-2); null = off
-      # http2_keepalive_timeout_secs: null  # Needs interval to take effect (P1-2)
-      # http2_adaptive_window: false        # Adaptive conn window (P1-2)
-      # http2_max_frame_size: null          # Max HTTP/2 frame bytes (P1-2)
-      # tls_cert_path: null         # gRPC TLS (P5-1); set with tls_key_path
+      # host: null                  # gRPC bind (null = follow server.host); unix:/path = UDS
+      # admin_bind: null            # Separate admin+health bind; unix:/path forced 0o600
+      # socket_mode: 0o666          # chmod for a unix: gRPC UDS
+      # response_compression: false # gzip gRPC responses
+      # http2_keepalive_interval_secs: null # HTTP/2 keepalive; null = off
+      # http2_keepalive_timeout_secs: null  # Needs interval to take effect
+      # http2_adaptive_window: false        # Adaptive conn window
+      # http2_max_frame_size: null          # Max HTTP/2 frame bytes
+      # tls_cert_path: null         # gRPC TLS; set with tls_key_path
       # tls_key_path: null
       # mtls_ca_path: null
       # tls_min_version: "1.2"
 
     metrics:
       enabled: {metrics}
-      # metric_namespace: liteserver # Prometheus name prefix (P2-1); "vllm" for GIE compat
+      # metric_namespace: liteserver # Prometheus name prefix; "vllm" for GIE compat
 
-    # Endpoint access control (P7-1). Unconfigured: admin = loopback fail-closed,
+    # Endpoint access control. Unconfigured: admin = loopback fail-closed,
     # inference/health = public. Remote admin needs a key here or grpc.admin_bind.
     # access_control:
     #   admin:
@@ -308,7 +308,7 @@ SERVER_YAML = textwrap.dedent("""\
     #   health:
     #     mode: public
 
-    # OpenTelemetry export (P-TRACE). Default off = zero overhead.
+    # OpenTelemetry export. Default off = zero overhead.
     # telemetry:
     #   enabled: false              # opt-in
     #   otlp_endpoint: "http://localhost:4317"
@@ -316,7 +316,7 @@ SERVER_YAML = textwrap.dedent("""\
     #   sample_ratio: 1.0
     #   health_admin_sample_ratio: 0.0  # down-sample high-frequency probes
     #   service_name: "lite-server"
-    #   otlp_headers:               # OTLP auth headers map (P-TRACE); empty = none
+    #   otlp_headers:               # OTLP auth headers map; empty = none
     #     Authorization: "Bearer <token>"
     #   export_interval_millis: 5000 # Batch export interval (ms)
     #   max_queue_size: 2048        # Batch processor queue length
@@ -394,7 +394,7 @@ SERVER_YAML = textwrap.dedent("""\
       sse: true
       websocket_streaming: true
       streaming_metrics: true
-      # canary_override: false    # P5-2: allow x-lite-version pin to bypass canary weights
+      # canary_override: false    # allow x-lite-version pin to bypass canary weights
 """)
 
 CALLBACKS_PY = textwrap.dedent('''\

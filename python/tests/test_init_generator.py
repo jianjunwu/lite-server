@@ -476,7 +476,7 @@ class TestCallbacksCompanion:
         root = gen.generate()
         cb = (root / "model_repo" / "my_model" / "1" / "callbacks.py").read_text()
         assert "elapsed_ms" in cb
-        assert "time.time_ns" not in cb, "hand-rolled timing should be gone (B1)"
+        assert "time.time_ns" not in cb, "hand-rolled timing should be gone"
 
     def test_callbacks_py_shows_stream_close_hook(self, tmp_path):
         gen = ProjectGenerator("p", tmp_path)

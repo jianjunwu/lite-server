@@ -1,4 +1,4 @@
-"""E9-A: the pipeline DAG declared in Python (declaration only).
+"""The pipeline DAG declared in Python (declaration only).
 
 This declaration serializes to the equivalent config.yaml next to this
 file; the server executes config.yaml — this file is an authoring surface

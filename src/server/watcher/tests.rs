@@ -659,7 +659,7 @@ async fn manual_mode_watcher_skips_events_when_registry_empty() {
     let result = tokio::time::timeout(tokio::time::Duration::from_secs(2), rx.recv()).await;
     assert!(
         result.is_err(),
-        "manual mode with empty registry: watcher must skip events (P2)"
+        "manual mode with empty registry: watcher must skip events"
     );
 
     handle.abort();

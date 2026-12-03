@@ -1417,7 +1417,7 @@ mod request_metrics_tests {
         assert_eq!(
             resp.into_inner().status_code,
             503,
-            "the worker's status_code rides the response (D44/D46)"
+            "the worker's status_code rides the response"
         );
         assert_eq!(
             c5.get(),
@@ -1578,7 +1578,7 @@ mod request_metrics_tests {
         assert_eq!(
             err.code(),
             tonic::Code::NotFound,
-            "pin 版本不存在 → NotFound（蓝图 §4.4）"
+            "pin 版本不存在 → NotFound"
         );
     }
 
@@ -1962,7 +1962,7 @@ mod request_metrics_tests {
         assert_eq!(
             err.code(),
             tonic::Code::Unavailable,
-            "§4.0.9: queue-full must be Unavailable (ResourceExhausted 专给限流)"
+            "queue-full must be Unavailable (ResourceExhausted 专给限流)"
         );
         assert_eq!(
             counter.get(),
@@ -1974,7 +1974,7 @@ mod request_metrics_tests {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok()),
             Some("1"),
-            "§4.0.9: queue-full/load-shedding must carry retry-after metadata"
+            "queue-full/load-shedding must carry retry-after metadata"
         );
     }
 
@@ -3317,7 +3317,7 @@ mod request_metrics_tests {
         for (name, fields) in &inference {
             assert!(
                 fields.iter().any(|(k, v)| k == "body_kind" && v == "raw"),
-                "{name} span must carry body_kind=raw (FD-2); got {fields:?}"
+                "{name} span must carry body_kind=raw; got {fields:?}"
             );
         }
         // unary/stream/decoupled: 2 bytes each; batch: Σ items = 3 bytes.
@@ -3333,7 +3333,7 @@ mod request_metrics_tests {
         assert_eq!(
             body_bytes,
             vec!["2", "2", "2", "3"],
-            "body_bytes per RPC (FD-2): {inference:?}"
+            "body_bytes per RPC: {inference:?}"
         );
     }
 
@@ -3369,11 +3369,11 @@ mod request_metrics_tests {
         let fields = &inference.1;
         assert!(
             fields.iter().any(|(k, v)| k == "body_kind" && v == "raw"),
-            "bidi span must carry body_kind=raw (FD-2); got {fields:?}"
+            "bidi span must carry body_kind=raw; got {fields:?}"
         );
         assert!(
             fields.iter().any(|(k, v)| k == "body_bytes" && v == "2"),
-            "bidi span must carry body_bytes=2 (FD-2); got {fields:?}"
+            "bidi span must carry body_bytes=2; got {fields:?}"
         );
     }
 
@@ -3707,7 +3707,7 @@ mod request_metrics_tests {
             "grpc_stream",
             "idle",
         ]);
-        assert_eq!(errs.get(), 0.0, "D9: errors gated off in this test service");
+        assert_eq!(errs.get(), 0.0, "errors gated off in this test service");
     }
 
     /// gRPC stream client disconnect (tx.send Err → downstream stops draining)
@@ -3749,12 +3749,12 @@ mod request_metrics_tests {
         assert_eq!(
             canc.get(),
             canc_before + 1.0,
-            "S2: client disconnect must count cancelled (gRPC stream)"
+            "client disconnect must count cancelled (gRPC stream)"
         );
         assert_eq!(
             req.get(),
             req_before + 1.0,
-            "D1: disconnect keeps 2xx family + separate cancel counter"
+            "disconnect keeps 2xx family + separate cancel counter"
         );
     }
 

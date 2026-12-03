@@ -236,15 +236,15 @@ def main(argv=None):
     profile_parser.add_argument("--objective",
                                 choices=["throughput", "goodput", "sessions_per_sec"],
                                 default="throughput",
-                                help="Ranking objective (batch 2; default: throughput)")
+                                help="Ranking objective (default: throughput)")
     profile_parser.add_argument("--top-n", type=int, default=3,
-                                help="Top-N recommendations (batch 2; default: 3)")
+                                help="Top-N recommendations (default: 3)")
     profile_parser.add_argument("--max-p99", type=float, default=None,
-                                help="Constraint: p99 latency budget in ms (batch 2)")
+                                help="Constraint: p99 latency budget in ms")
     profile_parser.add_argument("--min-throughput", type=float, default=None,
-                                help="Constraint: minimum req/s (batch 2)")
+                                help="Constraint: minimum req/s")
     profile_parser.add_argument("--max-error-rate", type=float, default=None,
-                                help="Constraint: max failed/total (batch 2)")
+                                help="Constraint: max failed/total")
     profile_parser.add_argument("--max-ttft-ms", type=float, default=None,
                                 help="Constraint: TTFT p99 budget in ms (streaming)")
     profile_parser.add_argument("--max-rtf", type=float, default=None,
@@ -268,8 +268,7 @@ def main(argv=None):
                                      "checkpoint with new constraints, or continue an "
                                      "interrupted run (campaign hash must match)")
     profile_parser.add_argument("--search-mode", choices=["grid", "quick"], default="grid",
-                                help="Search strategy (default: grid; quick = hill climb, "
-                                     "batch 3)")
+                                help="Search strategy (default: grid; quick = hill climb)")
     profile_parser.add_argument("--reload-timeout", type=float, default=120.0,
                                 help="Seconds to wait for a version to become Ready "
                                      "after ReloadModel")
@@ -280,8 +279,8 @@ def main(argv=None):
                                 help="Print preflight conclusions + effective grid + "
                                      "estimated wall clock; zero side effects")
     profile_parser.add_argument("--apply-recommendation", action="store_true",
-                                help="Leave the top-1 config applied (batch 2; default: "
-                                     "restore the original config.yaml after the run)")
+                                help="Leave the top-1 config applied (default: restore "
+                                     "the original config.yaml after the run)")
     profile_parser.add_argument("--force", action="store_true",
                                 help="Override the exclusivity guard (foreign traffic "
                                      "pollutes results — use with care)")

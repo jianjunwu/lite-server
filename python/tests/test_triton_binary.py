@@ -89,7 +89,7 @@ class TestRunSingleTritonBinary:
         assert set(bd.keys()) == {"a", "b"}
         assert bd["a"] == b"\x00\x01\x02\x03", "切分顺序 = 声明顺序"
         assert bd["b"] == b"\x04\x00\x00\x00hi"
-        assert isinstance(bd["a"], memoryview), "零拷贝视图(D4:避免第二份拷贝)"
+        assert isinstance(bd["a"], memoryview), "零拷贝视图(避免第二份拷贝)"
 
     @pytest.mark.asyncio
     async def test_run_single_triton_binary_mixed_inputs(self):

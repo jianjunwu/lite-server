@@ -117,7 +117,7 @@ pub(crate) fn resolve_ref(
                     if rest.contains('.') {
                         return Err(AppError::Config(format!(
                             "multi-segment path '{}' is not supported on legacy \
-                             steps — declare step.outputs for path projections (R7)",
+                             steps — declare step.outputs for path projections",
                             ref_str
                         )));
                     }
@@ -167,7 +167,7 @@ pub(crate) fn resolve_ref(
                 } else {
                     Err(AppError::InvalidRequestBody(format!(
                         "cannot reference binary step output '{}' as a whole; \
-                         binary values flow only along declared binary inputs/outputs (D8) \
+                         binary values flow only along declared binary inputs/outputs \
                          — root input → first layer or final layer → client",
                         ref_str
                     )))

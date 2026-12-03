@@ -106,7 +106,7 @@ fn warmup_batch4_knobs_parse_with_defaults() {
             .unwrap();
     assert_eq!(p.total_timeout_secs, 0.0, "no total budget by default");
     assert_eq!(p.concurrency, 1, "serial by default");
-    assert_eq!(p.retries, 0, "fail-fast by default (D33)");
+    assert_eq!(p.retries, 0, "fail-fast by default");
 
     let p: WarmupPolicy = serde_yaml::from_str(
             "enabled: true\ntotal_timeout_secs: 30.0\nconcurrency: 4\nretries: 2\nsamples:\n  - input_ref: warmup/input.json\n",

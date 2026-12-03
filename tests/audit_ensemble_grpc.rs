@@ -700,7 +700,7 @@ async fn test_audit_d30_batch_ensemble_element_error_mapped() {
     assert_eq!(err_status.code, "Error", "invalid JSON element must error");
     assert!(
         err_status.message.starts_with("400"),
-        "element error must carry the mapped 400 (§4.4): {}",
+        "element error must carry the mapped 400: {}",
         err_status.message
     );
     assert_eq!(items[2].status.as_ref().unwrap().code, "Ok");
@@ -943,8 +943,8 @@ async fn test_grpc_http_json_passthrough_root_parity() {
     let resp = match result {
         Ok(r) => r.into_inner(),
         Err(e) => panic!(
-            "FIX 5 parity defect: gRPC treated the JSON root as opaque binary, so the \
-             declared-inputs child rejected it (R18) while the identical HTTP request \
+            "parity defect: gRPC treated the JSON root as opaque binary, so the \
+             declared-inputs child rejected it while the identical HTTP request \
              succeeds; got {:?}: {}",
             e.code(),
             e.message()

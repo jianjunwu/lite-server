@@ -198,7 +198,7 @@ class TestProfileSmoke:
 
         assert len(served) == 3  # baseline(2) + grid point mbs=2 + mbs=4
         assert served == [2, 2, 4], (
-            f"served max_batch_size must follow the swept config (§0.1): {served}"
+            f"served max_batch_size must follow the swept config: {served}"
         )
         assert all(t.status == "ok" for t in result.trials)
         # config.yaml byte-exact restore + no stale backup
@@ -424,6 +424,6 @@ class TestQuickSearchSmoke:
         assert rc == 130
         assert config_path.read_bytes() == before, (
             "interrupted quick search must best-effort restore the original "
-            "config.yaml (plan §2.6.1) — the repo must not be left on a "
+            "config.yaml — the repo must not be left on a "
             "swept point"
         )

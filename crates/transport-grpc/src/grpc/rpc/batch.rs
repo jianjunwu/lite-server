@@ -459,7 +459,7 @@ impl GrpcService {
         };
         if has_streaming {
             return Err(err(Status::invalid_argument(
-                "ensemble DAG contains a streaming step; batch has no element-level streaming (D30)",
+                "ensemble DAG contains a streaming step; batch has no element-level streaming",
             )));
         }
 
@@ -539,11 +539,9 @@ impl GrpcService {
                 .await
                 {
                     Ok(crate::ensemble::EnsembleOutcome::Unary(v, meta)) => d30_element_ok(v, meta),
-                    Ok(crate::ensemble::EnsembleOutcome::Stream(_)) => {
-                        d30_element_error(&AppError::Internal(
-                            "ensemble returned a stream from batch (D30 violation)".to_string(),
-                        ))
-                    }
+                    Ok(crate::ensemble::EnsembleOutcome::Stream(_)) => d30_element_error(
+                        &AppError::Internal("ensemble returned a stream from batch".to_string()),
+                    ),
                     Err(e) => d30_element_error(&e),
                 };
                 (i, resp)

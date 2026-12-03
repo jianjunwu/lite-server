@@ -30,20 +30,18 @@ fn validate_outputs_rules(
     };
     if !single_output_omitted {
         return Err(AppError::Config(
-            "ensemble.output and ensemble.outputs are mutually exclusive \
-             (E2 × E7 — pick one)"
-                .to_string(),
+            "ensemble.output and ensemble.outputs are mutually exclusive".to_string(),
         ));
     }
     for (alias, ref_str) in outputs {
         if !IDENT_RE.is_match(alias) {
             return Err(AppError::Config(format!(
-                "ensemble.outputs alias '{alias}' is not a valid identifier (R13)"
+                "ensemble.outputs alias '{alias}' is not a valid identifier"
             )));
         }
         let caps = REF_RE.captures(ref_str).ok_or_else(|| {
             AppError::Config(format!(
-                "ensemble.outputs alias '{alias}': invalid reference '{}' (R13)",
+                "ensemble.outputs alias '{alias}': invalid reference '{}'",
                 ref_str
             ))
         })?;
@@ -53,7 +51,7 @@ fn validate_outputs_rules(
             "request" => {
                 return Err(AppError::Config(format!(
                     "ensemble.outputs alias '{alias}': $request is not a sink \
-                     reference (R13)"
+                     reference"
                 )));
             }
             "inputs" => {
@@ -65,28 +63,28 @@ fn validate_outputs_rules(
                 if name.is_empty() {
                     return Err(AppError::Config(format!(
                         "ensemble.outputs alias '{alias}': '{}' is missing the \
-                         input name (R13)",
+                         input name",
                         ref_str
                     )));
                 }
                 let Some(decl) = inputs_decl else {
                     return Err(AppError::Config(format!(
                         "ensemble.outputs alias '{alias}': '{}' requires an \
-                         ensemble.inputs declaration (R5)",
+                         ensemble.inputs declaration",
                         ref_str
                     )));
                 };
                 let d = decl.get(name).ok_or_else(|| {
                     AppError::Config(format!(
                         "ensemble.outputs alias '{alias}': '{}' references \
-                         undeclared input '{}' (R13)",
+                         undeclared input '{}'",
                         ref_str, name
                     ))
                 })?;
                 if d.ty == InputType::Binary && rest.map(|r| r.contains('.')).unwrap_or(false) {
                     return Err(AppError::Config(format!(
                         "ensemble.outputs alias '{alias}': binary input '{}' \
-                         must be referenced whole (R3)",
+                         must be referenced whole",
                         ref_str
                     )));
                 }
@@ -95,7 +93,7 @@ fn validate_outputs_rules(
                 let src = steps.iter().find(|s| s.name == step_name).ok_or_else(|| {
                     AppError::Config(format!(
                         "ensemble.outputs alias '{alias}' references unknown step \
-                         '{}' (R13)",
+                         '{}'",
                         ref_str
                     ))
                 })?;
@@ -103,14 +101,14 @@ fn validate_outputs_rules(
                     let a = rest.and_then(|r| r.split('.').next()).ok_or_else(|| {
                         AppError::Config(format!(
                             "ensemble.outputs alias '{alias}': '{}' — step '{}' \
-                             declares outputs and must be referenced by alias (R13)",
+                             declares outputs and must be referenced by alias",
                             ref_str, step_name
                         ))
                     })?;
                     if !decl.contains_key(a) {
                         return Err(AppError::Config(format!(
                             "ensemble.outputs alias '{alias}': '{}' is not a \
-                             declared alias of step '{}' (R13)",
+                             declared alias of step '{}'",
                             ref_str, step_name
                         )));
                     }
@@ -122,7 +120,7 @@ fn validate_outputs_rules(
                     {
                         return Err(AppError::Config(format!(
                             "ensemble.outputs alias '{alias}': binary output '{}' \
-                             must be referenced whole (R8)",
+                             must be referenced whole",
                             ref_str
                         )));
                     }
@@ -136,7 +134,7 @@ fn validate_outputs_rules(
         if outputs.len() != 1 {
             return Err(AppError::Config(format!(
                 "ensemble.outputs on a streaming DAG must have exactly ONE alias \
-                 pointing at the streaming step (D11) — {} found",
+                 pointing at the streaming step — {} found",
                 outputs.len()
             )));
         }
@@ -146,7 +144,7 @@ fn validate_outputs_rules(
         if source != steps[output_step].name.as_str() {
             return Err(AppError::Config(format!(
                 "ensemble.outputs alias '{alias}' references '{}' — a streaming \
-                 DAG's outputs must point at the streaming step '{}' (R14)",
+                 DAG's outputs must point at the streaming step '{}'",
                 ref_str, steps[output_step].name
             )));
         }
@@ -162,7 +160,7 @@ fn parse_when_expr(raw: &str) -> Result<WhenExpr, AppError> {
     let caps = WHEN_RE.captures(raw).ok_or_else(|| {
         AppError::Config(format!(
             "invalid when expression '{raw}' — expected \"$ref OP literal\" \
-             with OP in == != contains in (E8-2)"
+             with OP in == != contains in"
         ))
     })?;
     let target = parse_when_target(caps.get(1).unwrap().as_str(), raw)?;
@@ -189,7 +187,7 @@ fn parse_when_expr(raw: &str) -> Result<WhenExpr, AppError> {
     };
     if op == WhenOp::In && !literal.is_array() {
         return Err(AppError::Config(format!(
-            "when '{raw}': 'in' requires an array literal (E8-2)"
+            "when '{raw}': 'in' requires an array literal"
         )));
     }
     Ok(WhenExpr {
@@ -210,8 +208,8 @@ fn parse_when_target(target: &str, raw: &str) -> Result<WhenTarget, AppError> {
     }
     if let Some(rest) = target.strip_prefix("request.") {
         return Err(AppError::Config(format!(
-            "when '{raw}': $request.{rest} is not whitelisted (R16/m2 — \
-             dag and client_ip only)"
+            "when '{raw}': $request.{rest} is not whitelisted — \
+             dag and client_ip only"
         )));
     }
     if let Some(rest) = target.strip_prefix("inputs.") {
@@ -219,7 +217,7 @@ fn parse_when_target(target: &str, raw: &str) -> Result<WhenTarget, AppError> {
         let name = segs.next().unwrap_or("").to_string();
         if name.is_empty() {
             return Err(AppError::Config(format!(
-                "when '{raw}': $inputs requires a declared input name (R16)"
+                "when '{raw}': $inputs requires a declared input name"
             )));
         }
         let path_segs: Vec<&str> = segs.collect();
@@ -231,7 +229,7 @@ fn parse_when_target(target: &str, raw: &str) -> Result<WhenTarget, AppError> {
         return Ok(WhenTarget::Input { name, path });
     }
     Err(AppError::Config(format!(
-        "when '{raw}': invalid target '{target}' (R16)"
+        "when '{raw}': invalid target '{target}'"
     )))
 }
 
@@ -252,7 +250,7 @@ fn validate_when_refs(
         if step.stream {
             return Err(AppError::Config(format!(
                 "step '{}': when cannot combine with stream: true \
-                 (a streaming response promises a stream unconditionally, D34)",
+                 (a streaming response promises a stream unconditionally)",
                 step.name
             )));
         }
@@ -262,20 +260,20 @@ fn validate_when_refs(
                 let Some(decl) = inputs_decl else {
                     return Err(AppError::Config(format!(
                         "step '{}': when references $inputs.{name} — requires an \
-                         ensemble.inputs declaration (R16)",
+                         ensemble.inputs declaration",
                         step.name
                     )));
                 };
                 let d = decl.get(name).ok_or_else(|| {
                     AppError::Config(format!(
-                        "step '{}': when references undeclared input '{name}' (R16)",
+                        "step '{}': when references undeclared input '{name}'",
                         step.name
                     ))
                 })?;
                 if d.ty == InputType::Binary {
                     return Err(AppError::Config(format!(
                         "step '{}': when cannot compare binary input '{name}' \
-                         (no comparison semantics on bytes, R16)",
+                         (no comparison semantics on bytes)",
                         step.name
                     )));
                 }
@@ -315,7 +313,7 @@ pub fn eval_when(
                 },
                 Some(_) => {
                     return Err(AppError::InvalidRequestBody(format!(
-                        "when cannot resolve binary input '{name}' (R16)"
+                        "when cannot resolve binary input '{name}'"
                     )));
                 }
             }
@@ -369,7 +367,7 @@ pub fn select_dag_set(
         None => {
             if let Some(s) = selector {
                 return Err(AppError::InvalidRequestBody(format!(
-                    "x-lite-dag selector '{s}' provided but this ensemble declares                      no dags (D22)"
+                    "x-lite-dag selector '{s}' provided but this ensemble declares no dags"
                 )));
             }
             Ok(plan.clone())
@@ -378,7 +376,7 @@ pub fn select_dag_set(
             let name = selector.unwrap_or("default");
             sets.get(name).cloned().ok_or_else(|| {
                 AppError::InvalidRequestBody(format!(
-                    "unknown dag '{name}' — declared sets: {} (D22)",
+                    "unknown dag '{name}' — declared sets: {}",
                     sets.keys().cloned().collect::<Vec<_>>().join(", ")
                 ))
             })
@@ -395,9 +393,7 @@ pub fn dag_selector_from_http(headers: &http::HeaderMap) -> Result<Option<String
         Some(v) => v
             .to_str()
             .map_err(|_| {
-                AppError::InvalidRequestBody(
-                    "x-lite-dag header is not valid ASCII (D22)".to_string(),
-                )
+                AppError::InvalidRequestBody("x-lite-dag header is not valid ASCII".to_string())
             })
             .and_then(validate_dag_selector)
             .map(Some),
@@ -415,7 +411,7 @@ pub fn validate_dag_selector(value: &str) -> Result<String, AppError> {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err(AppError::InvalidRequestBody(format!(
-            "invalid x-lite-dag value '{value}' — must be 1-64 chars of              [A-Za-z0-9_-] (D22)"
+            "invalid x-lite-dag value '{value}' — must be 1-64 chars of [A-Za-z0-9_-]"
         )));
     }
     Ok(value.to_string())
@@ -429,13 +425,13 @@ pub fn validate_dag_selector(value: &str) -> Result<String, AppError> {
 fn parse_dag_selector_ref(raw: &str) -> Result<Vec<String>, AppError> {
     let rest = raw.strip_prefix("$request.").ok_or_else(|| {
         AppError::Config(format!(
-            "ensemble.dag_selector '{raw}' must be a $request.<path> ref (R21)"
+            "ensemble.dag_selector '{raw}' must be a $request.<path> ref"
         ))
     })?;
     let segs: Vec<String> = rest.split('.').map(str::to_string).collect();
     if segs.iter().any(|s| s.is_empty()) {
         return Err(AppError::Config(format!(
-            "ensemble.dag_selector '{raw}' has an empty path segment (R21)"
+            "ensemble.dag_selector '{raw}' has an empty path segment"
         )));
     }
     Ok(segs)
@@ -457,7 +453,7 @@ pub fn resolve_dag_selector_from_value(
         EnsembleValue::Json(v) => v,
         EnsembleValue::RawJson(r) => r.parse().map_err(|e| {
             AppError::InvalidRequestBody(format!(
-                "dag_selector '{source_ref}': request body is not valid JSON: {e} (D41)"
+                "dag_selector '{source_ref}': request body is not valid JSON: {e}"
             ))
         })?,
         // Binary / envelope roots carry no addressable selector field.
@@ -466,7 +462,7 @@ pub fn resolve_dag_selector_from_value(
     if root.is_array() {
         return Err(AppError::InvalidRequestBody(format!(
             "dag_selector '{source_ref}': request root is a JSON array — a named set \
-             field cannot be addressed on it (D41)"
+             field cannot be addressed on it"
         )));
     }
     let mut cur = root;
@@ -481,7 +477,7 @@ pub fn resolve_dag_selector_from_value(
         serde_json::Value::String(s) => validate_dag_selector(s).map(Some),
         other => Err(AppError::InvalidRequestBody(format!(
             "dag_selector '{source_ref}' resolved to a non-string value ({}) — \
-             the body field must be a string set name (D41)",
+             the body field must be a string set name",
             match other {
                 serde_json::Value::Bool(_) => "bool",
                 serde_json::Value::Number(_) => "number",
@@ -534,7 +530,7 @@ pub(crate) fn build_response(
             // projection on binary, invalid raw JSON) and must propagate
             // (the null channel covers absence only, never a broken DAG contract).
             Ok(ResolvedRef::Absent(_)) => {
-                warn!(alias = %alias, ref_ = %ref_str, "ensemble outputs alias is null (absent source, D5)");
+                warn!(alias = %alias, ref_ = %ref_str, "ensemble outputs alias is null (absent source)");
                 None
             }
             Err(e) => return Err(e),
@@ -623,7 +619,7 @@ fn validate_step_output_decls(steps: &[EnsembleStep]) -> Result<(), AppError> {
             if !IDENT_RE.is_match(alias) {
                 return Err(AppError::Config(format!(
                     "step '{}' output alias '{alias}' is not a valid identifier \
-                     ([A-Za-z_][A-Za-z0-9_]*, R6)",
+                     ([A-Za-z_][A-Za-z0-9_]*)",
                     step.name
                 )));
             }
@@ -631,7 +627,7 @@ fn validate_step_output_decls(steps: &[EnsembleStep]) -> Result<(), AppError> {
                 if !JSON_PATH_RE.is_match(path) {
                     return Err(AppError::Config(format!(
                         "step '{}' alias '{alias}': path '{path}' is not a $.a.b dot \
-                         segment path (R6/D29 — no array subscripts or filters)",
+                         segment path (no array subscripts or filters)",
                         step.name
                     )));
                 }
@@ -676,13 +672,13 @@ pub fn parse_ensemble_plan(
             || config.ensemble.inputs.is_some()
         {
             return Err(AppError::Config(
-                "ensemble.dags forbids top-level steps/output/outputs/inputs —                  move them into the sets (E8-1)"
+                "ensemble.dags forbids top-level steps/output/outputs/inputs — move them into the sets"
                     .to_string(),
             ));
         }
         if dags.is_empty() {
             return Err(AppError::Config(
-                "ensemble.dags declares no sets (E8-1)".to_string(),
+                "ensemble.dags declares no sets".to_string(),
             ));
         }
         // Parse the body-field selector ref into dot segments.
@@ -703,7 +699,7 @@ pub fn parse_ensemble_plan(
         if dag_selector.is_some() && sets.values().any(|p| p.inputs_decl.is_some()) {
             return Err(AppError::Config(
                 "ensemble.dag_selector requires anonymous-root sets — a dag set \
-                 declares inputs (MIMO envelopes carry no $request root, R5) (R22)"
+                 declares inputs (MIMO envelopes carry no $request root)"
                     .to_string(),
             ));
         }
@@ -733,7 +729,7 @@ pub fn parse_ensemble_plan(
     if config.ensemble.dag_selector.is_some() {
         return Err(AppError::Config(
             "ensemble.dag_selector requires the dags form — the single-set form \
-             has no sets to select (R20)"
+             has no sets to select"
                 .to_string(),
         ));
     }
@@ -800,31 +796,31 @@ fn validate_forward_headers(step: &str, names: &[String]) -> Result<Vec<String>,
         if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
             return Err(AppError::Config(format!(
                 "step '{step}': forward_headers entry '{raw}' is not a valid HTTP header \
-                 name (R23)"
+                 name"
             )));
         }
         if SERVER_MANAGED_STEP_HEADERS.contains(&name.as_str()) {
             return Err(AppError::Config(format!(
                 "step '{step}': forward_headers entry '{raw}' is set by the server per \
-                 step and cannot be forwarded (R23)"
+                 step and cannot be forwarded"
             )));
         }
         if TRANSPORT_INVALID_FORWARD_HEADERS.contains(&name.as_str()) {
             return Err(AppError::Config(format!(
                 "step '{step}': forward_headers entry '{raw}' describes the transport, \
-                 not the payload — the downstream body is re-assembled (R23)"
+                 not the payload — the downstream body is re-assembled"
             )));
         }
         if name.starts_with(SERVER_CONTROL_HEADER_PREFIX) {
             return Err(AppError::Config(format!(
                 "step '{step}': forward_headers entry '{raw}' is in the server-reserved \
                  'x-lite-*' control namespace (scheduling/deadline controls) and cannot \
-                 be forwarded (R23)"
+                 be forwarded"
             )));
         }
         if out.contains(&name) {
             return Err(AppError::Config(format!(
-                "step '{step}': duplicate forward_headers entry '{raw}' (R23)"
+                "step '{step}': duplicate forward_headers entry '{raw}'"
             )));
         }
         out.push(name);
@@ -859,23 +855,23 @@ fn parse_ensemble_set(
                 if s.inputs.as_ref().is_some_and(|m| !m.is_empty()) {
                     return Err(AppError::Config(format!(
                         "step '{}': passthrough forbids 'inputs' — the payload is the \
-                         request body verbatim (R24)",
+                         request body verbatim",
                         s.name
                     )));
                 }
                 if !s.params.is_empty() {
                     return Err(AppError::Config(format!(
                         "step '{}': passthrough forbids 'params' — the payload is the \
-                         request body verbatim (R24)",
+                         request body verbatim",
                         s.name
                     )));
                 }
             } else if s.inputs.is_none() {
                 // An omitted `inputs` used to be a bare serde "missing
                 // field" error; it now only becomes legal via `passthrough`,
-                // so a forgotten mapping keeps failing fast — with a rule id.
+                // so a forgotten mapping keeps failing fast — with a clear rule.
                 return Err(AppError::Config(format!(
-                    "step '{}': missing 'inputs' mapping (or set 'passthrough: true') (R24)",
+                    "step '{}': missing 'inputs' mapping (or set 'passthrough: true')",
                     s.name
                 )));
             }
@@ -907,7 +903,7 @@ fn parse_ensemble_set(
     if inputs_decl.is_some() && steps.iter().any(|s| s.passthrough) {
         return Err(AppError::Config(
             "passthrough requires anonymous-root steps — an ensemble declaring 'inputs' \
-             carries KServe envelopes, whose root is not the request body (R24)"
+             carries KServe envelopes, whose root is not the request body"
                 .to_string(),
         ));
     }
@@ -946,7 +942,7 @@ fn parse_ensemble_set(
     if outputs.is_none() && steps[output_step].outputs_decl.is_some() {
         return Err(AppError::Config(format!(
             "output step '{}' declares step.outputs — the single-output contract \
-             cannot name aliases; set ensemble.outputs to select the sinks (E7)",
+             cannot name aliases; set ensemble.outputs to select the sinks",
             steps[output_step].name
         )));
     }
@@ -961,7 +957,7 @@ fn parse_ensemble_set(
     if output_field.is_some() && steps.iter().any(|s| s.stream) {
         return Err(AppError::Config(
             "ensemble.output field projection is not supported on streaming DAGs \
-             (chunks have no field semantics, D11)"
+             (chunks have no field semantics)"
                 .to_string(),
         ));
     }

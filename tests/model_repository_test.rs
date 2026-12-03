@@ -1159,7 +1159,7 @@ async fn test_delete_model_removes_directory_and_linked_artifacts() {
     std::fs::write(repo.join("mymodel_v1.lma"), &lma_bytes).unwrap();
     assert!(
         repo.join(".artifacts").join("mymodel_v1.lma").exists(),
-        "F10a must keep the artifact"
+        "the artifact must be kept"
     );
 
     // Without force → 409 (an active version exists).
@@ -1616,7 +1616,7 @@ async fn test_delete_version_removes_linked_artifacts_and_survives_restart() {
     );
     assert!(
         repo.join(".artifacts").join("mymodel_v1.lma").exists(),
-        "F10a must keep the original artifact"
+        "the original artifact must be kept"
     );
 
     // Simulate an ops-placed artifact at the repo root (explicit mode has
@@ -1636,11 +1636,11 @@ async fn test_delete_version_removes_linked_artifacts_and_survives_restart() {
     // Linked cleanup — RED until implemented.
     assert!(
         !repo.join("mymodel_v1.lma").exists(),
-        "root .lma must be deleted with the version (G5)"
+        "root .lma must be deleted with the version"
     );
     assert!(
         !repo.join(".artifacts").join("mymodel_v1.lma").exists(),
-        ".artifacts copy must be deleted with the version (G5)"
+        ".artifacts copy must be deleted with the version"
     );
 
     // Restart against the same repo in auto mode: with the linked

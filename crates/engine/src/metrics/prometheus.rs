@@ -102,7 +102,7 @@ lazy_static! {
     pub static ref VERSION_WEIGHT: GaugeVec = GaugeVec::new(
         prometheus::Opts::new(
             "liteserver_version_weight",
-            "Traffic weight per model version (§4.3 weighted routing)"
+            "Traffic weight per model version"
         ),
         &["model", "version"]
     ).unwrap();
@@ -193,7 +193,7 @@ lazy_static! {
     pub static ref STREAM_CANCELLED_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_stream_cancelled_total",
-            "Client-interrupted streaming connections (S2)"
+            "Client-interrupted streaming connections"
         ),
         &["model", "version", "protocol"]
     ).unwrap();
@@ -207,7 +207,7 @@ lazy_static! {
     pub static ref STREAM_ERRORS_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_stream_errors_total",
-            "Stream errors by kind (S4)"
+            "Stream errors by kind"
         ),
         &["model", "version", "stream_kind", "kind"]
     ).unwrap();
@@ -217,7 +217,7 @@ lazy_static! {
     pub static ref STREAM_DURATION_SECONDS: HistogramVec = HistogramVec::new(
         HistogramOpts::new(
             "liteserver_stream_duration_seconds",
-            "Stream open-to-close duration (S6)"
+            "Stream open-to-close duration"
         ).buckets(vec![0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0]),
         &["model", "version", "stream_kind"]
     ).unwrap();
@@ -226,7 +226,7 @@ lazy_static! {
     pub static ref STREAM_OUTPUT_BYTES_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_stream_output_bytes_total",
-            "Total stream output bytes (S6)"
+            "Total stream output bytes"
         ),
         &["model", "version", "stream_kind"]
     ).unwrap();
@@ -268,7 +268,7 @@ lazy_static! {
     pub static ref WORKER_INFERENCE_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_worker_inference_total",
-            "Inferences dispatched per worker (P6 Admin GetModelStats)"
+            "Inferences dispatched per worker (Admin GetModelStats)"
         ),
         &["model", "version", "worker_id"]
     ).unwrap();
@@ -347,7 +347,7 @@ lazy_static! {
     // label-cardinality constraint).
     pub static ref ENSEMBLE_STREAMING_ACTIVE: prometheus::IntGauge = prometheus::IntGauge::new(
         "ensemble_streaming_active",
-        "Number of concurrent streaming ensemble DAGs (P10 semaphore in use)"
+        "Number of concurrent streaming ensemble DAGs (semaphore in use)"
     ).unwrap();
 
     // Sub-model autoload wait for cold-start tracking.
@@ -1203,8 +1203,8 @@ pub fn remove_model_ready(model: &str, version: &str) {
 /// (status/worker_id/reason/kind/…) don't need their extra values known.
 ///
 /// Scope: built-in per-version families + the GIE queued mirror + the
-/// worker-reported dynamic families and pre-registered custom families
-/// + ENSEMBLE_STEP_LATENCY (its model/version labels belong to
+/// worker-reported dynamic families and pre-registered custom families,
+/// plus ENSEMBLE_STEP_LATENCY (its model/version labels belong to
 /// the step's sub-model and age out with the *sub-model's* unload — this
 /// purge IS that aging path). Deliberately excluded: MODEL_LOAD_TOTAL (the
 /// load/unload event log — the one series operators query *after* an
@@ -2646,7 +2646,7 @@ mod tests {
             .unwrap_or(false);
         assert!(
             !hit,
-            "M8: ENSEMBLE_STEP_LATENCY retains series \
+            "ENSEMBLE_STEP_LATENCY retains series \
              {{ensemble=m8_ens,step=m8_step,model={model},version={version}}} \
              after remove_version_metrics — family is missing from the purge list"
         );
@@ -3317,7 +3317,7 @@ mod tests {
         assert_eq!(
             after,
             before + 1.0,
-            "S1: record_request_end must NOT be gated by streaming_metrics"
+            "record_request_end must NOT be gated by streaming_metrics"
         );
     }
 
@@ -3353,14 +3353,14 @@ mod tests {
                 .with_label_values(&[model, version, "sse"])
                 .get(),
             canc_before + 1.0,
-            "S2: cancelled must count when gated on"
+            "cancelled must count when gated on"
         );
         assert_eq!(
             REQUESTS_TOTAL
                 .with_label_values(&[model, version, "2xx"])
                 .get(),
             req_before + 1.0,
-            "D1: disconnected stream keeps 2xx family + separate cancel counter"
+            "disconnected stream keeps 2xx family + separate cancel counter"
         );
         assert_eq!(
             STREAMING_CONNECTIONS
@@ -3403,7 +3403,7 @@ mod tests {
                 .with_label_values(&[model, version, "websocket"])
                 .get(),
             canc_before,
-            "D9: cancelled gated by streaming_metrics"
+            "cancelled gated by streaming_metrics"
         );
         assert_eq!(
             STREAMING_CONNECTIONS
@@ -3446,7 +3446,7 @@ mod tests {
                 .with_label_values(&[model, version, "4xx"])
                 .get(),
             before + 1.0,
-            "WS protocol violation maps to 4xx (D7)"
+            "WS protocol violation maps to 4xx"
         );
     }
 
@@ -4055,7 +4055,7 @@ mod tests {
         let output = gather_metrics();
         assert!(
             !output.contains("open_connections"),
-            "G1: dead OPEN_CONNECTIONS gauge must be removed: {}",
+            "dead OPEN_CONNECTIONS gauge must be removed: {}",
             output
         );
     }
@@ -4101,7 +4101,7 @@ mod tests {
                 .with_label_values(&[model, version, "sse", "worker_error"])
                 .get(),
             before + 1.0,
-            "S4: Error frame must count kind=worker_error"
+            "Error frame must count kind=worker_error"
         );
     }
 
@@ -4169,14 +4169,14 @@ mod tests {
                 .with_label_values(&[model, version, "sse"])
                 .get_sample_count(),
             before_dur + 1,
-            "S6: close must observe stream duration"
+            "close must observe stream duration"
         );
         assert_eq!(
             STREAM_OUTPUT_BYTES_TOTAL
                 .with_label_values(&[model, version, "sse"])
                 .get(),
             before_bytes + 42.0,
-            "S6: chunk bytes must accumulate"
+            "chunk bytes must accumulate"
         );
     }
 
@@ -4215,28 +4215,28 @@ mod tests {
                 .with_label_values(&[model, version, "websocket", "protocol"])
                 .get(),
             e_before,
-            "D9: errors gated by streaming_metrics"
+            "errors gated by streaming_metrics"
         );
         assert_eq!(
             STREAM_DURATION_SECONDS
                 .with_label_values(&[model, version, "websocket"])
                 .get_sample_count(),
             d_before,
-            "D9: duration gated by streaming_metrics"
+            "duration gated by streaming_metrics"
         );
         assert_eq!(
             STREAM_OUTPUT_BYTES_TOTAL
                 .with_label_values(&[model, version, "websocket"])
                 .get(),
             b_before,
-            "D9: bytes gated by streaming_metrics"
+            "bytes gated by streaming_metrics"
         );
         assert_eq!(
             REQUESTS_TOTAL
                 .with_label_values(&[model, version, "4xx"])
                 .get(),
             r_before + 1.0,
-            "S1: requests_total must NOT be gated"
+            "requests_total must NOT be gated"
         );
     }
 
@@ -4353,7 +4353,7 @@ mod tests {
         );
         assert!(
             close[0].1.iter().any(|(k, v)| k == "chunks" && v == "3"),
-            "G5 (plan §2.12): close log must carry the per-stream chunks value; got fields {:?}",
+            "close log must carry the per-stream chunks value; got fields {:?}",
             close[0].1
         );
     }

@@ -681,7 +681,7 @@ mod tests {
         }
     }
 
-    // --- recv_chunk (P-DEADLINE two-stage) ---
+    // --- recv_chunk (two-stage deadline) ---
 
     fn rx_pair() -> (
         tokio::sync::mpsc::Sender<pb::StreamResponse>,

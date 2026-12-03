@@ -73,7 +73,7 @@ async fn test_audit_order_admission_503_carries_cors_acao() {
     assert_eq!(
         response.headers().get("access-control-allow-origin"),
         Some(&HeaderValue::from_static("https://ok.example")),
-        "§4.0.4: CORS 在错误响应上也附 ACAO——admission 503 在 cors 外侧短路,浏览器读不到"
+        "CORS 在错误响应上也附 ACAO——admission 503 在 cors 外侧短路,浏览器读不到"
     );
 }
 
@@ -112,6 +112,6 @@ async fn test_audit_order_draining_503_carries_cors_acao() {
     assert_eq!(
         response.headers().get("access-control-allow-origin"),
         Some(&HeaderValue::from_static("https://ok.example")),
-        "§4.0.4: CORS 在错误响应上也附 ACAO——draining 503 在 cors 外侧短路,浏览器读不到"
+        "CORS 在错误响应上也附 ACAO——draining 503 在 cors 外侧短路,浏览器读不到"
     );
 }

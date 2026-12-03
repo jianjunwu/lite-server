@@ -18,7 +18,7 @@
 //!   overflow; the actor drops the route and every remaining worker frame —
 //!   including the terminal Done — is silently discarded. The receiver
 //!   observes a clean end-of-stream (None) with no terminal frame and no
-//! error, and the close is recorded as 2xx (WorkerEof→2xx, mapping).
+//!   error, and the close is recorded as 2xx (WorkerEof→2xx, mapping).
 
 use lite_server::proto::liteserver as pb;
 use lite_server::streaming;

@@ -474,11 +474,11 @@ mod tests {
             let prod = &src[..boundary];
             assert!(
                 !prod.contains("extract_request_id"),
-                "P-MW: {name} handlers must read RequestContext (interceptor::finalize_context), not extract_request_id inline"
+                "{name} handlers must read RequestContext (interceptor::finalize_context), not extract_request_id inline"
             );
             assert!(
                 !prod.contains("extract_client_ip"),
-                "P-MW: {name} handlers must read RequestContext (interceptor::finalize_context), not extract_client_ip inline"
+                "{name} handlers must read RequestContext (interceptor::finalize_context), not extract_client_ip inline"
             );
         }
     }
@@ -510,7 +510,7 @@ mod tests {
             total_calls += prod.matches("model_error_status(").count();
             assert!(
                 unguarded.is_empty(),
-                "P1-1: 结构化 model error 必须经 err() 分级日志，未包裹: {unguarded:?}"
+                "结构化 model error 必须经 err() 分级日志，未包裹: {unguarded:?}"
             );
         }
         // Anti-no-op assertion: the guard must actually find call sites (one
@@ -518,7 +518,7 @@ mod tests {
         // could silently disable the guard unnoticed.
         assert!(
             total_calls >= 4,
-            "P1-1 护栏空转：仅扫到 {total_calls} 处 model_error_status( 调用，应 >=4"
+            "护栏空转：仅扫到 {total_calls} 处 model_error_status( 调用，应 >=4"
         );
     }
 }

@@ -1597,12 +1597,12 @@ async fn test_audit_stream_unary_endpoint_on_stream_dag_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "D1 must be 400"
+        "a streaming step consumed by a unary step must be 400"
     );
     let body = resp.text().await.unwrap();
     assert!(
         body.contains("streaming step"),
-        "D1 error must name the streaming step: {body}"
+        "error must name the streaming step: {body}"
     );
 }
 
@@ -1617,7 +1617,7 @@ async fn test_audit_stream_pipeline_form_rejected_batch0() {
     // ens_pipeline must NOT be ready (config validation failed at load).
     assert!(
         !wait_model_ready(&base, "ens_pipeline", 5).await,
-        "unary-consumer chain must be rejected at load time (D26)"
+        "unary-consumer chain must be rejected at load time"
     );
     let err = sse_post(
         &base,
@@ -1654,7 +1654,7 @@ async fn test_audit_stream_binary_output_flag_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "D7 must be 400"
+        "SSE with binary_data_output must be 400"
     );
 }
 
@@ -1700,7 +1700,7 @@ async fn test_audit_stream_autoload_failure_503() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::SERVICE_UNAVAILABLE,
-        "autoload failure must be 503 (§4.4)"
+        "autoload failure must be 503"
     );
 }
 
@@ -1722,7 +1722,7 @@ async fn test_audit_stream_step_4xx_passthrough() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "sub-model 4xx must pass through (B3)"
+        "sub-model 4xx must pass through"
     );
     let body = resp.text().await.unwrap();
     assert!(
@@ -1749,7 +1749,7 @@ async fn test_audit_stream_step_5xx_500() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-        "sub-model 5xx must be 500 (§4.4)"
+        "sub-model 5xx must be 500"
     );
 }
 
@@ -1818,7 +1818,7 @@ async fn test_audit_stream_p10_capacity_429() {
     assert_eq!(
         second.status(),
         reqwest::StatusCode::TOO_MANY_REQUESTS,
-        "P10 exhausted capacity must reject with 429"
+        "exhausted capacity must reject with 429"
     );
     let body = second.text().await.unwrap();
     assert!(
@@ -1826,7 +1826,7 @@ async fn test_audit_stream_p10_capacity_429() {
         "429 body must name streaming capacity: {body}"
     );
 
-    // FIX 2: the rejection must be counted EXACTLY ONCE. The ensemble
+    // The rejection must be counted EXACTLY ONCE. The ensemble
     // executor used to record it too (from inside execute_ensemble), on top of
     // the adapter's generic early-reject — so one 429 bumped requests_total 4xx
     // twice and stream_rejected_total twice under two reasons.
@@ -1866,7 +1866,7 @@ async fn test_audit_stream_p10_capacity_429() {
             r#"reason="concurrency_limit""#
         ),
         1,
-        "the P10 rejection must be counted once, as concurrency_limit; metrics:\n{}",
+        "the rejection must be counted once, as concurrency_limit; metrics:\n{}",
         dump()
     );
     assert_eq!(
@@ -1875,7 +1875,7 @@ async fn test_audit_stream_p10_capacity_429() {
             r#"reason="early_reject""#
         ),
         0,
-        "the P10 rejection must NOT also be counted as a generic early_reject \
+        "the rejection must NOT also be counted as a generic early_reject \
          (executor + adapter double count); metrics:\n{}",
         dump()
     );
@@ -1938,11 +1938,11 @@ async fn test_audit_stream_p10_capacity_429_grpc_counts_stream_rejected() {
             sequence_id: None,
         })
         .await
-        .expect_err("P10 exhausted capacity must reject the second stream");
+        .expect_err("exhausted capacity must reject the second stream");
     assert_eq!(
         err.code(),
         tonic::Code::ResourceExhausted,
-        "P10 rejection maps to ResourceExhausted: {err}"
+        "the rejection maps to ResourceExhausted: {err}"
     );
 
     let metrics = reqwest::Client::new()
@@ -1973,7 +1973,7 @@ async fn test_audit_stream_p10_capacity_429_grpc_counts_stream_rejected() {
             r#"reason="concurrency_limit""#
         ),
         1,
-        "the gRPC P10 rejection must be counted once, as concurrency_limit"
+        "the gRPC rejection must be counted once, as concurrency_limit"
     );
     assert_eq!(
         sum_for(
@@ -1981,7 +1981,7 @@ async fn test_audit_stream_p10_capacity_429_grpc_counts_stream_rejected() {
             r#"reason="early_reject""#
         ),
         0,
-        "the gRPC P10 rejection must NOT also be counted as a generic early_reject"
+        "the gRPC rejection must NOT also be counted as a generic early_reject"
     );
 
     drop(first);
@@ -2513,7 +2513,7 @@ async fn test_audit_stream_ws_bidi_mixed_frames_rejected() {
             _ => break,
         }
     }
-    assert!(saw_error, "mixed JSON/Binary frames must be rejected (D17)");
+    assert!(saw_error, "mixed JSON/Binary frames must be rejected");
 }
 
 /// WS aggregation idle timeout: no close frame within the idle budget →
@@ -2570,7 +2570,7 @@ async fn test_audit_stream_ws_bidi_aggregation_idle_timeout() {
     assert_eq!(
         close_code,
         Some(1011),
-        "aggregation idle timeout must close with 1011 (§4.4)"
+        "aggregation idle timeout must close with 1011"
     );
 }
 
@@ -2762,7 +2762,7 @@ async fn test_audit_stream_h2_bidi_aggregation_stall_reclaimed() {
     let answered = tokio::time::timeout(Duration::from_secs(6), send).await;
     assert!(
         answered.is_ok(),
-        "h2 aggregation of a stalled client must be reclaimed by the idle budget (D17), \
+        "h2 aggregation of a stalled client must be reclaimed by the idle budget, \
          not hang forever holding the aggregation buffer"
     );
 }
@@ -2810,7 +2810,7 @@ async fn test_audit_stream_ws_bidi_error_close_code_is_contractual() {
     assert_eq!(
         close_code,
         Some(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Unsupported),
-        "mixed-frame rejection must close with the contractual 1003 (§4.4)"
+        "mixed-frame rejection must close with the contractual 1003"
     );
 }
 
@@ -2869,7 +2869,7 @@ async fn test_audit_stream_ws_bidi_aggregation_idle_despite_client_deadline() {
     .await;
     assert!(
         answered.is_ok() && saw_error,
-        "aggregation idle timeout must fire even when the client set an overall deadline (D17 two-stage)"
+        "aggregation idle timeout must fire even when the client set an overall deadline"
     );
 }
 
@@ -2919,7 +2919,7 @@ async fn test_audit_stream_step_latency_covers_streaming_step() {
         .unwrap();
     assert!(
         metrics.contains(r#"step="tail""#),
-        "ensemble_step_latency must include the streaming step (recorded at stream close, §4.1); \
+        "ensemble_step_latency must include the streaming step (recorded at stream close); \
          only pre-layer steps are recorded today"
     );
 }
@@ -3388,7 +3388,7 @@ async fn test_audit_stream_ws_chain_disconnect_cancels_head_worker() {
     }
     assert!(
         cancelled,
-        "client disconnect must cancel the chain head worker (D18 broadcast); \
+        "client disconnect must cancel the chain head worker; \
          the head generator ran without receiving a StreamCancel"
     );
 }
@@ -3420,7 +3420,7 @@ async fn test_audit_stream_pipeline_head_failure_emits_error_frame() {
     );
     assert!(
         body.contains("error"),
-        "head mid-stream failure must close with an Error frame (§4.4), \
+        "head mid-stream failure must close with an Error frame, \
          got a silent EOF: {body}"
     );
 }
@@ -3459,7 +3459,7 @@ async fn test_audit_stream_pipeline_same_layer_unary_sibling_runs() {
         .unwrap_or(0);
     assert!(
         count > 0,
-        "non-chain unary step in the head's layer must still execute (§4.2); \
+        "non-chain unary step in the head's layer must still execute; \
          the sibling worker saw {count} inferences"
     );
 }
@@ -3885,7 +3885,7 @@ async fn test_audit_r17_nested_named_inputs_mapping() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::OK,
-        "R17 nested mapping must succeed"
+        "nested mapping must succeed"
     );
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
@@ -3923,7 +3923,7 @@ async fn test_audit_r17_nested_unknown_key_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "an unknown named-input key must be a 400 (R17), got {}",
+        "an unknown named-input key must be a 400, got {}",
         resp.status()
     );
 }
@@ -4004,7 +4004,7 @@ async fn test_audit_stream_e1_child_streaming_d4_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "D4 must be 400"
+        "a streaming child hit via the unary endpoint must be 400"
     );
     let body = resp.text().await.unwrap();
     assert!(
@@ -4221,7 +4221,7 @@ async fn test_audit_stream_e4_snapshot_active_drift() {
     assert_eq!(
         got["b_ver"],
         json!("v1"),
-        "step b must share step a's snapshot (same-request consistency, D15): {body}"
+        "step b must share step a's snapshot (same-request consistency): {body}"
     );
     // Both steps ran drift v1 (2s predict each) — a wall-clock check proves
     // step a really used the slow v1, not the fast v2.
@@ -4334,7 +4334,7 @@ async fn test_audit_stream_e4_snapshot_nested_d36() {
     assert_eq!(
         got["c_ver"],
         json!("v1"),
-        "the nested child must share the parent's snapshot (D36): {body}"
+        "the nested child must share the parent's snapshot: {body}"
     );
 }
 
@@ -4930,7 +4930,7 @@ async fn test_audit_mimo_missing_required_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "missing required input must be 400 (R18)"
+        "missing required input must be 400"
     );
 }
 
@@ -4955,7 +4955,7 @@ async fn test_audit_mimo_unknown_input_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "unknown input must be 400 (R18)"
+        "unknown input must be 400"
     );
 }
 
@@ -5062,7 +5062,7 @@ async fn test_audit_mimo_r19_reserved_namespace_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "'$inputs' on a legacy ensemble must be 400 (R19/D14)"
+        "'$inputs' on a legacy ensemble must be 400"
     );
 }
 
@@ -5272,7 +5272,7 @@ async fn test_audit_e7_multisink_envelope_response() {
     assert_eq!(
         outs[2],
         json!({"name": "score", "data": null}),
-        "skip alias → null (D5)"
+        "skip alias → null"
     );
 }
 
@@ -5328,7 +5328,7 @@ async fn test_audit_e7_multisink_grpc_lsbe1_response() {
     assert_eq!(
         outs[2],
         json!({"name": "score", "data": null}),
-        "skip alias → null (D5)"
+        "skip alias → null"
     );
 }
 
@@ -5397,7 +5397,7 @@ async fn test_audit_e8_dag_selection_http_header() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "malformed selector must be 400 (D22)"
+        "malformed selector must be 400"
     );
 }
 
@@ -5648,7 +5648,7 @@ async fn test_audit_d41_nested_unknown_set_names_ref() {
     assert!(body.contains("nope"), "must name the unknown set: {body}");
     assert!(
         body.contains("$request.modelName"),
-        "must name the child's body source ref (D41 parity with the top-level funnel): {body}"
+        "must name the child's body source ref (parity with the top-level funnel): {body}"
     );
 }
 
@@ -5907,7 +5907,7 @@ async fn test_audit_d41_ws_multi_frame_array_root_rejected() {
     }
     assert!(
         saw_selector_error,
-        "multi-frame WS upload must fail naming the selector ref (D41)"
+        "multi-frame WS upload must fail naming the selector ref"
     );
     assert_eq!(
         close_code,
@@ -6021,7 +6021,7 @@ async fn test_audit_d41_grpc_bidi_multi_frame_array_root_rejected() {
             tokio_stream::wrappers::ReceiverStream::new(rx),
         ))
         .await
-        .expect_err("multi-frame bidi upload with a selector must fail (D41)");
+        .expect_err("multi-frame bidi upload with a selector must fail");
     assert!(
         err.message().contains("$request.modelName"),
         "error must name the selector source ref: {}",
@@ -6066,7 +6066,7 @@ async fn test_audit_e8_when_skip_and_dag_condition() {
     assert_eq!(
         outs[1],
         json!({"name": "maybe_score", "data": null}),
-        "when-false alias → null (D5)"
+        "when-false alias → null"
     );
     assert_eq!(
         outs[2],
@@ -6232,7 +6232,7 @@ async fn test_audit_dags_superset_envelope_tolerated() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::OK,
-        "names not declared by the SELECTED set must be tolerated (superset client, §5.5.8)"
+        "names not declared by the SELECTED set must be tolerated (superset client)"
     );
     let v: Value = resp.json().await.unwrap();
     assert_eq!(
@@ -6446,7 +6446,7 @@ async fn test_audit_d44_output_step_response_header_reaches_the_client() {
     assert_eq!(
         model_hdr.as_deref(),
         Some("yes"),
-        "the output step's worker header must reach the client (D44)"
+        "the output step's worker header must reach the client"
     );
     assert!(
         content_type.starts_with("application/json"),
@@ -6484,6 +6484,6 @@ async fn test_audit_d43_passthrough_keeps_the_body_byte_exact() {
     assert_eq!(
         resp["b64"].as_str(),
         Some(expected.as_str()),
-        "the sub-model must receive the request bytes verbatim (D43): {resp}"
+        "the sub-model must receive the request bytes verbatim: {resp}"
     );
 }

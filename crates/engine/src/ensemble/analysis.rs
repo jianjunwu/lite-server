@@ -72,7 +72,7 @@ pub(crate) fn analyze_static_types(
             if !IDENT_RE.is_match(name) {
                 return Err(AppError::Config(format!(
                     "ensemble.inputs name '{name}' is not a valid identifier \
-                     ([A-Za-z_][A-Za-z0-9_]*, R1)"
+                     ([A-Za-z_][A-Za-z0-9_]*)"
                 )));
             }
             match d.ty {
@@ -80,21 +80,21 @@ pub(crate) fn analyze_static_types(
                     if d.content_type.is_some() || d.shape.is_some() || d.datatype.is_some() {
                         return Err(AppError::Config(format!(
                             "ensemble.inputs '{name}': content_type/shape/datatype are \
-                             binary-only fields (R2)"
+                             binary-only fields"
                         )));
                     }
                 }
                 InputType::Binary => {
                     if d.default.is_some() {
                         return Err(AppError::Config(format!(
-                            "ensemble.inputs '{name}': default is json-only (R2)"
+                            "ensemble.inputs '{name}': default is json-only"
                         )));
                     }
                 }
             }
             if d.required && d.default.is_some() {
                 return Err(AppError::Config(format!(
-                    "ensemble.inputs '{name}': required: true conflicts with a default (R2)"
+                    "ensemble.inputs '{name}': required: true conflicts with a default"
                 )));
             }
         }
@@ -105,7 +105,7 @@ pub(crate) fn analyze_static_types(
         if step.stream && step.outputs_decl.is_some() {
             return Err(AppError::Config(format!(
                 "step '{}': stream: true cannot declare step.outputs \
-                 (streaming chunks have no named outputs, R10/D11)",
+                 (streaming chunks have no named outputs)",
                 step.name
             )));
         }
@@ -127,7 +127,7 @@ pub(crate) fn analyze_static_types(
                     if inputs_decl.is_some() {
                         return Err(AppError::Config(format!(
                             "step '{}' references '{}' — declared-inputs ensembles have no \
-                             anonymous root; use $inputs.NAME (R5)",
+                             anonymous root; use $inputs.NAME",
                             step.name, ref_str
                         )));
                     }
@@ -137,14 +137,14 @@ pub(crate) fn analyze_static_types(
                     let Some(decl) = inputs_decl else {
                         return Err(AppError::Config(format!(
                             "step '{}' references '{}' — $inputs requires an \
-                             ensemble.inputs declaration (R5)",
+                             ensemble.inputs declaration",
                             step.name, ref_str
                         )));
                     };
                     let name = rest.and_then(|r| r.split('.').next()).unwrap_or("");
                     let d = decl.get(name).ok_or_else(|| {
                         AppError::Config(format!(
-                            "step '{}' references undeclared input '{}' (R5)",
+                            "step '{}' references undeclared input '{}'",
                             step.name, ref_str
                         ))
                     })?;
@@ -153,7 +153,7 @@ pub(crate) fn analyze_static_types(
                         InputType::Json => {
                             if mode == Some(InputMode::BinaryPassThrough) {
                                 return Err(AppError::Config(format!(
-                                    "step '{}': mixed JSON/Binary inputs are forbidden (R12) \
+                                    "step '{}': mixed JSON/Binary inputs are forbidden \
                                      — a binary input must be the step's sole input",
                                     step.name
                                 )));
@@ -167,14 +167,14 @@ pub(crate) fn analyze_static_types(
                             if has_path {
                                 return Err(AppError::Config(format!(
                                     "step '{}': binary input '{}' must be referenced whole \
-                                     (R3 — no field projection on binary)",
+                                     (no field projection on binary)",
                                     step.name, ref_str
                                 )));
                             }
                             if mode.is_some() {
                                 return Err(AppError::Config(format!(
                                     "step '{}': a binary input must be the step's SOLE whole \
-                                     input (R12); '{}' combines with other inputs",
+                                     input; '{}' combines with other inputs",
                                     step.name, ref_str
                                 )));
                             }
@@ -202,7 +202,7 @@ pub(crate) fn analyze_static_types(
                             if inputs_decl.is_some() {
                                 if mode == Some(InputMode::BinaryPassThrough) {
                                     return Err(AppError::Config(format!(
-                                        "step '{}': mixed JSON/Binary inputs are forbidden (R12)",
+                                        "step '{}': mixed JSON/Binary inputs are forbidden",
                                         step.name
                                     )));
                                 }
@@ -216,14 +216,14 @@ pub(crate) fn analyze_static_types(
                                 rest.and_then(|r| r.split('.').next()).ok_or_else(|| {
                                     AppError::Config(format!(
                                         "step '{}': '{}' — step '{}' declares outputs and must be \
-                                     referenced by alias ($stepX.ALIAS, R7)",
+                                     referenced by alias ($stepX.ALIAS)",
                                         step.name, ref_str, source
                                     ))
                                 })?;
                             let d = alias_decl.get(alias).ok_or_else(|| {
                                 AppError::Config(format!(
                                     "step '{}': '{}' — '{}' is not a declared alias of step \
-                                     '{}' (R7)",
+                                     '{}'",
                                     step.name, ref_str, alias, source
                                 ))
                             })?;
@@ -234,7 +234,7 @@ pub(crate) fn analyze_static_types(
                                     if has_path {
                                         return Err(AppError::Config(format!(
                                             "step '{}': binary alias '{}' must be referenced \
-                                             whole (R8)",
+                                             whole",
                                             step.name, ref_str
                                         )));
                                     }
@@ -242,7 +242,7 @@ pub(crate) fn analyze_static_types(
                                         if mode.is_some() {
                                             return Err(AppError::Config(format!(
                                                 "step '{}': a binary input must be the step's \
-                                                 SOLE whole input (R12)",
+                                                 SOLE whole input",
                                                 step.name
                                             )));
                                         }
@@ -255,7 +255,7 @@ pub(crate) fn analyze_static_types(
                                     if inputs_decl.is_some() {
                                         if mode == Some(InputMode::BinaryPassThrough) {
                                             return Err(AppError::Config(format!(
-                                                "step '{}': mixed JSON/Binary inputs are forbidden (R12)",
+                                                "step '{}': mixed JSON/Binary inputs are forbidden",
                                                 step.name
                                             )));
                                         }
@@ -271,7 +271,7 @@ pub(crate) fn analyze_static_types(
         // With the mode parse-decided, params × Binary is static.
         if mode == Some(InputMode::BinaryPassThrough) && !step.params.is_empty() {
             return Err(AppError::Config(format!(
-                "step '{}': params cannot combine with a binary input (R9/E3)",
+                "step '{}': params cannot combine with a binary input",
                 step.name
             )));
         }
@@ -323,14 +323,14 @@ pub(crate) fn validate_skip_rules(
         if s.on_error == OnErrorKind::Skip {
             return Err(AppError::Config(format!(
                 "step '{}': on_error: skip cannot combine with stream: true \
-                 (a streaming response promises a stream unconditionally, D34)",
+                 (a streaming response promises a stream unconditionally)",
                 s.name
             )));
         }
         if !conditional_refs[i].is_empty() {
             return Err(AppError::Config(format!(
                 "step '{}': a streaming step cannot reference optional inputs ({:?}) \
-                 (a streaming response promises a stream unconditionally, D34)",
+                 (a streaming response promises a stream unconditionally)",
                 s.name, conditional_refs[i]
             )));
         }
@@ -351,7 +351,7 @@ pub(crate) fn validate_skip_rules(
                 return Err(AppError::Config(format!(
                     "step '{}' references potentially-absent step '{}' via '{}' — \
                      an on_error: skip or optional-input step leaves the DAG dangling \
-                     (D5/R4); use ensemble.outputs for a null-when-absent alias",
+                     — use ensemble.outputs for a null-when-absent alias",
                     s.name, source, ref_str
                 )));
             }
@@ -365,7 +365,7 @@ pub(crate) fn validate_skip_rules(
         return Err(AppError::Config(format!(
             "ensemble.output references potentially-absent step '{}' — the single-output \
              contract has no null channel; use ensemble.outputs (alias = null when \
-             absent, D5)",
+             absent)",
             output_step.name
         )));
     }
@@ -577,7 +577,7 @@ pub(crate) fn build_chains(
                     return Err(AppError::Config(format!(
                         "streaming step '{}' has no consumer and is not the DAG \
                          output step — the DAG mixes a pipeline chain with an \
-                         orphan streaming step (P-R5)",
+                         orphan streaming step",
                         steps[s].name
                     )));
                 }
@@ -587,7 +587,7 @@ pub(crate) fn build_chains(
                 if *field_ref {
                     return Err(AppError::Config(format!(
                         "streaming step '{}' output must be referenced whole \
-                         ($step), not field-projected (P-R2)",
+                         ($step), not field-projected",
                         steps[s].name
                     )));
                 }
@@ -604,13 +604,13 @@ pub(crate) fn build_chains(
                             "pipeline chain step '{}' consumes streaming step \
                              '{}' but is not streaming — the pipeline chain \
                              tail must be a streaming step; unary consumers \
-                             on a chain are not defined (D26)",
+                             on a chain are not defined",
                             steps[c].name, steps[cur].name
                         )));
                     }
                     if visited.contains(&c) {
                         return Err(AppError::Config(format!(
-                            "pipeline chains share step '{}' (P-R4)",
+                            "pipeline chains share step '{}'",
                             steps[c].name
                         )));
                     }
@@ -622,7 +622,7 @@ pub(crate) fn build_chains(
                             if *field_ref2 {
                                 return Err(AppError::Config(format!(
                                     "streaming step '{}' output must be referenced \
-                                     whole ($step), not field-projected (P-R2)",
+                                     whole ($step), not field-projected",
                                     steps[c].name
                                 )));
                             }
@@ -632,7 +632,7 @@ pub(crate) fn build_chains(
                         Some(_) => {
                             return Err(AppError::Config(format!(
                                 "streaming step '{}' output has multiple \
-                                 consumers (P-R1)",
+                                 consumers",
                                 steps[c].name
                             )));
                         }
@@ -642,7 +642,7 @@ pub(crate) fn build_chains(
                 if tail != output_step {
                     return Err(AppError::Config(format!(
                         "pipeline chain tail '{}' must be the DAG output step \
-                         (config last step, or the explicit `output:`) (P-R3)",
+                         (config last step, or the explicit `output:`)",
                         steps[tail].name
                     )));
                 }
@@ -650,7 +650,7 @@ pub(crate) fn build_chains(
             }
             Some(_) => {
                 return Err(AppError::Config(format!(
-                    "streaming step '{}' output has multiple consumers (P-R1)",
+                    "streaming step '{}' output has multiple consumers",
                     steps[s].name
                 )));
             }
@@ -669,7 +669,7 @@ pub(crate) fn validate_stream_rules(
     }
     if stream_steps.len() > 1 {
         return Err(AppError::Config(
-            "at most one streaming step per ensemble DAG (rule 3)".to_string(),
+            "at most one streaming step per ensemble DAG".to_string(),
         ));
     }
     let tail = stream_steps[0];
@@ -687,7 +687,7 @@ pub(crate) fn validate_stream_rules(
         .unwrap_or(false);
     if !in_last_layer {
         return Err(AppError::Config(format!(
-            "streaming step '{}' must be in the last topological layer (rule 1); \
+            "streaming step '{}' must be in the last topological layer; \
              steps in later layers would silently never execute",
             tail.name
         )));

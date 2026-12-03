@@ -694,7 +694,7 @@ mod tests {
         }
         assert!(
             items.iter().any(|i| i.is_err()),
-            "F-11 (D35): a mid-stream client-deadline expiry must end the \
+            "a mid-stream client-deadline expiry must end the \
              decoupled stream with an Err(Status) item; the current \
              Err(elapsed) arm only breaks, so the client sees a clean \
              end-of-stream indistinguishable from the worker's normal EOF \
@@ -831,12 +831,12 @@ mod tests {
             .expect_err("an unbindable worker endpoint must fail the stream open");
         assert!(
             !err.message().contains(&endpoint),
-            "D4: the client-visible Status must not leak the internal endpoint; got: {}",
+            "the client-visible Status must not leak the internal endpoint; got: {}",
             err.message()
         );
         assert!(
             !err.message().contains("ipc://"),
-            "D4: no transport endpoint may appear in the Status message; got: {}",
+            "no transport endpoint may appear in the Status message; got: {}",
             err.message()
         );
     }

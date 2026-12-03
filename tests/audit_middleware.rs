@@ -80,7 +80,7 @@ fn test_audit_control_grpc_admin_interceptor_generates_request_id_when_absent() 
         .expect("interceptor must fill RequestContext");
     assert!(
         uuid::Uuid::parse_str(&cx.request_id).is_ok(),
-        "蓝图 §4.0.1 + D27：request_id 须 UUID v4 兜底（HTTP observability 与 gRPC \
+        "request_id 须 UUID v4 兜底（HTTP observability 与 gRPC \
          inference finalize 均如此）；Admin 审计需要可关联的 request_id，实际为空串 {:?}",
         cx.request_id
     );
@@ -118,11 +118,11 @@ async fn test_audit_parity_grpc_admission_rejection_echoes_request_id() {
             .get("x-request-id")
             .and_then(|v| v.to_str().ok()),
         Some("echo-rid-admission"),
-        "P2-2（蓝图 §4.1）：错误路径须回显 x-request-id（对齐 HTTP observability 错误路径）；\
+        "错误路径须回显 x-request-id（对齐 HTTP observability 错误路径）；\
          admission 拒绝发生在 echo 包装之前，当前无回显"
     );
     assert!(
         err.metadata().contains_key("x-processing-time-ms"),
-        "P2-2：错误路径须回显 x-processing-time-ms"
+        "错误路径须回显 x-processing-time-ms"
     );
 }

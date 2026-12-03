@@ -1868,8 +1868,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(!root_artifact.exists(), "root .lma must be removed (G5)");
-        assert!(!copy.exists(), ".artifacts copy must be removed (G5)");
+        assert!(!root_artifact.exists(), "root .lma must be removed");
+        assert!(!copy.exists(), ".artifacts copy must be removed");
 
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
@@ -1986,8 +1986,8 @@ mod tests {
             !repo.join("mymodel").exists(),
             "whole model dir must be removed"
         );
-        assert!(!root_artifact.exists(), "root .lma must be removed (G5)");
-        assert!(!copy.exists(), ".artifacts copy must be removed (G5)");
+        assert!(!root_artifact.exists(), "root .lma must be removed");
+        assert!(!copy.exists(), ".artifacts copy must be removed");
 
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }

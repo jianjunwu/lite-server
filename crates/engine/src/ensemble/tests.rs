@@ -12,6 +12,10 @@ use tokio::time::Duration;
 
 use super::*;
 
+fn assert_err_contains(err: &AppError, needle: &str) {
+    assert!(err.to_string().contains(needle), "{err}");
+}
+
 #[test]
 fn test_validate_dag_ok() {
     let steps = vec![
@@ -539,7 +543,7 @@ fn p2_unary_response_raw_eligible_requires_valid_json() {
     .unwrap();
     assert!(
         matches!(value, EnsembleValue::RawJson(r) if r.bytes.as_ref() == br#"{"ok": 1}"#),
-        "valid JSON stays unparsed raw bytes (P2①)"
+        "valid JSON stays unparsed raw bytes"
     );
     let bad = pb::SingleResponse {
         data: Bytes::from_static(b"{oops"),
@@ -557,7 +561,7 @@ fn p2_unary_response_raw_eligible_requires_valid_json() {
     .unwrap_err();
     assert!(
         err.to_string().contains("invalid JSON"),
-        "invalid JSON must error even when raw-eligible (splice safety, C5), got: {err}"
+        "invalid JSON must error even when raw-eligible (splice safety), got: {err}"
     );
 }
 
@@ -892,7 +896,7 @@ fn pipeline_r1_two_consumers_rejected() {
     let err = build_chains(&steps, 2).unwrap_err();
     assert!(
         err.to_string().contains("consumer"),
-        "P-R1 must name the consumer rule, got: {err}"
+        "a streaming step with multiple consumers must be rejected, got: {err}"
     );
 }
 
@@ -907,7 +911,7 @@ fn pipeline_r2_whole_ref_only_rejected() {
     let err = build_chains(&steps, 1).unwrap_err();
     assert!(
         err.to_string().contains("whole"),
-        "P-R2 must reject field references, got: {err}"
+        "a field-projected streaming output must be rejected, got: {err}"
     );
 }
 
@@ -923,7 +927,7 @@ fn pipeline_d26_unary_consumer_rejected() {
     let err = build_chains(&steps, 1).unwrap_err();
     assert!(
         err.to_string().contains("streaming") || err.to_string().contains("tail"),
-        "D26 must reject the unary-consumer chain form, got: {err}"
+        "a unary consumer on a pipeline chain must be rejected, got: {err}"
     );
 }
 
@@ -941,7 +945,7 @@ fn pipeline_r5_mixed_forms_rejected() {
     let err = build_chains(&steps, 1).unwrap_err();
     assert!(
         err.to_string().contains("streaming step"),
-        "P-R5 must reject chain + orphan streaming step, got: {err}"
+        "chain + orphan streaming step must be rejected, got: {err}"
     );
 }
 
@@ -1178,7 +1182,7 @@ async fn p0_cache_single_flight_only_one_parse() {
     assert_eq!(
         parse_count.load(Ordering::SeqCst),
         1,
-        "concurrent first requests must parse exactly once (single-flight, review ④)"
+        "concurrent first requests must parse exactly once (single-flight)"
     );
     for p in &plans {
         assert!(
@@ -1587,7 +1591,7 @@ ensemble:
     let res = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"));
     assert!(
         res.is_err(),
-        "streaming step not in the last topological layer must be rejected (rule 1); \
+        "streaming step not in the last topological layer must be rejected; \
              accepting it silently drops step c from execution"
     );
 }
@@ -1622,7 +1626,7 @@ ensemble:
     let res = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"));
     assert!(
         res.is_err(),
-        "unknown step field `strem` must be rejected (D24 deny_unknown_fields); \
+        "unknown step field `strem` must be rejected (deny_unknown_fields); \
              silently ignoring it disables streaming without any error"
     );
 }
@@ -1733,7 +1737,7 @@ ensemble:
     let res = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"));
     assert!(
         res.is_err(),
-        "output pointing away from the streaming step must be rejected (D11)"
+        "output pointing away from the streaming step must be rejected"
     );
 }
 
@@ -1758,7 +1762,7 @@ ensemble:
 "#;
     let plan = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml")).unwrap();
     assert_eq!(plan.steps[0].version, None);
-    assert_eq!(plan.steps[1].version, None, "\"latest\" == omitted (E4)");
+    assert_eq!(plan.steps[1].version, None, "\"latest\" == omitted");
     assert_eq!(plan.steps[2].version.as_deref(), Some("1"));
 }
 
@@ -2068,7 +2072,7 @@ fn e3_params_rejected_with_binary_input() {
     .into();
     let params: HashMap<String, Value> = [("temperature".to_string(), json!(0.7))].into();
     let res = assemble_step_payload("s", &resolved, &params, None);
-    assert!(res.is_err(), "params × Binary input must be rejected (E3)");
+    assert!(res.is_err(), "params × Binary input must be rejected");
 }
 
 // ===== Step timeout tests =====
@@ -2332,7 +2336,7 @@ fn mimo2_json_alias_projection() {
       inputs: {x: "$a.score"}
 "#;
     let plan = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect("json alias declarations must parse (MIMO②)");
+        .expect("json alias declarations must parse");
     assert_eq!(plan.input_mode(1), Some(InputMode::GroupJson));
 
     // Materialize: explicit nested path + default `$.<alias>` path.
@@ -2410,11 +2414,11 @@ fn mimo2_json_alias_projection() {
 fn mimo2_r6_alias_name_and_path_validation() {
     let bad_name = "ensemble:\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      outputs:\n        9bad:\n          type: json\n      inputs: {x: \"$request\"}\n    - name: b\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$a.9bad\"}\n";
     let err = parse_ensemble_plan(bad_name, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("invalid alias name must be rejected (R6)");
+        .expect_err("invalid alias name must be rejected");
     assert!(err.to_string().contains("alias"), "got: {err}");
     let bad_path = "ensemble:\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      outputs:\n        score:\n          type: json\n          path: \"out[0].score\"\n      inputs: {x: \"$request\"}\n    - name: b\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$a.score\"}\n";
     let err = parse_ensemble_plan(bad_path, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("array-subscript paths must be rejected (D29)");
+        .expect_err("array-subscript paths must be rejected");
     assert!(err.to_string().contains("path"), "got: {err}");
 }
 
@@ -2432,12 +2436,12 @@ fn e8_when_parse_and_whitelist() {
     // Non-whitelisted $request field → rejected.
     let bad = "ensemble:\n  inputs:\n    mode:\n      type: json\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      when: \"$request.nope == 'x'\"\n      inputs: {x: \"$inputs.mode\"}\n    - name: t\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$inputs.mode\"}\n";
     let err = parse_ensemble_plan(bad, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("non-whitelisted request field must be rejected (R16)");
+        .expect_err("non-whitelisted request field must be rejected");
     assert!(err.to_string().contains("nope"), "got: {err}");
     // Unknown input → rejected.
     let bad = "ensemble:\n  inputs:\n    mode:\n      type: json\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      when: \"$inputs.nope == 'x'\"\n      inputs: {x: \"$inputs.mode\"}\n    - name: t\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$inputs.mode\"}\n";
     let err = parse_ensemble_plan(bad, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("undeclared input in when must be rejected (R16)");
+        .expect_err("undeclared input in when must be rejected");
     assert!(err.to_string().contains("nope"), "got: {err}");
     // Malformed expression → rejected.
     let bad = "ensemble:\n  inputs:\n    mode:\n      type: json\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      when: \"$request.dag === 'x'\"\n      inputs: {x: \"$inputs.mode\"}\n    - name: t\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$inputs.mode\"}\n";
@@ -2452,7 +2456,7 @@ fn e8_when_parse_and_whitelist() {
 fn e8_when_x_stream_rejected() {
     let yaml = "ensemble:\n  steps:\n    - name: tail\n      model: m\n      version: \"1\"\n      stream: true\n      when: \"$request.dag == 'fast'\"\n      inputs: {x: \"$request\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("when × stream must be rejected (D34)");
+        .expect_err("when × stream must be rejected");
     assert!(err.to_string().contains("when"), "got: {err}");
 }
 
@@ -2509,7 +2513,7 @@ fn e8_when_eval_semantics() {
     // skipped), and `$inputs.opt == null` is true.
     assert!(
         !eval_when(plan.steps[4].when.as_ref().unwrap(), &opts, &context).unwrap(),
-        "absent != null must be false (absence compares as null, §5.5.8)"
+        "absent != null must be false (absence compares as null)"
     );
     assert!(
         eval_when(plan.steps[5].when.as_ref().unwrap(), &opts, &context).unwrap(),
@@ -2535,7 +2539,7 @@ fn e8_dags_form_forbids_top_level_fields() {
 fn e8_per_set_independent_validation() {
     let yaml = "ensemble:\n  dags:\n    default:\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {x: \"$request\"}\n    broken:\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          on_error: skip\n          inputs: {x: \"$request\"}\n        - name: b\n          model: m2\n          version: \"1\"\n          inputs: {x: \"$a\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("a broken set must fail the load (R15)");
+        .expect_err("a broken set must fail the load");
     assert!(
         err.to_string().contains("broken"),
         "must name the set: {err}"
@@ -2561,7 +2565,7 @@ fn e8_select_dag_set() {
     let err = select_dag_set(&plan, Some("nope")).unwrap_err();
     assert!(
         matches!(err, AppError::InvalidRequestBody(_)),
-        "unknown dag → 400 (D22), got {err:?}"
+        "unknown dag → 400, got {err:?}"
     );
     assert!(err.to_string().contains("nope"), "got: {err}");
     // Single-form plan + selector → 400.
@@ -2620,8 +2624,8 @@ const D41_YAML: &str = "ensemble:\n  dag_selector: \"$request.modelName\"\n  dag
 fn d41_selector_requires_dags_form() {
     let yaml = "ensemble:\n  dag_selector: \"$request.modelName\"\n  steps:\n    - name: a\n      model: m\n      version: \"1\"\n      inputs: {x: \"$request\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("single-set form + dag_selector must be rejected (R20)");
-    assert!(err.to_string().contains("(R20)"), "got: {err}");
+        .expect_err("single-set form + dag_selector must be rejected");
+    assert_err_contains(&err, "requires the dags form");
 }
 
 /// The selector ref must be `$request.<path>` — non-empty dot
@@ -2640,8 +2644,8 @@ fn d41_selector_ref_shape() {
             "ensemble:\n  dag_selector: \"{bad}\"\n  dags:\n    default:\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {{x: \"$request\"}}\n"
         );
         let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-            .expect_err("bad selector ref must be rejected (R21)");
-        assert!(err.to_string().contains("(R21)"), "ref '{bad}', got: {err}");
+            .expect_err("bad selector ref must be rejected");
+        assert_err_contains(&err, "ensemble.dag_selector");
     }
     for (good, want) in [
         ("$request.modelName", vec!["modelName"]),
@@ -2672,8 +2676,8 @@ fn d41_selector_ref_shape() {
 fn d41_selector_forbids_mimo_sets() {
     let yaml = "ensemble:\n  dag_selector: \"$request.modelName\"\n  dags:\n    default:\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {x: \"$request\"}\n    named:\n      inputs:\n        text:\n          type: json\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {x: \"$inputs.text\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("selector + declared-inputs set must be rejected (R22)");
-    assert!(err.to_string().contains("(R22)"), "got: {err}");
+        .expect_err("selector + declared-inputs set must be rejected");
+    assert_err_contains(&err, "requires anonymous-root sets");
 }
 
 /// Resolution against the request root — missing/null → None
@@ -2706,7 +2710,7 @@ fn d41_selector_resolution() {
             matches!(err, AppError::InvalidRequestBody(_)),
             "got {err:?}"
         );
-        assert!(err.to_string().contains("(D41)"), "got: {err}");
+        assert_err_contains(&err, "resolved to a non-string value");
         assert!(err.to_string().contains("$request.modelName"), "got: {err}");
     }
     // Array root → 400: the streaming aggregators (WS/h2/gRPC bidi)
@@ -2717,7 +2721,7 @@ fn d41_selector_resolution() {
         matches!(err, AppError::InvalidRequestBody(_)),
         "got {err:?}"
     );
-    assert!(err.to_string().contains("(D41)"), "got: {err}");
+    assert_err_contains(&err, "request root is a JSON array");
     assert!(err.to_string().contains("$request.modelName"), "got: {err}");
     // Scalar root → field absent → None (default), unchanged.
     assert_eq!(resolve(json!("fast")).unwrap(), None);
@@ -2776,8 +2780,8 @@ fn d41_selector_forbids_empty_inputs_decl() {
     // before the container check this test pins.
     let yaml = "ensemble:\n  dag_selector: \"$request.modelName\"\n  dags:\n    default:\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {x: \"$request\"}\n    named:\n      inputs: {}\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("selector + empty declared-inputs set must be rejected (R22)");
-    assert!(err.to_string().contains("(R22)"), "got: {err}");
+        .expect_err("selector + empty declared-inputs set must be rejected");
+    assert_err_contains(&err, "requires anonymous-root sets");
 }
 
 // === Multi-sink outputs ===
@@ -2787,7 +2791,7 @@ fn d41_selector_forbids_empty_inputs_decl() {
 fn e7_output_x_outputs_mutually_exclusive() {
     let yaml = "ensemble:\n  output: \"$a\"\n  outputs:\n    answer: \"$a\"\n  steps:\n    - name: a\n      model: m\n      version: \"1\"\n      inputs: {x: \"$request\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("output × outputs must be rejected (E7)");
+        .expect_err("output × outputs must be rejected");
     assert!(err.to_string().contains("outputs"), "got: {err}");
 }
 
@@ -2797,16 +2801,16 @@ fn e7_output_x_outputs_mutually_exclusive() {
 fn e7_r13_outputs_ref_validation() {
     let bad = "ensemble:\n  outputs:\n    answer: \"$nope\"\n  steps:\n    - name: a\n      model: m\n      version: \"1\"\n      inputs: {x: \"$request\"}\n";
     let err = parse_ensemble_plan(bad, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("unknown outputs ref must be rejected (R13)");
+        .expect_err("unknown outputs ref must be rejected");
     assert!(err.to_string().contains("nope"), "got: {err}");
     // Skip-step alias is the null channel.
     let ok = "ensemble:\n  outputs:\n    answer: \"$may\"\n  steps:\n    - name: may\n      model: m1\n      version: \"1\"\n      on_error: skip\n      inputs: {x: \"$request\"}\n    - name: main\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$request\"}\n";
     parse_ensemble_plan(ok, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect("skip-step outputs alias must parse (D5)");
+        .expect("skip-step outputs alias must parse");
     // Declared-step alias refs ($stepX.ALIAS) are legal sink refs.
     let ok = "ensemble:\n  outputs:\n    thumb: \"$a.crop\"\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      outputs:\n        crop:\n          type: binary\n      inputs: {x: \"$request\"}\n    - name: b\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$request\"}\n";
     parse_ensemble_plan(ok, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect("declared-alias sink refs must parse (R13)");
+        .expect("declared-alias sink refs must parse");
 }
 
 /// Outputs × streaming — exactly ONE alias pointing at the
@@ -2817,16 +2821,16 @@ fn e7_r14_streaming_outputs_sole_alias() {
     // Sole alias pointing at the streaming step → ok.
     let ok = base.replace("{out}", "    answer: \"$tail\"\n");
     parse_ensemble_plan(&ok, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect("sole streaming alias must parse (D11)");
+        .expect("sole streaming alias must parse");
     // Two aliases → rejected.
     let two = base.replace("{out}", "    a: \"$tail\"\n    b: \"$pre\"\n");
     let err = parse_ensemble_plan(&two, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("multi-alias outputs on a streaming DAG must be rejected (D11)");
+        .expect_err("multi-alias outputs on a streaming DAG must be rejected");
     assert!(err.to_string().contains("alias"), "got: {err}");
     // Alias NOT pointing at the streaming step → rejected.
     let wrong = base.replace("{out}", "    answer: \"$pre\"\n");
     let err = parse_ensemble_plan(&wrong, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("outputs not referencing the streaming step must be rejected (R14)");
+        .expect_err("outputs not referencing the streaming step must be rejected");
     assert!(err.to_string().contains("stream"), "got: {err}");
 }
 
@@ -2871,7 +2875,7 @@ fn e7_build_response_envelope() {
     assert_eq!(
         outs[3],
         json!({"name": "maybe", "data": null}),
-        "absent alias → null (D5)"
+        "absent alias → null"
     );
 }
 
@@ -2909,12 +2913,12 @@ fn mimo_r1_invalid_input_name_and_missing_type() {
                 "ensemble:\n  inputs:\n    {bad}:\n      type: json\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      inputs: {{x: \"$inputs.{bad}\"}}\n"
             );
         let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-            .expect_err(&format!("input name '{bad}' must be rejected (R1)"));
+            .expect_err(&format!("input name '{bad}' must be rejected"));
         assert!(err.to_string().contains("input"), "got: {err}");
     }
     let yaml = "ensemble:\n  inputs:\n    a: {}\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      inputs: {x: \"$inputs.a\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("missing type must be rejected (R1)");
+        .expect_err("missing type must be rejected");
     assert!(err.to_string().contains("type"), "got: {err}");
 }
 
@@ -2938,7 +2942,7 @@ fn mimo_r2_decl_field_type_gating() {
         match name {
             "default" => {
                 parse_ensemble_plan(&binary_yaml, &PathBuf::from("/nonexistent/config.yaml"))
-                    .expect_err("default on binary must be rejected (R2)");
+                    .expect_err("default on binary must be rejected");
                 // required defaults true and conflicts with a default —
                 // the legal default-on-json form declares required: false.
                 let json_optional = json_yaml.replace(
@@ -2959,7 +2963,7 @@ fn mimo_r2_decl_field_type_gating() {
     // required: true + default → semantic contradiction.
     let yaml = "ensemble:\n  inputs:\n    a:\n      type: json\n      required: true\n      default: 1\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      inputs: {x: \"$inputs.a\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("required+default must be rejected (R2)");
+        .expect_err("required+default must be rejected");
     assert!(err.to_string().contains("default"), "got: {err}");
 }
 
@@ -2969,7 +2973,7 @@ fn mimo_r2_decl_field_type_gating() {
 fn mimo_r3_binary_input_path_projection_rejected() {
     let yaml = "ensemble:\n  inputs:\n    img:\n      type: binary\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      inputs: {x: \"$inputs.img.crop\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("binary input path projection must be rejected (R3)");
+        .expect_err("binary input path projection must be rejected");
     assert!(err.to_string().contains("binary"), "got: {err}");
 }
 
@@ -2981,7 +2985,7 @@ fn mimo_r4_conditional_step_rules() {
     // Downstream reference to a conditional step → rejected.
     let yaml = "ensemble:\n  inputs:\n    opt:\n      type: json\n      required: false\n  steps:\n    - name: cond\n      model: m1\n      version: \"1\"\n      inputs: {x: \"$inputs.opt\"}\n    - name: consumer\n      model: m2\n      version: \"1\"\n      inputs: {y: \"$cond\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("conditional step downstream reference must be rejected (R4)");
+        .expect_err("conditional step downstream reference must be rejected");
     assert!(
         err.to_string().contains("optional") || err.to_string().contains("conditional"),
         "got: {err}"
@@ -2989,12 +2993,12 @@ fn mimo_r4_conditional_step_rules() {
     // Conditional × stream → rejected.
     let yaml = "ensemble:\n  inputs:\n    opt:\n      type: json\n      required: false\n  steps:\n    - name: tail\n      model: m1\n      version: \"1\"\n      stream: true\n      inputs: {x: \"$inputs.opt\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("conditional streaming step must be rejected (D34)");
+        .expect_err("conditional streaming step must be rejected");
     let _ = err; // the rejection itself is the assertion
                  // With a default the value is always present — NOT conditional.
     let yaml = "ensemble:\n  inputs:\n    opt:\n      type: json\n      required: false\n      default: \"x\"\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      inputs: {x: \"$inputs.opt\"}\n    - name: b\n      model: m2\n      version: \"1\"\n      inputs: {y: \"$a\"}\n";
     parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect("default-carrying input must not make a step conditional (R4)");
+        .expect("default-carrying input must not make a step conditional");
     // An unreferenced conditional step is legal (outputs alias null
     // later) — the output step stays non-conditional.
     let yaml = "ensemble:\n  inputs:\n    a:\n      type: json\n    opt:\n      type: json\n      required: false\n  steps:\n    - name: cond\n      model: m1\n      version: \"1\"\n      inputs: {x: \"$inputs.opt\"}\n    - name: main\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$inputs.a\"}\n";
@@ -3009,12 +3013,12 @@ fn mimo_r5_namespace_gating() {
     // Legacy config referencing $inputs → error (namespace undeclared).
     let yaml = "ensemble:\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      inputs: {x: \"$inputs.a\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("$inputs in a legacy config must be rejected (R5)");
+        .expect_err("$inputs in a legacy config must be rejected");
     let _ = err;
     // Declared config referencing $request (anonymous root) → error.
     let yaml = "ensemble:\n  inputs:\n    a:\n      type: json\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      inputs: {x: \"$request\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("$request in a declared config must be rejected (R5)");
+        .expect_err("$request in a declared config must be rejected");
     let _ = err;
 }
 
@@ -3044,7 +3048,7 @@ fn mimo_r12_input_mode_dispatch() {
         &steps("        x: \"$inputs.a\"\n        y: \"$inputs.img\""),
         &PathBuf::from("/nonexistent/config.yaml"),
     )
-    .expect_err("mixed json/binary inputs must be rejected (R12)");
+    .expect_err("mixed json/binary inputs must be rejected");
     assert!(err.to_string().contains("binary"), "got: {err}");
 }
 
@@ -3054,7 +3058,7 @@ fn mimo_r12_input_mode_dispatch() {
 fn mimo_r9_params_x_binary_static_rejection() {
     let yaml = "ensemble:\n  inputs:\n    img:\n      type: binary\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      params:\n        t: 0.7\n      inputs: {x: \"$inputs.img\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("params × binary must be rejected at parse (R9)");
+        .expect_err("params × binary must be rejected at parse");
     assert!(err.to_string().contains("params"), "got: {err}");
 }
 
@@ -3292,7 +3296,7 @@ fn mimo_lsbe1_split_envelope() {
 fn mimo_r10_streaming_step_outputs_rejected() {
     let yaml = "ensemble:\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      stream: true\n      outputs:\n        crop:\n          type: binary\n      inputs: {x: \"$request\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("streaming step.outputs must be rejected (R10)");
+        .expect_err("streaming step.outputs must be rejected");
     assert!(err.to_string().contains("outputs"), "got: {err}");
 }
 
@@ -3303,17 +3307,17 @@ fn mimo_r7_r8_binary_alias_disambiguation() {
     // Whole ref on a declared step → rejected.
     let yaml = "ensemble:\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      outputs:\n        crop:\n          type: binary\n      inputs: {x: \"$request\"}\n    - name: b\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$a\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("whole ref on a declared step must be rejected (R7)");
+        .expect_err("whole ref on a declared step must be rejected");
     let _ = err;
     // Unknown alias → rejected.
     let yaml = "ensemble:\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      outputs:\n        crop:\n          type: binary\n      inputs: {x: \"$request\"}\n    - name: b\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$a.other\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("unknown alias must be rejected (R7)");
+        .expect_err("unknown alias must be rejected");
     let _ = err;
     // Binary alias with a further path → rejected.
     let yaml = "ensemble:\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      outputs:\n        crop:\n          type: binary\n      inputs: {x: \"$request\"}\n    - name: b\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$a.crop.x\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("binary alias path must be rejected (R8)");
+        .expect_err("binary alias path must be rejected");
     let _ = err;
     // Legal: whole binary alias.
     let yaml = "ensemble:\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      outputs:\n        crop:\n          type: binary\n      inputs: {x: \"$request\"}\n    - name: b\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$a.crop\"}\n";
@@ -3516,7 +3520,7 @@ fn test_audit_outputs_ref_inputs_namespace_rejected_legacy() {
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml")).unwrap_err();
     assert!(
         err.to_string().contains("inputs"),
-        "a legacy $inputs namespace ref in outputs must be a config error (R5), got: {err}"
+        "a legacy $inputs namespace ref in outputs must be a config error, got: {err}"
     );
 }
 
@@ -3612,11 +3616,8 @@ fn test_audit_dags_tolerated_binary_element_consumes_tail() {
 fn audit_c1_outputs_binary_alias_path_rejected_r8() {
     let yaml = "ensemble:\n  steps:\n    - name: enc\n      model: m1\n      version: \"1\"\n      outputs:\n        crop:\n          type: binary\n          path: \"$.crop\"\n      inputs: {x: \"$request\"}\n  outputs:\n    thumb: \"$enc.crop.foo\"\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("a path projection on a declared BINARY alias must be parse-rejected (R8)");
-    assert!(
-        err.to_string().contains("R8") || err.to_string().contains("binary"),
-        "got: {err}"
-    );
+        .expect_err("a path projection on a declared BINARY alias must be parse-rejected");
+    assert!(err.to_string().contains("binary"), "got: {err}");
 }
 
 /// build_response's null channel is for ABSENT
@@ -3632,7 +3633,7 @@ fn audit_c2_build_response_propagates_non_absence_errors() {
         "ensemble:\n  steps:\n    - name: s1\n      model: m1\n      version: \"1\"\n      inputs: {x: \"$request\"}\n  outputs:\n    thumb: \"$s1.thumb\"\n",
         &PathBuf::from("/nonexistent/config.yaml"),
     )
-    .expect("legacy single-field outputs ref parses (R13)");
+    .expect("legacy single-field outputs ref parses");
     let mut context = HashMap::new();
     // s1 ran and returned BINARY (worker non-JSON media type) — the alias
     // ref `$s1.thumb` is a field projection on bytes: a type error, NOT an
@@ -3649,7 +3650,7 @@ fn audit_c2_build_response_propagates_non_absence_errors() {
     let result = build_response(&plan, "demo", &context, &HashMap::new());
     assert!(
         result.is_err(),
-        "a type error on an outputs alias must fail the request, not emit data:null (D5 covers absence only); got Ok"
+        "a type error on an outputs alias must fail the request, not emit data:null; got Ok"
     );
 }
 
@@ -3663,7 +3664,7 @@ fn audit_c2_build_response_propagates_non_absence_errors() {
 fn audit_c3_output_multi_segment_field_rejected() {
     let yaml = "ensemble:\n  steps:\n    - name: s1\n      model: m1\n      version: \"1\"\n      inputs: {x: \"$request\"}\n    - name: s2\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$s1\"}\n  output: \"$s2.a.b\"\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("multi-segment ensemble.output field must be parse-rejected (B5 parity)");
+        .expect_err("multi-segment ensemble.output field must be parse-rejected");
     assert!(
         err.to_string().contains("output") || err.to_string().contains("segment"),
         "got: {err}"
@@ -3742,7 +3743,7 @@ fn audit_c6_duplicate_envelope_input_names_rejected() {
     let result = parse_root_inputs(EnsembleValue::Json(dup), Some(&decl), false);
     assert!(
         result.is_err(),
-        "duplicate envelope input names must be a 400 (R18), not silent last-wins overwrite; got {result:?}"
+        "duplicate envelope input names must be a 400, not silent last-wins overwrite; got {result:?}"
     );
 }
 
@@ -3758,8 +3759,8 @@ fn d17_binary_frames_concat_with_first_content_type() {
         .unwrap();
     match agg.finish().unwrap() {
         EnsembleValue::Binary(b, ct, ..) => {
-            assert_eq!(b.as_ref(), b"\x01\x02\x03", "byte concat (D17-1)");
-            assert_eq!(ct, "image/png", "content-type from the FIRST frame (D17-1)");
+            assert_eq!(b.as_ref(), b"\x01\x02\x03", "byte concat");
+            assert_eq!(ct, "image/png", "content-type from the FIRST frame");
         }
         other => panic!("binary expected, got {other:?}"),
     }
@@ -3785,7 +3786,7 @@ fn d17_json_frames_aggregate_to_array_single_unwrapped() {
         .unwrap();
     match agg.finish().unwrap() {
         EnsembleValue::Json(Value::Array(items)) => {
-            assert_eq!(items.len(), 2, "multi Json frames → array (D17-2)")
+            assert_eq!(items.len(), 2, "multi Json frames → array")
         }
         other => panic!("array expected, got {other:?}"),
     }
@@ -3802,7 +3803,7 @@ fn d3_aggregation_cap_is_payload_too_large() {
         .unwrap_err();
     assert!(
         matches!(err, AppError::PayloadTooLarge { .. }),
-        "D3 cap breach → PayloadTooLarge, got {err:?}"
+        "cap breach → PayloadTooLarge, got {err:?}"
     );
 }
 
@@ -4337,7 +4338,7 @@ async fn chain_consumer_removes_sub_stream_handles_on_completion() {
     assert_eq!(
         h.handles.lock().unwrap().len(),
         0,
-        "every terminated sub-stream's handle must be removed (L1)"
+        "every terminated sub-stream's handle must be removed"
     );
 }
 
@@ -4377,7 +4378,7 @@ async fn chain_consumer_removes_sub_stream_handle_on_error() {
     assert_eq!(
         h.handles.lock().unwrap().len(),
         0,
-        "a failed sub-stream's handle must be removed (L1)"
+        "a failed sub-stream's handle must be removed"
     );
 }
 
@@ -4422,7 +4423,7 @@ async fn chain_consumer_removes_head_handle_when_upstream_terminates() {
     assert_eq!(
         h.handles.lock().unwrap().len(),
         0,
-        "the terminated head stream's handle must be removed (L1)"
+        "the terminated head stream's handle must be removed"
     );
 }
 
@@ -4597,7 +4598,7 @@ async fn test_audit_data_chain_chunk_request_id_double_suffixes_step_name() {
         .expect("the worker must observe the per-chunk sub-stream's StreamOpen");
     assert_eq!(
         rid, "req-1:tail:0",
-        "D20: the per-chunk sub-call request_id must be {{parent}}:{{step}}:{{chunk_seq}}; \
+        "the per-chunk sub-call request_id must be {{parent}}:{{step}}:{{chunk_seq}}; \
          the step name is suffixed twice (consumer + execute_stream_step)"
     );
 }
@@ -4664,7 +4665,7 @@ async fn test_tail_stream_request_id_keeps_parent_step_format() {
         .expect("the worker must observe the tail stream's StreamOpen");
     assert_eq!(
         rid, "req-9:tail",
-        "the non-chain tail request_id must stay {{parent}}:{{step}} after B8"
+        "the non-chain tail request_id must stay {{parent}}:{{step}}"
     );
 }
 
@@ -4721,7 +4722,7 @@ async fn chain_consumer_downstream_close_stops_substream_churn() {
     }
     assert_eq!(
         opens, 1,
-        "O6: a dead downstream must stop the per-chunk sub-stream churn — \
+        "a dead downstream must stop the per-chunk sub-stream churn — \
          exactly 1 Open (the in-flight one), got {opens}"
     );
 }
@@ -4831,7 +4832,7 @@ async fn chain_consumer_mid_hop_honors_client_overall_deadline() {
 
     assert!(
         saw_error,
-        "GAP-7: the mid hop must emit an Error frame when the client overall \
+        "the mid hop must emit an Error frame when the client overall \
          deadline fires (timeout_secs=30s must not mask it)"
     );
     assert!(
@@ -4873,8 +4874,8 @@ fn r23_forward_headers_are_lowercased() {
     );
     // TraceParent is server-managed → rejected; use two plain names instead.
     let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("traceparent is server-managed (R23)");
-    assert!(err.to_string().contains("(R23)"), "got: {err}");
+        .expect_err("traceparent is server-managed");
+    assert!(err.to_string().contains("forward_headers"), "got: {err}");
 
     let yaml = single_step_yaml(
         "      inputs: {x: \"$request\"}\n      forward_headers: [\"X-Tenant-Id\", \"X-Trace-Id\"]\n",
@@ -4901,8 +4902,8 @@ fn r23_rejects_server_managed_headers() {
             "      inputs: {{x: \"$request\"}}\n      forward_headers: [\"{name}\"]\n"
         ));
         let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-            .expect_err(&format!("{name} must be rejected (R23)"));
-        assert!(err.to_string().contains("(R23)"), "{name}: got {err}");
+            .expect_err(&format!("{name} must be rejected"));
+        assert_err_contains(&err, "forward_headers");
     }
 }
 
@@ -4928,7 +4929,7 @@ fn r23_rejects_server_control_namespace() {
                 "{name} must be rejected (server control namespace)"
             ));
         assert!(
-            err.to_string().contains("(R23)") && err.to_string().contains("x-lite-*"),
+            err.to_string().contains("forward_headers") && err.to_string().contains("x-lite-*"),
             "{name}: the error must name the reserved namespace, got {err}"
         );
     }
@@ -4943,8 +4944,8 @@ fn r23_rejects_transport_headers() {
             "      inputs: {{x: \"$request\"}}\n      forward_headers: [\"{name}\"]\n"
         ));
         let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-            .expect_err(&format!("{name} must be rejected (R23)"));
-        assert!(err.to_string().contains("(R23)"), "{name}: got {err}");
+            .expect_err(&format!("{name} must be rejected"));
+        assert_err_contains(&err, "forward_headers");
     }
 }
 
@@ -4955,15 +4956,15 @@ fn r23_rejects_invalid_and_duplicate_names() {
         "      inputs: {x: \"$request\"}\n      forward_headers: [\"not a header\"]\n",
     );
     let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("space is not a token char (R23)");
-    assert!(err.to_string().contains("(R23)"), "got: {err}");
+        .expect_err("space is not a token char");
+    assert!(err.to_string().contains("forward_headers"), "got: {err}");
 
     let yaml = single_step_yaml(
         "      inputs: {x: \"$request\"}\n      forward_headers: [\"X-A\", \"x-a\"]\n",
     );
     let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("case-folded duplicates must be rejected (R23)");
-    assert!(err.to_string().contains("(R23)"), "got: {err}");
+        .expect_err("case-folded duplicates must be rejected");
+    assert!(err.to_string().contains("forward_headers"), "got: {err}");
 }
 
 /// The seed step only ever receives names its own allowlist lists.
@@ -5009,13 +5010,13 @@ fn d43_passthrough_accepts_omitted_inputs() {
 fn r24_passthrough_forbids_inputs_and_params() {
     let yaml = single_step_yaml("      passthrough: true\n      inputs: {x: \"$request\"}\n");
     let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("passthrough × inputs must be rejected (R24)");
-    assert!(err.to_string().contains("(R24)"), "got: {err}");
+        .expect_err("passthrough × inputs must be rejected");
+    assert_err_contains(&err, "passthrough forbids 'inputs'");
 
     let yaml = single_step_yaml("      passthrough: true\n      params: {k: 1}\n");
     let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("passthrough × params must be rejected (R24)");
-    assert!(err.to_string().contains("(R24)"), "got: {err}");
+        .expect_err("passthrough × params must be rejected");
+    assert_err_contains(&err, "passthrough forbids 'params'");
 }
 
 /// Omitting `inputs` without passthrough keeps failing fast (it used to
@@ -5024,8 +5025,8 @@ fn r24_passthrough_forbids_inputs_and_params() {
 fn r24_omitted_inputs_without_passthrough_is_rejected() {
     let yaml = single_step_yaml("");
     let err = parse_ensemble_plan(&yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("a missing inputs mapping must be rejected (R24)");
-    assert!(err.to_string().contains("(R24)"), "got: {err}");
+        .expect_err("a missing inputs mapping must be rejected");
+    assert_err_contains(&err, "missing 'inputs' mapping");
 }
 
 /// An EMPTY `inputs: {}` stays legal without passthrough — the pre-change
@@ -5044,8 +5045,8 @@ fn r24_empty_inputs_map_stays_legal() {
 fn r24_passthrough_forbids_declared_inputs_ensemble() {
     let yaml = "ensemble:\n  inputs:\n    img:\n      type: json\n  steps:\n    - name: a\n      model: m\n      version: \"1\"\n      passthrough: true\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
-        .expect_err("passthrough × declared inputs must be rejected (R24)");
-    assert!(err.to_string().contains("(R24)"), "got: {err}");
+        .expect_err("passthrough × declared inputs must be rejected");
+    assert_err_contains(&err, "requires anonymous-root steps");
 }
 
 /// Passthrough combines with streaming (a relay tail is the common case).
@@ -5077,7 +5078,7 @@ fn d44_unary_response_captures_ok_metadata() {
         false,
     )
     .unwrap();
-    let meta = meta.expect("the Ok path must capture the worker's metadata (D44)");
+    let meta = meta.expect("the Ok path must capture the worker's metadata");
     assert_eq!(meta.status_code, 201);
     assert_eq!(
         meta.headers.get("x-tenant-id").map(String::as_str),

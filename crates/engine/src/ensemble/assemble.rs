@@ -105,7 +105,7 @@ fn json_value_len_estimate(v: &serde_json::Value) -> usize {
 /// Step input assembly — three branches.
 ///   all Json                                → build a JSON object (historical path)
 ///   exactly one input, a whole Binary       → raw bytes passthrough + content-type
-///   any other combination involving Binary  → 400 (Option B scope)
+///   any other combination involving Binary  → 400
 ///
 /// `params` merge into the assembled JSON object AFTER the
 /// inputs — params win on key conflicts. The merge only shapes the payload
@@ -153,10 +153,10 @@ pub(crate) fn assemble_step_payload(
         // Exactly one input and it is Binary → raw bytes passthrough.
         return assemble_binary_passthrough(step_name, resolved, params);
     }
-    // Mixed or multiple inputs with any Binary → 400 (Option B scope).
+    // Mixed or multiple inputs with any Binary → 400.
     Err(AppError::InvalidRequestBody(format!(
         "step '{}' has {} input(s) with mixed JSON/Binary; \
-         a binary input must be the step's sole whole input (Option B scope)",
+         a binary input must be the step's sole whole input",
         step_name,
         resolved.len()
     )))
@@ -251,7 +251,7 @@ fn assemble_binary_passthrough(
     // the legacy runtime check.
     if !params.is_empty() {
         return Err(AppError::InvalidRequestBody(format!(
-            "step '{}': params cannot be combined with a binary input (E3/R9)",
+            "step '{}': params cannot be combined with a binary input",
             step_name
         )));
     }
@@ -349,7 +349,7 @@ pub(crate) fn materialize_step_outputs(
             (EnsembleValue::Binary(..), InputType::Json) => {
                 return Err(AppError::InvalidRequestBody(format!(
                     "step '{}' alias '{}' is declared json but the worker returned \
-                     binary (type mismatch, I3)",
+                     binary (type mismatch)",
                     step.name, alias
                 )));
             }
@@ -357,7 +357,7 @@ pub(crate) fn materialize_step_outputs(
                 let path = d.path.as_deref().ok_or_else(|| {
                     AppError::InvalidRequestBody(format!(
                         "step '{}' alias '{}' is declared binary (whole response) but \
-                         the worker returned JSON (type mismatch, I3)",
+                         the worker returned JSON (type mismatch)",
                         step.name, alias
                     ))
                 })?;
@@ -475,7 +475,7 @@ pub(crate) async fn execute_step(
                 ResolvedRef::Absent(name) => {
                     return Err(AppError::Internal(format!(
                         "step '{}' resolved absent input '{}' — conditional steps \
-                         are skipped before execution (R4)",
+                         are skipped before execution",
                         step.name, name
                     )));
                 }
@@ -573,7 +573,7 @@ pub(crate) async fn execute_step(
                 match (&e, &nested_selector, &child_container.dag_selector) {
                     (AppError::InvalidRequestBody(m), Some(_), Some(path)) => {
                         AppError::InvalidRequestBody(format!(
-                            "{m} — resolved from body field '$request.{}' (D41)",
+                            "{m} — resolved from body field '$request.{}'",
                             path.join(".")
                         ))
                     }
@@ -583,7 +583,7 @@ pub(crate) async fn execute_step(
         if child_plan.steps[child_plan.output_step].stream || !child_plan.chains.is_empty() {
             return Err(AppError::InvalidRequestBody(format!(
                 "nested ensemble '{}' contains a streaming step — nested ensembles \
-                 must be unary-only (D4)",
+                 must be unary-only",
                 step.model
             )));
         }
@@ -600,7 +600,7 @@ pub(crate) async fn execute_step(
                     let Value::Object(map) = v else {
                         return Err(AppError::InvalidRequestBody(format!(
                             "nested ensemble '{}' declares inputs — the parent step's \
-                             payload must be a group object of named inputs (R17)",
+                             payload must be a group object of named inputs",
                             step.model
                         )));
                     };
@@ -672,7 +672,7 @@ pub(crate) async fn execute_step(
             // Unreachable (child plans with streaming are rejected
             // above) — kept as the type-level backstop.
             EnsembleOutcome::Stream(_) => Err(AppError::Internal(
-                "nested ensemble returned a stream (D4 violation)".to_string(),
+                "nested ensemble returned a stream".to_string(),
             )),
         };
     }

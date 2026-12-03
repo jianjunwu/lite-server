@@ -9,6 +9,7 @@
 //!    buckets by the direct peer addr);
 //! 3. remote admin relying on "bind means open" (an admin without
 //!    access_control is reachable only over loopback).
+//!
 //! All are warnings (not fail-fast): these shapes still work under the new
 //! semantics, but the behavior has changed.
 
@@ -73,7 +74,7 @@ fn check_ip_rate_limit_without_trusted_proxies(cfg: &Config, warnings: &mut Vec<
         .collect();
     if !hits.is_empty() {
         warnings.push(format!(
-            "M1: 限流 key=ip 但 server.trusted_proxies 为空——P-XFF 后默认不再信任客户端 \
+            "M1: 限流 key=ip 但 server.trusted_proxies 为空——默认不再信任客户端 \
              XFF/X-Real-IP，ip 限流将按直连 peer addr 计桶；前置网关部署请配置 \
              trusted_proxies——命中: {}。见 docs/migration.md#M1",
             hits.join(", ")
@@ -94,7 +95,7 @@ fn check_remote_admin_bind_open(cfg: &Config, warnings: &mut Vec<String>) {
     };
     if ac.admin_denies_non_loopback() {
         warnings.push(
-            "M4: 绑定非 loopback 且未配置 access_control.admin——P7-1 后远程 admin 不再\
+            "M4: 绑定非 loopback 且未配置 access_control.admin——远程 admin 不再\
              「绑定即开放」（仅 loopback 可达）；远程 admin 请配 access_control.admin 或 \
              grpc.admin_bind（UDS），Prometheus 抓取改用 metrics_port。见 docs/migration.md#M4"
                 .to_string(),

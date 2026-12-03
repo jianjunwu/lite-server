@@ -898,7 +898,7 @@ mod version_routing_tests {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert!(
             resp.headers().get("access-control-allow-origin").is_none(),
-            "蓝图 P-CORS ⑥: allow_methods 清单外的 method 预检不得附 ACAO"
+            "allow_methods 清单外的 method 预检不得附 ACAO"
         );
     }
 
@@ -954,7 +954,7 @@ mod version_routing_tests {
             .collect::<Vec<_>>();
         assert!(
             vary.iter().any(|v| v == "origin"),
-            "蓝图 P-CORS ④: Vary: Origin 必须始终附加（含无 Origin 请求），实际 vary={vary:?}"
+            "Vary: Origin 必须始终附加（含无 Origin 请求），实际 vary={vary:?}"
         );
     }
 
@@ -1169,13 +1169,13 @@ mod custom_route_callback_tests {
         // These assertions lock that behavior.
         assert!(
             fn_has_req_cb,
-            "B3: dispatch_custom_route must fire on_inference_request \
+            "dispatch_custom_route must fire on_inference_request \
              callback. Currently it does not — only do_infer fires it."
         );
 
         assert!(
             fn_has_resp_cb,
-            "B3: dispatch_custom_route must fire on_inference_response \
+            "dispatch_custom_route must fire on_inference_response \
              callback. Currently it does not — only do_infer fires it."
         );
 

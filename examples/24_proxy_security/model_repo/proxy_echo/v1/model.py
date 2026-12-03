@@ -1,4 +1,4 @@
-"""Echo model that reports the cleansed client IP (P-XFF) and supports
+"""Echo model that reports the cleansed client IP and supports
 streaming (so the WebSocket endpoint exists for Origin checks)."""
 
 import time
