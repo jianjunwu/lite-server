@@ -199,7 +199,7 @@ pub fn run_server(
     // One resolver owns precedence and validation; a bad float tunable fails
     // here instead of panicking at Duration::from_secs_f* during model load.
     let resolved = config::ResolvedConfig::load(config.as_deref(), &cli_overrides)
-        .map_err(error::AppError::from)?;
+        .map_err(|error| error::AppError::Startup(error.to_string()))?;
     let cfg = resolved.config();
 
     // Build the OTel layer (if enabled + feature) BEFORE logging::init so
@@ -239,7 +239,7 @@ pub fn run_server(
         server.run(shutdown_rx).await.map_err(|e| {
             // Keep the "Server error:" prefix the Python CLI surfaces verbatim
             // on startup failure (asserted by the serve lifecycle tests).
-            error::AppError::Internal(format!("Server error: {}", e))
+            error::AppError::Startup(format!("Server error: {}", e))
         })
     })
 }

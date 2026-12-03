@@ -92,6 +92,12 @@ pub enum AppError {
     #[error("internal error: {0}")]
     Internal(String),
 
+    /// Process startup failure. Unlike `Internal`, its Display is the original
+    /// CLI text with no added prefix; the wire mapping stays the internal-error
+    /// row. `run_server` uses this to keep startup output byte-identical.
+    #[error("{0}")]
+    Startup(String),
+
     /// No route matched the request path (router fallback).
     #[error("route not found")]
     RouteNotFound,
@@ -356,7 +362,7 @@ impl AppError {
                 message: "message too large",
                 retry: RetryClass::NotRetryable,
             },
-            AppError::Internal(_) => ErrorMapping {
+            AppError::Internal(_) | AppError::Startup(_) => ErrorMapping {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal_error",
                 error_type: "server_error",
@@ -716,6 +722,16 @@ mod tests {
     }
 
     #[test]
+    fn startup_display_is_unprefixed_but_maps_to_internal_error() {
+        let err = AppError::Startup("Server error: bind failed".to_string());
+        assert_eq!(err.to_string(), "Server error: bind failed");
+        assert_eq!(err.http_status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.error_code(), "internal_error");
+        assert_eq!(err.pub_error_message(), "internal server error");
+        assert_eq!(err.retry_class(), RetryClass::NotRetryable);
+    }
+
+    #[test]
     fn test_pub_error_message_variants() {
         assert_eq!(
             AppError::ModelNotReady("x".to_string()).pub_error_message(),
@@ -789,6 +805,7 @@ mod tests {
             AppError::Serialization(serde_json::from_str::<serde_json::Value>("x").unwrap_err()),
             AppError::FrameTooLarge,
             AppError::Internal("m".into()),
+            AppError::Startup("m".into()),
             AppError::RouteNotFound,
             AppError::MethodNotAllowed,
             AppError::InvalidRequestBody("m".into()),
@@ -834,7 +851,7 @@ mod tests {
             AppError::Io(_) => RetryClass::NotRetryable,
             AppError::Serialization(_) => RetryClass::NotRetryable,
             AppError::FrameTooLarge => RetryClass::NotRetryable,
-            AppError::Internal(_) => RetryClass::NotRetryable,
+            AppError::Internal(_) | AppError::Startup(_) => RetryClass::NotRetryable,
             AppError::RouteNotFound => RetryClass::NotRetryable,
             AppError::MethodNotAllowed => RetryClass::NotRetryable,
             AppError::InvalidRequestBody(_) => RetryClass::NotRetryable,
