@@ -5,7 +5,7 @@
 //! a middleware-acquired guard to a handler.
 
 use std::sync::Arc;
-pub use transport_common::admission::{AdmissionCounter, AdmissionGuard};
+pub use transport_common::admission::{AdmissionCounter, AdmissionGuard, AdmissionPriority};
 
 /// RN-13 (resource-leak-plan, D9-A): transfer cell for the admission guard.
 ///

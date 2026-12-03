@@ -34,6 +34,40 @@ impl ErrorStatus {
     }
 }
 
+/// Retryability classification for a canonical error: whether retrying the
+/// identical request can succeed, and the server's backoff hint when one
+/// exists. The engine's error-mapping table assigns one class per error
+/// variant; both transports render from it (HTTP `Retry-After` / gRPC
+/// `retry-after` metadata appear exactly when the class carries a hint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryClass {
+    /// The request must not be retried as-is — validation, auth, not-found,
+    /// conflicts, and opaque internal failures fail identically on retry.
+    NotRetryable,
+    /// A transient condition (queue full, overload, worker unavailable,
+    /// deadline exceeded): the identical request may succeed later. No
+    /// server backoff hint; the client picks its own backoff.
+    Retryable,
+    /// Transient, with a server backoff hint in seconds (rendered as HTTP
+    /// `Retry-After` / gRPC `retry-after` metadata).
+    RetryAfter(u64),
+}
+
+impl RetryClass {
+    /// The server backoff hint in seconds, if one was supplied.
+    pub const fn retry_after_secs(self) -> Option<u64> {
+        match self {
+            Self::RetryAfter(secs) => Some(secs),
+            Self::NotRetryable | Self::Retryable => None,
+        }
+    }
+
+    /// Whether retrying the identical request can succeed.
+    pub const fn is_retryable(self) -> bool {
+        !matches!(self, Self::NotRetryable)
+    }
+}
+
 /// Semantic protocol: selects the HTTP error body shape.
 ///
 /// Distinct from `RequestContext.protocol`, which is the transport protocol

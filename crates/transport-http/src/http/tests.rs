@@ -523,6 +523,8 @@ fn admission_app(cap: usize) -> (axum::Router, crate::admission::AdmissionCounte
             axum::routing::any(|| async { "ok" }),
         )
         .route("/livez", axum::routing::get(|| async { "ok" }))
+        .route("/readyz", axum::routing::get(|| async { "ok" }))
+        .route("/v2/models", axum::routing::get(|| async { "ok" }))
         .layer(axum::middleware::from_fn_with_state(
             admission.clone(),
             admission_middleware,
@@ -567,6 +569,51 @@ async fn p_flow_admission_exempts_health_under_cap() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admission_saturation_preserves_health_and_admin_headroom() {
+    // The System priority tier (health probes + admin control plane) must not
+    // starve while inference admission is rejecting: with the single slot
+    // held, inference 503s but /readyz and the admin list-models route still
+    // answer. Classification is path-based (classify_http_path), so the dummy
+    // handlers exercise the production decision.
+    let (app, admission) = admission_app(1);
+    let _fill = admission.try_acquire().expect("cap=1 admits one");
+
+    let infer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2/models/foo/infer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        infer.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "inference is rejected at the cap"
+    );
+
+    for path in ["/livez", "/readyz", "/v2/models"] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{path} must keep serving while inference admission rejects"
+        );
+    }
+    assert_eq!(
+        admission.current(),
+        1,
+        "System-tier traffic never consumes an inference slot"
+    );
 }
 
 #[tokio::test]

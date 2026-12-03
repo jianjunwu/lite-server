@@ -602,6 +602,10 @@
       "transport_http"
     ],
     [
+      "transport_common::admission",
+      "engine"
+    ],
+    [
       "transport_common::shutdown",
       "engine"
     ],

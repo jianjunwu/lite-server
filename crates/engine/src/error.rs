@@ -1,4 +1,4 @@
-use client_protocol::{CanonicalError, ErrorStatus};
+use client_protocol::{CanonicalError, ErrorStatus, RetryClass};
 use http::StatusCode;
 use serde_json::json;
 use std::collections::HashMap;
@@ -168,233 +168,240 @@ impl std::fmt::Display for ModelErrorData {
 /// One protocol-neutral error row. Keeping status, machine code, client-facing
 /// error type/message, and retryability together means adding a variant touches
 /// this table plus its constructor — not four parallel match blocks.
+///
+/// `retry` is the single retryability source: the HTTP `Retry-After` header
+/// (into_canonical) and the gRPC `retry-after` metadata (retry_after_secs)
+/// both render from it — never from parallel per-variant conditionals.
 struct ErrorMapping<'a> {
     status: StatusCode,
     code: &'a str,
     error_type: &'a str,
     message: &'static str,
-    retry_after: Option<u64>,
+    retry: RetryClass,
 }
 
 impl AppError {
     fn mapping(&self) -> ErrorMapping<'_> {
         match self {
-            AppError::ModelError(d) => ErrorMapping {
-                status: model_error_http_status(d.status_code),
-                code: d.code.as_deref().unwrap_or(d.error_type.as_str()),
-                error_type: d.error_type.as_str(),
-                message: "model error",
-                retry_after: None,
-            },
+            AppError::ModelError(d) => {
+                let status = model_error_http_status(d.status_code);
+                ErrorMapping {
+                    status,
+                    code: d.code.as_deref().unwrap_or(d.error_type.as_str()),
+                    error_type: d.error_type.as_str(),
+                    message: "model error",
+                    retry: model_error_retry_class(status),
+                }
+            }
             AppError::ModelNotFound(_) => ErrorMapping {
                 status: StatusCode::NOT_FOUND,
                 code: "model_not_found",
                 error_type: "not_found_error",
                 message: "model not found",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::ModelNotReady(_) => ErrorMapping {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "model_not_ready",
                 error_type: "model_not_ready",
                 message: "model not ready",
-                retry_after: Some(1),
+                retry: RetryClass::RetryAfter(1),
             },
             AppError::VersionNotFound(_, _) => ErrorMapping {
                 status: StatusCode::NOT_FOUND,
                 code: "version_not_found",
                 error_type: "not_found_error",
                 message: "model version not found",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::VersionAlreadyLoaded(_, _) => ErrorMapping {
                 status: StatusCode::CONFLICT,
                 code: "version_already_loaded",
                 error_type: "conflict_error",
                 message: "model version already loaded",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::InferenceTimeout(_) => ErrorMapping {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 code: "timeout",
                 error_type: "server_error",
                 message: "inference timeout",
-                retry_after: None,
+                retry: RetryClass::Retryable,
             },
             AppError::IdleTimeout(_) => ErrorMapping {
                 status: StatusCode::GATEWAY_TIMEOUT,
                 code: "idle_timeout",
                 error_type: "server_error",
                 message: "idle timeout",
-                retry_after: None,
+                retry: RetryClass::Retryable,
             },
             AppError::QueueFull(_) => ErrorMapping {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "queue_full",
                 error_type: "queue_full",
                 message: "queue full",
-                retry_after: Some(1),
+                retry: RetryClass::RetryAfter(1),
             },
             AppError::WorkerCrashed(_) => ErrorMapping {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal_error",
                 error_type: "server_error",
                 message: "service temporarily unavailable",
-                retry_after: None,
+                retry: RetryClass::Retryable,
             },
             AppError::BadGateway(_) => ErrorMapping {
                 status: StatusCode::BAD_GATEWAY,
                 code: "bad_gateway",
                 error_type: "server_error",
                 message: "bad gateway",
-                retry_after: Some(1),
+                retry: RetryClass::RetryAfter(1),
             },
             AppError::Validation(_) => ErrorMapping {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_parameter_value",
                 error_type: "invalid_request_error",
                 message: "validation error",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::Conflict(_) => ErrorMapping {
                 status: StatusCode::CONFLICT,
                 code: "conflict",
                 error_type: "conflict_error",
                 message: "conflict with current state",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::Config(_) => ErrorMapping {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_configuration",
                 error_type: "invalid_request_error",
                 message: "invalid configuration",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::NotImplemented(_) => ErrorMapping {
                 status: StatusCode::NOT_IMPLEMENTED,
                 code: "not_implemented",
                 error_type: "not_implemented",
                 message: "capability not implemented",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::Transport(_) => ErrorMapping {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal_error",
                 error_type: "server_error",
                 message: "transport error",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::Backend(_) => ErrorMapping {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal_error",
                 error_type: "server_error",
                 message: "internal server error",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::Io(_) => ErrorMapping {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal_error",
                 error_type: "server_error",
                 message: "internal server error",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::Serialization(_) => ErrorMapping {
                 status: StatusCode::BAD_REQUEST,
                 code: "parse_error",
                 error_type: "invalid_request_error",
                 message: "serialization error",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::FrameTooLarge => ErrorMapping {
                 status: StatusCode::PAYLOAD_TOO_LARGE,
                 code: "content_size_limit_exceeded",
                 error_type: "invalid_request_error",
                 message: "message too large",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::Internal(_) => ErrorMapping {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal_error",
                 error_type: "server_error",
                 message: "internal server error",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::RouteNotFound => ErrorMapping {
                 status: StatusCode::NOT_FOUND,
                 code: "route_not_found",
                 error_type: "not_found_error",
                 message: "route not found",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::MethodNotAllowed => ErrorMapping {
                 status: StatusCode::METHOD_NOT_ALLOWED,
                 code: "method_not_allowed",
                 error_type: "method_not_allowed",
                 message: "method not allowed",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::InvalidRequestBody(_) => ErrorMapping {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_request_body",
                 error_type: "invalid_request_error",
                 message: "invalid request body",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::InvalidQueryParam(_) => ErrorMapping {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_query_param",
                 error_type: "invalid_request_error",
                 message: "invalid query parameter",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::PayloadTooLarge { .. } => ErrorMapping {
                 status: StatusCode::PAYLOAD_TOO_LARGE,
                 code: "payload_too_large",
                 error_type: "invalid_request_error",
                 message: "payload too large",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::RangeNotSatisfiable { .. } => ErrorMapping {
                 status: StatusCode::RANGE_NOT_SATISFIABLE,
                 code: "range_not_satisfiable",
                 error_type: "invalid_request_error",
                 message: "range not satisfiable",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::UnsupportedMediaType(_) => ErrorMapping {
                 status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 code: "unsupported_media_type",
                 error_type: "invalid_request_error",
                 message: "unsupported media type",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
             AppError::RateLimitExceeded { retry_after_secs } => ErrorMapping {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 code: "rate_limit_exceeded",
                 error_type: "rate_limit_exceeded",
                 message: "rate limit exceeded",
-                retry_after: Some(*retry_after_secs),
+                retry: RetryClass::RetryAfter(*retry_after_secs),
             },
             AppError::WorkerRecycling(_) => ErrorMapping {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "worker_recycling",
                 error_type: "worker_recycling",
                 message: "worker recycling",
-                retry_after: Some(1),
+                retry: RetryClass::RetryAfter(1),
             },
             AppError::StreamingCapacityExceeded(_) => ErrorMapping {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 code: "streaming_capacity_exceeded",
                 error_type: "streaming_capacity_exceeded",
                 message: "streaming capacity exceeded",
-                retry_after: Some(1),
+                retry: RetryClass::RetryAfter(1),
             },
             AppError::Unauthorized(_) => ErrorMapping {
                 status: StatusCode::UNAUTHORIZED,
                 code: "unauthorized",
                 error_type: "authentication_error",
                 message: "unauthorized",
-                retry_after: None,
+                retry: RetryClass::NotRetryable,
             },
         }
     }
@@ -467,9 +474,17 @@ impl AppError {
         self.mapping().status
     }
 
+    /// Retryability classification from the mapping table — the single
+    /// source both transports render from (see [`RetryClass`]).
+    pub fn retry_class(&self) -> RetryClass {
+        self.mapping().retry
+    }
+
     /// Retry hint shared by the HTTP Retry-After header and gRPC metadata.
+    /// Present exactly when the table classifies the error
+    /// [`RetryClass::RetryAfter`].
     pub fn retry_after_secs(&self) -> Option<u64> {
-        self.mapping().retry_after
+        self.mapping().retry.retry_after_secs()
     }
 }
 
@@ -477,6 +492,22 @@ impl AppError {
 /// (100..=599). `StatusCode::from_u16` accepts 600..=999, so a junk code
 /// (e.g. 999) would otherwise go onto the wire as a nonstandard status line;
 /// out-of-range values collapse to 500.
+/// Retryability for a model-author error, derived from the clamped status:
+/// the transient/overload statuses (429/502/503/504 — the same family
+/// `http_status_to_grpc_code` maps to Unavailable/ResourceExhausted) classify
+/// retryable; everything else is the model's deliberate rejection and fails
+/// identically on retry. A model-supplied backoff hint already rides
+/// `ModelErrorData::headers` verbatim, so no hint is duplicated here. A
+/// model-raised 500 stays NotRetryable — unlike WorkerCrashed (a specific
+/// infrastructure condition with a server-side respawn budget), an opaque
+/// model 500 gives no evidence a retry can succeed.
+fn model_error_retry_class(status: StatusCode) -> RetryClass {
+    match status.as_u16() {
+        429 | 502 | 503 | 504 => RetryClass::Retryable,
+        _ => RetryClass::NotRetryable,
+    }
+}
+
 fn model_error_http_status(code: u16) -> StatusCode {
     match code {
         100..=599 => StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -550,10 +581,12 @@ impl AppError {
         }
         let mapping = self.mapping();
         let status = ErrorStatus::from_u16(mapping.status.as_u16());
-        // Transient capacity/availability rejections carry Retry-After; rate
-        // limiting carries its configured window (the table supplies both).
+        // Retry-After renders exactly when the table classifies the error
+        // RetryAfter: transient capacity/availability rejections carry a 1s
+        // hint; rate limiting carries its configured window.
         let headers = mapping
-            .retry_after
+            .retry
+            .retry_after_secs()
             .map(|secs| HashMap::from([("retry-after".to_string(), secs.to_string())]));
         CanonicalError {
             status,
@@ -700,5 +733,150 @@ mod tests {
             .pub_error_message(),
             "serialization error"
         );
+    }
+
+    // --- retryability classification (the ErrorMapping table's `retry` column) ---
+
+    /// One instance of every AppError variant. Paired with the exhaustive
+    /// `expected_retry_class` match below: adding a variant fails to compile
+    /// here, forcing a deliberate classification in the table and this test.
+    fn all_variants() -> Vec<AppError> {
+        vec![
+            model_error(400),
+            AppError::ModelNotFound("m".into()),
+            AppError::ModelNotReady("m".into()),
+            AppError::VersionNotFound("m".into(), "1".into()),
+            AppError::VersionAlreadyLoaded("m".into(), "1".into()),
+            AppError::InferenceTimeout("m".into()),
+            AppError::IdleTimeout("m".into()),
+            AppError::QueueFull("m".into()),
+            AppError::WorkerCrashed("m".into()),
+            AppError::BadGateway("m".into()),
+            AppError::Validation("m".into()),
+            AppError::Conflict("m".into()),
+            AppError::Config("m".into()),
+            AppError::NotImplemented("m".into()),
+            AppError::Transport("m".into()),
+            AppError::Backend("m".into()),
+            AppError::Io(std::io::Error::other("io")),
+            AppError::Serialization(serde_json::from_str::<serde_json::Value>("x").unwrap_err()),
+            AppError::FrameTooLarge,
+            AppError::Internal("m".into()),
+            AppError::RouteNotFound,
+            AppError::MethodNotAllowed,
+            AppError::InvalidRequestBody("m".into()),
+            AppError::InvalidQueryParam("m".into()),
+            AppError::PayloadTooLarge {
+                max_size: 1,
+                actual_size: Some(2),
+            },
+            AppError::RangeNotSatisfiable { size: 1 },
+            AppError::UnsupportedMediaType("m".into()),
+            AppError::RateLimitExceeded {
+                retry_after_secs: 7,
+            },
+            AppError::WorkerRecycling("m".into()),
+            AppError::StreamingCapacityExceeded("m".into()),
+            AppError::Unauthorized("m".into()),
+        ]
+    }
+
+    /// The deliberate classification per variant (no wildcard arm — see
+    /// `all_variants`). The ModelError instance is a 400; per-status derivation
+    /// is pinned separately in `model_error_retryability_derives_from_status`.
+    fn expected_retry_class(e: &AppError) -> RetryClass {
+        match e {
+            AppError::ModelError(_) => RetryClass::NotRetryable,
+            AppError::ModelNotFound(_) => RetryClass::NotRetryable,
+            AppError::ModelNotReady(_) => RetryClass::RetryAfter(1),
+            AppError::VersionNotFound(_, _) => RetryClass::NotRetryable,
+            AppError::VersionAlreadyLoaded(_, _) => RetryClass::NotRetryable,
+            // Deadlines are transient: a later retry can land on a healthy worker.
+            AppError::InferenceTimeout(_) => RetryClass::Retryable,
+            AppError::IdleTimeout(_) => RetryClass::Retryable,
+            AppError::QueueFull(_) => RetryClass::RetryAfter(1),
+            // The respawn budget makes a later retry meaningful.
+            AppError::WorkerCrashed(_) => RetryClass::Retryable,
+            AppError::BadGateway(_) => RetryClass::RetryAfter(1),
+            AppError::Validation(_) => RetryClass::NotRetryable,
+            AppError::Conflict(_) => RetryClass::NotRetryable,
+            AppError::Config(_) => RetryClass::NotRetryable,
+            AppError::NotImplemented(_) => RetryClass::NotRetryable,
+            AppError::Transport(_) => RetryClass::NotRetryable,
+            AppError::Backend(_) => RetryClass::NotRetryable,
+            AppError::Io(_) => RetryClass::NotRetryable,
+            AppError::Serialization(_) => RetryClass::NotRetryable,
+            AppError::FrameTooLarge => RetryClass::NotRetryable,
+            AppError::Internal(_) => RetryClass::NotRetryable,
+            AppError::RouteNotFound => RetryClass::NotRetryable,
+            AppError::MethodNotAllowed => RetryClass::NotRetryable,
+            AppError::InvalidRequestBody(_) => RetryClass::NotRetryable,
+            AppError::InvalidQueryParam(_) => RetryClass::NotRetryable,
+            AppError::PayloadTooLarge { .. } => RetryClass::NotRetryable,
+            AppError::RangeNotSatisfiable { .. } => RetryClass::NotRetryable,
+            AppError::UnsupportedMediaType(_) => RetryClass::NotRetryable,
+            AppError::RateLimitExceeded { retry_after_secs } => {
+                RetryClass::RetryAfter(*retry_after_secs)
+            }
+            AppError::WorkerRecycling(_) => RetryClass::RetryAfter(1),
+            AppError::StreamingCapacityExceeded(_) => RetryClass::RetryAfter(1),
+            AppError::Unauthorized(_) => RetryClass::NotRetryable,
+        }
+    }
+
+    #[test]
+    fn every_variant_has_a_deliberate_retry_class() {
+        for e in all_variants() {
+            assert_eq!(e.retry_class(), expected_retry_class(&e), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn model_error_retryability_derives_from_status() {
+        for (status, expected) in [
+            (400, RetryClass::NotRetryable),
+            (404, RetryClass::NotRetryable),
+            (500, RetryClass::NotRetryable),
+            (429, RetryClass::Retryable),
+            (502, RetryClass::Retryable),
+            (503, RetryClass::Retryable),
+            (504, RetryClass::Retryable),
+        ] {
+            assert_eq!(
+                model_error(status).retry_class(),
+                expected,
+                "status {status}"
+            );
+        }
+    }
+
+    /// Wire level (HTTP face): the canonical error carries a `retry-after`
+    /// header exactly when the table classifies the variant RetryAfter —
+    /// Retryable-without-hint and NotRetryable never grow one.
+    #[test]
+    fn retry_after_header_renders_exactly_where_the_table_says() {
+        for e in all_variants() {
+            let expected = e.retry_class().retry_after_secs().map(|s| s.to_string());
+            let canonical = e.into_canonical();
+            let header = canonical
+                .headers
+                .as_ref()
+                .and_then(|h| h.get("retry-after"))
+                .cloned();
+            assert_eq!(header, expected, "{canonical:?}");
+        }
+    }
+
+    /// retry_after_secs (the gRPC metadata source) is the hint of the same
+    /// classification — the two accessors can never disagree.
+    #[test]
+    fn retry_after_secs_is_the_class_hint() {
+        for e in all_variants() {
+            assert_eq!(
+                e.retry_after_secs(),
+                e.retry_class().retry_after_secs(),
+                "{e:?}"
+            );
+        }
     }
 }

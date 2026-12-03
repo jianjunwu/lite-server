@@ -153,6 +153,12 @@ impl GrpcService {
     /// for the STREAM's lifetime (RN-13 O2, HTTP SSE/WS parity). Rejects with
     /// Unavailable + retry-after at cap; no-op when `max_inflight` is 0
     /// (unlimited).
+    ///
+    /// Only the Inference admission-priority tier
+    /// (`transport_common::admission::AdmissionPriority`) reaches this: the
+    /// System tier (health probes, admin control plane) holds its headroom by
+    /// construction — health and admin are separate tonic services that never
+    /// call `acquire_admission`, so saturation cannot starve them.
     fn acquire_admission(&self) -> Result<crate::admission::AdmissionGuard, Status> {
         match self.app_state.admission.try_acquire() {
             Some(g) => Ok(g),

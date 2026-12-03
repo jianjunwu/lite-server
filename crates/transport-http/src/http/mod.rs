@@ -294,9 +294,11 @@ async fn inflight_middleware(
 }
 
 /// P-FLOW (§4.0.9): global in-flight admission for *inference* requests.
-/// Placed inside observability (so the 503 carries x-request-id). Health/admin
-/// paths are exempt (probes must stay reachable under load). When `max_inflight`
-/// is 0 (unlimited, the default) this is a pass-through.
+/// Placed inside observability (so the 503 carries x-request-id). Only the
+/// [`AdmissionPriority::Inference`](crate::admission::AdmissionPriority) tier
+/// is counted against the cap; the System tier (health probes, admin control
+/// plane) bypasses it so probes stay reachable under load. When
+/// `max_inflight` is 0 (unlimited, the default) this is a pass-through.
 ///
 /// RN-13 (D9-A): the guard is parked in an `AdmissionSlot` cell — a clone
 /// rides the request extensions, one stays in this scope. Streaming handlers
@@ -319,9 +321,10 @@ async fn admission_middleware(
     if request.method() == axum::http::Method::OPTIONS {
         return next.run(request).await;
     }
-    if crate::access_control::classify_http_path(request.uri().path())
-        != crate::access_control::EndpointClass::Inference
-    {
+    let priority = crate::admission::AdmissionPriority::from(
+        crate::access_control::classify_http_path(request.uri().path()),
+    );
+    if !priority.counted_against_inference_cap() {
         return next.run(request).await;
     }
     let guard = match admission.try_acquire() {

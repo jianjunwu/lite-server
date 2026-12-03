@@ -532,13 +532,25 @@ cascade-fail under pressure (§4.0.9). P-FLOW lands these:
 
 - **Global in-flight cap** (`server.max_inflight`): inference requests beyond
   this concurrent count are rejected with `503` / gRPC `Unavailable` +
-  `Retry-After`. **Health/admin endpoints are exempt** — probes must stay
-  reachable under load. Enforced by the HTTP admission middleware (inside
+  `Retry-After`. Traffic is classified into admission priority tiers
+  (`transport_common::admission::AdmissionPriority`): the **System tier**
+  (health probes, admin control plane) bypasses the cap — probes must stay
+  reachable and the control plane operable under saturation; only the
+  **Inference tier** is counted (a **Background** tier is reserved for future
+  bulk work). Enforced by the HTTP admission middleware (inside
   observability, classifies the path) and a guard at the top of each gRPC
-  inference handler. The default is `4096`; `0` = unlimited. The guard
+  inference handler; on gRPC the System tier holds by construction (health
+  and admin are separate tonic services). The default is `4096`; `0` =
+  unlimited. The guard
   spans the call for unary RPCs; for SSE/WS/gRPC streaming it is taken before
   the response is produced and held for the WHOLE stream lifetime (RN-13) —
   in-flight streams count against the cap until they end.
+- **Retryability classification**: the engine error-mapping table assigns every
+  canonical error a `RetryClass` (`NotRetryable` / `Retryable` /
+  `RetryAfter(secs)`). Queue-full/overload, worker-unavailable, and
+  deadline-exceeded are retryable; validation/auth/not-found are not. The HTTP
+  `Retry-After` header and gRPC `retry-after` metadata render from this single
+  classification, never from per-transport conditionals.
 - **Queue load shedding**: a full per-version queue returns `503` / `Unavailable`
   + `Retry-After` (HTTP header / gRPC metadata). `ResourceExhausted` is reserved
   for rate limiting (P3-1) — overload stays in the 5xx family.

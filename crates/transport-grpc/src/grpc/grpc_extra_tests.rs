@@ -160,3 +160,102 @@
             ejected_calls.len()
         );
     }
+
+    // Lives here rather than in mod.rs to keep that file under the size ratchet.
+    #[tokio::test]
+    async fn admission_saturation_preserves_health_and_admin_headroom() {
+        // The System admission-priority tier (health probes + admin control
+        // plane) must not starve while inference admission rejects: with the
+        // single slot held, Infer is Unavailable but the grpc.health.v1 check
+        // and the Admin GetInfo RPC on the SAME saturated app_state still
+        // succeed — both are separate tonic services that never reach
+        // acquire_admission.
+        let registry = Arc::new(ModelRegistry::new());
+        let queue = Arc::new(crate::inference_queue::InferenceQueue::new());
+        let wm = Arc::new(WorkerManager::new(
+            registry.clone(),
+            std::env::temp_dir(),
+            queue.clone(),
+            "error".to_string(),
+            Arc::new(CallbackRunner::new()),
+        ));
+        let mut cfg = crate::config::Config::default();
+        cfg.server.max_inflight = 1;
+        let app_state = Arc::new(AppState::new(
+            registry.clone(),
+            wm.clone(),
+            queue.clone(),
+            cfg,
+            std::env::temp_dir(),
+            Arc::new(CallbackRunner::new()),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(crate::rate_limit::RateLimiter::default()),
+        ));
+        let service = GrpcService::new(GrpcServiceDeps {
+            registry,
+            worker_manager: wm,
+            streaming_metrics: false,
+            canary_override: false,
+            grpc_streaming: true,
+            callback_runner: Arc::new(CallbackRunner::new()),
+            shutdown_state: Arc::new(crate::server::ShutdownState::new()),
+            server_timeout: Duration::from_secs(5),
+            rate_limiter: Arc::new(crate::rate_limit::RateLimiter::default()),
+            decoupled_idle_timeout: None,
+            app_state: app_state.clone(),
+            trusted: Arc::new(Vec::new()),
+        });
+
+        // Saturate the single inference slot.
+        let _fill = app_state.admission.try_acquire().expect("cap=1 admits one");
+
+        // Inference tier: rejected at the cap.
+        let infer_req = Request::new(pb::InferRequest {
+            model_name: "any".to_string(),
+            version: "1".to_string(),
+            data: bytes::Bytes::from_static(b"{}"),
+            headers: std::collections::HashMap::new(),
+            sequence_id: None,
+        });
+        let err = service.infer(infer_req).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::Unavailable,
+            "inference is rejected at the cap"
+        );
+
+        // System tier: grpc.health.v1 still answers ("" is the overall server
+        // status, Serving by default).
+        use tonic_health::pb::health_server::Health;
+        let (reporter, _health_server) = tonic_health::server::health_reporter();
+        let health_service = tonic_health::server::HealthService::from_health_reporter(reporter);
+        let health = health_service
+            .check(Request::new(tonic_health::pb::HealthCheckRequest {
+                service: String::new(),
+            }))
+            .await
+            .expect("health check must succeed while inference admission rejects");
+        assert_eq!(
+            health.into_inner().status,
+            tonic_health::pb::health_check_response::ServingStatus::Serving as i32
+        );
+
+        // System tier: the admin control plane still answers on the same
+        // saturated app_state.
+        use crate::grpc::admin::Admin;
+        let admin = crate::grpc::admin::GrpcAdminService::new(
+            app_state.clone(),
+            Arc::new(crate::access_control::AccessControl::default()),
+        );
+        admin
+            .get_info(Request::new(pb::GetInfoRequest {}))
+            .await
+            .expect("admin RPC must succeed while inference admission rejects");
+
+        assert_eq!(
+            app_state.admission.current(),
+            1,
+            "System-tier traffic never consumes an inference slot"
+        );
+    }
+

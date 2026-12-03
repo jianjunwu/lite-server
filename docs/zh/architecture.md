@@ -510,11 +510,20 @@ lite-server 通过 `orchestration.control_mode` 控制模型版本的生命周�
 生产服务须有显式过载与取消语义，否则高压下雪崩（§4.0.9）。P-FLOW 落地：
 
 - **全局在途上限**（`server.max_inflight`）：超过此并发数的推理请求被拒
-  （`503` / gRPC `Unavailable` + `Retry-After`）。**health/admin 端点豁免**——
-  探活不能挂。由 HTTP admission 中间件（observability 内、按路径分类）与各 gRPC
-  推理 handler 顶部的 guard 强制。默认 `4096`；`0` = 无限。guard 对 unary 覆盖
+  （`503` / gRPC `Unavailable` + `Retry-After`）。流量按 admission 优先级分层
+  （`transport_common::admission::AdmissionPriority`）：**System 层**
+  （health 探活、admin 控制面）绕过上限——饱和时探活与控制面必须可用；仅
+  **Inference 层**计入上限（**Background** 层为将来的批量任务预留）。由 HTTP
+  admission 中间件（observability 内、按路径分类）与各 gRPC 推理 handler 顶部的
+  guard 强制；gRPC 侧 System 层由构造保证（health/admin 是独立 tonic service）。
+  默认 `4096`；`0` = 无限。guard 对 unary 覆盖
   全程；对 SSE/WS/gRPC 流式在响应产生前获取并占位**整个流生命周期**（RN-13）——
   在途流在结束前一直计入上限。
+- **错误可重试分类**：engine 错误映射表为每个 canonical 错误赋予 `RetryClass`
+  （`NotRetryable` / `Retryable` / `RetryAfter(secs)`）。queue-full/过载、
+  worker 不可用、deadline 超时可重试；校验/鉴权/not-found 不可重试。HTTP
+  `Retry-After` 与 gRPC `retry-after` metadata 均渲染自该唯一分类，而非各
+  transport 的平行条件分支。
 - **队列 load shedding**：per-version 队列满 → `503` / `Unavailable` + `Retry-After`
   （HTTP header / gRPC metadata）。`ResourceExhausted` 专给限流（P3-1）——过载落 5xx 族。
 - **请求大小上限**（`server.max_request_body_bytes`）：超限 → `413`（HTTP）/

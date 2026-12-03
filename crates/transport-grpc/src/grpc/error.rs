@@ -256,6 +256,29 @@ mod tests {
         }
     }
 
+    /// The complement of the test above: variants the engine table classifies
+    /// NotRetryable — and Retryable-without-hint (deadline exceeded, worker
+    /// crashed) — must NOT grow retry-after metadata on the wire. The metadata
+    /// renders from `AppError::retry_after_secs` (the table's hint), never
+    /// from a parallel per-variant conditional.
+    #[test]
+    fn non_hinted_errors_carry_no_retry_after_on_grpc() {
+        for e in [
+            AppError::Validation("bad input".into()),
+            AppError::ModelNotFound("m".into()),
+            AppError::Unauthorized("no key".into()),
+            AppError::InferenceTimeout("m".into()),
+            AppError::IdleTimeout("m".into()),
+            AppError::WorkerCrashed("m".into()),
+        ] {
+            let status = app_error_to_grpc_status(&e);
+            assert!(
+                status.metadata().get("retry-after").is_none(),
+                "{e:?} has no table hint and must not carry retry-after metadata"
+            );
+        }
+    }
+
     // --- P1-1: graded error logging (client-class → info, server faults → error) ---
 
     #[test]
