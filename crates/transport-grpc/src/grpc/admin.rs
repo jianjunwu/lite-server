@@ -53,7 +53,7 @@ impl GrpcAdminService {
         }
     }
 
-    /// Control-plane audit — delegates to the shared helper (`src/audit.rs`) and
+    /// Control-plane audit — delegates to the shared helper (`crates/engine/src/audit.rs`) and
     /// records the same shape as the HTTP admin (including the key fingerprint).
     fn audit(
         &self,
@@ -2645,7 +2645,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&pack_tmp).await;
     }
 
-    // ===== Audit-evidence tests =====
+    // ===== Evidence tests =====
 
     #[tokio::test]
     async fn upload_model_first_message_file_data_is_not_silently_dropped() {

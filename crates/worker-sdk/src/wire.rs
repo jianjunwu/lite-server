@@ -133,7 +133,7 @@ impl RequestMeta {
     }
 }
 
-/// Explicit health-probe marker sent by the core (N5); an empty body alone is
+/// Explicit health-probe marker sent by the core; an empty body alone is
 /// a real request, not a probe.
 pub const HEALTH_PROBE_HEADER: &str = "x-lite-probe";
 pub const HEALTH_PROBE_VALUE: &str = "health-check";

@@ -1,7 +1,7 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! C2 worker-protocol contract: a fake core drives the reference worker.
+//! Worker-protocol contract: a fake core drives the reference worker.
 //!
 //! Spawns the real `echo-worker` binary, reads the handshake, and speaks the
 //! `liteserver` protobuf over a ZMQ PAIR socket. No HTTP server and no model

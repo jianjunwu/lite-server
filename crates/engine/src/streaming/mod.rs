@@ -6,7 +6,7 @@ use tracing::warn;
 
 /// Build a protobuf StreamRequest::Open.
 ///
-/// `decoupled` (P9-1): when true, sets the additive `StreamOpen.decoupled`
+/// `decoupled`: when true, sets the additive `StreamOpen.decoupled`
 /// flag so the worker keeps the channel open after `predict_decoupled`
 /// returns (model-controlled lifetime). False/None preserves the existing
 /// stream_predict semantics on the wire.
@@ -132,28 +132,28 @@ pub enum RecvElapsed {
     Idle,
 }
 
-/// L1 (resource-leak-plan): outcome of a deadline-bounded stream send.
+/// Outcome of a deadline-bounded stream send.
 pub enum SendOutcome<T> {
     /// The send completed (the underlying send's own Ok/Err).
     Sent(T),
     /// The overall deadline fired mid-send — reclaim the stream (the client
     /// is stopped or gone; a terminal error frame would not flush anyway).
     Deadline,
-    /// P0-2: the chunk-idle budget fired mid-send — the client stopped
+    /// The chunk-idle budget fired mid-send — the client stopped
     /// draining (backpressure) for longer than a chunk gap; reclaim the
     /// stream (the recv-side idle bound can never fire while the send
     /// blocks, so the send must carry the same bound).
     Idle,
 }
 
-/// L1: bound a stream send by the overall stream deadline AND the chunk-idle
+/// Bound a stream send by the overall stream deadline AND the chunk-idle
 /// budget — the effective cap is `min(remaining-to-deadline, idle)`. A
 /// stopped reader backpressures the bounded channel/socket; an unbounded
 /// send would pin the connection + worker stream + admission slot past the
-/// armed deadline and defeat the recv-side idle reclaim entirely (P0-2: the
+/// armed deadline and defeat the recv-side idle reclaim entirely (the
 /// send sits outside the select! that polls recv_chunk). Both `None` =
-/// unbounded send (D6 contract; `decoupled_idle_timeout_secs = 0` disables
-/// the idle leg), the keepalive ticker (K3/K4) is then the dead-peer
+/// unbounded send (by contract; `decoupled_idle_timeout_secs = 0` disables
+/// the idle leg), the keepalive ticker is then the dead-peer
 /// detector.
 pub async fn send_bounded<F, T>(
     deadline: Option<std::time::Instant>,
@@ -194,10 +194,10 @@ where
     }
 }
 
-/// L1: bound for terminal-frame sends on a reclaim path. On deadline/idle
+/// Bound for terminal-frame sends on a reclaim path. On deadline/idle
 /// reclaim the client may be stopped; an unbounded send into a backlogged
 /// channel would hang the reclaim itself. 2s lets a slow (still draining)
-/// client receive the terminal frame (D35 delivery preserved), a dead one is
+/// client receive the terminal frame (delivery preserved), a dead one is
 /// dropped.
 pub const TERMINAL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -254,7 +254,7 @@ pub async fn recv_chunk(
     }
 }
 
-/// F1 (warmup-gaps audit, promoted from worker/lifecycle for B1): RAII
+/// RAII
 /// cancel for a worker-side stream. Any exit that did not observe a terminal
 /// frame (Done/Error) or a channel close drops the guard armed → a
 /// StreamCancel goes out so the worker-side generator stops instead of
@@ -322,7 +322,7 @@ impl Drop for StreamCancelGuard {
 pub struct StreamInflightGuard {
     outlier: std::sync::Arc<crate::inference_queue::OutlierState>,
     worker_idx: usize,
-    /// G4: stream-concurrency slot (max_concurrent_streams), released with
+    /// Stream-concurrency slot (max_concurrent_streams), released with
     /// the guard so the count and the permit share one teardown path.
     permit: Option<crate::inference_queue::StreamPermit>,
 }
@@ -340,7 +340,7 @@ impl StreamInflightGuard {
         }
     }
 
-    /// Fold the G4 concurrency permit into this guard (single Drop path).
+    /// Fold the concurrency permit into this guard (single Drop path).
     pub fn with_permit(mut self, permit: Option<crate::inference_queue::StreamPermit>) -> Self {
         self.permit = permit;
         self
@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn test_build_stream_open_decoupled() {
-        // P9-1: decoupled=true sets the additive flag the worker reads to
+        // decoupled=true sets the additive flag the worker reads to
         // keep the channel open after predict_decoupled returns.
         let req = build_stream_open(
             "s1".to_string(),
@@ -758,7 +758,7 @@ mod tests {
         assert_eq!(elapsed, RecvElapsed::Deadline);
     }
 
-    // --- P0-2 evidence (resource-leak sweep 2026-08-16) ---
+    // --- Chunk-idle send budget evidence ---
 
     /// The SSE/WS/gRPC forward loops send with `send_bounded(stream_deadline,
     /// stream_idle, ...)`. The send sits OUTSIDE the select! that polls

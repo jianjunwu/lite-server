@@ -55,7 +55,7 @@ pub(super) fn pick_worker_least_loaded(
         .unwrap_or(0)
 }
 
-/// P8-1 (B2) load-balance thresholds for affinity fallback, mirroring SGLang
+/// Load-balance thresholds for affinity fallback, mirroring SGLang
 /// `--balance-abs/rel-threshold`: an affinity worker is abandoned for
 /// power-of-two selection when its in-flight count exceeds the least-loaded
 /// worker's by more than the absolute or relative threshold. `0` disables that
@@ -133,12 +133,12 @@ pub(super) fn batch_affinity(
     })
 }
 
-/// P8-1 worker selection. Non-affinity (`affinity == None`) is **identical** to
+/// Worker selection. Non-affinity (`affinity == None`) is **identical** to
 /// [`pick_worker_least_loaded`] (acceptance: requests without `sequence_id`
 /// route exactly as before). Affinity dispatch honors the preferred worker when
 /// it is healthy and within the load thresholds; otherwise it falls back to
-/// power-of-two selection (overload, B2) or rendezvous hashing (preferred gone
-/// or ejected — smooth rehash, B2) over the live workers.
+/// power-of-two selection (overload) or rendezvous hashing (preferred gone
+/// or ejected — smooth rehash) over the live workers.
 pub(super) fn pick_worker(
     inflight: &[Arc<AtomicUsize>],
     outlier: &OutlierState,
@@ -173,7 +173,7 @@ pub(super) fn pick_worker(
 }
 
 /// Is affinity worker `w` loaded enough beyond the least-loaded live worker to
-/// justify abandoning stickiness? (B2 absolute + relative thresholds.)
+/// justify abandoning stickiness? (absolute + relative thresholds.)
 pub(super) fn affinity_overloaded(
     inflight: &[Arc<AtomicUsize>],
     outlier: &OutlierState,
@@ -212,7 +212,7 @@ pub(super) fn affinity_overloaded(
     false
 }
 
-/// Power-of-two selection (B2): sample two distinct live workers, keep the
+/// Power-of-two selection: sample two distinct live workers, keep the
 /// less-loaded. Falls back to least-loaded if fewer than two are live.
 pub(super) fn power_of_two_pick(
     inflight: &[Arc<AtomicUsize>],

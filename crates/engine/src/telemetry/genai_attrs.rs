@@ -39,7 +39,7 @@ pub const USAGE_OUTPUT_TOKENS: &str = "gen_ai.usage.output_tokens";
 mod tests {
     use super::*;
 
-    /// Names are centralized and stable strings (D34): a future semconv rename is a
+    /// Names are centralized and stable strings: a future semconv rename is a
     /// one-file edit. This guards against accidental drift by pinning the set we use.
     #[test]
     fn genai_attribute_names_are_centralized_and_prefixed() {

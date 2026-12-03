@@ -108,7 +108,7 @@ pub trait Callback: Send + Sync + 'static {
     /// Called when a model version is hot-reloaded.
     async fn on_model_reload(&self, _ctx: &ModelLifecycleContext) {}
 
-    /// Called when a model version becomes the active version (§4.2).
+    /// Called when a model version becomes the active version.
     async fn on_model_activate(&self, _ctx: &ModelLifecycleContext) {}
 
     /// Called when an inference request arrives (before queueing).
@@ -126,13 +126,13 @@ pub trait Callback: Send + Sync + 'static {
 /// events to all of them with exception isolation.
 pub struct CallbackRunner {
     callbacks: RwLock<Vec<Arc<dyn Callback>>>,
-    /// C1 (resource-leak-plan): per-callback execution timeout
+    /// Per-callback execution timeout
     /// (callbacks.timeout_secs; None = off). The dispatch concurrency cap is
     /// a fixed constant (CALLBACK_DISPATCH_PERMITS), not a knob.
     dispatch_timeout: Option<std::time::Duration>,
 }
 
-/// C1: process-wide bound on in-flight inference callback dispatch tasks.
+/// Process-wide bound on in-flight inference callback dispatch tasks.
 /// Fire-and-forget dispatch (one spawn per request) with a hung callback
 /// otherwise piles up tasks without bound. Over-cap fires are dropped and
 /// counted (liteserver_callback_dispatch_dropped_total{reason="concurrency"})
@@ -152,7 +152,7 @@ impl CallbackRunner {
         }
     }
 
-    /// C1: install the per-callback timeout (callbacks.timeout_secs; 0/None
+    /// Install the per-callback timeout (callbacks.timeout_secs; 0/None
     /// = off). Called once at server startup.
     pub fn set_dispatch_timeout(&mut self, timeout: Option<std::time::Duration>) {
         self.dispatch_timeout = timeout;
@@ -198,7 +198,7 @@ impl CallbackRunner {
         let cbs = self.callbacks.read().await;
         for (i, cb) in cbs.iter().enumerate() {
             let fut = f(Arc::clone(cb));
-            // C1: per-callback timeout (callbacks.timeout_secs; off by
+            // Per-callback timeout (callbacks.timeout_secs; off by
             // default) — a hung callback is abandoned, the rest still run.
             let result = match self.dispatch_timeout {
                 Some(d) => {
@@ -324,7 +324,7 @@ pub fn fire_inference_request(runner: &Arc<CallbackRunner>, ctx: &InferenceConte
     if runner.try_is_empty() {
         return;
     }
-    // C1: bounded dispatch — over-cap fires are dropped + counted, never queued.
+    // Bounded dispatch — over-cap fires are dropped + counted, never queued.
     let Ok(permit) = callback_dispatch_permits().clone().try_acquire_owned() else {
         crate::metrics::prometheus::CALLBACK_DISPATCH_DROPPED
             .with_label_values(&["concurrency"])
@@ -357,7 +357,7 @@ pub fn fire_inference_response(
         elapsed_us,
         ..ctx.clone()
     };
-    // C1: bounded dispatch — see fire_inference_request.
+    // Bounded dispatch — see fire_inference_request.
     let Ok(permit) = callback_dispatch_permits().clone().try_acquire_owned() else {
         crate::metrics::prometheus::CALLBACK_DISPATCH_DROPPED
             .with_label_values(&["concurrency"])
@@ -381,7 +381,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// B4 (leak-gap-audit-0821): the DEFAULT callbacks.timeout_secs must be
+    /// The DEFAULT callbacks.timeout_secs must be
     /// bounded — with the old 0.0 (= off) default, a hung on_model_unload
     /// callback wedges WorkerManager::shutdown before workers ever get the
     /// stop message, and (on_server_end hung) even delays the draining flag
@@ -396,7 +396,7 @@ mod tests {
         );
     }
 
-    /// B4 companion: the abandon mechanism itself — a hung callback is
+    /// The abandon mechanism itself — a hung callback is
     /// dropped at the dispatch timeout and later callbacks still run.
     struct HangCallback {
         started: AtomicUsize,

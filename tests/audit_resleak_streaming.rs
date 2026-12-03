@@ -7,12 +7,12 @@
 //!
 //! | Defect | Evidence anchors |
 //! |------|-------------------------------------------------------------------|
-//! | WS never emits server Ping keepalive frames | src/http/handlers/stream.rs:1737 ws_sink.send sends Text/Binary only, no keepalive ticker |
-//! | SSE never emits `: keepalive` comment frames | src/http/handlers/stream.rs:520-560,639 Event::default().data(...) only |
-//! | Stream send side has no deadline; a stopped reader pins the conn | src/http/handlers/stream.rs:1737 bare ws_sink.send await; recv loop unpolled while send blocks |
-//! | decoupled_idle_timeout_secs=0 -> zero-traffic stream never reaped | src/deadline.rs:171-177 idle_budget returns None -> recv_chunk is a pure recv (stream.rs:510/1641) |
-//! | Admission slot released when headers are produced; streaming bypasses max_inflight | src/http/mod.rs:250-283 _guard spans only next.run |
-//! | 64-slot channel truncates bursts with a synthetic Error frame | src/transport/zmq.rs:17,397,425 STREAM_CHANNEL_SIZE=64; zmq.rs:237-254 overflow -> truncate + Error + route removal |
+//! | WS never emits server Ping keepalive frames | crates/transport-http/src/http/handlers/stream.rs ws_sink.send sends Text/Binary only, no keepalive ticker |
+//! | SSE never emits `: keepalive` comment frames | crates/transport-http/src/http/handlers/stream.rs Event::default().data(...) only |
+//! | Stream send side has no deadline; a stopped reader pins the conn | crates/transport-http/src/http/handlers/stream.rs bare ws_sink.send await; recv loop unpolled while send blocks |
+//! | decoupled_idle_timeout_secs=0 -> zero-traffic stream never reaped | crates/engine/src/deadline.rs idle_budget returns None -> recv_chunk (crates/engine/src/streaming/mod.rs) is a pure recv |
+//! | Admission slot released when headers are produced; streaming bypasses max_inflight | crates/transport-http/src/http/mod.rs _guard spans only next.run |
+//! | 64-slot channel truncates bursts with a synthetic Error frame | crates/engine/src/transport/zmq.rs STREAM_CHANNEL_SIZE=64; overflow -> truncate + Error + route removal |
 //!
 //! Real server subprocess + Python LitAPI fixtures (same harness shape as
 //! tests/audit_stream_endpoints.rs); port range 23100-23199.
@@ -42,7 +42,7 @@ fn lite_server_bin() -> std::path::PathBuf {
         .join("lite-server-core")
 }
 
-/// Audit port segment 23100-23199.
+/// Port segment 23100-23199.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(23100);
@@ -525,7 +525,7 @@ async fn test_k4_sse_no_keepalive_comment() {
 //
 // WS send-side deadline — with server.timeout=2.0 AND a client-armed
 // `x-lite-timeout: 2` overall deadline, a client that stops reading must be
-// reaped. Current behaviour: ws_sink.send (stream.rs:1737) blocks on
+// reaped. Current behaviour: ws_sink.send (crates/transport-http/src/http/handlers/stream.rs) blocks on
 // backpressure and the recv loop is never polled again, so even an armed
 // deadline can never fire — the stream stays open (observed via the
 // liteserver_streaming_connections gauge, which is only decremented at stream
@@ -930,7 +930,7 @@ async fn test_rn14_burst_truncated_by_64_slot_channel() {
     // Accumulate the whole body, then count chunk markers ("i":N — one per
     // yield) and look for the synthetic truncation error frame.
     //
-    // Pacing: the overflow (zmq.rs:237-254) fires only when the consumer lags
+    // Pacing: the overflow (crates/engine/src/transport/zmq.rs) fires only when the consumer lags
     // the producer by more than the 64-slot channel. A localhost client that
     // reads at full speed keeps up with the Python producer, so the race wins
     // the other way and no truncation is observed (measured: racy at 500

@@ -46,7 +46,7 @@ mod tests {
         assert_eq!(pick_latest_version(&[]), None);
     }
 
-    /// RN-8 (resource-leak-plan): the pending guard must decrement on drop —
+    /// The pending guard must decrement on drop —
     /// including the unwind path (a handler panic must not leak the in-flight
     /// count; graceful shutdown waits on it).
     #[test]

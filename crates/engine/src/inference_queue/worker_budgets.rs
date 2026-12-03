@@ -26,7 +26,7 @@ pub(super) struct WorkerBudget {
     pub(super) waiting_logged: AtomicBool,
 }
 
-/// G4: per-version stream concurrency cap. Streaming bypasses the queue, so
+/// Per-version stream concurrency cap. Streaming bypasses the queue, so
 /// without this a flood of concurrent streams (each = a ZMQ route + mpsc +
 /// worker-side generator/thread) has no memory bound — the ensemble DAG
 /// semaphore (max_concurrent_streaming_dags) never covered plain streams.

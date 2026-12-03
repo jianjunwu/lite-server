@@ -592,10 +592,10 @@ mod tests {
 
     #[tokio::test]
     async fn deleted_model_swap_backup_is_not_restored_at_startup() {
-        // O1 resurrection chain: a fresh swap backup survives its swap,
+        // Resurrection chain: a fresh swap backup survives its swap,
         // the model is then deleted via the API, and the server restarts
         // within the staleness window — the sweep must find nothing to
-        // restore, or the deleted model comes back (G5's exact threat).
+        // restore, or the deleted model comes back.
         use crate::callback::{CallbackRunner, Protocol};
         use crate::config::Config;
         use crate::http::state::AppState;

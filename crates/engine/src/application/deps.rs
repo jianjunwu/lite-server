@@ -5,7 +5,7 @@
 //! composition type to get them; the composition root builds this handle once
 //! and consumers clone the `Arc`.
 //!
-//! H9 replaces the concrete `WorkerManager` here with the `WorkerRuntime`
+//! The composition root replaces the concrete `WorkerManager` here with the `WorkerRuntime`
 //! port. Until then this is a transitional, explicitly narrow surface.
 
 use crate::application::ports::{self, MetricsSink};

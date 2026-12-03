@@ -42,7 +42,7 @@ impl IntoResponse for ApiError {
 }
 
 /// Protocol-aware error boundary: the error carries its semantic protocol and
-/// `src/protocol/` dispatches rendering.
+/// `crates/transport-http/src/protocol/` dispatches rendering.
 #[derive(Debug)]
 pub struct ProtocolError {
     pub error: AppError,

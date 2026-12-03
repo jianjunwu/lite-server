@@ -8286,10 +8286,10 @@ async fn test_p_deadline_grpc_server_timeout() {
 }
 
 /// `batch_infer_impl` resolves the deadline
-/// (grpc/mod.rs:470-471) and writes it into `meta.deadline_unix_ns` (482), but —
+/// (crates/transport-grpc/src/grpc/mod.rs) and writes it into `meta.deadline_unix_ns` (482), but —
 /// unlike unary `infer_impl` (307-323, which wraps `response_rx` in
 /// `tokio::time::timeout(remaining(...))`) — its response wait is the bare
-/// `client.send(internal_req).await` (grpc/mod.rs:530-533). So a BatchInfer
+/// `client.send(internal_req).await` (crates/transport-grpc/src/grpc/mod.rs). So a BatchInfer
 /// whose worker outlives `server.timeout` is NOT bounded server-side; the server
 /// waits for the full worker run and returns Ok. This test sends a BatchInfer to
 /// the 5s slow model under `server.timeout: 1.0` and asserts the server enforces
@@ -8357,7 +8357,7 @@ async fn test_p_deadline_grpc_batch_infer_must_enforce_server_timeout() {
 
 /// `bidi_stream_impl`'s cleanup block never sent
 /// `build_stream_cancel` to the worker, unlike its siblings `stream_infer`
-/// (grpc/mod.rs:791-792) and `decoupled_infer` (1038-1039). A bidi client
+/// (crates/transport-grpc/src/grpc/mod.rs) and `decoupled_infer` (1038-1039). A bidi client
 /// dropping the RPC mid-session therefore orphaned the worker-side session
 /// (compute slot held until model unload / worker shutdown). This test opens
 /// a bidi stream, hard-drops the client while the fixture's `on_chunk` is
@@ -9871,7 +9871,7 @@ async fn test_worker_respawn_after_health_check_kill_reuses_client() {
         "warn",
         // Fast health-check cadence so a frozen worker is killed within
         // ~1s — mirrors the in-crate kill-escalation test
-        // (inference_queue.rs:2961).
+        // (crates/engine/src/inference_queue.rs).
         "--health-check-interval",
         "0.5",
         "--health-check-timeout",
@@ -10371,7 +10371,7 @@ ensemble:
 /// Egress (inference.rs): a final-step binary output whose
 /// media_type is not a valid HTTP header value must NOT panic the request
 /// handler. The unary binary passthrough this egress mirrors
-/// (inference.rs:291-302) builds the response with
+/// (crates/transport-http/src/http/handlers/inference.rs) builds the response with
 /// `.body(...).map_err(AppError::Internal)`; the ensemble egress calls
 /// `.unwrap()` on the same builder, so a worker-controlled media_type
 /// containing CR/LF turns into a handler panic and the connection drops
@@ -10739,7 +10739,7 @@ ensemble:
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// Regression pin (infer.rs:96): gRPC ensemble with malformed-JSON
+/// Regression pin (crates/transport-grpc/src/grpc/rpc/infer.rs): gRPC ensemble with malformed-JSON
 /// `data` falls back to Binary (opaque bytes reach the first layer) instead
 /// of the old silent `Value::Null` swallow.
 #[cfg(unix)]
@@ -10837,7 +10837,7 @@ ensemble:
 
 /// test_sse_raw_bytes_input: SSE + application/octet-stream →
 /// the worker receives raw bytes (zero-round-trip applies to the SSE
-/// path too — audit B confirmed sse_infer_impl never reads JSON fields).
+/// path too — confirmed sse_infer_impl never reads JSON fields).
 /// (test_sse_json_input is already covered by test_sse_streaming.)
 #[tokio::test]
 #[serial]
@@ -10931,7 +10931,7 @@ async fn test_unary_413_body_too_large() {
 //
 
 /// Ported from the kserve-master `test_infer_type.py:262` wire fixture (the same constant as
-/// src/http/handlers/triton_binary_tests.rs): a 546B JSON header +
+/// crates/transport-http/src/http/handlers/triton_binary_tests.rs): a 546B JSON header +
 /// 14B binary tail, Σ binary_data_size = 8 + 6 = 14.
 const KSERVE_E2E_HEAD: &str = r#"{"id":"4be4e82f-5500-420a-a5c5-ac86841e271b","model_name":"test_model","inputs":[{"name":"input1","shape":[3],"datatype":"INT32","parameters":{"test-str":"dummy"},"data":[1,2,3]},{"name":"input2","shape":[1],"datatype":"BYTES","parameters":{"test-int":2,"binary_data_size":8}},{"name":"input3","shape":[3],"datatype":"FP16","parameters":{"binary_data_size":6}}],"outputs":[{"name":"output-0","parameters":{"test-str":"dummy","test-bool":true,"test-int":100}},{"name":"output-1","parameters":{"test-str":"dummy","test-bool":true,"test-int":100}}]}"#;
 const KSERVE_E2E_TAIL: &[u8] = b"\x04\x00\x00\x00test\xcd<f@fB";

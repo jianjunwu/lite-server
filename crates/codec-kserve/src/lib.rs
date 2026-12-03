@@ -201,7 +201,7 @@ impl client_protocol::ProtocolCodec for KserveCodec {
 }
 
 impl KserveCodec {
-    /// T2 envelope probe (D5): a non-empty `inputs` array whose elements all
+    /// Envelope probe: a non-empty `inputs` array whose elements all
     /// carry `name`/`shape`/`datatype`. The double condition keeps LiteServer's
     /// own free-form JSON schema from being mistaken for KServe.
     pub fn detect_body(&self, body: &[u8]) -> bool {
@@ -280,7 +280,7 @@ struct TritonBinaryParams {
     binary_data_size: Option<u64>,
 }
 
-/// Σ `inputs[].parameters.binary_data_size` structural validation (D2/G19).
+/// Σ `inputs[].parameters.binary_data_size` structural validation.
 ///
 /// The declared order is also the tail-slicing order. Negative/float/non-numeric
 /// sizes fail deserialization; overflow, duplicate names, a sized input without
@@ -317,7 +317,7 @@ pub fn validate_triton_binary_head(json_head: &[u8]) -> Result<u64, String> {
 
 // ===== binary_data_output response feature =====
 
-/// A `binary_data_output` request (D5).
+/// A `binary_data_output` request.
 #[derive(Debug)]
 pub struct BinaryOutputRequest {
     /// Request id echoed back (omitted when absent).
@@ -474,7 +474,7 @@ pub fn encode_binary_output(
     })
 }
 
-// ===== datatype encoding (D6/D7) =====
+// ===== datatype encoding =====
 
 pub fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, CodecError> {
     match datatype {

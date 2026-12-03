@@ -7,13 +7,13 @@
 //!
 //! Defect summary (in-crate locations):
 //! - a positive `server.keepalive_timeout` never takes effect. The
-//!   keepalive middleware (src/http/mod.rs:442) only consumes the `<= 0.0`
+//!   keepalive middleware (crates/transport-http/src/http/mod.rs) only consumes the `<= 0.0`
 //!   branch (adds `Connection: close`); none of the three serve paths
-//!   configures a hyper idle timer — `serve_unix` (src/http/mod.rs:590-625)
+//!   configures a hyper idle timer — `serve_unix` (crates/transport-http/src/http/mod.rs)
 //!   builds a bare `hyper_util::server::conn::auto::Builder` with no
 //!   `http1().timer()`, the TCP path uses `axum::serve` (no builder
 //!   surface), and the TLS path uses axum-server without `http_builder()`.
-//!   The default `keepalive_timeout: 5.0` (src/config.rs:238) therefore
+//!   The default `keepalive_timeout: 5.0` (crates/engine/src/config.rs) therefore
 //!   never reaps idle connections.
 //! - with `keepalive_timeout = 0` the server only appends `Connection:
 //!   close` to responses — an h1-only semantic — but no serve path sets
@@ -23,7 +23,7 @@
 //!   h2c prior-knowledge connections and answers with an HTTP/2 SETTINGS
 //!   frame.
 //! - passing probe: `request_timeout: 0.0` is the model-level default
-//!   (src/config.rs:1113) and `WarmupPolicy::effective_timeout(0.0)` returns
+//!   (crates/engine/src/config.rs) and `WarmupPolicy::effective_timeout(0.0)` returns
 //!   None — an unbounded wait is the DEFAULT, which is the premise of the
 //!   defect (an explicit 0 cannot be distinguished from unset).
 //!
@@ -78,7 +78,7 @@ mod keepalive_server {
     fn build_deps(sock: &Path, ka: f32) -> TestDeps {
         let mut config = Config::default();
         // Exercises the positive branch (ka = 1.0), the ka = 0 branch
-        // (disable_keepalive_middleware, src/http/mod.rs:442).
+        // (disable_keepalive_middleware, crates/transport-http/src/http/mod.rs).
         config.server.keepalive_timeout = ka;
         config.server.host = format!("unix:{}", sock.display());
         let registry = Arc::new(ModelRegistry::new());

@@ -106,8 +106,8 @@ fn envelope_payload(target: usize) -> Bytes {
     ))
 }
 
-/// T2 envelope two-condition probe (replicates the partial-deserialization
-/// structure in src/protocol/detect.rs; benches are a separate crate and cannot
+/// Envelope two-condition probe (replicates the partial-deserialization
+/// structure in crates/transport-http/src/protocol/detect.rs; benches are a separate crate and cannot
 /// reference pub(crate) items). Gate: < 2x the existing &RawValue validation
 /// (full DOM materialization is the new cost; partial deserialization is nearly
 /// allocation-free).
@@ -170,7 +170,7 @@ fn bench_extractor(c: &mut Criterion) {
     }
     group.finish();
 
-    // Stage 1 (batch 1): Triton Binary split — no regression at the 8 MB tier
+    // Stage 1: Triton Binary split — no regression at the 8 MB tier
     // plus the zero-copy assertion.
     let mut triton = c.benchmark_group("triton_binary");
     triton
@@ -190,7 +190,7 @@ fn bench_extractor(c: &mut Criterion) {
     }
     triton.finish();
 
-    // Stage 2 (batch 2): T2 envelope detection cost gate — < 2x the existing
+    // Stage 2: envelope detection cost gate — < 2x the existing
     // &RawValue validation.
     let mut t2 = c.benchmark_group("t2_envelope");
     t2.sample_size(20)

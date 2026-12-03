@@ -11,12 +11,12 @@ use tracing::warn;
 
 use super::*;
 
-/// P6 (batch 0 scope): background plan warm, spawned from the lifecycle
-/// load_model ensemble branch — prime the P0 cache so the first request
+/// Background plan warm, spawned from the lifecycle
+/// load_model ensemble branch — prime the cache so the first request
 /// never pays the config parse, and pre-check sub-model readiness.
 /// Non-blocking (load_model returns immediately; the warm runs detached).
-/// The resolved-version side-table and sub-model preloading land with E4
-/// (batch 3) — warm here only parses + checks.
+/// The pass is a TTFT hint only: the request-time version snapshot stays
+/// authoritative and re-resolves against the registry.
 pub fn spawn_ensemble_warm(
     repo_path: PathBuf,
     plans: Option<Arc<EnsemblePlanCache>>,
@@ -48,13 +48,13 @@ pub fn spawn_ensemble_warm(
                 return;
             }
         };
-        // E4 (batch 3): pre-resolve every sub-model step and preheat the
-        // routing/LRU caches. D27: this warm pass is a TTFT hint ONLY — it is
-        // NEVER a resolution source; the request-time D15 snapshot always
+        // Pre-resolve every sub-model step and preheat the
+        // routing/LRU caches. This warm pass is a TTFT hint ONLY — it is
+        // NEVER a resolution source; the request-time version snapshot always
         // re-resolves against the registry, so an active drift between warm
         // and first request has no freeze window.
         let warm_snapshot = Arc::new(VersionSnapshot::default());
-        // E8-1: a dags-form plan's outer steps are EMPTY — the steps live in
+        // A dags-form plan's outer steps are EMPTY — the steps live in
         // the sets. Warm every set's sub-models, or their routing/LRU caches
         // stay cold (and an unreferenced sub-model risks LRU eviction while
         // a live DAG depends on it).
@@ -91,7 +91,7 @@ pub fn spawn_ensemble_warm(
     });
 }
 
-/// P0 entry: cached plan lookup with single-flight + mtime re-check; falls
+/// Cached plan lookup with single-flight + mtime re-check; falls
 /// back to a direct load when no cache is installed (tests construct
 /// WorkerManager without one).
 pub async fn get_ensemble_plan(
@@ -115,68 +115,68 @@ pub async fn get_ensemble_plan(
     }
 }
 
-// ===== P0: EnsemblePlan cache (D6 + review ①-④) =====
+// ===== EnsemblePlan cache =====
 
 /// Parsed, validated, layer-sorted ensemble DAG — the object cached by
 /// [`EnsemblePlanCache`] so a request never re-reads/parses/validates the
-/// config.yaml. Batch 0 starts with the historical parse result; streaming
-/// fields (stream/output semantics) land on this struct in batch 0 step 2
-/// (D6: parse structured once, stream/MIMO validation stacks on top).
+/// config.yaml. It starts with the historical parse result; streaming
+/// fields (stream/output semantics) land on this struct next
+/// (parse structured once, stream/MIMO validation stacks on top).
 #[derive(Debug, Clone)]
 pub struct EnsemblePlan {
     pub steps: Vec<EnsembleStep>,
     /// Topological layers as indices into `steps` (self-owning, no refs).
     pub layers: Vec<Vec<usize>>,
-    /// DAG output step (E2 semantics unified at batch 0, §4.1 rule 4): with no
+    /// DAG output step (semantics unified, rule 4): with no
     /// explicit `output` this is `steps.last()`; validation ensures a
     /// streaming DAG's output step is its streaming step.
     pub output_step: usize,
-    /// E2 (batch 3): explicit output field path (`output: "$s2.score"`).
+    /// Explicit output field path (`output: "$s2.score"`).
     /// None = the output step's whole value.
     pub output_field: Option<String>,
-    /// Pipeline chains (§4.2, batch 2): each chain is a linear consumer path
+    /// Pipeline chains: each chain is a linear consumer path
     /// of STREAMING steps (all nodes stream), tail = output step. Empty for
     /// non-pipeline DAGs (tail-streaming only).
     pub chains: Vec<Chain>,
-    /// MIMO (D8/D9, batch 4①): the request-level named inputs declaration —
+    /// MIMO: the request-level named inputs declaration —
     /// None = legacy single anonymous input (`$request`, byte-identical).
     pub inputs_decl: Option<IndexMap<String, InputDecl>>,
-    /// MIMO (R11/R12, batch 4①): per-step static input mode, index-aligned
+    /// MIMO: per-step static input mode, index-aligned
     /// with `steps`. None = legacy dynamic dispatch (no declared type
     /// environment); Some(mode) = parse-decided assembly (no runtime type
     /// branches).
     pub input_modes: Vec<Option<InputMode>>,
-    /// MIMO (R4, batch 4①): per-step optional-input names referenced —
+    /// MIMO: per-step optional-input names referenced —
     /// non-empty marks a CONDITIONAL step (absent input → step skipped,
-    /// D13/E6-skip channel). Index-aligned with `steps`.
+    /// skip channel). Index-aligned with `steps`.
     pub conditional_refs: Vec<Vec<String>>,
-    /// P1 (batch 6): per-step referenced CONTEXT keys, parse-computed from
+    /// Per-step referenced CONTEXT keys, parse-computed from
     /// the step's input refs (derivation mirrors `resolve_ref`). Spawn-time
     /// clones select these keys instead of the whole table — the deep-copy
     /// of every sibling output per spawn is eliminated. Index-aligned with
     /// `steps`.
     pub step_dep_keys: Vec<Vec<String>>,
-    /// P2/P8 (batch 6): per-step raw residency — an UNDECLARED step whose
+    /// Per-step raw residency — an UNDECLARED step whose
     /// output is never field-projected stays unparsed Bytes in the context
     /// (whole refs splice the original bytes; a field access parses lazily
     /// once). Declared steps (step.outputs projections) and field-referenced
     /// steps always parse. Index-aligned with `steps`.
     pub step_raw_eligible: Vec<bool>,
-    /// E7 (batch 4④): multi-sink aliases `{alias: $ref}` — the response is
+    /// Multi-sink aliases `{alias: $ref}` — the response is
     /// a KServe envelope (build_response). None = the historical single
     /// output.
     pub outputs: Option<IndexMap<String, String>>,
-    /// E8-1 (batch 5): named DAG sets (the dags form) — the outer plan is a
+    /// Named DAG sets (the dags form) — the outer plan is a
     /// pure container; execution resolves the set via [`select_dag_set`].
     /// None = the historical single-set form.
     pub dag_sets: Option<IndexMap<String, Arc<EnsemblePlan>>>,
-    /// D41: parsed `$request.<path>` segments of the body-field dag
-    /// selector (dags form only, R20/R21). Consulted only when the
+    /// Parsed `$request.<path>` segments of the body-field dag
+    /// selector (dags form only). Consulted only when the
     /// `x-lite-dag` header/metadata is absent; None = header/default-only
     /// selection. Only the CONTAINER plan carries this — selected set plans
     /// always have None.
     pub dag_selector: Option<Vec<String>>,
-    /// Source config file — mtime re-check (review ②) stats this path.
+    /// Source config file — mtime re-check stats this path.
     pub config_path: PathBuf,
     /// mtime of `config_path` captured BEFORE the file read (stat-before-read):
     /// a write landing mid-load leaves this mtime OLDER than the file's, so
@@ -188,7 +188,7 @@ pub struct EnsemblePlan {
 }
 
 impl EnsemblePlan {
-    /// MIMO (R11/R12): the parse-decided input mode of step `idx`
+    /// MIMO: the parse-decided input mode of step `idx`
     /// (None = legacy dynamic dispatch).
     pub fn input_mode(&self, idx: usize) -> Option<InputMode> {
         self.input_modes.get(idx).copied().flatten()
@@ -204,7 +204,7 @@ pub struct PlanKey {
 pub(crate) enum PlanCell {
     /// Single-flight in progress: the holder parses; waiters park here. The
     /// generation id disambiguates ownership after an invalidation removed
-    /// the holder's cell mid-load (D23 race) — without it the stale holder
+    /// the holder's cell mid-load — without it the stale holder
     /// could clobber a NEW holder's cell or a load-time `insert_ready`.
     Loading {
         id: u64,
@@ -217,7 +217,7 @@ pub(crate) enum PlanCell {
     },
 }
 
-/// M5: a holder whose `get_or_load` future is CANCELLED (dropped) mid-load
+/// A holder whose `get_or_load` future is CANCELLED (dropped) mid-load
 /// never reaches the Ok/Err write-back — `catch_unwind` guards panic, not
 /// cancellation. Without this guard the `Loading` cell would stay in the map
 /// forever and every later request for the key would park on `rx.await`.
@@ -243,12 +243,12 @@ impl Drop for LoadingGuard<'_> {
     }
 }
 
-/// P0: `DashMap<(model, version), Arc<EnsemblePlan>>` with single-flight
-/// loads (review ④), mtime interval re-check (review ②, coarse tokio clock,
-/// no syscall on the hot path) and model-prefix invalidation (review ③ —
-/// `(m,"latest")` and `(m,"1")` are distinct keys, both must clear).
+/// `DashMap<(model, version), Arc<EnsemblePlan>>` with single-flight
+/// loads, mtime interval re-check (coarse tokio clock,
+/// no syscall on the hot path) and model-prefix invalidation
+/// (`(m,"latest")` and `(m,"1")` are distinct keys, both must clear).
 /// Invalidation hooks: lifecycle `unload_version` (via reload_model too) —
-/// single collection point, fired BEFORE registry changes (D23).
+/// single collection point, fired BEFORE registry changes.
 pub struct EnsemblePlanCache {
     pub(crate) plans: DashMap<PlanKey, PlanCell>,
     stat_interval: Duration,
@@ -317,7 +317,7 @@ impl EnsemblePlanCache {
                         if last_stat.elapsed() < self.stat_interval {
                             return Ok(plan.clone());
                         }
-                        // Interval elapsed (review ②): re-stat the source file.
+                        // Interval elapsed: re-stat the source file.
                         // Coarse check amortised to once per interval, never on
                         // the hot path; a change evicts and re-loads in-flight.
                         let current_mtime = std::fs::metadata(&plan.config_path)
@@ -332,21 +332,21 @@ impl EnsemblePlanCache {
                     }
                 },
                 MapEntry::Vacant(vacant) => {
-                    // We are the single-flight holder (review ④). Insert the
+                    // We are the single-flight holder. Insert the
                     // Loading placeholder, drop the shard lock, then parse.
                     let my_id = self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     vacant.insert(PlanCell::Loading {
                         id: my_id,
                         waiters: Vec::new(),
                     });
-                    // M5: recycle the cell if THIS future is cancelled
+                    // Recycle the cell if THIS future is cancelled
                     // mid-load (dropped before the write-back below).
                     let _guard = LoadingGuard {
                         plans: &self.plans,
                         key: key.clone(),
                         id: my_id,
                     };
-                    // C2 (resource-leak-plan): a panicking loader must not
+                    // A panicking loader must not
                     // wedge the Loading slot — the task's death would leave
                     // the placeholder in place and every waiter parked
                     // forever. Catch the unwind and funnel it into the normal
@@ -372,14 +372,14 @@ impl EnsemblePlanCache {
                         };
                     match loaded {
                         Ok(plan) => {
-                            // B2: the mtime comes from the loader's
+                            // The mtime comes from the loader's
                             // stat-before-read (a mid-load write can only make
                             // it older → safe re-parse), never a post-load
                             // stat (which could pin a fresh mtime onto stale
                             // content and serve it indefinitely).
                             let mtime = plan.source_mtime;
                             // The cell may be gone (invalidate raced the load,
-                            // D23) or replaced (load-time insert_ready / a new
+                            // or replaced (load-time insert_ready / a new
                             // holder): only write back while WE still own it.
                             // No panic paths — unload/reload racing a cold
                             // first load is normal operation.
@@ -438,7 +438,7 @@ impl EnsemblePlanCache {
         }
     }
 
-    /// Direct insert from the lifecycle load path (P0/P6): the plan was
+    /// Direct insert from the lifecycle load path: the plan was
     /// parsed at load time, so the first request hits the cache without
     /// paying the parse.
     ///
@@ -468,9 +468,9 @@ impl EnsemblePlanCache {
         );
     }
 
-    /// Invalidate every version of a model (review ③: latest + pinned
+    /// Invalidate every version of a model (latest + pinned
     /// versions are separate keys). Called on unload BEFORE registry
-    /// changes (D23).
+    /// changes.
     pub fn invalidate_model(&self, model: &str) {
         self.plans.retain(|key, _| key.model != model);
     }
@@ -487,7 +487,7 @@ impl EnsemblePlanCache {
 mod tests {
     use super::*;
 
-    /// M5 evidence (resource-leak sweep 2026-08-16): a holder that is
+    /// Evidence: a holder that is
     /// CANCELLED (its `get_or_load` future is dropped) mid-load leaves the
     /// single-flight `Loading` cell in the DashMap with the waiters' oneshots
     /// unconsumed — `catch_unwind` guards panic but NOT future cancellation.
@@ -495,9 +495,8 @@ mod tests {
     /// forever (no timeout), so the key is poisoned until an explicit
     /// unload/invalidate.
     ///
-    /// Fixed code recycles the Loading cell when the holder is dropped;
-    /// current code keeps the poisoned cell — this test FAILS (RED) until
-    /// addressed.
+    /// The Loading cell is recycled when the holder is dropped, so a
+    /// cancelled load never wedges later requests on the key.
     #[tokio::test]
     async fn m5_cancelled_holder_does_not_poison_loading_cell() {
         let cache = EnsemblePlanCache::new();

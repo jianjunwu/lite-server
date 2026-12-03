@@ -32,12 +32,12 @@ async fn enqueue_command(
         .map_err(|_| AppError::Transport("ZMQ command channel closed".to_string()))
 }
 
-/// RN-4 (resource-leak-plan): bound on the overflow-truncation delivery task.
+/// Bound on the overflow-truncation delivery task.
 /// A consumer that recovers within this window still receives the synthetic
-/// Error frame (the B2 guarantee — a clean EOF would masquerade as normal
+/// Error frame (the guarantee — a clean EOF would masquerade as normal
 /// completion); a wedged consumer no longer pins the task forever. Sized
 /// generously (30s) so only truly stuck consumers lose the frame — the task
-/// leak RN-4 targets is unbounded lifetime, not a bounded 30s hold.
+/// leak this targets is unbounded lifetime, not a bounded 30s hold.
 const OVERFLOW_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum ZmqCommand {
@@ -73,13 +73,13 @@ enum ZmqCommand {
     /// routes get a terminal Error frame. The transport itself stays up —
     /// the bound socket outlives the worker and a respawned peer reconnects.
     FailAll { reason: String },
-    /// Q2 (negotiated close): send every in-flight stream on this worker a
+    /// Negotiated close: send every in-flight stream on this worker a
     /// grace cancel (`reason` + `grace_ms`) WITHOUT dropping its route —
     /// wrap-up chunks and the model's own Done still forward to the client
     /// within the window. Used by the rolling-recycle eviction path, which
     /// follows with `FailAll` for whatever survives the grace.
     GracefulCancelAll { reason: String, grace_ms: u32 },
-    /// RN-10: explicit actor shutdown (unload waits for the actor to exit
+    /// Explicit actor shutdown (unload waits for the actor to exit
     /// before deleting the socket file). Drain-equivalent to the channel
     /// closing, but issuable through a shared &self handle.
     Shutdown,
@@ -101,26 +101,26 @@ pub struct WorkerZmqClient {
     /// Test instrumentation: how many wake bytes were actually sent (the
     /// gating regression test asserts this stays near zero under load).
     wake_send_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// F-14: actor construction failure (socket/options/bind). The actor
+    /// Actor construction failure (socket/options/bind). The actor
     /// records it here before exiting so every later send surfaces the real
     /// cause (e.g. "address in use") instead of a generic "command channel
     /// closed" or a misleading EAGAIN error response.
     fatal: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    /// RN-14: per-stream chunk channel depth (server.stream_channel_size).
+    /// Per-stream chunk channel depth (server.stream_channel_size).
     stream_channel_size: usize,
-    /// RN-10: actor exit signal — set/notify when the actor's blocking loop
+    /// Actor exit signal — set/notify when the actor's blocking loop
     /// returns. `shutdown()` waits on it so unload never deletes/rebinds the
     /// socket file while the old actor is still inside a blocking send.
     actor_exit: std::sync::Arc<ActorExit>,
 }
 
-/// RN-10: see WorkerZmqClient::actor_exit.
+/// See WorkerZmqClient::actor_exit.
 struct ActorExit {
     done: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
 }
 
-/// F-14: libzmq's ipc listener unlinks an existing SOCKET file before
+/// libzmq's ipc listener unlinks an existing SOCKET file before
 /// binding, so binding over a LIVE occupier silently steals the path —
 /// every send then times out with a misleading EAGAIN ("Resource
 /// temporarily unavailable"). Detect a live occupier up front (a stale
@@ -137,7 +137,7 @@ fn ipc_live_occupier(endpoint: &str) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
-/// RN-12: process-wide libzmq context (see new_with_channel_size).
+/// Process-wide libzmq context (see new_with_channel_size).
 fn shared_context() -> zmq::Context {
     static CTX: std::sync::OnceLock<zmq::Context> = std::sync::OnceLock::new();
     CTX.get_or_init(zmq::Context::new).clone()
@@ -149,12 +149,12 @@ impl WorkerZmqClient {
     }
 
     /// `is_cb` marks the peer as a continuous-batching worker: the pending
-    /// sweep then notifies it via `CbRemove` when a reply slot dies (B2).
+    /// sweep then notifies it via `CbRemove` when a reply slot dies.
     pub fn new_with_cb(endpoint: String, is_cb: bool) -> Self {
         Self::new_with_channel_size(endpoint, is_cb, STREAM_CHANNEL_SIZE)
     }
 
-    /// RN-14 (resource-leak-plan): `stream_channel_size` sets the per-stream
+    /// `stream_channel_size` sets the per-stream
     /// chunk channel depth (server.stream_channel_size; default
     /// STREAM_CHANNEL_SIZE).
     pub fn new_with_channel_size(
@@ -171,12 +171,12 @@ impl WorkerZmqClient {
         // bug: try_recv + poll(100ms) + rcvtimeo(100ms) made a 200ms cycle
         // that serial requests always paid in full).
         static WAKE_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        // RN-12 (resource-leak-plan, D12): one libzmq context process-wide —
+        // One libzmq context process-wide —
         // each context owns I/O thread(s), so per-client contexts made
         // worker count = thread count. Context is Clone (refcounted handle);
         // the actor drops its clone at exit, the process context lives.
         let ctx = shared_context();
-        // RN-12: one libzmq context per process, cloned per client.
+        // One libzmq context per process, cloned per client.
         let wake_endpoint = format!(
             "inproc://lite-zmq-wake-{}-{}",
             std::process::id(),
@@ -215,11 +215,11 @@ impl WorkerZmqClient {
         let actor_exit_in_actor = actor_exit.clone();
 
         tokio::task::spawn_blocking(move || {
-            // RN-10: signal actor exit on ANY return path (fatal_return
+            // Signal actor exit on ANY return path (fatal_return
             // included) so shutdown() never waits the full timeout on an
             // already-dead actor.
             let _exit_guard = ExitGuard(actor_exit_in_actor);
-            // F-14: record any construction failure so send paths fail fast
+            // Record any construction failure so send paths fail fast
             // with the real cause instead of queueing into a dead actor.
             macro_rules! fatal_return {
                 ($($arg:tt)*) => {{
@@ -242,15 +242,15 @@ impl WorkerZmqClient {
             if let Err(e) = socket.set_linger(0) {
                 fatal_return!("Failed to set ZMQ linger: {}", e);
             }
-            // RN-5 (resource-leak-plan): explicit queue bounds. libzmq's
+            // Explicit queue bounds. libzmq's
             // default HWM is 1000 MESSAGES (not bytes) — with MB-scale
             // payloads the receive queue could buffer 1000×N MB; make the
             // count explicit and add a per-frame size cap so a corrupt or
             // hostile peer (the ipc path is predictable and unauthenticated)
             // cannot trigger an unbounded allocation with one frame. 2 GiB:
             // no response-side size cap exists anywhere in the serving path,
-            // and tensor outputs can legitimately exceed 512 MiB (the plan's
-            // D10 sketch), so the cap sits at the largest plausible frame.
+            // and tensor outputs can legitimately exceed 512 MiB (the earlier
+            // design sketch), so the cap sits at the largest plausible frame.
             if let Err(e) = socket.set_sndhwm(1000) {
                 fatal_return!("Failed to set ZMQ sndhwm: {}", e);
             }
@@ -260,8 +260,8 @@ impl WorkerZmqClient {
             if let Err(e) = socket.set_maxmsgsize(2 * 1024 * 1024 * 1024) {
                 fatal_return!("Failed to set ZMQ maxmsgsize: {}", e);
             }
-            // K5 (resource-leak-plan): OS-level TCP keepalive (idle 60s /
-            // interval 10s / 3 probes, matching the HTTP L5 policy). No-op
+            // OS-level TCP keepalive (idle 60s /
+            // interval 10s / 3 probes, matching the HTTP keepalive policy). No-op
             // on ipc endpoints; ZMTP heartbeats are deliberately NOT enabled
             // (the application-layer health checker already probes).
             if let Err(e) = socket.set_tcp_keepalive(1) {
@@ -305,7 +305,7 @@ impl WorkerZmqClient {
                     for (uid, tx) in pending.drain() {
                         let _ = tx.send(error_response(&uid, "Worker shutting down"));
                     }
-                    // S2: in-flight streams get the same terminal Error frame
+                    // In-flight streams get the same terminal Error frame
                     // as fail_all — a bare clear() would read as a clean EOF
                     // and count the shutdown-truncated stream as successful.
                     release_stream_routes(&mut stream_routes, "Worker shutting down");
@@ -475,7 +475,7 @@ impl WorkerZmqClient {
                     if !evicted.is_empty() {
                         warn!("Swept {} orphaned pending ZMQ response(s)", evicted.len());
                     }
-                    // RN-9 (resource-leak-plan): same sweep for stream routes —
+                    // Same sweep for stream routes —
                     // a stream route whose consumer dropped (client gone,
                     // worker half-open and never sending a terminal frame)
                     // otherwise leaks the entry + channel sender until the
@@ -504,7 +504,7 @@ impl WorkerZmqClient {
         }
     }
 
-    /// F-14: the actor's recorded construction failure, if any.
+    /// The actor's recorded construction failure, if any.
     fn fatal_err(&self) -> Option<AppError> {
         self.fatal
             .lock()
@@ -642,7 +642,7 @@ impl WorkerZmqClient {
         }
     }
 
-    /// Q2: send every in-flight stream on this worker a grace cancel
+    /// Send every in-flight stream on this worker a grace cancel
     /// (`reason` + `grace_ms`), keeping the routes so wrap-up output still
     /// reaches the client. Best-effort like [`Self::fail_all`].
     pub fn graceful_cancel_all(&self, reason: &str, grace_ms: u32) {
@@ -682,7 +682,7 @@ impl WorkerZmqClient {
     }
 }
 
-/// RN-10: drop guard marking actor exit on every return path.
+/// Drop guard marking actor exit on every return path.
 struct ExitGuard(std::sync::Arc<ActorExit>);
 
 impl Drop for ExitGuard {
@@ -695,7 +695,7 @@ impl Drop for ExitGuard {
 }
 
 impl WorkerZmqClient {
-    /// RN-10 (resource-leak-plan): close the command channel, wake the actor,
+    /// Close the command channel, wake the actor,
     /// and wait (bounded) for it to exit. Unload calls this before deleting
     /// the socket file so a reload rebind never races an actor still inside
     /// its blocking send (the old double-socket window).
@@ -833,7 +833,7 @@ fn drain_commands(
                 }
                 let bytes = request.encode_to_vec();
                 if let Err(e) = socket.send(&bytes, 0) {
-                    // B2: stop messages are sent during unload/shutdown; if the
+                    // Stop messages are sent during unload/shutdown; if the
                     // worker has already exited (e.g. SIGINT from terminal),
                     // the PAIR socket peer is gone and send fails with EAGAIN.
                     // Log at WARN instead of ERROR — this is expected during
@@ -865,7 +865,7 @@ fn drain_commands(
                 }
             }
             Ok(ZmqCommand::Shutdown) => {
-                // RN-10: same teardown as a closed command channel (the
+                // Same teardown as a closed command channel (the
                 // caller — WorkerZmqClient::shutdown — waits on actor_exit).
                 return DrainOutcome::Shutdown;
             }
@@ -885,7 +885,7 @@ fn drain_commands(
                 }
             }
             Ok(ZmqCommand::GracefulCancelAll { reason, grace_ms }) => {
-                // Q2: grace-cancel every in-flight stream, KEEPING the routes
+                // Grace-cancel every in-flight stream, KEEPING the routes
                 // — the worker's wrap-up chunks and the model's own Done
                 // still forward to the client within the window (the Done is
                 // terminal, so the route cleans itself up normally).
@@ -906,11 +906,11 @@ fn drain_commands(
     }
 }
 
-/// S2 terminal-frame contract: every in-flight stream route gets a bounded
+/// Terminal-frame contract: every in-flight stream route gets a bounded
 /// terminal Error frame — a dropped sender reads as a clean EOF and the
 /// truncation gets counted as a successful stream. Shared by the FailAll
 /// and Shutdown release paths (same delivery contract as the overflow path:
-/// spawn a bounded send, RN-4 OVERFLOW_DELIVERY_TIMEOUT; a live consumer
+/// spawn a bounded send, OVERFLOW_DELIVERY_TIMEOUT; a live consumer
 /// always observes the frame, a dead one ends the send with Closed).
 fn release_stream_routes(
     stream_routes: &mut HashMap<String, mpsc::Sender<pb::StreamResponse>>,
@@ -951,7 +951,7 @@ fn error_response(uid: &str, message: &str) -> pb::Response {
 /// linger in the map until the worker finally replies or the whole client is
 /// dropped (#5). Returns the evicted uids.
 ///
-/// B2: when the peer is a continuous-batching worker (`is_cb`), eviction
+/// When the peer is a continuous-batching worker (`is_cb`), eviction
 /// also sends a fire-and-forget `CbRemove` per uid — a CB sequence keeps
 /// generating after its reply slot dies (client disconnect / timeout), and
 /// the worker-side cb_remove branch stops that wasted compute. Non-CB

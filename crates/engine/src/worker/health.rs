@@ -39,7 +39,7 @@ pub(super) struct GrpcHealthState {
 /// server installs its reporter).
 pub(super) type GrpcHealthHandle = Arc<RwLock<Option<GrpcHealthState>>>;
 
-/// Push registry health to the gRPC Health service (phase 3):
+/// Push registry health to the gRPC Health service:
 /// - service `""` — whole server: SERVING while any version is serving
 /// - service `"{model}"` — SERVING when the model's active version is serving;
 ///   Loading/Failed/no-active → NOT_SERVING
@@ -52,7 +52,7 @@ pub(super) type GrpcHealthHandle = Arc<RwLock<Option<GrpcHealthState>>>;
 async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
     let status = registry.server_status();
 
-    // P-WARM (§4.3): mirror per-version readiness to Prometheus BEFORE the
+    // Mirror per-version readiness to Prometheus BEFORE the
     // reporter check below. The gauge tracks the state machine, not gRPC: with
     // gRPC disabled (`grpc.enabled: false` / `--no-grpc`) there is no reporter,
     // so doing this inside the reporter scope left `liteserver_model_ready`
@@ -85,7 +85,7 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
     let mut current: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_models: std::collections::HashSet<String> = std::collections::HashSet::new();
     for e in &status.entries {
-        // Per-version service "{model}/{version}" (§4.5).
+        // Per-version service "{model}/{version}".
         let version_svc = format!("{}/{}", e.name, e.version);
         let version_serving = e.status.is_serving();
         let version_status = if version_serving {
@@ -93,7 +93,7 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
         } else {
             ServingState::NotServing
         };
-        // The P-WARM readiness gauge is written above, outside the reporter
+        // The readiness gauge is written above, outside the reporter
         // scope (gRPC health only carries a binary serving/not-serving per
         // service, and the gauge must exist even when gRPC does not).
         state
@@ -133,7 +133,7 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
 }
 
 /// Compute the reconciled status for a version from its outlier-ejection
-/// state (status coordinator, phase 3).
+/// state (status coordinator).
 ///
 /// Returns `Some(new_status)` only when the status should change. Versions in
 /// Pending/Loading/Failed/Unloading are event-driven and return `None` —
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn reconcile_ready_with_recycling_worker_stays_ready() {
-        // Rolling recycle claims the slot WITHOUT ejecting it (H1): the
+        // Rolling recycle claims the slot WITHOUT ejecting it: the
         // version must not flap to Degraded for a planned, healthy-sibling
         // worker swap.
         let reg = ready_registry(2);
@@ -702,7 +702,7 @@ mod tests {
         );
     }
 
-    /// P-WARM: the per-version readiness gauge must be written even when gRPC
+    /// The per-version readiness gauge must be written even when gRPC
     /// health is disabled. It used to be set only INSIDE the reporter scope,
     /// which returns early when no reporter is installed (`grpc.enabled: false`
     /// / `--no-grpc`) — so `liteserver_model_ready` was never emitted at all,

@@ -92,7 +92,7 @@ impl AdminUseCase {
         }
     }
 
-    /// F-03: every declared model auth policy, for the unknown-model gate —
+    /// Every declared model auth policy, for the unknown-model gate —
     /// a probe that fails model resolution must not distinguish "no such
     /// model" from "no credentials" when any model declares `policies.auth`.
     pub fn all_auth_policies(&self) -> Vec<crate::config::AuthPolicy> {

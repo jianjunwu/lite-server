@@ -128,8 +128,8 @@ pub struct UploadOutcome {
     pub load_error: Option<String>,
 }
 
-/// Unpack one staged .lma artifact into the staging root (H1 timeout via
-/// the shared tunable + H2 subprocess semaphore), failing on nonzero exit.
+/// Unpack one staged .lma artifact into the staging root (timeout via
+/// the shared tunable + subprocess semaphore), failing on nonzero exit.
 pub(super) async fn unpack_artifact(
     tmp_file: &std::path::Path,
     staging: &std::path::Path,
@@ -170,7 +170,7 @@ pub fn declared_unpacked_bytes(manifest: &Value) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-/// F11b: reject an upload whose declared unpacked size exceeds `max`, and
+/// Reject an upload whose declared unpacked size exceeds `max`, and
 /// fail closed when the declaration is unusable — a cap that silently
 /// passes what it cannot measure is no cap (max_upload_bytes defaults to
 /// None and the upload routes disable the body limit, so when an operator
@@ -201,9 +201,9 @@ pub async fn enforce_unpacked_size_cap(
 
 impl AdminUseCase {
     /// Shared upload tail — unpack staged .lma artifacts (with manifest
-    /// verification), commit into the repo (swap semantics, H3), retain the
-    /// original artifact (F10a), patch the drift the raw files introduce (C2)
-    /// and auto-load. `url_version: None` = model-level (F8: exactly one
+    /// verification), commit into the repo (swap semantics), retain the
+    /// original artifact, patch the drift the raw files introduce
+    /// and auto-load. `url_version: None` = model-level (exactly one
     /// .lma, version read from the manifest); `Some(v)` = versioned endpoint.
     pub async fn finalize_upload(
         &self,
@@ -221,7 +221,7 @@ impl AdminUseCase {
 
         let effective_version = match url_version {
             None => {
-                // Model-level (F8): exactly one .lma and no raw files — there
+                // Model-level: exactly one .lma and no raw files — there
                 // is no URL version to place raw content under.
                 if has_raw || staged.len() != 1 || !staged[0].is_lma {
                     Err(AppError::InvalidRequestBody(format!(
@@ -284,7 +284,7 @@ impl AdminUseCase {
             }
         };
 
-        // F11b (zip-bomb guard): max_upload_bytes counts COMPRESSED upload
+        // Zip-bomb guard: max_upload_bytes counts COMPRESSED upload
         // bytes — a small archive can unpack to an unbounded tree. The
         // manifest's declared file sizes are the only statement of the unpacked
         // total; the unpacker verifies every declaration against the bytes it
@@ -298,7 +298,7 @@ impl AdminUseCase {
             }
         }
 
-        // R4: a MIXED raw + .lma upload with a v-prefixed URL version staged
+        // A MIXED raw + .lma upload with a v-prefixed URL version staged
         // the raw files under the raw URL string while the artifact unpacked
         // under the normalized version — merge the raw files into the
         // effective version dir before commit so no phantom version dir (the
@@ -350,17 +350,17 @@ impl AdminUseCase {
             )))?;
         }
 
-        // H3: move staged content into place — version dirs via swap semantics
+        // Move staged content into place — version dirs via swap semantics
         // (replaced wholesale, never partial), model-root files by overwrite.
         commit_staging(&self.repo_path, model_name, staging).await?;
 
-        // F10a: retain the original artifact(s) so downloads can serve them
+        // Retain the original artifact(s) so downloads can serve them
         // back without repacking (preserving the author signature). Only after
-        // a successful commit (B2): a failed upload must leave no orphan
-        // artifact for F10b to serve as the version's truth. A retention
+        // a successful commit: a failed upload must leave no orphan
+        // artifact to serve as the version's truth. A retention
         // failure (e.g. ENOSPC) is NON-FATAL: the version content is already
-        // the truth on disk and F10b falls back to repacking when the original
-        // is absent — warn loudly instead of lying with a 500 (R-F10a).
+        // the truth on disk and downloads fall back to repacking when the original
+        // is absent — warn loudly instead of lying with a 500.
         if has_lma {
             let artifacts_dir = self.repo_path.join(".artifacts");
             let artifact_name = format!("{}_v{}.lma", model_name, effective_version);
@@ -380,12 +380,12 @@ impl AdminUseCase {
             }
         }
 
-        // C2 (drift patch): a raw-ONLY upload replaced the version content —
-        // drop the stale original artifact (if any), or F10b would keep
+        // Drift patch: a raw-ONLY upload replaced the version content —
+        // drop the stale original artifact (if any), or downloads would keep
         // serving the old package as the truth. Downloads then fall back to
         // repacking the new disk tree. A mixed upload carries a valid .lma
         // whose artifact was just retained above — the patch must not delete
-        // it (R3). Only after a successful commit — a failed upload must not
+        // it. Only after a successful commit — a failed upload must not
         // destroy the previous artifact.
         if has_raw && !has_lma {
             let _ = super::remove_linked_artifacts(&self.repo_path, model_name, &effective_version)
@@ -427,7 +427,7 @@ pub async fn finalize_upload(
         .await
 }
 
-/// F2: retain one staged artifact atomically — copy to a temp name in the
+/// Retain one staged artifact atomically — copy to a temp name in the
 /// same directory (dot-prefixed: invisible to the scanner and never served
 /// by resolve_download_source), then rename over the final name. A partial
 /// copy (ENOSPC, cancellation) can therefore never become the served
@@ -451,9 +451,9 @@ pub async fn retain_artifact(
     result.map(|_| ())
 }
 
-/// H2/C7: bounds concurrent file-operation subprocesses (pack/unpack) —
+/// Bounds concurrent file-operation subprocesses (pack/unpack) —
 /// permit=4, acquire with a timeout so a busy server fails fast instead of
-/// queueing forever (starvation protection per the plan).
+/// queueing forever (starvation protection).
 static FILE_OP_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
 
 fn file_op_sem() -> &'static tokio::sync::Semaphore {
@@ -473,8 +473,8 @@ pub async fn acquire_file_op_permit(
     }
 }
 
-/// H1: wait for a child process bounded by `timeout` — a hung subprocess
-/// is killed instead of holding the request open forever. R2: stdout and
+/// Wait for a child process bounded by `timeout` — a hung subprocess
+/// is killed instead of holding the request open forever. Stdout and
 /// stderr are drained CONCURRENTLY with the wait — a child that writes more
 /// than the pipe buffer blocks until someone reads, so a wait-then-drain
 /// order turns every chatty-but-healthy child into a spurious timeout kill.
@@ -523,8 +523,8 @@ pub(super) async fn wait_child_bounded(
 
 /// Run the Python unpack CLI against `tmp_file`, extracting flat into
 /// `dest_root` and enforcing the manifest version. Bounded by `timeout`
-/// (H1) — a hung unpack is killed instead of holding the upload forever.
-/// `expect_version: None` skips the version check (F8 model-level upload
+/// so a hung unpack is killed instead of holding the upload forever.
+/// `expect_version: None` skips the version check (model-level upload
 /// reads the version from the manifest afterwards instead).
 pub async fn run_unpack(
     interpreter: &str,
@@ -609,7 +609,7 @@ pub async fn commit_staging(
             swap_dir_into(&src, &dst).await?;
         } else {
             // The staged upload artifact itself is not model content — it
-            // is retained into .artifacts/ separately (F10a) after the
+            // is retained into .artifacts/ separately after the
             // commit, and the staging guard removes what remains.
             if entry.file_name().to_string_lossy().ends_with(".lma") {
                 continue;
@@ -628,7 +628,7 @@ pub async fn commit_staging(
 
 /// Removes the staging directory on drop. Drop cannot await, so the
 /// removal is spawned; a crashed process leaves the residue for startup
-/// cleanup (H7) — invisible to scanner/index via the dot-directory skip.
+/// cleanup — invisible to scanner/index via the dot-directory skip.
 pub struct StagingGuard(pub std::path::PathBuf);
 
 impl Drop for StagingGuard {

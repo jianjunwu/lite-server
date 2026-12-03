@@ -4,7 +4,7 @@
 //! Shared by the HTTP handlers and the gRPC admin RPCs so both adapters
 //! run one implementation, including the fail-closed config read, the
 //! auto-activate rule, the hot-reload watcher flag, the hard-cutover
-//! weight reset, and the control-plane audit (D27). The use case owns no
+//! weight reset, and the control-plane audit. The use case owns no
 //! transport types.
 
 use super::AdminUseCase;
@@ -45,14 +45,14 @@ pub enum CanaryWeightsError {
 }
 
 impl AdminUseCase {
-    /// Load a version from the repository (§4.4, versioned-only).
+    /// Load a version from the repository (versioned-only).
     ///
-    /// The config read is fail-closed (M7): a parse/validation failure
+    /// The config read is fail-closed: a parse/validation failure
     /// fails the load — a silent `ModelConfig::default()` would drop
     /// `policies` (auth keys, rate limits) while the model serves with no
     /// gate. CLI model-default overrides apply, same as the initial load
-    /// and hot reload. Auto-activates when no active version exists (C10
-    /// idempotency lives in the adapters' bare-load alias).
+    /// and hot reload. Auto-activates when no active version exists
+    /// (idempotency lives in the adapters' bare-load alias).
     pub async fn load_model(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -182,11 +182,11 @@ impl AdminUseCase {
         Ok(())
     }
 
-    /// Explicit activate is a hard cutover (§4.3): the target version gets
+    /// Explicit activate is a hard cutover: the target version gets
     /// all weighted traffic. Registry-level activate stays pointer-only so
     /// internal re-activations (auto-recycle reload) never clobber a
     /// canary. A not-ready target audits the failure and errors
-    /// `ModelNotReady` (D27 — failure is audited too).
+    /// `ModelNotReady` (failure is audited too).
     pub async fn activate_version(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -247,7 +247,7 @@ impl AdminUseCase {
     }
 
     /// Atomically set all traffic weights; versions not listed get weight
-    /// 0. Captures the before/after distribution for the audit (D27).
+    /// 0. Captures the before/after distribution for the audit.
     pub fn set_routing(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -257,7 +257,7 @@ impl AdminUseCase {
         weights: &HashMap<String, u32>,
     ) -> Result<(), AppError> {
         info!(model = %model_name, weights = ?weights, "set routing weights requested");
-        // D27 before-values: the pre-change weight distribution
+        // Before-values: the pre-change weight distribution
         // (list_versions only carries loaded versions; unlisted ones are 0).
         let before: HashMap<String, u32> = self
             .registry
@@ -282,7 +282,7 @@ impl AdminUseCase {
         Ok(())
     }
 
-    /// P5-2 canary sugar (gRPC SetRouting): convert
+    /// Canary sugar (gRPC SetRouting): convert
     /// (canary_version, canary_percent) into a weights map. The stable side
     /// is the currently active version (must exist and differ from the
     /// canary).

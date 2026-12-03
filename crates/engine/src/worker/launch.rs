@@ -2,7 +2,7 @@
 //!
 //! The initial spawn and the respawn path must produce the same command; when
 //! they drifted, a replacement silently lost a flag or ran with a different
-//! CWD. One spec built by one factory is the single source of truth. W1 adds
+//! CWD. One spec built by one factory is the single source of truth. This adds
 //! `BackendKind` and the Rust manifest factory alongside the Python one.
 
 use std::ffi::{OsStr, OsString};

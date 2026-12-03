@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::*;
 
-/// E2 (batch 3): resolve `ensemble.output` — `$stepN` or `$stepN.field` —
+/// Resolve `ensemble.output` — `$stepN` or `$stepN.field` —
 /// into the output step index + optional field path. Omitted = `steps.last()`
 /// (historical semantics).
 pub(crate) fn resolve_output(
@@ -34,7 +34,7 @@ pub(crate) fn resolve_output(
         ))
     })?;
     let field = caps.get(2).map(|m| m.as_str().to_string());
-    // C3 (B5 parity): the output field is a SINGLE segment — legacy refs
+    // The output field is a SINGLE segment — legacy refs
     // reject multi-segment paths, and select_output_field does a single
     // literal key lookup, so `a.b` would 500 or silently match a dotted key.
     if let Some(f) = &field {
@@ -48,16 +48,16 @@ pub(crate) fn resolve_output(
     Ok((idx, field))
 }
 
-/// MIMO (batch 4①, R1-R5/R9/R11/R12): build the static type environment.
+/// MIMO: build the static type environment.
 /// With an `inputs` declaration every ref's type is parse-decidable:
-/// - R1/R2: declaration field validation (names, type gating);
-/// - R3/R5: namespace rules (binary paths, legacy `$request`, undeclared `$inputs`);
-/// - R9: params × Binary is a static error once the mode is decided;
-/// - R4: optional-input refs make the step CONDITIONAL (runtime skip, D13);
-/// - R11/R12: per-step input-mode dispatch (GroupJson / BinaryPassThrough, mixed → error).
+/// - declaration field validation (names, type gating);
+/// - namespace rules (binary paths, legacy `$request`, undeclared `$inputs`);
+/// - params × Binary is a static error once the mode is decided;
+/// - optional-input refs make the step CONDITIONAL (runtime skip);
+/// - per-step input-mode dispatch (GroupJson / BinaryPassThrough, mixed → error).
 ///
 /// Legacy configs (no declaration) return all-None modes (dynamic
-/// dispatch, byte-identical) and reject `$inputs` (R5).
+/// dispatch, byte-identical) and reject `$inputs`.
 #[allow(clippy::type_complexity)] // (modes, conditional) is a natural parse pair
 pub(crate) fn analyze_static_types(
     steps: &[EnsembleStep],
@@ -67,7 +67,7 @@ pub(crate) fn analyze_static_types(
     let mut conditional = Vec::with_capacity(steps.len());
 
     if let Some(decl) = inputs_decl {
-        // R1/R2: declaration-level validation (once per plan).
+        // Declaration-level validation (once per plan).
         for (name, d) in decl {
             if !IDENT_RE.is_match(name) {
                 return Err(AppError::Config(format!(
@@ -101,7 +101,7 @@ pub(crate) fn analyze_static_types(
     }
 
     for step in steps {
-        // R10: streaming chunks have no named-output semantics (D11).
+        // Streaming chunks have no named-output semantics.
         if step.stream && step.outputs_decl.is_some() {
             return Err(AppError::Config(format!(
                 "step '{}': stream: true cannot declare step.outputs \
@@ -109,7 +109,7 @@ pub(crate) fn analyze_static_types(
                 step.name
             )));
         }
-        // Ref analysis. The R7/R8 disambiguation of DECLARED step refs
+        // Ref analysis. The disambiguation of DECLARED step refs
         // applies in both modes (step.outputs declarations are mode-
         // independent); the `$inputs`/`$request` namespace rules and the
         // static input-mode dispatch are declared-mode-only (the legacy
@@ -187,7 +187,7 @@ pub(crate) fn analyze_static_types(
                 }
                 _ => {
                     // Step ref — the static type comes from the source step's
-                    // declaration (undeclared steps are json, I3).
+                    // declaration (undeclared steps are json).
                     let src = steps.iter().find(|s| s.name == source).ok_or_else(|| {
                         AppError::Config(format!(
                             "step '{}' references unknown step '{}'",
@@ -210,7 +210,7 @@ pub(crate) fn analyze_static_types(
                             }
                         }
                         Some(alias_decl) => {
-                            // R7: a declared step must be referenced by alias
+                            // A declared step must be referenced by alias
                             // (both modes — the whole ref has no type).
                             let alias =
                                 rest.and_then(|r| r.split('.').next()).ok_or_else(|| {
@@ -230,7 +230,7 @@ pub(crate) fn analyze_static_types(
                             let has_path = rest.map(|r| r.contains('.')).unwrap_or(false);
                             match d.ty {
                                 InputType::Binary => {
-                                    // R8: binary aliases are whole-only.
+                                    // Binary aliases are whole-only.
                                     if has_path {
                                         return Err(AppError::Config(format!(
                                             "step '{}': binary alias '{}' must be referenced \
@@ -250,7 +250,7 @@ pub(crate) fn analyze_static_types(
                                     }
                                 }
                                 InputType::Json => {
-                                    // MIMO② (D10): json alias projections —
+                                    // MIMO: json alias projections —
                                     // static type json (GroupJson).
                                     if inputs_decl.is_some() {
                                         if mode == Some(InputMode::BinaryPassThrough) {
@@ -268,7 +268,7 @@ pub(crate) fn analyze_static_types(
                 }
             }
         }
-        // R9: with the mode parse-decided, params × Binary is static.
+        // With the mode parse-decided, params × Binary is static.
         if mode == Some(InputMode::BinaryPassThrough) && !step.params.is_empty() {
             return Err(AppError::Config(format!(
                 "step '{}': params cannot combine with a binary input (R9/E3)",
@@ -281,7 +281,7 @@ pub(crate) fn analyze_static_types(
     Ok((modes, conditional))
 }
 
-/// E6 (batch 4, D5/D34) + MIMO R4 (batch 4①, D13): an ABSENTABLE step
+/// An ABSENTABLE step
 /// (`on_error: skip`, or conditional — referencing an optional input) is
 /// absent from the context when its error fires / its input is missing —
 /// every consumer of its output must be statically provable as safe at parse
@@ -289,15 +289,15 @@ pub(crate) fn analyze_static_types(
 ///   1. no OTHER step may reference it (`$name` whole or `$name.field` —
 ///      both dangle identically at runtime);
 ///   2. `ensemble.output` may not point at it (the single-output contract
-///      has no null channel — only E7's multi-sink outputs do, D5);
-///   3. a streaming step may never be absent (D34 rule 6: the streaming
+///      has no null channel — only the multi-sink outputs do);
+///   3. a streaming step may never be absent (the streaming
 ///      response contract promises a stream unconditionally).
 pub(crate) fn validate_skip_rules(
     steps: &[EnsembleStep],
     output_step: usize,
     conditional_refs: &[Vec<String>],
-    // E7: with ensemble.outputs present the single-output contract is
-    // REPLACED — an absentable output step is fine (its aliases use the D5
+    // With ensemble.outputs present the single-output contract is
+    // REPLACED — an absentable output step is fine (its aliases use the
     // null channel); the rule only binds the implicit single output.
     outputs_present: bool,
 ) -> Result<(), AppError> {
@@ -306,7 +306,7 @@ pub(crate) fn validate_skip_rules(
         .enumerate()
         .filter(|(i, s)| {
             s.on_error == OnErrorKind::Skip || !conditional_refs[*i].is_empty() || s.when.is_some()
-            // E8-2: a when-false step is absent too
+            // A when-false step is absent too
         })
         .map(|(_, s)| s.name.as_str())
         .collect();
@@ -358,8 +358,8 @@ pub(crate) fn validate_skip_rules(
         }
     }
 
-    // Rule 2: the single-output contract has no null channel (E7's
-    // multi-sink outputs DO — D5 — so the rule binds only without them).
+    // Rule 2: the single-output contract has no null channel (the
+    // multi-sink outputs DO — so the rule binds only without them).
     let output_step = &steps[output_step];
     if !outputs_present && absentable.contains(output_step.name.as_str()) {
         return Err(AppError::Config(format!(
@@ -374,7 +374,7 @@ pub(crate) fn validate_skip_rules(
 }
 
 /// Production plan loader: resolve the model dir, read config.yaml and parse
-/// into a cached plan (P0). Wrapped by [`get_ensemble_plan`].
+/// into a cached plan. Wrapped by [`get_ensemble_plan`].
 pub(crate) async fn load_ensemble_plan(
     repo_path: &std::path::Path,
     model: &str,
@@ -399,7 +399,7 @@ pub(crate) async fn load_ensemble_plan(
 
 pub(crate) fn validate_dag(steps: &[EnsembleStep]) -> Result<(), AppError> {
     // An empty DAG has no output step — reject at parse instead of panicking
-    // on `steps.len() - 1` (pre-batch-0 this degenerated into a request-time
+    // on `steps.len() - 1` (historically this degenerated into a request-time
     // 500; with the plan cache it must be a load-time config error).
     if steps.is_empty() {
         return Err(AppError::Config("ensemble declares no steps".to_string()));
@@ -413,7 +413,7 @@ pub(crate) fn validate_dag(steps: &[EnsembleStep]) -> Result<(), AppError> {
         ));
     }
 
-    // C7: `request` and `inputs` are reserved root namespaces ($request /
+    // `request` and `inputs` are reserved root namespaces ($request /
     // $inputs.NAME). A step with such a name is unreferenceable — refs
     // resolve to the root, never to the step — and its result overwrites
     // the reserved context key, corrupting later layers' root refs.
@@ -491,12 +491,12 @@ pub(crate) fn validate_dag(steps: &[EnsembleStep]) -> Result<(), AppError> {
     Ok(())
 }
 
-/// §4.0/D16 form-dispatching validation for `stream: true` steps (batch 0:
-/// only the non-pipeline form is open). Rule 2 (streaming output not
+/// Form-dispatching validation for `stream: true` steps
+/// (only the non-pipeline form is open). Rule 2 (streaming output not
 /// referenced) is the definition of the form split — a referenced streaming
 /// output IS the pipeline form, rejected here with an explicit
-/// batch-2 message instead of being mis-killed by rules 1-3. The same
-/// dispatch point opens pipeline form in batch 2 (no validator rework).
+/// message instead of being mis-killed by rules 1-3. The same
+/// dispatch point opens the pipeline form (no validator rework).
 ///
 /// Rules (non-pipeline form):
 /// 1. streaming step must be in the last topological layer — checked
@@ -505,32 +505,32 @@ pub(crate) fn validate_dag(steps: &[EnsembleStep]) -> Result<(), AppError> {
 ///    exist), and accepting such a DAG would truncate execution at the
 ///    tail's layer, silently never running the steps in later layers.
 /// 3. at most one streaming step per DAG.
-/// 4. output-step semantics unified (E2 base, batch 0): with `output`
+/// 4. output-step semantics unified: with `output`
 ///    omitted the DAG output is `steps.last()`, which MUST be the streaming
 ///    step — otherwise a streaming DAG would silently produce nothing
-///    streamable (B-m4: explicit `output` lands with E2 in batch 3).
+///    streamable (explicit `output` lands later).
 ///
-/// A linear pipeline chain (§4.2): consecutive STREAMING steps where each
-/// step's output is consumed whole by the next (P-R1/P-R2), ending at the
-/// DAG output step (P-R3/D26). Steps are indices into `EnsemblePlan.steps`.
+/// A linear pipeline chain: consecutive STREAMING steps where each
+/// step's output is consumed whole by the next, ending at the
+/// DAG output step. Steps are indices into `EnsemblePlan.steps`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chain {
     pub nodes: Vec<usize>,
 }
 
-/// §4.0/D16 pipeline-form validation + chain construction (batch 2 opens the
-/// form the batch-0 validator rejected). Rules P-R1..P-R5 + D26:
-///   P-R1  a streaming output has exactly ONE consumer (0 → non-pipeline;
+/// Pipeline-form validation + chain construction (opens the
+/// form the initial validator rejected). Rules:
+///   a streaming output has exactly ONE consumer (0 → non-pipeline;
 ///         ≥2 → error)
-///   P-R2  streaming outputs are referenced WHOLE only ($s0; $s0.field → error)
-///   P-R3  the chain tail must be the DAG output step (and streaming — the
-///         unary-tail shape is rejected here, D26's "pipeline chain tail
+///   streaming outputs are referenced WHOLE only ($s0; $s0.field → error)
+///   the chain tail must be the DAG output step (and streaming — the
+///         unary-tail shape is rejected here, the "pipeline chain tail
 ///         must be a streaming step")
-///   P-R4  chains never share steps (Kahn covers cycles; the linear walk
+///   chains never share steps (Kahn covers cycles; the linear walk
 ///         below marks every node visited — a shared step fails)
-///   P-R5  the DAG's streaming set is exactly one chain OR one tail streaming
+///   the DAG's streaming set is exactly one chain OR one tail streaming
 ///         step — a chain plus an orphan streaming step is an error
-///   D26   a chain's unary consumer has no clean chunk→unary→chunk semantics
+///   a chain's unary consumer has no clean chunk→unary→chunk semantics
 ///         → the whole form is rejected at parse time
 pub(crate) fn build_chains(
     steps: &[EnsembleStep],
@@ -572,7 +572,7 @@ pub(crate) fn build_chains(
             None => {
                 // Zero consumers = non-pipeline (tail-streaming) form. An
                 // orphan that is NOT the output step breaks the output
-                // semantics (§4.1-4 / P-R5).
+                // semantics.
                 if s != output_step {
                     return Err(AppError::Config(format!(
                         "streaming step '{}' has no consumer and is not the DAG \
@@ -583,7 +583,7 @@ pub(crate) fn build_chains(
                 }
             }
             Some([(c, field_ref)]) => {
-                // Chain start (P-R1: exactly one consumer).
+                // Chain start (exactly one consumer).
                 if *field_ref {
                     return Err(AppError::Config(format!(
                         "streaming step '{}' output must be referenced whole \
@@ -592,8 +592,8 @@ pub(crate) fn build_chains(
                     )));
                 }
                 // Walk the consumer chain. Every node must be streaming —
-                // a unary consumer is the D26-rejected chunk→unary→chunk form
-                // (P-R3's "pipeline chain tail must be a streaming step").
+                // a unary consumer is the rejected chunk→unary→chunk form
+                // (the "pipeline chain tail must be a streaming step").
                 let mut nodes = vec![s];
                 let mut cur = s;
                 let mut next_consumer = *c;
@@ -693,7 +693,7 @@ pub(crate) fn validate_stream_rules(
         )));
     }
 
-    // Rule 4 (B-m4, E2 batch 3): the DAG output step — config last step or
+    // Rule 4: the DAG output step — config last step or
     // the explicit `output:` — must be the streaming step.
     if steps[output_step].name != tail.name {
         return Err(AppError::Config(format!(
@@ -764,9 +764,9 @@ pub(crate) fn topological_layers(steps: &[EnsembleStep]) -> Vec<Vec<&EnsembleSte
     layers
 }
 
-/// E2 (batch 3): apply the explicit `output: "$stepN.field"` projection to
+/// Apply the explicit `output: "$stepN.field"` projection to
 /// the DAG output value. None = whole value; Some = field extraction on a
-/// Json output (Binary has no field semantics — D7's rule on the output
+/// Json output (Binary has no field semantics — the rule on the output
 /// face). A missing field means the DAG's contract does not match the
 /// model's output shape.
 pub(crate) fn select_output_field(
@@ -787,7 +787,7 @@ pub(crate) fn select_output_field(
             })?;
             Ok(EnsembleValue::Json(field_val))
         }
-        // P2 (batch 6): a raw-resident output with a field projection parses
+        // A raw-resident output with a field projection parses
         // once (the explicit output field forces the parse at plan time too —
         // this arm is the lazy-cache backstop).
         EnsembleValue::RawJson(raw) => {

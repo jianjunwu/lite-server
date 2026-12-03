@@ -194,7 +194,7 @@ pub fn run_server(
     let resolved = config::ResolvedConfig::load(config.as_deref(), &cli_overrides)?;
     let cfg = resolved.config();
 
-    // P-TRACE: build the OTel layer (if enabled + feature) BEFORE logging::init so
+    // Build the OTel layer (if enabled + feature) BEFORE logging::init so
     // it is attached in the same subscriber. No runtime context needed — the 0.30
     // BatchSpanProcessor runs on its own dedicated thread (opentelemetry-rust #2715
     // decoupled). Returns None (zero overhead) when telemetry is off.

@@ -8,10 +8,10 @@ use tracing::debug;
 
 use super::*;
 
-/// MIMO (D8/D9): the request root after [`parse_root_inputs`].
+/// MIMO: the request root after [`parse_root_inputs`].
 /// `Single` is the legacy path (byte-identical); `Named` is the declared
 /// multi-input path — `absent` lists optional inputs the envelope did not
-/// carry (R4 conditional steps skip on them).
+/// carry (conditional steps skip on them).
 #[derive(Debug)]
 pub enum RootInputs {
     Single(EnsembleValue),
@@ -21,10 +21,10 @@ pub enum RootInputs {
     },
 }
 
-/// MIMO (D31/D32, R18/R19): the DAG entry's root parsing — the SINGLE R18
-/// validation point (D39: endpoints de-frame transport only, never validate).
+/// MIMO: the DAG entry's root parsing — the SINGLE
+/// validation point (endpoints de-frame transport only, never validate).
 ///  - decl = None (legacy): payload passes through untouched, except the
-///    reserved `$inputs` namespace (400, D14) and the envelope container
+///    reserved `$inputs` namespace (400) and the envelope container
 ///    form (400 — TritonBinary/LSBE-1 have no legacy semantics);
 ///  - decl = Some: the payload must be a KServe envelope — Json head with
 ///    `inputs[]` (plus an optional binary tail from [`EnsembleValue::Envelope`]);
@@ -35,15 +35,15 @@ pub enum RootInputs {
 pub fn parse_root_inputs(
     payload: EnsembleValue,
     decl: Option<&IndexMap<String, InputDecl>>,
-    // §5.5.8 (R15): true only for the dags form — a shared client may send
+    // True only for the dags form — a shared client may send
     // the SUPERSET of every set's inputs, so names outside the SELECTED set
     // are ignored with a debug log (never 400). Single-set forms keep the
-    // strict R18 unknown-name rejection.
+    // strict unknown-name rejection.
     tolerate_unknown: bool,
 ) -> Result<RootInputs, AppError> {
     let Some(decl) = decl else {
         match &payload {
-            // R19/D14: `$inputs` is a reserved namespace on legacy payloads.
+            // `$inputs` is a reserved namespace on legacy payloads.
             EnsembleValue::Json(v) => {
                 if v.as_object()
                     .map(|o| o.contains_key("$inputs"))
@@ -183,7 +183,7 @@ pub fn parse_root_inputs(
                 }
             }
         };
-        // C6: input names must be unique (KServe V2) — a silent last-wins
+        // Input names must be unique (KServe V2) — a silent last-wins
         // overwrite would drop client data.
         if values.contains_key(name) {
             return Err(AppError::InvalidRequestBody(format!(
@@ -219,7 +219,7 @@ pub fn parse_root_inputs(
     Ok(RootInputs::Named { values, absent })
 }
 
-/// D31 (secondary in-JSON path): decode a `{"$binary_b64": "...",
+/// Secondary in-JSON path: decode a `{"$binary_b64": "...",
 /// "content_type": "..."}` marker object into bytes (content_type optional,
 /// defaults to application/octet-stream).
 pub(crate) fn decode_binary_marker(v: &Value) -> Result<(Bytes, String), AppError> {
@@ -248,12 +248,12 @@ pub(crate) fn decode_binary_marker(v: &Value) -> Result<(Bytes, String), AppErro
     Ok((Bytes::from(bytes), ct))
 }
 
-/// D32: LSBE-1 — the in-frame self-describing container for transports
+/// LSBE-1 — the in-frame self-describing container for transports
 /// without a metadata channel (gRPC data slot, WS/h2 frames):
 /// `"LSB1"` (4B magic) ‖ u64 LE head length ‖ JSON head (UTF-8) ‖ binary
 /// tail. Bare JSON never containerizes (its first byte `{` is naturally
 /// distinguishable — no heuristics). Returns the parsed head and the tail;
-/// any malformation is a 400 (R18 row).
+/// any malformation is a 400.
 pub fn split_envelope(blob: &[u8]) -> Result<(serde_json::Value, Option<Bytes>), AppError> {
     let malformed = || {
         AppError::InvalidRequestBody(
@@ -289,17 +289,17 @@ pub fn split_envelope(blob: &[u8]) -> Result<(serde_json::Value, Option<Bytes>),
     Ok((head, tail))
 }
 
-/// D32: de-frame an opaque byte payload (gRPC data slot / batch element)
+/// De-frame an opaque byte payload (gRPC data slot / batch element)
 /// into the uniform internal form — transport de-framing only, zero
-/// validation (D39). Bare JSON stays Json (first byte `{`); the LSBE-1
+/// validation. Bare JSON stays Json (first byte `{`); the LSBE-1
 /// container splits into Envelope; anything else is the legacy Binary
 /// passthrough (parse_root_inputs rejects it with 400 when the ensemble
-/// declares inputs, R18).
+/// declares inputs).
 pub fn ensemble_payload_from_bytes(
     data: &Bytes,
     content_type: Option<String>,
 ) -> Result<EnsembleValue, AppError> {
-    // D32: the LSBE-1 magic can never be valid JSON (JSON starts with `{`,
+    // The LSBE-1 magic can never be valid JSON (JSON starts with `{`,
     // `[`, `"`, a digit, `-`, `t`, `f` or `n`) — check it BEFORE any JSON
     // parsing so a container is never misread as a payload.
     if data.starts_with(b"LSB1") {
@@ -309,7 +309,7 @@ pub fn ensemble_payload_from_bytes(
             tail: tail.unwrap_or_default(),
         });
     }
-    // §5.5.7 legacy byte-compat: ANY valid JSON — objects, arrays, scalars,
+    // Legacy byte-compat: ANY valid JSON — objects, arrays, scalars,
     // whitespace-prefixed — parses as Json (the historical gRPC unary
     // behaviour); malformed falls back to Binary passthrough.
     if let Ok(v) = serde_json::from_slice::<Value>(data) {
@@ -323,16 +323,16 @@ pub fn ensemble_payload_from_bytes(
     ))
 }
 
-/// D33 (bidi): whether this ensemble declares named inputs — a declared
+/// Bidi: whether this ensemble declares named inputs — a declared
 /// ensemble's envelope is self-describing, so the bidi upstream triggers on
 /// the FIRST frame (no end signal); undeclared ensembles keep the legacy
-/// multi-frame aggregation (D17).
+/// multi-frame aggregation.
 pub async fn ensemble_declares_inputs(
     state: &Arc<InferenceDeps>,
     model_name: &str,
     version: &str,
-    // E8-1: the declaration follows the SELECTED set (per-set inputs are
-    // independent, R15).
+    // The declaration follows the SELECTED set (per-set inputs are
+    // independent).
     dag_selector: Option<&str>,
 ) -> Result<bool, AppError> {
     let plan = get_ensemble_plan(state, model_name, version).await?;
@@ -340,7 +340,7 @@ pub async fn ensemble_declares_inputs(
     Ok(plan.inputs_decl.is_some())
 }
 
-/// D33/D32: de-frame a bidi FIRST frame for a DECLARED ensemble — the JSON
+/// De-frame a bidi FIRST frame for a DECLARED ensemble — the JSON
 /// form (WS text frame / json content-type) carries the bare JSON envelope;
 /// the binary form carries the LSBE-1 container. Transport-agnostic: the
 /// three bidi endpoints pass their frame kind as `is_json` + bytes.

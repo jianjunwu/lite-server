@@ -1,7 +1,7 @@
 //! Contract-test harness for the worker parity suite.
 //!
 //! Fixtures are shared JSON documents consumed by the Rust backend contract
-//! tests (C1) and the Python parity runner. This crate loads them, applies the
+//! tests and the Python parity runner. This crate loads them, applies the
 //! declared normalization, and provides a scripted OpenAI backend that returns
 //! the fixture's expected typed response.
 

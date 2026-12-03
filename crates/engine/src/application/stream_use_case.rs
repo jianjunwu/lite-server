@@ -54,7 +54,7 @@ impl StreamUseCase {
         self.port.open_bidi(request).await
     }
 
-    /// A2 (leak-gap-audit-0821): raw rejection-metric labels are only emitted
+    /// Raw rejection-metric labels are only emitted
     /// for a (model, version) that resolves to a registry entry — a
     /// never-registered pair records under the constant label because its
     /// series would otherwise be permanent.
@@ -64,7 +64,7 @@ impl StreamUseCase {
     }
 
     /// Policies for the pre-dispatch auth/rate-limit gate; `None` when the
-    /// pair is not registered (the F-03 ordering already gated that path).
+    /// pair is not registered (the ordering already gated that path).
     #[must_use]
     pub fn policies(&self, model: &str, version: &str) -> Option<StreamPolicies> {
         self.registry
@@ -89,7 +89,7 @@ impl StreamUseCase {
             .and_then(|mv| mv.capabilities)
     }
 
-    /// §4.1/§4.3 endpoint adaptation: ensemble models have no workers — the
+    /// Endpoint adaptation: ensemble models have no workers — the
     /// adapter dispatches through the DAG executor instead of the stream
     /// port. Unknown pairs report `false` (the direct path's open then
     /// produces the canonical not-found error).

@@ -4,10 +4,10 @@
 //! Defect pin: the readiness surfaces and the
 //! request-path gate must never disagree about whether a version serves.
 //!
-//! The original defect: `reconcile_version_status` (`src/worker/health.rs`)
+//! The original defect: `reconcile_version_status` (`crates/engine/src/worker/health.rs`)
 //! flipped a version to `Degraded` as soon as ONE worker was ejected — the
 //! ordinary outcome of the outlier breaker, whose default budget is 3
-//! consecutive errors (`src/config.rs`, `ejection_error_threshold`), reconciled
+//! consecutive errors (`crates/engine/src/config.rs`, `ejection_error_threshold`), reconciled
 //! every 15s. Four places documented `Degraded` as "still takes traffic"
 //! (`VersionStatus::Degraded`'s own doc, `sync_grpc_health`, `has_serving`,
 //! `active_version_is_ready`), while every request gate asked the strict

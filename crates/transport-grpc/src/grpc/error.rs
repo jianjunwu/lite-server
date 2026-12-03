@@ -228,7 +228,7 @@ mod tests {
 
     /// BUG: `app_error_to_grpc_status` attaches `retry-after` for `QueueFull`
     /// only, while the HTTP sibling (`AppError::canonical`'s header map in
-    /// src/error.rs) attaches `Retry-After: 1` for `QueueFull | BadGateway |
+    /// crates/engine/src/error.rs) attaches `Retry-After: 1` for `QueueFull | BadGateway |
     /// WorkerRecycling | StreamingCapacityExceeded` — with a comment claiming
     /// that set exists precisely to "align with gRPC Unavailable +
     /// retry-after metadata".

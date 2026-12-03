@@ -14,9 +14,9 @@ use std::time::SystemTime;
 ///                                                         all workers gone ──▶ Degraded
 /// ```
 ///
-/// `WarmingUp` (P-WARM): workers have handshaked but the model is still being
+/// `WarmingUp`: workers have handshaked but the model is still being
 /// warmed with dummy inference — it is NOT serving and must not receive
-/// traffic (D33: warmup blocks readiness). On success it transitions to
+/// traffic (warmup blocks readiness). On success it transitions to
 /// `Ready`; a warmup failure lands in `Failed` with `last_failure` set, just
 /// like a load failure.
 ///
@@ -39,7 +39,7 @@ pub enum VersionStatus {
     Pending,
     /// Workers spawning / model weights loading.
     Loading,
-    /// Workers handshaked; running warmup dummy inference before serving (P-WARM).
+    /// Workers handshaked; running warmup dummy inference before serving.
     /// NOT serving — excluded from readiness/routing until it reaches `Ready`.
     WarmingUp,
     /// All workers healthy, serving traffic.
@@ -85,7 +85,7 @@ pub struct ModelEntry {
     pub versions: HashMap<String, ModelVersion>,
     pub load_policy: LoadPolicy,
     pub max_loaded_versions: Option<usize>,
-    /// Desired traffic weights per version (§4.3). Survives version reload:
+    /// Desired traffic weights per version. Survives version reload:
     /// `register` initializes `ModelVersion.weight` from this map.
     #[serde(default)]
     pub weights: HashMap<String, u32>,
@@ -139,11 +139,11 @@ pub struct ModelVersion {
     /// see [`super::ModelRegistry::touch_last_used`]). Drives LRU eviction.
     #[serde(default)]
     pub last_used_at: Option<SystemTime>,
-    /// Traffic weight for weighted/canary routing (§4.3). 0 = no weighted
+    /// Traffic weight for weighted/canary routing. 0 = no weighted
     /// traffic (bare requests then fall back to the active version).
     #[serde(default)]
     pub weight: u32,
-    /// P-WARM / KServe ModelStatus semantics: human-readable reason the version
+    /// KServe ModelStatus semantics: human-readable reason the version
     /// entered `Failed` (load crash, timeout, or warmup failure). Cleared on a
     /// successful load. Surfaced to `/health` and metrics for diagnosis.
     #[serde(default)]
@@ -165,7 +165,7 @@ pub struct WorkerInfo {
     pub endpoint: String,
     pub pid: Option<u32>,
     pub status: WorkerStatus,
-    /// P8-1 (B5): reserved worker capacity report (cost units / available
+    /// Reserved worker capacity report (cost units / available
     /// slots) for state-aware load scoring. Server-side only — the Python
     /// worker never sends it; populated from `ModelConfig` when present, else
     /// `None`. Not consumed this period (define-only).
@@ -173,7 +173,7 @@ pub struct WorkerInfo {
     pub capacity: Option<WorkerCapacity>,
 }
 
-/// P8-1 (B5): reserved capacity fields a worker/reporter MAY supply for
+/// Reserved capacity fields a worker/reporter MAY supply for
 /// state-aware routing. Define-only this period — parsed/recorded nowhere yet.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerCapacity {
@@ -204,7 +204,7 @@ impl ModelEntry {
     }
 }
 
-/// One model version's health summary (server-wide status rollup, phase 3).
+/// One model version's health summary (server-wide status rollup).
 #[derive(Debug, Clone)]
 pub struct ServerStatusEntry {
     pub name: String,
@@ -212,7 +212,7 @@ pub struct ServerStatusEntry {
     pub status: VersionStatus,
     pub workers: usize,
     pub loaded_at: Option<SystemTime>,
-    /// P-WARM: last failure reason when `status == Failed` (KServe ModelStatus).
+    /// Last failure reason when `status == Failed` (KServe ModelStatus).
     pub last_failure: Option<String>,
 }
 
@@ -232,7 +232,7 @@ impl ServerStatus {
     }
 
     /// Versions still initializing (Pending / Loading / WarmingUp), as
-    /// (name, version). P-WARM: `WarmingUp` counts as initializing so the
+    /// (name, version). `WarmingUp` counts as initializing so the
     /// startup probe (`/startupz`) stays 503 until warmup completes — a slow
     /// warmup must never trip liveness, and readiness must not turn green.
     pub fn initializing(&self) -> Vec<(String, String)> {

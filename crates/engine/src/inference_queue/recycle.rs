@@ -38,8 +38,8 @@ pub(super) async fn recycle_worker(
             "Recycle drain timed out; stopping worker with batches in flight"
         );
     }
-    // G1: streams bypass the queue, so the batch inflight counter above never
-    // sees them — wait for the slot's streams separately (G2 already keeps
+    // Streams bypass the queue, so the batch inflight counter above never
+    // sees them — wait for the slot's streams separately (the slot state already keeps
     // NEW streams off the recycling slot, so this only drains the ones open
     // at claim time).
     let wait_streams = async {
@@ -51,7 +51,7 @@ pub(super) async fn recycle_worker(
         .await
         .is_err()
     {
-        // Q2: negotiated close — before evicting, give the slot's streams a
+        // Negotiated close — before evicting, give the slot's streams a
         // grace window to wrap up and end themselves (client sees a normal
         // Done; the routes stay open so wrap-up output still forwards).
         if dispatch.outlier.stream_inflight(worker_idx) > 0

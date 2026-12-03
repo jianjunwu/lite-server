@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tracing::{debug, warn};
 
-// ===== P-FLOW B1 (§4.0.9): priority-aware bounded channel =====
+// ===== Priority-aware bounded channel =====
 //
 // A multi-producer, single-consumer channel that dispatches the HIGHEST-priority
 // pending item first (ties broken FIFO by insertion sequence). It is a faithful
@@ -155,7 +155,7 @@ impl PriorityReceiver {
 }
 
 /// Parse the request's scheduling priority from its `x-lite-priority` header
-/// (default 0). Consumed here in B1; P8-1 only defined the field.
+/// (default 0). Consumed here; the affinity work only defined the field.
 ///
 /// The header is client-controlled, so positive values are clamped to 0: a
 /// client may only *de*prioritize itself, never preempt default-priority
@@ -170,7 +170,7 @@ pub(super) fn item_priority(item: &QueueItem) -> i32 {
         .unwrap_or(0)
 }
 
-/// B3 direct-mode: parse the `x-lite-worker-id` pin off one item's meta headers
+/// Direct-mode: parse the `x-lite-worker-id` pin off one item's meta headers
 /// (malformed values drop to `None` = no pin, hints are best-effort).
 pub(super) fn direct_pin(item: &QueueItem) -> Option<usize> {
     item.meta
@@ -194,7 +194,7 @@ pub(super) fn batch_direct_pin(batch: &[QueueItem]) -> Option<usize> {
     }
 }
 
-/// P-FLOW B1 (§4.0.9): reject a request that waited past `queue_timeout` by
+/// Reject a request that waited past `queue_timeout` by
 /// replying 503 (numeric `status.message` maps to HTTP 503 / gRPC Unavailable
 /// in both handlers) and dropping it. The item's `InflightGuard` decrements the
 /// in-flight counter on drop.

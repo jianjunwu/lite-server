@@ -1,4 +1,4 @@
-//! M4 (admin-enhancement plan §3.5): vendor-neutral accelerator metrics.
+//! Vendor-neutral accelerator metrics.
 //!
 //! Model code reports device readings through the worker `Metrics` piggyback
 //! channel (the same mechanism as `tokens_generated_total`); the core never
@@ -15,14 +15,14 @@
 // fail at startup rather than surface as a runtime error.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! §6.5 invariants:
+//! Invariants:
 //! - Label whitelist (#10): `device` + `accel` enter the whitelist via the
-//!   2026-08-26 M4 ruling (`accel` is a bounded vendor tag — cuda/mlu/npu/…;
+//!   `accel` is a bounded vendor tag (cuda/mlu/npu/…;
 //!   `device` is a slot id). docs/observability.md is the review record.
 //! - Cardinality (#11.1): label values are worker-controlled strings, so both
 //!   the Prometheus vecs and the latest-value store are gated by
 //!   MAX_ACCELERATOR_DEVICES — pairs beyond the cap are dropped before any
-//!   series is created (one-shot warn, AGG-1 pattern).
+//!   series is created (one-shot warn).
 //! - Purge (#11.1): the families carry no (model, version) labels, so
 //!   remove_version_metrics cannot address them — a device may be shared by
 //!   several versions, and per-version purge would be wrong. The cardinality
@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use liteserver_proto::liteserver::AcceleratorReading;
 
-/// §6.5 #11.1: hard cap on distinct (device, accel) pairs. Real hosts have
+/// Hard cap on distinct (device, accel) pairs. Real hosts have
 /// single-digit devices; 64 leaves headroom while bounding the series and
 /// the store against arbitrary worker-reported strings.
 pub(crate) const MAX_ACCELERATOR_DEVICES: usize = 64;
@@ -389,7 +389,7 @@ mod tests {
         reset_for_tests();
     }
 
-    /// Audit L3: non-finite readings must be dropped, not stored/exported —
+    /// Non-finite readings must be dropped, not stored/exported —
     /// a NaN gauge renders as `NaN` in the Prometheus text exposition, and
     /// serde_json turns Some(NaN) into null, making it indistinguishable
     /// from "never reported".
@@ -419,7 +419,7 @@ mod tests {
         reset_for_tests();
     }
 
-    /// Audit M3: the cardinality cap must evict the stalest slot for a new
+    /// The cardinality cap must evict the stalest slot for a new
     /// device instead of dropping new devices forever. Otherwise a worker
     /// reporting garbage device names (e.g. a uuid suffix bug) permanently
     /// locks real GPUs out of the feature until process restart — the store

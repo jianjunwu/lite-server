@@ -6,7 +6,7 @@ use super::uploads::wait_child_bounded;
 use super::AdminUseCase;
 use crate::error::AppError;
 
-/// F2: removes the pack temp dir once the response body stream is dropped
+/// Removes the pack temp dir once the response body stream is dropped
 /// (completion or client abort) — the .lma file lives inside it, so
 /// removal must wait for the stream's end. Pre-response failure paths
 /// clean the dir directly instead.
@@ -24,7 +24,7 @@ impl Drop for DownloadCleanup {
 /// Shared download resolution (HTTP versioned/model-level endpoints + the
 /// gRPC DownloadModel RPC). Resolves the file to stream: a single named
 /// file, or the whole version as one .lma — original artifact passthrough
-/// first (F10b), else a fresh pack into a temp dir whose cleanup guard
+/// first, else a fresh pack into a temp dir whose cleanup guard
 /// rides along (dropped when the consumer finishes streaming).
 pub struct DownloadSource {
     pub path: std::path::PathBuf,
@@ -70,7 +70,7 @@ impl AdminUseCase {
                 Err(AppError::Validation("invalid file name".to_string()))?;
             }
             let file_path = model_dir.join(file_name);
-            // F6: a directory is not a downloadable file — 400, not the raw
+            // A directory is not a downloadable file — 400, not the raw
             // Io 500 the read path would produce. A missing file is a 404.
             if file_path.is_dir() {
                 Err(AppError::Validation(format!(
@@ -120,10 +120,10 @@ impl AdminUseCase {
 
         // Full directory download as .lma.
 
-        // F10b: serve the original artifact when one exists — byte-identical
+        // Serve the original artifact when one exists — byte-identical
         // to what was uploaded/placed (author signature preserved) and free
         // (no repack). The artifact is the record of truth; drift between it
-        // and the disk tree is surfaced by the E4 drift report.
+        // and the disk tree is surfaced by the drift report.
         let artifact_name = format!("{}_v{}.lma", model_name, version);
         for dir in [
             self.repo_path.to_path_buf(),
@@ -152,12 +152,12 @@ impl AdminUseCase {
         tokio::fs::create_dir_all(&tmp_dir)
             .await
             .map_err(AppError::Io)?;
-        // F2/B4: the cleanup guard is armed at creation — every early return
+        // The cleanup guard is armed at creation — every early return
         // below (semaphore timeout, pack failure, missing artifact, I/O error)
         // removes the dir; the success path hands it to the stream consumer.
         let cleanup = DownloadCleanup(tmp_dir.clone());
 
-        // H2: bound concurrent pack/unpack subprocesses; H1: bound this one
+        // Bound concurrent pack/unpack subprocesses — and bound this one
         // in time.
         let pack_timeout =
             std::time::Duration::from_secs_f32(self.config.tunables.unpack_timeout_secs);
@@ -263,7 +263,7 @@ async fn content_hash(path: &std::path::Path) -> Result<String, AppError> {
     .map_err(AppError::Io)
 }
 
-/// H1: run the Python pack CLI bounded by `timeout` (the download
+/// Run the Python pack CLI bounded by `timeout` (the download
 /// counterpart of run_unpack).
 pub async fn run_pack(
     interpreter: &str,

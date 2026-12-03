@@ -9,13 +9,13 @@ use super::*;
 pub enum ResolvedRef {
     /// The referenced value (Json or Binary).
     Value(EnsembleValue),
-    /// MIMO R4: the referenced named input was absent this request — only
+    /// MIMO: the referenced named input was absent this request — only
     /// reachable for optional inputs (conditional steps are skipped before
     /// resolution; a step resolving one here is an internal inconsistency).
     Absent(String),
 }
 
-/// P1 (batch 6): the context key a `$ref` resolves against — mirrors
+/// The context key a `$ref` resolves against — mirrors
 /// [`resolve_ref`]'s key derivation exactly (parse-time use; ref shapes are
 /// already validated, so unreachable shapes still derive the same key the
 /// runtime would compute before erroring).
@@ -49,7 +49,7 @@ pub(crate) fn context_key_for_ref(
     })
 }
 
-/// P1 (batch 6): clone only the context keys a step references — the
+/// Clone only the context keys a step references — the
 /// spawn-time whole-table clone (O(payload × steps) deep copies) is gone.
 /// A referenced key always exists in a running step (absent optional inputs
 /// skip the step before spawn), so missing keys are simply not selected.
@@ -63,17 +63,17 @@ pub(crate) fn select_ctx_keys(
 }
 
 /// Resolve a `$ref` against the runtime context. The PLAN's static type
-/// environment decides the semantics (parse rules R3/R5/R7/R8 already
+/// environment decides the semantics (parse rules already
 /// rejected ill-typed refs — the runtime only projects/forwards):
 /// - `$request[.field]` — legacy anonymous root (parse-rejected in
-///   declared mode, R5);
+///   declared mode);
 /// - `$inputs.NAME[.a.b]` — named root input; absent optional → Absent;
 /// - `$stepX[.field]` — undeclared step (static json, legacy single-field);
 /// - `$stepX.ALIAS` — declared alias; a binary alias passes through whole
-///   (D8), a json alias projects (MIMO②).
+///   while a json alias projects (MIMO).
 ///
 /// Runtime type mismatches (declared json but the worker produced binary)
-/// are step errors (I3's runtime failure #1).
+/// are step errors (runtime failure #1).
 pub(crate) fn resolve_ref(
     plan: &EnsemblePlan,
     ref_str: &str,
@@ -110,7 +110,7 @@ pub(crate) fn resolve_ref(
                     // Undeclared step / request: legacy semantics — the key
                     // is the source name and the field is a SINGLE path
                     // segment. Multi-segment paths stay
-                    // MIMO-declaration-only (§5.5.3) — reject them instead
+                    // MIMO-declaration-only — reject them instead
                     // of silently taking the first segment (wrong data).
                     let key = source.to_string();
                     let rest = rest.unwrap_or("");
@@ -129,25 +129,25 @@ pub(crate) fn resolve_ref(
     };
 
     let Some(source_data) = context.get(&key) else {
-        // A missing key is ABSENCE, not an error: a skipped step (E6/R4 —
-        // ensemble.outputs aliases may reference one, D5's null channel) or
+        // A missing key is ABSENCE, not an error: a skipped step
+        // (ensemble.outputs aliases may reference one) or
         // an absent optional input. Callers that cannot tolerate absence
         // (step inputs) turn Absent into their own internal error. Keeping
         // absence OUT of the error channel lets build_response propagate
         // real errors (type misuse, projection failures) instead of
-        // swallowing them into null (C2).
+        // swallowing them into null.
         return Ok(ResolvedRef::Absent(key));
     };
 
     match source_data {
         EnsembleValue::Binary(..) => match json_path {
             None => {
-                // D8: binary values flow along DECLARED binary edges — the
+                // Binary values flow along DECLARED binary edges — the
                 // legacy root (`$request`), named binary inputs
                 // (`$inputs.NAME`), and declared binary aliases
-                // (`$stepX.ALIAS`). Anything else is the legacy Option-A
+                // (`$stepX.ALIAS`). Anything else is the legacy
                 // boundary (undeclared step outputs — their type is unknown
-                // at parse) or a declared-json mismatch (I3 runtime #1).
+                // at parse) or a declared-json mismatch (runtime #1).
                 let declared_binary_edge = match source {
                     "request" | "inputs" => true,
                     step_name => plan
@@ -188,7 +188,7 @@ pub(crate) fn resolve_ref(
                 Ok(ResolvedRef::Value(EnsembleValue::Json(field_val)))
             }
         },
-        // P2/P8 (batch 6): a raw-resident value — whole refs pass the bytes
+        // A raw-resident value — whole refs pass the bytes
         // through by refcount; a field access parses ONCE (cached) and
         // projects from the shared value.
         EnsembleValue::RawJson(raw) => match json_path {
@@ -213,7 +213,7 @@ pub(crate) fn resolve_ref(
 }
 
 /// MIMO: dot-segment JSON projection (`a.b.c`, an optional leading `$.` is
-/// stripped). No array subscripts or filters (D29: the `$.a.b` subset only).
+/// stripped). No array subscripts or filters (the `$.a.b` subset only).
 pub(crate) fn project_json_path(v: &Value, path: &str) -> Result<Value, AppError> {
     let path = path.strip_prefix("$.").unwrap_or(path);
     let mut cur = v;

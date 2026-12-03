@@ -29,7 +29,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
-/// M1 (S3b): may phase-2 registration continue for this version? False once
+/// May phase-2 registration continue for this version? False once
 /// a concurrent unload removed the registry entry or flipped its status out
 /// of Loading, or shutdown was requested — continuing would re-create
 /// just-torn-down map entries and strand live workers nobody will ever stop.
@@ -45,7 +45,7 @@ fn load_registration_alive(
             .is_some_and(|mv| mv.status == VersionStatus::Loading)
 }
 
-/// G1: one warmup execution unit — the sample to run plus the worker it is
+/// One warmup execution unit — the sample to run plus the worker it is
 /// pinned to (`None` when the version has no workers to pin; the unit then
 /// rides normal least-loaded selection).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +54,7 @@ struct WarmupUnit {
     worker_pin: Option<usize>,
 }
 
-/// G6: a warmup failure paired with its terminal kind — the kind feeds the
+/// A warmup failure paired with its terminal kind — the kind feeds the
 /// closed status label of `liteserver_model_warmup_total`; the reason stays
 /// human-readable for `last_failure` and logs.
 struct WarmupFailure {
@@ -78,12 +78,12 @@ impl WarmupFailure {
     }
 }
 
-/// G1: build the warmup execution plan. `worker` scope (default) replays the
+/// Build the warmup execution plan. `worker` scope (default) replays the
 /// full sample set on EVERY worker process (worker-major order) — each process
 /// owns separate engine state, so a version-wide pass would leave N-1 of N
 /// workers cold. `version` scope keeps the configured total
 /// (Σ samples×iterations) and round-robins units across workers. Pins ride
-/// the existing `x-lite-worker-id` direct-pin header (B3).
+/// the existing `x-lite-worker-id` direct-pin header.
 fn build_warmup_plan(policy: &crate::config::WarmupPolicy, worker_count: usize) -> Vec<WarmupUnit> {
     let sample_units = || {
         policy
@@ -119,7 +119,7 @@ fn build_warmup_plan(policy: &crate::config::WarmupPolicy, worker_count: usize) 
     }
 }
 
-/// G2: plan for re-warming ONE replacement worker after respawn — the full
+/// Plan for re-warming ONE replacement worker after respawn — the full
 /// sample set pinned to its slot, regardless of `scope` (the goal is "this
 /// process is warm"; a version-wide fraction would leave it mostly cold).
 fn build_warmup_plan_for_worker(
@@ -138,7 +138,7 @@ fn build_warmup_plan_for_worker(
         .collect()
 }
 
-/// G5: group plan units by worker pin, preserving first-occurrence order.
+/// Group plan units by worker pin, preserving first-occurrence order.
 /// Every unit within a group shares one pin, so any batch the collector
 /// forms from a group is pin-unanimous (`batch_direct_pin` never conflicts);
 /// callers execute groups sequentially so units of different pins never
@@ -395,7 +395,7 @@ impl WorkerManager {
         let worker_id_clone = worker_id;
         // Still Some: the n==0 branch above returns through exited_check.
         let stderr = stderr.take().unwrap_or_else(|| unreachable!("piped"));
-        // B14: per-line buffer cap (host memory bound for newline-less prints).
+        // Per-line buffer cap (host memory bound for newline-less prints).
         let stderr_line_cap = self.server_tunables.worker_stderr_tail_bytes;
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
@@ -449,7 +449,7 @@ impl WorkerManager {
         })
     }
 
-    /// Hot reload without restart (P3): send FILE_CHANGED to every worker of
+    /// Hot reload without restart: send FILE_CHANGED to every worker of
     /// a model version so each worker's `on_file_changed` hook can refresh
     /// weights/configs in-process. Returns true only if at least one worker
     /// exists and ALL workers replied {"handled": true}; any send error,
@@ -617,7 +617,7 @@ impl WorkerManager {
         // Register in registry. The caller owns config construction
         // (YAML load + model_defaults application) — re-reading the YAML
         // here would silently drop the caller's model_defaults overrides
-        // for fields the per-model YAML doesn't set (B4).
+        // for fields the per-model YAML doesn't set.
         let model_config = config.clone();
 
         let model_type = if is_ensemble {
@@ -637,7 +637,7 @@ impl WorkerManager {
         }
 
         // Evict LRU non-active versions if the model is at its
-        // max_loaded_versions limit (§4.2). Placed after the on-disk checks
+        // max_loaded_versions limit. Placed after the on-disk checks
         // above so a doomed load never evicts a healthy version.
         self.enforce_max_loaded_versions(model_name).await?;
 
@@ -650,10 +650,10 @@ impl WorkerManager {
         )?;
 
         if is_ensemble {
-            // P0/P6: parse the plan NOW — config validation surfaces at
-            // load time (a bad DAG keeps the model unready, §4.4 note ③:
+            // Parse the plan NOW — config validation surfaces at
+            // load time (a bad DAG keeps the model unready:
             // config errors never appear per-request), and the parsed plan
-            // primes the P0 cache so the first request pays nothing.
+            // primes the cache so the first request pays nothing.
             if let Some(plans) = &self.ensemble_plans {
                 let content = ensemble_content.as_deref().unwrap_or_default();
                 let config_path = config_yaml.clone();
@@ -694,9 +694,8 @@ impl WorkerManager {
             }
             // Ensemble: no workers, just mark ready
             self.registry.mark_ready(model_name, version)?;
-            // P6 (batch 0): background warm — pre-check sub-model readiness
-            // without blocking the load (sub-model preloading + the E4
-            // resolved-version side-table land with batch 3).
+            // Background warm — prime the plan cache and pre-check
+            // sub-model readiness without blocking the load.
             crate::ensemble::spawn_ensemble_warm(
                 self.repo_path.clone(),
                 self.ensemble_plans.clone(),
@@ -747,7 +746,7 @@ impl WorkerManager {
             }
         }
         if model_config.continuous_batching && model_config.stream {
-            // B5: CB workers answer stream opens with an explicit terminal
+            // CB workers answer stream opens with an explicit terminal
             // not_implemented error frame — surface the mismatch at load
             // time instead of letting clients discover it per request.
             warn!(
@@ -760,7 +759,7 @@ impl WorkerManager {
 
         // Create shared OutlierState — single instance for batch_collector,
         // health_checker, and streaming. Ejection thresholds come from
-        // ModelConfig (§3); error_threshold == 0 disables ejection. Created
+        // ModelConfig; error_threshold == 0 disables ejection. Created
         // BEFORE the spawn loop so each worker's crash monitor can mark its
         // slot dead (crash-death routing gate).
         let ejection = crate::inference_queue::EjectionConfig {
@@ -776,8 +775,8 @@ impl WorkerManager {
         // maps at the end of its loop iteration, so shutdown/unload can reach
         // a partially-started version. The loop runs inside an async block so
         // ANY error funnels to one mark_load_failed + teardown through the
-        // single shared teardown path (§6.5) — a failed load never leaves map
-        // entries or live worker processes behind (W1 + shutdown-window fix).
+        // single shared teardown path — a failed load never leaves map
+        // entries or live worker processes behind.
         let key = model_version_key(model_name, version);
         {
             let mut outliers = self.outlier_states.write().await;
@@ -836,7 +835,7 @@ impl WorkerManager {
             let mut worker_infos = Vec::new();
             let mut zmq_clients_for_model = Vec::new();
             for (worker_id, slot) in ready.iter_mut().enumerate() {
-                // M1 (S3b): a concurrent unload/shutdown tears down through
+                // A concurrent unload/shutdown tears down through
                 // the same maps this loop populates. Once the registry entry
                 // is gone (or no longer Loading) or shutdown was requested,
                 // bail out — continuing would re-create just-removed entries
@@ -893,7 +892,7 @@ impl WorkerManager {
 
                 // Create ZMQ client (binds the socket, worker connects). CB
                 // workers get cb_remove notifications when a reply slot dies
-                // (B2: stops wasted generation on client disconnect/timeout).
+                // (stops wasted generation on client disconnect/timeout).
                 let zmq_client = Arc::new(WorkerZmqClient::new_with_channel_size(
                     endpoint.clone(),
                     model_config.continuous_batching,
@@ -954,7 +953,7 @@ impl WorkerManager {
                 // shutdown/unload from here on; a later failure tears these
                 // entries down through the shared teardown path.
                 //
-                // M1 (S3b): the aliveness check and both pushes run under the
+                // The aliveness check and both pushes run under the
                 // SAME lock pair teardown_version_runtime takes (same order),
                 // so a concurrent teardown either runs entirely before this
                 // block (check fails → bail, nothing re-created) or entirely
@@ -998,23 +997,23 @@ impl WorkerManager {
                 self.mark_load_failed(model_name, version);
                 // Partially-started workers are in the maps (incremental
                 // registration) — reap them through the single shared
-                // teardown path (§6.5). The registry entry stays as Failed.
+                // teardown path. The registry entry stays as Failed.
                 self.teardown_version_runtime(model_name, version).await;
-                // B6: a Failed version is never unloaded, so without this
+                // A Failed version is never unloaded, so without this
                 // its custom-metric families (registered in phase 2) would
                 // leak forever. Built-in series stay — they are the live
-                // observability of the Failed-kept version (D33).
+                // observability of the Failed-kept version.
                 crate::metrics::prometheus::remove_custom_version_metrics(model_name, version);
                 return Err(e);
             }
         };
 
-        // M1 (S3a): these post-registration steps fail precisely when a
+        // These post-registration steps fail precisely when a
         // concurrent unload/shutdown removed the registry entry mid-load —
         // funnel them into the same cleanup so the phase-2-registered
         // workers are never stranded.
         //
-        // P-WARM (§4.3): if warmup is enabled the version enters WarmingUp
+        // If warmup is enabled the version enters WarmingUp
         // (NOT_SERVING) here; the final Ready transition is deferred until the
         // dummy warmup below completes. Disabled → straight to Ready (legacy).
         let warmup = model_config.policies.warmup.clone();
@@ -1035,7 +1034,7 @@ impl WorkerManager {
         if let Err(e) = finalize {
             self.mark_load_failed(model_name, version);
             self.teardown_version_runtime(model_name, version).await;
-            // B6: deregister custom families, same as the spawn-failure arm.
+            // Deregister custom families, same as the spawn-failure arm.
             crate::metrics::prometheus::remove_custom_version_metrics(model_name, version);
             return Err(e);
         }
@@ -1051,10 +1050,10 @@ impl WorkerManager {
             Some(self.respawn_tx.clone()),
         );
 
-        // P-WARM (§4.3): with the queue wired, drive N dummy inferences to warm
+        // With the queue wired, drive N dummy inferences to warm
         // the engine before the version becomes Ready. The version is still
         // WarmingUp (NOT_SERVING) — readiness/routing exclude it. A warmup
-        // failure marks it Failed (D33: prefer delaying availability over
+        // failure marks it Failed (prefer delaying availability over
         // serving an unwarmed/broken model). Skipped entirely when disabled.
         if let Some(ref policy) = warmup {
             if policy.enabled {
@@ -1069,7 +1068,7 @@ impl WorkerManager {
                 };
                 match warmup_result {
                     Ok(()) => {
-                        // S3a (warmup path): a concurrent unload may have
+                        // A concurrent unload may have
                         // removed the entry while the warmup ran — tear down
                         // the runtime state instead of stranding it.
                         if let Err(e) = self.registry.mark_ready(model_name, version) {
@@ -1092,14 +1091,14 @@ impl WorkerManager {
                         // No `?`: the teardown below must run even when the
                         // entry is already gone (concurrent unload).
                         let _ = self.registry.mark_failed(model_name, version, &reason);
-                        // L5: workers were spawned and the queue/client/
+                        // Workers were spawned and the queue/client/
                         // routing state registered BEFORE warmup ran — tear
                         // that runtime state down through the single shared
-                        // teardown path (§6.5). The registry entry stays as
-                        // Failed (D33: /health must show why the version is
+                        // teardown path. The registry entry stays as
+                        // Failed (/health must show why the version is
                         // not serving); only its runtime footprint is freed.
                         self.teardown_version_runtime(model_name, version).await;
-                        // B6: deregister the version's custom families —
+                        // Deregister the version's custom families —
                         // a Failed version never sees an unload-time purge.
                         crate::metrics::prometheus::remove_custom_version_metrics(
                             model_name, version,
@@ -1163,9 +1162,9 @@ impl WorkerManager {
     /// failure (file unreadable, queue error, error response, timeout); the
     /// caller marks the version `Failed`. `pin` selects the plan shape:
     /// `None` (load) = [`build_warmup_plan`] over all workers; `Some(worker)`
-    /// (G2 respawn re-warm) = the full sample set pinned to that one slot.
+    /// (respawn re-warm) = the full sample set pinned to that one slot.
     ///
-    /// G6: thin wrapper — records duration + terminal status exactly once per
+    /// Thin wrapper — records duration + terminal status exactly once per
     /// run (single record point); the body lives in `run_warmup_inner`.
     pub(super) async fn run_warmup(
         &self,
@@ -1176,7 +1175,7 @@ impl WorkerManager {
         pin: Option<u32>,
     ) -> Result<(), String> {
         let start = std::time::Instant::now();
-        // G4: an optional budget over the WHOLE run, independent of the
+        // An optional budget over the WHOLE run, independent of the
         // per-iteration budget inside — whichever fires first fails the run.
         let inner = self.run_warmup_inner(model_name, version, model_config, policy, pin);
         let result = if policy.total_timeout_secs > 0.0 {
@@ -1203,7 +1202,7 @@ impl WorkerManager {
         result.map_err(|e| e.reason)
     }
 
-    /// G2/L3 + load: run_warmup plus the L3 fallback budget
+    /// Load-time and respawn path: run_warmup plus the fallback budget
     /// ([`warmup_fallback_budget`]) when the policy has no explicit
     /// `total_timeout_secs` (which already bounds the run inside run_warmup).
     /// `pin`: `Some(worker)` = respawn re-warm of one slot; `None` = the
@@ -1227,7 +1226,7 @@ impl WorkerManager {
             .await
     }
 
-    /// L3: run_warmup under an outer total budget; a budget expiry concludes
+    /// Run `run_warmup` under an outer total budget; a budget expiry concludes
     /// as a warmup failure (the load path marks the version Failed; the
     /// respawn path force-ejects the slot) instead of parking forever. Split
     /// from [`run_warmup_budgeted`] so tests can inject a sub-second budget.
@@ -1296,7 +1295,7 @@ impl WorkerManager {
             "warming up model"
         );
 
-        // G5: execute pin-groups SEQUENTIALLY (units of different pins never
+        // Execute pin-groups SEQUENTIALLY (units of different pins never
         // share a collector window — a mixed batch would silently drop the
         // pin via batch_direct_pin's conflict fallback); units within a group
         // run up to `concurrency` in flight.
@@ -1326,9 +1325,9 @@ impl WorkerManager {
         Ok(())
     }
 
-    /// G7: run one warmup unit, retrying transient failures on the same
+    /// Run one warmup unit, retrying transient failures on the same
     /// worker (fixed 500ms interval, `policy.retries` extra attempts;
-    /// 0 = fail-fast, D33).
+    /// 0 = fail-fast).
     #[allow(clippy::too_many_arguments)] // execution-context bundle; splitting adds indirection only
     async fn run_warmup_unit(
         &self,
@@ -1375,7 +1374,7 @@ impl WorkerManager {
         payloads: &[bytes::Bytes],
         timeout_opt: Option<Duration>,
     ) -> Result<(), WarmupFailure> {
-        // G3a: non-/predict samples ride the RouteCall channel (custom routes
+        // Non-/predict samples ride the RouteCall channel (custom routes
         // bypass the inference queue), same as the HTTP custom-route handler.
         if sample.route != "/predict" {
             return self
@@ -1389,7 +1388,7 @@ impl WorkerManager {
                 )
                 .await;
         }
-        // G3b: stream samples ride StreamOpen on the pinned worker's direct
+        // Stream samples ride StreamOpen on the pinned worker's direct
         // client (validation forbids combining this with a custom route).
         if sample.mode == crate::config::WarmupSampleMode::Stream {
             return self
@@ -1474,7 +1473,7 @@ impl WorkerManager {
         validate_warmup_response(response)
     }
 
-    /// G3a/G3b: pick the direct client for a warmup unit's pinned worker
+    /// Pick the direct client for a warmup unit's pinned worker
     /// (unpinned = a 0-worker version with no pin targets — fall back to the
     /// first client; the empty case errors out).
     async fn warmup_worker_client(
@@ -1498,7 +1497,7 @@ impl WorkerManager {
         })
     }
 
-    /// G3a: one RouteCall warmup attempt. Custom routes bypass the inference
+    /// One RouteCall warmup attempt. Custom routes bypass the inference
     /// queue — they ride `send_route_or_stream` on the worker's direct
     /// client, mirroring the HTTP custom-route handler — so the pinned
     /// worker's client is picked here directly.
@@ -1548,7 +1547,7 @@ impl WorkerManager {
 
         // First-frame arbitration mirrors the HTTP custom-route handler: a
         // stream frame means the route is streaming, which warmup does not
-        // support (G3b) — fail loudly rather than silently skip the sample.
+        // support — fail loudly rather than silently skip the sample.
         let wait = async move {
             let mut resp_rx = resp_rx;
             tokio::select! {
@@ -1584,7 +1583,7 @@ impl WorkerManager {
         validate_warmup_response(response)
     }
 
-    /// G3b: one uni-stream warmup attempt — StreamOpen to the pinned worker's
+    /// One uni-stream warmup attempt — StreamOpen to the pinned worker's
     /// direct client (the SSE handler's wire path: `build_stream_open` +
     /// `send_stream`, minus HTTP), judge by the frames per `completion`, and
     /// in first_chunk mode CANCEL rather than drain so cost stays bounded.
@@ -1643,7 +1642,7 @@ impl WorkerManager {
                                 guard.disarm();
                                 Ok(())
                             }
-                            // Empty stream: the generator ran to Done (Q3 ruling).
+                            // Empty stream: the generator ran to Done.
                             Some(Frame::Done(_)) => {
                                 guard.disarm();
                                 Ok(())
@@ -1734,7 +1733,7 @@ impl WorkerManager {
         }
     }
 
-    /// Enforce the model's `max_loaded_versions` strategy (§4.2): evict
+    /// Enforce the model's `max_loaded_versions` strategy: evict
     /// least-recently-used non-active versions until there is room for one
     /// more. The active version is never evicted; if it is the only version
     /// left, the limit is exceeded with a warning rather than blocking the
@@ -1778,7 +1777,7 @@ impl WorkerManager {
     ) -> Result<(), AppError> {
         info!("Unloading {} version {}", model_name, version);
 
-        // P0 (D23): invalidate the ensemble plan cache BEFORE any registry
+        // Invalidate the ensemble plan cache BEFORE any registry
         // change — a fresh request must never hit a stale plan for a version
         // that is being unloaded. reload_model funnels through here, so this
         // single point covers both paths.
@@ -1814,7 +1813,7 @@ impl WorkerManager {
         crate::metrics::prometheus::set_active_workers(model_name, version, 0.0);
         crate::metrics::prometheus::remove_version_weight(model_name, version);
         crate::metrics::prometheus::remove_model_ready(model_name, version);
-        // Round2 B2: drop the rest of the per-version series + timeline state
+        // Drop the rest of the per-version series + timeline state
         // (after record_model_unload — MODEL_LOAD_TOTAL is excluded from the
         // purge, the event log survives). Worker memory registrations were
         // already dropped inside teardown_version_runtime (before this purge).
@@ -1827,7 +1826,7 @@ impl WorkerManager {
         Ok(())
     }
 
-    /// Shared runtime teardown for a version (§6.5 single teardown path):
+    /// Shared runtime teardown for a version (single teardown path):
     /// drain the inference queue, then stop the workers (graceful ZMQ stop →
     /// bounded await → client shutdown → socket-file cleanup) and drop the
     /// outlier/routing/client/worker-map state, finishing with the worker
@@ -1838,11 +1837,11 @@ impl WorkerManager {
     /// through here; a partial-init failure must never hand-roll its own
     /// cleanup and drift from the unload sequence. The registry entry itself
     /// is NOT touched — the caller decides whether the version disappears
-    /// (unload) or stays visible as `Failed` (warmup failure, D33).
+    /// (unload) or stays visible as `Failed` (warmup failure).
     async fn teardown_version_runtime(&self, model_name: &str, version: &str) {
         // Unregister the inference queue first to stop accepting new
         // requests, then wait for in-flight requests to drain before killing
-        // workers (§4.2). On grace timeout, proceed anyway — a stuck request
+        // workers. On grace timeout, proceed anyway — a stuck request
         // must not block unloading forever.
         let drain = self.inference_queue.begin_drain(model_name, version);
         if let Some(drain) = drain {
@@ -1902,7 +1901,7 @@ impl WorkerManager {
                 super::process::stop_worker_gracefully(proc, model_name, version).await;
             }
 
-            // RN-10: shut each client's actor down (bounded) BEFORE deleting
+            // Shut each client's actor down (bounded) BEFORE deleting
             // the socket files — a reload rebind must never race an actor
             // still inside its blocking send (double-socket window).
             if let Some(ref clients) = clients {
@@ -1928,7 +1927,7 @@ impl WorkerManager {
         crate::metrics::prometheus::clear_worker_pids(model_name, version);
     }
 
-    /// H5 (delete escalation): terminate a version's workers forcibly,
+    /// Delete escalation: terminate a version's workers forcibly,
     /// skipping the graceful phases (callbacks, drain, stop-request). Used
     /// when the graceful unload failed and the version directory is about
     /// to be deleted — a delete must never leave live workers pointing at
@@ -1944,14 +1943,14 @@ impl WorkerManager {
             "force-unloading version after failed graceful unload"
         );
 
-        // Same as the graceful path (P0/D23): invalidate the ensemble plan
+        // Same as the graceful path: invalidate the ensemble plan
         // cache BEFORE any registry change — a fresh request must never hit
         // a stale plan for a version that is being removed.
         if let Some(cache) = &self.ensemble_plans {
             cache.invalidate_model(model_name);
         }
 
-        // §6.5 single teardown path: same primitives as the graceful unload
+        // Single teardown path: same primitives as the graceful unload
         // (teardown_version_runtime), minus the wait — force means kill now.
         // Stop the coordinator so it can't tick against a half-torn-down
         // version, and drain the inference queue so its collector + health
@@ -1983,7 +1982,7 @@ impl WorkerManager {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(m, v, _), _| !(m == model_name && v == version));
 
-        // RN-10: force-unload skips the graceful phases but the actor
+        // Force-unload skips the graceful phases but the actor
         // teardown must still precede the socket-file delete.
         if let Some(clients) = clients {
             for client in &clients {
@@ -2017,7 +2016,7 @@ impl WorkerManager {
         crate::metrics::prometheus::set_active_workers(model_name, version, 0.0);
         crate::metrics::prometheus::remove_version_weight(model_name, version);
         crate::metrics::prometheus::remove_model_ready(model_name, version);
-        // Round2 B2: same per-version purge as the graceful unload path.
+        // Same per-version purge as the graceful unload path.
         // clear_worker_pids before the purge — same async-kill rationale as
         // the graceful path above.
         crate::metrics::prometheus::clear_worker_pids(model_name, version);
@@ -2036,7 +2035,7 @@ impl WorkerManager {
         self.reload_model_inner(model_name, version, true).await
     }
 
-    /// H2: config-PATCH apply_reload variant WITHOUT the internal restore.
+    /// config-PATCH apply_reload variant WITHOUT the internal restore.
     /// The PATCH layer owns the config.yaml rollback; restoring here would
     /// spawn workers against the still-patched file (the Python worker reads
     /// config.yaml from disk at startup), so the caller rolls the file back
@@ -2050,7 +2049,7 @@ impl WorkerManager {
         self.reload_model_inner(model_name, version, false).await
     }
 
-    /// H2 (service recovery): reload = validate-then-swap from disk, then
+    /// Reload = validate-then-swap from disk, then
     /// unload + load. A load failure AFTER the unload leaves the version
     /// Failed with no workers — the model stops serving until someone
     /// reloads manually. With `recover`, a post-unload load failure
@@ -2082,10 +2081,10 @@ impl WorkerManager {
         let was_active =
             self.registry.get_active_version(model_name).as_deref() == Some(v.as_str());
 
-        // Batch 0 (profile prerequisite): validate-then-swap — re-read
+        // Validate-then-swap — re-read
         // config.yaml from disk and apply model_defaults; any failure returns
         // early, old workers keep serving. Previously reload reused the
-        // registry's stale config (§0.1), so "edit config.yaml → reload"
+        // registry's stale config, so "edit config.yaml → reload"
         // silently measured the old config 100% of the time.
         let model_dir = crate::validation::resolve_model_dir(&self.repo_path, model_name, &v)?;
         if !model_dir.exists() {
@@ -2112,7 +2111,7 @@ impl WorkerManager {
             if !recover {
                 return Err(e);
             }
-            // H2: restore service with the previous config (best-effort).
+            // Restore service with the previous config (best-effort).
             // load_model left the registry entry Failed — remove it so the
             // restore load is not rejected as a duplicate.
             warn!(
@@ -2124,7 +2123,7 @@ impl WorkerManager {
                 Ok(()) => {
                     // Same rule as the success path: only a version that was
                     // active before the reload gets the pointer back — a
-                    // restored standby must not steal it (§4.3).
+                    // restored standby must not steal it.
                     if was_active {
                         let _ = self.registry.activate_version(model_name, &v);
                     }
@@ -2158,7 +2157,7 @@ impl WorkerManager {
 
         // Restore the active pointer only if this version was active before
         // the reload — auto-recycling a standby version must not steal the
-        // pointer from the serving version (§4.3).
+        // pointer from the serving version.
         if was_active {
             self.registry.activate_version(model_name, &v)?;
         }
@@ -2187,12 +2186,12 @@ mod tests {
     use crate::inference_queue::InferenceQueue;
     use crate::registry::ModelRegistry;
 
-    // ===== M1 guard tests (phase-2 registration leak) =====
+    // ===== Guard tests (phase-2 registration leak) =====
 
     // Test moved out of this file to keep it under the size ratchet.
     include!("lifecycle_extra_tests.rs");
 
-    /// M1: a version unloaded while its load is still mid-flight must not
+    /// A version unloaded while its load is still mid-flight must not
     /// have its map entries re-created by the load's phase-2 registration
     /// (which runs AFTER the unload's teardown removed them), and no worker
     /// process may survive. Deterministic: the unload runs while phase 1 is
@@ -2285,7 +2284,7 @@ class TestAPI(LitAPI):
         );
 
         // The phase-2 registration runs after the unload's teardown — it
-        // must NOT re-create the torn-down entries (M1).
+        // must NOT re-create the torn-down entries.
         let key = model_version_key(tag, "1");
         assert!(
             wm.workers.read().await.get(&key).is_none(),
@@ -2316,7 +2315,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// H5: force_unload_version must clean the registry (and be a no-op
+    /// force_unload_version must clean the registry (and be a no-op
     /// for versions that never existed — the delete escalation path calls
     /// it blindly after a failed graceful unload).
     #[test]
@@ -2351,7 +2350,7 @@ class TestAPI(LitAPI):
         });
     }
 
-    /// Ensemble load-failure wedge (audit 2026-08-20): a version whose
+    /// Ensemble load-failure wedge: a version whose
     /// config.yaml has a top-level `ensemble` key but an invalid DAG fails
     /// load_model — but the registry entry (registered as Pending BEFORE the
     /// plan parse) is left behind: no mark_load_failed, no removal, in stark
@@ -2407,12 +2406,12 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// Audit (2026-08-22, resource-leak/observability sweep):
+    /// Resource-leak check for force-unload:
     /// force_unload_version removes the registry entry and shuts the ZMQ
     /// clients down but never drains the inference queue — the graceful path
     /// funnels through teardown_version_runtime, which runs
-    /// `inference_queue.begin_drain` + `drain.abort()` (single teardown path,
-    /// §6.5). The version's queue entry, batch collector and health checker
+    /// `inference_queue.begin_drain` + `drain.abort()` (the shared teardown path,
+    /// used by both). The version's queue entry, batch collector and health checker
     /// survive the force unload, and try_submit keeps accepting requests
     /// that can only die on a shut-down client (they hang to
     /// request_timeout), while the health checker probes the dead clients
@@ -2502,10 +2501,10 @@ class TestAPI(LitAPI):
         );
     }
 
-    /// Plan-cache invalidation gap (audit 2026-08-20): graceful unload
+    /// Plan-cache invalidation gap: graceful unload
     /// invalidates the ensemble plan cache BEFORE any registry change
-    /// (P0/D23 — a fresh request must never hit a stale plan for a version
-    /// being unloaded). The H5 escalation force_unload_version has no
+    /// (a fresh request must never hit a stale plan for a version
+    /// being unloaded). The escalation force_unload_version has no
     /// invalidate_model call at all: any caller that reaches force-unload
     /// without a prior graceful attempt (it is `pub`) leaves the Ready plan
     /// cached for a version that no longer exists.
@@ -2554,10 +2553,10 @@ class TestAPI(LitAPI):
         );
     }
 
-    /// B6 (leak-gap-audit-0821): a FAILED load whose workers declared custom
+    /// A FAILED load whose workers declared custom
     /// metrics must deregister those families — the only deregistration path
     /// was remove_version_metrics on UNLOAD, and a version that fails its
-    /// load stays in the registry as Failed (D33) without ever being
+    /// load stays in the registry as Failed without ever being
     /// unloaded, so every failed version permanently accumulated one family
     /// per declared metric name.
     #[cfg(unix)]
@@ -2654,10 +2653,10 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    // ===== L3: respawn re-warm fallback budget =====
+    // ===== Respawn re-warm fallback budget =====
 
     /// A PAIR worker that accepts requests and NEVER replies — the
-    /// kill_threshold=0 "hung but not dead" shape from leak-gap-audit-0820.
+    /// kill_threshold=0 "hung but not dead" shape.
     fn spawn_silent_worker(endpoint: String) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let ctx = zmq::Context::new();
@@ -2747,7 +2746,7 @@ class TestAPI(LitAPI):
         }
     }
 
-    /// L3 precondition (documents the hazard, passes before and after the
+    /// Precondition (documents the hazard, passes before and after the
     /// fix): with the default total_timeout_secs=0 the run parks on the
     /// silent worker — no conclusion within 2s.
     #[tokio::test]
@@ -2767,7 +2766,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&model_dir);
     }
 
-    /// L3: a re-warm under the fallback budget concludes as a warmup failure
+    /// A re-warm under the fallback budget concludes as a warmup failure
     /// (the respawn path force-ejects the slot) instead of parking forever.
     /// The budget is injected sub-second; rewarm_fallback_budget's own value
     /// is pinned by the pure test below.
@@ -2837,7 +2836,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&model_dir);
     }
 
-    /// L3: an explicit total_timeout_secs already bounds the run inside
+    /// An explicit total_timeout_secs already bounds the run inside
     /// run_warmup — the fallback must not preempt it.
     #[tokio::test]
     async fn rewarm_explicit_total_budget_governs_over_fallback() {
@@ -2869,7 +2868,7 @@ class TestAPI(LitAPI):
         assert_eq!(warmup_fallback_budget(&large), Duration::from_secs(600));
     }
 
-    // ===== LRU eviction tests (§4.2) =====
+    // ===== LRU eviction tests =====
 
     fn lru_test_manager(registry: &Arc<ModelRegistry>) -> WorkerManager {
         WorkerManager::new(
@@ -3049,7 +3048,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// P1 W1 evidence (project-resource-leak-sweep-0815.md): `load_model`'s
+    /// Evidence: `load_model`'s
     /// multi-worker loop spawns workers one at a time (:283-509); when ANY
     /// worker fails to start mid-loop the function `return Err`s and the local
     /// `worker_processes` vec (holding each started worker's shutdown_tx /
@@ -3115,7 +3114,7 @@ class TestAPI(LitAPI):
             Arc::new(CallbackRunner::new()),
         );
 
-        // The caller owns config construction (B4: the per-model YAML is NOT
+        // The caller owns config construction (the per-model YAML is NOT
         // re-read for worker spawn decisions) — devices must be set here so the
         // spawn loop creates two workers (cpu:0 / cpu:1).
         let load_config = ModelConfig {
@@ -3151,7 +3150,7 @@ class TestAPI(LitAPI):
             );
         }
 
-        // W1: the spawned-but-unregistered worker must be reaped on the error
+        // The spawned-but-unregistered worker must be reaped on the error
         // path. Poll up to 5s for the pid to become unreachable (fully reaped).
         let mut reaped = false;
         for _ in 0..25 {
@@ -3177,7 +3176,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    // ===== Shutdown-during-startup window (worker-startup-shutdown-and-parallel-plan §1.2) =====
+    // ===== Shutdown-during-startup window =====
 
     /// Harness: a model whose worker writes its pid in setup() then sleeps
     /// 30s (simulating a slow weight load), with startup_timeout=60s so the
@@ -3338,7 +3337,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    // ===== Parallel worker startup (worker-startup-shutdown-and-parallel-plan §2.2) =====
+    // ===== Parallel worker startup =====
 
     /// Harness: a two-worker model whose setup() sleeps `setup_secs`
     /// (simulating weight loading). Returns (manager, registry, repo).
@@ -3462,7 +3461,7 @@ class TestAPI(LitAPI):
     }
 
     /// A mid-load failure under concurrency must still reap every worker
-    /// that already started (W1 shape, parallel driver).
+    /// that already started (parallel driver).
     #[cfg(unix)]
     #[tokio::test]
     async fn test_parallel_startup_failure_reaps_started_workers() {
@@ -3555,7 +3554,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// Regression for B2: `load_model` used to run `enforce_max_loaded_versions`
+    /// Regression: `load_model` used to run `enforce_max_loaded_versions`
     /// (which may evict a healthy version) before the duplicate check in
     /// `registry.register`. Re-loading an already-loaded version must fail
     /// with `VersionAlreadyLoaded` WITHOUT evicting anything.
@@ -3615,7 +3614,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    // ===== B1 regression guard: ensemble detection in load_model =====
+    // ===== Regression guard: ensemble detection in load_model =====
 
     /// Regression guard (fixed in e5e45f4): `load_model` used to detect
     /// ensemble models via `content.contains("ensemble:")` rather than
@@ -3718,7 +3717,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    // ===== notify_file_changed (P3: hot reload without restart) =====
+    // ===== notify_file_changed (hot reload without restart) =====
 
     fn fc_test_manager() -> Arc<WorkerManager> {
         let registry = Arc::new(ModelRegistry::new());
@@ -3860,9 +3859,9 @@ class TestAPI(LitAPI):
         fake.join().unwrap();
     }
 
-    // ===== B4: load_model silently drops model_defaults =====
+    // ===== load_model silently drops model_defaults =====
 
-    /// B4 (P1): `load_model` re-reads `config.yaml` and replaces the caller's
+    /// `load_model` re-reads `config.yaml` and replaces the caller's
     /// `config` argument — which the caller (e.g. `reconcile_models`, CLI
     /// `serve`) has already applied `model_defaults` to.  The YAML-on-disk
     /// parse starts from serde defaults, so any field NOT explicitly in the
@@ -3948,7 +3947,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// B4 companion: `reload_model` re-enters `load_model` with the registry's
+    /// Companion: `reload_model` re-enters `load_model` with the registry's
     /// config (which had model_defaults applied at the original load).  The
     /// reload must not lose those defaults.
     #[tokio::test]
@@ -3989,7 +3988,7 @@ class TestAPI(LitAPI):
             max_queue_size: Some(500),
             ..Default::default()
         };
-        // Batch 0: reload_model now re-reads config from disk and applies the
+        // reload_model now re-reads config from disk and applies the
         // model_defaults held by WorkerManager (no longer the registry's stale
         // config). The defaults must live on the WorkerManager or the disk
         // path cannot see them.
@@ -4019,10 +4018,10 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// Batch 0 (profile prerequisite): `reload_model` must re-read
+    /// `reload_model` must re-read
     /// config.yaml from disk instead of reusing the registry's stale config —
     /// otherwise the "edit config.yaml → reload" swap mechanism silently
-    /// measures the old config (plan §0.1).
+    /// measures the old config.
     #[tokio::test]
     async fn test_reload_model_rereads_config_from_disk() {
         let repo =
@@ -4092,7 +4091,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// Batch 0 validate-then-swap: a bad config.yaml → reload returns Err
+    /// Validate-then-swap: a bad config.yaml → reload returns Err
     /// early, **old workers keep serving** (no unload happens).
     #[tokio::test]
     async fn test_reload_model_bad_config_keeps_old_version() {
@@ -4153,7 +4152,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// G1: the warmup plan must spread dummy inferences across ALL workers —
+    /// The warmup plan must spread dummy inferences across ALL workers —
     /// each worker process owns separate engine state (CUDA graphs, allocator
     /// pools), so warming only the least-loaded winner (worker 0 under serial
     /// submission) would leave N-1 workers cold.
@@ -4249,7 +4248,7 @@ class TestAPI(LitAPI):
 
     #[test]
     fn warmup_groups_have_uniform_pins_in_plan_order() {
-        // G5: units sharing a collector window must never mix pins (a mixed
+        // Units sharing a collector window must never mix pins (a mixed
         // batch silently drops the pin via batch_direct_pin's conflict
         // fallback), so the executor groups by pin — each group uniform,
         // groups in first-occurrence order.
@@ -4281,7 +4280,7 @@ class TestAPI(LitAPI):
         );
     }
 
-    /// Batch-4 e2e harness: temp repo with the caller's model source and
+    /// e2e harness: temp repo with the caller's model source and
     /// warmup policy; loads the model and returns manager/registry/repo plus
     /// the load outcome for assertions.
     #[cfg(unix)]
@@ -4351,7 +4350,7 @@ class TestAPI(LitAPI):
         )
     }
 
-    /// G4: the per-iteration budget (30s here) must NOT be the only bound —
+    /// The per-iteration budget (30s here) must NOT be the only bound —
     /// total_timeout_secs caps the whole run (all units across all workers).
     #[cfg(unix)]
     #[tokio::test]
@@ -4387,7 +4386,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// G5: concurrency bounds the warmup wall time without dropping units.
+    /// Concurrency bounds the warmup wall time without dropping units.
     #[cfg(unix)]
     #[tokio::test]
     async fn warmup_concurrency_bounds_wall_time_and_runs_all_units() {
@@ -4424,8 +4423,8 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// G7: retries absorb transient inference failures; zero retries keeps
-    /// the D33 fail-fast behavior.
+    /// Retries absorb transient inference failures; zero retries keeps
+    /// the fail-fast behavior.
     #[cfg(unix)]
     #[tokio::test]
     async fn warmup_retries_absorb_transient_failures() {
@@ -4527,7 +4526,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// G3a: a sample may target a custom @route — the handler runs (its lazy
+    /// A sample may target a custom @route — the handler runs (its lazy
     /// state initialized) BEFORE the version goes Ready.
     #[cfg(unix)]
     #[tokio::test]
@@ -4592,7 +4591,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// G3a: a sample targeting a route with no registered handler must fail
+    /// A sample targeting a route with no registered handler must fail
     /// the load — a silently skipped route sample is a silently cold handler.
     #[cfg(unix)]
     #[tokio::test]
@@ -4635,7 +4634,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// G3b harness model: an async `stream_predict` generator that writes one
+    /// Harness model: an async `stream_predict` generator that writes one
     /// marker line at generator ENTRY (deterministic — per-yield writes would
     /// race the cancel), then yields `chunks` chunks with `chunk_delay`
     /// between them.
@@ -4670,7 +4669,7 @@ class TestAPI(LitAPI):
         )
     }
 
-    /// G3b: mode=stream + first_chunk (defaults) warms the streaming TTFT
+    /// mode=stream + first_chunk (defaults) warms the streaming TTFT
     /// path — the generator runs — then CANCELS instead of draining: the
     /// whole run must finish well before the stream's natural end.
     #[cfg(unix)]
@@ -4713,8 +4712,8 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// G3b: an error frame from the stream fails the warmup (and thus the
-    /// load, D33) — a broken stream_predict must never go Ready silent.
+    /// An error frame from the stream fails the warmup (and thus the
+    /// load) — a broken stream_predict must never go Ready silent.
     #[cfg(unix)]
     #[tokio::test]
     async fn warmup_stream_error_frame_fails_the_load() {
@@ -4760,7 +4759,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// G3b: completion=drain consumes the stream to Done — every chunk the
+    /// completion=drain consumes the stream to Done — every chunk the
     /// model produces is pulled through the pipe.
     #[cfg(unix)]
     #[tokio::test]
@@ -4798,7 +4797,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// F1 (warmup-gaps audit): dropping an ARMED StreamCancelGuard must put a
+    /// Dropping an ARMED StreamCancelGuard must put a
     /// StreamCancel on the wire — the timeout/unexpected-frame/outer-abort
     /// paths rely on it to stop the worker-side generator.
     #[cfg(unix)]
@@ -4863,7 +4862,7 @@ class TestAPI(LitAPI):
         drop(guard);
     }
 
-    /// F1 (warmup-gaps audit): a stream warmup that TIMES OUT must cancel the
+    /// A stream warmup that TIMES OUT must cancel the
     /// worker-side stream — previously the generator kept running to its
     /// natural end (here: 5s) because only the first_chunk SUCCESS path sent
     /// a cancel.
@@ -4956,7 +4955,7 @@ class TestAPI(LitAPI):
 
     #[test]
     fn warmup_plan_pinned_rewarm_covers_full_sample_set() {
-        // G2: re-warming ONE replacement worker must run the full sample set
+        // Re-warming ONE replacement worker must run the full sample set
         // pinned to its slot — regardless of `scope` (a version-wide fraction
         // would leave the cold process mostly unwarmed).
         let policy = crate::config::WarmupPolicy {
@@ -4986,7 +4985,7 @@ class TestAPI(LitAPI):
         assert_eq!(plan.iter().filter(|u| u.sample == 1).count(), 1);
     }
 
-    /// L5 reproduction (RED): `load_model` spawns workers and registers the
+    /// Reproduction (RED): `load_model` spawns workers and registers the
     /// queue/client/outlier state BEFORE running warmup (:320-590, then :597).
     /// When warmup fails the version is only `mark_failed` and `Err` returned —
     /// the spawned worker processes are never torn down. Each warmup-failed
@@ -5123,7 +5122,7 @@ class TestAPI(LitAPI):
         );
     }
 
-    // ===== H2: reload failure restores the version with the previous config =====
+    // ===== Reload failure restores the version with the previous config =====
 
     /// Minimal LitAPI model whose setup is instant — the reload-recovery
     /// tests spawn real workers, so setup must stay trivial.
@@ -5178,7 +5177,7 @@ class TestAPI(LitAPI):
         ))
     }
 
-    /// H2: a reload whose post-unload load fails (valid config, runtime
+    /// A reload whose post-unload load fails (valid config, runtime
     /// failure) must not leave the model unserving — the version is brought
     /// back up with the config it was running before the reload, and the
     /// original error is still returned to the caller.
@@ -5203,7 +5202,7 @@ class TestAPI(LitAPI):
             "the reload must still report the failure to the caller"
         );
 
-        // H2: service was restored with the previous config.
+        // Service was restored with the previous config.
         let mv = registry
             .get(tag, Some("1"))
             .expect("H2: the version must be restored, not left Failed/removed");
@@ -5243,7 +5242,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// H2 boundary: when the on-disk CODE is also broken (setup raises), the
+    /// Boundary case: when the on-disk CODE is also broken (setup raises), the
     /// restore with the previous config fails too — the version stays Failed
     /// and the error names both failures. No resurrection loop.
     #[cfg(unix)]
@@ -5290,8 +5289,8 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// H2: restoring a failed reload of a STANDBY version must not steal the
-    /// active pointer from the serving version (§4.3, same rule as the
+    /// Restoring a failed reload of a STANDBY version must not steal the
+    /// active pointer from the serving version (same rule as the
     /// success path). v1 is an ensemble (no workers — keeps the test fast);
     /// v2 is the reloaded LitAPI version.
     #[cfg(unix)]

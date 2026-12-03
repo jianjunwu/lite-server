@@ -106,7 +106,7 @@ impl ModelRegistry {
     }
 
     /// All per-model auth policies currently registered (any model, any
-    /// version). F-03: backs the unknown-model auth gate — when ANY model
+    /// version). Backs the unknown-model auth gate — when ANY model
     /// declares `policies.auth`, requests that fail model resolution are
     /// gated so an unauthenticated probe cannot distinguish "no such model"
     /// from "no credentials" (the 404-vs-401 differential leaks model
@@ -163,7 +163,7 @@ impl ModelRegistry {
     /// `Loading`/`Failed`) the pin is NOT usable. Callers that gate on "has a
     /// serving active version" (reconcile's auto-activate fallback) must use
     /// this rather than `get_active_version(..).is_some()`, or a stale pin
-    /// strands the model with no serving version and no self-heal path (B1).
+    /// strands the model with no serving version and no self-heal path.
     ///
     /// `Impaired` counts as serving — the ordinary outlier ejection flips a
     /// version to `Impaired` while the surviving workers keep serving and the
@@ -171,7 +171,7 @@ impl ModelRegistry {
     /// way. Reading an Impaired active version as "not usable" would let
     /// reconcile steal activation away from a still-serving (admin-intended)
     /// version, so this predicate aligns with the codebase's serving
-    /// definition. The stranded-pin case B1 targets
+    /// definition. The stranded-pin case this prevents
     /// (`Failed`/`Loading`/`WarmingUp`/`Pending`) still reads false.
     pub fn active_version_is_ready(&self, model_name: &str) -> bool {
         match self.get_active_version(model_name) {
@@ -238,7 +238,7 @@ impl ModelRegistry {
             .collect()
     }
 
-    /// Stamp `last_used_at` for LRU eviction (§4.2). Coarse by design: a touch
+    /// Stamp `last_used_at` for LRU eviction. Coarse by design: a touch
     /// within 1s of the previous stamp is a no-op, so the request hot path
     /// stays on a shared read and pays a write at most once per second.
     /// Missing model/version is a silent no-op.
@@ -290,7 +290,7 @@ impl ModelRegistry {
             .or_insert_with(|| ModelEntry::new(model_name));
 
         // Refuse to silently overwrite: the old version's workers/queues would
-        // be orphaned. Callers must unload first (§4.1).
+        // be orphaned. Callers must unload first.
         if entry.versions.contains_key(version) {
             return Err(AppError::VersionAlreadyLoaded(
                 model_name.to_string(),
@@ -320,7 +320,7 @@ impl ModelRegistry {
         Ok(())
     }
 
-    /// Atomically replace the model's traffic weights (§4.3). Versions not
+    /// Atomically replace the model's traffic weights. Versions not
     /// listed in the map get weight 0. Unknown versions are rejected before
     /// anything is mutated.
     pub fn set_weights(
@@ -348,7 +348,7 @@ impl ModelRegistry {
     }
 
     /// Weighted random pick among serving (`Ready`/`Impaired`) versions with
-    /// weight > 0 (§4.3). Hot path: one shared read + a tiny candidate Vec.
+    /// weight > 0. Hot path: one shared read + a tiny candidate Vec.
     /// Returns `None` when no candidate exists — callers fall back to the
     /// active version.
     pub fn routing_pick(&self, model_name: &str) -> Option<String> {
@@ -396,7 +396,7 @@ impl ModelRegistry {
 
     /// Transition a version to `Ready`, stamping `loaded_at` on the first
     /// arrival only. `Ready`→`Ready` (e.g. worker respawn) preserves the
-    /// original load timestamp. P-WARM: clears any prior `last_failure` — a
+    /// original load timestamp. Clears any prior `last_failure` — a
     /// successful (re)load resolves the failure reason.
     pub fn mark_ready(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         let mut entry = self
@@ -414,7 +414,7 @@ impl ModelRegistry {
         Ok(())
     }
 
-    /// Transition a version to `WarmingUp` (P-WARM): workers have handshaked,
+    /// Transition a version to `WarmingUp`: workers have handshaked,
     /// dummy warmup inference is in progress. NOT serving — readiness/routing
     /// exclude this state. Idempotent re-entry preserves `loaded_at` (it is
     /// stamped at `Ready`, not here).
@@ -430,8 +430,8 @@ impl ModelRegistry {
         Ok(())
     }
 
-    /// Transition a version to `Failed` with a human-readable reason (P-WARM /
-    /// KServe ModelStatus `lastFailure`). Used for load failures and warmup
+    /// Transition a version to `Failed` with a human-readable reason
+    /// (KServe ModelStatus `lastFailure`). Used for load failures and warmup
     /// failures; the reason is surfaced to `/health` and metrics.
     pub fn mark_failed(
         &self,
@@ -561,7 +561,7 @@ impl ModelRegistry {
                 None => return Ok(()),
             };
             entry.versions.remove(version);
-            // E6: drop the dead strategy-weight key alongside the version —
+            // Drop the dead strategy-weight key alongside the version —
             // otherwise the weights map keeps a stale entry for a version
             // that no longer exists (a dirty read for direct weight readers).
             entry.weights.remove(version);

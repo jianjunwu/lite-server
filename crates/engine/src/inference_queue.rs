@@ -4004,7 +4004,7 @@ mod tests {
         assert!(opt.is_some(), "queue_timeout=0 must not reject");
     }
 
-    // ===== Audit tests =====
+    // ===== Regression tests =====
 
     /// Data dimension: the proto3 zero value `sequence_id = Some("")` must be
     /// treated as ABSENT. The HTTP side drops an empty `x-sequence-id` on

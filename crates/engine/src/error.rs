@@ -21,7 +21,7 @@ pub enum AppError {
     #[error("inference timeout: {0}")]
     InferenceTimeout(String),
 
-    /// B9 (2026-08-28 audit, cluster B): an IDLE reclaim — no bytes moved
+    /// An IDLE reclaim — no bytes moved
     /// within the idle budget (distinct from InferenceTimeout, the overall
     /// deadline). Same row as InferenceTimeout everywhere (HTTP 504 / gRPC
     /// DeadlineExceeded); the dedicated error_code lets WS close reasons and
@@ -37,7 +37,7 @@ pub enum AppError {
 
     /// The upstream (worker) returned a malformed or unusable response —
     /// HTTP 502. E.g. a response declaring `application/json` that is not
-    /// valid JSON (F-02: corrupt model output must surface as an upstream
+    /// valid JSON (corrupt model output must surface as an upstream
     /// failure, never be silently fabricated into a well-formed body).
     #[error("bad gateway: {0}")]
     BadGateway(String),
@@ -124,7 +124,7 @@ pub enum AppError {
     #[error("worker recycling: {0}")]
     WorkerRecycling(String),
 
-    /// P10 (D40): streaming ensemble DAG concurrency cap reached — HTTP 429
+    /// Streaming ensemble DAG concurrency cap reached — HTTP 429
     /// / gRPC ResourceExhausted, immediate rejection (no queueing).
     #[error("{0}")]
     StreamingCapacityExceeded(String),
@@ -488,7 +488,7 @@ impl AppError {
     }
 }
 
-/// F-35: clamp a worker-supplied status_code to the true HTTP response range
+/// Clamp a worker-supplied status_code to the true HTTP response range
 /// (100..=599). `StatusCode::from_u16` accepts 600..=999, so a junk code
 /// (e.g. 999) would otherwise go onto the wire as a nonstandard status line;
 /// out-of-range values collapse to 500.
@@ -562,7 +562,7 @@ impl AppError {
             };
         }
         // RangeNotSatisfiable: 416 + Content-Range: bytes */size (RFC 9110
-        // §14.2 — the client needs the complete length to resume correctly).
+        // — the client needs the complete length to resume correctly).
         if let AppError::RangeNotSatisfiable { size } = &self {
             return CanonicalError {
                 status: ErrorStatus::RANGE_NOT_SATISFIABLE,
@@ -647,7 +647,7 @@ mod tests {
         }))
     }
 
-    /// F-35: a worker-supplied status_code outside the true HTTP response
+    /// A worker-supplied status_code outside the true HTTP response
     /// range (100..=599) must collapse to 500 — `StatusCode::from_u16`
     /// accepts 600..=999, so a junk 999 previously went straight onto the
     /// wire as a nonstandard status line.

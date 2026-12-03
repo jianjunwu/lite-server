@@ -64,7 +64,7 @@ fn sweep_dead_pending_keeps_all_when_all_live() {
 
 #[test]
 fn sweep_dead_pending_cb_worker_receives_cb_remove_for_evicted() {
-    // B2: evicting a dead pending entry on a continuous-batching worker
+    // Evicting a dead pending entry on a continuous-batching worker
     // must tell the worker to stop generating that uid — the reply slot
     // is gone (client disconnect / timeout), so the response would be
     // dropped on arrival while generation keeps burning compute.
@@ -121,7 +121,7 @@ fn sweep_dead_pending_non_cb_worker_receives_nothing() {
 
 #[tokio::test]
 async fn fail_all_full_stream_channel_still_delivers_terminal_error() {
-    // S2: worker crash while a stream's channel is FULL must not silently
+    // Worker crash while a stream's channel is FULL must not silently
     // drop the terminal error frame (try_send fails → client sees a clean
     // EOF → the crash is recorded as a successful stream). Delivery must
     // follow the overflow path's contract (0dd5fde): pend until the
@@ -317,7 +317,7 @@ async fn stream_send_failure_delivers_error_frame_not_clean_eof() {
     drop(client);
 }
 
-// Regression (audit 2026-08-10 #8): ZMQ PAIR has no peer-disconnect
+// Regression: ZMQ PAIR has no peer-disconnect
 // event — when the worker process died, in-flight requests hung until
 // their caller-side timeouts (request_timeout, else the 300s backstop).
 // fail_all must release every pending waiter and stream route
@@ -455,11 +455,11 @@ async fn fail_all_releases_pending_and_stream_routes_fast() {
     let _ = worker.join();
 }
 
-// Audit (2026-08-22, resource-leak/observability sweep): the Shutdown
+// The Shutdown
 // branch (command channel closed, or ZmqCommand::Shutdown) drains unary
 // pending with an error response but `stream_routes.clear()` just drops
 // the senders — in-flight stream consumers see a clean EOF, violating
-// the S2 terminal-frame contract the FailAll path documents ("a dropped
+// the terminal-frame contract the FailAll path documents ("a dropped
 // terminal reads as a clean EOF and the crash gets counted as a
 // successful stream"). force_unload_version hits exactly this path: the
 // clients are shut down with no prior fail_all, so an in-flight stream
@@ -520,7 +520,7 @@ async fn shutdown_must_deliver_terminal_error_to_inflight_streams() {
 
     client.shutdown().await;
 
-    // S2 contract: a live consumer must observe a terminal Error frame —
+    // A live consumer must observe a terminal Error frame —
     // never a clean EOF for a shutdown-truncated stream.
     let frame = tokio::time::timeout(Duration::from_secs(3), chunk_rx.recv())
         .await
@@ -613,7 +613,7 @@ async fn idle_unary_round_trip_not_gated_by_actor_poll_tick() {
 }
 
 // The wake socket must fire ONLY when the actor is actually parked in its
-// poll (audit 2026-08-10 #7): while commands flow faster than the actor
+// poll: while commands flow faster than the actor
 // drains, it never reaches the poll — and per-command wakes are pure
 // overhead (a mutex + a syscall each). Under a sustained flood the wake
 // count must stay far below the command count (ungated, it equalled it).
@@ -761,7 +761,7 @@ async fn wake_gate_loses_no_wakeup_under_concurrency() {
     let _ = worker.join();
 }
 
-// Regression (audit 2026-08-10 #9): the synthetic truncation frame used
+// Regression: the synthetic truncation frame used
 // to have a 2s delivery window — a consumer stalled longer saw a clean
 // EOF (WorkerEof) instead of the truncation error, reading data loss as
 // normal completion. Delivery must wait as long as the channel lives:
@@ -1097,7 +1097,7 @@ async fn bound_pair_survives_peer_death_and_reconnect() {
     let _ = w2.join();
 }
 
-/// B2: stop request (used during unload/shutdown) should NOT panic or
+/// Stop request (used during unload/shutdown) should NOT panic or
 /// produce unexpected errors when the worker is gone. If the transport
 /// thread is still alive but the peer disconnected, the send fails with a
 /// warning — not an error — because this is expected during graceful

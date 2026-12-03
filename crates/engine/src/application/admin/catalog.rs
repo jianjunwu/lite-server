@@ -11,7 +11,7 @@ use super::AdminUseCase;
 use crate::error::AppError;
 use crate::registry::types::{ModelType, VersionStatus, WorkerStatus};
 
-/// KServe model-metadata projection (D8/G13/G16). `model_type` and
+/// KServe model-metadata projection. `model_type` and
 /// `declared` follow the active version when one exists, else the first
 /// listed version — admin reads never follow weighted routing.
 pub struct ModelMetadata {
@@ -33,7 +33,7 @@ pub struct LoadedModelSummary {
     pub workers: usize,
 }
 
-/// Per-version overview row (§4.5): status / active / weight / worker
+/// Per-version overview row: status / active / weight / worker
 /// counts / loaded_at (pre-converted to epoch seconds).
 pub struct VersionSummary {
     pub version: String,
@@ -52,7 +52,7 @@ pub struct ModelVersionList {
     pub versions: Vec<VersionSummary>,
 }
 
-/// Readiness answer (§4.4). Bare requests resolve to the active version;
+/// Readiness answer. Bare requests resolve to the active version;
 /// versioned requests echo the explicit version. Always renderable — a
 /// readiness probe answers the boolean even when nothing is active.
 pub struct ModelReadyState {
@@ -87,7 +87,7 @@ pub struct VersionWorkerEjections {
 /// One row of the on-disk repository index.
 pub struct RepositoryEntry {
     pub name: String,
-    /// `None` for `.lma` artifacts (K2): the version lives inside the
+    /// `None` for `.lma` artifacts: the version lives inside the
     /// package manifest, not the filename.
     pub version: Option<String>,
     pub path: String,
@@ -116,7 +116,7 @@ impl RepositoryEntryKind {
 }
 
 impl AdminUseCase {
-    /// D8 (G13/G16): spec-shaped model metadata. Errors `ModelNotFound`
+    /// Spec-shaped model metadata. Errors `ModelNotFound`
     /// when the model has no loaded versions.
     pub fn model_metadata(&self, model_name: &str) -> Result<ModelMetadata, AppError> {
         let versions = self.registry.list_versions(model_name);
@@ -173,7 +173,7 @@ impl AdminUseCase {
             .collect()
     }
 
-    /// Multi-version overview (§4.5). Errors `ModelNotFound` when the
+    /// Multi-version overview. Errors `ModelNotFound` when the
     /// model has no loaded versions.
     pub fn version_summaries(&self, model_name: &str) -> Result<ModelVersionList, AppError> {
         let versions = self.registry.list_versions(model_name);
@@ -210,7 +210,7 @@ impl AdminUseCase {
         })
     }
 
-    /// Readiness (§4.4): bare = the active version, versioned = the
+    /// Readiness: bare = the active version, versioned = the
     /// explicit version.
     #[must_use]
     pub fn model_ready(&self, model_name: &str, version: Option<&str>) -> ModelReadyState {

@@ -208,9 +208,9 @@ pub(super) async fn auto_unpack_lma_files(
 }
 
 /// Model name and version from the packer naming convention
-/// `{name}_v{version}.lma`. Non-conforming names return None (C3:
+/// `{name}_v{version}.lma`. Non-conforming names return None:
 /// convention holes accepted — the check is skipped, the artifact is still
-/// unpacked).
+/// unpacked.
 fn model_version_from_artifact(file_name: Option<&std::ffi::OsStr>) -> Option<(String, String)> {
     let stem = file_name?.to_str()?.strip_suffix(".lma")?;
     let idx = stem.rfind("_v")?;
@@ -240,7 +240,7 @@ async fn move_staging_into_repo(staging: &Path, repo_path: &Path) -> Result<(), 
         let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else {
             continue;
         };
-        // Defense in depth (R7): the unpacker validates manifest.name, but a
+        // Defense in depth: the unpacker validates manifest.name, but a
         // staging entry that is not a plain identifier can never be a legal
         // model dir — refuse to move it into the repo.
         if crate::validation::validate_identifier(&name).is_err() {
@@ -408,7 +408,7 @@ fn glob_match(filename: &str, pattern: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Orphaned unpack process (audit 2026-08-20): the .lma unpack timeout
+    /// Orphaned unpack process: the .lma unpack timeout
     /// drops the `.output()` future — and with it the Child — WITHOUT
     /// killing it (no kill_on_drop, no child.kill(); contrast the upload
     /// path's wait_child_bounded in http/handlers/files.rs, which kills and
@@ -859,7 +859,7 @@ max_batch_size: 4
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Audit R7 (manifest.name traversal, unpacker side): the scanner's
+    /// Manifest.name traversal, unpacker side: the scanner's
     /// auto-unpack runs `unpack --to <staging>` WITHOUT --flat, so the
     /// unpacker prepends `manifest.name` as the top-level directory
     /// (`target_dir / manifest.name`) — and nothing validates that name.

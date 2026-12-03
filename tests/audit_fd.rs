@@ -7,18 +7,18 @@
 //! discriminative probe).
 //!
 //! Defect summary (in-crate repros live next to the code):
-//! - (lib, src/grpc/mod.rs) keepalive interval/timeout 0 reach hyper
+//! - (lib, crates/transport-grpc/src/grpc/mod.rs) keepalive interval/timeout 0 reach hyper
 //! - invalid JSON worker response silently 200 + {}
 //! - auth/rate-limit after model existence check
 //! - ka=0 middleware rewrites the 101 WS upgrade
 //! - over-limit body -> 500, not 413 / 404
-//! - (lib, src/http/handlers/bidi.rs) bad frame skips Close
+//! - (lib, crates/transport-http/src/http/handlers/bidi.rs) bad frame skips Close
 //! - per-chunk lossy UTF-8 -> U+FFFD across chunks
 //! - NOT-REPRODUCED: axum 0.7.9 Event::data splits \n
 //! - (fd_d, adjacent) chunk with bare \r panics the SSE forward task
-//! - (lib, src/grpc/rpc/decoupled.rs) deadline/idle reclaim silent EOF
+//! - (lib, crates/transport-grpc/src/grpc/rpc/decoupled.rs) deadline/idle reclaim silent EOF
 //! - http2_max_frame_size out of range unvalidated
-//! - (lib, src/grpc/admin.rs) download open failure -> OK + zero chunks
+//! - (lib, crates/transport-grpc/src/grpc/admin.rs) download open failure -> OK + zero chunks
 //! - ZMQ bind failure not surfaced to the caller
 //! - NOT-REPRODUCED: libzmq discards stale PAIR frames
 //! - KServe fallback always renders Legacy error body
@@ -29,7 +29,7 @@
 
 mod fd_a {
     //! `grpc.http2_max_frame_size` is forwarded to the h2 builder without
-    //! any range check (src/grpc/mod.rs make_builder). h2 0.4.14 hard-asserts
+    //! any range check (crates/transport-grpc/src/grpc/mod.rs make_builder). h2 0.4.14 hard-asserts
     //! `16_384 <= val <= 16_777_215` (`Settings::set_max_frame_size`,
     //! frame/settings.rs:91 — a plain `assert!`, active in release builds) when
     //! the first connection initializes, so an out-of-range config value (e.g.
@@ -192,7 +192,7 @@ mod fd_b {
         );
     }
 
-    /// Queue config for the audit tests: single-request batches, no health
+    /// Queue config for these tests: single-request batches, no health
     /// checker, no queue-timeout rejection (deterministic collector behavior).
     fn audit_queue_config() -> ModelConfig {
         ModelConfig {
@@ -242,7 +242,7 @@ mod fd_b {
 
     /// A parse failure is not an error
     /// path but a "tolerant" one — `serde_json::from_slice(&single.data)
-    /// .unwrap_or(json!({}))` (inference.rs:431) fabricates 200 + empty object
+    /// .unwrap_or(json!({}))` (crates/transport-http/src/http/handlers/inference.rs) fabricates 200 + empty object
     /// from corrupt worker output. A response declaring application/json must
     /// be parsed strictly; failure should surface as 502. Expect 502, got 200.
     #[tokio::test]
@@ -308,7 +308,7 @@ mod fd_b {
     // (existence probe + rate-limit bypass) =====
 
     /// On the HTTP side the registry
-    /// check (inference.rs:201-210) runs BEFORE enforce_auth
+    /// check (crates/transport-http/src/http/handlers/inference.rs) runs BEFORE enforce_auth
     /// enforce_rate_limit (213-214), and the middleware layer has no auth — an
     /// unauthenticated request for a nonexistent model gets 404 (ModelNotFound)
     /// instead of 401, exposing whether a model exists / is loaded. Expect 401,
@@ -346,7 +346,7 @@ mod fd_b {
     }
 
     /// The gRPC side also passes
-    /// is_ready/get (infer.rs:77-84) before enforce_auth_grpc (85); an unknown
+    /// is_ready/get (crates/transport-grpc/src/grpc/rpc/infer.rs) before enforce_auth_grpc (85); an unknown
     /// model is rejected with NotFound at version resolution (71), so the
     /// NotFound-vs-Unauthenticated differential exposes model existence. Expect
     /// Unauthenticated, got NotFound.
@@ -428,7 +428,7 @@ mod fd_b {
 ///
 /// (accept-error tolerance) has no test seam: serve_unix's accept error
 /// cannot be injected without a failpoint and no error-classification logic
-/// exists to unit-test — see the audit report.
+/// exists to unit-test.
 #[cfg(unix)]
 mod fd_c {
     use lite_server::callback::CallbackRunner;
@@ -448,7 +448,7 @@ mod fd_c {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    /// route_fallback's body cap (ROUTE_BODY_LIMIT, src/http/mod.rs) + 1 byte.
+    /// route_fallback's body cap (ROUTE_BODY_LIMIT, crates/transport-http/src/http/mod.rs) + 1 byte.
     const OVER_LIMIT_BODY: usize = 10 * 1024 * 1024 + 1;
 
     struct TestDeps {
@@ -467,7 +467,7 @@ mod fd_c {
 
     fn build_deps(sock: &Path, registry: Option<Arc<ModelRegistry>>) -> TestDeps {
         let mut config = Config::default();
-        // Ka=0 enables disable_keepalive_middleware (src/http/mod.rs:389).
+        // Ka=0 enables disable_keepalive_middleware (crates/transport-http/src/http/mod.rs).
         config.server.keepalive_timeout = 0.0;
         config.server.host = format!("unix:{}", sock.display());
         let registry = registry.unwrap_or_else(|| Arc::new(ModelRegistry::new()));
@@ -608,8 +608,8 @@ mod fd_c {
     }
 
     /// A body over ROUTE_BODY_LIMIT (10 MiB) on a MATCHED custom @route is
-    /// mapped to `AppError::Internal` -> 500 in route_fallback (src/http/mod.rs
-    /// lines 87-92) instead of 413 Payload Too Large.
+    /// mapped to `AppError::Internal` -> 500 in route_fallback
+    /// (crates/transport-http/src/http/mod.rs) instead of 413 Payload Too Large.
     /// Currently FAILS: the request returns 500.
     #[tokio::test]
     async fn test_f06_oversized_body_on_matched_custom_route_should_be_413() {
@@ -657,8 +657,8 @@ mod fd_c {
         );
     }
 
-    /// route_fallback reads the body (src/http/mod.rs line 87) BEFORE
-    /// checking whether a custom route exists (dispatch_custom_route, line 94),
+    /// route_fallback reads the body (crates/transport-http/src/http/mod.rs) BEFORE
+    /// checking whether a custom route exists (dispatch_custom_route),
     /// so an oversized body on an UNMATCHED @route path returns 500 instead of
     /// 404 (the route check must precede the body read).
     /// Currently FAILS: the request returns 500.
@@ -714,7 +714,7 @@ mod fd_d {
     //!   the SSE forward task — axum's `field()` asserts no CR/LF in a field
     //!   value (sse.rs:361-367) while `Event::data` only splits on `\n`.
     //! - CONFIRMED — the non-ensemble SSE assembly
-    //!   (src/http/handlers/stream.rs) ran `String::from_utf8_lossy` per
+    //!   (crates/transport-http/src/http/handlers/stream.rs) ran `String::from_utf8_lossy` per
     //!   chunk, so a multi-byte codepoint split across chunk boundaries became
     //!   U+FFFD twice; the ensemble path (`ensemble_chunk_utf8`) buffers the
     //!   incomplete tail and decodes one logical sequence. The fix extracted
@@ -728,7 +728,7 @@ mod fd_d {
 
     /// A multi-byte UTF-8 codepoint split across two worker chunks must
     /// survive the chunk→SSE assembly. The old assembly
-    /// (src/http/handlers/stream.rs:591) ran `String::from_utf8_lossy` per
+    /// (crates/transport-http/src/http/handlers/stream.rs) ran `String::from_utf8_lossy` per
     /// chunk, so each half of a split codepoint was replaced with U+FFFD —
     /// proven by the pre-fix version of this test, which pinned that exact
     /// transform inline. The fix extracted a public seam
@@ -813,7 +813,7 @@ mod fd_d {
 }
 
 mod fd_e {
-    //! (lives in src/grpc/admin.rs mod tests — it
+    //! (lives in crates/transport-grpc/src/grpc/admin.rs mod tests — it
     //! needs the private gRPC admin harness).
 
     use axum::body::Body;
@@ -916,7 +916,7 @@ mod fd_e {
     /// The report claims ZMQ PAIR retains
     /// frames queued on the bound socket after the peer dies and delivers
     /// them to a reconnecting peer (a stale-request replay hazard for
-    /// respawned workers, currently documented in worker/process.rs:441-449).
+    /// respawned workers, currently documented in crates/engine/src/worker/process.rs).
     /// Per libzmq 4.3.4 source and RFC 31 the bound PAIR socket destroys its
     /// queue when the peer disconnects and a fresh peer receives only new
     /// frames. This probe pins that contract at the socket seam. If it FAILS
@@ -979,7 +979,7 @@ mod fd_e {
     /// `method_not_allowed_fallback` have no request context, so every 404/405
     /// renders the Legacy error body `{"error": {"type":..., "message":...}}`
     /// — even for KServe V2 dataplane URLs, whose contract is the flat
-    /// `{"error": "<message>"}` body (src/protocol/kserve.rs). Red: the
+    /// `{"error": "<message>"}` body (crates/codec-kserve/src/render.rs). Red: the
     /// fallbacks emit the nested Legacy shape on /v2 paths.
     #[tokio::test]
     async fn test_f17_kserve_prefix_fallback_uses_flat_error_body() {

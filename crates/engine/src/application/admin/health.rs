@@ -23,7 +23,7 @@ pub struct VersionHealth {
     pub status: VersionStatus,
     pub workers: usize,
     pub loaded_at: Option<u64>,
-    /// P-WARM / KServe ModelStatus: failure reason when status == failed.
+    /// KServe ModelStatus: failure reason when status == failed.
     pub last_failure: Option<String>,
 }
 

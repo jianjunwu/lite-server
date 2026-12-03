@@ -4,23 +4,23 @@
 //! Evidence tests — ensemble streaming endpoint integration layer.
 //! Coverage:
 //! - Semaphore acquired only after open_tail_stream → on 429 the worker stream is already
-//!       open with no cancel, leaking an orphan stream (exec.rs:467-473 / 426-435);
-//! - WS aggregation idle/deadline timeout close contract (stream.rs:1328-1341 vs the
+//!       open with no cancel, leaking an orphan stream (crates/engine/src/ensemble/exec.rs);
+//! - WS aggregation idle/deadline timeout close contract (crates/transport-http/src/http/handlers/stream.rs vs the
 //!       contractual "close 1011 + {error:{code,message}}");
-//! - WS multi-round violation close contract (stream.rs:1481-1487/1594-1599/1713 vs the
+//! - WS multi-round violation close contract (crates/transport-http/src/http/handlers/stream.rs vs the
 //!       contractual "close 1003 + error JSON");
 //! - gRPC bidi declarative (envelope) model: multi-round frames only warn instead of
-//!       InvalidArgument (grpc/rpc/bidi.rs:477-486);
+//!       InvalidArgument (crates/transport-grpc/src/grpc/rpc/bidi.rs);
 //! - h2 bidi declarative model: multi-round frames are silently dropped, no error frame
-//!       (http/handlers/bidi.rs:229-241 vs the contractual "h2 same-semantics error frame").
+//!       (crates/transport-http/src/http/handlers/bidi.rs vs the contractual "h2 same-semantics error frame").
 //! - WS pre-open early exits (model missing / not ready / first-frame timeout / invalid
 //!       first frame) close silently, with no error JSON and no close code
-//!       (stream.rs:1313/1327/1394/1412 vs the close-frame contract: always emit a close
+//!       (crates/transport-http/src/http/handlers/stream.rs vs the close-frame contract: always emit a close
 //!       frame (code + error JSON));
 //! - WS aggregation-phase Ping/Pong resets the idle budget, so periodic pings prevent
-//!       reclamation forever (stream.rs:1589-1632 vs the aggregation-phase idle constraint);
+//!       reclamation forever (crates/transport-http/src/http/handlers/stream.rs vs the aggregation-phase idle constraint);
 //! - WS aggregation idle/deadline reclamation both collapse their close reason to "timeout"
-//!       and are indistinguishable (stream.rs:1642-1650 → error.rs:238 vs
+//!       and are indistinguishable (crates/transport-http/src/http/handlers/stream.rs → crates/engine/src/error.rs vs
 //!       reason=idle_timeout/deadline).
 //! Real server subprocess + model fixtures (same shape as tests/audit_ensemble_stream.rs);
 //! port block 23100-23199.
@@ -462,7 +462,7 @@ async fn boot_minimal(
 // request has already opened (and never cancels) a sub-model worker stream.
 //
 
-/// Witness case (exec.rs:463-473): with max_concurrent_streaming_dags = 1,
+/// Witness case (crates/engine/src/ensemble/exec.rs): with max_concurrent_streaming_dags = 1,
 /// request A holds the only slot; request B is rejected 429 — but B's
 /// StreamOpen already reached the tail worker (the permit is acquired after
 /// open_tail_stream), and no StreamCancel follows (the EnsembleStream is
@@ -539,7 +539,7 @@ async fn test_audit_p10_reject_after_open_leaks_worker_stream() {
 /// is reclaimed after decoupled_idle_timeout_secs — the server must send the contractual error
 /// JSON `{error:{code,message}}` and close with 1011.
 /// Current code sends `{"error": "<string>"}` (no code) and a default
-/// (code-less) close frame (stream.rs:1328-1341).
+/// (code-less) close frame (crates/transport-http/src/http/handlers/stream.rs).
 #[tokio::test]
 #[serial]
 async fn test_audit_ws_aggregation_idle_timeout_close_contract() {
@@ -591,7 +591,7 @@ async fn test_audit_ws_aggregation_idle_timeout_close_contract() {
     }
 
     // Close-code deviation proven first (the error-shape deviation was proven
-    // in the audit run with the opposite order — both fire independently).
+    // under the opposite test order — both fire independently).
     assert_eq!(
         close_code,
         Some(1011),
@@ -612,7 +612,7 @@ async fn test_audit_ws_aggregation_idle_timeout_close_contract() {
 /// + data frames after the aggregation trigger are a
 /// session-multi-round violation — contractual close = 1003 with
 /// `{error:{code,message}}`. Current code sends `{"error": "<string>"}` and a
-/// default close (stream.rs:1481-1487 reader → 1594-1599 writer → 1713 close).
+/// default close (reader → writer → close path in crates/transport-http/src/http/handlers/stream.rs).
 #[tokio::test]
 #[serial]
 async fn test_audit_ws_multi_round_close_contract() {
@@ -683,7 +683,7 @@ async fn test_audit_ws_multi_round_close_contract() {
 // gRPC bidi — frames after the envelope trigger (declared-inputs model)
 // must fail with InvalidArgument (contract "conversational multi-round → gRPC InvalidArgument",
 // "unsupported combination" line), not be silently dropped with a warn log
-// (grpc/rpc/bidi.rs:477-486).
+// (crates/transport-grpc/src/grpc/rpc/bidi.rs).
 //
 
 #[cfg(unix)]
@@ -769,7 +769,7 @@ async fn test_audit_grpc_bidi_multi_round_invalid_argument() {
 // h2 bidi — frames after the envelope trigger (declared-inputs model)
 // must produce an error frame (contract "unsupported combination" line: "h2 same-semantics error frame"),
 // not die silently with the dropped body stream
-// (http/handlers/bidi.rs:229-241).
+// (crates/transport-http/src/http/handlers/bidi.rs).
 //
 
 #[cfg(unix)]
@@ -855,7 +855,7 @@ async fn test_audit_h2_bidi_multi_round_error_frame() {
 
 //
 // WS pre-open rejection (model missing/not ready/first-frame timeout/invalid first frame) closes silently
-//     (stream.rs:1313/1327/1394/1412 vs the contract "WS always emits a close frame
+//     (crates/transport-http/src/http/handlers/stream.rs vs the contract "WS always emits a close frame
 //     (code + error JSON)").
 //
 
@@ -922,7 +922,7 @@ async fn test_audit_ws_early_reject_must_send_error_json_and_coded_close() {
 }
 
 //
-// WS aggregation-phase Ping/Pong resets the idle budget (stream.rs:1589-1632 vs the
+// WS aggregation-phase Ping/Pong resets the idle budget (crates/transport-http/src/http/handlers/stream.rs vs the
 //     "aggregation phase is subject to the idle timeout, preventing N connections × max_request_body_bytes pinning").
 //
 
@@ -932,7 +932,7 @@ async fn test_audit_ws_early_reject_must_send_error_json_and_coded_close() {
 /// top of the loop — a client that pings periodically makes idle impossible to trigger and the
 /// aggregation buffer (capped at max_request_body_bytes) is pinned indefinitely, exactly the
 /// "N connections = N times the memory" shape the design intends to prevent. The h2 side does it
-/// right: only a complete Data frame updates last_activity (bidi.rs:331).
+/// right: only a complete Data frame updates last_activity (crates/transport-http/src/http/handlers/bidi.rs).
 #[tokio::test]
 #[serial]
 async fn test_audit_ws_aggregation_ping_must_not_reset_idle_reclaim() {
@@ -999,15 +999,15 @@ async fn test_audit_ws_aggregation_ping_must_not_reset_idle_reclaim() {
 
 //
 // WS aggregation idle/deadline reclamation collapses its close reason to "timeout"
-//     (stream.rs:1642-1650 → ws_send_error:1070 → error.rs:238 vs the contractual
+//     (crates/transport-http/src/http/handlers/stream.rs → ws_send_error:1070 → crates/engine/src/error.rs vs the contractual
 //     "reason=deadline / reason=idle_timeout").
 //
 
 /// Aggregation-phase idle timeout's close contract is 1011 + reason=idle_timeout
 /// (distinguishable from reason=deadline, so the client can decide whether to retry). The
 /// implementation carefully distinguishes the two message texts (the deadline_fired branch at
-/// stream.rs:1636-1648), but CloseFrame's reason takes `e.error_code()` (ws_send_error:1070),
-/// and InferenceTimeout's code is always "timeout" (error.rs:238) — the two timeouts are
+/// crates/transport-http/src/http/handlers/stream.rs), but CloseFrame's reason takes `e.error_code()` (ws_send_error:1070),
+/// and InferenceTimeout's code is always "timeout" (crates/engine/src/error.rs) — the two timeouts are
 /// indistinguishable on the same connection.
 #[tokio::test]
 #[serial]

@@ -4,15 +4,15 @@
 //! Evidence tests — streaming server.timeout fallback leak (deadline.rs
 //! contract vs. implementation).
 //!
-//! Contract (deadline.rs:10-14 module docs + stream.rs:464-470 comments): for streaming,
+//! Contract (crates/engine/src/deadline.rs module docs + crates/transport-grpc/src/grpc/rpc/stream.rs comments): for streaming,
 //! the OVERALL deadline is activated only when the client explicitly specifies one
 //! (x-lite-timeout / grpc-timeout) — "long streams are not bound by the overall deadline
 //! under the default configuration" / "long streams keep flowing untouched". But every
 //! streaming endpoint unconditionally writes `deadline.unix_ns` — including the fallback
 //! value from `server.timeout` (default 30s), with client_specified=false — into
-//! `StreamOpen.meta.deadline_unix_ns` (stream.rs:462→inference.rs:758,
-//! rpc/stream.rs:118, rpc/bidi.rs:197, rpc/decoupled.rs:135,
-//! handlers/bidi.rs:398, custom_routes.rs:217-227), while the worker cooperatively checks
+//! `StreamOpen.meta.deadline_unix_ns` (crates/transport-http/src/http/handlers/inference.rs,
+//! crates/transport-grpc/src/grpc/rpc/stream.rs, crates/transport-grpc/src/grpc/rpc/bidi.rs, crates/transport-grpc/src/grpc/rpc/decoupled.rs,
+//! crates/transport-http/src/http/handlers/bidi.rs, crates/transport-http/src/http/handlers/custom_routes/mod.rs), while the worker cooperatively checks
 //! that field between every two chunks and truncates the stream (python worker/streaming.py
 //! `_deadline_passed`, lines 898/917). Result: as soon as ops sets server.timeout
 //! (documented default 30s, docs/configuration.md:19), every long stream exceeding that value

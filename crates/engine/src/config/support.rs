@@ -7,7 +7,7 @@ pub fn unix_socket_path(host: &str) -> Option<&str> {
     host.strip_prefix("unix:")
 }
 
-/// Resolve the gRPC bind target (P4-1): `grpc.host` when set, otherwise follow
+/// Resolve the gRPC bind target: `grpc.host` when set, otherwise follow
 /// `server.host` unless that is a Unix socket — gRPC cannot share the HTTP UDS,
 /// so it falls back to loopback TCP.
 pub fn resolve_grpc_host(grpc_host: Option<&str>, server_host: &str) -> String {
@@ -33,7 +33,7 @@ pub fn content_etag(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    // --- P4-1: gRPC host resolution (TCP follow / UDS fallback / explicit unix:) ---
+    // --- gRPC host resolution (TCP follow / UDS fallback / explicit unix:) ---
 
     #[test]
     fn resolve_grpc_host_follows_server_host_when_unset() {
@@ -44,7 +44,7 @@ mod tests {
     #[test]
     fn resolve_grpc_host_falls_back_to_loopback_when_server_is_uds() {
         // grpc.host None + server.host is a UDS → gRPC cannot share the socket,
-        // fall back to loopback TCP (blueprint §4.1 P4-1).
+        // fall back to loopback TCP.
         assert_eq!(
             resolve_grpc_host(None, "unix:/tmp/x.sock"),
             "127.0.0.1".to_string()

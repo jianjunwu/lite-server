@@ -47,7 +47,7 @@ pub struct Config {
     pub model_defaults: ModelTunables,
     /// Server-level knobs (reconcile loop, file watcher, worker diagnostics).
     pub tunables: ServerTunables,
-    /// P7-1 endpoint-class access control (admin/inference/health × http/grpc).
+    /// Endpoint-class access control (admin/inference/health × http/grpc).
     /// Default (unconfigured) = admin loopback fail-closed, inference/health
     /// public. Per-model `policies.auth` (enforce_auth) is a separate, finer
     /// gate that stacks on top of this coarse class gate.
@@ -56,19 +56,19 @@ pub struct Config {
     /// covers only the five /v1 endpoints and leaves every other protocol
     /// untouched.
     pub openai_compact: OpenaiCompactConfig,
-    /// P-TRACE: full OTel configuration — traces plus the metrics SDK
+    /// Full OTel configuration — traces plus the metrics SDK
     /// (exemplars) exported over OTLP/gRPC. Opt-in via `enabled=false` by
     /// default (zero cost); the SDK/exporter is also gated behind the cargo
     /// `telemetry` feature.
     pub telemetry: TelemetryConfig,
-    /// C1 (resource-leak-plan): model-callback dispatch bounds.
+    /// Model-callback dispatch bounds.
     pub callbacks: CallbacksConfig,
-    /// Round2 B5: /alerts evaluation thresholds. `features.alerts` stays the
+    /// /alerts evaluation thresholds. `features.alerts` stays the
     /// on/off switch; defaults preserve the legacy hardcoded values.
     pub alerts: AlertsConfig,
 }
 
-/// C1 (resource-leak-plan): bounds for model-callback dispatch. Dispatch is
+/// Bounds for model-callback dispatch. Dispatch is
 /// fire-and-forget (spawned per request) so a slow callback never blocks
 /// inference; these knobs bound the resulting task pile-up.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,7 +76,7 @@ pub struct Config {
 pub struct CallbacksConfig {
     /// Per-callback execution timeout in seconds. Default 30 — bounded so a
     /// hung callback (e.g. a blackholed audit webhook) is abandoned instead
-    /// of wedging unload/shutdown (B4). Explicit 0 = off (dispatch
+    /// of wedging unload/shutdown. Explicit 0 = off (dispatch
     /// concurrency is still bounded: fixed cap of 64 in-flight dispatches;
     /// over-cap fires are dropped and counted).
     pub timeout_secs: f32,
@@ -88,7 +88,7 @@ impl Default for CallbacksConfig {
     }
 }
 
-/// Round2 B5: /alerts evaluation thresholds (queue depth + p99 latency).
+/// /alerts evaluation thresholds (queue depth + p99 latency).
 /// `features.alerts` remains the on/off switch — this section only tunes the
 /// values. Defaults = the legacy hardcoded AlertThresholds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,7 +177,7 @@ pub struct OpenaiCompactConfig {
 }
 
 /// Server-level tunables (server.yaml `tunables:` section). Defaults preserve
-/// the values that were hardcoded before these became configurable (H1-H7).
+/// the values that were hardcoded before these became configurable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerTunables {
@@ -232,7 +232,7 @@ pub struct ServerConfig {
     pub shutdown_stream_grace_ms: u32,
     /// HTTP keep-alive timeout in seconds. 0 = disable keep-alive.
     pub keepalive_timeout: f32,
-    /// K3/K4 (resource-leak-plan): interval in seconds between server-initiated
+    /// Interval in seconds between server-initiated
     /// liveness frames on streaming connections — WebSocket Ping control
     /// frames and SSE `: keepalive` comment lines. These give stalled streams
     /// a periodic send so a dead peer is detected at the next send failure,
@@ -240,14 +240,14 @@ pub struct ServerConfig {
     /// streams. 0 disables keepalive frames. This is stream-liveness, NOT the
     /// h1 idle-connection reaper — that is `keepalive_timeout`.
     pub stream_keepalive_interval_secs: f32,
-    /// RN-14 (resource-leak-plan): depth of every per-stream chunk channel
+    /// Depth of every per-stream chunk channel
     /// (worker→server ZMQ route, SSE event channel, gRPC response channel).
     /// A consumer that lags the producer by more than this truncates the
     /// stream with a synthetic Error frame. Raise it for burst-tolerant
     /// streaming (memory cost ≈ size × chunk size × concurrent streams).
     /// Default 64 (behavior unchanged). Values < 1 clamp to 1.
     pub stream_channel_size: usize,
-    /// L2 (resource-leak-plan): idle timeout in seconds for reading the
+    /// Idle timeout in seconds for reading the
     /// request BODY (slowloris-body guard). Idle = no body frame within the
     /// window (the timer resets as bytes flow), so large uploads are
     /// unaffected while they make progress. Streaming request bodies
@@ -255,25 +255,25 @@ pub struct ServerConfig {
     /// (default; behavior unchanged). A stalled body is cut with a 4xx-class
     /// error and the connection is reusable/closed per h1 rules.
     pub request_body_timeout_secs: f32,
-    /// K6 (resource-leak-plan, D5): HTTP/2 keepalive PING interval in seconds
+    /// HTTP/2 keepalive PING interval in seconds
     /// for the HTTP server (TLS ALPN / h2c). None (default) = off. hyper h2
     /// has no idle reaper — PING only detects DEAD peers (a lost ack within
     /// `http2_keepalive_timeout_secs` closes the connection); live-but-idle
     /// h2 connections are the client's pool, by design. Distinct from
     /// `grpc.http2_keepalive_*` (tonic endpoint, different surface).
     pub http2_keepalive_interval_secs: Option<f32>,
-    /// K6: how long the server waits for a h2 PING ack before closing the
+    /// How long the server waits for a h2 PING ack before closing the
     /// connection. Only meaningful with `http2_keepalive_interval_secs` set
     /// (a timeout without an interval logs a startup warning and is ignored).
     pub http2_keepalive_timeout_secs: Option<f32>,
-    /// P4-1/P7-2: filesystem mode (chmod) applied to a UDS `server.host`
+    /// Filesystem mode (chmod) applied to a UDS `server.host`
     /// (`unix:/path`). The HTTP UDS serves health/inference AND admin on one
     /// socket, so the default 0o666 lets any local process reach admin
     /// endpoints when admin is unconfigured (a UDS peer is treated as
     /// loopback). On multi-tenant hosts set 0o600 (owner-only), or front admin
-    /// via a separate `grpc.admin_bind` UDS (P7-2 forces that one to 0o600).
+    /// via a separate `grpc.admin_bind` UDS (forced to 0o600).
     pub socket_mode: u32,
-    /// gzip response compression (P1-4). Default false. SSE responses are
+    /// gzip response compression. Default false. SSE responses are
     /// excluded (per-event flush semantics); WS upgrades are unaffected.
     pub compression: bool,
     /// gzip request-body decompression. Default false. Applies to ALL HTTP
@@ -282,16 +282,16 @@ pub struct ServerConfig {
     /// (zip-bomb guard). Side effect when enabled: gzipped admin uploads
     /// (e.g. .lma) are transparently decoded instead of stored compressed.
     pub request_decompression: bool,
-    /// TLS server certificate chain PEM path (P5-1). Must be set together with
+    /// TLS server certificate chain PEM path. Must be set together with
     /// `tls_key_path`; setting only one is a startup error. Mutually exclusive
     /// with a UDS `server.host`.
     pub tls_cert_path: Option<String>,
-    /// TLS private key PEM path (P5-1). See `tls_cert_path`.
+    /// TLS private key PEM path. See `tls_cert_path`.
     pub tls_key_path: Option<String>,
-    /// Client CA bundle PEM path (P5-1): when set, client certificates are
+    /// Client CA bundle PEM path: when set, client certificates are
     /// REQUIRED (mTLS). Requires cert+key (setting it alone is an error).
     pub mtls_ca_path: Option<String>,
-    /// Minimum TLS version (P5-1): "1.2" (default) or "1.3".
+    /// Minimum TLS version: "1.2" (default) or "1.3".
     pub tls_min_version: Option<String>,
     /// Extra Origin allowlist for the admin CSRF guard, for reverse-proxy
     /// deployments: the proxy relays the browser's `Origin` but rewrites
@@ -300,60 +300,60 @@ pub struct ServerConfig {
     /// (`scheme://host[:port]`, default-port and case-insensitive), e.g.
     /// `https://console.example`. Empty (default) = no extra trust.
     pub trusted_origins: Vec<String>,
-    /// P8-1: how long a `sequence_id → worker` affinity mapping is kept after
+    /// How long a `sequence_id → worker` affinity mapping is kept after
     /// its last use before the 60s cleanup sweep evicts it.
     pub sequence_ttl_secs: f32,
-    /// P8-1: upper bound on tracked `sequence_id` entries (approximate LRU once
+    /// Upper bound on tracked `sequence_id` entries (approximate LRU once
     /// exceeded). Bounds memory for unauthenticated sequence hints.
     pub max_sequences: usize,
-    /// P8-1 (B2): when an affinity worker's in-flight count exceeds the
+    /// When an affinity worker's in-flight count exceeds the
     /// least-loaded worker's by more than this absolute amount, fall back to
     /// power-of-two selection (SGLang `--balance-abs-threshold` semantics).
     /// 0 disables the absolute check.
     pub balance_abs_threshold: u32,
-    /// P8-1 (B2): relative load-threshold complement to `balance_abs_threshold`
+    /// Relative load-threshold complement to `balance_abs_threshold`
     /// (SGLang `--balance-rel-threshold`, as a multiplier, e.g. 1.5 = +50%).
     /// 0.0 disables the relative check.
     pub balance_rel_threshold: f32,
-    /// P9-1 DecoupledInfer: server-side idle timeout (seconds) for a decoupled
+    /// DecoupledInfer: server-side idle timeout (seconds) for a decoupled
     /// stream — if no chunk arrives within this window, the server closes the
     /// stream and cancels the worker (reclaims a channel the model left open).
     /// 0 disables the idle timeout (stream lives until model close / cancel).
     pub decoupled_idle_timeout_secs: f32,
-    /// P10 (D40): global cap on concurrent streaming ensemble DAGs. Streaming
+    /// Global cap on concurrent streaming ensemble DAGs. Streaming
     /// bypasses the queue (no backpressure), so an ensemble fan-out has no
-    /// global memory bound — this semaphore is the knob (§6.3.1: default 128
+    /// global memory bound — this semaphore is the knob (default 128
     /// bounds worst-case streaming residency ≈ 128 × 64 × c_max). Exceeding
     /// it rejects immediately with 429/ResourceExhausted (no queueing — the
     /// pre-layers already waited in the queue once). 0 = unlimited.
     pub max_concurrent_streaming_dags: usize,
-    /// P-FLOW (§4.0.9): global in-flight admission cap for *inference*
+    /// Global in-flight admission cap for *inference*
     /// requests. When > 0, inference requests beyond this concurrent count are
     /// rejected with 503 / gRPC Unavailable (+ Retry-After). Health/admin
     /// endpoints are exempt (probes must stay reachable under load). Defaults
     /// to [`DEFAULT_MAX_INFLIGHT`] so concurrency is bounded out of the box;
     /// 0 = unlimited.
     pub max_inflight: usize,
-    /// D7 (resource-leak-plan): hard cap on open HTTP connections (TCP + TLS;
+    /// Hard cap on open HTTP connections (TCP + TLS;
     /// UDS is loopback-only and exempt). max_inflight bounds REQUESTS; this
     /// bounds CONNECTIONS — a flood of idle or slow connections cannot exhaust
     /// fds. Over-cap connections are closed at accept (no response is possible
     /// before the connection exists). 0 = unlimited (default; unchanged).
     pub max_connections: usize,
-    /// P-FLOW (§4.0.9): per-request body size cap in bytes. HTTP bodies
+    /// Per-request body size cap in bytes. HTTP bodies
     /// exceeding it return 413 and gRPC messages return ResourceExhausted.
     /// Default 64 MiB (67_108_864). Memory budget: peak ≈ this × concurrent
     /// in-flight requests; size your instance accordingly or lower this limit
     /// when concurrency is high.
     pub max_request_body_bytes: Option<usize>,
-    /// F11b: per-request cap on the total bytes accepted by the model
+    /// Per-request cap on the total bytes accepted by the model
     /// repository upload endpoints. None (default) = unlimited — any
     /// numeric default would reject legitimate multi-GB artifacts, and
     /// this differs from `max_request_body_bytes` (inference request-body
     /// semantics, enforced by the body limit layer). Exceeding it is a
     /// 413; the streaming count is enforced per multipart field.
     pub max_upload_bytes: Option<u64>,
-    /// P-XFF: trusted-proxy CIDRs (or bare IPs) whose `X-Forwarded-For` /
+    /// Trusted-proxy CIDRs (or bare IPs) whose `X-Forwarded-For` /
     /// `X-Real-IP` headers are honored for client-IP cleansing. Empty
     /// (default) = fail-safe: the direct TCP peer is always used and client
     /// proxy headers are ignored (prevents forged-IP rate-limit bypass). A
@@ -361,7 +361,7 @@ pub struct ServerConfig {
     /// IPs to reach rate-limiting. Invalid entries fail at startup.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
-    /// P-CORS: global CORS policy (applied when no per-model `policies.cors`
+    /// Global CORS policy (applied when no per-model `policies.cors`
     /// override matches, and to non-model routes). None (default) = CORS
     /// pass-through (no headers attached). See `CorsPolicy`.
     #[serde(default)]
@@ -414,47 +414,47 @@ impl Default for ServerConfig {
 #[serde(default)]
 pub struct GrpcConfig {
     pub enabled: bool,
-    /// gRPC bind target (P4-1). None = follow `server.host`, falling back to
+    /// gRPC bind target. None = follow `server.host`, falling back to
     /// TCP `127.0.0.1` when `server.host` is a Unix socket — gRPC stays on TCP
     /// unless this is explicitly set to `unix:/path` to bind a UDS. See
     /// [`resolve_grpc_host`].
     pub host: Option<String>,
-    /// P7-2: separate admin bind target (`host:port` or `unix:/path`). When set,
+    /// Separate admin bind target (`host:port` or `unix:/path`). When set,
     /// a SECOND tonic server is spawned: Admin + health bind here, the main port
     /// keeps LiteServer + health (Admin is removed from the main port). Gives
-    /// transport isolation on top of P7-1's logical (class) isolation. A `unix:`
+    /// transport isolation on top of the logical (class) isolation. A `unix:`
     /// admin_bind defaults to owner-only 0o600 (a world-writable admin socket
     /// would let any local user bypass fail-closed — rejected at startup).
     pub admin_bind: Option<String>,
-    /// Unix socket file permission for the gRPC UDS (P4-1), as a decimal mode
+    /// Unix socket file permission for the gRPC UDS, as a decimal mode
     /// (e.g. 438 = 0o666). Default 0o666 for the inference socket — admin UDS
-    /// uses a stricter 0o600 (P7-2). Applied via chmod on cfg(unix) only.
+    /// uses a stricter 0o600. Applied via chmod on cfg(unix) only.
     pub socket_mode: u32,
-    /// HTTP/2 keepalive ping interval in seconds (P1-2). None = disabled.
+    /// HTTP/2 keepalive ping interval in seconds. None = disabled.
     pub http2_keepalive_interval_secs: Option<u64>,
-    /// HTTP/2 keepalive ping-ack timeout in seconds (P1-2). Effective default
+    /// HTTP/2 keepalive ping-ack timeout in seconds. Effective default
     /// is 20s when the interval is set; configuring it without an interval
     /// never takes effect (startup warns).
     pub http2_keepalive_timeout_secs: Option<u64>,
-    /// HTTP/2 adaptive flow-control window (P1-2): grows the window with BDP.
+    /// HTTP/2 adaptive flow-control window: grows the window with BDP.
     /// Default false (tonic/hyper fixed 64KB connection window).
     pub http2_adaptive_window: bool,
-    /// HTTP/2 max frame size in bytes (P1-2). None = tonic default (16KB);
+    /// HTTP/2 max frame size in bytes. None = tonic default (16KB);
     /// 256KB–1MB avoids frame-splitting overhead for large/streaming payloads.
     pub http2_max_frame_size: Option<u32>,
-    /// gzip response compression on the LiteServer service (P1-3).
+    /// gzip response compression on the LiteServer service.
     /// Default false; Admin/health services are never compressed.
     pub response_compression: bool,
-    /// TLS server certificate chain PEM path (P5-1). Must be set together with
+    /// TLS server certificate chain PEM path. Must be set together with
     /// `tls_key_path`; setting only one is a startup error. Mutually exclusive
     /// with a UDS `grpc.host`.
     pub tls_cert_path: Option<String>,
-    /// TLS private key PEM path (P5-1). See `tls_cert_path`.
+    /// TLS private key PEM path. See `tls_cert_path`.
     pub tls_key_path: Option<String>,
-    /// Client CA bundle PEM path (P5-1): when set, client certificates are
+    /// Client CA bundle PEM path: when set, client certificates are
     /// REQUIRED (mTLS). Requires cert+key (setting it alone is an error).
     pub mtls_ca_path: Option<String>,
-    /// Minimum TLS version (P5-1): "1.2" (default) or "1.3".
+    /// Minimum TLS version: "1.2" (default) or "1.3".
     pub tls_min_version: Option<String>,
     /// gRPC server reflection (opt-in). Default false. When true, the
     /// v1 reflection service is mounted (main router, and the admin router when
@@ -486,7 +486,7 @@ impl Default for GrpcConfig {
     }
 }
 
-/// Resolved TLS file group for one side (HTTP or gRPC), P5-1. Produced by
+/// Resolved TLS file group for one side (HTTP or gRPC). Produced by
 /// `tls_settings()` only when cert+key are both set (pair consistency is
 /// enforced by `Config::validate`, which runs before this is consulted).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,7 +509,7 @@ impl ServerConfig {
         )
     }
 
-    /// P-XFF: parse `trusted_proxies` into CIDR networks, fail-fast on any
+    /// Parse `trusted_proxies` into CIDR networks, fail-fast on any
     /// unparseable entry (names the offending value in the error). Empty →
     /// empty vec (fail-safe: client proxy headers ignored, peer used).
     ///
@@ -560,7 +560,7 @@ fn tls_settings_from(
     }
 }
 
-/// Shared per-side TLS structural checks (P5-1). `side` is "server" or "grpc"
+/// Shared per-side TLS structural checks. `side` is "server" or "grpc"
 /// for error messages that name the exact YAML path.
 fn validate_tls_side(
     side: &str,
@@ -613,14 +613,14 @@ pub struct MetricsConfig {
     /// are exposed on /metrics for vLLM-style scrapers. An invalid namespace
     /// fails fast at startup (checked by register_gie_metrics).
     pub metric_namespace: String,
-    /// Round2 B6: timeline ring capacity (points per model/version).
+    /// Timeline ring capacity (points per model/version).
     pub timeline_max_points: usize,
-    /// Round2 B6: timeline sampling interval in seconds (sampler loop clamped
+    /// Timeline sampling interval in seconds (sampler loop clamped
     /// to >= 1; the aggregator throttle treats 0 as "no throttle").
     pub timeline_sample_interval_secs: u64,
-    /// Round2 B6: p99 sliding-window sample cap per model/version.
+    /// p99 sliding-window sample cap per model/version.
     pub p99_window_max_samples: usize,
-    /// Round2 B6: p99 sliding-window age bound in seconds. 0 (default) = off
+    /// p99 sliding-window age bound in seconds. 0 (default) = off
     /// (legacy behavior: count-bounded only).
     pub p99_window_max_age_secs: f64,
 }
@@ -639,7 +639,7 @@ impl Default for MetricsConfig {
     }
 }
 
-/// OTLP transport protocol (P-TRACE).
+/// OTLP transport protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TelemetryProtocol {
@@ -648,7 +648,7 @@ pub enum TelemetryProtocol {
     Http,
 }
 
-/// P-TRACE: full OpenTelemetry configuration.
+/// Full OpenTelemetry configuration.
 ///
 /// Two opt-in levels: (1) the cargo `telemetry` feature (compile-time, gates
 /// the SDK/exporter); (2) the runtime `enabled` flag (false by default, zero
@@ -804,7 +804,7 @@ pub struct FeaturesConfig {
     /// `streaming && websocket_streaming && decoupled` for WS). Default true.
     pub decoupled: bool,
     pub streaming_metrics: bool,
-    /// M4: vendor-neutral accelerator metrics — mount GET /metrics/accelerator
+    /// Vendor-neutral accelerator metrics — mount GET /metrics/accelerator
     /// and record worker-reported readings into the
     /// `lite_server_accelerator_*` families. Default true: the families are
     /// server-fixed with cardinality-capped labels (unlike the worker-named
@@ -851,7 +851,7 @@ impl Default for OrchestrationConfig {
         Self {
             control_mode: "explicit".to_string(),
             // Resync backstop for the reconcile task; directory events
-            // trigger near-real-time reconciles in between (§P2).
+            // trigger near-real-time reconciles in between.
             poll_interval: 30,
             load_models: vec![],
             models: vec![],
@@ -867,7 +867,7 @@ pub struct ModelStrategyConfig {
     pub versions_to_load: Vec<String>,
     pub default_version: Option<String>,
     pub max_loaded_versions: Option<usize>,
-    /// Initial traffic weights per version (§4.3 canary). Applied to
+    /// Initial traffic weights per version for canary routing. Applied to
     /// `ModelEntry.weights`; versions not listed get weight 0.
     pub weights: Option<std::collections::HashMap<String, u32>>,
 }
@@ -909,9 +909,9 @@ pub struct WorkerHooksConfig {
     pub on_ready_http: Option<HttpHookConfig>,
     pub on_exit_http: Option<HttpHookConfig>,
     pub on_error_http: Option<HttpHookConfig>,
-    /// Seconds before a lifecycle hook times out (§3). Bounds HTTP hook
-    /// requests AND shell hook commands (B2: a hung `sh -c` hook is killed
-    /// and reaped instead of parking forever).
+    /// Seconds before a lifecycle hook times out. Bounds HTTP hook
+    /// requests AND shell hook commands — a hung `sh -c` hook is killed
+    /// and reaped instead of parking forever.
     pub hook_http_timeout: f32,
 }
 
@@ -951,15 +951,15 @@ pub struct CorsPolicy {
     pub allow_origins: Vec<String>,
     pub allow_methods: Vec<String>,
     pub allow_headers: Vec<String>,
-    /// P-CORS: response headers exposed to the browser (e.g. x-request-id,
+    /// Response headers exposed to the browser (e.g. x-request-id,
     /// x-processing-time-ms). Empty = none exposed.
     pub expose_headers: Vec<String>,
-    /// P-CORS: send `Access-Control-Allow-Credentials: true`. Default false.
+    /// Send `Access-Control-Allow-Credentials: true`. Default false.
     /// When true, `allow_origins` must NOT include `*` (a wildcard is inert
     /// under exact Origin matching, but a real browser never sends Origin `*`
     /// — configure explicit origins instead).
     pub allow_credentials: bool,
-    /// P-CORS: preflight cache duration in seconds. Default 7200 (Chrome's
+    /// Preflight cache duration in seconds. Default 7200 (Chrome's
     /// cap; values above it are clamped by the browser).
     pub max_age_secs: u32,
 }
@@ -1012,10 +1012,10 @@ pub struct ModelPolicies {
     pub cors: Option<CorsPolicy>,
     pub auth: Option<AuthPolicy>,
     pub request_log: Option<RequestLogPolicy>,
-    /// P-WARM (§4.3): model warmup before serving. Default None = disabled
+    /// Model warmup before serving. Default None = disabled
     /// (no behavior change). When enabled, the version stays `WarmingUp`
     /// (NOT_SERVING) until N dummy inferences complete; failure marks it
-    /// `Failed` (D33).
+    /// `Failed`.
     pub warmup: Option<WarmupPolicy>,
 }
 
@@ -1030,8 +1030,8 @@ impl ModelPolicies {
     }
 }
 
-/// P-WARM (§4.3): warm a freshly loaded model with dummy inference before it
-/// becomes `Ready` (D33: warmup blocks readiness). Each sample is the raw
+/// Warm a freshly loaded model with dummy inference before it
+/// becomes `Ready` (warmup blocks readiness). Each sample is the raw
 /// `/predict` request body stored in a file — the same JSON a real request
 /// carries — so it exercises the engine's lazy init (CUDA graph capture /
 /// torch.compile / allocator pools) at load time, not on the first user
@@ -1049,13 +1049,13 @@ impl ModelPolicies {
 pub struct WarmupPolicy {
     /// Master switch. False = warmup skipped (version goes straight to Ready).
     pub enabled: bool,
-    /// G1: coverage scope. `worker` (default) runs the full sample set on
+    /// Coverage scope. `worker` (default) runs the full sample set on
     /// EVERY worker process — each process owns separate engine state (CUDA
     /// graph capture / torch.compile / allocator pools), so a version-wide
     /// pass would leave N-1 of N workers cold. `version` keeps the configured
     /// total (Σ samples×iterations) and round-robins units across workers.
     pub scope: WarmupScope,
-    /// G2: re-warm a replacement worker after respawn (pinned to its slot,
+    /// Re-warm a replacement worker after respawn (pinned to its slot,
     /// full sample set). Default true — a respawned process is cold, so
     /// skipping the re-warm would re-admit the first-request spike exactly
     /// at crash-recovery time. Only meaningful when `enabled` is true.
@@ -1067,24 +1067,24 @@ pub struct WarmupPolicy {
     /// individually). 0 = fall back to the model's `request_timeout`
     /// (0 there = no bound).
     pub timeout_secs: f32,
-    /// G4: budget for the WHOLE warmup run in seconds (all samples x
+    /// Budget for the WHOLE warmup run in seconds (all samples x
     /// iterations x worker shares combined). 0 = no total budget (default,
-    /// pre-G4 behavior). Independent of `timeout_secs` — whichever fires
+    /// prior behavior). Independent of `timeout_secs` — whichever fires
     /// first fails the run (status=timeout).
     pub total_timeout_secs: f32,
-    /// G5: dummy inferences in flight per worker group. 1 (default) = serial,
-    /// the pre-G5 behavior. 0 is normalized to 1.
+    /// Dummy inferences in flight per worker group. 1 (default) = serial,
+    /// the prior behavior. 0 is normalized to 1.
     pub concurrency: u32,
-    /// G7: retries per failed unit (same worker, fixed 500ms interval).
-    /// 0 (default) = fail-fast (D33).
+    /// Retries per failed unit (same worker, fixed 500ms interval).
+    /// 0 (default) = fail-fast.
     pub retries: u32,
-    /// M7 migration sentinel — removed config shape, never consumed.
+    /// Migration sentinel — removed config shape, never consumed.
     pub dummy_input_ref: Option<String>,
-    /// M7 migration sentinel — removed config shape, never consumed.
+    /// Migration sentinel — removed config shape, never consumed.
     pub iterations: Option<u32>,
 }
 
-/// G1: warmup coverage scope (see `WarmupPolicy::scope`).
+/// Warmup coverage scope (see `WarmupPolicy::scope`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WarmupScope {
@@ -1105,22 +1105,22 @@ pub struct WarmupSample {
     pub input_ref: String,
     /// Number of dummy inferences for this sample (default 1).
     pub iterations: u32,
-    /// G3a: target route. Default `/predict` = the inference pipeline via the
+    /// Target route. Default `/predict` = the inference pipeline via the
     /// queue; any other absolute path is dispatched as a RouteCall directly
     /// to the pinned worker (custom `@route` handlers).
     pub route: String,
-    /// G3a: extra request headers carried on the sample's RequestMeta.
+    /// Extra request headers carried on the sample's RequestMeta.
     pub headers: std::collections::HashMap<String, String>,
-    /// G3b: execution mode. `unary` (default) = queue inference / RouteCall;
+    /// Execution mode. `unary` (default) = queue inference / RouteCall;
     /// `stream` = uni-stream via StreamOpen to the pinned worker, judged by
     /// the first frame (see `completion`).
     pub mode: WarmupSampleMode,
-    /// G3b: when a streaming unit counts as done. Only meaningful with
+    /// When a streaming unit counts as done. Only meaningful with
     /// `mode: stream` — `None` resolves to `first_chunk` at the point of use.
     pub completion: Option<WarmupStreamCompletion>,
 }
 
-/// G3b: sample execution mode (see `WarmupSample::mode`).
+/// Sample execution mode (see `WarmupSample::mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WarmupSampleMode {
@@ -1129,7 +1129,7 @@ pub enum WarmupSampleMode {
     Stream,
 }
 
-/// G3b: streaming completion semantics (see `WarmupSample::completion`).
+/// Streaming completion semantics (see `WarmupSample::completion`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WarmupStreamCompletion {
@@ -1173,7 +1173,7 @@ impl Default for WarmupPolicy {
 }
 
 impl WarmupPolicy {
-    /// Structural validation (M7 + sanity), invoked at model-config load.
+    /// Structural validation (sanity), invoked at model-config load.
     ///
     /// # Errors
     ///
@@ -1198,14 +1198,14 @@ impl WarmupPolicy {
             if s.input_ref.trim().is_empty() {
                 config_bail!("policies.warmup.samples[{i}].input_ref must not be empty");
             }
-            // G3a: route must be an absolute path; header keys must be HTTP
+            // The route must be an absolute path; header keys must be HTTP
             // token chars (RFC 9110 tchar) — they ride RequestMeta verbatim.
             if !s.route.starts_with('/') {
                 config_bail!(
                     "policies.warmup.samples[{i}].route must be an absolute path starting with '/'"
                 );
             }
-            // G3b: stream mode drives the inference stream (StreamOpen on
+            // Stream mode drives the inference stream (StreamOpen on
             // /predict); combining it with a custom route is unsupported —
             // reject loudly rather than silently warming the wrong thing.
             if s.mode == WarmupSampleMode::Stream && s.route != "/predict" {
@@ -1254,7 +1254,7 @@ impl WarmupPolicy {
     }
 }
 
-/// P-FLOW B1 (§4.0.9): action when a request waits longer than
+/// Action when a request waits longer than
 /// `queue_timeout_secs` (Triton `QueuePolicy.timeout_action`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -1335,14 +1335,14 @@ pub struct ModelConfig {
     /// Per-model policies (rate limit / CORS / auth / request log), enforced
     /// by the Rust HTTP/gRPC layer.
     pub policies: ModelPolicies,
-    // ===== Worker resilience (§3 — configurable, defaults preserve prior behavior) =====
+    // ===== Worker resilience (configurable, defaults preserve prior behavior) =====
     /// Consecutive errors before a worker is ejected. 0 = never eject.
     pub ejection_error_threshold: usize,
     /// Seconds a worker stays ejected before auto-recovery.
     pub ejection_timeout: f32,
     /// Max % of workers that may be ejected at once (1-100).
     pub ejection_max_percent: usize,
-    /// Cap (seconds) for the per-worker circuit-breaker backoff (B1): ejection
+    /// Cap (seconds) for the per-worker circuit-breaker backoff: ejection
     /// duration = min(ejection_timeout × 2^(series−1), ejection_max_timeout);
     /// after it elapses the worker is half-open — one probe success closes
     /// (series reset), one probe failure re-opens with a longer backoff.
@@ -1364,10 +1364,10 @@ pub struct ModelConfig {
     /// error) before the slot is left out of rotation. Delay doubles from a
     /// 2s base. 0 = no retry.
     pub respawn_max_retries: usize,
-    /// P-FLOW B1 (§4.0.9): max seconds a request may wait in the queue before
+    /// Max seconds a request may wait in the queue before
     /// `queue_timeout_action` applies. 0 = disabled (default).
     pub queue_timeout_secs: f32,
-    /// P-FLOW B1: action when `queue_timeout_secs` elapses (default `delay`).
+    /// Action when `queue_timeout_secs` elapses (default `delay`).
     pub queue_timeout_action: QueueTimeoutAction,
 }
 
@@ -1633,7 +1633,7 @@ impl ModelConfig {
 /// Resolve the model repository root to its canonical form, once, so every
 /// subsystem keys on the same spelling.
 ///
-/// The repo path is used as an *identity* in several keyed structures: the H3
+/// The repo path is used as an *identity* in several keyed structures: the
 /// control-plane write ledger (`WorkerManager::note_config_write` /
 /// `take_config_write`) and the `.lma` dedup set (`seen_lma`). `AppState` and
 /// `WorkerManager` used to take `config.model_repository.path` verbatim — a
@@ -1641,7 +1641,7 @@ impl ModelConfig {
 /// canonicalized it, and `PathBuf` equality is literal and component-wise. The
 /// same file therefore had two identities, so the suppression ledger never
 /// matched its own entries (a `mode=write_only` PATCH still triggered a
-/// reload, the exact outcome H3 exists to prevent) and every `.lma` was
+/// reload, the exact outcome the ledger exists to prevent) and every `.lma` was
 /// re-processed on each reconcile tick.
 ///
 /// Falls back to the raw path when it cannot be canonicalized (it does not
@@ -1746,7 +1746,7 @@ pub fn load_model_config(path: &Path) -> ConfigResult<ModelConfig> {
     Ok(config)
 }
 
-/// Validate a would-be config.yaml without touching the filesystem (M2 PATCH
+/// Validate a would-be config.yaml without touching the filesystem (PATCH
 /// dry-run / pre-write gate): the same serde parse, env expansion and warmup
 /// sentinel as [`load_model_config`], plus the duration/range gate the reload
 /// chain applies after model_defaults.
@@ -1879,7 +1879,7 @@ pub struct CliOverrides {
 
 impl CliOverrides {
     /// Dot-paths (into the serialized `Config` tree) that this override set
-    /// explicitly forces. Drives the M5 `/v2/server/config` source labels:
+    /// explicitly forces. Drives the `/v2/server/config` source labels:
     /// these paths read as "cli" regardless of file/default content.
     pub fn overridden_paths(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
@@ -2041,7 +2041,7 @@ impl Config {
             "server.request_body_timeout_secs",
             self.server.request_body_timeout_secs,
         )?;
-        // K6: a PING-ack timeout without an interval never fires (no PINGs
+        // A PING-ack timeout without an interval never fires (no PINGs
         // are sent) — warn, don't fail (the interval is the master switch).
         if self.server.http2_keepalive_interval_secs.is_none()
             && self.server.http2_keepalive_timeout_secs.is_some()
@@ -2052,7 +2052,7 @@ impl Config {
             );
         }
         check_duration_secs("server.sequence_ttl_secs", self.server.sequence_ttl_secs)?;
-        // F-19: 0 would reject EVERY request body (HTTP 413 on anything
+        // 0 would reject EVERY request body (HTTP 413 on anything
         // non-empty, gRPC decode-fails every message) — almost certainly an
         // operator typo. Omit the field for the 64 MiB default.
         if self.server.max_request_body_bytes == Some(0) {
@@ -2092,7 +2092,7 @@ impl Config {
             "tunables.unpack_timeout_secs",
             self.tunables.unpack_timeout_secs,
         )?;
-        // F-12: h2's legal max-frame-size range is [2^14, 2^24-1]; the h2
+        // h2's legal max-frame-size range is [2^14, 2^24-1]; the h2
         // crate hard-asserts it per new connection (a plain assert!, active
         // in release), so an out-of-range value must fail startup validation
         // instead of panicking per connection.
@@ -2149,7 +2149,7 @@ impl Config {
         Ok(())
     }
 
-    /// P5-1 TLS/mTLS structural validation (both sides, same rules):
+    /// TLS/mTLS structural validation (both sides, same rules):
     /// cert/key must be set as a pair; `mtls_ca_path` requires the pair;
     /// TLS is mutually exclusive with a UDS bind; `tls_min_version` is
     /// "1.2" or "1.3" only. File contents are checked later at TLS store load.

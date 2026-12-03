@@ -14,8 +14,8 @@ use tracing::{error, info, warn};
 
 // ===== Delete Version =====
 
-/// G5: remove the linked artifacts of a deleted version — the
-/// scanner-placed root `.lma` and the F10a `.artifacts/` copy. Both use
+/// Remove the linked artifacts of a deleted version — the
+/// scanner-placed root `.lma` and the `.artifacts/` copy. Both use
 /// the packer output naming convention `{name}_v{version}.lma`. Returns
 /// the paths actually removed (for the audit record).
 pub async fn remove_linked_artifacts(
@@ -34,12 +34,12 @@ pub async fn remove_linked_artifacts(
     removed
 }
 
-/// O1: remove swap-backup residue `.{name}.old-*` directories inside
-/// `parent` (H3/H4 swap semantics — at the repo root for model swaps, in
+/// Remove swap-backup residue `.{name}.old-*` directories inside
+/// `parent` (swap semantics — at the repo root for model swaps, in
 /// the model dir for version swaps). A deleted model/version must take
-/// its backups with it: the H7 startup sweep restores target-missing
+/// its backups with it: the startup sweep restores target-missing
 /// backups, which would otherwise resurrect the deleted tree (the same
-/// threat G5 removes the linked artifacts for). Returns the paths
+/// threat the linked-artifact cleanup addresses). Returns the paths
 /// actually removed (for the audit record).
 async fn remove_swap_backups(parent: &std::path::Path, name: &str) -> Vec<String> {
     let mut removed = Vec::new();
@@ -62,9 +62,9 @@ async fn remove_swap_backups(parent: &std::path::Path, name: &str) -> Vec<String
     removed
 }
 
-/// Shared delete-version logic (HTTP handler, E2 batch delete and the
+/// Shared delete-version logic (HTTP handler, batch delete and the
 /// gRPC DeleteVersion RPC all funnel through here). Unloads the worker if
-/// loaded, removes the version directory, cleans the linked artifacts (G5)
+/// loaded, removes the version directory, cleans the linked artifacts
 /// and emits the control-plane audit. Returns the audit detail string.
 impl AdminUseCase {
     pub async fn delete_version(
@@ -96,11 +96,11 @@ impl AdminUseCase {
         let _version_guard = version_lock.lock().await;
 
         info!(model = %model_name, version = %version, "delete version requested");
-        // G4: capture the active pin BEFORE unload — unload clears it via
+        // Capture the active pin BEFORE unload — unload clears it via
         // registry.remove (auto-fallback may already have moved the pointer).
         let was_active = self.registry.get_active_version(model_name).as_deref() == Some(version);
-        // E3: deleting the active version is an accident-prone, traffic-shaping
-        // mutation — refuse by default, force overrides (G4 then logs the
+        // Deleting the active version is an accident-prone, traffic-shaping
+        // mutation — refuse by default, force overrides (then logs the
         // resulting active state below).
         if was_active && !force {
             Err(AppError::Conflict(format!(
@@ -110,7 +110,7 @@ impl AdminUseCase {
         }
         let was_loaded = self.registry.get(model_name, Some(version)).is_some();
 
-        // Unload first if loaded. H5: a failed graceful unload must not block
+        // Unload first if loaded. A failed graceful unload must not block
         // the delete — escalate to force termination so no live worker
         // survives on a deleted directory.
         if was_loaded {
@@ -129,10 +129,10 @@ impl AdminUseCase {
             }
         }
 
-        // G5: linked artifact cleanup — the scanner-placed root .lma and the
+        // Linked artifact cleanup — the scanner-placed root .lma and the
         // .artifacts/ copy would otherwise resurrect the version on restart.
-        // O1: the version-level swap backup (.{v}.old-*) is the same kind of
-        // resurrection vector — the H7 startup sweep restores target-missing
+        // The version-level swap backup (.{v}.old-*) is the same kind of
+        // resurrection vector — the startup sweep restores target-missing
         // backups. These sweeps run BEFORE the directory removal (same order as
         // delete_model_core): they target paths outside the version dir, so
         // neither a failed removal nor a process death / cancellation between
@@ -148,7 +148,7 @@ impl AdminUseCase {
                 .map_err(AppError::Io)?;
         }
 
-        // G4: deleting the active version is a traffic-shaping event — make the
+        // Deleting the active version is a traffic-shaping event — make the
         // resulting active state explicit in the logs.
         if was_active {
             match self.registry.get_active_version(model_name) {
@@ -169,11 +169,11 @@ impl AdminUseCase {
             format!("deleted; linked artifacts removed: {}", linked.join(", "))
         };
 
-        // H8: rewrite the registry snapshot so a later re-upload of the same
+        // Rewrite the registry snapshot so a later re-upload of the same
         // version cannot inherit the deleted version's stale strategy/pins.
-        // B3: the rewrite is post-commit housekeeping — its failure must not
+        // The rewrite is post-commit housekeeping — its failure must not
         // mask the delete that already happened (a 500 here would misreport
-        // reality, and E2 would list the deleted version under `failed`).
+        // reality, and the batch delete would list it under `failed`).
         if self.config.server.cache_registry {
             if let Err(e) = crate::registry::cache::save(&self.registry, &self.repo_path).await {
                 warn!(
@@ -197,9 +197,9 @@ impl AdminUseCase {
     }
 }
 
-// ===== Repository Drift (E4) =====
+// ===== Repository Drift =====
 
-/// E4: configured version set for a model — the explicit references
+/// Configured version set for a model — the explicit references
 /// (versions_to_load / default_version / weights keys), adjusted for the
 /// dynamic load policies the same way reconcile computes its target
 /// ("all" = every disk version, "latest" = the highest disk version).
@@ -249,7 +249,7 @@ async fn disk_models(repo_path: &std::path::Path) -> Vec<String> {
 }
 
 /// Recursive size of a directory (iterative — async fn recursion needs
-/// boxing). Missing dir = 0. R5: symlinks are NEVER followed and not
+/// boxing). Missing dir = 0. Symlinks are NEVER followed and not
 /// counted — a symlinked cycle would multiply-count the same files and an
 /// escaping link would roam outside the repository.
 pub async fn dir_size_bytes(path: &std::path::Path) -> u64 {
@@ -310,13 +310,13 @@ async fn ensemble_referenced_pairs(repo_path: &std::path::Path) -> BTreeSet<(Str
     refs
 }
 
-/// E4: a configured version that is absent on disk.
+/// A configured version that is absent on disk.
 pub struct DriftMissingEntry {
     pub model: String,
     pub version: String,
 }
 
-/// E4: a disk version nothing references, with decision-support hints.
+/// A disk version nothing references, with decision-support hints.
 pub struct DriftDiskEntry {
     pub model: String,
     pub version: String,
@@ -324,7 +324,7 @@ pub struct DriftDiskEntry {
     pub ensemble_referenced: bool,
 }
 
-/// E4: config↔disk drift report (read-only; shared by the HTTP handler and
+/// Config↔disk drift report (read-only; shared by the HTTP handler and
 /// the gRPC RepositoryDrift RPC). `configured_missing` lists versions the
 /// configuration references but that are absent on disk;
 /// `on_disk_unconfigured` lists disk versions nothing references (retire
@@ -391,9 +391,9 @@ impl AdminUseCase {
     }
 }
 
-// ===== Delete Versions (batch retire, E2) =====
+// ===== Delete Versions (batch retire) =====
 
-/// E2: versions to delete for `keep=N` — all but the N highest. Semver-
+/// Versions to delete for `keep=N` — all but the N highest. Semver-
 /// lenient comparison (same parser as `load_policy: latest`); versions that
 /// do not parse count as lowest and are deleted first.
 pub fn versions_to_delete_keep(versions: &[String], keep: usize) -> Vec<String> {
@@ -450,7 +450,7 @@ async fn disk_versions(repo_path: &std::path::Path, model_name: &str) -> Vec<Str
     out
 }
 
-/// E2 shared batch-retire core (HTTP handler + gRPC DeleteVersions RPC).
+/// Shared batch-retire core (HTTP handler + gRPC DeleteVersions RPC).
 /// Partial-failure semantics: per-version results; any success wins, only
 /// an all-failure batch is an error (returned as `Err`).
 // allow: the audit context (access_control/cx/protocol) is shared with the
@@ -518,11 +518,11 @@ impl AdminUseCase {
     }
 }
 
-// ===== Delete Model (E1) =====
+// ===== Delete Model =====
 
-/// E1/G5: remove every linked artifact of a model — all
+/// Remove every linked artifact of a model — all
 /// `.artifacts/{name}_v*.lma` copies plus root `{name}_v*.lma` files
-/// (filename-convention matching, per the plan). Returns the paths
+/// (filename-convention matching). Returns the paths
 /// actually removed (for the audit record).
 pub async fn remove_model_artifacts(repo_path: &std::path::Path, model_name: &str) -> Vec<String> {
     let mut removed = Vec::new();
@@ -557,7 +557,7 @@ pub async fn remove_model_artifacts(repo_path: &std::path::Path, model_name: &st
 /// built back up — the *last* `_v` in the stem is the separator — so a stem
 /// is ours only when no `_v` follows ours. A plain prefix match would take
 /// `llama_v2`'s artifacts away with `llama`'s delete, and a root `.lma` is
-/// exactly the resurrection vector G5 removes.
+/// exactly the kind of resurrection vector the cleanup removes.
 fn artifact_belongs_to(fname: &str, model_name: &str) -> bool {
     let Some(stem) = fname.strip_suffix(".lma") else {
         return false; // not a packer artifact
@@ -568,7 +568,7 @@ fn artifact_belongs_to(fname: &str, model_name: &str) -> bool {
     !version.is_empty() && !version.contains("_v")
 }
 
-/// E1 shared whole-model delete core (HTTP handler + gRPC DeleteModel
+/// Shared whole-model delete core (HTTP handler + gRPC DeleteModel
 /// RPC). Returns the audit detail string.
 impl AdminUseCase {
     pub async fn delete_model(
@@ -591,7 +591,7 @@ impl AdminUseCase {
         let _model_guard = model_lock.write().await;
 
         info!(model = %model_name, "delete model requested");
-        // E3: whole-model delete is the biggest accident surface — refuse while
+        // Whole-model delete is the biggest accident surface — refuse while
         // an active version exists unless forced.
         if self.registry.get_active_version(model_name).is_some() && !force {
             Err(AppError::Conflict(format!(
@@ -609,7 +609,7 @@ impl AdminUseCase {
             .map(|mv| mv.version.clone())
             .collect();
         for version in &loaded {
-            // H5 (parity with delete_version_impl): a failed graceful unload
+            // Parity with delete_version_impl: a failed graceful unload
             // escalates to force termination — no live worker may survive on a
             // deleted directory.
             if let Err(e) = self
@@ -627,10 +627,10 @@ impl AdminUseCase {
             }
         }
 
-        // G5: linked artifacts — root .lma files would resurrect the model via
-        // auto-unpack on restart; .artifacts/ copies are F10a's.
-        // O1: the root-level swap backup (.{name}.old-*) is the same kind of
-        // resurrection vector — the H7 startup sweep restores target-missing
+        // Linked artifacts — root .lma files would resurrect the model via
+        // auto-unpack on restart; .artifacts/ copies are handled too.
+        // The root-level swap backup (.{name}.old-*) is the same kind of
+        // resurrection vector — the startup sweep restores target-missing
         // backups. These sweeps run BEFORE the directory removal: they target
         // paths outside the model dir, so a failed removal cannot leave
         // resurrection vectors behind.
@@ -654,8 +654,8 @@ impl AdminUseCase {
             )
         };
 
-        // H8: same snapshot rewrite as the version-level delete — no ghost
-        // strategy/pins for the deleted model. B3: best-effort housekeeping —
+        // Same snapshot rewrite as the version-level delete — no ghost
+        // strategy/pins for the deleted model. Best-effort housekeeping —
         // a rewrite failure must not mask the committed delete.
         if self.config.server.cache_registry {
             if let Err(e) = crate::registry::cache::save(&self.registry, &self.repo_path).await {

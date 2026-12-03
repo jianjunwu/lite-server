@@ -247,7 +247,7 @@ impl AccessControl {
                 Some(presented) => ct_eq(presented.as_bytes(), secret),
                 None => false,
             },
-            // D14: unconfigured admin → loopback fail-closed; inference/health → public.
+            // Unconfigured admin → loopback fail-closed; inference/health → public.
             ResolvedControl::Unconfigured => match class {
                 EndpointClass::Admin => is_loopback,
                 EndpointClass::Inference | EndpointClass::Health => true,
@@ -541,7 +541,7 @@ pub fn access_log_target(path: &str) -> Option<(&str, Option<&str>)> {
             Some((model, Some(v)))
         }
         ["versions", ..] => None,
-        // B1 audit fix: bare `reload` is a registered state-changing ADMIN route
+        // Bare `reload` is a registered state-changing ADMIN route
         // (POST /v2/models/:m/reload → reload_model_handler, no enforce_auth).
         // It MUST be in this exclusion list, else it falls to the custom-@route
         // `_` arm → Some → classify_http_path returns Inference → unconfigured
@@ -644,7 +644,7 @@ mod tests {
         );
     }
 
-    /// Audit protocol-compat evidence: /v2/health/live|ready are alias routes
+    /// Protocol-compat evidence: /v2/health/live|ready are alias routes
     /// for livez/readyz (routes.rs:117-118, added for k8s probes/KServe
     /// ecosystem), but they used to classify as Admin — under the default
     /// fail-closed policy a non-loopback probe got 401, and the draining gate's
@@ -900,17 +900,17 @@ mod tests {
             classify_http_path("/v2/models/m/ready"),
             EndpointClass::Admin
         );
-        // M5: instance config read — admin class (fail-closed when unconfigured).
+        // Instance config read — admin class (fail-closed when unconfigured).
         assert_eq!(
             classify_http_path("/v2/server/config"),
             EndpointClass::Admin
         );
     }
 
-    // AUDIT (P0): bare `POST /v2/models/:m/reload` is a registered state-changing
+    // Bare `POST /v2/models/:m/reload` is a registered state-changing
     // ADMIN route (routes.rs:133) → reload_model_handler (admin.rs:353), which has
     // NO enforce_auth/secondary gate. It MUST classify as Admin so that the
-    // default fail-closed policy (admin unconfigured → loopback-only, D14) protects
+    // default fail-closed policy (admin unconfigured → loopback-only) protects
     // it. `reload` is missing from access_log_target's admin-leaf exclusion list
     // (routes.rs:31: only ready|health|routing|activate|compare), so the bare form
     // falls to the custom-@route `_` arm → Some → **Inference** → unconfigured

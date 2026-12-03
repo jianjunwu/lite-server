@@ -3,13 +3,13 @@ use serde_json::{json, Value};
 
 use super::*;
 
-// ===== §4.3/D17: bidi upstream aggregation =====
+// ===== Bidi upstream aggregation =====
 
-/// Bidi upstream aggregation for ensemble DAGs (D17): all-Binary frames →
+/// Bidi upstream aggregation for ensemble DAGs: all-Binary frames →
 /// byte concat (content-type from the first frame); all-Json frames → JSON
 /// array (a single frame = the value itself, historical single-frame
 /// semantics); mixed kinds → 400 (no clean boundary/Content-Type semantics).
-/// The cumulative byte cap is `max_request_body_bytes` (D3) — exceeded →
+/// The cumulative byte cap is `max_request_body_bytes` — exceeded →
 /// PayloadTooLarge (413/ResourceExhausted).
 pub struct BidiAggregator {
     max_bytes: usize,
@@ -43,7 +43,7 @@ impl BidiAggregator {
 
     /// Push one data frame. `is_json` is the frame's declared kind (WS frame
     /// type / content-type header). The first frame fixes the kind; any
-    /// later frame of the other kind → 400. Cap enforcement (D3) happens
+    /// later frame of the other kind → 400. Cap enforcement happens
     /// here so the aggregation can never exceed `max_request_body_bytes`.
     pub fn push(
         &mut self,
@@ -103,7 +103,7 @@ impl BidiAggregator {
         Ok(())
     }
 
-    /// D43: the aggregated root as `(value, bytes)` — the bytes being exactly
+    /// The aggregated root as `(value, bytes)` — the bytes being exactly
     /// what a `passthrough` step forwards. A multi-frame transport has no
     /// as-received body, so "verbatim" is defined against this synthesized
     /// root: the Binary arm hands back the buffer it already concatenated
@@ -125,7 +125,7 @@ impl BidiAggregator {
         Ok((value, bytes))
     }
 
-    /// Trigger time (D33): produce the aggregated root input. Single Json
+    /// Trigger time: produce the aggregated root input. Single Json
     /// frame → the value itself (not wrapped); multiple → `[f0, f1, ...]`;
     /// Binary → concatenated bytes with the first frame's content-type.
     pub fn finish(self) -> Result<EnsembleValue, AppError> {

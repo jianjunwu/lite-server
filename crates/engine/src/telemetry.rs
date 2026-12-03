@@ -286,7 +286,7 @@ mod otel {
     /// Held in a static so [`super::shutdown`] can force_flush + shutdown without
     /// threading the provider through every call site.
     ///
-    /// B3 (leak-gap-audit-0821): RwLock<Option<>>, NOT OnceCell. A
+    /// The provider lives in RwLock<Option<>>, NOT OnceCell. A
     /// serve/stop/serve cycle must install a FRESH provider after the old
     /// one was shut down — the OnceCell swallowed the second `set` (error
     /// discarded with `let _ =`), leaving the just-built provider to die in
@@ -295,7 +295,7 @@ mod otel {
     pub(super) static TRACER_PROVIDER: std::sync::RwLock<Option<SdkTracerProvider>> =
         std::sync::RwLock::new(None);
 
-    /// C4 (OTel metrics SDK): held for force_flush/shutdown at graceful stop.
+    /// The OTel metrics SDK handle is held for force_flush/shutdown at graceful stop.
     pub(super) static METER_PROVIDER: std::sync::RwLock<
         Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
     > = std::sync::RwLock::new(None);
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(sample_decision(&sampler, &class("inference")), Drop);
     }
 
-    /// B3 (leak-gap-audit-0821): a serve/stop/serve cycle must be able to
+    /// A serve/stop/serve cycle must be able to
     /// install a FRESH provider. With the old OnceCell storage, shutdown()
     /// left the dead provider in the slot and the second init's `set` was
     /// silently discarded — the entire second server run exported nothing.

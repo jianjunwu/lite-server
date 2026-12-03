@@ -61,7 +61,7 @@ impl LiteServer {
             balance,
         ));
         let callback_runner = Arc::new({
-            // C1: per-callback timeout from config (0 = off).
+            // Per-callback timeout from config (0 = off).
             let mut r = CallbackRunner::new();
             r.set_dispatch_timeout(crate::deadline::idle_budget(config.callbacks.timeout_secs));
             r
@@ -112,7 +112,7 @@ impl LiteServer {
     }
 
     /// Loopback HTTP base URL handed to workers as --server-http so @route
-    /// handlers can reach this server via ctx.server (phase 2b). Wildcard
+    /// handlers can reach this server via ctx.server. Wildcard
     /// binds collapse to 127.0.0.1; unix-socket HTTP has no TCP loopback and
     /// yields None (ctx.server stays None in that deployment).
     fn loopback_http_base(config: &Config) -> Option<String> {
@@ -743,7 +743,7 @@ impl LiteServer {
         // the error path also releases the handle borrows before the abort()
         // calls below.
         if startup_error.is_none() {
-            // Q2-at-shutdown: streams bypass the queue, so the connection
+            // At shutdown, streams bypass the queue, so the connection
             // drain above would otherwise hold them open until the backstop
             // and then hard-cut them. Give them the same negotiated close a
             // rolling recycle gets (client sees a normal stream end), with
@@ -894,7 +894,7 @@ async fn start_metrics_server(host: String, port: u16) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Q2-at-shutdown stream closer: near the end of the drain window, ask every
+/// Shutdown stream closer: near the end of the drain window, ask every
 /// in-flight stream (across all versions) to wrap up within `grace` — the
 /// same negotiated close a rolling recycle performs, so cooperative clients
 /// end with a normal stream Done instead of a dropped connection at the

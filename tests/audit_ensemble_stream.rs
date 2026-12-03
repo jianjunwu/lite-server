@@ -3100,10 +3100,10 @@ const ENS_CHAIN_FAIL_YAML: &str = r#"ensemble:
 
 /// evidence: a THREE-node pipeline
 /// chain (head -> mid -> tail). `spawn_chain` moves the ORIGINAL inter-hop
-/// senders into the root task (exec.rs:1212-1246); a middle consumer that
-/// ends on the upstream Done (exec.rs:1094) neither forwards the Done nor
+/// senders into the root task (crates/engine/src/ensemble/exec.rs); a middle consumer that
+/// ends on the upstream Done (crates/engine/src/ensemble/exec.rs) neither forwards the Done nor
 /// can close its downstream channel, so the tail parks on `upstream.recv()`
-/// forever and the synthesized [DONE] (exec.rs:1112) is never emitted. The
+/// forever and the synthesized [DONE] (crates/engine/src/ensemble/exec.rs) is never emitted. The
 /// stream only unwinds via idle/deadline reclaim (an Error frame), instead
 /// of the clean completion a 2-node chain gets (ens_chain).
 const ENS_CHAIN3_YAML: &str = r#"ensemble:
@@ -3237,7 +3237,7 @@ async fn test_audit_stream_pipeline_chain_sse() {
 /// evidence: a THREE-node pipeline
 /// chain must complete normally in bounded time — the 2-node `ens_chain`
 /// completes, so a correctly-plumbed chain does too. Current code hangs the
-/// stream on the root-held inter-hop sender (exec.rs:1212-1246) until the
+/// stream on the root-held inter-hop sender (crates/engine/src/ensemble/exec.rs) until the
 /// idle/deadline reclaim fires an Error frame instead of [DONE].
 #[serial]
 #[tokio::test]

@@ -180,7 +180,7 @@ fn test_apply_model_defaults_respawn_max_retries() {
 
 // --- per-model policies ---
 
-// ===== P-CORS: CorsPolicy extended fields + server.cors =====
+// ===== CorsPolicy extended fields + server.cors =====
 
 #[test]
 fn cors_policy_defaults_credentials_off_max_age_7200() {
@@ -529,7 +529,7 @@ fn test_recycle_max_percent_model_defaults_override() {
     assert_eq!(model.recycle_max_percent, 30);
 }
 
-// --- count_streams_toward_max_requests / recycle_stream_drain_timeout_secs (G3) ---
+// --- count_streams_toward_max_requests / recycle_stream_drain_timeout_secs ---
 
 #[test]
 fn should_default_to_counting_streams_and_a_60s_stream_drain() {
@@ -656,7 +656,7 @@ fn test_rate_limit_config_yaml_roundtrip() {
 
 #[test]
 fn test_negative_float_tunable_is_rejected_at_config_boundary() {
-    // B1: a negative or non-finite float tunable must be rejected at the
+    // A negative or non-finite float tunable must be rejected at the
     // config boundary (load_config / apply_overrides / load_model) so it
     // never reaches Duration::from_secs_f* and panics the server.
     //
@@ -677,8 +677,8 @@ fn test_negative_float_tunable_is_rejected_at_config_boundary() {
     };
     assert!(cfg.validate().is_err());
 
-    // B1 regression: hook_http_timeout is NOT validated — negative/NaN
-    // values panic at Duration::from_secs_f32 in worker/mod.rs:98 when an
+    // Regression: hook_http_timeout is NOT validated — negative/NaN
+    // values panic at Duration::from_secs_f32 in worker/mod.rs when an
     // HTTP lifecycle hook fires. All 8 other duration fields are checked.
     let cfg: ModelConfig =
         serde_yaml::from_str("hooks:\n  hook_http_timeout: -1.0\n").expect("parses");
@@ -703,7 +703,7 @@ fn test_negative_float_tunable_is_rejected_at_config_boundary() {
 
 #[test]
 fn model_config_rejects_devices_zero_to_avoid_spawn_loop_panic() {
-    // Audit (0.8.0-rc0): `devices: 0` passes ModelConfig::validate() today,
+    // `devices: 0` passes ModelConfig::validate() today,
     // but worker/lifecycle.rs:247 computes `worker_id % devices` inside the
     // spawn loop. With devices=0 the loop runs worker_id=0 and
     // executes `0 % 0` → divide-by-zero panic. validate() is the gate that
@@ -839,7 +839,7 @@ fn validate_rejects_invalid_device_forms() {
     }
 }
 
-// ===== P5-1: TLS/mTLS config validation =====
+// ===== TLS/mTLS config validation =====
 
 fn tls_err(cfg: &Config) -> String {
     cfg.validate().unwrap_err().to_string()
@@ -903,7 +903,7 @@ fn tls_and_uds_are_mutually_exclusive() {
     cfg.grpc.mtls_ca_path = Some("/ca.pem".into());
     assert!(tls_err(&cfg).contains("UDS"));
 
-    // With a UDS server.host, gRPC falls back to TCP 127.0.0.1 (P4-1), so gRPC
+    // With a UDS server.host, gRPC falls back to TCP 127.0.0.1, so gRPC
     // TLS is legal.
     let mut cfg = Config::default();
     cfg.server.host = "unix:/tmp/x.sock".into();
@@ -1090,7 +1090,7 @@ fn load_config_parse_error_carries_path_and_source() {
     }
 }
 
-// --- H11a: the single config resolver ---
+// --- The single config resolver ---
 
 #[test]
 fn resolved_config_applies_cli_over_precedence_from_a_file() {

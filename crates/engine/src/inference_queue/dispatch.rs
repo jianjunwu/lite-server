@@ -34,12 +34,12 @@ pub(super) struct BatchDispatch {
     /// correctness bound — the stop message is FIFO-ordered behind in-flight
     /// batches on the reused PAIR socket.
     pub(super) recycle_drain_timeout: Duration,
-    /// Bound for the STREAM drain-wait (G1): how long the recycle waits for
+    /// Bound for the STREAM drain-wait: how long the recycle waits for
     /// in-flight streams on the slot before force-evicting them (client-
     /// visible terminal error frame via `fail_all`) and stopping the worker.
     /// Long streams get a grace window without slowing the batch drain.
     pub(super) recycle_stream_drain_timeout: Duration,
-    /// Q2: negotiated-close window after the stream drain times out — the
+    /// Negotiated-close window after the stream drain times out — the
     /// slot's streams get a grace cancel asking the model to wrap up and
     /// close itself (client sees a normal Done); survivors are evicted.
     /// ZERO = evict immediately.
@@ -85,7 +85,7 @@ pub(super) async fn do_send_batch(
         // keep the guard total: no worker served anything, attribute to 0.
         return Ok(0);
     }
-    // Audit 2026-08-14 (F-18 adjacent): a 0-worker model can still deliver a
+    // A 0-worker model can still deliver a
     // batch here (queue registered with no workers, or the pool drained
     // between collect and dispatch) — an empty inflight must fail the batch,
     // never index-panic the collector. The structured 503 single rides the
@@ -133,10 +133,10 @@ pub(super) async fn do_send_batch(
     }
 
     let batch_size = batch.len();
-    // G6: a batch made entirely of synthetic warmup items must not touch the
+    // A batch made entirely of synthetic warmup items must not touch the
     // queue-level inference metrics — cold-start dummy inferences are exactly
     // the slow outliers these series exist to expose on real traffic. The
-    // collector never mixes warmup with live traffic (F5), so batches are
+    // collector never mixes warmup with live traffic, so batches are
     // homogeneous and this check is exact.
     let all_warmup = batch.iter().all(|i| i.is_warmup);
     // The direct-mode pin (x-lite-worker-id) outranks every other choice. The
@@ -159,14 +159,14 @@ pub(super) async fn do_send_batch(
                 worker_idx = w,
                 "direct pin became invalid after submit (ejected/excluded) — falling back to normal worker selection"
             );
-            // P8-1: bias worker selection toward the affinity worker when the batch
+            // Bias worker selection toward the affinity worker when the batch
             // carries sequence_ids, falling back to least-loaded (no sequence_id ⇒
             // `batch_affinity` returns None ⇒ `pick_worker` behaves exactly as before).
             let affinity = batch_affinity(batch.as_slice(), sequence_registry, model_name, version);
             pick_worker(inflight, outlier, exclude, affinity, balance)
         }
         None => {
-            // P8-1: bias worker selection toward the affinity worker when the batch
+            // Bias worker selection toward the affinity worker when the batch
             // carries sequence_ids, falling back to least-loaded (no sequence_id ⇒
             // `batch_affinity` returns None ⇒ `pick_worker` behaves exactly as before).
             let affinity = batch_affinity(batch.as_slice(), sequence_registry, model_name, version);
@@ -188,11 +188,11 @@ pub(super) async fn do_send_batch(
     let zmq_client = &zmq_clients[worker_idx];
     if !all_warmup {
         prometheus::observe_batch_size(model_name, version, batch_size);
-        // P6 GetModelStats: count logical inferences per worker (batch size here;
+        // GetModelStats: count logical inferences per worker (batch size here;
         // per-attempt like observe_inference_duration above, so retries count too).
         prometheus::record_worker_inference(model_name, version, worker_idx, batch_size);
     }
-    // P8-1: record sequence_id → chosen worker for every sequenced item so the
+    // Record sequence_id → chosen worker for every sequenced item so the
     // next same-sequence request biases here (last-writer-wins; a retry to a
     // different worker updates the mapping to the actual handler).
     for item in batch.iter() {
@@ -416,13 +416,13 @@ pub(super) async fn send_batch_with_retry(
         return;
     }
 
-    // G6/F2/F3 (warmup-gaps audit): an all-warmup batch is synthetic load —
+    // An all-warmup batch is synthetic load —
     // it must not touch real-traffic series (queue wait, retries) nor
     // consume the per-slot max_requests recycle budget (worker-scope warmup
     // multiplies the unit count by the worker count; counting it could cross
     // the threshold during load and recycle a slot immediately after every
     // load — a recycle loop, since the respawn re-warms against a fresh
-    // budget). The collector never mixes warmup with live items (F5), so a
+    // budget). The collector never mixes warmup with live items, so a
     // batch is homogeneous and this check is exact.
     let all_warmup = batch.iter().all(|i| i.is_warmup);
 
@@ -585,14 +585,14 @@ pub(super) async fn batch_collector(
                 else {
                     continue;
                 };
-                // F5 (warmup-gaps audit): never batch warmup items with live
+                // Never batch warmup items with live
                 // traffic. A mixed batch can carry conflicting
                 // x-lite-worker-id pins — the conflict fallback then drops
                 // BOTH pins (the re-warm lands on a random worker while
                 // reporting success), and unpinned live items get dragged
                 // onto the warmup pin. Flush the open batch on a
                 // warmup/live boundary instead; warmup items still batch
-                // among themselves (G5 groups are pin-unanimous), and
+                // among themselves (groups are pin-unanimous), and
                 // live+live behavior is unchanged.
                 if !batch.is_empty() && batch[0].is_warmup != item.is_warmup {
                     let current_batch = std::mem::take(&mut batch);

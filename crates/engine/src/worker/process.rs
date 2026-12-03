@@ -68,7 +68,7 @@ use std::sync::Arc;
 /// own)? Resolved either by the monitor's send or by its end of the channel
 /// dropping. The graceful recycle path uses this to avoid queueing a stop
 /// for a dead peer — ZMQ PAIR replays it to the replacement on reconnect
-/// (H2). On a resolved channel the receiver is TAKEN OUT: a completed
+/// On a resolved channel the receiver is TAKEN OUT: a completed
 /// oneshot panics when polled again, so `stop_worker_gracefully` must find
 /// `done_rx` already gone.
 fn worker_already_reaped(proc: &mut WorkerProcess) -> bool {
@@ -290,7 +290,7 @@ pub(crate) enum WorkerExitKind {
 }
 
 /// Grace window after a respawn during which a Clean exit is treated as a
-/// crash (H2 stale-stop replay): the replacement consumed a stop message
+/// crash (stale-stop replay): the replacement consumed a stop message
 /// queued for its predecessor on the reused PAIR socket and exited 0.
 /// Legitimate Clean exits never happen spontaneously — a worker exits 0 only
 /// on a stop request, and by then its monitor is torn down (unload) or the
@@ -332,7 +332,7 @@ pub(crate) fn crash_exit_handler(
 /// bounding kill→respawn loops; health-check kill escalation, when enabled,
 /// is the self-heal path). Used for respawned replacements, where a Clean
 /// exit moments after startup means the worker consumed a stale stop
-/// replayed on the reused PAIR socket (H2).
+/// replayed on the reused PAIR socket.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn crash_exit_handler_with_grace(
     fail_client: Option<Arc<crate::transport::zmq::WorkerZmqClient>>,
@@ -365,7 +365,7 @@ pub(crate) fn crash_exit_handler_with_grace(
             // requests — no spurious fail on stops.
             WorkerExitKind::Clean => return,
         };
-        // B5 (leak-gap-audit-0821): a LATE exit event from a previous
+        // A LATE exit event from a previous
         // occupant of this slot must not poison the current one. After a
         // reap-timeout respawn the replacement owns the slot (shared ZMQ
         // client, shared OutlierState, registry entry with the new pid);
@@ -402,7 +402,7 @@ pub(crate) fn crash_exit_handler_with_grace(
     }
 }
 
-/// B14 (leak-gap-audit-0821): read ONE line from a perpetual stderr pipe,
+/// Read ONE line from a perpetual stderr pipe,
 /// capping the buffered bytes at `cap`. The startup-time drain has the
 /// `worker_stderr_tail_bytes` cap, but the long-lived loggers used a bare
 /// `read_until(b'\n')` — a worker printing a huge object without a newline
@@ -442,12 +442,12 @@ where
     Ok(n)
 }
 
-/// B8 (leak-gap-audit-0821): does the registry's CURRENT entry for this
+/// Does the registry's CURRENT entry for this
 /// slot still name the process `pid`? A detached respawn re-warm completes
 /// after a possible reload swapped every map under the same key — acting on
 /// a map lookup at completion time would force-eject / mark Degraded the
 /// NEW generation for the OLD one's failure. Same pid-guard shape as the
-/// B5 late-on_exit guard.
+/// late-on_exit guard.
 pub(super) fn slot_occupied_by(
     registry: &crate::registry::ModelRegistry,
     model_name: &str,
@@ -513,7 +513,7 @@ pub(super) fn spawn_worker_monitor(
                             WorkerExitKind::Clean
                         } else {
                             let exit_code = status.code().unwrap_or(-1);
-                            // B1: during draining/shutdown, a worker exit (including via
+                            // During draining/shutdown, a worker exit (including via
                             // signal) is expected — the server is shutting workers down.
                             // Log at WARN instead of ERROR and skip the error hook to
                             // avoid spurious alerts. Outside of draining this is a real
@@ -616,7 +616,7 @@ impl WorkerManager {
             let wm = Arc::downgrade(self);
             let shutdown = self.shutdown_token.clone();
             tokio::spawn(async move {
-                // M5: exit on shutdown — a rolling-recycle signal can arrive
+                // Exit on shutdown — a rolling-recycle signal can arrive
                 // up to recycle_drain_timeout after its trigger, i.e. while
                 // the unload sweep is running; spawning a worker then would
                 // leak it past the sweep. The is_cancelled re-check covers a
@@ -935,7 +935,7 @@ impl WorkerManager {
                 // drained — a healthy worker consumes the stop before exiting
                 // and is reaped before the replacement spawns.
                 //
-                // H2 path-a guard: if the old worker already exited on its
+                // Path-a guard: if the old worker already exited on its
                 // own (crash during the drain), a stop sent now would sit
                 // unconsumed in the dead peer's PAIR buffer and be replayed
                 // to the replacement on reconnect — skip it and just reap.
@@ -1037,7 +1037,7 @@ impl WorkerManager {
         let device = format!("{}:{}", accelerator, device_index);
 
         // The factory is the single source of truth for argv/CWD/env, so a
-        // respawn cannot drift from the load-time spawn (B7: a replacement
+        // respawn cannot drift from the load-time spawn (a replacement
         // silently ran with the server's CWD before they were unified).
         ensure_supported_backend(model_config.backend, model_name, version)
             .map_err(|error| AppError::Config(error.to_string()))?;
@@ -1191,12 +1191,12 @@ impl WorkerManager {
         self.registry
             .set_capabilities(model_name, version, startup.capabilities);
 
-        // B7 (leak-gap-audit-0821): an unload landing mid-respawn already
+        // An unload landing mid-respawn already
         // tore this version down (registry entry gone, metrics purged,
         // routes removed) — registering metrics/policies/routes now would
         // re-create just-purged state for a dead version (phantom family
         // refs pin the family forever; orphaned route entries linger until
-        // a same-key reload). The load path has the M1 aliveness guard;
+        // a same-key reload). The load path has the aliveness guard;
         // respawn needs the same. Bail — the child self-heals: shutdown_tx
         // drops with this scope and the monitor SIGKILLs it.
         if self.registry.get(model_name, Some(version)).is_none()
@@ -1266,7 +1266,7 @@ impl WorkerManager {
         let model_name_clone = model_name.to_string();
         let version_clone = version.to_string();
         let worker_id_clone = worker_id;
-        // B14: per-line buffer cap (host memory bound for newline-less prints).
+        // Per-line buffer cap (host memory bound for newline-less prints).
         let stderr_line_cap = self.server_tunables.worker_stderr_tail_bytes;
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
@@ -1336,7 +1336,7 @@ impl WorkerManager {
                 version.to_string(),
                 worker_id,
                 worker_pid,
-                // H2: a Clean exit moments after a respawn means the
+                // A Clean exit moments after a respawn means the
                 // replacement consumed a stale stop replayed on the reused
                 // PAIR socket — treat it as a crash, never ignore it.
                 Some(RESPAWN_CLEAN_GRACE),
@@ -1377,7 +1377,7 @@ impl WorkerManager {
             }
         }
 
-        // G2 (F4): the replacement is a fresh, cold process — with warmup
+        // The replacement is a fresh, cold process — with warmup
         // enabled, re-warm it (pinned to its own slot). The re-warm runs as a
         // BACKGROUND task: the respawn listener is a global serial loop and
         // the re-warm has no default total budget, so running it inline would
@@ -1433,17 +1433,17 @@ impl WorkerManager {
             let wm = Arc::clone(self);
             let model = model_name.to_string();
             let ver = version.to_string();
-            // B8: pin the task to THIS generation — the outlier Arc captured
+            // Pin the task to THIS generation — the outlier Arc captured
             // now (a reload replaces the map entry with a fresh Arc, so
             // ejecting the captured one can never poison the new
             // generation) and a pid check before any registry mutation.
             let outlier_for_slot = outlier.clone();
             tokio::spawn(async move {
-                // L3: run_warmup_budgeted adds a fallback total budget
+                // run_warmup_budgeted adds a fallback total budget
                 // (max(startup_timeout, 300s)) when the policy has none — a
                 // hung replacement must not park this detached task forever.
                 //
-                // B8: if a reload swapped the generation while this task was
+                // If a reload swapped the generation while this task was
                 // queued, its warmup would run against the NEW workers with
                 // the OLD generation's sample payloads — exit instead.
                 if !slot_occupied_by(&wm.registry, &model, &ver, worker_id, worker_pid) {
@@ -1472,7 +1472,7 @@ impl WorkerManager {
                     crate::metrics::prometheus::WORKER_RESPAWN_FAILURES_TOTAL
                         .with_label_values(&[&model, &ver, "warmup"])
                         .inc();
-                    // B8: only touch the version when the slot still belongs to
+                    // Only touch the version when the slot still belongs to
                     // this generation — a reload must not inherit the old
                     // generation's failure.
                     if slot_occupied_by(&wm.registry, &model, &ver, worker_id, worker_pid) {
@@ -1547,7 +1547,7 @@ mod tests {
         .to_command()
     }
 
-    // ===== H2 guard tests (stale-stop replay) =====
+    // ===== Guard tests (stale-stop replay) =====
 
     fn proc_with_done_rx(done_rx: Option<oneshot::Receiver<()>>) -> WorkerProcess {
         WorkerProcess {
@@ -1700,7 +1700,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_drop_respawn_signals_after_shutdown() {
-        // M5: a rolling-recycle signal can arrive up to recycle_drain_timeout
+        // A rolling-recycle signal can arrive up to recycle_drain_timeout
         // after its trigger — i.e. mid-shutdown. The listener must exit on
         // the shutdown token instead of spawning a worker that races the
         // unload sweep. Observed via the failure metric: a processed signal
@@ -1811,7 +1811,7 @@ mod tests {
         );
     }
 
-    /// Audit 2026-08-10 #8: a crash must fail the worker's in-flight requests
+    /// A crash must fail the worker's in-flight requests
     /// immediately (monitor → on_exit(Crash) → fail_all) — ZMQ PAIR has no
     /// peer-disconnect event, so without this they hang until their
     /// caller-side timeouts (up to the 300s backstop).
@@ -2047,7 +2047,7 @@ mod tests {
         assert_eq!(*observed.lock().unwrap(), Some(WorkerExitKind::Killed));
     }
 
-    /// B1: when draining is set, a worker exit (even non-zero) must NOT trigger
+    /// When draining is set, a worker exit (even non-zero) must NOT trigger
     /// the error hook. During normal operation (draining=false), the error hook
     /// fires on unexpected exit.
     #[tokio::test]
@@ -2114,8 +2114,8 @@ mod tests {
         );
     }
 
-    /// B1 inverse (audit 2026-08-04): with draining=false a non-zero worker exit
-    /// is a genuine crash — the error hook MUST fire. The committed B1 test only
+    /// Inverse: with draining=false a non-zero worker exit
+    /// is a genuine crash — the error hook MUST fire. The draining=true test only
     /// covers the draining=true direction, so an unconditional suppression would
     /// pass the suite; this pins the normal-operation contract.
     #[tokio::test]
@@ -2241,7 +2241,7 @@ mod tests {
         assert_eq!(after, before + 1.0, "a failed respawn must be counted");
     }
 
-    /// Stale-signal panic (audit 2026-08-20): a respawn signal carries a
+    /// Stale-signal panic: a respawn signal carries a
     /// worker_id valid only for the generation that produced it. After a
     /// reload shrinks the worker count (config.yaml edited devices 2→1), the
     /// queued stale signal reaches respawn_worker_inner, whose
@@ -2277,7 +2277,7 @@ mod tests {
         );
     }
 
-    /// TOCTOU (readiness-split audit): the spawn-failure status was computed
+    /// TOCTOU: the spawn-failure status was computed
     /// BEFORE the spawn attempt and re-asserted verbatim on every failure
     /// path. The stop+spawn window spans the whole startup timeout, and
     /// sibling facts can change inside it: if the last usable sibling dies
@@ -2632,7 +2632,7 @@ mod tests {
         );
     }
 
-    /// B14: an overlong single line is truncated at the cap (host memory
+    /// An overlong single line is truncated at the cap (host memory
     /// stays bounded) and the stream resumes at the NEXT line.
     #[tokio::test]
     async fn read_stderr_line_bounded_caps_overlong_lines() {
@@ -2668,7 +2668,7 @@ mod tests {
         assert_eq!(buf, b"next\n");
     }
 
-    /// B14: a line exactly at the cap (newline inside the window) is not
+    /// A line exactly at the cap (newline inside the window) is not
     /// touched.
     #[tokio::test]
     async fn read_stderr_line_bounded_keeps_exact_fit() {
@@ -2682,7 +2682,7 @@ mod tests {
         assert_eq!(buf, b"12345678\n");
     }
 
-    /// B8 (leak-gap-audit-0821): the re-warm generation check — true only
+    /// The re-warm generation check — true only
     /// when the registry's CURRENT slot entry names the same pid.
     #[test]
     fn slot_occupied_by_matches_only_the_same_generation_pid() {
@@ -2730,7 +2730,7 @@ mod tests {
         );
     }
 
-    /// B5 (leak-gap-audit-0821): after a reap-timeout respawn the OLD worker
+    /// After a reap-timeout respawn the OLD worker
     /// eventually dies and its load-time monitor fires a LATE exit event.
     /// The replacement already occupies the slot — same shared ZMQ client,
     /// same shared OutlierState, registry entry carrying the NEW pid. The
@@ -2815,7 +2815,7 @@ mod tests {
         );
     }
 
-    /// B7 (leak-gap-audit-0821): an unload landing while a respawn's
+    /// An unload landing while a respawn's
     /// replacement is still in setup() must not let the respawn re-create
     /// torn-down state (custom-metric refs/families, route entries) for the
     /// dead version. Deterministic: the unload runs while the replacement
@@ -3097,7 +3097,7 @@ class TestAPI(LitAPI):
         );
     }
 
-    /// G2 harness: a temp repo with an echo model whose `predict` appends one
+    /// Harness: a temp repo with an echo model whose `predict` appends one
     /// marker line per call, so tests can count how many warmup inferences a
     /// worker process actually ran. Returns (manager, registry, repo, marker).
     #[cfg(unix)]
@@ -3172,7 +3172,7 @@ class TestAPI(LitAPI):
         (wm, registry, repo, marker)
     }
 
-    /// G2: a respawned replacement is a cold process — with warmup enabled it
+    /// A respawned replacement is a cold process — with warmup enabled it
     /// must be re-warmed (pinned to its own slot) BEFORE the version returns
     /// to Ready, so post-recovery traffic never pays the cold-start cost.
     #[cfg(unix)]
@@ -3207,7 +3207,7 @@ class TestAPI(LitAPI):
             .await
             .expect("respawn must succeed");
 
-        // F4: the re-warm runs as a background task (the respawn listener is
+        // The re-warm runs as a background task (the respawn listener is
         // a global serial loop) — poll for its effects instead of expecting
         // them synchronously.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -3243,7 +3243,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// F4 (warmup-gaps audit): the respawn listener is a GLOBAL serial loop —
+    /// The respawn listener is a GLOBAL serial loop —
     /// a re-warm running inline would stall crash recovery for every other
     /// model (the re-warm has no default total budget). The respawn must
     /// return with the re-warm still running in the background; the cold
@@ -3342,7 +3342,7 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// G2: when the re-warm fails (sample file unreadable), the cold
+    /// When the re-warm fails (sample file unreadable), the cold
     /// replacement must LEAVE rotation — force-ejected, so the coordinator
     /// keeps the version Degraded and the circuit's half-open probe can still
     /// re-warm it lazily on later real traffic. The failure is counted and
@@ -3368,7 +3368,7 @@ class TestAPI(LitAPI):
             .await
             .expect("the respawn itself succeeded — only the re-warm failed");
 
-        // F4: the re-warm (and thus the force-eject) runs in a background
+        // The re-warm (and thus the force-eject) runs in a background
         // task — poll for the ejection.
         let outlier = wm
             .get_outlier_state("g2_rewarm_fail", "1")
@@ -3770,7 +3770,7 @@ class TestAPI(LitAPI):
         unsafe { libc::kill(child_pid, libc::SIGKILL) };
     }
 
-    // ===== P0: worker startup stderr drain (diagnostics on early exit) =====
+    // ===== Worker startup stderr drain (diagnostics on early exit) =====
     // When a worker exits before sending "ready" (n==0 on the stdout handshake),
     // its stderr — holding the real Python traceback — used to be dropped.
     // These cover the pure `tail_lines` and async `drain_worker_stderr` helpers

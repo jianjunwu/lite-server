@@ -29,7 +29,7 @@ use opentelemetry::Context;
 use std::net::SocketAddr;
 use uuid::Uuid;
 
-/// mTLS client principal as an HTTP request extension (P5-1): inserted by the
+/// mTLS client principal as an HTTP request extension: inserted by the
 /// TLS acceptor's service wrapper, consumed by
 /// [`RequestContext::from_http_parts`]. `None` on one-way TLS.
 #[derive(Clone, Debug)]
@@ -37,7 +37,7 @@ pub struct TlsClientPrincipal(pub Option<String>);
 
 /// Newtype for the request ID stash in request extensions, written once by
 /// `observability_middleware` (outermost) and read by `context_middleware`
-/// when it builds the `RequestContext` (P-MW, D21 single-source). Defined in
+/// when it builds the `RequestContext` (single-source). Defined in
 /// the context layer so engine consumers do not import the HTTP adapter; the
 /// HTTP module re-exports it for existing paths.
 #[derive(Clone, Debug)]
@@ -174,7 +174,7 @@ impl RequestContext {
             .get::<OtelParentContext>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
-        // P5-1: the TLS acceptor stamps the verified mTLS client principal
+        // The TLS acceptor stamps the verified mTLS client principal
         // (absent on plaintext and one-way TLS).
         let principal = parts
             .extensions
@@ -227,7 +227,7 @@ fn header_str<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
 
-    // ===== P8-1 (B3) RequestHints parsing =====
+    // ===== RequestHints parsing =====
 
     #[test]
     fn request_hints_parse_from_http_headers() {

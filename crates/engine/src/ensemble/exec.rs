@@ -16,23 +16,23 @@ use super::*;
 
 // ===== Execution =====
 
-/// Execution-face parameters (D37, fixed once at batch 0 — later batches add
-/// fields without touching the signature, e.g. `dag_selector` in batch 5;
-/// D36's snapshot/depth ride the internal `execute_ensemble_inner`, not the
+/// Execution-face parameters (fixed once at the start — later changes add
+/// fields without touching the signature, e.g. `dag_selector`;
+/// the snapshot/depth ride the internal `execute_ensemble_inner`, not the
 /// public opts).
-/// D15 (E4, batch 3): request-scoped version snapshot — `model → resolved
-/// version`, lazily memoized. Every step of one request (across nesting,
-/// D36) that references the same model with an unresolved version shares
+/// Request-scoped version snapshot — `model → resolved
+/// version`, lazily memoized. Every step of one request (across nesting)
+/// that references the same model with an unresolved version shares
 /// the FIRST resolution, so an active-version drift mid-request can never
 /// produce a DAG where step A hit v1 and step B hit v2. Explicit step
 /// versions bypass the snapshot entirely.
 ///
-/// E1 (batch 3): the NESTING CHAIN itself is NOT shared — each recursion
+/// The NESTING CHAIN itself is NOT shared — each recursion
 /// level extends its own immutable chain (`extend_ancestor_chain`) and
 /// passes it down, so a concurrent sibling's in-flight child run can never
-/// be misread as an ancestor of this branch (B1: the flat shared Vec
+/// be misread as an ancestor of this branch (the flat shared Vec
 /// conflated sibling fan-out with recursion). Only the version table above
-/// is request-shared (D36).
+/// is request-shared.
 pub struct VersionSnapshot {
     pub(crate) resolved: std::sync::Mutex<HashMap<String, String>>,
 }
@@ -46,9 +46,9 @@ impl Default for VersionSnapshot {
 }
 
 impl VersionSnapshot {
-    /// E4/D15: resolve a step's version — explicit versions as-is; the first
+    /// Resolve a step's version — explicit versions as-is; the first
     /// unresolved resolution per model wins. Resolution source = registry
-    /// active ONLY (D27: no canary pin / weighted routing at the step level;
+    /// active ONLY (no canary pin / weighted routing at the step level;
     /// those precedences belong to the outer request's own version).
     pub fn resolve(
         &self,
@@ -73,20 +73,20 @@ impl VersionSnapshot {
     }
 }
 
-/// E1: is (model, version) on THIS branch's nesting chain? Guards direct
-/// self-loops — and, beyond the plan's m6 depth-only tradeoff, cross-model
+/// Is (model, version) on THIS branch's nesting chain? Guards direct
+/// self-loops — and, beyond the depth-only tradeoff, cross-model
 /// mutual recursion (A→B→A) for free. The chain is immutable per branch:
 /// a concurrent sibling's entries live on a DIFFERENT chain, so legal
 /// same-layer fan-out to one child ensemble is never misread as recursion
-/// (B1).
+/// (per-branch chains prevent this).
 pub(crate) fn contains_ancestor(chain: &[(String, String)], model: &str, version: &str) -> bool {
     chain.iter().any(|(m, v)| m == model && v == version)
 }
 
-/// E1: extend this branch's nesting chain with the current ensemble for the
+/// Extend this branch's nesting chain with the current ensemble for the
 /// nested run. The parent chain is left untouched — sibling branches built
-/// from the same parent stay independent (B1: per-branch chains replace the
-/// flat request-global Vec; the version table alone remains shared, D36).
+/// from the same parent stay independent (per-branch chains replace the
+/// flat request-global Vec; the version table alone remains shared).
 pub(crate) fn extend_ancestor_chain(
     chain: &[(String, String)],
     model: &str,
@@ -97,8 +97,8 @@ pub(crate) fn extend_ancestor_chain(
     child
 }
 
-/// E1: runtime nesting depth limit (default 8, counted along the call tree
-/// — cross-model nesting is invisible at parse time, G5). Depth 0 = the
+/// Runtime nesting depth limit (default 8, counted along the call tree
+/// — cross-model nesting is invisible at parse time). Depth 0 = the
 /// top-level request.
 const MAX_ENSEMBLE_NESTING_DEPTH: u32 = 8;
 
@@ -111,10 +111,10 @@ pub(crate) fn ensure_nesting_depth(depth: u32) -> Result<(), AppError> {
     Ok(())
 }
 
-/// E5 (batch 3): a step's effective deadline — `min(parent deadline,
+/// A step's effective deadline — `min(parent deadline,
 /// now + timeout_secs)`. None = no step timeout (parent passes through; a
 /// parent of None stays None = unbounded). Both the unary submit/wait and
-/// the streaming open (D35: recv_chunk overall takes min(client overall,
+/// the streaming open (recv_chunk overall takes min(client overall,
 /// this cap)) use the result. The same formula applies per streaming step on
 /// a pipeline chain (each hop computes its own from its open time).
 pub(crate) fn step_effective_deadline(
@@ -140,7 +140,7 @@ pub(crate) fn step_effective_deadline(
     }
 }
 
-/// E1: type-erased entry into the nested execution. `execute_step` awaits
+/// Type-erased entry into the nested execution. `execute_step` awaits
 /// this instead of `execute_ensemble_inner` directly — the `dyn Future`
 /// erasure breaks the opaque-type cycle the direct call creates
 /// (execute_step → execute_ensemble_inner → open_tail_stream → spawn
@@ -155,7 +155,7 @@ pub(crate) fn execute_nested_ensemble_boxed(
     opts: EnsembleExecOpts,
     snapshot: Arc<VersionSnapshot>,
     depth: u32,
-    ancestors: Vec<(String, String)>, // E1: this branch's chain (owned — moves into the boxed future)
+    ancestors: Vec<(String, String)>, // this branch's chain (owned — moves into the boxed future)
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<EnsembleOutcome, AppError>> + Send>>
 {
     Box::pin(async move {
@@ -178,33 +178,33 @@ pub(crate) fn execute_nested_ensemble_boxed(
 pub struct EnsembleExecOpts {
     pub client_ip: String,
     pub deadline_unix_ns: Option<i64>,
-    /// B1 (2026-08-28 audit, cluster A): true iff `deadline_unix_ns` came from
+    /// True iff `deadline_unix_ns` came from
     /// the client (`x-lite-timeout` / `grpc-timeout`). The pre-layer DAG
     /// budget keeps using `deadline_unix_ns` unconditionally (unary fallback
-    /// semantics, decided 2026-08-28); a STREAMING step's E5 base is gated on
+    /// semantics); a STREAMING step's base is gated on
     /// this flag so the server.timeout fallback never truncates a stream.
     pub deadline_client_specified: bool,
-    /// StreamOpen.decoupled passthrough (batch 0).
+    /// StreamOpen.decoupled passthrough.
     pub decoupled: bool,
-    /// E8-1 (batch 5, D38): the request's DAG-set name — extracted by each
+    /// The request's DAG-set name — extracted by each
     /// endpoint from its transport metadata channel (`x-lite-dag`) and
-    /// D22-validated; the orchestration layer sees a pure string, never
+    /// validated; the orchestration layer sees a pure string, never
     /// transport headers.
     pub dag_selector: Option<String>,
-    /// D42 (R23): the parent request's headers, names lowercased. This is the
-    /// ONLY breach of D38's "no transport headers in the orchestration layer"
+    /// The parent request's headers, names lowercased. This is the
+    /// ONLY breach of the "no transport headers in the orchestration layer"
     /// boundary, and it is deliberately narrow: the pool is read exclusively
     /// through a step's load-validated `forward_headers` allowlist, so the
     /// reachable surface is exactly what the config names. Empty = nothing
     /// can be forwarded.
     pub request_headers: Arc<HashMap<String, String>>,
-    /// D43 (R24): the request root's raw bytes exactly as received — HTTP:
+    /// The request root's raw bytes exactly as received — HTTP:
     /// after decompression, before parsing; gRPC: the element's `data`. A
     /// `passthrough` step's outbound payload IS this value, so the bytes stay
     /// byte-identical (no parse → re-serialize). `None` only on paths that
     /// carry no body at all.
     pub request_body: Option<bytes::Bytes>,
-    /// D43: the media type the endpoint classified for `request_body`.
+    /// The media type the endpoint classified for `request_body`.
     /// A `passthrough` step re-states it so the sub-model parses the verbatim
     /// bytes the same way — without it a BINARY relay would reach the worker
     /// as an untyped payload. `None` = the JSON default (and, as before, no
@@ -213,7 +213,7 @@ pub struct EnsembleExecOpts {
     pub request_content_type: Option<String>,
 }
 
-/// D42 (R23): build the forwarding pool from an HTTP request's headers.
+/// Build the forwarding pool from an HTTP request's headers.
 /// Names arrive already-lowercased (`http::HeaderName`), so a step's
 /// lowercased allowlist matches by plain equality.
 pub fn header_pool_from_http(headers: &http::HeaderMap) -> Arc<HashMap<String, String>> {
@@ -226,12 +226,12 @@ pub fn header_pool_from_http(headers: &http::HeaderMap) -> Arc<HashMap<String, S
     Arc::new(pool)
 }
 
-/// D42 (R23): seed `out` with the parent pool's entries named by the step's
+/// Seed `out` with the parent pool's entries named by the step's
 /// allowlist. Called BEFORE the assembly layer inserts `content-type` and
 /// before the telemetry injection, so a server-set value always wins over a
 /// forwarded one. The order lives at the three call sites (the unary
 /// `execute_step`, the streaming pair), not here — the streaming one is pinned
-/// by `exec::audit_d42_d43_streaming_tests` (it bypasses R23, which is the only
+/// by `exec::audit_d42_d43_streaming_tests` (it bypasses the allowlist, which is the only
 /// way to reach the clash).
 pub(crate) fn seed_forwarded_headers(
     out: &mut HashMap<String, String>,
@@ -245,10 +245,10 @@ pub(crate) fn seed_forwarded_headers(
     }
 }
 
-/// D25: batch-0 result — Unary keeps the historical byte-identical path;
-/// Stream carries the tail stream (and, from batch 2, the whole chain).
+/// The execution result — Unary keeps the historical byte-identical path;
+/// Stream carries the tail stream (and the whole chain).
 ///
-/// D44: Unary also carries the OUTPUT step's worker response metadata (None
+/// Unary also carries the OUTPUT step's worker response metadata (None
 /// when the worker supplied none). Streams have no such channel — a stream's
 /// response headers are the server's own (protocol::BLOCKED_RESPONSE_HEADERS).
 pub enum EnsembleOutcome {
@@ -256,8 +256,8 @@ pub enum EnsembleOutcome {
     Stream(EnsembleStream),
 }
 
-/// Chain-handle element (D25): batch 0 always holds exactly the tail stream;
-/// batch 2 pushes the chain as "tail first, then upstream". Adapter layers
+/// Chain-handle element: it starts with exactly the tail stream;
+/// later the chain is pushed as "tail first, then upstream". Adapter layers
 /// read only the top-level quick-access fields — the seam stays fixed.
 #[derive(Clone)]
 pub struct StreamHandle {
@@ -279,38 +279,38 @@ pub struct EnsembleStream {
     pub cancel_client: Arc<crate::transport::zmq::WorkerZmqClient>,
     pub tail_model: String,
     pub tail_version: String,
-    /// Step-level metric label (§4.1): the adapters record
+    /// Step-level metric label: the adapters record
     /// `record_ensemble_step_latency(ensemble, tail_step, tail_model,
     /// tail_version, …)` at stream close.
     pub tail_step: String,
-    /// D35 (batch 3): E5 `timeout_secs` converted to a step wall-clock cap —
+    /// `timeout_secs` converted to a step wall-clock cap —
     /// the adapter's recv_chunk overall takes min(client overall, this).
     /// None = inactive.
     pub step_deadline: Option<std::time::Instant>,
-    /// D18/D25: chain handles — the single source of truth for the chain's
-    /// streams (tail included). Batch 0 = the tail stream alone; batch 2 =
+    /// Chain handles — the single source of truth for the chain's
+    /// streams (tail included). Initially the tail stream alone; later
     /// every streaming step on the pipeline chain, pushed by the chain tasks
     /// as they open (tail first — `chain[0]` always mirrors the top-level
     /// fields, so adapters that only read the quick-access fields stay
     /// unchanged). Cancellation broadcasts over this list.
     pub chain: Arc<std::sync::Mutex<Vec<StreamHandle>>>,
-    /// D18: chain task tree unified teardown. Batch 0 = the tail stream
-    /// itself (inert placeholder); batch 2 roots the whole chain here.
+    /// Chain task tree unified teardown. Initially the tail stream
+    /// itself (inert placeholder); later the whole chain roots here.
     pub abort: tokio::task::AbortHandle,
-    /// P10 (D40): owned semaphore permit — released when the stream is
+    /// Owned semaphore permit — released when the stream is
     /// dropped (terminal frame / adapter task end), the same single path as
-    /// D18's teardown. None = capacity not configured (0/unlimited).
+    /// the teardown. None = capacity not configured (0/unlimited).
     pub permit: Option<StreamingPermit>,
-    /// G1/G3: per-slot in-flight stream count for the tail worker — the
+    /// Per-slot in-flight stream count for the tail worker — the
     /// adapter moves this into its forward task so the count releases
     /// exactly when the stream ends (any exit). Counted per DAG node at the
-    /// worker-stream open (Q4: budget/drain semantics track worker
+    /// worker-stream open (budget/drain semantics track worker
     /// invocations, not client streams).
     pub inflight_guard: Option<crate::streaming::StreamInflightGuard>,
 }
 
-/// P10 (D40): global streaming-DAG capacity — the semaphore that bounds
-/// streaming residency (§6.3.1: streaming bypasses the queue, so a fan-out
+/// Global streaming-DAG capacity — the semaphore that bounds
+/// streaming residency (streaming bypasses the queue, so a fan-out
 /// has no other memory bound). Global scope (the derivation M = N × D_stream
 /// is a global memory model; per-model caps make the bound unprovable).
 /// Configuration: `server.max_concurrent_streaming_dags` (default 128;
@@ -324,7 +324,7 @@ pub struct StreamingCapacityState {
 /// release from the stream struct's own Drop (the adapter moves fields out
 /// of EnsembleStream, which forbids a Drop impl on it): when the last
 /// reference goes away, the semaphore permit is returned and the gauge is
-/// synced (D40: owned permit, released via the D18 teardown path).
+/// synced (owned permit, released via the teardown path).
 #[derive(Clone)]
 pub struct StreamingPermit {
     // Held (not read) for RAII lifetime semantics; the inner's Drop returns
@@ -397,8 +397,8 @@ pub async fn execute_ensemble(
     request_id: &str,
     opts: EnsembleExecOpts,
 ) -> Result<EnsembleOutcome, AppError> {
-    // D15 (E4): request-scoped version snapshot — shared across every step
-    // of this request and (D36) across nested ensemble calls.
+    // Request-scoped version snapshot — shared across every step
+    // of this request and across nested ensemble calls.
     let snapshot = Arc::new(VersionSnapshot::default());
     execute_ensemble_inner(
         state,
@@ -414,12 +414,12 @@ pub async fn execute_ensemble(
     .await
 }
 
-/// D36 (E1/E4): the internal execution entry — the D15 version snapshot and
+/// The internal execution entry — the version snapshot and
 /// the nesting depth ride here, so the public signature stays fixed. Nested
 /// ensembles recurse into this function with depth+1, the SAME snapshot (a
 /// parent and child resolving the same model share one version) and a
-/// branch-local ancestors chain (E1: recursion detection checks only THIS
-/// branch's path — concurrent siblings never share it, B1).
+/// branch-local ancestors chain (recursion detection checks only THIS
+/// branch's path — concurrent siblings never share it).
 #[allow(clippy::too_many_arguments)] // execution plumbing: state+ids+snapshot ride together by design
 pub async fn execute_ensemble_inner(
     state: Arc<InferenceDeps>,
@@ -430,24 +430,24 @@ pub async fn execute_ensemble_inner(
     opts: EnsembleExecOpts,
     snapshot: &Arc<VersionSnapshot>,
     depth: u32,
-    ancestors: &[(String, String)], // E1: enclosing ensembles (self NOT included)
+    ancestors: &[(String, String)], // enclosing ensembles (self NOT included)
 ) -> Result<EnsembleOutcome, AppError> {
-    // E1: depth limit before anything else (cheapest failure first).
+    // Depth limit before anything else (cheapest failure first).
     ensure_nesting_depth(depth)?;
-    // E1: this branch's nesting chain — the current ensemble plus every
+    // This branch's nesting chain — the current ensemble plus every
     // enclosing one. Each recursion level extends its OWN copy, so a
-    // concurrent sibling branch never sees this entry (B1: the flat shared
+    // concurrent sibling branch never sees this entry (the flat shared
     // Vec misread sibling fan-out as recursion).
     let ancestors = extend_ancestor_chain(ancestors, model_name, version);
-    // P0 (D6): plan comes from the cache — parse/validate/layers run once per
+    // Plan comes from the cache — parse/validate/layers run once per
     // config version, not per request. In-flight requests hold their Arc and
-    // finish on the old plan even across a reload (D23).
+    // finish on the old plan even across a reload.
     let plan = get_ensemble_plan(&state, model_name, version).await?;
-    // §5.5.8 (R15): only the dags form tolerates superset envelopes.
+    // Only the dags form tolerates superset envelopes.
     let is_dags_form = plan.dag_sets.is_some();
     let mut opts = opts;
-    // D41: body-field selector — consulted only when the transport metadata
-    // carried no x-lite-dag value (header wins, D38 precedence). The request
+    // Body-field selector — consulted only when the transport metadata
+    // carried no x-lite-dag value (header wins). The request
     // root is already a parsed JSON Value at this point (de-framed at the
     // endpoint), so resolution is a field walk, not a re-parse.
     let mut selector_source: Option<String> = None;
@@ -459,7 +459,7 @@ pub async fn execute_ensemble_inner(
             }
         }
     }
-    // E8-2 (B6 fix): `$request.dag` must see the RESOLVED set name — with no
+    // `$request.dag` must see the RESOLVED set name — with no
     // header the dags form selects "default", so when conditions on the
     // default set must compare against "default", not absence. Normalize
     // before selection so when-eval and select_dag_set agree.
@@ -470,8 +470,8 @@ pub async fn execute_ensemble_inner(
                 .unwrap_or_else(|| "default".to_string()),
         );
     }
-    // E8-1 (D38/D22): resolve the request's DAG set (dags form) — single-
-    // form plans pass through; unknown names 400 here. D41: a body-resolved
+    // Resolve the request's DAG set (dags form) — single-
+    // form plans pass through; unknown names 400 here. A body-resolved
     // name's 400 names the source ref (debuggability — otherwise the client
     // cannot tell whether the value came from the header or the body).
     let plan = select_dag_set(&plan, opts.dag_selector.as_deref()).map_err(|e| {
@@ -483,11 +483,11 @@ pub async fn execute_ensemble_inner(
         }
     })?;
     let deadline_unix_ns = opts.deadline_unix_ns;
-    // B1 (cluster A, decided 2026-08-28): the streaming step's E5 deadline
+    // The streaming step's deadline
     // base is CLIENT-gated — the server.timeout fallback still bounds the
     // pre-layers (unary semantics unchanged), but it must never truncate a
     // stream. Every streaming path below (preflight / tail / chain, and the
-    // D19 quick-fail predicate inside execute_stream_step) takes this value.
+    // quick-fail predicate inside execute_stream_step) takes this value.
     let stream_deadline_unix_ns = if opts.deadline_client_specified {
         deadline_unix_ns
     } else {
@@ -495,7 +495,7 @@ pub async fn execute_ensemble_inner(
     };
     let tail_idx = plan.output_step;
 
-    // MIMO (D31/R18): the single root-parsing point — the KServe envelope
+    // MIMO: the single root-parsing point — the KServe envelope
     // (declared mode) or the legacy payload (byte-identical passthrough).
     let mut context: HashMap<String, EnsembleValue> = HashMap::new();
     let absent_inputs: HashSet<String> =
@@ -512,12 +512,12 @@ pub async fn execute_ensemble_inner(
             }
         };
 
-    // D44: step-name → worker response metadata, filled by run_layers. Only
+    // Step-name → worker response metadata, filled by run_layers. Only
     // the output step's entry reaches the client.
     let mut step_metas: HashMap<String, StepResponseMeta> = HashMap::new();
 
     if !plan.steps[tail_idx].stream {
-        // Historical unary path — byte-identical behaviour (E7: multi-sink
+        // Historical unary path — byte-identical behaviour (multi-sink
         // responses build from the same context via build_response).
         run_layers(
             &state,
@@ -539,16 +539,16 @@ pub async fn execute_ensemble_inner(
         return build_response(&plan, model_name, &context, &step_metas);
     }
 
-    // §4.2 pipeline branch (batch 2): the DAG contains a chain — run the
+    // Pipeline branch: the DAG contains a chain — run the
     // pre-layers before the chain head, then spawn the whole chain and
-    // return the tail stream immediately (D25's split, now the chain
+    // return the tail stream immediately (the tail split, now the chain
     // branch; the tail-stream branch below remains for non-pipeline DAGs).
     if !plan.chains.is_empty() {
         let chain = &plan.chains[0];
-        // §4.2: non-chain parts advance by layer — every non-chain step up
+        // Non-chain parts advance by layer — every non-chain step up
         // to the chain tail still runs (chain nodes excluded). The historical
         // executor runs whole layers, so pass layers filtered to non-chain
-        // indices; they never depend on chain streaming outputs (P-R1/D26),
+        // indices; they never depend on chain streaming outputs,
         // so running them before the chain is always valid.
         let mut pre_layers: Vec<Vec<usize>> = Vec::new();
         for layer in &plan.layers {
@@ -610,20 +610,20 @@ pub async fn execute_ensemble_inner(
         return Ok(EnsembleOutcome::Stream(stream));
     }
 
-    // Streaming DAG (D25: run_pre_layers / open_tail_stream split — batch 2
-    // extends the split into a chain without rewriting the main flow).
+    // Streaming DAG (run_pre_layers / open_tail_stream split) — this
+    // extends the split into a chain without rewriting the main flow.
     let tail_layer = plan
         .layers
         .iter()
         .position(|l| l.contains(&tail_idx))
         .ok_or_else(|| AppError::Internal("output step missing from layers".to_string()))?;
-    // P7: the stream-open preflight (route pick + meta build — nothing that
+    // The stream-open preflight (route pick + meta build — nothing that
     // depends on the pre-layer results) runs IN PARALLEL with the pre-layers,
     // so the TTFT critical path after the layers is just assemble + send.
     // The autoload path stays serial (preflight only when already ready).
     let preflight_fut = async {
-        // B8 (cluster C): the preflight meta's request_id is completed at
-        // the call site (`{parent}:{step}`, D20 non-chain format).
+        // The preflight meta's request_id is completed at
+        // the call site (`{parent}:{step}` non-chain format).
         tail_stream_preflight(
             &state,
             &plan.steps[tail_idx],
@@ -658,13 +658,13 @@ pub async fn execute_ensemble_inner(
     let (preflight, layers_res) = tokio::join!(preflight_fut, layers_fut);
     layers_res?;
 
-    // P10 (D40): acquire a streaming-DAG slot BEFORE opening the stream —
+    // Acquire a streaming-DAG slot BEFORE opening the stream —
     // immediate 429 rejection on exhaustion (no queueing; the pre-layers
     // already waited in the queue once), and a rejected request never opens
     // a sub-model worker stream. The owned permit rides the stream and
-    // releases when the adapter's forward task ends (D18 teardown path).
+    // releases when the adapter's forward task ends (teardown path).
     //
-    // §6.3.3: the rejection is counted ONCE, by the adapter wrapper (see the
+    // The rejection is counted ONCE, by the adapter wrapper (see the
     // chain branch above) — it maps this `StreamingCapacityExceeded` to the
     // "concurrency_limit" reason.
     let permit = match state.worker_manager.streaming_capacity() {
@@ -691,12 +691,12 @@ pub async fn execute_ensemble_inner(
     Ok(EnsembleOutcome::Stream(stream))
 }
 
-/// P3/P11 (batch 6): a layer step future's completion — (step name, result).
+/// A layer step future's completion — (step name, result).
 pub(crate) type StepFutOutput = (String, Result<StepResults, AppError>);
 
-/// P3/P11 (batch 6): build one step's execution future — the E8-2 when and
-/// MIMO R4 conditional-absence checks run up front (a skipped step yields
-/// None with a warn); the E4/D15 metric-label resolution runs here too, so
+/// Build one step's execution future — the when and
+/// MIMO conditional-absence checks run up front (a skipped step yields
+/// None with a warn); the metric-label resolution runs here too, so
 /// a failed resolution aborts the layer (the same error execute_step would
 /// surface for that step). The future carries the step's latency recording.
 #[allow(clippy::too_many_arguments)] // layer plumbing: state+plan+ctx+ids ride together by design
@@ -714,7 +714,7 @@ fn build_step_fut(
     ancestors: &[(String, String)],
     deadline_unix_ns: Option<i64>,
 ) -> Result<Option<impl Future<Output = StepFutOutput> + 'static>, AppError> {
-    // E8-2 (batch 5): a when-false step is skipped (E6 channel).
+    // A when-false step is skipped (the skip channel).
     if !when_passes(step_idx, plan_run, opts, context)? {
         warn!(
             step = %plan_run.steps[step_idx].name,
@@ -722,8 +722,8 @@ fn build_step_fut(
         );
         return Ok(None);
     }
-    // MIMO R4 (D13): a conditional step whose optional input is absent
-    // this request is skipped — the E6-skip channel.
+    // MIMO: a conditional step whose optional input is absent
+    // this request is skipped — the skip channel.
     if plan_run.conditional_refs[step_idx]
         .iter()
         .any(|n| absent_inputs.contains(n))
@@ -735,24 +735,24 @@ fn build_step_fut(
         return Ok(None);
     }
     let state = state.clone();
-    // P1 (batch 6): the step sees only the keys it references.
+    // The step sees only the keys it references.
     let ctx = select_ctx_keys(context, &plan_run.step_dep_keys[step_idx]);
     let step = plan_run.steps[step_idx].clone();
     let plan_spawn = plan_run.clone();
     let ensemble_name = model_name.to_string();
     let request_id = request_id.to_string();
     let client_ip = opts.client_ip.clone();
-    // D42 (R23) / D43 (R24): forwarding context for the step — Arc/Bytes
+    // Forwarding context for the step — Arc/Bytes
     // clones (refcount bumps), so the per-step cost stays flat.
     let request_headers = opts.request_headers.clone();
     let request_body = opts.request_body.clone();
     let request_content_type = opts.request_content_type.clone();
-    // E4/D15: resolve the metric label BEFORE the future runs (a failed
+    // Resolve the metric label BEFORE the future runs (a failed
     // resolution aborts the layer here — the same error execute_step
     // would surface for that step). The resolved label is the truthful
     // version the step will call.
     let resolved_label = snapshot.resolve(&state.registry, &step)?;
-    // m4: the metric label records the actual version only for EXPLICIT
+    // The metric label records the actual version only for EXPLICIT
     // versions — unresolved ("latest"/omitted) normalizes to "latest" so
     // active drift cannot grow the label set (model × step × version).
     let version_label = if step.version.is_some() {
@@ -794,17 +794,17 @@ fn build_step_fut(
     }))
 }
 
-/// P3/P11 (batch 6): a completed step's result — named outputs land in the
+/// A completed step's result — named outputs land in the
 /// context; a skip step's failure leaves it ABSENT and the layer continues
 /// (parse rules guarantee nothing references it); any other error
-/// propagates (B3 — client errors keep their status codes, no Internal
+/// propagates (client errors keep their status codes, no Internal
 /// wrapping).
 fn handle_step_result(
     name: &str,
     result: Result<StepResults, AppError>,
     context: &mut HashMap<String, EnsembleValue>,
     skip_set: &HashSet<&str>,
-    // D44: every completed step's response metadata is collected here; only
+    // Every completed step's response metadata is collected here; only
     // the output step's copy is read (build_response).
     metas: &mut HashMap<String, StepResponseMeta>,
 ) -> Result<(), AppError> {
@@ -821,15 +821,15 @@ fn handle_step_result(
             Ok(())
         }
         Err(e) => {
-            // E6 (batch 4): a skip step's failure leaves it ABSENT from the
+            // A skip step's failure leaves it ABSENT from the
             // context and the layer continues (parse rules guarantee
             // nothing references it).
             if skip_set.contains(name) {
                 warn!(step = %name, error = %e, "ensemble step skipped (on_error: skip)");
                 Ok(())
             } else {
-                // B3: propagate step errors directly — client errors (e.g.
-                // InvalidRequestBody from resolve_ref E7 rules) must reach
+                // Propagate step errors directly — client errors (e.g.
+                // InvalidRequestBody from resolve_ref rules) must reach
                 // the HTTP/gRPC layer with their correct status code, not
                 // be wrapped in Internal(500).
                 Err(e)
@@ -838,10 +838,10 @@ fn handle_step_result(
     }
 }
 
-/// P11 (batch 6): drive one layer's step futures in-task (zero spawn) — the
+/// Drive one layer's step futures in-task (zero spawn) — the
 /// first failing step propagates immediately and the remaining in-flight
 /// futures are dropped with it (the historical JoinSet first-err +
-/// drop-abort semantics, P-FLOW §4.0.9 preserved).
+/// drop-abort semantics preserved).
 pub(crate) async fn drive_step_futs<F>(
     mut futs: FuturesUnordered<F>,
     context: &mut HashMap<String, EnsembleValue>,
@@ -858,10 +858,10 @@ where
 }
 
 /// Layer-barrier executor (historical engine): runs `layers` serially,
-/// driving each layer IN-TASK (P3 + P11, batch 6 — zero spawn; the
+/// driving each layer IN-TASK (zero spawn; the
 /// historical per-step tokio::spawn is gone), writing step outputs into
-/// `context`. Step errors propagate directly (B3). The whole run is bounded
-/// by a single shared deadline (P-DEADLINE §4.0.10): an N-layer ensemble can
+/// `context`. Step errors propagate directly. The whole run is bounded
+/// by a single shared deadline: an N-layer ensemble can
 /// never exceed the parent; the per-step timeout in execute_step is the
 #[allow(clippy::too_many_arguments)] // layer-engine plumbing: state+plan+ctx+ids ride together by design
 /// inner safety net, this outer deadline bounds the total.
@@ -877,9 +877,9 @@ async fn run_layers(
     opts: &EnsembleExecOpts,
     deadline_unix_ns: Option<i64>,
     snapshot: &Arc<VersionSnapshot>,
-    depth: u32, // E1: nesting depth — carried into execute_step for recursion
-    ancestors: &[(String, String)], // E1: this branch's chain (B1: never shared across sibling branches)
-    // D44: step-name → worker response metadata, filled as steps complete.
+    depth: u32, // nesting depth — carried into execute_step for recursion
+    ancestors: &[(String, String)], // this branch's chain (never shared across sibling branches)
+    // Step-name → worker response metadata, filled as steps complete.
     // Only the output step's entry is read (build_response).
     metas: &mut HashMap<String, StepResponseMeta>,
 ) -> Result<(), AppError> {
@@ -887,8 +887,8 @@ async fn run_layers(
     // Arc clone is a refcount bump — the cached plan is shared, never
     // deep-cloned per request.
     let plan_run = plan.clone();
-    // E6 (batch 4): steps allowed to be absent on error (parse rules D5/D34
-    // guarantee nothing references them — absence is safe by construction).
+    // Steps allowed to be absent on error
+    // (parse rules guarantee nothing references them — absence is safe by construction).
     let skip_set: HashSet<&str> = plan
         .steps
         .iter()
@@ -897,10 +897,10 @@ async fn run_layers(
         .collect();
     let ensemble_run = async {
         for layer in layers {
-            // P3 + P11 (batch 6): zero-spawn layer driving. A single-step
+            // Zero-spawn layer driving. A single-step
             // layer is awaited directly (the historical JoinSet spawned a
             // task even here); a multi-step layer is driven in-task via
-            // FuturesUnordered. P-FLOW cancel semantics are preserved: on
+            // FuturesUnordered. Cancel semantics are preserved: on
             // any early exit — a step error, the outer total-budget timeout,
             // or the parent request being dropped (client disconnect) — the
             // layer's in-flight futures are dropped with the executor, so a
@@ -971,12 +971,12 @@ async fn run_layers(
     Ok(())
 }
 
-/// D25: open the tail stream — build/route the stream-open and return the
-/// stream handle. Batch 0: the tail's same-layer sibling unary steps run in
+/// Open the tail stream — build/route the stream-open and return the
+/// stream handle. The tail's same-layer sibling unary steps run in
 /// parallel with the stream (rule 3: they produce no DAG output — results
 #[allow(clippy::too_many_arguments)] // layer-engine plumbing: state+plan+ctx+ids ride together by design
-/// dropped, failures warn only); batch 2 replaces this function's body with
-/// the chain spawn without touching the caller seam.
+/// dropped, failures warn only); the chain spawn replaces this body
+/// without touching the caller seam.
 pub(crate) async fn open_tail_stream(
     state: &Arc<InferenceDeps>,
     plan: &Arc<EnsemblePlan>,
@@ -986,19 +986,19 @@ pub(crate) async fn open_tail_stream(
     absent_inputs: &HashSet<String>,
     request_id: &str,
     opts: &EnsembleExecOpts,
-    // B1 (cluster A): the CLIENT-gated deadline base for the streaming step
+    // The CLIENT-gated deadline base for the streaming step
     // (server.timeout fallback excluded); unary siblings read
     // `opts.deadline_unix_ns` instead.
     deadline_unix_ns: Option<i64>,
     preflight: Option<TailPreflight>,
     snapshot: &Arc<VersionSnapshot>,
-    depth: u32, // E1: carried into sibling unary steps (they can recurse)
-    ancestors: &[(String, String)], // E1: this branch's chain (B1: never shared across sibling branches)
+    depth: u32,                     // carried into sibling unary steps (they can recurse)
+    ancestors: &[(String, String)], // this branch's chain (never shared across sibling branches)
 ) -> Result<EnsembleStream, AppError> {
-    // §4.1 rule 3: same-layer sibling unary steps still run in parallel with
+    // Rule 3: same-layer sibling unary steps still run in parallel with
     // the streaming step. They never enter `context` (output semantics belong
     // to the streaming step) and cannot affect the stream contract, so their
-    // results are dropped; the JoinSet gives them the same P-FLOW drop-abort
+    // results are dropped; the JoinSet gives them the same drop-abort
     // cancellation as every other layer.
     let siblings: Vec<usize> = plan.layers[tail_layer]
         .iter()
@@ -1006,8 +1006,8 @@ pub(crate) async fn open_tail_stream(
         .filter(|&i| i != tail_idx)
         .collect();
 
-    // B8 (cluster C): the tail's complete request_id (`{parent}:{step}`,
-    // D20 non-chain format) is built HERE — execute_stream_step uses it
+    // The tail's complete request_id (`{parent}:{step}`,
+    // non-chain format) is built HERE — execute_stream_step uses it
     // verbatim (single suffix point per path).
     let tail_request_id = format!("{}:{}", request_id, plan.steps[tail_idx].name);
     let run_stream = execute_stream_step(
@@ -1031,7 +1031,7 @@ pub(crate) async fn open_tail_stream(
         let mut set: tokio::task::JoinSet<(String, Result<StepResults, AppError>)> =
             tokio::task::JoinSet::new();
         for idx in siblings {
-            // E8-2: a when-false sibling is skipped (E6 channel); an eval
+            // A when-false sibling is skipped (the skip channel); an eval
             // error is warn + skip (sibling results are dropped anyway).
             match when_passes(idx, plan, opts, context) {
                 Ok(true) => {}
@@ -1047,8 +1047,8 @@ pub(crate) async fn open_tail_stream(
                     continue;
                 }
             }
-            // MIMO R4 (D13): conditional siblings with an absent optional
-            // input are skipped (same channel as E6-skip).
+            // MIMO: conditional siblings with an absent optional
+            // input are skipped (same skip channel).
             if plan.conditional_refs[idx]
                 .iter()
                 .any(|n| absent_inputs.contains(n))
@@ -1060,13 +1060,13 @@ pub(crate) async fn open_tail_stream(
                 continue;
             }
             let state = state.clone();
-            // P1 (batch 6): the sibling sees only its referenced keys.
+            // The sibling sees only its referenced keys.
             let ctx = select_ctx_keys(context, &plan.step_dep_keys[idx]);
             let step = plan.steps[idx].clone();
             let plan_spawn = plan.clone();
             let request_id = request_id.to_string();
             let client_ip = opts.client_ip.clone();
-            // D42 (R23) / D43 (R24): same forwarding context as build_step_fut
+            // Same forwarding context as build_step_fut
             // — refcount clones only.
             let request_headers = opts.request_headers.clone();
             let request_body = opts.request_body.clone();
@@ -1077,8 +1077,8 @@ pub(crate) async fn open_tail_stream(
             set.spawn(async move {
                 let name = step.name.clone();
                 // Siblings are UNARY steps — they keep the ungated deadline
-                // (server.timeout fallback is established unary semantics,
-                // B1/cluster A); the gated param belongs to the stream step.
+                // (server.timeout fallback is established unary semantics);
+                // the gated param belongs to the stream step.
                 execute_step(
                     state,
                     &plan_spawn,
@@ -1109,7 +1109,7 @@ pub(crate) async fn open_tail_stream(
     tokio::pin!(run_siblings);
 
     // Whichever finishes first wins: if the stream opens first, the siblings
-    // future is dropped — its JoinSet drop-aborts in-flight steps (P-FLOW),
+    // future is dropped — its JoinSet drop-aborts in-flight steps,
     // exactly like a cancelled layer. If the siblings finish first, we await
     // the stream (their failures were already logged).
     let stream_result = tokio::select! {
@@ -1122,12 +1122,12 @@ pub(crate) async fn open_tail_stream(
     }
 }
 
-/// P7: stream-open preflight — everything that does NOT depend on the
+/// Stream-open preflight — everything that does NOT depend on the
 /// pre-layer results (route pick + meta build; autoload readiness check) is
 /// done in parallel with the pre-layers, so the TTFT critical path only
 /// waits for the assembled payload before send_stream. Returns None when the
 /// sub-model was not ready at preflight time — the autoload path stays
-/// serial after the pre-layers (P7 constraint: never preflight a stream for
+/// serial after the pre-layers (never preflight a stream for
 /// a model still loading).
 pub(crate) struct TailPreflight {
     meta: pb::RequestMeta,
@@ -1143,9 +1143,9 @@ async fn tail_stream_preflight(
     deadline_unix_ns: Option<i64>,
     snapshot: &Arc<VersionSnapshot>,
 ) -> Result<Option<TailPreflight>, AppError> {
-    // E4/D15: execution-time version resolution (same source as execute_step).
+    // Execution-time version resolution (same source as execute_step).
     let resolved_version = snapshot.resolve(&state.registry, step)?;
-    // P7 constraint: only preflight an already-ready sub-model. Not ready →
+    // Only preflight an already-ready sub-model. Not ready →
     // fall back to the serial path (which runs the autoload + poll).
     if !state
         .registry
@@ -1180,11 +1180,11 @@ async fn tail_stream_preflight(
             ))
         })?;
 
-    // P-TRACE: step-level span + trace injection (content-type is patched in
+    // Step-level span + trace injection (content-type is patched in
     // after assembly — it depends on the payload shape). The meta is built
     // INSIDE the span: the single builder injects the active span's context.
     let mut step_headers = HashMap::new();
-    // D42 (R23): the step's allowlist seeds from the parent request pool
+    // The step's allowlist seeds from the parent request pool
     // FIRST. Everything below overwrites, so a server-set header (trace
     // propagation, in the non-preflight path content-type) always wins over a
     // forwarded one.
@@ -1193,9 +1193,9 @@ async fn tail_stream_preflight(
         &step.forward_headers,
         &opts.request_headers,
     );
-    // E5 (batch 3): the preflight meta carries the STEP deadline — the same
+    // The preflight meta carries the STEP deadline — the same
     // min(parent, now + timeout_secs) formula the serial path would compute.
-    // B8 (cluster C): request_id arrives COMPLETE from the caller (the
+    // request_id arrives COMPLETE from the caller (the
     // execute_ensemble_inner preflight call site suffixes `{parent}:{step}`).
     let preflight_deadline = step_effective_deadline(deadline_unix_ns, step.timeout_secs);
     let meta = {
@@ -1244,7 +1244,7 @@ async fn tail_stream_preflight(
     }))
 }
 
-/// B7/O6 (cluster C): how a chain hop's forward ended — the consumer's next
+/// How a chain hop's forward ended — the consumer's next
 /// action differs per outcome (stop the chain on error, continue with the
 /// next chunk on done, unwind immediately on downstream close).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1255,26 +1255,26 @@ pub(crate) enum ForwardOutcome {
     Done,
     /// The downstream receiver is gone — the hop's worker was already
     /// cancelled inside forward_stream; the consumer unwinds immediately
-    /// instead of opening a new sub-stream per remaining chunk (O6 churn).
+    /// instead of opening a new sub-stream per remaining chunk.
     DownstreamClosed,
 }
 
-/// §4.2: forward a worker stream into a downstream channel. Only Chunk
+/// Forward a worker stream into a downstream channel. Only Chunk
 /// frames pass through — a per-chunk sub-stream's Done is an intermediate
 /// milestone, NOT the chain's end (the tail hop synthesizes the final Done);
 /// an Error frame passes through and terminates the whole chain (a node
-/// failure cancels its worker and propagates upstream, D18). When the
+/// failure cancels its worker and propagates upstream). When the
 /// downstream closes (adapter disconnect / next hop exiting), send
 /// StreamCancel to THIS worker and end.
-/// D35 × B7 (cluster C): BOTH directions carry the two-stage bound — recv
+/// BOTH directions carry the two-stage bound — recv
 /// via [`streaming::recv_chunk`], send via [`streaming::send_bounded`] —
 /// with `deadline` = this hop's wall-clock cap (min(client overall, open +
-/// timeout_secs), GAP-7) and `idle` = the always-on chunk idle budget. A
+/// timeout_secs)) and `idle` = the always-on chunk idle budget. A
 /// stalled hop (silent upstream OR backpressured downstream) is reclaimed by
 /// THIS hop inside min(deadline, idle): an Error frame is try_send'd
 /// downstream (best-effort — a full channel means the peer already stalled;
 /// dropping matches the overflow-truncation philosophy) and the hop's worker
-/// is cancelled. No send blocks unbounded (P10 permits / inflight counts /
+/// is cancelled. No send blocks unbounded (permits / inflight counts /
 /// the chain task tree all release along the error-terminated path).
 async fn forward_stream(
     mut rx: mpsc::Receiver<pb::StreamResponse>,
@@ -1285,10 +1285,10 @@ async fn forward_stream(
     idle: Option<Duration>,
     step_name: &str,
 ) -> ForwardOutcome {
-    // m4: cumulative time this hop's downstream channel was FULL (the 64-slot
+    // Cumulative time this hop's downstream channel was FULL (the 64-slot
     // bound is backpressure, not a drop — saturation measures how long it held).
     let mut saturation_secs: f64 = 0.0;
-    // B7: locally-generated terminal Error frame — best-effort try_send (a
+    // Locally-generated terminal Error frame — best-effort try_send (a
     // full channel means the peer stalled; never block a dying hop on it).
     let try_send_hop_error = |tx: &mpsc::Sender<pb::StreamResponse>, msg: String| {
         let _ = tx.try_send(pb::StreamResponse {
@@ -1302,8 +1302,8 @@ async fn forward_stream(
         let next = match crate::streaming::recv_chunk(&mut rx, deadline, idle).await {
             Ok(v) => v,
             Err(elapsed) => {
-                // D35: hop bound expired mid-stream — Error frame downstream
-                // + cancel this hop's worker (§4.4: every mid-stream failure
+                // Hop bound expired mid-stream — Error frame downstream
+                // + cancel this hop's worker (every mid-stream failure
                 // reaches the client as an Error frame).
                 let msg = match elapsed {
                     crate::streaming::RecvElapsed::Deadline => {
@@ -1341,7 +1341,7 @@ async fn forward_stream(
                         return ForwardOutcome::DownstreamClosed;
                     }
                     crate::streaming::SendOutcome::Deadline => {
-                        // B7: the send must not escape the hop bound — a
+                        // The send must not escape the hop bound — a
                         // backpressured downstream previously parked the hop
                         // in an unbounded send, defeating the deadline.
                         try_send_hop_error(
@@ -1373,7 +1373,7 @@ async fn forward_stream(
             }
             Some(pb::stream_response::Payload::Error(_)) => {
                 // Propagate the failure downstream, then stop the chain.
-                // Bounded like the chunk path (B7): a stalled downstream
+                // Bounded like the chunk path: a stalled downstream
                 // must not pin a dying hop either.
                 let send_start = Instant::now();
                 let _ = crate::streaming::send_bounded(deadline, idle, tx.send(chunk)).await;
@@ -1398,8 +1398,8 @@ async fn forward_stream(
     ForwardOutcome::Done
 }
 
-/// §4.2 / C5: a pipeline chunk is spliced RAW into the downstream step's
-/// JSON payload (P2's zero-re-serialize path), so it must be well-formed
+/// A pipeline chunk is spliced RAW into the downstream step's
+/// JSON payload (the zero-re-serialize path), so it must be well-formed
 /// JSON — validate with a borrowed RawValue parse (no Value materialized).
 /// A garbage/binary chunk fails the chain with the historical error.
 pub(crate) fn validate_pipeline_chunk(prev_step_name: &str, data: &[u8]) -> Result<(), AppError> {
@@ -1440,14 +1440,14 @@ pub(crate) async fn consume_stream_consumer(
     snapshot: &Arc<VersionSnapshot>,
 ) -> Result<(), AppError> {
     let step = &plan.steps[step_idx];
-    // P1 (batch 6): the per-chunk context clone selects only this step's
+    // The per-chunk context clone selects only this step's
     // referenced keys (parse-computed) — the whole-table clone per chunk
     // is gone; the upstream chunk value is inserted per chunk below.
     let base_ctx = select_ctx_keys(context, &plan.step_dep_keys[step_idx]);
     let mut seq: u64 = 0;
     let mut error_terminated = false;
-    // L1: set when the upstream head stream has TERMINATED in-band — a Done
-    // or Error frame (both are terminal per §4.4). Only then may its handle
+    // Set when the upstream head stream has TERMINATED in-band — a Done
+    // or Error frame (both are terminal). Only then may its handle
     // be dropped; a consumer-side bail (validation/open failure below, or
     // the early return on sub-stream error) leaves the head live and its
     // handle must stay cancel-able via cancel_chain.
@@ -1455,7 +1455,7 @@ pub(crate) async fn consume_stream_consumer(
     while let Some(chunk) = upstream.recv().await {
         match &chunk.payload {
             Some(pb::stream_response::Payload::Chunk(c)) => {
-                // O6 (cluster C): nobody consumes this chain anymore — unwind
+                // Nobody consumes this chain anymore — unwind
                 // instead of opening another sub-stream for this chunk (the
                 // mid-sub-stream case is forward_stream's DownstreamClosed;
                 // the head stays cancel-able via cancel_chain, same as any
@@ -1464,12 +1464,12 @@ pub(crate) async fn consume_stream_consumer(
                     return Ok(());
                 }
                 // Chunk → the previous step's value in a per-chunk context.
-                // P2 (batch 6): the chunk stays unparsed raw bytes (P-R2
+                // The chunk stays unparsed raw bytes (the parse
                 // guarantees whole-reference-only consumption — the downstream
                 // assembly splices the original bytes, no per-chunk parse).
-                // C5: raw splicing requires well-formed JSON — validate.
+                // Raw splicing requires well-formed JSON — validate.
                 if let Err(e) = validate_pipeline_chunk(prev_step_name, &c.data) {
-                    // §4.4: a mid-stream failure must reach the client as an
+                    // A mid-stream failure must reach the client as an
                     // Error frame. Propagating Err here would drop the
                     // downstream sender — a channel close reads as NORMAL
                     // completion to the next hop (which then synthesizes a
@@ -1506,7 +1506,7 @@ pub(crate) async fn consume_stream_consumer(
                 {
                     Ok(sub) => sub,
                     Err(e) => {
-                        // §4.4: same contract as the validation arm above —
+                        // Same contract as the validation arm above —
                         // the open failure becomes an Error frame, never a
                         // silent clean EOF.
                         let _ = downstream
@@ -1531,15 +1531,15 @@ pub(crate) async fn consume_stream_consumer(
                         abort: tokio::spawn(async {}).abort_handle(),
                     };
                     if is_tail {
-                        // D25: tail at index 0 — the top-level quick-access
+                        // Tail at index 0 — the top-level quick-access
                         // fields mirror it.
                         handles.insert(0, handle);
                     } else {
                         handles.push(handle);
                     }
                 }
-                // D35 × GAP-7 (cluster C): the hop's wall-clock cap =
-                // min(client overall [client-gated, cluster A], open +
+                // The hop's wall-clock cap =
+                // min(client overall [client-gated], open +
                 // timeout_secs) — mid hops no longer see only timeout_secs;
                 // a tighter client overall deadline bounds every hop.
                 let hop_deadline = crate::deadline::min_instant(
@@ -1548,7 +1548,7 @@ pub(crate) async fn consume_stream_consumer(
                         Instant::now().checked_add(Duration::try_from_secs_f64(t).ok()?)
                     }),
                 );
-                // B7 (cluster C): the hop's chunk idle budget — the same
+                // The hop's chunk idle budget — the same
                 // always-on two-stage reclaim the adapters run.
                 let hop_idle =
                     crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
@@ -1562,7 +1562,7 @@ pub(crate) async fn consume_stream_consumer(
                     &step.name,
                 )
                 .await;
-                // L1: the sub-stream has terminated (done/error/downstream
+                // The sub-stream has terminated (done/error/downstream
                 // closed) — drop its handle so `chain_handles` tracks only
                 // in-flight streams instead of accumulating O(chunks) over
                 // the chain's lifetime.
@@ -1570,7 +1570,7 @@ pub(crate) async fn consume_stream_consumer(
                 match outcome {
                     ForwardOutcome::Error => {
                         // A node failed: cancel its worker and stop consuming
-                        // upstream — the upstream sender drops with us (D18).
+                        // upstream — the upstream sender drops with us.
                         let _ = sub
                             .cancel_client
                             .send_raw(crate::streaming::build_stream_cancel(sub.stream_id.clone()))
@@ -1578,11 +1578,11 @@ pub(crate) async fn consume_stream_consumer(
                         return Ok(());
                     }
                     ForwardOutcome::DownstreamClosed => {
-                        // O6 (cluster C): the downstream is gone — this hop's
+                        // The downstream is gone — this hop's
                         // worker was already cancelled inside forward_stream
-                        // and the upstream unwinds along the D18 channel-close
+                        // and the upstream unwinds along the channel-close
                         // chain. Do NOT open a new sub-stream per remaining
-                        // chunk (the churn burned a worker open + G4 permit +
+                        // chunk (the churn burned a worker open + permit +
                         // inflight slot per chunk until the upstream ran dry).
                         return Ok(());
                     }
@@ -1591,7 +1591,7 @@ pub(crate) async fn consume_stream_consumer(
                 seq += 1;
             }
             Some(pb::stream_response::Payload::Done(_)) => break,
-            // An upstream Error frame is terminal (§4.4: every mid-stream
+            // An upstream Error frame is terminal (every mid-stream
             // failure must reach the client as an Error frame). A hop's own
             // sub-stream Error is forwarded by forward_stream; a frame
             // arriving HERE comes from the head hop (which has no forwarding
@@ -1606,7 +1606,7 @@ pub(crate) async fn consume_stream_consumer(
             _ => {}
         }
     }
-    // L1: the upstream head terminated (Done/terminal Error above, or a
+    // The upstream head terminated (Done/terminal Error above, or a
     // channel close — `!error_terminated` covers the while-let None exit)
     // → its handle is no longer a cancel target; drop it.
     if upstream_terminal || !error_terminated {
@@ -1632,7 +1632,7 @@ pub(crate) async fn consume_stream_consumer(
     Ok(())
 }
 
-/// L1: drop a terminated sub-stream's handle from the chain list (called at
+/// Drop a terminated sub-stream's handle from the chain list (called at
 /// every sub-stream termination exit: done/error/cancel/downstream close).
 fn remove_chain_handle(chain_handles: &Arc<std::sync::Mutex<Vec<StreamHandle>>>, stream_id: &str) {
     chain_handles
@@ -1641,12 +1641,12 @@ fn remove_chain_handle(chain_handles: &Arc<std::sync::Mutex<Vec<StreamHandle>>>,
         .retain(|h| h.stream_id != stream_id);
 }
 
-/// §4.2: spawn the pipeline chain as one task tree and return the tail
+/// Spawn the pipeline chain as one task tree and return the tail
 /// stream immediately. The head opens its worker stream synchronously
 /// (build failures surface as real error codes); every consumer hop then
 /// runs as a task: per-chunk nested sub-streams, flows through bounded
-/// mpsc channels (64, D2 — full = backpressure, never dropped). The chain
-/// root's AbortHandle is the D18 teardown point.
+/// mpsc channels (64 — full = backpressure, never dropped). The chain
+/// root's AbortHandle is the teardown point.
 #[allow(clippy::too_many_arguments)] // chain plumbing: state+plan+ctx+ids ride together by design
 async fn spawn_chain(
     state: &Arc<InferenceDeps>,
@@ -1661,10 +1661,10 @@ async fn spawn_chain(
     let nodes: Vec<usize> = chain.nodes.clone();
     let tail_idx = *nodes.last().unwrap();
     let tail = &plan.steps[tail_idx];
-    // E4/D15: the metric label carries the RESOLVED tail version (the chain
+    // The metric label carries the RESOLVED tail version (the chain
     // nodes resolve via the same snapshot when their streams open).
     let resolved_tail = snapshot.resolve(&state.registry, tail)?;
-    // m4: label normalization — explicit versions only; unresolved
+    // Label normalization — explicit versions only; unresolved
     // ("latest"/omitted) records "latest" (no cardinality growth on drift).
     let tail_version = if tail.version.is_some() {
         resolved_tail
@@ -1676,21 +1676,21 @@ async fn spawn_chain(
     let mut hop_txs: Vec<mpsc::Sender<pb::StreamResponse>> = Vec::new();
     let mut hop_rxs: Vec<mpsc::Receiver<pb::StreamResponse>> = Vec::new();
     for _ in 1..nodes.len() {
-        // D2: inter-hop channel capacity 64, aligned with STREAM_CHANNEL_SIZE.
+        // Inter-hop channel capacity 64, aligned with STREAM_CHANNEL_SIZE.
         let (tx, rx) = mpsc::channel(64);
         hop_txs.push(tx);
         hop_rxs.push(rx);
     }
     let (tail_tx, tail_rx) = mpsc::channel(64);
 
-    // D18: chain-handle collection shared with the consumer tasks.
+    // Chain-handle collection shared with the consumer tasks.
     let chain_handles: Arc<std::sync::Mutex<Vec<StreamHandle>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
     // Head: open the first worker stream from the pre-layer context
     // SYNCHRONOUSLY — build failures surface as real error codes before the
     // stream is returned (the chain consumers then run detached).
-    // B8 (cluster C): the head's request_id (`{parent}:{step}`) is completed
+    // The head's request_id (`{parent}:{step}`) is completed
     // at the call site — chain consumers then extend it per chunk
     // (`{parent}:{step}:{seq}`).
     let head_stream = execute_stream_step(
@@ -1706,7 +1706,7 @@ async fn spawn_chain(
     )
     .await?;
     {
-        // D18: record the head handle (appended; the tail lands at index 0).
+        // Record the head handle (appended; the tail lands at index 0).
         let mut h = chain_handles.lock().unwrap_or_else(|e| e.into_inner());
         h.push(StreamHandle {
             stream_id: head_stream.stream_id.clone(),
@@ -1714,7 +1714,7 @@ async fn spawn_chain(
             abort: tokio::spawn(async {}).abort_handle(),
         });
     }
-    // L1: the first consumer drops the head's handle once the head stream
+    // The first consumer drops the head's handle once the head stream
     // terminates (its chunk channel reports Done/Error/close).
     let head_handle_id = head_stream.stream_id.clone();
     // The top-level cancel_client is the head stream's client (synchronously
@@ -1728,7 +1728,7 @@ async fn spawn_chain(
 
     let state_h = state.clone();
     let plan_h = plan.clone();
-    // P1 (batch 6): per-hop context subsets — each hop resolves only its
+    // Per-hop context subsets — each hop resolves only its
     // own step's refs; the whole-table clone per hop task is gone.
     let mut hop_ctxs: Vec<HashMap<String, EnsembleValue>> = nodes
         .iter()
@@ -1747,7 +1747,7 @@ async fn spawn_chain(
         // hop i's channel (or the tail channel).
         let mut tasks: Vec<tokio::task::JoinHandle<Result<(), AppError>>> = Vec::new();
         let mut prev_rx = head_stream.chunk_rx;
-        // G1/G3: the head stream outlives spawn_chain (its chunks flow into
+        // The head stream outlives spawn_chain (its chunks flow into
         // the first consumer) — move its in-flight count into that consumer,
         // or the count would release here while the stream is still running.
         let mut head_inflight = Some(head_stream.inflight_guard);
@@ -1767,13 +1767,13 @@ async fn spawn_chain(
             let handles = handles_h.clone();
             let snapshot = snapshot_h.clone();
             let prev_name = plan_h.steps[nodes[i - 1]].name.clone();
-            // L1: only the first consumer owns the head handle's cleanup.
+            // Only the first consumer owns the head handle's cleanup.
             let upstream_handle_id = if i == 1 {
                 Some(head_handle_id.clone())
             } else {
                 None
             };
-            // G1/G3: the first consumer also holds the head stream's count.
+            // The first consumer also holds the head stream's count.
             let upstream_inflight = if i == 1 {
                 head_inflight.take().flatten()
             } else {
@@ -1800,7 +1800,7 @@ async fn spawn_chain(
                 .await
             }));
         }
-        // P0-1: drop the original inter-hop senders before joining — each
+        // Drop the original inter-hop senders before joining — each
         // consumer owns its clone; holding the originals until join keeps the
         // channels open after the mids exit and hangs the tail's recv.
         drop(hop_txs);
@@ -1820,7 +1820,7 @@ async fn spawn_chain(
         tail_model: tail.model.clone(),
         tail_version,
         tail_step: tail.name.clone(),
-        // D35 × §4.2: the chain tail's E5 timeout_secs is a wall-clock cap
+        // The chain tail's timeout_secs is a wall-clock cap
         // measured from the chain spawn (same formula as the single-tail
         // branch) — the adapters' recv_chunk overall takes min(client
         // overall, this). Mid-chain hops enforce their own caps in
@@ -1829,7 +1829,7 @@ async fn spawn_chain(
             .timeout_secs
             .and_then(|t| Instant::now().checked_add(Duration::try_from_secs_f64(t).ok()?)),
         chain: chain_handles,
-        // D18: the chain task tree's root handle — the adapter aborts it on
+        // The chain task tree's root handle — the adapter aborts it on
         // disconnect as the teardown backstop.
         abort: root.abort_handle(),
         permit: None,
@@ -1839,7 +1839,7 @@ async fn spawn_chain(
     })
 }
 
-/// D18: cancel an ensemble stream from the adapters. A pipeline chain
+/// Cancel an ensemble stream from the adapters. A pipeline chain
 /// broadcasts over every chain handle (each streaming step's worker) and
 /// aborts the chain task tree; the top-level client is the fallback (empty
 /// handles = non-chain, or a chain whose consumers have not opened yet).
@@ -1879,7 +1879,7 @@ pub async fn cancel_chain(
     }
 }
 
-/// D19: streaming readiness predicate — the sub-model must be reachable via
+/// Streaming readiness predicate — the sub-model must be reachable via
 /// routing (pick_streaming_worker returns a valid worker), NOT merely
 /// registry-ready: mark_ready and the streaming route table registration have
 /// a window between them, so a pick failure is a retryable state, never an
@@ -1921,7 +1921,7 @@ async fn streaming_worker_ready(
 /// parse/validation errors surface as ModelNotReady; load failures surface
 /// directly. The caller polls its own readiness predicate afterwards (unary =
 /// registry ready, streaming = `streaming_worker_ready`). Callers pass the
-/// RESOLVED version (E4/D15 — resolution happens once per step).
+/// RESOLVED version (resolution happens once per step).
 pub(crate) async fn ensure_sub_model_loaded(
     state: &Arc<InferenceDeps>,
     model: &str,
@@ -1971,7 +1971,7 @@ pub(crate) async fn ensure_sub_model_loaded(
             model, version, e
         )));
     }
-    // m4: autoload wait (the dominant cold-TTFT term for ensemble DAGs).
+    // Autoload wait (the dominant cold-TTFT term for ensemble DAGs).
     crate::metrics::prometheus::record_ensemble_autoload_wait_seconds(
         load_start.elapsed().as_secs_f64(),
     );
@@ -1980,7 +1980,7 @@ pub(crate) async fn ensure_sub_model_loaded(
 
 /// Execute the streaming tail step: resolve inputs, assemble payload (same
 #[allow(clippy::too_many_arguments)] // layer-engine plumbing: state+plan+ctx+ids ride together by design
-/// rules as unary), D19 readiness poll (skipped when a P7 preflight is
+/// rules as unary), readiness poll (skipped when a preflight is
 /// provided), build meta, route and open the stream. Returns the stream
 /// handle consumed by the adapter layers.
 async fn execute_stream_step(
@@ -1995,16 +1995,16 @@ async fn execute_stream_step(
     snapshot: &Arc<VersionSnapshot>,
 ) -> Result<EnsembleStream, AppError> {
     let step = &plan.steps[step_idx];
-    // E4/D15: execution-time version resolution (same source as execute_step;
+    // Execution-time version resolution (same source as execute_step;
     // the metric label tail_version below is the resolved version).
     let resolved_version = snapshot.resolve(&state.registry, step)?;
-    // E5/D35 (batch 3): the step's wall-clock cap — the readiness poll, D19
+    // The step's wall-clock cap — the readiness poll,
     // checks and the meta cascade below are bounded by min(parent deadline,
     // now + timeout_secs). Each chain hop computes its own from its own
     // open time (the same formula per streaming step).
     let step_deadline = step_effective_deadline(deadline_unix_ns, step.timeout_secs);
 
-    // D43 (R24): passthrough bypasses assembly — the stream's body IS the
+    // Passthrough bypasses assembly — the stream's body IS the
     // request root (it rides StreamOpen.data downstream).
     let (payload_bytes, content_type_for_step) = if step.passthrough {
         (
@@ -2020,7 +2020,7 @@ async fn execute_stream_step(
                     resolved.insert(key.clone(), v);
                 }
                 ResolvedRef::Absent(name) => {
-                    // Streaming steps cannot be conditional (D34) — reaching
+                    // Streaming steps cannot be conditional — reaching
                     // here is an internal inconsistency.
                     return Err(AppError::Internal(format!(
                         "streaming step '{}' resolved absent input '{}' (D34 violation)",
@@ -2037,12 +2037,12 @@ async fn execute_stream_step(
         )?
     };
 
-    // P7: when the preflight already routed/built meta in parallel with the
+    // When the preflight already routed/built meta in parallel with the
     // pre-layers, skip the serial readiness/meta/pick block.
     let (mut meta, worker_id, clients) = match preflight {
         Some(pf) => (pf.meta, pf.worker_id, pf.clients),
         None => {
-            // D19: ensure the sub-model is loaded, then poll STREAMING
+            // Ensure the sub-model is loaded, then poll STREAMING
             // readiness (pick non-empty) with backoff. A pick failure is a
             // retryable state.
             ensure_sub_model_loaded(state, &step.model, &resolved_version).await?;
@@ -2052,10 +2052,10 @@ async fn execute_stream_step(
                 .ok_or_else(|| {
                     AppError::ModelNotFound(format!("{} version {}", step.model, resolved_version))
                 })?;
-            // E1/D4: ensembles have no streaming form (zero workers) — a
+            // Ensembles have no streaming form (zero workers) — a
             // streaming step calling one is an unsupported combination, not a
-            // readiness problem. Fail fast BEFORE the D19 poll (B5,
-            // 2026-08-28 audit: the poll can never succeed for a workerless
+            // readiness problem. Fail fast BEFORE the poll (the poll
+            // can never succeed for a workerless
             // ensemble, so a check behind it was unreachable — every such
             // request wasted a full backoff round and got the wrong status).
             if mv.model_type == ModelType::Ensemble {
@@ -2078,7 +2078,7 @@ async fn execute_stream_step(
             {
                 // Crash-death gate: a sub-model whose workers have all
                 // exited can never become ready — fail fast instead of
-                // spinning the D19 poll to exhaustion.
+                // spinning the readiness poll to exhaustion.
                 if let Some(o) = state
                     .worker_manager
                     .get_outlier_state(&step.model, &resolved_version)
@@ -2097,8 +2097,8 @@ async fn execute_stream_step(
                         step.model, resolved_version
                     )));
                 }
-                // D19: quick-fail when the remaining budget cannot cover one
-                // more poll — never spin to timeout (E5: the STEP budget).
+                // Quick-fail when the remaining budget cannot cover one
+                // more poll — never spin to timeout (the STEP budget).
                 if let Some(rem) = crate::deadline::remaining(step_deadline) {
                     if rem < delay {
                         return Err(AppError::InferenceTimeout(format!(
@@ -2141,7 +2141,7 @@ async fn execute_stream_step(
             }
 
             // Streaming meta carries no payload — the body rides StreamOpen.data.
-            // B8 (cluster C): the request_id arrives COMPLETE from the caller
+            // The request_id arrives COMPLETE from the caller
             // (single suffix point — tail: `{parent}:{step}` at the
             // open_tail_stream call site; chain: `{parent}:{step}:{seq}` in
             // consume_stream_consumer) — this function never re-suffixes.
@@ -2190,15 +2190,15 @@ async fn execute_stream_step(
     };
 
     // The preflight built meta before the payload was assembled — patch in
-    // the content-type for binary passthrough (B3/E7).
+    // the content-type for binary passthrough.
     if let Some(ct) = &content_type_for_step {
         meta.headers
             .entry("content-type".to_string())
             .or_insert_with(|| ct.clone());
     }
 
-    // D19: final deadline check before opening the stream — an expired
-    // budget must not open one (deadline-exhausted mapping, §4.4; E5: the
+    // Final deadline check before opening the stream — an expired
+    // budget must not open one (deadline-exhausted mapping; the
     // STEP budget).
     if let Some(rem) = crate::deadline::remaining(step_deadline) {
         if rem.is_zero() {
@@ -2215,15 +2215,15 @@ async fn execute_stream_step(
         1,
     );
 
-    // E6 (batch 4, D35): streaming retry is BUILD-WINDOW limited — the
+    // Streaming retry is BUILD-WINDOW limited — the
     // window is send_stream → first non-Error frame; a first-frame Error /
     // build timeout / pre-frame close rebuilds with backoff and a re-pick
     // (can land on a healthy instance), each attempt a fresh stream_id.
-    // Chunk/Start/Done commits the stream (no replay — P5/§6.3). retries == 0
+    // Chunk/Start/Done commits the stream (no replay). retries == 0
     // keeps the historical no-peek path byte-for-byte.
-    // G4: stream concurrency cap for this DAG node's model version — taken
+    // Stream concurrency cap for this DAG node's model version — taken
     // BEFORE any worker stream opens so a capacity rejection has no side
-    // effect to roll back (grpc/rpc/stream.rs:234 "rejected pre-open"
+    // effect to roll back (grpc/rpc/stream.rs "rejected pre-open"
     // parity). One permit per logical stream, held across retry attempts.
     let permit = state
         .inference_queue
@@ -2238,11 +2238,11 @@ async fn execute_stream_step(
             opts.decoupled,
         );
         let chunk_rx = client.send_stream(open_req, stream_id.clone()).await?;
-        // G3: count the stream toward the slot's max_requests budget (per DAG node).
+        // Count the stream toward the slot's max_requests budget (per DAG node).
         state
             .inference_queue
             .record_stream_served(&step.model, &resolved_version, worker_id);
-        // G1/G3: count the in-flight stream on its slot (per DAG node).
+        // Count the in-flight stream on its slot (per DAG node).
         let guard = state
             .worker_manager
             .get_outlier_state(&step.model, &resolved_version)
@@ -2266,9 +2266,9 @@ async fn execute_stream_step(
         .await?
     };
 
-    // D25: chain handles — batch 0 = the tail stream itself as the single
+    // Chain handles — the tail stream itself as the single
     // element (chain[0] === the top-level fields; adapters never read chain).
-    // E6: with retries a first-frame forwarder runs — its AbortHandle is the
+    // With retries a first-frame forwarder runs — its AbortHandle is the
     // teardown point (aborting it drops the receiver, worker idle reclaim).
     let abort = wrapper_abort.unwrap_or_else(|| tokio::spawn(async {}).abort_handle());
     let chain = vec![StreamHandle {
@@ -2282,7 +2282,7 @@ async fn execute_stream_step(
         stream_id,
         cancel_client,
         tail_model: step.model.clone(),
-        // m4: label normalization — explicit versions only; unresolved
+        // Label normalization — explicit versions only; unresolved
         // ("latest"/omitted) records "latest" (no cardinality growth on
         // active drift).
         tail_version: if step.version.is_some() {
@@ -2291,7 +2291,7 @@ async fn execute_stream_step(
             "latest".to_string()
         },
         tail_step: step.name.clone(),
-        // D35 (batch 3): E5 timeout_secs → step wall-clock cap measured from
+        // timeout_secs → step wall-clock cap measured from
         // the open instant; the adapters' recv_chunk overall takes min(client
         // overall, this). None = no step timeout. Absurdly large caps are
         // parse-legal — an unrepresentable Duration degrades to "no cap"
@@ -2301,24 +2301,24 @@ async fn execute_stream_step(
             .and_then(|t| Instant::now().checked_add(Duration::try_from_secs_f64(t).ok()?)),
         chain: Arc::new(std::sync::Mutex::new(chain)),
         abort,
-        // P10: filled by execute_ensemble after open_tail_stream returns.
+        // Filled by execute_ensemble after open_tail_stream returns.
         permit: None,
         inflight_guard,
     })
 }
 
-/// E6 (batch 4, D35): open the step's worker stream under the build-window
+/// Open the step's worker stream under the build-window
 /// retry contract. The window closes when a Chunk/Start/Done frame arrives
 /// (committed) — a first-frame Error, a build timeout, a pre-frame channel
 /// close, or a failing `send_stream` call rebuilds with exponential backoff
 /// and a FRESH worker pick (a retry can land on a healthy instance; the old
 /// stream is cancelled so it never leaks). On exhaustion the committed path
 /// still runs — the first Error frame returns in-stream (the adapter emits
-/// the Error frame + close, §4.4) and a build timeout hands the raw receiver
+/// the Error frame + close) and a build timeout hands the raw receiver
 /// to the adapter (its recv_chunk bounds take over). Because the peek
 /// consumes the first frame, a committed stream is wrapped by a zero-copy
 /// forwarder that re-emits it first — the adapter forward loops stay
-/// unchanged (D25 seam).
+/// unchanged (the seam).
 #[allow(clippy::too_many_arguments)] // stream-open plumbing: state+meta+clients ride together by design
 async fn open_stream_with_retry(
     state: &Arc<InferenceDeps>,
@@ -2331,7 +2331,7 @@ async fn open_stream_with_retry(
     clients: &[Arc<crate::transport::zmq::WorkerZmqClient>],
     mut worker_id: usize,
     retries: u32,
-    // G4: acquired by the caller BEFORE any open (capacity rejection must be
+    // Acquired by the caller BEFORE any open (capacity rejection must be
     // side-effect free); attached to the committed attempt's guard.
     permit: Option<crate::inference_queue::StreamPermit>,
 ) -> Result<
@@ -2348,7 +2348,7 @@ async fn open_stream_with_retry(
     let mut attempt: u32 = 0;
     let mut backoff = Duration::from_millis(50);
     loop {
-        // B6 (cluster C, D35): the first-frame peek bound is recomputed PER
+        // The first-frame peek bound is recomputed PER
         // ATTEMPT from the step deadline's CURRENT remaining budget — the
         // send/peek/backoff of earlier attempts already consumed part of the
         // window, so a per-entry bound would let the last attempt overshoot
@@ -2365,7 +2365,7 @@ async fn open_stream_with_retry(
             Some(meta.clone()),
             opts.decoupled,
         );
-        // E6/D35: the window starts AT send_stream — a build failure is
+        // The window starts AT send_stream — a build failure is
         // retryable (worker crash race), no 4xx/5xx distinction on the
         // streaming wire (there are no status codes).
         let mut rx = match client.send_stream(open_req, stream_id.clone()).await {
@@ -2383,14 +2383,14 @@ async fn open_stream_with_retry(
                 return Err(e);
             }
         };
-        // G3: count this attempt toward the slot's max_requests budget.
+        // Count this attempt toward the slot's max_requests budget.
         state
             .inference_queue
             .record_stream_served(&step.model, resolved_version, worker_id);
-        // G1/G3: count this attempt's stream on its slot. Retry continues
+        // Count this attempt's stream on its slot. Retry continues
         // cancel the stream and drop the guard with it; the committed
         // attempt's guard moves into the first-frame forwarder (or rides the
-        // returned tuple when no forwarder runs). The G4 permit is attached
+        // returned tuple when no forwarder runs). The permit is attached
         // only at the commit points below.
         let attempt_guard = state
             .worker_manager
@@ -2451,7 +2451,7 @@ async fn open_stream_with_retry(
 
         // Committed (Chunk/Start/Done, or Error/close with retries
         // exhausted): preserve the consumed first frame behind a zero-copy
-        // forwarder — capacity aligned with STREAM_CHANNEL_SIZE (D2).
+        // forwarder — capacity aligned with STREAM_CHANNEL_SIZE.
         let (tx, out_rx) = mpsc::channel(64);
         let task = tokio::spawn(async move {
             // The in-flight count releases when this forwarder ends — the
@@ -2478,7 +2478,7 @@ async fn open_stream_with_retry(
     }
 }
 
-/// E6 (batch 4): re-pick a streaming worker for a retry attempt — the same
+/// Re-pick a streaming worker for a retry attempt — the same
 /// pick path as the serial open (fresh pick can land on a healthy instance
 /// after a crash race).
 async fn repick_streaming_worker(
@@ -2520,7 +2520,7 @@ async fn repick_streaming_worker(
 
 #[cfg(test)]
 mod audit_0822_tests {
-    //! Audit (2026-08-22, resource-leak/observability sweep) evidence tests.
+    //! Evidence tests for resource leaks and observability.
     use super::*;
     use crate::callback::CallbackRunner;
     use liteserver_proto::liteserver as pb;
@@ -2552,7 +2552,7 @@ mod audit_0822_tests {
 
     /// Register `model` v1 ready with one worker + ZMQ client (test hook) AND
     /// an inference-queue entry whose `max_concurrent_streams` is 1, so the
-    /// G4 permit is enforced.
+    /// stream permit is enforced.
     async fn register_capped_streaming_model(
         state: &Arc<InferenceDeps>,
         model: &str,
@@ -2667,9 +2667,9 @@ mod audit_0822_tests {
         }
     }
 
-    /// execute_stream_step must take the G4 concurrency permit BEFORE opening
+    /// execute_stream_step must take the concurrency permit BEFORE opening
     /// the worker stream — the gRPC unary-stream path's contract
-    /// ("rejected pre-open", grpc/rpc/stream.rs:234). The old order
+    /// ("rejected pre-open", grpc/rpc/stream.rs). The old order
     /// (send_stream → record → permit) abandoned an already-opened worker
     /// stream on capacity rejection with no cancel: the server-side route
     /// was reaped by the ZMQ actor's orphan sweep, but the worker-side
@@ -2736,12 +2736,12 @@ mod audit_0822_tests {
         );
     }
 
-    /// Audit evidence (streaming surface, control-flow dimension): a step with
+    /// A step with
     /// `stream: true` pointing at an ensemble sub-model is an unsupported
     /// combination and must fail fast with 400 (`InvalidRequestBody`). The check
-    /// at exec.rs:1608-1614 sits after the backoff polling loop (1567-1601),
+    /// at exec.rs sits after the backoff polling loop,
     /// while ensemble-model workers are always empty → `streaming_worker_ready`
-    /// (1436) is always false → the loop can only exit after 30 retries
+    /// is always false → the loop can only exit after 30 retries
     /// (503 ModelNotReady) or a deadline fast-fail (504 InferenceTimeout), so the
     /// check is dead code for its target scenario. The client waits through a
     /// needless backoff round and still gets the wrong status attribution.
@@ -2763,7 +2763,7 @@ mod audit_0822_tests {
 
         let plan = single_stream_step_plan("subens");
         let ctx: HashMap<String, EnsembleValue> = HashMap::new();
-        // A short client deadline keeps the misrouted D19 poll quick (the
+        // A short client deadline keeps the misrouted readiness poll quick (the
         // fast-fail arm fires in ~300ms instead of 30 retries ≈ 15s).
         let deadline_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2902,9 +2902,9 @@ mod audit_0822_tests {
         })
     }
 
-    /// Audit evidence (streaming surface, ordering/data dimension): the
+    /// The
     /// first-frame peek timeout budget `peek_bound` for a retried stream setup
-    /// is computed once outside the loop at exec.rs:1797-1799 from the
+    /// is computed once outside the loop at exec.rs from the
     /// step_deadline remainder at entry, and every retry reuses that stale
     /// value. Earlier attempts' send/peek/backoff already consumed budget, yet
     /// later peeks can still wait until "entry time + the original remainder",
@@ -2970,9 +2970,9 @@ mod audit_0822_tests {
         );
     }
 
-    /// Audit evidence (streaming surface, resource/control-flow dimension):
-    /// forward_stream's per-hop wall-clock bound (exec.rs:936-960) wraps only
-    /// `rx.recv()`; the chunk branch's `tx.send(chunk).await` (967) is
+    /// Streaming path:
+    /// forward_stream's per-hop wall-clock bound wraps only
+    /// `rx.recv()`; the chunk branch's `tx.send(chunk).await` is
     /// unbounded. When the downstream 64-slot channel fills and the consumer
     /// stalls, the hop blocks in send and the deadline can never fire: no Error
     /// frame, no cancel, until the adapter's idle reclaim takes over (with
@@ -3045,14 +3045,14 @@ mod audit_0822_tests {
 
 #[cfg(test)]
 mod audit_d42_d43_streaming_tests {
-    //! /audit (2026-10-15): D42/D43 streaming wiring had NO test at all —
+    //! Streaming passthrough/forwarded-header wiring had NO test at all —
     //! `request_headers` is `Default::default()` in every streaming lib test
     //! and `passthrough` only had a "the config parses" assertion. This test
     //! drives `execute_stream_step` for real and reads back the StreamOpen's
     //! `data` and `meta.headers` as the worker received them:
-    //!   - D43: the payload IS the request root's bytes (streaming fidelity);
-    //!   - D42: an allowlisted header reaches the worker;
-    //!   - R23's double insurance: the assembly-owned content-type wins over
+    //!   - the payload IS the request root's bytes (streaming fidelity);
+    //!   - an allowlisted header reaches the worker;
+    //!   - double insurance: the assembly-owned content-type wins over
     //!     a forwarded one.
     use super::*;
     use crate::callback::CallbackRunner;
@@ -3160,9 +3160,9 @@ mod audit_d42_d43_streaming_tests {
         })
     }
 
-    /// D43 on the streaming path: a `passthrough` tail step ships the request
+    /// On the streaming path: a `passthrough` tail step ships the request
     /// root's bytes verbatim as the StreamOpen payload (no assemble →
-    /// re-serialize), and D42's allowlist reaches the worker's RequestMeta —
+    /// re-serialize), and the allowlist reaches the worker's RequestMeta —
     /// while the endpoint-classified content-type beats a forwarded one.
     #[tokio::test]
     async fn d43_passthrough_stream_payload_and_d42_forwarded_headers() {
@@ -3210,7 +3210,7 @@ mod audit_d42_d43_streaming_tests {
         plan.steps[0].passthrough = true;
         plan.steps[0].forward_headers = vec![
             "x-tenant-id".to_string(),
-            // Bypasses R23 on purpose: the allowlist CANNOT name content-type
+            // Bypasses the allowlist validation on purpose: it CANNOT name content-type
             // in a validated config, so this is the "double insurance" — the
             // seeding order must still let the assembly win.
             "content-type".to_string(),

@@ -57,7 +57,7 @@ fn test_record_latency_caps_at_1000() {
     assert_eq!(deque[0].1, 0.1);
 }
 
-/// P1 AGG-1 evidence (project-resource-leak-sweep-0815.md): `record_latency`
+/// Evidence: `record_latency`
 /// inserts an arbitrary (model, version) key on first touch (:107-132) and
 /// the ONLY cleanup, `remove` (:206-213), is invoked from the loaded-model
 /// unload path. Unknown-model requests (404/401/429/stream-reject) create
@@ -162,7 +162,7 @@ async fn test_all_snapshots_returns_data() {
     assert!(snapshots.is_empty());
 }
 
-// ===== Audit: B2 — QPS counts all status families =====
+// ===== QPS counts all status families =====
 
 /// `compute_qps` must sum `REQUESTS_TOTAL` across all four status
 /// families produced by `status_family` (handlers.rs): 2xx/3xx/4xx/5xx.
@@ -202,7 +202,7 @@ async fn test_qps_counts_all_status_families() {
     assert_eq!(qps, 135.0, "QPS must count 3xx/4xx requests, got {}", qps);
 }
 
-// ===== Audit round2: B1 — underscore in model name must survive the key round-trip =====
+// ===== Underscore in model name must survive the key round-trip =====
 
 /// Model names may contain `_` (validation.rs allows it), so the internal
 /// `model_version` string key is ambiguous: all_snapshots must report the
@@ -264,7 +264,7 @@ async fn test_compare_versions_matches_underscored_model() {
     assert_eq!(cmp.versions[0].version, "1");
 }
 
-// ===== Round2 B2: unload cleanup =====
+// ===== Unload cleanup =====
 
 /// remove() must drop all per-key state (timeline, latency samples, QPS
 /// deltas) so repeated load/unload cycles cannot grow the maps.
@@ -300,7 +300,7 @@ async fn test_remove_clears_all_key_state() {
         .contains_key(&k("rm_model", "1")));
 }
 
-// ===== Round2 B6: configurable windows =====
+// ===== Configurable windows =====
 
 /// configure() resizes the timeline ring (and a 0s sample interval
 /// disables throttling so successive samples land).
@@ -328,7 +328,7 @@ fn test_configure_p99_max_samples() {
     assert_eq!(entry.value().lock().unwrap().len(), 3);
 }
 
-// ===== M3: extended timeline fields =====
+// ===== Extended timeline fields =====
 
 /// in_flight / worker_saturation / rss_mb are read from the existing
 /// Prometheus gauges at sample time (zero new recording points).
@@ -508,7 +508,7 @@ async fn test_sample_ttft_tbt_p99_zero_without_traffic() {
     assert_eq!(entries[0].tbt_p99_ms, 0.0);
 }
 
-// ===== M2/L1: tick-level sampling =====
+// ===== Tick-level sampling =====
 
 /// Spin one core for `dur` so process CPU seconds measurably advance.
 fn burn_cpu(dur: std::time::Duration) {
@@ -520,7 +520,7 @@ fn burn_cpu(dur: std::time::Duration) {
     std::hint::black_box(acc);
 }
 
-/// M2: cpu_percent is process-wide, so every key sampled in the same tick
+/// cpu_percent is process-wide, so every key sampled in the same tick
 /// must report the SAME value from one shared rate window. Per-key
 /// computation made the 2nd+ key's window a few milliseconds, turning
 /// cpu_percent into noise spikes on multi-version deployments.
@@ -551,7 +551,7 @@ async fn test_sample_tick_shares_cpu_percent_across_keys() {
     );
 }
 
-/// L1: one tick samples every loaded key (the server loop entry point).
+/// One tick samples every loaded key (the server loop entry point).
 #[tokio::test]
 async fn test_sample_tick_records_all_keys() {
     use crate::metrics::prometheus;
@@ -564,7 +564,7 @@ async fn test_sample_tick_records_all_keys() {
     }
 }
 
-// ===== M3: step downsampling =====
+// ===== Step downsampling =====
 
 fn m3_entries(n: usize) -> Vec<TimelineEntry> {
     (0..n)
@@ -618,7 +618,7 @@ fn test_downsample_step_zero_treated_as_one() {
     assert_eq!(out.len(), 4);
 }
 
-// ===== M3: coverage =====
+// ===== Coverage =====
 
 #[test]
 fn test_coverage_secs_reflects_configure() {
@@ -628,7 +628,7 @@ fn test_coverage_secs_reflects_configure() {
     assert_eq!(agg.sample_interval_secs(), 60);
 }
 
-/// remove() must also drop the M3 rate-baseline state for the key.
+/// remove() must also drop the rate-baseline state for the key.
 #[tokio::test]
 async fn test_remove_clears_m3_rate_state() {
     use crate::metrics::prometheus;
@@ -671,9 +671,9 @@ fn test_p99_window_age_eviction() {
     assert_eq!(deque[0].1, 0.7);
 }
 
-// ===== audit repro: first-sample rate spike =====
+// ===== First-sample rate spike =====
 
-/// Audit M1: a counter that advanced BEFORE the sampler's first tick
+/// A counter that advanced BEFORE the sampler's first tick
 /// (model loaded and serving before the timeline task started) must
 /// establish the baseline — like qps (unwrap_or(current)) and tokens
 /// (unwrap_or(t)) already do — not rate the lifetime counter over the
@@ -699,7 +699,7 @@ async fn test_first_sample_after_traffic_baselines_retry_counter() {
     );
 }
 
-/// Audit M1, stream-bytes path: same zero-baseline bug via the
+/// Stream-bytes path: same zero-baseline bug via the
 /// counter_family_sum branch (10MB streamed pre-sample must not report
 /// as ~10GB/s on the first point).
 #[tokio::test]

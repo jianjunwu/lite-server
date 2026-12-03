@@ -1,7 +1,7 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! C4 runtime parity: one core, a Python worker and a Rust worker, one wire.
+//! Runtime parity: one core, a Python worker and a Rust worker, one wire.
 //!
 //! Boots both runtimes with the same deterministic OpenAI model and compares
 //! the normalized responses for unary and streamed chat, text completions, and

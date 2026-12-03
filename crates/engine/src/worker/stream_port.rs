@@ -148,11 +148,11 @@ async fn prepare_stream(
         PickError::WorkerRecycling(msg) => AppError::WorkerRecycling(msg),
     })?;
 
-    // G4: stream concurrency cap — rejected pre-open (429 / ResourceExhausted).
+    // Stream concurrency cap — rejected pre-open (429 / ResourceExhausted).
     let permit = deps
         .inference_queue
         .try_acquire_stream_permit(model_name, resolved_version)?;
-    // G1/G3: count the in-flight stream on its slot from open until the
+    // Count the in-flight stream on its slot from open until the
     // session drops the guard — the recycle drain waits on this.
     let inflight_guard =
         outlier.map(|o| StreamInflightGuard::new(o, worker_id).with_permit(permit));
@@ -161,7 +161,7 @@ async fn prepare_stream(
         return Err(AppError::WorkerCrashed("invalid worker index".to_string()));
     }
 
-    // S8: per-worker dispatch count (recorded after a successful pick).
+    // Per-worker dispatch count (recorded after a successful pick).
     prometheus::record_worker_inference(model_name, resolved_version, worker_id, 1);
 
     Ok(PreparedStream {
@@ -184,7 +184,7 @@ async fn finish_open(
         .client
         .send_stream(open_req, stream_id.clone())
         .await?;
-    // G3: count the stream toward the slot's max_requests budget.
+    // Count the stream toward the slot's max_requests budget.
     deps.inference_queue
         .record_stream_served(&model, &version, prepared.worker_id);
 

@@ -370,7 +370,7 @@ mod tests {
         assert!(wm.get_routes("m", "1").await.is_empty());
     }
 
-    // ===== Task F: pick_streaming_worker (B3 hint consumption) =====
+    // ===== pick_streaming_worker (hint consumption) =====
 
     use std::collections::HashMap;
     use std::time::Duration;
@@ -476,7 +476,7 @@ mod tests {
         );
     }
 
-    // ===== Audit tests =====
+    // ===== Sequence-id recording edge cases =====
 
     /// Data dimension: the streaming direct path must not treat the proto3
     /// zero value `Some("")` as a real sequence either. Today `record("", ...)`
@@ -495,7 +495,7 @@ mod tests {
         );
     }
 
-    // ===== Rolling-recycle routing gates (G2) =====
+    // ===== Rolling-recycle routing gates =====
     // A slot claimed for rolling recycle is draining/stopping; routing a new
     // stream onto it gets the stream killed moments after open. The queue path
     // already skips recycling slots — streaming picks must too.

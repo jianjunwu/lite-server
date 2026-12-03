@@ -1,4 +1,4 @@
-//! P8-1 `sequence_id` cross-request worker affinity.
+//! `sequence_id` cross-request worker affinity.
 //!
 //! [`SequenceRegistry`] remembers which worker last served a `sequence_id` for a
 //! given `(model, version)` so subsequent same-`sequence_id` requests can be

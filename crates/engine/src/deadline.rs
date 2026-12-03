@@ -66,7 +66,7 @@ fn now_unix_ns() -> i64 {
 
 /// `now + secs` as an absolute UNIX-ns deadline.
 fn from_relative_secs(secs: f64) -> i64 {
-    // B1: a huge-but-finite client timeout (e.g. 1e10 s ≈ 317 years) saturates
+    // A huge-but-finite client timeout (e.g. 1e10 s ≈ 317 years) saturates
     // the f64→i64 cast to i64::MAX; a plain `+` then overflows (debug panic,
     // release wrap to a negative deadline = every wait expires instantly).
     // Saturate instead: an effectively-infinite deadline stays in the future.
@@ -166,7 +166,7 @@ pub fn to_instant(unix_ns: Option<i64>) -> Option<Instant> {
     Instant::now().checked_add(remaining(unix_ns)?)
 }
 
-/// D35 (E5, ensemble batch 3): fold two optional wall-clock caps — the
+/// Fold two optional wall-clock caps — the
 /// tighter one wins. The adapters combine their client-derived overall
 /// deadline with an ensemble step's `timeout_secs` cap before the forward
 /// loop spawns.
@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn stream_meta_unix_ns_gates_on_client_specified() {
-        // B1 (cluster A): the fallback value never reaches a stream meta.
+        // The fallback value never reaches a stream meta.
         let client = resolve_from_http(&hmap(&[("x-lite-timeout", "5")]), 30.0);
         assert_eq!(client.stream_meta_unix_ns(), client.unix_ns);
         let fallback = resolve_from_http(&hmap(&[]), 30.0);

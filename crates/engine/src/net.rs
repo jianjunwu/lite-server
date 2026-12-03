@@ -1,7 +1,7 @@
 //! Transport-neutral socket tuning shared by the plaintext, TLS, and gRPC
 //! accept loops.
 
-/// L5 (resource-leak-plan): OS-level TCP keepalive on an accepted socket —
+/// OS-level TCP keepalive on an accepted socket —
 /// half-open peers (dead client, dropped NAT state) are reaped by the kernel
 /// even when no application frame is in flight. Fixed policy (idle 60s,
 /// interval 10s, 3 probes), deliberately not a knob (simple-first).

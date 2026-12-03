@@ -63,7 +63,7 @@ fn unique_tmp(tag: &str) -> std::path::PathBuf {
 }
 
 /// Pack a minimal model fixture into a `.lma` artifact via the Python CLI
-/// (same fixture style as src/http/handlers/files.rs mod tests).
+/// (same fixture style as crates/transport-http/src/http/handlers/files.rs mod tests).
 async fn pack_fixture_lma(tmp: &std::path::Path, name: &str, version: &str) -> Vec<u8> {
     let version_dir = tmp.join("src").join(name).join(version);
     tokio::fs::create_dir_all(&version_dir).await.unwrap();

@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use super::*;
 
-/// E6 (batch 4): the retry sleep — None when the step budget cannot cover
-/// it (fast-fail instead of sleeping into the deadline, §4.4 deadline row).
+/// The retry sleep — None when the step budget cannot cover
+/// it (fast-fail instead of sleeping into the deadline).
 pub(crate) fn retry_sleep_budget(
     step_deadline: Option<i64>,
     backoff: Duration,
@@ -24,7 +24,7 @@ pub(crate) fn retry_sleep_budget(
     }
 }
 
-/// D43 (R24): the outbound payload of a `passthrough` step — the request root
+/// The outbound payload of a `passthrough` step — the request root
 /// verbatim (see `EnsembleExecOpts.request_body`). Every endpoint fills that
 /// field, so the error arm is a type-level backstop.
 pub(crate) fn passthrough_payload(
@@ -45,13 +45,13 @@ pub(crate) fn passthrough_payload(
 /// typed operation. `payload` is the serialized body — empty for streaming,
 /// where the body rides StreamOpen.data.
 ///
-/// P-TRACE: the builder injects the ACTIVE span's trace context, so callers
+/// The builder injects the ACTIVE span's trace context, so callers
 /// MUST invoke this while the step's `ensemble.step` span is entered — that is
 /// what makes the worker a child of the step span (and overwrites any
 /// client-supplied traceparent with the step's).
 ///
 /// The request_id passed in is ALREADY the full step-scoped id (callers append
-/// `:{step}` or `:{step}:{chunk_seq}` for pipeline sub-calls, D20) — no
+/// `:{step}` or `:{step}:{chunk_seq}` for pipeline sub-calls) — no
 /// suffixing here so pipeline chunk calls can carry their own seq.
 pub(crate) fn build_step_meta(
     request_id: &str,
@@ -66,7 +66,7 @@ pub(crate) fn build_step_meta(
             headers: &crate::application::ir::ProtocolHeaders::new(step_headers),
             client_ip,
             request_id,
-            // P-DEADLINE cascade: child step shares the parent deadline so a
+            // Deadline cascade: child step shares the parent deadline so a
             // single step cannot exceed it (budget = parent − elapsed).
             deadline_unix_ns,
             sequence_id: None,
@@ -76,7 +76,7 @@ pub(crate) fn build_step_meta(
     )
 }
 
-/// P9: cheap size estimate for with_capacity — recursive walk, no allocation
+/// Cheap size estimate for with_capacity — recursive walk, no allocation
 /// (numbers fall back to a fixed f64-bound; the estimate only needs to be
 /// within a constant factor of the serialized size to eliminate the realloc
 /// chain in assemble_step_payload).
@@ -102,28 +102,28 @@ fn json_value_len_estimate(v: &serde_json::Value) -> usize {
     }
 }
 
-/// B3 (E7): step input assembly — three branches.
+/// Step input assembly — three branches.
 ///   all Json                                → build a JSON object (historical path)
 ///   exactly one input, a whole Binary       → raw bytes passthrough + content-type
 ///   any other combination involving Binary  → 400 (Option B scope)
 ///
-/// E3 (batch 3): `params` merge into the assembled JSON object AFTER the
+/// `params` merge into the assembled JSON object AFTER the
 /// inputs — params win on key conflicts. The merge only shapes the payload
-/// layer (m3: it never touches the sub-model's own model_defaults/server
+/// layer (it never touches the sub-model's own model_defaults/server
 /// overrides). Binary assembly has no params semantics — a non-empty params
 /// on a Binary step is rejected here (the input type is only decidable at
 /// assembly; this is the earliest enforcement point).
 ///
-/// P9: the Json branch pre-sizes its buffer from a cheap estimate (no
+/// The Json branch pre-sizes its buffer from a cheap estimate (no
 /// realloc chain) and hands the Vec straight to `Bytes` (ownership transfer,
-/// zero copy — the queue payload stays Bytes end-to-end, §1.4); the Binary
-/// branch passes the Bytes through by refcount (P2: the old `to_vec` copy is
+/// zero copy — the queue payload stays Bytes end-to-end); the Binary
+/// branch passes the Bytes through by refcount (the old `to_vec` copy is
 /// gone).
 pub(crate) fn assemble_step_payload(
     step_name: &str,
     resolved: &HashMap<String, EnsembleValue>,
     params: &HashMap<String, Value>,
-    // MIMO (R11/R12): parse-decided mode — Some = static dispatch (no
+    // MIMO: parse-decided mode — Some = static dispatch (no
     // runtime type branches); None = legacy dynamic dispatch (the historical
     // runtime checks stay byte-identical).
     mode: Option<InputMode>,
@@ -134,7 +134,7 @@ pub(crate) fn assemble_step_payload(
         .count();
 
     // MIMO: the static environment pre-decided the branch — the runtime
-    // checks below are unreachable for Some(mode) (R12/R9 parse-guaranteed).
+    // checks below are unreachable for Some(mode) (parse-guaranteed).
     match mode {
         Some(InputMode::GroupJson) => {
             return assemble_group_json(step_name, resolved, params);
@@ -162,14 +162,14 @@ pub(crate) fn assemble_step_payload(
     )))
 }
 
-/// MIMO (R12): GroupJson assembly — all-Json inputs build one object (E3
-/// params override after the inputs). Shared by the static dispatch and the
+/// MIMO: GroupJson assembly — all-Json inputs build one object —
+/// params override after the inputs. Shared by the static dispatch and the
 /// legacy dynamic path (identical bytes).
 ///
-/// P2/P8 (batch 6): raw-resident values splice their ORIGINAL bytes into the
+/// Raw-resident values splice their ORIGINAL bytes into the
 /// assembled payload — no parse, no re-serialize on the hot path. Keys emit
 /// in sorted order (the historical serde_json::Map ordering) so the bytes
-/// are identical to the pre-P2 path.
+/// are identical to the historical path.
 pub(crate) fn assemble_group_json(
     _step_name: &str,
     resolved: &HashMap<String, EnsembleValue>,
@@ -186,7 +186,7 @@ pub(crate) fn assemble_group_json(
                 ValueSource::Param(v) => json_value_len_estimate(v),
                 ValueSource::Input(EnsembleValue::RawJson(raw)) => raw.bytes.len(),
                 // Unreachable: legacy routes here only with binary_count == 0;
-                // static GroupJson is parse-checked (R12).
+                // static GroupJson is parse-checked.
                 ValueSource::Input(EnsembleValue::Binary(..) | EnsembleValue::Envelope { .. }) => {
                     unreachable!()
                 }
@@ -194,7 +194,7 @@ pub(crate) fn assemble_group_json(
         }
     }
 
-    // E3: constant step params override the assembled inputs on key conflict.
+    // Constant step params override the assembled inputs on key conflict.
     let mut merged: HashMap<&str, ValueSource> = resolved
         .iter()
         .map(|(k, v)| (k.as_str(), ValueSource::Input(v)))
@@ -240,14 +240,14 @@ pub(crate) fn assemble_group_json(
     Ok((bytes::Bytes::from(buf), None))
 }
 
-/// MIMO (R12/D8): BinaryPassThrough assembly — the sole whole Binary input's
-/// bytes pass through (D8's bounded internal binary flow).
+/// MIMO: BinaryPassThrough assembly — the sole whole Binary input's
+/// bytes pass through (the bounded internal binary flow).
 fn assemble_binary_passthrough(
     step_name: &str,
     resolved: &HashMap<String, EnsembleValue>,
     params: &HashMap<String, Value>,
 ) -> Result<(bytes::Bytes, Option<String>), AppError> {
-    // Unreachable under R9 in static mode — kept as the defensive mirror of
+    // Unreachable in static mode — kept as the defensive mirror of
     // the legacy runtime check.
     if !params.is_empty() {
         return Err(AppError::InvalidRequestBody(format!(
@@ -258,14 +258,14 @@ fn assemble_binary_passthrough(
     let (data, ct, ..) = match resolved.values().next().unwrap() {
         EnsembleValue::Binary(data, ct, ..) => (data.clone(), ct.clone()),
         // Unreachable: legacy routes here only with a sole binary value;
-        // static BinaryPassThrough is parse-checked (R12).
+        // static BinaryPassThrough is parse-checked.
         _ => unreachable!(),
     };
     Ok((data, Some(ct)))
 }
 
-/// B3 (E8): typed step output — mirrors the unary media_type dispatch
-/// (inference.rs:266-267). A non-JSON media_type declares the payload opaque
+/// Typed step output — mirrors the unary media_type dispatch
+/// (inference.rs). A non-JSON media_type declares the payload opaque
 /// bytes; the JSON path is validated and errors are NOT swallowed (the old
 /// code collapsed invalid JSON to `{}` — this is the regression pin).
 pub(crate) fn parse_step_output(
@@ -294,14 +294,14 @@ pub(crate) fn parse_step_output(
     }
 }
 
-/// MIMO (D10, batch 4①: the binary half): materialize a step's raw worker
+/// MIMO (the binary half): materialize a step's raw worker
 /// response into its declared named outputs — context keys are `step.alias`
 /// (an undeclared step keeps the single `step` key). Binary alias semantics
-/// (R6): path-less = the whole response (worker non-JSON media_type);
+/// path-less = the whole response (worker non-JSON media_type);
 /// path-specified = a `$binary_b64` marker object at that JSON path. A
 /// type mismatch (declared binary / worker JSON, or vice versa) is an
-/// ordinary step error (I3's runtime failure #1 — on_error semantics apply).
-/// Json aliases land with MIMO② — the declaration shape is already final.
+/// ordinary step error (on_error semantics apply).
+/// Json aliases land with MIMO — the declaration shape is already final.
 pub(crate) fn materialize_step_outputs(
     step: &EnsembleStep,
     raw: EnsembleValue,
@@ -313,7 +313,7 @@ pub(crate) fn materialize_step_outputs(
             meta,
         });
     };
-    // P2 (batch 6): a declared step over a NESTED child's raw-resident
+    // A declared step over a NESTED child's raw-resident
     // outcome parses before projection (unary workers never produce raw for
     // declared steps — unary_response_to_value forces the parse — but the
     // child's build_response may hand over raw bytes).
@@ -371,8 +371,8 @@ pub(crate) fn materialize_step_outputs(
                 out.push((key, EnsembleValue::Binary(bytes, ct, None, None)));
             }
             (EnsembleValue::Json(v), InputType::Json) => {
-                // MIMO② (D10): the default path is `$.<alias>`; an explicit
-                // path projects the Json pointer subset (D29).
+                // MIMO: the default path is `$.<alias>`; an explicit
+                // path projects the Json pointer subset.
                 let path = d.path.as_deref().unwrap_or(alias);
                 let projected = project_json_path(v, path).map_err(|_| {
                     AppError::InvalidRequestBody(format!(
@@ -387,7 +387,7 @@ pub(crate) fn materialize_step_outputs(
                     "envelope reached step materialization".to_string(),
                 ));
             }
-            // P2 (batch 6): declared steps always parse (raw residency only
+            // Declared steps always parse (raw residency only
             // applies to undeclared steps).
             (EnsembleValue::RawJson(_), _) => {
                 unreachable!("declared steps never receive raw-resident values")
@@ -397,7 +397,7 @@ pub(crate) fn materialize_step_outputs(
     Ok(StepResults { values: out, meta })
 }
 
-/// E6 (batch 4): retry classification — only transient worker-side failures
+/// Retry classification — only transient worker-side failures
 /// retry. 5xx model errors (upstream overload/crash race) and timeouts are
 /// transient; 4xx is a deterministic client contract (retrying cannot fix
 /// it), queue pressure retrying makes worse, and crashes/readiness belong to
@@ -419,31 +419,31 @@ pub(crate) async fn execute_step(
     context: &HashMap<String, EnsembleValue>,
     request_id: &str,
     client_ip: &str,
-    // D42 (R23): the parent request's header pool (see `EnsembleExecOpts`) —
+    // The parent request's header pool (see `EnsembleExecOpts`) —
     // consulted only through `step.forward_headers`. An `Arc` so a nested
-    // ensemble can inherit the very same pool (D45) without a deep copy.
+    // ensemble can inherit the very same pool without a deep copy.
     request_headers: &Arc<HashMap<String, String>>,
-    // D43 (R24): the request root's raw bytes — a `passthrough` step's payload
+    // The request root's raw bytes — a `passthrough` step's payload
     // — plus the media type the endpoint classified for them.
     request_body: Option<&bytes::Bytes>,
     request_content_type: Option<&str>,
     deadline_unix_ns: Option<i64>,
     snapshot: &Arc<VersionSnapshot>,
-    depth: u32, // E1: nesting depth — +1 on recursion into an ensemble step
-    ancestors: &[(String, String)], // E1: THIS branch's nesting chain (B1: never shared across sibling branches)
+    depth: u32, // nesting depth — +1 on recursion into an ensemble step
+    ancestors: &[(String, String)], // THIS branch's nesting chain (never shared across sibling branches)
 ) -> Result<StepResults, AppError> {
-    // E4/D15: resolve the sub-model version at execution time — explicit
+    // Resolve the sub-model version at execution time — explicit
     // versions as-is, unresolved ("latest"/omitted) via the request-scoped
     // snapshot (first resolution per model wins; registry active is the only
-    // source, D27). Every readiness/queue/registry call below uses the
+    // source). Every readiness/queue/registry call below uses the
     // resolved version.
     let resolved_version = snapshot.resolve(&state.registry, step)?;
 
-    // E5 (batch 3): the step's wall-clock cap — the meta cascade and the
+    // The step's wall-clock cap — the meta cascade and the
     // response wait below are bounded by min(parent deadline, now +
     // timeout_secs).
     let step_deadline = step_effective_deadline(deadline_unix_ns, step.timeout_secs);
-    // E5: a cap that expired BEFORE submit fails fast (§4.4 deadline row).
+    // A cap that expired BEFORE submit fails fast.
     if let Some(rem) = crate::deadline::remaining(step_deadline) {
         if rem.is_zero() {
             return Err(AppError::InferenceTimeout(format!(
@@ -453,7 +453,7 @@ pub(crate) async fn execute_step(
         }
     }
 
-    // D43 (R24): a passthrough step ships the request root verbatim. The
+    // A passthrough step ships the request root verbatim. The
     // assembler is bypassed entirely — no input resolution, no re-serialize —
     // so key order, whitespace and number formatting reach the sub-model
     // exactly as the client sent them.
@@ -482,7 +482,7 @@ pub(crate) async fn execute_step(
             }
         }
 
-        // MIMO (R11/R12): static input-mode dispatch in declared configs; legacy
+        // MIMO: static input-mode dispatch in declared configs; legacy
         // configs keep the dynamic runtime dispatch (byte-identical).
         assemble_step_payload(
             &step.name,
@@ -537,13 +537,13 @@ pub(crate) async fn execute_step(
                 step.model, resolved_version
             )));
         }
-        // D4: a nested ensemble must not contain streaming steps (the
+        // A nested ensemble must not contain streaming steps (the
         // combination is out of scope — checked before recursing so the
-        // error names the offending child DAG). E8-1: a dags-form child is a
+        // error names the offending child DAG). A dags-form child is a
         // pure container whose outer plan has EMPTY steps — the check
         // inspects the SELECTED set (indexing the outer plan would panic).
         let child_container = get_ensemble_plan(&state, &step.model, &resolved_version).await?;
-        // Parse the payload value once — D41 selector resolution and the
+        // Parse the payload value once — selector resolution and the
         // child payload build below share it (binary passthrough stays
         // unparsed; no selector field is addressable on bytes).
         let child_value: Option<Value> = match &content_type_for_step {
@@ -555,16 +555,16 @@ pub(crate) async fn execute_step(
                 ))
             })?),
         };
-        // D41: nested calls carry no header selector (D38), so a child with a
+        // Nested calls carry no header selector, so a child with a
         // body-field selector resolves it against the assembled payload —
-        // the D4 check below must consult the SAME set execution selects.
+        // the no-streaming check below must consult the SAME set execution selects.
         let nested_selector = match (&child_container.dag_selector, &child_value) {
             (Some(path), Some(v)) => {
                 resolve_dag_selector_from_value(&EnsembleValue::Json(v.clone()), path)?
             }
             _ => None,
         };
-        // D41 debuggability parity with the top-level funnel (exec.rs
+        // Debuggability parity with the top-level funnel (exec.rs
         // select_dag_set map_err): a body-resolved unknown name's 400 names
         // the child's source ref — otherwise the client cannot tell the
         // value came from the body, not a header nested calls never carry.
@@ -591,10 +591,10 @@ pub(crate) async fn execute_step(
             Some(ct) => EnsembleValue::Binary(payload_bytes.clone(), ct.clone(), None, None),
             None => {
                 let v = child_value.expect("json payload parsed above");
-                // R17: a child declaring `inputs` consumes the parent's
+                // A child declaring `inputs` consumes the parent's
                 // assembled group object as its NAMED-INPUT map (keys =
                 // input names, no $inputs wrapper) — reframe it as the
-                // KServe envelope so the child's single parse point (R18)
+                // KServe envelope so the child's single parse point
                 // validates it (unknown key / missing required → 400).
                 if child_plan.inputs_decl.is_some() {
                     let Value::Object(map) = v else {
@@ -618,19 +618,19 @@ pub(crate) async fn execute_step(
         let child_opts = EnsembleExecOpts {
             client_ip: client_ip.to_string(),
             deadline_unix_ns,
-            // Inert here: nested ensembles are unary-only (D4), and the flag
+            // Inert here: nested ensembles are unary-only, and the flag
             // only gates streaming steps.
             deadline_client_specified: false,
-            decoupled: false, // the child is unary-only (D4)
-            // D41: the selector resolved above (None = header absent and no
+            decoupled: false, // the child is unary-only
+            // The selector resolved above (None = header absent and no
             // body-field selector configured) — execution selects the same
-            // set the D4 check consulted.
+            // set the no-streaming check consulted.
             dag_selector: nested_selector,
-            // D45 (R23): the child inherits the SAME header pool. The
+            // The child inherits the SAME header pool. The
             // reachable surface does not widen — each child step still only
             // receives what its own `forward_headers` allowlist names.
             request_headers: Arc::clone(request_headers),
-            // D43: the child's request root is the payload this step just
+            // The child's request root is the payload this step just
             // assembled, so a grandchild `passthrough` step forwards THAT,
             // not the outer request body — and its media type is the one this
             // step's own assembly classified.
@@ -648,9 +648,9 @@ pub(crate) async fn execute_step(
             depth + 1,
             ancestors.to_vec(),
         );
-        // E5 (batch 3): the step wall-clock cap bounds the nested run too —
+        // The step wall-clock cap bounds the nested run too —
         // the child execution IS this step's execution, same local timeout
-        // wrap as the unary response wait below. E1's "recursion shares the
+        // wrap as the unary response wait below. The "recursion shares the
         // PARENT deadline" is preserved: child_opts still carries the parent
         // deadline; the cap is enforced here at the step boundary.
         let outcome = match crate::deadline::remaining(step_deadline) {
@@ -666,10 +666,10 @@ pub(crate) async fn execute_step(
             None => nested.await?,
         };
         return match outcome {
-            // D44: a nested ensemble's output meta floats up as THIS step's
+            // A nested ensemble's output meta floats up as THIS step's
             // meta — the child's output step is the step's real worker.
             EnsembleOutcome::Unary(v, meta) => materialize_step_outputs(step, v, meta),
-            // Unreachable under D4 (child plans with streaming are rejected
+            // Unreachable (child plans with streaming are rejected
             // above) — kept as the type-level backstop.
             EnsembleOutcome::Stream(_) => Err(AppError::Internal(
                 "nested ensemble returned a stream (D4 violation)".to_string(),
@@ -696,7 +696,7 @@ pub(crate) async fn execute_step(
     // Seed from the parent request pool FIRST — the two blocks
     // below overwrite, so a server-set header always wins over a forwarded one.
     seed_forwarded_headers(&mut step_headers, &step.forward_headers, request_headers);
-    // B3 (E7): when the step input is binary, tell the worker via content-type.
+    // When the step input is binary, tell the worker via content-type.
     if let Some(ref ct) = content_type_for_step {
         step_headers.insert("content-type".to_string(), ct.clone());
     }
@@ -705,7 +705,7 @@ pub(crate) async fn execute_step(
             "ensemble.step",
             step = %step.name,
             model = %step.model,
-            // m6 (E1): nesting depth so an abnormal fan-out is discoverable.
+            // Nesting depth so an abnormal fan-out is discoverable.
             depth = depth,
             trace_id = tracing::field::Empty,
             span_id = tracing::field::Empty,
@@ -721,7 +721,7 @@ pub(crate) async fn execute_step(
         )
     };
 
-    // E6 (batch 4): worker-inference retry loop — submit → bounded wait →
+    // Worker-inference retry loop — submit → bounded wait →
     // classify. Retryable errors (5xx/timeout, is_retryable_error) re-enter
     // with exponential backoff and a fresh uid (queue identity) while the
     // payload (Bytes refcount) and meta (Arc clone) are reused. 4xx, queue
@@ -757,7 +757,7 @@ pub(crate) async fn execute_step(
         {
             Ok(()) => {}
             Err(crate::inference_queue::QueueError::Full) => {
-                // E6: queue pressure is NOT retryable (a retry adds pressure).
+                // Queue pressure is NOT retryable (a retry adds pressure).
                 return Err(AppError::QueueFull(format!(
                     "Queue full for {} {}",
                     step.model, resolved_version
@@ -772,7 +772,7 @@ pub(crate) async fn execute_step(
         }
 
         let result = async {
-            // P-DEADLINE cascade (E5): bound this attempt by the STEP
+            // Deadline cascade: bound this attempt by the STEP
             // deadline's remaining budget — min(parent, now + timeout_secs).
             // None = no deadline → unbounded inner wait, outer DAG bound
             // still applies via execute_ensemble's total_budget.
@@ -810,8 +810,8 @@ pub(crate) async fn execute_step(
             Ok((value, meta)) => return materialize_step_outputs(step, value, meta),
             Err(e) => {
                 if attempt < step.retries && is_retryable_error(&e) {
-                    // E6: don't sleep past the step budget — the next attempt
-                    // would fail immediately anyway (fast-fail, §4.4 deadline
+                    // Don't sleep past the step budget — the next attempt
+                    // would fail immediately anyway (fast-fail, deadline
                     // row semantics).
                     if let Some(rem) = crate::deadline::remaining(step_deadline) {
                         if rem < backoff {
@@ -829,9 +829,9 @@ pub(crate) async fn execute_step(
     }
 }
 
-/// E6 (batch 4): map a unary queue response to the step value (extracted
+/// Map a unary queue response to the step value (extracted
 /// from execute_step so the retry loop can classify the error before
-/// deciding). B3: typed output; §4.4 status mapping — a numeric Status.message
+/// deciding). Typed output; status mapping — a numeric Status.message
 /// → ModelError (4xx passes through, 5xx maps 500), a non-numeric message
 /// means the worker itself is broken → WorkerCrashed.
 pub(crate) fn unary_response_to_value(
@@ -842,19 +842,19 @@ pub(crate) fn unary_response_to_value(
     match response.payload {
         Some(pb::response::Payload::Single(single)) => {
             let code = WorkerResponseStatus::from_status(single.status.as_ref());
-            // D44: the Ok-path mirror of the error path's `ModelErrorData`
+            // The Ok-path mirror of the error path's `ModelErrorData`
             // headers (below) — the worker's response metadata is captured
             // rather than dropped, so the OUTPUT step's copy can reach the
             // client.
             let meta = StepResponseMeta::from_worker(single.status_code, &single.headers);
             match code {
                 WorkerResponseStatus::Ok => {
-                    // P2 (batch 6): a raw-eligible (pass-through schema)
+                    // A raw-eligible (pass-through schema)
                     // JSON response stays unparsed Bytes in the context —
                     // field access parses lazily. Whole refs splice the
                     // bytes, so raw residency REQUIRES well-formed JSON:
                     // a borrowed RawValue parse validates without
-                    // materializing (C5 — invalid JSON keeps the historical
+                    // materializing (invalid JSON keeps the historical
                     // parse error channel via parse_step_output; splicing it
                     // would produce malformed/injected downstream payloads).
                     let is_binary = !single.media_type.is_empty()
@@ -870,7 +870,7 @@ pub(crate) fn unary_response_to_value(
                             meta,
                         ))
                     } else {
-                        // B3 (E8): typed output (see parse_step_output).
+                        // Typed output (see parse_step_output).
                         parse_step_output(step_name, single).map(|v| (v, meta))
                     }
                 }
@@ -886,11 +886,11 @@ pub(crate) fn unary_response_to_value(
                             }
                         })
                         .unwrap_or_else(|| "unknown worker error".to_string());
-                    // §4.4: the worker carries the numeric HTTP status in
+                    // The worker carries the numeric HTTP status in
                     // Status.message (common._make_error_response). Parity
-                    // with the unary queue path (inference.rs:425-465): a
+                    // with the unary queue path (inference.rs): a
                     // numeric status → ModelError (4xx passes through, 5xx
-                    // maps 500 — B3, never sanitized to 503); a non-numeric
+                    // maps 500 — never sanitized to 503); a non-numeric
                     // message means the worker itself is broken →
                     // WorkerCrashed.
                     match msg.parse::<u16>() {

@@ -15,7 +15,7 @@ pub const REDACTED: &str = "***";
 /// so clients can still show "N keys configured" without seeing the keys.
 pub const REDACTED_SUBTREES: &[&str] = &["policies.auth.keys"];
 
-/// Server config secrets (M5): the literal secret leaf of every
+/// Server config secrets: the literal secret leaf of every
 /// `EndpointControl::Key` cell, plus telemetry OTLP auth headers (a
 /// header→token map, redacted wholesale). The env-var NAME (`value_env`) and
 /// file PATH (`value_file`) variants are not secrets and stay visible.
@@ -180,7 +180,7 @@ fn redaction_placeholder_path(patch: &Value, path: &str) -> Option<String> {
     }
 }
 
-/// Shared core for the HTTP handler and (M1) the gRPC GetModelConfig RPC.
+/// Shared core for the HTTP handler and the gRPC GetModelConfig RPC.
 impl AdminUseCase {
     pub async fn model_version_config_json(
         &self,
@@ -338,7 +338,7 @@ pub enum ConfigPatchError {
     /// The reload after a successful write failed; carries whether the file
     /// rollback actually succeeded so the response never claims otherwise.
     /// `restored` reports whether the version was brought back up with the
-    /// previous config (H2 service recovery) — a false here means the model
+    /// previous config — a false here means the model
     /// is NOT serving and needs manual intervention.
     ReloadFailed {
         message: String,
@@ -550,7 +550,7 @@ impl AdminUseCase {
         }
 
         // Merge against the on-disk tree — never the in-memory ModelConfig
-        // (plan §3.3 invariant: memory state is produced by load/reload only).
+        // (invariant: memory state is produced by load/reload only).
         let mut tree: Value = match &original {
             Some(bytes) => {
                 let yaml: serde_yaml::Value =
@@ -698,14 +698,14 @@ pub async fn finish_apply_reload(
         Err(e) => {
             match prepared.rollback().await {
                 Ok(()) => {
-                    // H3: the rollback is itself a control-plane write —
+                    // The rollback is itself a control-plane write —
                     // record it so the watcher does not fire a reload for
                     // the restored bytes. (A patch-created file rolls back
                     // to absence; there is no content etag to record.)
                     if let Some(bytes) = &prepared.original {
                         worker_manager.note_config_write(&prepared.path, content_etag(bytes));
                     }
-                    // H2 (service recovery): the failed reload left the
+                    // Service recovery: the failed reload left the
                     // version Failed with no workers. The file is back to
                     // the pre-patch bytes, so a recovering reload brings the
                     // version back up with the previous config — Rust- and
@@ -764,7 +764,7 @@ impl AdminUseCase {
             PrepareOutcome::Ready(p) => p,
         };
         write_prepared(&prepared).await?;
-        // H3: record the write so the file watcher recognizes the echo of this
+        // Record the write so the file watcher recognizes the echo of this
         // atomic rename as control-plane-originated; the reload decision belongs
         // to this PATCH's mode, not to the watcher.
         self.worker_manager

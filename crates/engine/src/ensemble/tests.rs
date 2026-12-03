@@ -222,7 +222,7 @@ fn test_resolve_ref() {
     );
 }
 
-// === B3: resolve_ref Binary rules (E7) ===
+// === resolve_ref Binary rules ===
 
 #[test]
 fn b3_resolve_ref_request_whole_binary_passthrough() {
@@ -283,7 +283,7 @@ fn b3_resolve_ref_step_binary_is_400() {
             None,
         ),
     );
-    // Whole step reference on binary → 400 (Option A boundary).
+    // Whole step reference on binary → 400 (the binary whole-only boundary).
     let err = resolve_ref(&plan, "$step1", &context).unwrap_err();
     assert!(
         matches!(err, AppError::InvalidRequestBody(_)),
@@ -297,7 +297,7 @@ fn b3_resolve_ref_step_binary_is_400() {
     );
 }
 
-// === P1 (batch 6): per-step dependency-key cloning ===
+// === Per-step dependency-key cloning ===
 
 #[test]
 fn p1_step_dep_keys_legacy_and_mimo() {
@@ -355,7 +355,7 @@ fn p1_select_ctx_keys_clones_only_referenced_keys() {
     assert!(!subset.contains_key("c"));
 }
 
-// === P2 + P8 (batch 6): raw-resident step outputs ===
+// === Raw-resident step outputs ===
 
 #[test]
 fn p2_raw_eligibility_whole_only_chain() {
@@ -520,7 +520,7 @@ fn p2_declared_step_materializes_nested_raw_outcome() {
 
 #[test]
 fn p2_unary_response_raw_eligible_requires_valid_json() {
-    // C5: raw residency validates (borrowed parse) without materializing —
+    // Raw residency validates (borrowed parse) without materializing —
     // whole refs SPLICE the bytes downstream, so invalid JSON must keep the
     // historical parse error even for pass-through schemas.
     let good = pb::SingleResponse {
@@ -565,7 +565,7 @@ fn p2_unary_response_raw_eligible_requires_valid_json() {
 fn p2_raw_empty_body_keeps_historical_empty_object() {
     // Historical behavior: an Ok JSON response with EMPTY data normalized
     // to Json(json!({})) (parse_step_output's empty-body special case).
-    // P2 raw residency must not change that — splicing empty bytes into a
+    // Raw residency must not change that — splicing empty bytes into a
     // downstream payload produces malformed JSON ({"a":}).
     let single = pb::SingleResponse {
         data: Bytes::new(),
@@ -620,7 +620,7 @@ fn p2_unary_response_raw_rejects_invalid_utf8() {
     );
 }
 
-// === P3 + P11 (batch 6): zero-spawn layer executor ===
+// === Zero-spawn layer executor ===
 
 struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
 impl Drop for DropFlag {
@@ -634,7 +634,7 @@ async fn p11_first_error_drops_remaining_layer_futures() {
     // A failing step must propagate immediately and the layer's
     // remaining in-flight futures are dropped with it — the historical
     // JoinSet first-err + drop-abort semantics (a failed step's
-    // siblings never keep burning worker capacity, P-FLOW §4.0.9).
+    // siblings never keep burning worker capacity).
     use futures::future::BoxFuture;
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d = dropped.clone();
@@ -712,7 +712,7 @@ async fn p11_skip_step_failure_continues_the_layer() {
     );
 }
 
-// ===== P-FLOW (§4.0.9): ensemble shared cancel =====
+// ===== Ensemble shared cancel =====
 
 #[tokio::test]
 async fn p_flow_ensemble_joinset_aborts_inflight_on_drop() {
@@ -739,7 +739,7 @@ async fn p_flow_ensemble_joinset_aborts_inflight_on_drop() {
     );
 }
 
-// === B3: input assembly three branches (E7) ===
+// === Input assembly three branches ===
 
 fn bin(data: &'static [u8], ct: &str) -> EnsembleValue {
     EnsembleValue::Binary(Bytes::from_static(data), ct.to_string(), None, None)
@@ -797,7 +797,7 @@ fn b3_assemble_two_binary_inputs_is_400() {
     );
 }
 
-// === B3: step output typed parse (E8) ===
+// === Step output typed parse ===
 
 fn single(data: &'static [u8], media_type: &str) -> pb::SingleResponse {
     pb::SingleResponse {
@@ -827,7 +827,7 @@ fn b3_output_parse_empty_media_type_defaults_json() {
 
 #[test]
 fn b3_output_parse_invalid_json_not_swallowed() {
-    // Regression pin for the old `:483` behaviour: invalid JSON from a
+    // Regression pin for the old silent-`{}` behaviour: invalid JSON from a
     // worker must surface as an error naming the step, never collapse
     // into a silent `{}` that the DAG keeps running on.
     let err = parse_step_output("mystep", single(b"{oops", "")).unwrap_err();
@@ -862,7 +862,7 @@ fn b3_output_parse_empty_data_is_empty_object() {
     }
 }
 
-// === §4.0/D16: pipeline-form validation (batch 2) ===
+// === Pipeline-form validation ===
 
 fn pstep(name: &str, inputs: &[(&str, &str)], stream: bool) -> EnsembleStep {
     sstep(name, inputs, stream)
@@ -871,7 +871,7 @@ fn pstep(name: &str, inputs: &[(&str, &str)], stream: bool) -> EnsembleStep {
 #[test]
 fn pipeline_chain_two_streaming_steps_valid() {
     // s0 (streaming) → s1 (streaming, consumes s0 whole) = a valid chain;
-    // the chain tail is the config last step (output semantics, §4.1-4).
+    // the chain tail is the config last step (output semantics).
     let steps = vec![
         pstep("s0", &[("input", "$request")], true),
         pstep("s1", &[("data", "$s0")], true),
@@ -883,7 +883,7 @@ fn pipeline_chain_two_streaming_steps_valid() {
 
 #[test]
 fn pipeline_r1_two_consumers_rejected() {
-    // P-R1: a streaming step's output must have EXACTLY one consumer.
+    // A streaming step's output must have EXACTLY one consumer.
     let steps = vec![
         pstep("s0", &[("input", "$request")], true),
         pstep("s1", &[("data", "$s0")], true),
@@ -898,7 +898,7 @@ fn pipeline_r1_two_consumers_rejected() {
 
 #[test]
 fn pipeline_r2_whole_ref_only_rejected() {
-    // P-R2: streaming outputs can only be referenced whole ($s0), never
+    // Streaming outputs can only be referenced whole ($s0), never
     // field-projected ($s0.field).
     let steps = vec![
         pstep("s0", &[("input", "$request")], true),
@@ -913,7 +913,7 @@ fn pipeline_r2_whole_ref_only_rejected() {
 
 #[test]
 fn pipeline_d26_unary_consumer_rejected() {
-    // D26: a chain's unary consumer has no clean chunk→unary→chunk
+    // A chain's unary consumer has no clean chunk→unary→chunk
     // semantics — the form is rejected at parse time ("pipeline chain
     // tail must be a streaming step" covers the unary-tail shape).
     let steps = vec![
@@ -929,7 +929,7 @@ fn pipeline_d26_unary_consumer_rejected() {
 
 #[test]
 fn pipeline_r5_mixed_forms_rejected() {
-    // P-R5: the DAG's streaming set is exactly ONE chain OR one tail
+    // The DAG's streaming set is exactly ONE chain OR one tail
     // streaming step — a chain plus an orphan streaming step is an error.
     let steps = vec![
         pstep("s0", &[("input", "$request")], true),
@@ -947,9 +947,9 @@ fn pipeline_r5_mixed_forms_rejected() {
 
 #[test]
 fn pipeline_chain_tail_must_be_output_step() {
-    // P-R3: the chain tail must be the DAG output step. Chain s0→s1 but
+    // The chain tail must be the DAG output step. Chain s0→s1 but
     // the config last step is s2 (unary) → the chain tail is not the
-    // output → rejected (§4.1-4 output semantics).
+    // output → rejected (output semantics).
     let steps = vec![
         pstep("s0", &[("input", "$request")], true),
         pstep("s1", &[("data", "$s0")], true),
@@ -965,7 +965,7 @@ fn pipeline_chain_tail_must_be_output_step() {
 #[test]
 fn pipeline_orphan_streaming_step_not_output_rejected() {
     // A zero-consumer streaming step that is NOT the output step is an
-    // orphan (§4.1-4: the config last step must be the streaming step).
+    // orphan (the config last step must be the streaming step).
     let steps = vec![
         pstep("s0", &[("input", "$request")], true),
         pstep("u1", &[("data", "$request")], false),
@@ -977,7 +977,7 @@ fn pipeline_orphan_streaming_step_not_output_rejected() {
     );
 }
 
-// === §4.0/D16: streaming validation (form dispatch, batch 0) ===
+// === Streaming validation (form dispatch) ===
 
 fn sstep(name: &str, inputs: &[(&str, &str)], stream: bool) -> EnsembleStep {
     EnsembleStep {
@@ -1004,7 +1004,7 @@ fn sstep(name: &str, inputs: &[(&str, &str)], stream: bool) -> EnsembleStep {
 
 #[test]
 fn stream_rules_tail_stream_dag_valid() {
-    // s1 (unary) → s2 (streaming tail): the only open form in batch 0.
+    // s1 (unary) → s2 (streaming tail): the only open form.
     let steps = vec![
         sstep("s1", &[("input", "$request")], false),
         sstep("s2", &[("data", "$s1")], true),
@@ -1031,7 +1031,7 @@ fn stream_rules_two_stream_steps_rejected() {
 
 #[test]
 fn stream_rules_tail_stream_not_config_last_rejected() {
-    // Rule 4 (B-m4): with `output` omitted the DAG output is steps.last(),
+    // Rule 4: with `output` omitted the DAG output is steps.last(),
     // which must be the streaming step — a streaming step that is not the
     // config last step would silently produce nothing streamable.
     let steps = vec![
@@ -1055,7 +1055,7 @@ fn stream_rules_plain_dag_unchanged() {
     assert!(validate_stream_rules(&steps, 1).is_ok());
 }
 
-// === P10: streaming-DAG capacity (D40) ===
+// === Streaming-DAG capacity ===
 
 #[test]
 fn p10_capacity_rejects_when_exhausted_and_releases_on_drop() {
@@ -1089,13 +1089,13 @@ fn p10_capacity_rejects_when_exhausted_and_releases_on_drop() {
 #[test]
 fn p10_capacity_zero_permits_is_immediately_exhausted() {
     // A 0-limit installation rejects everything (misconfiguration guard);
-    // production never installs one for 0 (server/mod.rs skips it).
+    // production never installs one for 0 (src/server/mod.rs skips it).
     let cap = StreamingCapacityState::new(0);
     let err = cap.try_acquire().err().unwrap();
     assert!(matches!(err, AppError::StreamingCapacityExceeded(_)));
 }
 
-// === P0: EnsemblePlan cache (D6 + review ①-④) ===
+// === EnsemblePlan cache ===
 
 fn test_plan(path: &str) -> Arc<EnsemblePlan> {
     Arc::new(EnsemblePlan {
@@ -1217,7 +1217,7 @@ async fn p0_cache_failed_load_not_cached() {
 
 #[tokio::test]
 async fn c2_loader_panic_does_not_wedge_the_slot() {
-    // C2 (resource-leak-plan): a panicking loader used to leave the Loading
+    // A panicking loader used to leave the Loading
     // placeholder in place — the key wedged and every later caller parked
     // forever. The panic must funnel into the Err path (evict + notify).
     let cache = EnsemblePlanCache::new();
@@ -1276,7 +1276,7 @@ async fn p0_cache_invalidate_model_clears_all_versions() {
             .unwrap();
     }
     cache.invalidate_model("m");
-    // Review ③: both "latest" and the pinned version are separate keys
+    // Both "latest" and the pinned version are separate keys
     // and must ALL clear on a model-prefix invalidation.
     for key in [&k_latest, &k_pinned] {
         cache
@@ -1385,7 +1385,7 @@ async fn p0_cache_mtime_recheck_after_interval() {
         .get_or_load(key.clone(), || load(count.clone()))
         .await
         .unwrap();
-    // Within the stat interval: no syscall, same Arc (review ②).
+    // Within the stat interval: no syscall, same Arc.
     let within = cache
         .get_or_load(key.clone(), || load(count.clone()))
         .await
@@ -1423,9 +1423,9 @@ async fn p0_cache_mtime_recheck_after_interval() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// === /audit 2026-08-12: batch-0/1 defect repros (read-only; no impl changes) ===
+// === Defect repros (read-only; no impl changes) ===
 
-/// Concurrency assumption (D23): unload_version fires cache invalidation
+/// Concurrency assumption: unload_version fires cache invalidation
 /// BEFORE registry changes, so an invalidate can race an in-flight
 /// single-flight load (cold cache + concurrent unload/reload). The holder
 /// must still resolve — not panic on its vanished Loading cell.
@@ -1457,7 +1457,7 @@ async fn p0_cache_invalidate_during_inflight_load_must_not_panic() {
         }
         tokio::task::yield_now().await;
     }
-    // D23: unload invalidates before registry changes — this races loads.
+    // Unload invalidates before registry changes — this races loads.
     cache.invalidate_model("m");
     let _ = gate_tx.send(());
     let joined = holder.await;
@@ -1471,7 +1471,7 @@ async fn p0_cache_invalidate_during_inflight_load_must_not_panic() {
     );
 }
 
-/// Order assumption (review ②): the loader stats BEFORE the read, so a
+/// Order assumption: the loader stats BEFORE the read, so a
 /// write landing between stat and read leaves the stored mtime OLDER than
 /// the file's — the interval re-check must then re-parse (safe). The
 /// reverse order (stat after read) could pin a fresh mtime onto stale
@@ -1559,7 +1559,7 @@ async fn p0_cache_stat_after_read_must_not_pin_stale_plan() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Control-flow assumption (§4.1 rule 1): a streaming step must be in the
+/// Control-flow assumption: a streaming step must be in the
 /// LAST topological layer. "Output not referenced" does NOT imply that —
 /// Kahn layering puts a no-dependency sink in layer 0 even when later
 /// layers exist. Accepting this config truncates execution at the tail's
@@ -1605,7 +1605,7 @@ fn parse_ensemble_plan_empty_steps_is_config_error_not_panic() {
     );
 }
 
-/// Config contract (D24): the ensemble schema must deny unknown fields so
+/// Config contract: the ensemble schema must deny unknown fields so
 /// 0.9.0 keys (params/when/outputs/…) — or plain typos — fail fast at
 /// load instead of being silently ignored.
 #[test]
@@ -1627,9 +1627,9 @@ ensemble:
     );
 }
 
-// ===== Batch 3 (E2/E3/E4/E5) parse-layer tests =====
+// ===== Parse-layer tests =====
 
-/// E2: output omitted → steps.last() (historical semantics).
+/// Output omitted → steps.last() (historical semantics).
 #[test]
 fn e2_output_defaults_to_last_step() {
     let yaml = r#"
@@ -1649,7 +1649,7 @@ ensemble:
     assert_eq!(plan.output_field, None);
 }
 
-/// E2: explicit output selects a named step.
+/// Explicit output selects a named step.
 #[test]
 fn e2_output_selects_named_step() {
     let yaml = r#"
@@ -1670,7 +1670,7 @@ ensemble:
     assert_eq!(plan.output_field, None);
 }
 
-/// E2: `$stepN.field` Json path.
+/// `$stepN.field` Json path.
 #[test]
 fn e2_output_field_path() {
     let yaml = r#"
@@ -1691,7 +1691,7 @@ ensemble:
     assert_eq!(plan.output_field.as_deref(), Some("score"));
 }
 
-/// E2: unknown step / missing `$` prefix / `$request` → load-time config
+/// Unknown step / missing `$` prefix / `$request` → load-time config
 /// errors, never a silent fallback.
 #[test]
 fn e2_output_rejects_unknown_step_and_bad_format() {
@@ -1712,7 +1712,7 @@ ensemble:
     }
 }
 
-/// E2 × D11: with a streaming step, the explicit output must BE that
+/// With a streaming step, the explicit output must BE that
 /// step (validated at parse — the DAG output IS the stream).
 #[test]
 fn e2_streaming_output_must_point_at_streaming_step() {
@@ -1737,7 +1737,7 @@ ensemble:
     );
 }
 
-/// E4: version omitted / "latest" → None (execution-time resolution);
+/// Version omitted / "latest" → None (execution-time resolution);
 /// explicit versions are kept as-is.
 #[test]
 fn e4_version_optional_and_latest_normalized() {
@@ -1762,7 +1762,7 @@ ensemble:
     assert_eq!(plan.steps[2].version.as_deref(), Some("1"));
 }
 
-/// E3: params parse into the step (assembly applies them in Step 3).
+/// Params parse into the step (assembly applies them in Step 3).
 #[test]
 fn e3_params_parse_into_step() {
     let yaml = r#"
@@ -1785,7 +1785,7 @@ ensemble:
     assert_eq!(params.get("top_p").and_then(|v| v.as_f64()), Some(0.9));
 }
 
-/// E5: timeout_secs parses; non-positive / non-finite rejected at load.
+/// timeout_secs parses; non-positive / non-finite rejected at load.
 #[test]
 fn e5_timeout_secs_parse_and_validation() {
     let ok = r#"
@@ -1817,7 +1817,7 @@ ensemble:
     }
 }
 
-// ===== Batch 3 (E4/D15) snapshot resolution tests =====
+// ===== Snapshot resolution tests =====
 
 fn snapshot_step(model: &str, version: Option<&str>) -> EnsembleStep {
     EnsembleStep {
@@ -1843,7 +1843,7 @@ fn registry_with_active(model: &str, version: &str) -> crate::registry::ModelReg
     registry
 }
 
-/// D15: the first resolution for a model wins — a later registry drift
+/// The first resolution for a model wins — a later registry drift
 /// must not change it within the same request.
 #[test]
 fn e4_snapshot_memoizes_first_resolution() {
@@ -1852,12 +1852,12 @@ fn e4_snapshot_memoizes_first_resolution() {
     let step = snapshot_step("m", None);
     assert_eq!(snapshot.resolve(&registry, &step).unwrap(), "1");
     // Active drifts to v2 AFTER the first resolution — the snapshot still
-    // serves v1 (same-request consistency, D15).
+    // serves v1 (same-request consistency).
     registry.force_pin_active_version("m", "2");
     assert_eq!(snapshot.resolve(&registry, &step).unwrap(), "1");
 }
 
-/// E4: explicit versions bypass the snapshot entirely.
+/// Explicit versions bypass the snapshot entirely.
 #[test]
 fn e4_explicit_version_bypasses_snapshot() {
     let registry = registry_with_active("m", "1");
@@ -1870,7 +1870,7 @@ fn e4_explicit_version_bypasses_snapshot() {
     );
 }
 
-/// E4: an unresolved step with no active version is an execution-time
+/// An unresolved step with no active version is an execution-time
 /// resolution error (ModelNotFound).
 #[test]
 fn e4_unresolved_without_active_version_is_error() {
@@ -1880,7 +1880,7 @@ fn e4_unresolved_without_active_version_is_error() {
     assert!(snapshot.resolve(&registry, &step).is_err());
 }
 
-/// D15: the memoize key is the model — two unresolved steps for the same
+/// The memoize key is the model — two unresolved steps for the same
 /// model share ONE snapshot entry.
 #[test]
 fn e4_snapshot_keyed_by_model() {
@@ -1897,9 +1897,9 @@ fn e4_snapshot_keyed_by_model() {
     );
 }
 
-// ===== Batch 3 (E1) nesting tests =====
+// ===== Nesting tests =====
 
-/// E1: the ancestor chain detects a self-reference (same model+version
+/// The ancestor chain detects a self-reference (same model+version
 /// on the active nesting path).
 #[test]
 fn e1_ancestor_chain_detects_self_loop() {
@@ -1913,7 +1913,7 @@ fn e1_ancestor_chain_detects_self_loop() {
     assert!(!contains_ancestor(&chain, "other", "1"));
 }
 
-/// E1: a nested run extends the chain with the child ensemble; the
+/// A nested run extends the chain with the child ensemble; the
 /// PARENT chain stays untouched — each branch owns its copy, the chain
 /// is not request-global mutable state.
 #[test]
@@ -1926,13 +1926,13 @@ fn e1_ancestor_chain_extends_per_branch() {
     assert!(!contains_ancestor(&parent, "b", "2"));
 }
 
-/// E1: `contains_ancestor` answers for the CURRENT branch only — the
+/// `contains_ancestor` answers for the CURRENT branch only — the
 /// chain is immutable per branch (each recursion level extends its own
 /// copy via [`extend_ancestor_chain`]), so a concurrent sibling's
 /// in-flight child run can never appear on this branch's chain. The old
 /// flat shared Vec conflated the two, turning legal same-layer fan-out
-/// (two steps calling one child ensemble; D30 batch elements) into a
-/// spurious "recursion detected" 400 (B1).
+/// (two steps calling one child ensemble; batch elements) into a
+/// spurious "recursion detected" 400.
 #[test]
 fn e1_sibling_in_flight_child_is_not_recursion() {
     let parent = vec![("p".to_string(), "1".to_string())];
@@ -1946,7 +1946,7 @@ fn e1_sibling_in_flight_child_is_not_recursion() {
     );
 }
 
-/// E1: nesting depth limit — depth counts along the call tree; level 0
+/// Nesting depth limit — depth counts along the call tree; level 0
 /// is the top-level request, so depth 8+ is rejected.
 #[test]
 fn e1_nesting_depth_limit() {
@@ -1955,7 +1955,7 @@ fn e1_nesting_depth_limit() {
     assert!(ensure_nesting_depth(8).is_err());
 }
 
-/// E5: `timeout_secs` is parse-legal whenever positive & finite, but the
+/// `timeout_secs` is parse-legal whenever positive & finite, but the
 /// unix_ns conversion saturates the f64→i64 cast and the `now +` addition
 /// then overflows: debug builds panic (arithmetic overflow), release
 /// wraps negative — every request on that step then fails instantly as
@@ -1970,9 +1970,9 @@ fn e5_huge_timeout_secs_must_not_overflow() {
     );
 }
 
-// ===== Batch 3 (E2/E3) output selection + params tests =====
+// ===== Output selection + params tests =====
 
-/// E2: output_field selection — None passes the whole value through;
+/// output_field selection — None passes the whole value through;
 /// Some extracts the field from a Json output.
 #[test]
 fn e2_select_output_field_jsons() {
@@ -1986,7 +1986,7 @@ fn e2_select_output_field_jsons() {
     assert_eq!(field, EnsembleValue::Json(json!(0.9)));
 }
 
-/// E2: a missing field is an error (the DAG's contract does not match the
+/// A missing field is an error (the DAG's contract does not match the
 /// model's output shape).
 #[test]
 fn e2_select_output_field_missing_is_error() {
@@ -1995,8 +1995,8 @@ fn e2_select_output_field_missing_is_error() {
     assert!(res.is_err(), "missing field must error, not default");
 }
 
-/// E2: field projection on a Binary output is rejected (no field
-/// semantics on bytes — D7's rule applied to the output face).
+/// Field projection on a Binary output is rejected (no field
+/// semantics on bytes — the rule applied to the output face).
 #[test]
 fn e2_select_output_field_on_binary_is_error() {
     let v = EnsembleValue::Binary(
@@ -2009,7 +2009,7 @@ fn e2_select_output_field_on_binary_is_error() {
     assert!(res.is_err());
 }
 
-/// E2 × D11: a streaming DAG cannot declare an output FIELD (chunks have
+/// A streaming DAG cannot declare an output FIELD (chunks have
 /// no field semantics) — parse-time rejection.
 #[test]
 fn e2_streaming_output_field_rejected_at_parse() {
@@ -2034,7 +2034,7 @@ ensemble:
     );
 }
 
-/// E3: params merge into the assembled Json payload AFTER inputs — params
+/// Params merge into the assembled Json payload AFTER inputs — params
 /// win on key conflicts.
 #[test]
 fn e3_params_merge_into_payload_params_win() {
@@ -2051,7 +2051,7 @@ fn e3_params_merge_into_payload_params_win() {
     assert_eq!(v, json!({"a": 1, "b": 3, "c": 4}), "params override inputs");
 }
 
-/// E3: Binary assembly has no params semantics — a non-empty params on a
+/// Binary assembly has no params semantics — a non-empty params on a
 /// Binary step is rejected at assembly (the earliest point the input type
 /// is decidable).
 #[test]
@@ -2071,7 +2071,7 @@ fn e3_params_rejected_with_binary_input() {
     assert!(res.is_err(), "params × Binary input must be rejected (E3)");
 }
 
-// ===== Batch 3 (E5) step timeout tests =====
+// ===== Step timeout tests =====
 
 fn unix_ns_now() -> i64 {
     std::time::SystemTime::now()
@@ -2080,7 +2080,7 @@ fn unix_ns_now() -> i64 {
         .as_nanos() as i64
 }
 
-/// E5: no step timeout → the parent deadline passes through unchanged
+/// No step timeout → the parent deadline passes through unchanged
 /// (historical behaviour).
 #[test]
 fn e5_step_effective_deadline_passthrough() {
@@ -2091,7 +2091,7 @@ fn e5_step_effective_deadline_passthrough() {
     assert_eq!(step_effective_deadline(None, None), None);
 }
 
-/// E5: a step timeout produces a wall-clock cap of now + timeout_secs.
+/// A step timeout produces a wall-clock cap of now + timeout_secs.
 #[test]
 fn e5_step_effective_deadline_timeout_cap() {
     let before = unix_ns_now();
@@ -2103,7 +2103,7 @@ fn e5_step_effective_deadline_timeout_cap() {
     );
 }
 
-/// E5: the tighter bound wins — an earlier parent deadline caps the step.
+/// The tighter bound wins — an earlier parent deadline caps the step.
 #[test]
 fn e5_step_effective_deadline_min_with_parent() {
     let parent = unix_ns_now() + 1_000_000_000; // 1s from now
@@ -2115,9 +2115,9 @@ fn e5_step_effective_deadline_min_with_parent() {
     );
 }
 
-// === E6 (batch 4): on_error/retries ===
+// === on_error/retries ===
 
-/// E6 (D5): a `skip` step referenced by ANY other step's inputs is a
+/// A `skip` step referenced by ANY other step's inputs is a
 /// parse-time rejection — the DAG must never have a dangling reference
 /// when the skip fires at runtime.
 #[test]
@@ -2143,7 +2143,7 @@ ensemble:
     );
 }
 
-/// E6 (D5): a `skip` step referenced (even by field) by another step is
+/// A `skip` step referenced (even by field) by another step is
 /// rejected — the field projection has the same dangling-reference risk.
 #[test]
 fn e6_skip_step_field_reference_is_config_error() {
@@ -2168,8 +2168,8 @@ ensemble:
     );
 }
 
-/// E6 (D5): `ensemble.output` pointing at a skip step is rejected — the
-/// single-output contract has no null channel (only E7 outputs do).
+/// `ensemble.output` pointing at a skip step is rejected — the
+/// single-output contract has no null channel (only multi-sink outputs do).
 #[test]
 fn e6_skip_step_as_output_is_config_error() {
     let yaml = r#"
@@ -2190,7 +2190,7 @@ ensemble:
     );
 }
 
-/// E6 (D34 rule 6): a streaming step must never be absent — `on_error:
+/// A streaming step must never be absent — `on_error:
 /// skip` × `stream: true` is a parse-time rejection (the streaming
 /// response contract promises a stream unconditionally).
 #[test]
@@ -2213,7 +2213,7 @@ ensemble:
     );
 }
 
-/// E6: an unreferenced skip step is legal — the skip simply drops the
+/// An unreferenced skip step is legal — the skip simply drops the
 /// step from the context and the layer continues.
 #[test]
 fn e6_unreferenced_skip_step_is_accepted() {
@@ -2236,7 +2236,7 @@ ensemble:
     assert_eq!(plan.steps[1].on_error, OnErrorKind::Fail);
 }
 
-/// E6: an unknown on_error value fails deserialization (the schema
+/// An unknown on_error value fails deserialization (the schema
 /// denies typos — a swallowed `on_error: skp` would silently disable
 /// fault tolerance).
 #[test]
@@ -2255,7 +2255,7 @@ ensemble:
     assert!(err.to_string().contains("on_error"), "got: {err}");
 }
 
-/// E6: retry classification — only 5xx worker errors and timeouts
+/// Retry classification — only 5xx worker errors and timeouts
 /// retry; 4xx (client contract), queue pressure and crashes never do
 /// (a 4xx is deterministic, a QueueFull retry makes pressure worse).
 #[test]
@@ -2305,9 +2305,9 @@ fn e6_retryable_error_classification() {
     );
 }
 
-// === MIMO② (batch 4③): D10 json aliases — path projection ===
+// === MIMO json aliases — path projection ===
 
-/// R6: json alias path projections — default path `$.<alias>`, explicit
+/// json alias path projections — default path `$.<alias>`, explicit
 /// `$.a.b` paths, and refs carrying projection paths (parse + runtime).
 #[test]
 fn mimo2_json_alias_projection() {
@@ -2387,7 +2387,7 @@ fn mimo2_json_alias_projection() {
         "default path $.whole"
     );
 
-    // Missing path → step error (I3: declared contract unmet).
+    // Missing path → step error (declared contract unmet).
     let err = materialize_step_outputs(&step, EnsembleValue::Json(json!({"other": 1})), None)
         .unwrap_err();
     assert!(
@@ -2404,7 +2404,7 @@ fn mimo2_json_alias_projection() {
     }
 }
 
-/// R6: alias names must be identifiers and paths must be `$.a.b` dot
+/// Alias names must be identifiers and paths must be `$.a.b` dot
 /// segments — both are parse-time rejections.
 #[test]
 fn mimo2_r6_alias_name_and_path_validation() {
@@ -2418,10 +2418,10 @@ fn mimo2_r6_alias_name_and_path_validation() {
     assert!(err.to_string().contains("path"), "got: {err}");
 }
 
-// === E8-2 (batch 5): when expressions ===
+// === when expressions ===
 
-/// E8-2 parse: the grammar is `<ref> <op> <literal>` — operators
-/// `== != contains in`, refs from the R16/m2 whitelist
+/// when-expression parse: the grammar is `<ref> <op> <literal>` — operators
+/// `== != contains in`, refs from the whitelist
 /// ($request.dag / $request.client_ip / $inputs.NAME[.path]).
 #[test]
 fn e8_when_parse_and_whitelist() {
@@ -2429,7 +2429,7 @@ fn e8_when_parse_and_whitelist() {
     let plan = parse_ensemble_plan(ok, &PathBuf::from("/nonexistent/config.yaml"))
         .expect("whitelisted when refs must parse");
     assert!(plan.steps[0].when.is_some());
-    // Non-whitelisted $request field → rejected (m2).
+    // Non-whitelisted $request field → rejected.
     let bad = "ensemble:\n  inputs:\n    mode:\n      type: json\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      when: \"$request.nope == 'x'\"\n      inputs: {x: \"$inputs.mode\"}\n    - name: t\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$inputs.mode\"}\n";
     let err = parse_ensemble_plan(bad, &PathBuf::from("/nonexistent/config.yaml"))
         .expect_err("non-whitelisted request field must be rejected (R16)");
@@ -2446,7 +2446,7 @@ fn e8_when_parse_and_whitelist() {
     let _ = err; // the rejection itself is the assertion
 }
 
-/// D34 rule 6 (third arm): `when` × `stream: true` is a parse-time
+/// `when` × `stream: true` is a parse-time
 /// rejection (a streaming response promises a stream unconditionally).
 #[test]
 fn e8_when_x_stream_rejected() {
@@ -2456,8 +2456,8 @@ fn e8_when_x_stream_rejected() {
     assert!(err.to_string().contains("when"), "got: {err}");
 }
 
-/// E8-2: a when-step's absence must be statically provable — downstream
-/// references are rejected exactly like E6-skip (D5 channel).
+/// A when-step's absence must be statically provable — downstream
+/// references are rejected exactly like `on_error: skip` steps.
 #[test]
 fn e8_when_step_downstream_ref_rejected() {
     let yaml = "ensemble:\n  steps:\n    - name: cond\n      model: m\n      version: \"1\"\n      when: \"$request.dag == 'fast'\"\n      inputs: {x: \"$request\"}\n    - name: consumer\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$cond\"}\n";
@@ -2466,8 +2466,8 @@ fn e8_when_step_downstream_ref_rejected() {
     assert!(err.to_string().contains("absent"), "got: {err}");
 }
 
-/// E8-2 evaluation: strict type equality (no coercion), contains/in on
-/// strings+arrays, the absent == null check (R16).
+/// when-expression evaluation: strict type equality (no coercion), contains/in on
+/// strings+arrays, the absent == null check.
 #[test]
 fn e8_when_eval_semantics() {
     let plan = parse_ensemble_plan(
@@ -2504,7 +2504,7 @@ fn e8_when_eval_semantics() {
         !eval_when(plan.steps[3].when.as_ref().unwrap(), &opts, &context).unwrap(),
         "1 in ['x','y'] must be false"
     );
-    // absent compares AS null (§5.5.8: `!= null` is the absence check) —
+    // absent compares AS null (`!= null` is the absence check) —
     // so `$inputs.opt != null` with opt ABSENT is false (the step is
     // skipped), and `$inputs.opt == null` is true.
     assert!(
@@ -2517,9 +2517,9 @@ fn e8_when_eval_semantics() {
     );
 }
 
-// === E8-1 (batch 5): named DAG sets ===
+// === Named DAG sets ===
 
-/// E8-1: the dags form forbids top-level steps/output/outputs/inputs —
+/// The dags form forbids top-level steps/output/outputs/inputs —
 /// everything lives inside the sets (no ambiguity about the default).
 #[test]
 fn e8_dags_form_forbids_top_level_fields() {
@@ -2529,7 +2529,7 @@ fn e8_dags_form_forbids_top_level_fields() {
     assert!(err.to_string().contains("dags"), "got: {err}");
 }
 
-/// R15: each set validates INDEPENDENTLY — an invalid set fails the
+/// Each set validates INDEPENDENTLY — an invalid set fails the
 /// load naming the set; other sets stay untouched.
 #[test]
 fn e8_per_set_independent_validation() {
@@ -2542,8 +2542,8 @@ fn e8_per_set_independent_validation() {
     );
 }
 
-/// E8-1: set selection — None = "default", Some = exact name; unknown
-/// name → 400 (D22: never a silent default fallback); a selector on a
+/// Set selection — None = "default", Some = exact name; unknown
+/// name → 400 (never a silent default fallback); a selector on a
 /// single-form plan → 400.
 #[test]
 fn e8_select_dag_set() {
@@ -2577,7 +2577,7 @@ fn e8_select_dag_set() {
     );
 }
 
-/// D22: selector value validation — non-empty, ≤64 chars,
+/// Selector value validation — non-empty, ≤64 chars,
 /// `[A-Za-z0-9_-]` only.
 #[test]
 fn e8_d22_selector_validation() {
@@ -2593,7 +2593,7 @@ fn e8_d22_selector_validation() {
     );
 }
 
-/// E8-1: per-set inputs declarations are INDEPENDENT (R15) — the
+/// Per-set inputs declarations are INDEPENDENT — the
 /// envelope contract follows the selected set.
 #[test]
 fn e8_per_set_inputs_independent() {
@@ -2609,12 +2609,12 @@ fn e8_per_set_inputs_independent() {
     assert!(named.inputs_decl.is_some(), "named set declares inputs");
 }
 
-// === D41: body-field dag selector (dag_selector) ===
+// === Body-field dag selector (dag_selector) ===
 
-/// D41 container yaml: selector + default/named sets (distinct steps).
+/// Container yaml: selector + default/named sets (distinct steps).
 const D41_YAML: &str = "ensemble:\n  dag_selector: \"$request.modelName\"\n  dags:\n    default:\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {x: \"$request\"}\n    fast:\n      steps:\n        - name: b\n          model: m\n          version: \"1\"\n          inputs: {x: \"$request\"}\n";
 
-/// R20: dag_selector requires the dags form — the single-set form has no
+/// dag_selector requires the dags form — the single-set form has no
 /// sets to select between.
 #[test]
 fn d41_selector_requires_dags_form() {
@@ -2624,7 +2624,7 @@ fn d41_selector_requires_dags_form() {
     assert!(err.to_string().contains("(R20)"), "got: {err}");
 }
 
-/// R21: the selector ref must be `$request.<path>` — non-empty dot
+/// The selector ref must be `$request.<path>` — non-empty dot
 /// segments; any JSON-key chars (incl. non-ASCII) and multi-segment paths
 /// are legal.
 #[test]
@@ -2665,8 +2665,8 @@ fn d41_selector_ref_shape() {
     assert!(plain.dag_selector.is_none());
 }
 
-/// R22: a set declaring inputs (MIMO) has no anonymous $request root
-/// (R5) — the selector could never resolve, so the combination fails the
+/// A set declaring inputs (MIMO) has no anonymous $request root
+/// — the selector could never resolve, so the combination fails the
 /// load instead of silently defaulting.
 #[test]
 fn d41_selector_forbids_mimo_sets() {
@@ -2676,8 +2676,8 @@ fn d41_selector_forbids_mimo_sets() {
     assert!(err.to_string().contains("(R22)"), "got: {err}");
 }
 
-/// D41: resolution against the request root — missing/null → None
-/// (default), string → validated Some, invalid charset → 400 (D22 rules
+/// Resolution against the request root — missing/null → None
+/// (default), string → validated Some, invalid charset → 400 (selector rules
 /// reused), non-string non-null → 400.
 #[test]
 fn d41_selector_resolution() {
@@ -2693,13 +2693,13 @@ fn d41_selector_resolution() {
         resolve(json!({"modelName": "fast"})).unwrap(),
         Some("fast".to_string())
     );
-    // Invalid charset → 400 (D22 validation reused).
+    // Invalid charset → 400 (selector validation reused).
     let err = resolve(json!({"modelName": "bad!"})).unwrap_err();
     assert!(
         matches!(err, AppError::InvalidRequestBody(_)),
         "got {err:?}"
     );
-    // Non-string non-null → 400 (D41), error names the source ref.
+    // Non-string non-null → 400, error names the source ref.
     for bad in [json!(123), json!(true), json!({"a": 1}), json!([1])] {
         let err = resolve(json!({"modelName": bad})).unwrap_err();
         assert!(
@@ -2709,7 +2709,7 @@ fn d41_selector_resolution() {
         assert!(err.to_string().contains("(D41)"), "got: {err}");
         assert!(err.to_string().contains("$request.modelName"), "got: {err}");
     }
-    // Array root → 400 (D41): the streaming aggregators (WS/h2/gRPC bidi)
+    // Array root → 400: the streaming aggregators (WS/h2/gRPC bidi)
     // build an array root from a multi-frame JSON upload — a named set field
     // is unreachable there, so fail fast instead of silently defaulting.
     let err = resolve(json!([1, 2])).unwrap_err();
@@ -2745,7 +2745,7 @@ fn d41_selector_resolution() {
     );
 }
 
-/// D41: multi-segment selector paths resolve through nested objects.
+/// Multi-segment selector paths resolve through nested objects.
 #[test]
 fn d41_selector_multi_segment_resolution() {
     let yaml = "ensemble:\n  dag_selector: \"$request.meta.target\"\n  dags:\n    default:\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {x: \"$request\"}\n    fast:\n      steps:\n        - name: b\n          model: m\n          version: \"1\"\n          inputs: {x: \"$request\"}\n";
@@ -2764,16 +2764,16 @@ fn d41_selector_multi_segment_resolution() {
     );
 }
 
-/// R22 (audit 2026-10-12): an EMPTY `inputs: {}` declaration still
+/// An EMPTY `inputs: {}` declaration still
 /// deserializes to `Some(empty map)` → `inputs_decl.is_some()` → the load
-/// must fail with R22. Pins the server side of the Python parity gap
+/// must fail at load. Pins the server side of the Python parity gap
 /// (python/lite_server/ensemble.py `any(s.inputs ...)` treats `{}` as
 /// falsy and lets the combination through).
 #[test]
 fn d41_selector_forbids_empty_inputs_decl() {
-    // The named set's step declares no input refs — otherwise R5 (no
-    // anonymous root in declared-inputs ensembles) fires during set parse,
-    // before the R22 container check this test pins.
+    // The named set's step declares no input refs — otherwise the
+    // no-anonymous-root rule fires during set parse,
+    // before the container check this test pins.
     let yaml = "ensemble:\n  dag_selector: \"$request.modelName\"\n  dags:\n    default:\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {x: \"$request\"}\n    named:\n      inputs: {}\n      steps:\n        - name: a\n          model: m\n          version: \"1\"\n          inputs: {}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
         .expect_err("selector + empty declared-inputs set must be rejected (R22)");
@@ -2791,15 +2791,15 @@ fn e7_output_x_outputs_mutually_exclusive() {
     assert!(err.to_string().contains("outputs"), "got: {err}");
 }
 
-/// R13: outputs values must be legal refs — unknown sources are
-/// rejected; refs to absentable steps are ALLOWED (null channel, D5).
+/// Outputs values must be legal refs — unknown sources are
+/// rejected; refs to absentable steps are ALLOWED (null channel).
 #[test]
 fn e7_r13_outputs_ref_validation() {
     let bad = "ensemble:\n  outputs:\n    answer: \"$nope\"\n  steps:\n    - name: a\n      model: m\n      version: \"1\"\n      inputs: {x: \"$request\"}\n";
     let err = parse_ensemble_plan(bad, &PathBuf::from("/nonexistent/config.yaml"))
         .expect_err("unknown outputs ref must be rejected (R13)");
     assert!(err.to_string().contains("nope"), "got: {err}");
-    // Skip-step alias is the D5 null channel.
+    // Skip-step alias is the null channel.
     let ok = "ensemble:\n  outputs:\n    answer: \"$may\"\n  steps:\n    - name: may\n      model: m1\n      version: \"1\"\n      on_error: skip\n      inputs: {x: \"$request\"}\n    - name: main\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$request\"}\n";
     parse_ensemble_plan(ok, &PathBuf::from("/nonexistent/config.yaml"))
         .expect("skip-step outputs alias must parse (D5)");
@@ -2809,7 +2809,7 @@ fn e7_r13_outputs_ref_validation() {
         .expect("declared-alias sink refs must parse (R13)");
 }
 
-/// R14/D11: outputs × streaming — exactly ONE alias pointing at the
+/// Outputs × streaming — exactly ONE alias pointing at the
 /// streaming step; anything else is rejected.
 #[test]
 fn e7_r14_streaming_outputs_sole_alias() {
@@ -2832,7 +2832,7 @@ fn e7_r14_streaming_outputs_sole_alias() {
 
 /// build_response: the KServe envelope shape — json aliases in outputs[],
 /// binary aliases into the tail with binary_data_size refilled, absent
-/// aliases (skip/optional) → data: null + warn (D5), declaration order
+/// aliases (skip/optional) → data: null + warn, declaration order
 /// preserved.
 #[test]
 fn e7_build_response_envelope() {
@@ -2875,7 +2875,7 @@ fn e7_build_response_envelope() {
     );
 }
 
-/// D32 codec: LSBE-1 encode + split round-trips (the gRPC multi-sink
+/// The LSBE-1 codec: encode + split round-trips (the gRPC multi-sink
 /// response container).
 #[test]
 fn e7_lsbe1_encode_split_roundtrip() {
@@ -2886,8 +2886,8 @@ fn e7_lsbe1_encode_split_roundtrip() {
     assert_eq!(t.as_deref(), Some(&b"\x00\x01"[..]));
 }
 
-// === MIMO (batch 4①): inputs declaration R1-R5, wire R18/R19, LSBE-1
-// (D32), static type env R11/R12, step.outputs binary aliases R6-R8/R10 ===
+// === MIMO: inputs declaration, wire format, LSBE-1 container, static
+// type env, step.outputs binary aliases ===
 
 fn json_decl() -> InputDecl {
     InputDecl {
@@ -2900,7 +2900,7 @@ fn json_decl() -> InputDecl {
     }
 }
 
-/// R1: input names must be plain identifiers (the `$inputs.NAME` grammar
+/// Input names must be plain identifiers (the `$inputs.NAME` grammar
 /// depends on it); a `type` is mandatory.
 #[test]
 fn mimo_r1_invalid_input_name_and_missing_type() {
@@ -2918,7 +2918,7 @@ fn mimo_r1_invalid_input_name_and_missing_type() {
     assert!(err.to_string().contains("type"), "got: {err}");
 }
 
-/// R2: declaration fields are type-gated — default/json only,
+/// Declaration fields are type-gated — default/json only,
 /// content_type/shape/datatype binary only, required+default conflict.
 #[test]
 fn mimo_r2_decl_field_type_gating() {
@@ -2963,7 +2963,7 @@ fn mimo_r2_decl_field_type_gating() {
     assert!(err.to_string().contains("default"), "got: {err}");
 }
 
-/// R3: a binary root input can only be referenced whole (I1) — any path
+/// A binary root input can only be referenced whole — any path
 /// projection on it is a parse error.
 #[test]
 fn mimo_r3_binary_input_path_projection_rejected() {
@@ -2973,9 +2973,9 @@ fn mimo_r3_binary_input_path_projection_rejected() {
     assert!(err.to_string().contains("binary"), "got: {err}");
 }
 
-/// R4: a step referencing an optional (no-default) input is a
+/// A step referencing an optional (no-default) input is a
 /// CONDITIONAL step — its absence must be statically provable, so
-/// downstream references are rejected exactly like E6-skip (D13/D5).
+/// downstream references are rejected exactly like `on_error: skip`.
 #[test]
 fn mimo_r4_conditional_step_rules() {
     // Downstream reference to a conditional step → rejected.
@@ -2986,7 +2986,7 @@ fn mimo_r4_conditional_step_rules() {
         err.to_string().contains("optional") || err.to_string().contains("conditional"),
         "got: {err}"
     );
-    // Conditional × stream → rejected (D34 rule 6 third arm).
+    // Conditional × stream → rejected.
     let yaml = "ensemble:\n  inputs:\n    opt:\n      type: json\n      required: false\n  steps:\n    - name: tail\n      model: m1\n      version: \"1\"\n      stream: true\n      inputs: {x: \"$inputs.opt\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
         .expect_err("conditional streaming step must be rejected (D34)");
@@ -3002,7 +3002,7 @@ fn mimo_r4_conditional_step_rules() {
         .expect("an unreferenced conditional step is legal");
 }
 
-/// R5: the `$inputs` namespace requires a declaration; declared configs
+/// The `$inputs` namespace requires a declaration; declared configs
 /// have no anonymous root (`$request` refs are rejected).
 #[test]
 fn mimo_r5_namespace_gating() {
@@ -3018,7 +3018,7 @@ fn mimo_r5_namespace_gating() {
     let _ = err;
 }
 
-/// R12: static input-mode dispatch — all-Json → GroupJson, exactly one
+/// Static input-mode dispatch — all-Json → GroupJson, exactly one
 /// whole Binary → BinaryPassThrough, everything else → parse error.
 #[test]
 fn mimo_r12_input_mode_dispatch() {
@@ -3048,7 +3048,7 @@ fn mimo_r12_input_mode_dispatch() {
     assert!(err.to_string().contains("binary"), "got: {err}");
 }
 
-/// R9: params × Binary is a static error in declared configs (moved from
+/// params × Binary is a static error in declared configs (moved from
 /// the legacy runtime check once the input mode is parse-decidable).
 #[test]
 fn mimo_r9_params_x_binary_static_rejection() {
@@ -3058,7 +3058,7 @@ fn mimo_r9_params_x_binary_static_rejection() {
     assert!(err.to_string().contains("params"), "got: {err}");
 }
 
-/// R18: envelope parsing — named inputs, binary tail slicing in header
+/// Envelope parsing — named inputs, binary tail slicing in header
 /// order, defaults, absent optionals, marker decode.
 #[test]
 fn mimo_r18_envelope_parsing() {
@@ -3204,8 +3204,8 @@ fn mimo_r18_envelope_parsing() {
     }
 }
 
-/// R19: legacy payloads — `$inputs` top-level key is a reserved
-/// namespace (400, D14); an envelope container without a declaration is
+/// Legacy payloads — `$inputs` top-level key is a reserved
+/// namespace (400); an envelope container without a declaration is
 /// 400 (TritonBinary keeps its historical rejection semantics).
 #[test]
 fn mimo_r19_legacy_reserved_namespace() {
@@ -3237,7 +3237,7 @@ fn mimo_r19_legacy_reserved_namespace() {
     assert!(matches!(root, RootInputs::Single(EnsembleValue::Json(_))));
 }
 
-/// D32: LSBE-1 in-frame container split — happy path and malformed
+/// The LSBE-1 in-frame container split — happy path and malformed
 /// branches (magic mismatch, head-length overflow, non-JSON head).
 #[test]
 fn mimo_lsbe1_split_envelope() {
@@ -3286,8 +3286,8 @@ fn mimo_lsbe1_split_envelope() {
     );
 }
 
-/// R10: a streaming step must not declare step.outputs (chunks have no
-/// named-output semantics, D11).
+/// A streaming step must not declare step.outputs (chunks have no
+/// named-output semantics).
 #[test]
 fn mimo_r10_streaming_step_outputs_rejected() {
     let yaml = "ensemble:\n  steps:\n    - name: s\n      model: m\n      version: \"1\"\n      stream: true\n      outputs:\n        crop:\n          type: binary\n      inputs: {x: \"$request\"}\n";
@@ -3296,7 +3296,7 @@ fn mimo_r10_streaming_step_outputs_rejected() {
     assert!(err.to_string().contains("outputs"), "got: {err}");
 }
 
-/// R7/R8: first-segment disambiguation — a declared step must be
+/// First-segment disambiguation — a declared step must be
 /// referenced by alias; unknown alias → error; binary alias paths → error.
 #[test]
 fn mimo_r7_r8_binary_alias_disambiguation() {
@@ -3310,7 +3310,7 @@ fn mimo_r7_r8_binary_alias_disambiguation() {
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
         .expect_err("unknown alias must be rejected (R7)");
     let _ = err;
-    // Binary alias with a further path → rejected (R8).
+    // Binary alias with a further path → rejected.
     let yaml = "ensemble:\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      outputs:\n        crop:\n          type: binary\n      inputs: {x: \"$request\"}\n    - name: b\n      model: m2\n      version: \"1\"\n      inputs: {x: \"$a.crop.x\"}\n";
     let err = parse_ensemble_plan(yaml, &PathBuf::from("/nonexistent/config.yaml"))
         .expect_err("binary alias path must be rejected (R8)");
@@ -3321,7 +3321,7 @@ fn mimo_r7_r8_binary_alias_disambiguation() {
         .expect("whole binary alias ref must parse");
 }
 
-/// D10 binary half (MIMO①): materialization — whole-response binary for
+/// MIMO binary outputs: materialization — whole-response binary for
 /// a path-less alias, `$binary_b64` marker decode for a path-specified
 /// alias, and the type-mismatch error (declared binary, worker JSON).
 #[test]
@@ -3457,9 +3457,9 @@ fn mimo_materialize_binary_outputs() {
     }
 }
 
-// ===== audit (batch 4/5 review): defect reproduction tests =====
+// ===== Defect reproduction tests =====
 
-/// §5.5.7: legacy configs keep byte-identical payload classification.
+/// Legacy configs keep byte-identical payload classification.
 /// The old gRPC unary / server-streaming paths parsed ANY valid JSON
 /// (arrays, scalars, whitespace-prefixed objects) into Json; the
 /// `{`-sniff in ensemble_payload_from_bytes re-classifies them as
@@ -3475,10 +3475,10 @@ fn test_audit_legacy_payload_json_array_stays_json() {
     }
 }
 
-/// R5/R13: `$inputs.NAME` refs in ensemble.outputs must name a DECLARED
+/// `$inputs.NAME` refs in ensemble.outputs must name a DECLARED
 /// input — step inputs reject undeclared names at parse, outputs refs
 /// currently slip through and silently degrade to `data: null` at
-/// runtime (the D5 channel is for ABSENT sources, not config typos).
+/// runtime (the null channel is for ABSENT sources, not config typos).
 #[test]
 fn test_audit_outputs_ref_undeclared_input_name_rejected() {
     let yaml = r#"ensemble:
@@ -3499,7 +3499,7 @@ fn test_audit_outputs_ref_undeclared_input_name_rejected() {
     );
 }
 
-/// R5: a legacy config (no inputs declaration) rejects ANY `$inputs.*`
+/// A legacy config (no inputs declaration) rejects ANY `$inputs.*`
 /// ref — step inputs are rejected, outputs refs currently slip through
 /// and degrade to null at runtime.
 #[test]
@@ -3520,7 +3520,7 @@ fn test_audit_outputs_ref_inputs_namespace_rejected_legacy() {
     );
 }
 
-/// §5.5.3: multi-segment paths on UNDECLARED steps stay
+/// Multi-segment paths on UNDECLARED steps stay
 /// declaration-only. `$stepX.a.b` used to fail as a literal-key lookup;
 /// the new resolver silently takes the FIRST segment and drops `.b`,
 /// producing wrong data instead of an error.
@@ -3552,7 +3552,7 @@ fn test_audit_legacy_multisegment_request_ref_not_truncated() {
     );
 }
 
-/// B3 fix: a tolerated (unknown) binary element in a dags-form envelope
+/// A tolerated (unknown) binary element in a dags-form envelope
 /// must still consume its declared tail slice — header-order slicing
 /// means a skip that leaves bytes unaccounted misaligns every later
 /// binary element.
@@ -3599,15 +3599,15 @@ fn test_audit_dags_tolerated_binary_element_consumes_tail() {
     }
 }
 
-// === Audit (ensemble core, 2026-08-14) — defect-proof tests ===
+// === Defect-proof tests ===
 
-/// AUDIT-C1 (R8): `ensemble.outputs` refs must obey the binary-alias
+/// `ensemble.outputs` refs must obey the binary-alias
 /// whole-only rule, exactly like step-input refs — `$stepX.BINALIAS.path`
 /// where BINALIAS is declared `type: binary` is a parse-time config error
-/// (R8). Step inputs enforce this in analyze_static_types; the outputs
+/// Step inputs enforce this in analyze_static_types; the outputs
 /// validator (validate_outputs_rules) checks the alias EXISTS but never
 /// checks its declared type, so the config loads and only fails (silently,
-/// via the D5 null channel) at request time.
+/// via the null channel) at request time.
 #[test]
 fn audit_c1_outputs_binary_alias_path_rejected_r8() {
     let yaml = "ensemble:\n  steps:\n    - name: enc\n      model: m1\n      version: \"1\"\n      outputs:\n        crop:\n          type: binary\n          path: \"$.crop\"\n      inputs: {x: \"$request\"}\n  outputs:\n    thumb: \"$enc.crop.foo\"\n";
@@ -3619,7 +3619,7 @@ fn audit_c1_outputs_binary_alias_path_rejected_r8() {
     );
 }
 
-/// AUDIT-C2 (D5/§5.5.6): build_response's null channel is for ABSENT
+/// build_response's null channel is for ABSENT
 /// sources only (skipped step / missing optional input). A runtime TYPE
 /// error — e.g. the aliased ref does a field projection on a step that
 /// returned Binary — is a real error (resolve_ref → 400-class) and must
@@ -3653,8 +3653,8 @@ fn audit_c2_build_response_propagates_non_absence_errors() {
     );
 }
 
-/// AUDIT-C3 (E2/B5): `ensemble.output: "$stepN.a.b"` is a multi-segment
-/// field path. Legacy refs explicitly reject multi-segment paths (B5), and
+/// `ensemble.output: "$stepN.a.b"` is a multi-segment
+/// field path. Legacy refs explicitly reject multi-segment paths, and
 /// select_output_field does a SINGLE literal key lookup (`v.get("a.b")`) —
 /// so this config either 500s at request time ("field 'a.b' not found") or,
 /// worse, silently returns a literal dotted key's value. It must be
@@ -3670,8 +3670,8 @@ fn audit_c3_output_multi_segment_field_rejected() {
     );
 }
 
-/// AUDIT-C5 (§4.2 regression, batch 6 P2 — FIXED): the pipeline chunk
-/// consumer wraps upstream chunk bytes in RawJson; pre-P2 the chunk was
+/// The pipeline chunk
+/// consumer wraps upstream chunk bytes in RawJson; previously the chunk was
 /// parsed as JSON and a non-JSON chunk failed the chain ("pipeline chunk
 /// ... is not valid JSON"). Raw splicing without validation let a
 /// binary/garbage chunk produce malformed (or injected-key) downstream
@@ -3712,7 +3712,7 @@ fn audit_c5_pipeline_non_json_chunk_must_not_splice_raw() {
     .expect_err("invalid JSON must error even when raw-eligible");
 }
 
-/// AUDIT-C7 (§5.5.3 reserved namespaces): `$request` is the reserved root
+/// `$request` is the reserved root
 /// ref. A step NAMED `request` shadows it: validate_dag/topological_layers
 /// treat `$request` refs as the ROOT (never as a dep edge on that step), so
 /// the step's result lands in context key `request` mid-run and every
@@ -3727,7 +3727,7 @@ fn audit_c7_step_named_request_is_rejected() {
     assert!(err.to_string().contains("request"), "got: {err}");
 }
 
-/// AUDIT-C6 (R18/D31): KServe V2 envelope input names are unique by spec.
+/// KServe V2 envelope input names are unique by spec.
 /// A duplicate `name` currently OVERWRITES the first element silently
 /// (IndexMap::insert last-wins) — the client sent two values, one is
 /// dropped without any signal. Must be a 400.
@@ -3746,9 +3746,9 @@ fn audit_c6_duplicate_envelope_input_names_rejected() {
     );
 }
 
-// === D17-1/D3 aggregation coverage (2026-08-14 audit gap) ===
+// === Bidi aggregation coverage ===
 
-/// D17-1: all-Binary frames → byte concat, content-type from the FIRST frame.
+/// All-Binary frames → byte concat, content-type from the FIRST frame.
 #[test]
 fn d17_binary_frames_concat_with_first_content_type() {
     let mut agg = BidiAggregator::new(1024);
@@ -3765,7 +3765,7 @@ fn d17_binary_frames_concat_with_first_content_type() {
     }
 }
 
-/// D17-2: all-Json frames → array; a single frame stays unwrapped
+/// All-Json frames → array; a single frame stays unwrapped
 /// (historical single-frame semantics).
 #[test]
 fn d17_json_frames_aggregate_to_array_single_unwrapped() {
@@ -3791,7 +3791,7 @@ fn d17_json_frames_aggregate_to_array_single_unwrapped() {
     }
 }
 
-/// D3: the cumulative cap (max_request_body_bytes semantics) →
+/// The cumulative cap (max_request_body_bytes semantics) →
 /// PayloadTooLarge (413/ResourceExhausted), enforced mid-aggregation.
 #[test]
 fn d3_aggregation_cap_is_payload_too_large() {
@@ -3806,7 +3806,7 @@ fn d3_aggregation_cap_is_payload_too_large() {
     );
 }
 
-/// P6/E8-1 (audit): a dags-form plan's OUTER steps are empty — the warm
+/// A dags-form plan's OUTER steps are empty — the warm
 /// pass must iterate the SETS' steps, or a dags-form ensemble's sub-models
 /// never get touch_last_used (LRU could evict a live DAG dependency).
 /// Observable via lru_eviction_candidate: the warm-referenced version gets
@@ -3866,7 +3866,7 @@ async fn p6_warm_covers_dags_form_sub_models() {
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
 
-// === §4.4 contract: a mid-chain hop failure must reach the client as an
+// === Contract: a mid-chain hop failure must reach the client as an
 // Error frame — never as a clean EOF (channel close reads as normal
 // completion downstream and synthesizes a Done). ===
 
@@ -4077,7 +4077,7 @@ async fn chain_consumer_sub_stream_open_failure_emits_error_frame() {
 
 /// Crash-death fail-fast (streaming face): with every worker of the tail
 /// sub-model dead, the hop must surface an Error frame IMMEDIATELY — not
-/// spin the D19 readiness poll to timeout.
+/// spin the readiness poll to timeout.
 #[tokio::test]
 async fn chain_consumer_dead_sub_model_fails_fast_with_error_frame() {
     let state = chain_consumer_state();
@@ -4155,7 +4155,7 @@ async fn chain_consumer_dead_sub_model_fails_fast_with_error_frame() {
     }
 }
 
-// ===== L1: chain_handles cleanup on sub-stream termination =====
+// ===== chain_handles cleanup on sub-stream termination =====
 
 fn chain_test_ipc_endpoint(tag: &str) -> String {
     format!(
@@ -4292,7 +4292,7 @@ fn spawn_open_error_worker(endpoint: String) -> std::thread::JoinHandle<()> {
     })
 }
 
-/// L1 (leak-gap-audit-0820): a chain consumer pushed one handle per upstream
+/// A chain consumer pushed one handle per upstream
 /// chunk and never removed it, so a long-lived active stream accumulated
 /// O(chunks) handles. Each sub-stream's handle must be dropped as soon as
 /// the sub-stream terminates; when the chain ends normally the list is empty.
@@ -4341,7 +4341,7 @@ async fn chain_consumer_removes_sub_stream_handles_on_completion() {
     );
 }
 
-/// L1: the error exit removes the failed sub-stream's handle too.
+/// The error exit removes the failed sub-stream's handle too.
 #[tokio::test]
 async fn chain_consumer_removes_sub_stream_handle_on_error() {
     let state = chain_consumer_state();
@@ -4393,7 +4393,7 @@ fn seed_head_handle(h: &ConsumerHarness, stream_id: &str) {
     });
 }
 
-/// L1: the head stream's handle is dropped by the first consumer once the
+/// The head stream's handle is dropped by the first consumer once the
 /// upstream head has terminated (here: upstream channel close after a
 /// completed sub-stream).
 #[tokio::test]
@@ -4426,7 +4426,7 @@ async fn chain_consumer_removes_head_handle_when_upstream_terminates() {
     );
 }
 
-/// L1 guard: a consumer-side bail (here: invalid upstream JSON) leaves the
+/// A consumer-side bail (here: invalid upstream JSON) leaves the
 /// head stream LIVE — its handle must stay so cancel_chain can still reach
 /// the head worker.
 #[tokio::test]
@@ -4468,13 +4468,13 @@ async fn chain_consumer_keeps_head_handle_when_consumer_bails() {
     );
 }
 
-/// Audit (2026-08-22, resource-leak/observability sweep): cancel_chain does
+/// `cancel_chain` does
 /// `chain.lock().unwrap()` — a poisoned chain_handles mutex (any consumer
 /// panicking while holding the lock) makes the teardown itself panic, so
 /// the worker-stream cancels are never sent and every in-flight worker
 /// stream of the chain leaks to its natural end. The codebase standard for
-/// std-mutex poisoning is recovery (worker/hooks.rs:55
-/// `.unwrap_or_else(|e| e.into_inner())`); cancel_chain must degrade to the
+/// std-mutex poisoning is recovery in `crates/engine/src/worker/hooks.rs`
+/// (`.unwrap_or_else(|e| e.into_inner())`); cancel_chain must degrade to the
 /// fallback cancel instead of panicking.
 #[tokio::test]
 async fn cancel_chain_must_survive_a_poisoned_handle_list() {
@@ -4566,10 +4566,10 @@ fn spawn_request_id_recording_worker(
     })
 }
 
-/// Audit evidence (streaming surface, data-dimension): the contract says each
+/// Evidence (streaming surface, data-dimension): the contract says each
 /// chained chunk sub-call's request_id is `{parent}:{step}:{chunk_seq}`, but
-/// consume_stream_consumer (exec.rs:1086) builds `{parent}:{step}:{seq}` first,
-/// then execute_stream_step (exec.rs:1640) appends `:{step}` again — the worker
+/// consume_stream_consumer (exec.rs) builds `{parent}:{step}:{seq}` first,
+/// then execute_stream_step (exec.rs) appends `:{step}` again — the worker
 /// actually sees `{parent}:{step}:{seq}:{step}`, which matches neither the
 /// contract nor the non-chain path's `{parent}:{step}` format, so traces and
 /// logs cannot associate chained sub-calls by the documented shape.
@@ -4602,9 +4602,9 @@ async fn test_audit_data_chain_chunk_request_id_double_suffixes_step_name() {
     );
 }
 
-/// C4 guard (cluster C): after the request_id suffix responsibility moved to
+/// After the request_id suffix responsibility moved to
 /// the callers, the NON-chain tail path must still produce `{parent}:{step}`
-/// (D20 / T4 format) — a regression here would drop the suffix entirely.
+/// (that format) — a regression here would drop the suffix entirely.
 #[tokio::test]
 async fn test_tail_stream_request_id_keeps_parent_step_format() {
     let state = chain_consumer_state();
@@ -4668,7 +4668,7 @@ async fn test_tail_stream_request_id_keeps_parent_step_format() {
     );
 }
 
-/// O6 (cluster C): once the downstream is gone the consumer must NOT open a
+/// Once the downstream is gone the consumer must NOT open a
 /// new sub-stream per remaining chunk. Deterministic interlock: feed chunk 1
 /// only → the consumer opens sub-stream #1 and idles on upstream.recv; the
 /// test drains the forwarded chunk, CLOSES the downstream, then feeds more
@@ -4726,7 +4726,7 @@ async fn chain_consumer_downstream_close_stops_substream_churn() {
     );
 }
 
-/// GAP-7 (cluster C): a mid hop's wall-clock cap is min(client overall,
+/// A mid hop's wall-clock cap is min(client overall,
 /// open + timeout_secs) — when the client overall deadline is TIGHTER than
 /// timeout_secs, the hop must fire on the client deadline (Error frame
 /// downstream + worker cancel), not sail on to timeout_secs.
@@ -4770,7 +4770,7 @@ async fn chain_consumer_mid_hop_honors_client_overall_deadline() {
     let handles = Arc::new(std::sync::Mutex::new(Vec::new()));
     let snapshot = Arc::new(VersionSnapshot::default());
     let ctx: HashMap<String, EnsembleValue> = HashMap::new();
-    // The client-gated overall deadline (cluster A): 300ms from now.
+    // The client-gated overall deadline: 300ms from now.
     let client_deadline_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -4847,23 +4847,23 @@ async fn chain_consumer_mid_hop_honors_client_overall_deadline() {
     );
 }
 
-// D44: wrap a step's materialized `(key, value)` pairs — the metadata slot is
+// Wrap a step's materialized `(key, value)` pairs — the metadata slot is
 // irrelevant to these layer-engine tests.
 fn steps(values: Vec<(String, EnsembleValue)>) -> StepResults {
     StepResults { values, meta: None }
 }
 
-// ===== D42/R23 + D43/R24 (2026-10-15): header / body passthrough =====
+// ===== Header / body passthrough =====
 
 /// A minimal plan YAML with one step, parameterized by the step body's extra
-/// lines — shared by the R23/R24 load-rule tests below.
+/// lines — shared by the load-rule tests below.
 fn single_step_yaml(extra_step_lines: &str) -> String {
     format!(
         "ensemble:\n  steps:\n    - name: a\n      model: m\n      version: \"1\"\n{extra_step_lines}"
     )
 }
 
-/// R23: a legal allowlist is accepted and NORMALIZED to lowercase — HTTP/gRPC
+/// A legal allowlist is accepted and NORMALIZED to lowercase — HTTP/gRPC
 /// header lookup is case-insensitive, so an un-normalized `X-Tenant-Id` would
 /// silently never match the lowercased request pool.
 #[test]
@@ -4886,7 +4886,7 @@ fn r23_forward_headers_are_lowercased() {
     );
 }
 
-/// R23: names the server sets per step cannot be forwarded — the seed order
+/// Names the server sets per step cannot be forwarded — the seed order
 /// lets the server value win, so such an entry would be a silent no-op.
 #[test]
 fn r23_rejects_server_managed_headers() {
@@ -4906,7 +4906,7 @@ fn r23_rejects_server_managed_headers() {
     }
 }
 
-/// R23 + security: the server's `x-lite-*` control namespace cannot be
+/// The server's `x-lite-*` control namespace cannot be
 /// forwarded — those headers are read back as scheduling/deadline controls, so
 /// an allowlisted `x-lite-worker-id` would let a client pin a DAG node to a
 /// worker index of its choosing.
@@ -4934,7 +4934,7 @@ fn r23_rejects_server_control_namespace() {
     }
 }
 
-/// R23: transport-describing headers make the downstream request malformed —
+/// Transport-describing headers make the downstream request malformed —
 /// the body the worker receives is a re-assembled payload.
 #[test]
 fn r23_rejects_transport_headers() {
@@ -4948,7 +4948,7 @@ fn r23_rejects_transport_headers() {
     }
 }
 
-/// R23: malformed names and duplicates fail fast.
+/// Malformed names and duplicates fail fast.
 #[test]
 fn r23_rejects_invalid_and_duplicate_names() {
     let yaml = single_step_yaml(
@@ -4966,7 +4966,7 @@ fn r23_rejects_invalid_and_duplicate_names() {
     assert!(err.to_string().contains("(R23)"), "got: {err}");
 }
 
-/// R24: the seed step only ever receives names its own allowlist lists.
+/// The seed step only ever receives names its own allowlist lists.
 #[test]
 fn r24_seed_forwarded_headers_selects_only_allowlisted() {
     let pool: HashMap<String, String> = [
@@ -4994,7 +4994,7 @@ fn r24_seed_forwarded_headers_selects_only_allowlisted() {
     );
 }
 
-/// D43: `passthrough: true` alone is a complete step — no `inputs` required.
+/// `passthrough: true` alone is a complete step — no `inputs` required.
 #[test]
 fn d43_passthrough_accepts_omitted_inputs() {
     let yaml = single_step_yaml("      passthrough: true\n");
@@ -5003,7 +5003,7 @@ fn d43_passthrough_accepts_omitted_inputs() {
     assert!(plan.steps[0].inputs.is_empty());
 }
 
-/// R24: passthrough is payload-free — `inputs` / `params` are the competing
+/// Passthrough is payload-free — `inputs` / `params` are the competing
 /// payload source.
 #[test]
 fn r24_passthrough_forbids_inputs_and_params() {
@@ -5018,7 +5018,7 @@ fn r24_passthrough_forbids_inputs_and_params() {
     assert!(err.to_string().contains("(R24)"), "got: {err}");
 }
 
-/// R24: omitting `inputs` without passthrough keeps failing fast (it used to
+/// Omitting `inputs` without passthrough keeps failing fast (it used to
 /// be a serde "missing field" error; it must not silently become `{}`).
 #[test]
 fn r24_omitted_inputs_without_passthrough_is_rejected() {
@@ -5028,8 +5028,8 @@ fn r24_omitted_inputs_without_passthrough_is_rejected() {
     assert!(err.to_string().contains("(R24)"), "got: {err}");
 }
 
-/// R24: an EMPTY `inputs: {}` stays legal without passthrough — the pre-change
-/// behaviour (R22's parity test depends on it).
+/// An EMPTY `inputs: {}` stays legal without passthrough — the pre-change
+/// behaviour (the parity test depends on it).
 #[test]
 fn r24_empty_inputs_map_stays_legal() {
     let yaml = single_step_yaml("      inputs: {}\n");
@@ -5038,7 +5038,7 @@ fn r24_empty_inputs_map_stays_legal() {
     assert!(plan.steps[0].inputs.is_empty());
 }
 
-/// R24: a declared-inputs ensemble carries KServe envelopes — the root is not
+/// A declared-inputs ensemble carries KServe envelopes — the root is not
 /// the business body, so forwarding it verbatim would leak the envelope.
 #[test]
 fn r24_passthrough_forbids_declared_inputs_ensemble() {
@@ -5048,7 +5048,7 @@ fn r24_passthrough_forbids_declared_inputs_ensemble() {
     assert!(err.to_string().contains("(R24)"), "got: {err}");
 }
 
-/// D43: passthrough combines with streaming (a relay tail is the common case).
+/// Passthrough combines with streaming (a relay tail is the common case).
 #[test]
 fn d43_passthrough_tail_stream_step_is_legal() {
     let yaml = single_step_yaml("      passthrough: true\n      stream: true\n");
@@ -5057,7 +5057,7 @@ fn d43_passthrough_tail_stream_step_is_legal() {
     assert!(plan.steps[0].stream);
 }
 
-/// D44: the Ok path captures the worker's response metadata — the mirror of
+/// The Ok path captures the worker's response metadata — the mirror of
 /// the error path, which has carried it via `ModelErrorData.headers` all along.
 #[test]
 fn d44_unary_response_captures_ok_metadata() {
@@ -5085,7 +5085,7 @@ fn d44_unary_response_captures_ok_metadata() {
     );
 }
 
-/// D44: a worker that supplies nothing yields `None` — so the transport keeps
+/// A worker that supplies nothing yields `None` — so the transport keeps
 /// its own defaults instead of having them overwritten with empty values.
 #[test]
 fn d44_absent_metadata_stays_none() {
@@ -5106,7 +5106,7 @@ fn d44_absent_metadata_stays_none() {
     assert!(meta.is_none(), "no worker metadata → None, got {meta:?}");
 }
 
-/// D44: `from_worker` normalizes an out-of-range/negative status to 0
+/// `from_worker` normalizes an out-of-range/negative status to 0
 /// ("none supplied") rather than truncating it into a bogus HTTP code.
 #[test]
 fn d44_from_worker_normalizes_out_of_range_status() {
@@ -5124,7 +5124,7 @@ fn d44_from_worker_normalizes_out_of_range_status() {
     );
 }
 
-/// D44: only the OUTPUT step's metadata reaches the client — an upstream
+/// Only the OUTPUT step's metadata reaches the client — an upstream
 /// step's headers must not leak into the response.
 #[test]
 fn d44_build_response_uses_only_the_output_step_metadata() {
@@ -5160,7 +5160,7 @@ fn d44_build_response_uses_only_the_output_step_metadata() {
     }
 }
 
-/// D43: only the Binary form carries a media type — the source a `passthrough`
+/// Only the Binary form carries a media type — the source a `passthrough`
 /// step uses at the aggregated (WS/bidi) transports, where the handshake
 /// header belongs to the upgrade rather than the body.
 #[test]

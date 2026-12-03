@@ -643,7 +643,7 @@ mod tests {
     // ===== =============================
     // When the client deadline fires mid-stream, the decoupled stream must
     // end with an Err(Status) item — the gRPC stream forwarder already does
-    // this (src/grpc/rpc/stream.rs:316-321 sends Err(deadline_exceeded)),
+    // this (crates/transport-grpc/src/grpc/rpc/stream.rs sends Err(deadline_exceeded)),
     // the decoupled forwarder breaks silently instead (the Err(elapsed) arm
     // at decoupled.rs:240-255). FAILS on current code: the client observes a
     // clean end-of-stream indistinguishable from the worker's normal EOF.

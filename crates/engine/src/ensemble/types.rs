@@ -6,9 +6,9 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-// ===== EnsembleValue: typed step input/output (B3, E6) =====
+// ===== EnsembleValue: typed step input/output =====
 
-/// D44 (2026-10-15): a worker's response metadata for one step. Only the
+/// A worker's response metadata for one step. Only the
 /// OUTPUT step's copy has client-visible semantics — it rides
 /// `EnsembleOutcome::Unary` to the transport, which injects it the same way
 /// the direct unary path injects a worker's response headers.
@@ -20,7 +20,7 @@ pub struct StepResponseMeta {
 }
 
 impl StepResponseMeta {
-    /// D44: build from a worker's `SingleResponse` fields. `None` when the
+    /// Build from a worker's `SingleResponse` fields. `None` when the
     /// worker supplied nothing — so the transport keeps its own default
     /// rather than having it overwritten with an empty value.
     pub fn from_worker(status_code: i32, headers: &HashMap<String, String>) -> Option<Self> {
@@ -37,7 +37,7 @@ impl StepResponseMeta {
 
 /// The materialized outputs of one step — `(context key, value)` pairs
 /// (MIMO: `step.alias` keys; undeclared steps yield the single `step` key)
-/// plus the D44 response metadata collected on the way.
+/// plus the response metadata collected on the way.
 #[derive(Debug, PartialEq)]
 pub struct StepResults {
     pub values: Vec<(String, EnsembleValue)>,
@@ -58,19 +58,19 @@ impl StepResults {
 ///
 /// `Json` is the historical path — all steps participate in field-level
 /// `$ref` resolution and merge into JSON objects. `Binary` is the
-/// passthrough path; D8 (MIMO) boundedly opens binary flow between internal
+/// passthrough path; MIMO boundedly opens binary flow between internal
 /// steps: whole-value references only, declared types, sole-input
-/// consumption (§5.5.2 I1-I3). D31 extends Binary with optional
-/// shape/datatype metadata (carried from the KServe envelope head).
+/// consumption. Binary also carries optional shape/datatype
+/// metadata (carried from the KServe envelope head).
 ///
-/// `Envelope` is the MIMO request-side wire form (D31/D32): a KServe JSON
+/// `Envelope` is the MIMO request-side wire form: a KServe JSON
 /// head plus the binary tail — internal only, produced by the transport
 /// de-framing shims and consumed by `parse_root_inputs`; it NEVER flows
-/// on a DAG edge (I1-I3 make every step output Json or Binary).
+/// on a DAG edge (every step output is Json or Binary).
 #[derive(Debug, PartialEq)]
 pub enum EnsembleValue {
     Json(serde_json::Value),
-    /// P2/P8 (batch 6): a raw-resident step output — the worker's JSON bytes
+    /// A raw-resident step output — the worker's JSON bytes
     /// kept unparsed in the context. Whole references splice the original
     /// bytes into downstream payloads (zero parse/re-serialize); a field
     /// access parses ONCE and caches the shared `Arc<Value>`.
@@ -78,8 +78,8 @@ pub enum EnsembleValue {
     Binary(
         Bytes,
         String,           /* content_type */
-        Option<Vec<i64>>, /* shape (D31) */
-        Option<String>,   /* datatype (D31) */
+        Option<Vec<i64>>, /* shape */
+        Option<String>,   /* datatype */
     ),
     Envelope {
         head: serde_json::Value,
@@ -87,7 +87,7 @@ pub enum EnsembleValue {
     },
 }
 
-/// P2/P8 (batch 6): raw-resident JSON bytes + a lazy once-parsed cache. The
+/// Raw-resident JSON bytes + a lazy once-parsed cache. The
 /// cache holds the shared `Arc<Value>` so field accesses parse once and every
 /// consumer shares one allocation.
 #[derive(Debug)]
@@ -123,7 +123,7 @@ impl RawJsonValue {
 }
 
 impl EnsembleValue {
-    /// D43: the media type this value carries, if any — the content-type a
+    /// The media type this value carries, if any — the content-type a
     /// `passthrough` step re-states alongside the verbatim bytes. Only the
     /// Binary form has one; JSON (and raw JSON) is a JSON payload by
     /// construction, and an envelope never reaches a step payload.
@@ -153,7 +153,7 @@ impl Clone for EnsembleValue {
 
 // ===== Config parsing =====
 
-// D24: the ensemble schema denies unknown fields — keys from a newer release
+// The ensemble schema denies unknown fields — keys from a newer release
 // (params/when/outputs/dags/inputs/step.outputs, 0.9.0) or plain typos must
 // fail fast at load, never be silently ignored (a swallowed `stream:` typo
 // would silently disable streaming). NOTE: only the ensemble section denies —
@@ -167,44 +167,44 @@ pub struct EnsembleConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnsembleBlock {
-    /// E8-1 (batch 5): required in the single-set form; FORBIDDEN (empty)
+    /// Required in the single-set form; FORBIDDEN (empty)
     /// in the dags form — everything lives inside the sets.
     #[serde(default)]
     pub steps: Vec<EnsembleStepRaw>,
-    /// E2 (batch 3): explicit DAG output — `$stepN` or `$stepN.field`.
+    /// Explicit DAG output — `$stepN` or `$stepN.field`.
     /// Omitted = `steps.last()` (historical semantics).
     #[serde(default)]
     pub output: Option<String>,
-    /// MIMO (D8/D9, batch 4①): request-level named inputs — the static type
+    /// MIMO: request-level named inputs — the static type
     /// environment's root. None = the historical single anonymous input
-    /// (`$request`); Some = the KServe-envelope wire (D31), `$inputs.NAME`
-    /// refs, and no anonymous root (R5).
+    /// (`$request`); Some = the KServe-envelope wire, `$inputs.NAME`
+    /// refs, and no anonymous root.
     #[serde(default)]
     pub inputs: Option<IndexMap<String, InputDecl>>,
-    /// E7 (batch 4④): multi-sink outputs `{alias: $ref}` — mutually
-    /// exclusive with `output` (E2); the response is a KServe envelope
-    /// (JSON head outputs[] + binary tail, D31). Absent = the historical
+    /// Multi-sink outputs `{alias: $ref}` — mutually
+    /// exclusive with `output`; the response is a KServe envelope
+    /// (JSON head outputs[] + binary tail). Absent = the historical
     /// single-output contract.
     #[serde(default)]
     pub outputs: Option<IndexMap<String, String>>,
-    /// E8-1 (batch 5): named DAG sets selected via `x-lite-dag` — each set
+    /// Named DAG sets selected via `x-lite-dag` — each set
     /// carries its own steps/output/outputs/inputs and validates
-    /// independently (R15). Present = the dags form (top-level fields
+    /// independently. Present = the dags form (top-level fields
     /// forbidden); absent = the historical single-set form.
     #[serde(default)]
     pub dags: Option<IndexMap<String, EnsembleDagSet>>,
-    /// D41: optional `$request.<path>` ref naming the request-body field
+    /// Optional `$request.<path>` ref naming the request-body field
     /// whose string value selects the DAG set when the `x-lite-dag`
-    /// header/metadata is absent. Dags form only (R20); the path is
-    /// validated at load (R21) and rejected alongside declared-inputs sets
-    /// (R22 — MIMO envelopes carry no anonymous `$request` root, R5).
+    /// header/metadata is absent. Dags form only; the path is
+    /// validated at load and rejected alongside declared-inputs sets
+    /// (MIMO envelopes carry no anonymous `$request` root).
     #[serde(default)]
     pub dag_selector: Option<String>,
 }
 
-/// E8-1 (batch 5): a named DAG set — the same field surface as the
+/// A named DAG set — the same field surface as the
 /// single-set form (steps/output/outputs/inputs), validated through the
-/// same pipeline (R15: independent per-set validation).
+/// same pipeline (independent per-set validation).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnsembleDagSet {
@@ -217,26 +217,26 @@ pub struct EnsembleDagSet {
     pub inputs: Option<IndexMap<String, InputDecl>>,
 }
 
-/// MIMO (D8/D31): a named root input's declaration — the static type of
+/// MIMO: a named root input's declaration — the static type of
 /// `$inputs.NAME`. `type` is mandatory (the static type environment's
 /// foundation); the shape/datatype fields are carried onto the Binary value
-/// (D31, hint-only, never enforced).
+/// (hint-only, never enforced).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputDecl {
     #[serde(rename = "type")]
     pub ty: InputType,
-    /// R2: required (default true) means the envelope must carry the input.
+    /// Required (default true) means the envelope must carry the input.
     #[serde(default = "default_true")]
     pub required: bool,
-    /// json only (R2); a default makes the input never-absent (not
-    /// conditional, R4).
+    /// json only; a default makes the input never-absent (not
+    /// conditional).
     pub default: Option<serde_json::Value>,
-    /// binary only (R2): expected MIME — documentation/hint, not enforced.
+    /// binary only: expected MIME — documentation/hint, not enforced.
     pub content_type: Option<String>,
-    /// binary only (R2, D31): expected shape — hint, carried onto the value.
+    /// binary only: expected shape — hint, carried onto the value.
     pub shape: Option<Vec<i64>>,
-    /// binary only (R2, D31): expected datatype — hint, carried onto the value.
+    /// binary only: expected datatype — hint, carried onto the value.
     pub datatype: Option<String>,
 }
 
@@ -251,11 +251,11 @@ fn default_true() -> bool {
     true
 }
 
-/// MIMO (D10): a step's named output projection against its single worker
+/// MIMO: a step's named output projection against its single worker
 /// response. `type: binary` + no `path` = the whole response (non-JSON
 /// media_type); `type: binary` + `path` = a `$binary_b64` marker object at
 /// that JSON path (secondary in-JSON path); `type: json` = a `$.a.b`-style
-/// projection (MIMO②).
+/// projection.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepOutputDecl {
@@ -269,67 +269,67 @@ pub struct StepOutputDecl {
 pub struct EnsembleStepRaw {
     pub name: String,
     pub model: String,
-    /// E4 (batch 3): omitted or "latest" resolves at EXECUTION time via the
-    /// D15 request-scoped snapshot (registry active); explicit versions keep
-    /// the historical behavior. Stored unresolved in the plan — the P0 cache
+    /// Omitted or "latest" resolves at EXECUTION time via the
+    /// request-scoped snapshot (registry active); explicit versions keep
+    /// the historical behavior. Stored unresolved in the plan — the cache
     /// never invalidates on active-version drift.
     #[serde(default)]
     pub version: Option<String>,
-    /// D43 (R24): `None` = the key was omitted. Only `passthrough` steps may
-    /// omit it — R24 rejects the combination at load, so a forgotten
+    /// `None` = the key was omitted. Only `passthrough` steps may
+    /// omit it — the combination is rejected at load, so a forgotten
     /// `inputs:` keeps failing fast (with a rule id, not a bare serde
     /// message) instead of silently posting an empty object.
     #[serde(default)]
     pub inputs: Option<HashMap<String, String>>,
-    /// §4.1: tail streaming. The streaming step must be the DAG output
-    /// (config `steps.last()`, or the explicit `output` — E2, batch 3).
+    /// Tail streaming. The streaming step must be the DAG output
+    /// (config `steps.last()`, or the explicit `output`).
     #[serde(default)]
     pub stream: bool,
-    /// D42 (R23): request-header forwarding — an explicit per-step allowlist
+    /// Request-header forwarding — an explicit per-step allowlist
     /// of parent-request header names. Empty (default) = nothing is
     /// forwarded; headers never leak implicitly. Names are lowercased at
-    /// load (R23) because HTTP/gRPC header lookup is case-insensitive.
+    /// load because HTTP/gRPC header lookup is case-insensitive.
     #[serde(default)]
     pub forward_headers: Vec<String>,
-    /// D43 (R24): body passthrough — the step's outbound payload is the
+    /// Body passthrough — the step's outbound payload is the
     /// request root's raw bytes, byte-identical (no parse → re-serialize).
-    /// Mutually exclusive with `inputs` / `params` (R24).
+    /// Mutually exclusive with `inputs` / `params`.
     #[serde(default)]
     pub passthrough: bool,
-    /// E3 (batch 3): constant step parameters merged into the assembled JSON
+    /// Constant step parameters merged into the assembled JSON
     /// payload (params win on key conflicts). Binary assembly has no params
     /// semantics — a non-empty params on a Binary step is rejected at
     /// assembly time.
     #[serde(default)]
     pub params: HashMap<String, Value>,
-    /// E5 (batch 3): per-step wall-clock cap (seconds); None = parent
+    /// Per-step wall-clock cap (seconds); None = parent
     /// deadline only.
     #[serde(default)]
     pub timeout_secs: Option<f64>,
-    /// E6 (batch 4): fault tolerance — `fail` (default, historical) or
+    /// Fault tolerance — `fail` (default, historical) or
     /// `skip` (the step's absence must be parse-provable: no downstream
-    /// references, no ensemble.output, never on a streaming step, D5/D34).
+    /// references, no ensemble.output, never on a streaming step).
     #[serde(default)]
     pub on_error: Option<OnErrorKind>,
-    /// E6 (batch 4): worker-inference retries (5xx/timeouts only, exponential
+    /// Worker-inference retries (5xx/timeouts only, exponential
     /// backoff; 4xx is a client contract and never retries). For streaming
-    /// steps the window is build-limited (D35: send_stream → first non-Error
+    /// steps the window is build-limited (send_stream → first non-Error
     /// frame). Default 0 = historical single attempt.
     #[serde(default)]
     pub retries: Option<u32>,
-    /// MIMO (D10, batch 4): step-level named outputs — projections against
+    /// MIMO: step-level named outputs — projections against
     /// the single worker response. None = the historical single output
-    /// (`$stepX`, static type json). R10: streaming steps must not declare
-    /// outputs (chunks have no named-output semantics, D11).
+    /// (`$stepX`, static type json). Streaming steps must not declare
+    /// outputs (chunks have no named-output semantics).
     #[serde(default)]
     pub outputs: Option<IndexMap<String, StepOutputDecl>>,
-    /// E8-2 (batch 5): a when condition — false skips the step at runtime
-    /// (E6-skip channel, D34 forbids streaming × when).
+    /// A when condition — false skips the step at runtime
+    /// (the skip channel; streaming × when is forbidden).
     #[serde(default)]
     pub when: Option<String>,
 }
 
-/// E6 (batch 4): step fault tolerance modes.
+/// Step fault tolerance modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OnErrorKind {
@@ -338,7 +338,7 @@ pub enum OnErrorKind {
     Skip,
 }
 
-/// E8-2 (batch 5): when-expression operators — the whitelisted set only
+/// When-expression operators — the whitelisted set only
 /// (no arbitrary expression evaluation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhenOp {
@@ -348,7 +348,7 @@ pub enum WhenOp {
     In,
 }
 
-/// E8-2 (batch 5): the when-expression target — the R16/m2 whitelist:
+/// The when-expression target — the whitelist:
 /// `$request.dag` / `$request.client_ip` / `$inputs.NAME[.path]`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WhenTarget {
@@ -357,7 +357,7 @@ pub enum WhenTarget {
     Input { name: String, path: Option<String> },
 }
 
-/// E8-2 (batch 5): a parsed `when: "<ref> <op> <literal>"` expression.
+/// A parsed `when: "<ref> <op> <literal>"` expression.
 #[derive(Debug, Clone)]
 pub struct WhenExpr {
     pub target: WhenTarget,
@@ -369,42 +369,42 @@ pub struct WhenExpr {
 pub struct EnsembleStep {
     pub name: String,
     pub model: String,
-    /// E4: unresolved form — None = omitted/"latest" (execution-time
-    /// resolution via the D15 snapshot).
+    /// Unresolved form — None = omitted/"latest" (execution-time
+    /// resolution via the snapshot).
     pub version: Option<String>,
     pub inputs: HashMap<String, String>,
     pub stream: bool,
-    /// D42 (R23): the validated, lowercased forwarding allowlist (see the
+    /// The validated, lowercased forwarding allowlist (see the
     /// raw field).
     pub forward_headers: Vec<String>,
-    /// D43 (R24): payload-free step — the outbound body is the request root
+    /// Payload-free step — the outbound body is the request root
     /// verbatim (see the raw field).
     pub passthrough: bool,
     pub params: HashMap<String, Value>,
     pub timeout_secs: Option<f64>,
-    /// E6 (batch 4): fault tolerance — `fail` (default) or `skip`.
+    /// Fault tolerance — `fail` (default) or `skip`.
     pub on_error: OnErrorKind,
-    /// E6 (batch 4): worker-inference retry budget (see the raw field).
+    /// Worker-inference retry budget (see the raw field).
     pub retries: u32,
-    /// MIMO (D10, batch 4): named output declarations (see the raw field).
+    /// MIMO: named output declarations (see the raw field).
     pub outputs_decl: Option<IndexMap<String, StepOutputDecl>>,
-    /// E8-2 (batch 5): the parsed when condition (parse-validated against
-    /// the R16 whitelist; evaluated per request).
+    /// The parsed when condition (parse-validated against
+    /// the whitelist; evaluated per request).
     pub when: Option<WhenExpr>,
 }
 
 lazy_static::lazy_static! {
     pub(crate) static ref REF_RE: Regex = Regex::new(r"^\$(\w+)(?:\.(.+))?$")
         .expect("invalid ensemble ref regex");
-    /// R1: input/alias names — `[A-Za-z_][A-Za-z0-9_]*` (the `$inputs.NAME`
+    /// Input/alias names — `[A-Za-z_][A-Za-z0-9_]*` (the `$inputs.NAME`
     /// grammar's first segment depends on it).
     pub(crate) static ref IDENT_RE: Regex = Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$")
         .expect("invalid ident regex");
-    /// R6: step.outputs projection paths — `$.a.b` dot segments only, no
-    /// array subscripts or filters (D29).
+    /// Projection paths for `step.outputs` — `$.a.b` dot segments only, no
+    /// array subscripts or filters.
     pub(crate) static ref JSON_PATH_RE: Regex =
         Regex::new(r"^\$(\.[A-Za-z_][A-Za-z0-9_]*)+$").expect("invalid json path regex");
-    /// E8-2: `when: "$ref OP literal"` — OP in the whitelisted set.
+    /// `when: "$ref OP literal"` — OP in the whitelisted set.
     pub(crate) static ref WHEN_RE: Regex =
         // `\s+` before the operator: a glued token (`$request.dagin [...]`)
         // must fail fast, not backtrack into target `dag` + op `in`.

@@ -119,7 +119,7 @@ fn warmup_batch4_knobs_parse_with_defaults() {
 
 #[test]
 fn warmup_sample_route_and_headers_parse_with_defaults() {
-    // G3a: a sample may target a custom @route with explicit headers;
+    // A sample may target a custom @route with explicit headers;
     // defaults keep the /predict queue path.
     let s: WarmupSample = serde_yaml::from_str("input_ref: warmup/in.json\n").unwrap();
     assert_eq!(s.route, "/predict", "default route is the inference path");
@@ -135,7 +135,7 @@ fn warmup_sample_route_and_headers_parse_with_defaults() {
 
 #[test]
 fn warmup_sample_stream_mode_parses_with_defaults() {
-    // G3b: mode defaults to unary; completion stays None unless
+    // Mode defaults to unary; completion stays None unless
     // explicitly set (first_chunk is the point-of-use default).
     let s: WarmupSample = serde_yaml::from_str("input_ref: warmup/in.json\n").unwrap();
     assert_eq!(s.mode, WarmupSampleMode::Unary);

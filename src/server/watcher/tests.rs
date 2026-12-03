@@ -99,7 +99,7 @@ async fn test_file_watcher_detects_changes() {
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
-/// Audit (2026-08-22, resource-leak/observability sweep): the sliding
+/// The sliding
 /// debounce (every event resets the deadline) had no max-wait — under
 /// continuous churn (events arriving faster than the debounce, e.g. a
 /// training job checkpointing into the repo) the flush never fired:
@@ -383,7 +383,7 @@ async fn last_reload_prunes_entries_for_unloaded_versions() {
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
 
-/// Batch 0 (profile prerequisite): a config.yaml change must BYPASS the
+/// A config.yaml change must BYPASS the
 /// FILE_CHANGED hook and reload directly — max_batch_size & co. are
 /// constructor parameters that an in-process refresh cannot change; if the
 /// model overrides on_file_changed (returns handled=true) and config.yaml
@@ -831,7 +831,7 @@ fn manual_mode_file_edit_in_unloaded_version_does_not_warn() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-// ===== Audit: two confirmed defects (regression locks) =====
+// ===== Two confirmed defects (regression locks) =====
 
 #[test]
 fn audit_manual_mode_version_dir_moved_into_repo_warns_new_version() {

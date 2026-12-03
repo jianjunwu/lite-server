@@ -238,7 +238,7 @@ pub(super) async fn process_watch_events(
                         .collect()
                 })
                 .unwrap_or_default();
-            // Batch 0: a config.yaml change bypasses the FILE_CHANGED hook —
+            // A config.yaml change bypasses the FILE_CHANGED hook —
             // max_batch_size & co. are __init__ constructor parameters that an
             // in-process refresh cannot change; a hook claiming handled would
             // silently swallow the change. config.yaml goes straight to

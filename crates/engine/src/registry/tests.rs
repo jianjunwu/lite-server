@@ -172,7 +172,7 @@ fn version_status_serializes_snake_case() {
     }
 }
 
-// --- P-WARM: WarmingUp state + last_failure ---
+// --- WarmingUp state + last_failure ---
 
 #[test]
 fn test_mark_warming_up_sets_status_not_ready() {
@@ -225,7 +225,7 @@ fn test_mark_warming_up_and_failed_nonexistent_errors() {
     assert!(reg.mark_failed("m1", "9", "x").is_err());
 }
 
-// --- cache_registry stale pin (B1): a pin seeded by restore is only a
+// --- cache_registry stale pin: a pin seeded by restore is only a
 // hint; when the pinned version fails to reload, it must read as not
 // usable so reconcile's auto-activate fallback can promote a healthy one. ---
 
@@ -277,8 +277,8 @@ fn active_version_is_ready_treats_impaired_as_serving() {
     // `Ready | Impaired` as serving and the circuit self-heals the slot.
     // Reading an Impaired active version as "not usable" lets reconcile
     // steal activation to `versions_loaded[0]` at runtime, abandoning the
-    // admin-intended (still-serving) version. The pin-stranded case B1
-    // targets (Failed/Loading/WarmingUp/Pending) must still read false.
+    // admin-intended (still-serving) version. The pin-stranded case this
+    // prevents (Failed/Loading/WarmingUp/Pending) must still read false.
     let reg = ModelRegistry::new();
     reg.register("m1", "1", test_config(), ModelType::LitAPI, tmp_dir())
         .unwrap();
@@ -389,7 +389,7 @@ fn test_mark_ready_nonexistent_errors() {
     assert!(reg.mark_ready("nope", "1").is_err());
 }
 
-// --- LRU last_used_at (§4.2) ---
+// --- LRU last_used_at ---
 
 #[test]
 fn test_touch_last_used_sets_and_coalesces() {
@@ -455,7 +455,7 @@ fn test_lru_eviction_candidate_none_when_only_active_loaded() {
     assert_eq!(reg.lru_eviction_candidate("m1"), None);
 }
 
-// --- Weighted routing (§4.3) ---
+// --- Weighted routing ---
 
 #[test]
 fn test_set_weights_atomic_and_unlisted_zeroed() {
@@ -582,7 +582,7 @@ fn test_routing_pick_none_when_no_candidate() {
 
 #[test]
 fn test_activate_version_does_not_touch_weights() {
-    // Registry-level activate moves the pointer only (§4.3): the weight
+    // Registry-level activate moves the pointer only: the weight
     // hard-switch lives in the HTTP handler, so internal re-activations
     // (e.g. auto-recycle reload) never clobber a canary split.
     let reg = ModelRegistry::new();
@@ -1092,7 +1092,7 @@ async fn test_concurrent_reads_and_writes() {
     }
 }
 
-/// E6 (model-upload-and-retire-plan part 3): removing a version must
+/// Removing a version must
 /// also drop its key from the entry's strategy `weights` map — a dead
 /// key there is a dirty read for anything that reads weights directly.
 #[test]

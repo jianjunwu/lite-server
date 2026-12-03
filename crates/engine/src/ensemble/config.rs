@@ -21,7 +21,7 @@ fn validate_outputs_rules(
     outputs: Option<&IndexMap<String, String>>,
     single_output_omitted: bool,
     output_step: usize,
-    // R5/R13: `$inputs` refs in outputs obey the same namespace rules as
+    // `$inputs` refs in outputs obey the same namespace rules as
     // step inputs (declaration required; the name must be declared).
     inputs_decl: Option<&IndexMap<String, InputDecl>>,
 ) -> Result<(), AppError> {
@@ -57,10 +57,10 @@ fn validate_outputs_rules(
                 )));
             }
             "inputs" => {
-                // R5: the $inputs namespace requires a declaration; R13: the
+                // The $inputs namespace requires a declaration; the
                 // name must be DECLARED (step inputs enforce the same rule —
                 // outputs must not be the silent-null loophole for typos);
-                // R3: binary inputs are whole-only refs.
+                // binary inputs are whole-only refs.
                 let name = rest.and_then(|r| r.split('.').next()).unwrap_or("");
                 if name.is_empty() {
                     return Err(AppError::Config(format!(
@@ -114,7 +114,7 @@ fn validate_outputs_rules(
                             ref_str, step_name
                         )));
                     }
-                    // R8 (outputs face, C1): a declared BINARY alias is
+                    // A declared BINARY alias is
                     // whole-only — no path projection, same rule step-input
                     // refs enforce in analyze_static_types.
                     if decl[a].ty == InputType::Binary
@@ -130,7 +130,7 @@ fn validate_outputs_rules(
             }
         }
     }
-    // D11/R14: streaming DAGs — outputs is validation-only; exactly one
+    // Streaming DAGs — outputs is validation-only; exactly one
     // alias, pointing at the streaming (output) step.
     if steps[output_step].stream {
         if outputs.len() != 1 {
@@ -154,9 +154,9 @@ fn validate_outputs_rules(
     Ok(())
 }
 
-/// E8-2 (batch 5): parse the `when: "<ref> OP <literal>"` grammar —
+/// Parse the `when: "<ref> OP <literal>"` grammar —
 /// whitelisted operators only (`== != contains in`), the literal is a JSON
-/// value, `in` requires an array literal. The R16 target whitelist is
+/// value, `in` requires an array literal. The target whitelist is
 /// checked separately (validate_when_refs — it needs the type env).
 fn parse_when_expr(raw: &str) -> Result<WhenExpr, AppError> {
     let caps = WHEN_RE.captures(raw).ok_or_else(|| {
@@ -173,9 +173,9 @@ fn parse_when_expr(raw: &str) -> Result<WhenExpr, AppError> {
         _ => WhenOp::In,
     };
     let lit_raw = caps.get(3).unwrap().as_str();
-    // The plan's literal form is single-quoted ('x', ['a','b']); JSON
+    // The literal form is single-quoted ('x', ['a','b']); JSON
     // accepts double quotes — try JSON first, then swap quotes (strings
-    // containing double quotes are out of the literal subset, E8-2).
+    // containing double quotes are out of the literal subset).
     let literal: Value = match serde_json::from_str::<Value>(lit_raw) {
         Ok(v) => v,
         Err(_) => {
@@ -199,7 +199,7 @@ fn parse_when_expr(raw: &str) -> Result<WhenExpr, AppError> {
     })
 }
 
-/// E8-2 (batch 5): the when target — the R16/m2 whitelist: `$request.dag` /
+/// The when target — the whitelist: `$request.dag` /
 /// `$request.client_ip` / `$inputs.NAME[.path]`.
 fn parse_when_target(target: &str, raw: &str) -> Result<WhenTarget, AppError> {
     if target == "request.dag" {
@@ -235,10 +235,10 @@ fn parse_when_target(target: &str, raw: &str) -> Result<WhenTarget, AppError> {
     )))
 }
 
-/// E8-2 (batch 5): the R16 whitelist check — input names must be declared
+/// The whitelist check — input names must be declared
 /// and json-typed (binary has no comparison semantics), `$inputs` requires
-/// a declaration; D34 rule 6: `when` × `stream: true` is rejected; when
-/// refs to optional inputs mark the step CONDITIONAL (the E6-skip channel).
+/// a declaration; `when` × `stream: true` is rejected; when
+/// refs to optional inputs mark the step CONDITIONAL (the skip channel).
 fn validate_when_refs(
     steps: &[EnsembleStep],
     inputs_decl: Option<&IndexMap<String, InputDecl>>,
@@ -248,7 +248,7 @@ fn validate_when_refs(
         let Some(expr) = &step.when else {
             continue;
         };
-        // D34 rule 6: a streaming response promises a stream unconditionally.
+        // A streaming response promises a stream unconditionally.
         if step.stream {
             return Err(AppError::Config(format!(
                 "step '{}': when cannot combine with stream: true \
@@ -279,8 +279,8 @@ fn validate_when_refs(
                         step.name
                     )));
                 }
-                // R4/D13: an optional-input ref makes the step conditional
-                // (absent → the E6-skip channel).
+                // An optional-input ref makes the step conditional
+                // (absent → the skip channel).
                 if !d.required && d.default.is_none() {
                     conditional_refs[i].push(name.clone());
                 }
@@ -290,10 +290,10 @@ fn validate_when_refs(
     Ok(())
 }
 
-/// E8-2 (batch 5): evaluate a when expression against the request context.
+/// Evaluate a when expression against the request context.
 /// Strict type equality (no coercion — `1 == '1'` is false); contains/in
 /// only on strings+arrays; an absent input compares as null (`!= null` is
-/// the R16 absence check).
+/// the absence check).
 pub fn eval_when(
     expr: &WhenExpr,
     opts: &EnsembleExecOpts,
@@ -321,10 +321,10 @@ pub fn eval_when(
             }
         }
     };
-    // §5.5.8: `$inputs.NAME != null` is the ABSENCE check — an absent input
+    // `$inputs.NAME != null` is the ABSENCE check — an absent input
     // compares AS null (absent == null → true, absent != null → false). An
     // explicit JSON null value conflates with absence in when expressions
-    // (both take the D13 skip channel everywhere else; documented ruling).
+    // (both take the skip channel everywhere else; documented ruling).
     let left = left.or(Some(Value::Null));
     Ok(match expr.op {
         WhenOp::Eq => left == Some(expr.literal.clone()),
@@ -341,8 +341,8 @@ pub fn eval_when(
     })
 }
 
-/// E8-2 (batch 5): the runtime gate — a when-false step is skipped (the
-/// E6-skip channel); absent steps keep every other rule intact.
+/// The runtime gate — a when-false step is skipped (the
+/// skip channel); absent steps keep every other rule intact.
 pub(crate) fn when_passes(
     step_idx: usize,
     plan: &EnsemblePlan,
@@ -355,7 +355,7 @@ pub(crate) fn when_passes(
     eval_when(expr, opts, context)
 }
 
-/// E8-1 (batch 5, D22/D38): resolve the request's DAG set — the dags form
+/// Resolve the request's DAG set — the dags form
 /// picks by name (None = "default"); an unknown name is a 400 (explicit
 /// contract, never a silent default fallback — a typo must surface).
 /// Single-form plans reject any selector (it can only name nothing).
@@ -386,7 +386,7 @@ pub fn select_dag_set(
     }
 }
 
-/// D38 (batch 5): extract + D22-validate the dag selector from the HTTP
+/// Extract and validate the dag selector from the HTTP
 /// transport metadata channel (request / SSE / WS-upgrade / h2 stream
 /// headers — one key name, one client mental model).
 pub fn dag_selector_from_http(headers: &http::HeaderMap) -> Result<Option<String>, AppError> {
@@ -404,9 +404,9 @@ pub fn dag_selector_from_http(headers: &http::HeaderMap) -> Result<Option<String
     }
 }
 
-/// D22 (batch 5): selector value validation — non-empty, ≤64 chars,
+/// Selector value validation — non-empty, ≤64 chars,
 /// `[A-Za-z0-9_-]` only. The endpoints call this at EXTRACTION (transport
-/// metadata channel, D38) so a malformed value 400s before execution.
+/// metadata channel) so a malformed value 400s before execution.
 pub fn validate_dag_selector(value: &str) -> Result<String, AppError> {
     if value.is_empty()
         || value.len() > 64
@@ -421,11 +421,11 @@ pub fn validate_dag_selector(value: &str) -> Result<String, AppError> {
     Ok(value.to_string())
 }
 
-/// D41 (R21): parse a `dag_selector` ref into dot-separated path segments.
+/// Parse a `dag_selector` ref into dot-separated path segments.
 /// The ref must be `$request.<path>`; segments may carry any JSON-key chars
 /// (incl. non-ASCII) but must be non-empty. Multi-segment paths are legal —
 /// the selector resolves via direct field walks, not `resolve_ref`, so the
-/// R7 single-segment rule for step-input refs does not apply.
+/// single-segment rule for step-input refs does not apply.
 fn parse_dag_selector_ref(raw: &str) -> Result<Vec<String>, AppError> {
     let rest = raw.strip_prefix("$request.").ok_or_else(|| {
         AppError::Config(format!(
@@ -441,9 +441,9 @@ fn parse_dag_selector_ref(raw: &str) -> Result<Vec<String>, AppError> {
     Ok(segs)
 }
 
-/// D41: resolve the body-field dag selector against the request root.
+/// Resolve the body-field dag selector against the request root.
 /// Missing path / null / non-JSON roots (binary, envelope) → `None` (the
-/// default set applies); a string passes D22 validation; any other type is
+/// default set applies); a string passes selector validation; any other type is
 /// a 400 naming the source ref (never a silent default fallback). An ARRAY
 /// root is also a 400: the WS/h2/gRPC-bidi aggregators build exactly this
 /// shape from a multi-frame JSON upload, and a named set field is
@@ -493,19 +493,19 @@ pub fn resolve_dag_selector_from_value(
     }
 }
 
-/// E7 (batch 4④, D31/D5): build the DAG response — priority
-/// outputs (E7) > output (E2) > steps.last() (historical). Multi-sink
+/// Build the DAG response — priority
+/// outputs > output > steps.last() (historical). Multi-sink
 /// responses are KServe envelopes: JSON head `{model_name, outputs:
 /// [{name, data}]}` + binary tail for Binary aliases (binary_data_size
 /// refilled in header order); absent aliases (skip/absent optional input)
-/// → `data: null` + warn (D5). A tail-less envelope degrades to plain JSON
+/// → `data: null` + warn. A tail-less envelope degrades to plain JSON
 /// (Envelope { tail: empty } is never produced).
 pub(crate) fn build_response(
     plan: &EnsemblePlan,
     model_name: &str,
     context: &HashMap<String, EnsembleValue>,
-    // D44: per-step worker response metadata. Only the single-output form has
-    // a well-defined "which step" — the multi-sink envelope (E7) aggregates
+    // Per-step worker response metadata. Only the single-output form has
+    // a well-defined "which step" — the multi-sink envelope aggregates
     // several, so it carries no client-visible response metadata.
     metas: &HashMap<String, StepResponseMeta>,
 ) -> Result<EnsembleOutcome, AppError> {
@@ -528,11 +528,11 @@ pub(crate) fn build_response(
     for (alias, ref_str) in outputs {
         let value = match resolve_ref(plan, ref_str, context) {
             Ok(ResolvedRef::Value(v)) => Some(v),
-            // Absent (skipped step / missing optional input) → the D5 null
+            // Absent (skipped step / missing optional input) → the null
             // channel. resolve_ref reports absence as Absent, never as an
             // error — so an Err here is a REAL failure (type misuse,
             // projection on binary, invalid raw JSON) and must propagate
-            // (C2: D5 covers absence only, never a broken DAG contract).
+            // (the null channel covers absence only, never a broken DAG contract).
             Ok(ResolvedRef::Absent(_)) => {
                 warn!(alias = %alias, ref_ = %ref_str, "ensemble outputs alias is null (absent source, D5)");
                 None
@@ -544,7 +544,7 @@ pub(crate) fn build_response(
             Some(EnsembleValue::Json(v)) => {
                 head_outputs.push(json!({"name": alias, "data": v}));
             }
-            // P2 (batch 6): a raw-resident alias embeds its ORIGINAL bytes
+            // A raw-resident alias embeds its ORIGINAL bytes
             // into the envelope head (RawValue validates once and writes
             // verbatim — no re-serialize).
             Some(EnsembleValue::RawJson(raw)) => {
@@ -583,7 +583,7 @@ pub(crate) fn build_response(
         }
     }
     let head = json!({"model_name": model_name, "outputs": head_outputs});
-    // D44: multi-sink responses carry no client-visible response metadata.
+    // Multi-sink responses carry no client-visible response metadata.
     if tail.is_empty() {
         Ok(EnsembleOutcome::Unary(EnsembleValue::Json(head), None))
     } else {
@@ -597,7 +597,7 @@ pub(crate) fn build_response(
     }
 }
 
-/// D32: encode the LSBE-1 in-frame container — `"LSB1"` magic ‖ u64 LE head
+/// Encode the LSBE-1 in-frame container — `"LSB1"` magic ‖ u64 LE head
 /// length ‖ JSON head ‖ binary tail. The gRPC unary multi-sink response
 /// form (InferResponse has no headers map — the container is
 /// self-describing); round-trips through [`split_envelope`].
@@ -611,8 +611,8 @@ pub fn encode_lsbe1(head: &Value, tail: &[u8]) -> Bytes {
     Bytes::from(blob)
 }
 
-/// MIMO (R6, batch 4③): step.outputs declaration validation — alias names
-/// are identifiers; projection paths are `$.a.b` dot segments (D29). Runs
+/// MIMO: step.outputs declaration validation — alias names
+/// are identifiers; projection paths are `$.a.b` dot segments. Runs
 /// for both config modes (declarations are mode-independent).
 fn validate_step_output_decls(steps: &[EnsembleStep]) -> Result<(), AppError> {
     for step in steps {
@@ -641,20 +641,20 @@ fn validate_step_output_decls(steps: &[EnsembleStep]) -> Result<(), AppError> {
     Ok(())
 }
 
-/// MIMO (R11/R12, batch 4①): the parse-decided step input assembly — with a
+/// MIMO: the parse-decided step input assembly — with a
 /// declared type environment every ref's type is known at parse time, so the
-/// runtime has no type branches (§5.5.6). None (legacy configs) keeps the
+/// runtime has no type branches. None (legacy configs) keeps the
 /// historical dynamic dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
-    /// All-Json inputs → object assembly (+ params override, E3).
+    /// All-Json inputs → object assembly (+ params override).
     GroupJson,
-    /// Exactly one whole-Binary input → raw bytes passthrough (D8).
+    /// Exactly one whole-Binary input → raw bytes passthrough.
     BinaryPassThrough,
 }
 
 /// Parse + validate + topologically sort a config file into the cached
-/// [`EnsemblePlan`] (P0, D6): the plan is structured once at load time,
+/// [`EnsemblePlan`]: the plan is structured once at load time,
 /// streaming/MIMO validation stacks on top of it (no parse logic double
 /// write). The caller owns the file read — the cache re-parses only on
 /// miss/eviction.
@@ -665,8 +665,8 @@ pub fn parse_ensemble_plan(
     let config: EnsembleConfig = serde_yaml::from_str(content)
         .map_err(|e| AppError::Config(format!("failed to parse ensemble config: {}", e)))?;
 
-    // E8-1 (batch 5): the dags form — every set parses through the SAME
-    // pipeline (R15: independent per-set validation) and the outer plan
+    // The dags form — every set parses through the SAME
+    // pipeline (independent per-set validation) and the outer plan
     // carries them by name; the single-set top-level fields are forbidden
     // (no ambiguity about which one is the default).
     if let Some(dags) = config.ensemble.dags {
@@ -685,7 +685,7 @@ pub fn parse_ensemble_plan(
                 "ensemble.dags declares no sets (E8-1)".to_string(),
             ));
         }
-        // D41 (R21): parse the body-field selector ref into dot segments.
+        // Parse the body-field selector ref into dot segments.
         let dag_selector = match config.ensemble.dag_selector.as_deref() {
             None => None,
             Some(raw) => Some(parse_dag_selector_ref(raw)?),
@@ -697,8 +697,8 @@ pub fn parse_ensemble_plan(
                     .map_err(|e| AppError::Config(format!("dag set '{name}': {}", e)))?;
             sets.insert(name, Arc::new(plan));
         }
-        // D41 (R22): a declared-inputs set has no anonymous `$request` root
-        // (R5) — the body selector could never resolve and every request
+        // A declared-inputs set has no anonymous `$request` root
+        // — the body selector could never resolve and every request
         // would silently land on default. Fail fast instead.
         if dag_selector.is_some() && sets.values().any(|p| p.inputs_decl.is_some()) {
             return Err(AppError::Config(
@@ -728,7 +728,7 @@ pub fn parse_ensemble_plan(
         });
     }
 
-    // D41 (R20): the body-field selector only makes sense with sets to
+    // The body-field selector only makes sense with sets to
     // select between.
     if config.ensemble.dag_selector.is_some() {
         return Err(AppError::Config(
@@ -747,7 +747,7 @@ pub fn parse_ensemble_plan(
     )
 }
 
-/// R23 (D42): step headers the SERVER owns — listing one in `forward_headers`
+/// Step headers the SERVER owns — listing one in `forward_headers`
 /// is a mislabelled payload, not a policy choice:
 /// - `content-type` describes the payload the step actually ships. For a binary
 ///   root the assembler states its own media type, so a forwarded value would
@@ -762,7 +762,7 @@ pub fn parse_ensemble_plan(
 const SERVER_MANAGED_STEP_HEADERS: &[&str] =
     &["content-type", "traceparent", "tracestate", "baggage"];
 
-/// R23 (D42): headers describing the TRANSPORT rather than the payload.
+/// Headers describing the TRANSPORT rather than the payload.
 /// Forwarding them is a guaranteed defect — the downstream body is a
 /// re-assembled payload, so a forwarded `content-length`/`transfer-encoding`
 /// contradicts it and `host`/`connection` address the wrong hop. This is a
@@ -778,7 +778,7 @@ const TRANSPORT_INVALID_FORWARD_HEADERS: &[&str] = &[
     "trailer",
 ];
 
-/// R23 (D42) + security: the server's own control namespace. These headers
+/// The server's own control namespace: these headers
 /// seed `RequestMeta.headers`, which the queue and the worker picker read as
 /// SCHEDULING controls — `x-lite-worker-id` pins a DAG node to a worker index,
 /// `x-lite-affinity-key`/`x-lite-priority` drive rendezvous affinity and queue
@@ -787,7 +787,7 @@ const TRANSPORT_INVALID_FORWARD_HEADERS: &[&str] = &[
 /// whole namespace is reserved.
 const SERVER_CONTROL_HEADER_PREFIX: &str = "x-lite-";
 
-/// R23 (D42): validate one step's `forward_headers` allowlist.
+/// Validate one step's `forward_headers` allowlist.
 ///
 /// Names are lowercased — HTTP/gRPC header lookup is case-insensitive, so an
 /// un-normalized `X-Tenant-Id` would silently never match the lowercased
@@ -833,7 +833,7 @@ fn validate_forward_headers(step: &str, names: &[String]) -> Result<Vec<String>,
 }
 
 /// The single-set parse pipeline — shared by the historical single-set form
-/// and every E8-1 dag set (R15: one pipeline, per-set validation).
+/// and every dag set (one pipeline, per-set validation).
 fn parse_ensemble_set(
     steps_raw: Vec<EnsembleStepRaw>,
     output: Option<String>,
@@ -844,7 +844,7 @@ fn parse_ensemble_set(
     let steps: Vec<EnsembleStep> = steps_raw
         .into_iter()
         .map(|s| {
-            // E5: per-step timeout must be a positive, finite duration.
+            // Per-step timeout must be a positive, finite duration.
             if let Some(t) = s.timeout_secs {
                 if !t.is_finite() || t <= 0.0 {
                     return Err(AppError::Config(format!(
@@ -853,7 +853,7 @@ fn parse_ensemble_set(
                     )));
                 }
             }
-            // R24: passthrough is payload-free — `inputs`/`params` are the
+            // Passthrough is payload-free — `inputs`/`params` are the
             // competing payload source and cannot coexist with it.
             if s.passthrough {
                 if s.inputs.as_ref().is_some_and(|m| !m.is_empty()) {
@@ -871,7 +871,7 @@ fn parse_ensemble_set(
                     )));
                 }
             } else if s.inputs.is_none() {
-                // D43: an omitted `inputs` used to be a bare serde "missing
+                // An omitted `inputs` used to be a bare serde "missing
                 // field" error; it now only becomes legal via `passthrough`,
                 // so a forgotten mapping keeps failing fast — with a rule id.
                 return Err(AppError::Config(format!(
@@ -883,7 +883,7 @@ fn parse_ensemble_set(
             Ok(EnsembleStep {
                 name: s.name,
                 model: s.model,
-                // E4: "latest" == omitted (execution-time active resolution).
+                // "latest" == omitted (execution-time active resolution).
                 version: s.version.filter(|v| v != "latest"),
                 inputs: s.inputs.unwrap_or_default(),
                 stream: s.stream,
@@ -894,14 +894,14 @@ fn parse_ensemble_set(
                 on_error: s.on_error.unwrap_or_default(),
                 retries: s.retries.unwrap_or(0),
                 outputs_decl: s.outputs,
-                // E8-2: grammar parse here; the R16 whitelist check runs once
+                // Grammar parse here; the whitelist check runs once
                 // the type environment exists (validate_when_refs).
                 when: s.when.as_deref().map(parse_when_expr).transpose()?,
             })
         })
         .collect::<Result<_, AppError>>()?;
 
-    // R24: a passthrough step forwards the request ROOT verbatim. With
+    // A passthrough step forwards the request ROOT verbatim. With
     // declared `inputs` the root is the KServe envelope, not the business
     // body — forwarding it would leak the envelope to the sub-model.
     if inputs_decl.is_some() && steps.iter().any(|s| s.passthrough) {
@@ -912,21 +912,21 @@ fn parse_ensemble_set(
         ));
     }
     validate_dag(&steps)?;
-    // E2: resolve the explicit output BEFORE chain construction / streaming
+    // Resolve the explicit output BEFORE chain construction / streaming
     // validation — both anchor on the output step.
     let (output_step, output_field) = resolve_output(output.as_deref(), &steps)?;
-    // MIMO (batch 4①): the static type environment — inputs declaration
-    // validation (R1/R2), ref analysis (R3/R5/R9/R12), input-mode dispatch
-    // (R11) and conditional-step discovery (R4).
+    // MIMO: the static type environment — inputs declaration
+    // validation, ref analysis, input-mode dispatch
+    // and conditional-step discovery.
     validate_step_output_decls(&steps)?;
     let (input_modes, mut conditional_refs) = analyze_static_types(&steps, inputs_decl.as_ref())?;
-    // E8-2 (batch 5): the R16 whitelist check + D34 streaming rule + the
+    // The whitelist check + streaming rule + the
     // conditional extension (when refs to optional inputs make the step
     // absentable).
     validate_when_refs(&steps, inputs_decl.as_ref(), &mut conditional_refs)?;
-    // E7 (batch 4④): multi-sink validation — R13 ref shape, E2 mutual
-    // exclusion, D11/R14 streaming rules.
-    // The E2 × E7 exclusion needs the raw `output:` PRESENCE (output_field
+    // Multi-sink validation — ref shape, mutual
+    // exclusion, streaming rules.
+    // The exclusion needs the raw `output:` PRESENCE (output_field
     // is None both when output is omitted and when it names a whole step).
     let single_output_omitted = output.is_none();
     validate_outputs_rules(
@@ -936,12 +936,12 @@ fn parse_ensemble_set(
         output_step,
         inputs_decl.as_ref(),
     )?;
-    // E6 (D5/D34) + MIMO R4: an absentable step's absence must be statically
+    // An absentable step's absence must be statically
     // provable — no downstream references, no single-output reference,
     // never streaming.
     validate_skip_rules(&steps, output_step, &conditional_refs, outputs.is_some())?;
-    // MIMO (R7/D10): the single-output contract cannot name aliases — a DAG
-    // whose output step declares step.outputs must use ensemble.outputs (E7)
+    // MIMO: the single-output contract cannot name aliases — a DAG
+    // whose output step declares step.outputs must use ensemble.outputs
     // to name the sinks (with outputs present the aliases ARE the contract).
     if outputs.is_none() && steps[output_step].outputs_decl.is_some() {
         return Err(AppError::Config(format!(
@@ -950,13 +950,13 @@ fn parse_ensemble_set(
             steps[output_step].name
         )));
     }
-    // Pipeline-form validation + chain construction (P-R1..R5/D26, batch 2);
+    // Pipeline-form validation + chain construction;
     // non-pipeline streaming rules apply only when no chain exists.
     let chains = build_chains(&steps, output_step)?;
     if chains.is_empty() {
         validate_stream_rules(&steps, output_step)?;
     }
-    // E2 × D11: a streaming DAG's chunks have no field semantics — an
+    // A streaming DAG's chunks have no field semantics — an
     // explicit output field on a streaming DAG is a parse-time rejection.
     if output_field.is_some() && steps.iter().any(|s| s.stream) {
         return Err(AppError::Config(
@@ -979,7 +979,7 @@ fn parse_ensemble_set(
                 .collect()
         })
         .collect();
-    // P1 (batch 6): per-step referenced context keys — spawn-time clones
+    // Per-step referenced context keys — spawn-time clones
     // select these instead of the whole table. Runs after ref validation,
     // so every ref shape is parse-proven.
     let step_dep_keys = steps
@@ -994,10 +994,10 @@ fn parse_ensemble_set(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // P2/P8 (batch 6): raw residency — any ref carrying a path segment onto
+    // Raw residency — any ref carrying a path segment onto
     // an undeclared step forces the parse (field projection needs the Value;
     // the lazy cache covers the mixed whole+field case). Declared steps
-    // always parse (R6 projection semantics).
+    // always parse (projection semantics).
     let mut step_raw_eligible = vec![true; steps.len()];
     for (i, s) in steps.iter().enumerate() {
         if s.outputs_decl.is_some() {
@@ -1009,8 +1009,8 @@ fn parse_ensemble_set(
             let source = caps.get(1).unwrap().as_str();
             let rest = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             // A non-empty rest on an UNDECLARED step is a single-segment field
-            // access (legacy multi-segment is parse-rejected, B5) — declared
-            // steps are always ineligible regardless (R6 projections).
+            // access (legacy multi-segment is parse-rejected) — declared
+            // steps are always ineligible regardless (projections).
             if !rest.is_empty() {
                 if let Some(&i) = index_of.get(source) {
                     if steps[i].outputs_decl.is_none() {
@@ -1040,18 +1040,18 @@ fn parse_ensemble_set(
         steps,
         layers,
         chains,
-        // MIMO (batch 4①): the static type environment (None = legacy single
+        // MIMO: the static type environment (None = legacy single
         // anonymous input, byte-identical behaviour).
         inputs_decl,
         input_modes,
         conditional_refs,
         step_dep_keys,
         step_raw_eligible,
-        // E7 (batch 4④): multi-sink output mapping (None = single output).
+        // Multi-sink output mapping (None = single output).
         outputs,
-        // E8-1 (batch 5): a single-set plan carries no named sets.
+        // A single-set plan carries no named sets.
         dag_sets: None,
-        // D41: the body-field selector lives on the container plan only.
+        // The body-field selector lives on the container plan only.
         dag_selector: None,
         config_path: config_path.to_path_buf(),
         // Set by the production loader (stat-before-read); None for the

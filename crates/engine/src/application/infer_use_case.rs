@@ -34,7 +34,7 @@ use liteserver_proto::liteserver as pb;
 pub struct ResolvedVersion {
     /// The version the request will be dispatched to.
     pub version: String,
-    /// The `x-lite-version` pin when it was honored (P5-2); callers record it
+    /// The `x-lite-version` pin when it was honored; callers record it
     /// on their inference span.
     pub honored_pin: Option<String>,
 }
@@ -51,18 +51,18 @@ impl InferUseCase {
 
     /// Pre-dispatch version resolution.
     ///
-    /// Precedence (§4.3/§4.4): explicit version > `x-lite-version` pin
-    /// (features.canary_override=on, P5-2) > weighted routing pick > active
+    /// Precedence: explicit version > `x-lite-version` pin
+    /// (features.canary_override=on) > weighted routing pick > active
     /// version. The pin arrives already extracted from the transport headers;
     /// resolution itself is transport-neutral. The only side effect is the
-    /// coarse LRU touch (§4.2), a no-op for unknown versions.
+    /// coarse LRU touch, a no-op for unknown versions.
     pub fn resolve_version(
         &self,
         model_name: &str,
         requested: Option<String>,
         pin: Option<&str>,
     ) -> Result<ResolvedVersion, AppError> {
-        // P5-2 (D16): with the feature off, the pin takes no part in
+        // With the feature off, the pin takes no part in
         // resolution (debug log, not even validated), matching gRPC
         // canary_pin.
         let pin = match pin {
@@ -83,7 +83,7 @@ impl InferUseCase {
                     // Same guard as versioned URL paths — an invalid pin is
                     // rejected (400), not silently honored or fallen back.
                     crate::validation::validate_version(pin)?;
-                    // P5-2: a missing pinned version is a 404, distinct from
+                    // A missing pinned version is a 404, distinct from
                     // the 503 used for a version that exists but is not ready.
                     if self.deps.registry.get(model_name, Some(pin)).is_none() {
                         return Err(AppError::ModelNotFound(format!(
@@ -248,7 +248,7 @@ impl InferUseCase {
                     QueueError::Full => {
                         AppError::QueueFull(format!("Queue full for {} {}", t2.model, t2.version))
                     }
-                    // B3 direct-mode: an unknown/ejected worker id is a client
+                    // In direct mode, an unknown/ejected worker id is a client
                     // error, not a queue outage.
                     QueueError::InvalidWorker(message) => AppError::Validation(message),
                     // Crash-death gate: every worker process exited → fail
@@ -288,7 +288,7 @@ impl InferUseCase {
         let response = match response {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
-                // F-18: a closed response channel (worker crash/recycle) is
+                // A closed response channel (worker crash/recycle) is
                 // "upstream unavailable" — 502, matching gRPC Unavailable.
                 tracing::error!("Response channel closed");
                 let error = AppError::BadGateway("response channel closed".to_string());

@@ -24,7 +24,7 @@ pub const IR_SCHEMA_VERSION: u16 = 1;
 /// Semantic client protocol carried by a request.
 ///
 /// This is the 0.9.0 vocabulary; the 0.8 `protocol::ApiProtocol` remains the
-/// error-renderer selector until P3-P5 migrate the codecs.
+/// error-renderer selector until the codecs migrate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ClientProtocol {
     /// LiteServer's original JSON/raw surface.
@@ -100,7 +100,7 @@ impl ProtocolHeaders {
 
 /// Transport-decoded request facts attached to an envelope.
 ///
-/// Model/version may be empty here: the codec decodes before T2 resolution,
+/// Model/version may be empty here: the codec decodes before resolution,
 /// and the resolver combines this meta, the path, and policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvelopeMeta {
@@ -213,7 +213,7 @@ pub struct KserveOutput {
 
 /// Unary inference result handed to a codec for encoding.
 ///
-/// `status`, `headers`, and `media_type` are the T4 response facts a codec
+/// `status`, `headers`, and `media_type` are the response facts a codec
 /// needs to render the transport-neutral response; they are produced by the
 /// worker response path, never patched by the codec.
 #[derive(Debug, Clone, PartialEq)]
@@ -381,7 +381,7 @@ pub trait StreamCodec: Send + Sync {
 
 /// Pure inbound codec for one [`ClientProtocol`].
 ///
-/// Implementations live in `client-protocol` (today `src/protocol`) and may
+/// Implementations live in `client-protocol` (today `crates/client-protocol/src`) and may
 /// not depend on `axum` or `tonic`; transport adapters render the neutral
 /// values they return.
 pub trait ProtocolCodec: Send + Sync {

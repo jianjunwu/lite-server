@@ -20,9 +20,9 @@ fn replace_hook_vars(template: &str, vars: &[(String, String)]) -> String {
 /// Execute a worker lifecycle hook (shell command + optional HTTP callback).
 /// Both are fire-and-forget: spawned as background tasks, never block the caller.
 /// Tasks are tracked in `hook_tasks` so WorkerManager::shutdown can abort them
-/// instead of leaving them dangling (L2).
+/// instead of leaving them dangling.
 /// The HTTP client is built per firing so its timeout can come from
-/// `WorkerHooksConfig::hook_http_timeout` (§3) instead of a process-wide constant.
+/// `WorkerHooksConfig::hook_http_timeout` instead of a process-wide constant.
 // The only FFI is the group SIGKILL used to reap a timed-out compound hook;
 // the pid comes from the child we spawned and is killed only in that branch.
 #[allow(unsafe_code)]
@@ -51,7 +51,7 @@ pub fn execute_hook(
         return;
     }
 
-    // L2: reap completed hook tasks before spawning new ones — a JoinSet
+    // Reap completed hook tasks before spawning new ones — a JoinSet
     // retains every completed task's result until reaped, so without this
     // drain each firing would accumulate a JoinHandle until shutdown.
     {
@@ -59,7 +59,7 @@ pub fn execute_hook(
         while set.try_join_next().is_some() {}
     }
 
-    // Shell hook: fire-and-forget, but bounded (B2, leak-gap-audit-0821):
+    // Shell hook: fire-and-forget, but bounded:
     // the same hook_http_timeout knob bounds shell hooks — a hung hook must
     // not park the JoinSet slot (and its child) forever. stdin is null so a
     // hook never blocks on the server's terminal; kill_on_drop reaps the
@@ -140,9 +140,9 @@ pub fn execute_hook(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .spawn(async move {
-                // Per-call client so the timeout is configurable (§3). reqwest::Client
+                // Per-call client so the timeout is configurable. reqwest::Client
                 // is Arc internally, so building it per firing is cheap.
-                // B15: on a client build failure (TLS backend init), fall back
+                // On a client build failure (TLS backend init), fall back
                 // LOUDLY — and apply the timeout per request too, so even the
                 // fallback client (which carries no default timeout) stays
                 // bounded instead of silently losing the one safety knob.
@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(result, "no placeholders here");
     }
 
-    /// B2 (leak-gap-audit-0821): a hung shell hook must not park forever.
+    /// A hung shell hook must not park forever.
     /// The hook timeout (same knob as HTTP hooks) bounds the wait; on
     /// expiry the child is killed and reaped.
     #[cfg(unix)]
@@ -261,7 +261,7 @@ mod tests {
         );
     }
 
-    /// B2: aborting the hook task set (WorkerManager::shutdown's abort_all)
+    /// Aborting the hook task set (WorkerManager::shutdown's abort_all)
     /// must not orphan the hook's child process — kill_on_drop reaps it
     /// with the dropped future.
     #[cfg(unix)]
@@ -395,7 +395,7 @@ mod tests {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
 
-    /// L2 regression lock: lifecycle-hook tasks are spawned into a shared
+    /// Regression lock: lifecycle-hook tasks are spawned into a shared
     /// `tokio::task::JoinSet` (`hook_tasks`); `execute_hook` reaps completed
     /// entries (try_join_next drain) before each spawn. This test fires a
     /// batch, waits for actual completion, then fires more (reaping) and

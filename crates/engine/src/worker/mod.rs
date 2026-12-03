@@ -33,7 +33,7 @@ use tracing::info;
 
 /// Tracks fire-and-forget lifecycle hook tasks (execute_hook) so
 /// WorkerManager::shutdown can abort them instead of leaving them dangling
-/// past server teardown (L2). std Mutex: execute_hook is sync.
+/// past server teardown. std Mutex: execute_hook is sync.
 pub type HookTasks = Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>;
 
 pub struct WorkerManager {
@@ -46,7 +46,7 @@ pub struct WorkerManager {
     zmq_clients: Arc<RwLock<HashMap<String, Vec<Arc<WorkerZmqClient>>>>>,
     // Outlier detection state per model version (shared with batch_collector)
     outlier_states: Arc<RwLock<HashMap<String, Arc<OutlierState>>>>,
-    // Custom @route declarations per model version (phase 2). Keyed by
+    // Custom @route declarations per model version. Keyed by
     // model_version_key; upserted at worker handshake, cleared on unload.
     route_table: Arc<RwLock<HashMap<String, Vec<RouteDecl>>>>,
 
@@ -64,19 +64,19 @@ pub struct WorkerManager {
     launcher: Arc<dyn WorkerLauncher>,
     // Callback runner for lifecycle events
     callback_runner: Arc<CallbackRunner>,
-    // Status coordinator tasks per model version (phase 3). Reconciles
+    // Status coordinator tasks per model version. Reconciles
     // Ready/Impaired/Degraded from the outlier-ejection + worker-death state at the version's
     // health_check_interval cadence; no task when the interval is 0
     // (status then stays purely event-driven).
     status_coordinators: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
-    // gRPC Health reporter, installed by start_grpc_server (phase 3).
+    // gRPC Health reporter, installed by start_grpc_server.
     // None until the gRPC server is up; pushes are no-ops before that.
     grpc_health: GrpcHealthHandle,
     // Loopback HTTP base URL of this server (e.g. http://127.0.0.1:8000),
     // passed to workers as --server-http so @route handlers can query the
-    // hosting server via ctx.server (phase 2b). None for unix-socket HTTP.
+    // hosting server via ctx.server. None for unix-socket HTTP.
     server_http: Option<String>,
-    // Grace period for draining in-flight requests on unload (§4.2).
+    // Grace period for draining in-flight requests on unload.
     // Defaults to the server.timeout default; overridden via
     // `set_unload_grace` at startup.
     unload_grace: Duration,
@@ -87,12 +87,12 @@ pub struct WorkerManager {
     // `features.custom_metrics` (config.rs); false = registration skipped
     // (recording then no-ops on unregistered ids — prometheus.rs).
     custom_metrics: bool,
-    // Fire-and-forget lifecycle hook tasks, aborted on shutdown (L2).
+    // Fire-and-forget lifecycle hook tasks, aborted on shutdown.
     hook_tasks: HookTasks,
     // Server-level `model_defaults` overrides, applied to configs re-read
-    // from disk by reload_model (batch 0: the validate-then-swap disk path).
+    // from disk by reload_model (the validate-then-swap disk path).
     model_defaults: crate::config::ModelTunables,
-    /// B1: set true at shutdown start so worker monitors know to suppress
+    /// Set true at shutdown start so worker monitors know to suppress
     /// ERROR-level "exited unexpectedly" for workers killed during drain.
     draining: Arc<std::sync::atomic::AtomicBool>,
     /// Cancelled at shutdown start (mark_draining / shutdown): in-flight
@@ -102,16 +102,16 @@ pub struct WorkerManager {
     /// through the load's error path instead of being orphaned (they are
     /// registered incrementally, so teardown can reach them).
     shutdown_token: tokio_util::sync::CancellationToken,
-    // P0 (D6): ensemble plan cache, invalidated from the lifecycle single
-    // collection point (unload_version / reload_model, D23).
+    // Ensemble plan cache, invalidated from the lifecycle single
+    // collection point (unload_version / reload_model).
     ensemble_plans: Option<Arc<crate::ensemble::EnsemblePlanCache>>,
-    // P10 (D40): global streaming-DAG semaphore (server.max_concurrent_streaming_dags).
+    // Global streaming-DAG semaphore (server.max_concurrent_streaming_dags).
     // None = unlimited (0) or bare unit-test WorkerManager.
     streaming_capacity: Option<Arc<crate::ensemble::StreamingCapacityState>>,
-    // RN-14: per-stream chunk channel depth for newly constructed worker
+    // Per-stream chunk channel depth for newly constructed worker
     // stream channels (server.stream_channel_size).
     stream_channel_size: usize,
-    // H3: content-hash ledger of recent config-PATCH writes (path →
+    // Content-hash ledger of recent config-PATCH writes (path →
     // (etag, when)). The PATCH's atomic rename echoes back through the
     // file watcher; the watcher consumes a matching entry to recognize
     // the event as control-plane-originated and leave the PATCH mode's
@@ -127,7 +127,7 @@ struct WorkerProcess {
     /// Resolves once the worker process has been reaped. unload/shutdown must
     /// await this so no orphaned worker survives to steal the re-bound socket.
     done_rx: Option<oneshot::Receiver<()>>,
-    /// Max seconds to wait for the OS to reap this killed worker (§3).
+    /// Max seconds to wait for the OS to reap this killed worker.
     kill_timeout: Duration,
 }
 
@@ -140,7 +140,7 @@ impl WorkerManager {
         callback_runner: Arc<CallbackRunner>,
     ) -> Self {
         // Canonicalized at the boundary (see `config::resolve_repo_path`): this
-        // path is the key of the H3 control-plane write ledger, which the
+        // path is the key of the control-plane write ledger, which the
         // watcher — which canonicalizes its own copy — has to match. Taking the
         // configured path verbatim made the two spellings differ and the
         // suppression never fired.
@@ -170,26 +170,26 @@ impl WorkerManager {
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_token: tokio_util::sync::CancellationToken::new(),
             model_defaults: crate::config::ModelTunables::default(),
-            // P0 (D6): ensemble plan cache. None when the caller did not
+            // Ensemble plan cache. None when the caller did not
             // install one (unit-test WorkerManager::new) — execute_ensemble
             // then loads plans uncached (behaviour parity).
             ensemble_plans: None,
-            // P10 (D40): installed on the production path (server/mod.rs)
+            // Installed on the production path (server/mod.rs)
             // from server.max_concurrent_streaming_dags; 0/None = unlimited.
             streaming_capacity: None,
-            // RN-14: default matches ServerConfig; the production path
+            // Default matches ServerConfig; the production path
             // overrides via with_stream_channel_size.
             stream_channel_size: 64,
             config_write_ledger: DashMap::new(),
         }
     }
 
-    /// H3: upper bound on how long a control-plane write entry stays in the
+    /// Upper bound on how long a control-plane write entry stays in the
     /// ledger. Only the watcher's debounce window after the write needs the
     /// suppression; the TTL just keeps the map bounded.
     const CONFIG_WRITE_LEDGER_TTL: Duration = Duration::from_secs(120);
 
-    /// H3: record a control-plane config write (config PATCH, or the file
+    /// Record a control-plane config write (config PATCH, or the file
     /// rollback after a failed apply_reload) so the file watcher can
     /// recognize its own echo of the atomic rename. `etag` is the content
     /// hash of the bytes that were written.
@@ -200,7 +200,7 @@ impl WorkerManager {
             .insert(path.to_path_buf(), (etag, std::time::Instant::now()));
     }
 
-    /// H3: true (consuming the entry) when `path`'s current content etag
+    /// True (consuming the entry) when `path`'s current content etag
     /// matches a recent control-plane write — i.e. the file event is the
     /// watcher's own echo of a config PATCH, not a human edit.
     pub fn take_config_write(&self, path: &std::path::Path, etag: &str) -> bool {
@@ -209,21 +209,21 @@ impl WorkerManager {
             .is_some()
     }
 
-    /// P0 (D6): install the ensemble plan cache. Invalidated from the
-    /// lifecycle single collection point (unload_version / reload_model,
-    /// D23) — see `ensemble_plans` accessor.
+    /// Install the ensemble plan cache. Invalidated from the
+    /// lifecycle single collection point (unload_version / reload_model)
+    /// — see `ensemble_plans` accessor.
     pub fn with_ensemble_plans(mut self, cache: Arc<crate::ensemble::EnsemblePlanCache>) -> Self {
         self.ensemble_plans = Some(cache);
         self
     }
 
-    /// P0: accessor for the ensemble plan cache (None in tests that build a
+    /// Accessor for the ensemble plan cache (None in tests that build a
     /// bare WorkerManager).
     pub fn ensemble_plans(&self) -> Option<Arc<crate::ensemble::EnsemblePlanCache>> {
         self.ensemble_plans.clone()
     }
 
-    /// P10 (D40): install the global streaming-DAG semaphore.
+    /// Install the global streaming-DAG semaphore.
     pub fn with_streaming_capacity(
         mut self,
         capacity: Arc<crate::ensemble::StreamingCapacityState>,
@@ -232,7 +232,7 @@ impl WorkerManager {
         self
     }
 
-    /// P10 (D40): accessor for the streaming-DAG semaphore (None = unlimited).
+    /// Accessor for the streaming-DAG semaphore (None = unlimited).
     pub fn streaming_capacity(&self) -> Option<Arc<crate::ensemble::StreamingCapacityState>> {
         self.streaming_capacity.clone()
     }
@@ -245,7 +245,7 @@ impl WorkerManager {
         self
     }
 
-    /// Set the unload drain grace period (§4.2), from `server.timeout`.
+    /// Set the unload drain grace period, from `server.timeout`.
     pub fn with_unload_grace(mut self, grace: Duration) -> Self {
         self.unload_grace = grace;
         self
@@ -265,7 +265,7 @@ impl WorkerManager {
         self
     }
 
-    /// RN-14 (resource-leak-plan): per-stream chunk channel depth
+    /// Per-stream chunk channel depth
     /// (`server.stream_channel_size`), applied to every worker stream channel
     /// created from now on. Values < 1 clamp to 1.
     pub fn with_stream_channel_size(mut self, size: usize) -> Self {
@@ -274,9 +274,9 @@ impl WorkerManager {
     }
 
     /// Set server-level `model_defaults` overrides. reload_model re-reads
-    /// config.yaml from disk and applies these before validating (batch 0) —
+    /// config.yaml from disk and applies these before validating —
     /// the same application the initial load and reconcile perform, so a
-    /// disk-triggered reload never drops CLI/global defaults (B4).
+    /// disk-triggered reload never drops CLI/global defaults.
     #[cfg(test)]
     pub(crate) fn with_launcher(mut self, launcher: Arc<dyn WorkerLauncher>) -> Self {
         self.launcher = launcher;
@@ -334,7 +334,7 @@ impl WorkerManager {
     }
 
     pub async fn shutdown(&self) {
-        // B1: signal all worker monitors that we're in draining mode so they
+        // Signal all worker monitors that we're in draining mode so they
         // suppress spurious "exited unexpectedly" errors during teardown.
         self.draining
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -355,7 +355,7 @@ impl WorkerManager {
             }
         }
 
-        // L2: abort fire-and-forget hook tasks so they don't dangle past
+        // Abort fire-and-forget hook tasks so they don't dangle past
         // server teardown; bounded reap so a task mid-abort doesn't stall us.
         {
             let mut set = self.hook_tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -389,9 +389,9 @@ pub(crate) fn warmup_fallback_budget(
 mod tests {
     use super::*;
 
-    // ===== H3 config-write ledger: path identity =====
+    // ===== Config-write ledger: path identity =====
 
-    /// The H3 suppression ledger is keyed by path string, but its two ends
+    /// The suppression ledger is keyed by path string, but its two ends
     /// disagree on how to spell that path — and this is not an exotic edge
     /// case, it is the DEFAULT configuration.
     ///
@@ -409,7 +409,7 @@ mod tests {
     /// never equals `"/abs/cwd/model_repo/…"` — `take_config_write` never
     /// matches, and the suppression is dead code. A `mode=write_only` PATCH
     /// therefore still triggers a watcher reload, which is exactly the outcome
-    /// H3 exists to prevent.
+    /// the ledger exists to prevent.
     ///
     /// The same writer/reader asymmetry exists for the `.lma` dedup set
     /// (`server/scanner.rs:61` filled from the raw path at `server/mod.rs:900`,
@@ -473,7 +473,7 @@ mod tests {
         );
     }
 
-    /// The property the H3 suppression actually needs: a ledger entry written
+    /// The property the suppression actually needs: a ledger entry written
     /// by the PATCH path must be found by the watcher's lookup, when both were
     /// handed the same configured repo root.
     #[test]

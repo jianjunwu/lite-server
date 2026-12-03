@@ -21,7 +21,7 @@ pub(super) struct WorkerOutlier {
     /// Backoff = `min(base × 2^(series−1), max_timeout)` (exponential).
     pub(super) ejection_series: AtomicUsize,
     pub(super) ejected: Mutex<Option<EjectedWorker>>,
-    /// RN-7 (D11): consecutive health-kill escalations without an intervening
+    /// Consecutive health-kill escalations without an intervening
     /// successful probe. Deliberately NOT cleared by `reset` (respawn) — the
     /// whole point is bounding kill+respawn loops across replacements; only a
     /// demonstrated-healthy worker (record_success) ends the streak.
@@ -51,7 +51,7 @@ pub(super) struct WorkerOutlier {
     stream_inflight: AtomicUsize,
 }
 
-/// Configurable outlier-ejection parameters (§3). `Default` preserves the prior
+/// Configurable outlier-ejection parameters. `Default` preserves the prior
 /// hardcoded behavior, so existing `OutlierState::new` callers are unaffected.
 #[derive(Clone)]
 pub struct EjectionConfig {
@@ -113,7 +113,7 @@ impl OutlierState {
         Self::with_config(num_workers, &EjectionConfig::default())
     }
 
-    /// Configurable ejection parameters (§3). `error_threshold == 0` disables ejection.
+    /// Configurable ejection parameters. `error_threshold == 0` disables ejection.
     pub fn with_config(num_workers: usize, config: &EjectionConfig) -> Self {
         Self {
             workers: (0..num_workers)
@@ -154,7 +154,7 @@ impl OutlierState {
     pub fn record_success(&self, worker_idx: usize) {
         if let Some(w) = self.workers.get(worker_idx) {
             w.consecutive_errors.store(0, Ordering::Relaxed);
-            // RN-7: a healthy probe ends the kill streak.
+            // A healthy probe ends the kill streak.
             w.consecutive_kills.store(0, Ordering::Relaxed);
             let mut guard = w.ejected.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(*guard, Some(ref e) if e.half_open) {
@@ -173,7 +173,7 @@ impl OutlierState {
             .unwrap_or(0)
     }
 
-    /// RN-7 (D11): consecutive health-kill escalations without an intervening
+    /// Consecutive health-kill escalations without an intervening
     /// successful probe.
     pub fn consecutive_kills(&self, worker_idx: usize) -> usize {
         self.workers
@@ -182,7 +182,7 @@ impl OutlierState {
             .unwrap_or(0)
     }
 
-    /// RN-7: count a kill escalation (see consecutive_kills for the reset rule).
+    /// Count a kill escalation (see consecutive_kills for the reset rule).
     pub fn record_kill(&self, worker_idx: usize) {
         if let Some(w) = self.workers.get(worker_idx) {
             w.consecutive_kills.fetch_add(1, Ordering::Relaxed);
@@ -334,7 +334,7 @@ impl OutlierState {
         }
     }
 
-    /// Force-eject a worker, bypassing the error-count threshold (G2): used
+    /// Force-eject a worker, bypassing the error-count threshold: used
     /// when a respawned replacement fails its re-warm, and by rolling recycle
     /// to stop routing to a slot being drained. Chosen over
     /// `mark_dead` deliberately — the status coordinator derives Degraded
@@ -397,7 +397,7 @@ impl OutlierState {
     /// Record an error — increment the consecutive error count, ejecting the
     /// worker at the threshold. Returns `true` only when this call newly
     /// ejects the worker, so callers can record the per-(model, version)
-    /// ejection metric exactly once (§4.6).
+    /// ejection metric exactly once.
     ///
     /// Half-open special case (circuit breaker): a failed trial request
     /// re-opens immediately (without waiting for the threshold), increments the
@@ -433,7 +433,7 @@ impl OutlierState {
             }
         }
         let count = w.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
-        // threshold == 0 ⇒ outlier ejection disabled (§3).
+        // threshold == 0 ⇒ outlier ejection disabled.
         self.consecutive_threshold > 0
             && count >= self.consecutive_threshold
             && self.maybe_eject(worker_idx)

@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
-// Max data points per model timeline (ring buffer capacity) — Round2 B6:
+// Max data points per model timeline (ring buffer capacity):
 // these are the DEFAULTS; runtime values come from `metrics.*` config via
 // `TimelineAggregator::configure`.
 const MAX_TIMELINE_POINTS: usize = 30;
@@ -59,7 +59,7 @@ pub struct TimelineEntry {
     pub ejections_per_s: f64,
 }
 
-/// M3: last-seen counter values per key, the rate baselines for the counter-
+/// Last-seen counter values per key, the rate baselines for the counter-
 /// derived timeline fields (stream bytes / tokens / retries / ejections).
 /// QPS keeps its own last_counts/last_check pair (pre-existing).
 #[derive(Clone, Copy, Default)]
@@ -71,7 +71,7 @@ struct CounterBaseline {
     ejections: f64,
 }
 
-/// Tick-level sampling context (M2/L1): the per-tick work — sysinfo refresh,
+/// Tick-level sampling context: the per-tick work — sysinfo refresh,
 /// registry gather, process-wide CPU rate — done ONCE and shared by every key
 /// sampled in the tick. cpu_percent is process-scoped, so all keys of a tick
 /// must see the same value; per-key computation gave the 2nd+ key a few-ms
@@ -89,10 +89,10 @@ pub struct TimelineSnapshot {
 }
 
 /// Per-key latency sample window: (recorded_at_secs, duration_secs) pairs —
-/// the timestamp feeds the optional age bound (B6).
+/// the timestamp feeds the optional age bound.
 type LatencySamples = DashMap<(String, String), std::sync::Mutex<VecDeque<(f64, f64)>>>;
 
-/// AGG-1: hard cap on distinct (model, version) latency-sample keys. Unknown-
+/// Hard cap on distinct (model, version) latency-sample keys. Unknown-
 /// model request paths (404/401/429/stream-reject) create keys that the
 /// loaded-model unload path (`remove`) never reaps; without a cap a client
 /// enumerating model names grows the map linearly. 1024 keys x <=1000 samples
@@ -102,7 +102,7 @@ pub(crate) const MAX_LATENCY_KEYS: usize = 1024;
 pub struct TimelineAggregator {
     /// (model, version) key -> ring buffer of entries. Structured key: both
     /// model and version may contain `_` (validation.rs), so any string
-    /// separator would make the key un-splittable (round2 audit B1).
+    /// separator would make the key un-splittable.
     data: Mutex<HashMap<(String, String), VecDeque<TimelineEntry>>>,
     /// Last sample timestamp per key
     last_sample: Mutex<HashMap<(String, String), f64>>,
@@ -112,18 +112,18 @@ pub struct TimelineAggregator {
     last_counts: Mutex<HashMap<(String, String), f64>>,
     /// Last check timestamp per key (for QPS delta)
     last_check: Mutex<HashMap<(String, String), f64>>,
-    /// M3: rate baselines for the counter-derived fields (B2: reaped on unload).
+    /// Rate baselines for the counter-derived fields (reaped on unload).
     last_counters: Mutex<HashMap<(String, String), CounterBaseline>>,
-    /// M3: process-wide CPU baseline — (cpu_seconds, wall_secs). Global, not
+    /// Process-wide CPU baseline — (cpu_seconds, wall_secs). Global, not
     /// per key: the CPU counter is process-scoped.
     last_cpu: Mutex<Option<(f64, f64)>>,
-    /// B6 runtime knobs (atomic: record_latency is on the request hot path).
+    /// Runtime knobs (atomic: record_latency is on the request hot path).
     max_points: std::sync::atomic::AtomicUsize,
     sample_interval_secs: std::sync::atomic::AtomicU64,
     p99_max_samples: std::sync::atomic::AtomicUsize,
     /// f64 bits; 0.0 = age bound off.
     p99_max_age_secs: std::sync::atomic::AtomicU64,
-    /// AGG-1: one-shot flag so the key-cap drop logs exactly one warning.
+    /// One-shot flag so the key-cap drop logs exactly one warning.
     latency_cap_warned: std::sync::atomic::AtomicBool,
 }
 
@@ -151,7 +151,7 @@ impl TimelineAggregator {
         }
     }
 
-    /// Round2 B6: apply `metrics.*` window config (called once at server
+    /// Apply `metrics.*` window config (called once at server
     /// startup; the TIMELINE singleton predates config load, so the knobs are
     /// runtime-set atomics rather than constructor params).
     pub fn configure(
@@ -177,7 +177,7 @@ impl TimelineAggregator {
         )
     }
 
-    /// M3: retention window covered by the ring buffer, in seconds
+    /// Retention window covered by the ring buffer, in seconds
     /// (max_points x sample_interval). Surfaced as X-Timeline-Coverage so
     /// clients can clamp their selectable time ranges honestly.
     pub fn coverage_secs(&self) -> u64 {
@@ -185,7 +185,7 @@ impl TimelineAggregator {
         self.max_points.load(Relaxed) as u64 * self.sample_interval_secs.load(Relaxed)
     }
 
-    /// M3: configured sampling interval (X-Timeline-Interval).
+    /// Configured sampling interval (X-Timeline-Interval).
     pub fn sample_interval_secs(&self) -> u64 {
         self.sample_interval_secs
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -198,7 +198,7 @@ impl TimelineAggregator {
         let max_samples = self.p99_max_samples.load(Relaxed);
         let max_age = self.p99_max_age();
         let key = (model.to_string(), version.to_string());
-        // AGG-1: fast path checks key existence (single-shard read, same cost
+        // Fast path checks key existence (single-shard read, same cost
         // class as `entry`); only a FIRST-seen key pays the cross-shard len()
         // for the cardinality cap. New keys beyond the cap are dropped —
         // unknown-model requests must not grow the map without bound.
@@ -220,11 +220,11 @@ impl TimelineAggregator {
         // bring down the request path.
         let mut deque = entry.value().lock().unwrap_or_else(|p| p.into_inner());
         deque.push_back((now, duration_secs));
-        // Count bound (B6: configurable; default 1000).
+        // Count bound (configurable; default 1000).
         while deque.len() > max_samples {
             deque.pop_front();
         }
-        // Age bound (B6: 0 = off) — evict stale front entries.
+        // Age bound (0 = off) — evict stale front entries.
         if max_age > 0.0 {
             while let Some((ts, _)) = deque.front() {
                 if now - ts > max_age {
@@ -268,7 +268,7 @@ impl TimelineAggregator {
         self.sample_with_ctx(model, version, &ctx).await;
     }
 
-    /// Sample every key of one tick, sharing the tick-level work (M2/L1) —
+    /// Sample every key of one tick, sharing the tick-level work —
     /// the server sampling loop's entry point.
     pub async fn sample_tick(&self, keys: &[(String, String)]) {
         let ctx = self.begin_tick().await;
@@ -309,7 +309,7 @@ impl TimelineAggregator {
         let queue_depth = read_gauge(&super::prometheus::QUEUE_DEPTH, &[model, version]);
         let active_workers = read_gauge(&super::prometheus::ACTIVE_WORKERS, &[model, version]);
 
-        // M3: the tick-level gather feeds every family-scan below (streaming
+        // The tick-level gather feeds every family-scan below (streaming
         // connections, TTFT/TBT histograms, stream bytes, tokens).
         let families = &ctx.families;
 
@@ -392,7 +392,7 @@ impl TimelineAggregator {
             result
         };
 
-        // M2: process-wide CPU rate computed once per tick (begin_tick) and
+        // Process-wide CPU rate computed once per tick (begin_tick) and
         // shared by every key.
         let cpu_percent = ctx.cpu_percent;
 
@@ -453,7 +453,7 @@ impl TimelineAggregator {
         data.keys().cloned().collect()
     }
 
-    /// Round2 B2: drop all per-key state on version unload — the five maps
+    /// Drop all per-key state on version unload — the five maps
     /// would otherwise grow without bound across load/unload cycles.
     pub async fn remove(&self, model: &str, version: &str) {
         let key = (model.to_string(), version.to_string());
@@ -516,7 +516,7 @@ impl TimelineAggregator {
             Ok(g) => g,
             Err(_) => return 0.0,
         };
-        // B6: drop expired samples at read time too (low-QPS keys record
+        // Drop expired samples at read time too (low-QPS keys record
         // rarely, so record-time eviction alone would keep them visible).
         let max_age = self.p99_max_age();
         if max_age > 0.0 {
@@ -799,7 +799,7 @@ fn labels_match(m: &prometheus::proto::Metric, model: &str, version: &str) -> bo
             .any(|l| l.get_name() == "version" && l.get_value() == version)
 }
 
-/// M3: sum a counter family's series for one (model, version) across any
+/// Sum a counter family's series for one (model, version) across any
 /// extra labels (e.g. stream_kind). Gather-based: with_label_values would
 /// need the extra label values and would CREATE zero series on read. None
 /// when the family has no series for the key at all (e.g. a model that never
@@ -822,7 +822,7 @@ fn counter_family_sum(
     found.then_some(total)
 }
 
-/// M3: approximate p99 (ms) from a histogram family's Prometheus buckets,
+/// Approximate p99 (ms) from a histogram family's Prometheus buckets,
 /// merging all series of one (model, version) across extra labels (protocol).
 /// Same-layout buckets make cumulative counts additive across series; the
 /// quantile is linearly interpolated inside the hit bucket
@@ -881,7 +881,7 @@ fn histogram_p99_ms(
     round(prev_upper * 1000.0, 1)
 }
 
-/// M3: keep every `step`-th point, anchored at the END so the freshest point
+/// Keep every `step`-th point, anchored at the END so the freshest point
 /// always survives (the UI renders "now" from the last entry). step <= 1 is
 /// a no-op; the handler rejects step=0 before calling this.
 pub fn downsample_entries(entries: Vec<TimelineEntry>, step: usize) -> Vec<TimelineEntry> {

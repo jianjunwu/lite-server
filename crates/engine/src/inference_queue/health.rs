@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 /// the process via `respawn_tx`.
 /// Health-check probe: a Single with empty data (pre-marker workers
 /// short-circuit on empty data) AND an explicit `x-lite-probe` meta header
-/// (N5) so post-marker workers identify probes by marker — an empty-body
+/// so post-marker workers identify probes by marker — an empty-body
 /// real request then runs the pipeline instead of getting a fake 200.
 pub(super) fn health_probe_request(uid: String) -> pb::Request {
     let mut headers = std::collections::HashMap::new();
@@ -111,7 +111,7 @@ pub(super) async fn health_checker(
     }
 }
 
-/// RN-7 (D11): cap on consecutive health-kill escalations per worker slot.
+/// Cap on consecutive health-kill escalations per worker slot.
 /// A slow-starting worker (startup > threshold × probe interval) used to be
 /// killed + respawned forever: each respawn queued the next kill behind the
 /// serial listener, and reset_error_count only throttled the loop. After

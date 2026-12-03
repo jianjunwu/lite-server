@@ -213,10 +213,10 @@ struct HandshakeVersionProbe {
 
 // ===== Route declarations =====
 // Route declaration shared between the Rust HTTP layer and the Python
-// model-worker route integration (phase 2).
+// model-worker route integration.
 
 /// Reserved first-segment leaves under `/v2/models/:model_name/` — registered
-/// as exact axum routes (see `src/http/routes.rs`). A `@route` whose tail
+/// as exact axum routes (see `crates/transport-http/src/http/routes.rs`). A `@route` whose tail
 /// starts with one of these would shadow a system route, so `is_reserved_route`
 /// gates ingestion (warn + skip). Source of truth: the `.route(...)` calls in
 /// `create_routes`.
@@ -237,7 +237,7 @@ pub fn is_reserved_route(route: &str) -> bool {
 
 /// Convert Python `{param}` placeholders (from route decorators) to axum
 /// `:param` route syntax. Shared by route registration and route-policy
-/// keying so both sides agree on the same route string (C10 dedup).
+/// keying so both sides agree on the same route string.
 pub fn convert_path_params(route: &str) -> String {
     let mut result = String::with_capacity(route.len());
     let mut chars = route.chars();
@@ -331,7 +331,7 @@ mod tests {
         assert!(startup.metric_specs.is_none());
     }
 
-    // ===== convert_path_params (C10) =====
+    // ===== convert_path_params =====
 
     #[test]
     fn test_convert_path_params() {
@@ -343,7 +343,7 @@ mod tests {
         );
     }
 
-    // ===== system-route guard + custom_routes handshake (phase 2) =====
+    // ===== system-route guard + custom_routes handshake =====
 
     #[test]
     fn test_is_reserved_route_reserved_leaves() {
@@ -360,7 +360,7 @@ mod tests {
             );
         }
         // server-level health probes live at root, not under the model
-        // namespace, so they are NOT reserved here (B3)
+        // namespace, so they are NOT reserved here
         for leaf in ["livez", "readyz", "startupz"] {
             assert!(
                 !is_reserved_route(&format!("/{leaf}")),
@@ -419,9 +419,9 @@ mod tests {
         assert_eq!(decl.methods, vec!["GET".to_string()]);
     }
 
-    // ===== B3: SYSTEM_ROUTE_LEAVES must not over-guard root-level probes =====
+    // ===== SYSTEM_ROUTE_LEAVES must not over-guard root-level probes =====
 
-    /// Regression for B3: `livez`, `readyz`, `startupz` are root-level HTTP
+    /// Regression: `livez`, `readyz`, `startupz` are root-level HTTP
     /// probes (`/livez`, ...). A `@route.get("/livez")` declaration creates
     /// a route at `/v2/models/:m/livez` — a different path that does not
     /// shadow the root probe, so it must be allowed.

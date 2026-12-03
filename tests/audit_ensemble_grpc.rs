@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
 //! Evidence tests — gRPC ensemble dispatch surface (parity baseline = the HTTP
-//! do_infer ensemble branch in src/http/handlers/inference.rs).
+//! do_infer ensemble branch in crates/transport-http/src/http/handlers/inference.rs).
 //! Named test_audit_<dimension>_<scenario>; they FAIL on the current code, proving the
 //! defect exists, and turn green as a regression lock after the fix. Tests only; no
 //! implementation changes.
@@ -184,9 +184,9 @@ async fn grpc_tcp_channel(grpc_port: u16) -> tonic::transport::Channel {
 // Data dimension: the gRPC ensemble binary entry point drops the client-declared content-type
 //
 //
-// Defect: src/grpc/rpc/infer.rs:100-107 — when JSON parsing fails and falls back to Binary,
+// Defect: crates/transport-grpc/src/grpc/rpc/infer.rs — when JSON parsing fails and falls back to Binary,
 // it hardcodes "application/octet-stream" and never reads `req.headers["content-type"]`.
-// Parity baseline (HTTP do_infer ensemble branch, inference.rs:187-189): Raw(bytes, ct) keeps
+// Parity baseline (HTTP do_infer ensemble branch, crates/transport-http/src/http/handlers/inference.rs): Raw(bytes, ct) keeps
 // the request's real Content-Type and passes it via step_headers to the sub-model worker
 // (the worker routes JSON vs. raw bytes based on it, and user hooks can read
 // ctx.meta.headers["content-type"]). The gRPC proto headers map is the only channel for
@@ -339,7 +339,7 @@ async fn test_audit_data_grpc_ensemble_binary_input_drops_declared_content_type(
 }
 
 //
-// Reconciliation C (coverage test, not evidence): cross-protocol parity + DAG error mapping
+// Coverage test, not evidence: cross-protocol parity + DAG error mapping
 //
 
 /// Ensemble referencing a non-existent sub-model (DAG error surfaces at infer time).
@@ -783,7 +783,7 @@ async fn test_audit_grpc_decoupled_ensemble_friendly_error() {
 //
 //
 // Defect: the gRPC side feeds the client-declared content-type verbatim into
-// `EnsembleExecOpts.request_content_type` (infer.rs:144), even when the payload is JSON;
+// `EnsembleExecOpts.request_content_type` (crates/transport-grpc/src/grpc/rpc/infer.rs), even when the payload is JSON;
 // the HTTP side deliberately returns None for JSON bodies (http/handlers/mod.rs `RequestBody::content_type`).
 // So for a step with `passthrough: true` targeting a "nested ensemble with declared inputs",
 // gRPC treats the JSON root as opaque binary → the child ensemble rejects it under ("raw binary bodies
