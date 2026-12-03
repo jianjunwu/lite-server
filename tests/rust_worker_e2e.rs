@@ -46,7 +46,10 @@ fn echo_worker_bin() -> PathBuf {
             .current_dir(project_root())
             .status()
             .expect("spawn cargo build for echo-worker");
-        assert!(status.success(), "cargo build -p worker-runtime --bin echo-worker failed");
+        assert!(
+            status.success(),
+            "cargo build -p worker-runtime --bin echo-worker failed"
+        );
     }
     candidate
 }
