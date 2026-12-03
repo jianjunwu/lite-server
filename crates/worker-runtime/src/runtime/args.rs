@@ -35,6 +35,13 @@ pub enum ArgsError {
 
 impl WorkerArgs {
     /// Parse from an iterator of OS strings (normally `std::env::args_os`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `ArgsError::Missing` when a required flag (`--endpoint`,
+    /// `--worker-id`, `--model-name`) is absent, and `ArgsError::Invalid` for
+    /// an unknown flag, a missing flag value, non-UTF-8 arguments, or an
+    /// unparseable `--worker-id`.
     pub fn parse<I>(args: I) -> Result<Self, ArgsError>
     where
         I: IntoIterator<Item = OsString>,

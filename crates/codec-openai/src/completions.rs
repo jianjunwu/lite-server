@@ -3,6 +3,13 @@
 use super::*;
 
 /// Parse and validate one `/v1/completions` body.
+///
+/// # Errors
+///
+/// Returns `CanonicalError` (an OpenAI `invalid_request_error` carrying the
+/// offending `param`) when the body is not valid JSON, is not an object, or
+/// fails structural validation (missing/invalid `model` or `prompt`, and
+/// invalid `stream`, `n`, `max_tokens`, `temperature`/`top_p`, or `stop`).
 pub fn parse_completion_request(body: &[u8]) -> Result<CompletionRequest, CanonicalError> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|error| invalid_param(None, format!("request body is not valid JSON: {error}")))?;

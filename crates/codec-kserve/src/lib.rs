@@ -280,6 +280,12 @@ struct TritonBinaryParams {
 /// The declared order is also the tail-slicing order. Negative/float/non-numeric
 /// sizes fail deserialization; overflow, duplicate names, a sized input without
 /// a name, and an input with neither `data` nor a size are all 400s.
+///
+/// # Errors
+///
+/// Returns a client-facing message when the head is not valid JSON, an input
+/// declares neither `data` nor `binary_data_size`, a sized input has no
+/// `name`, an input name is duplicated, or the size sum overflows `u64`.
 pub fn triton_binary_tail_sum(json_head: &[u8]) -> Result<u64, String> {
     let head: TritonBinaryHead =
         serde_json::from_slice(json_head).map_err(|e| format!("invalid JSON head: {e}"))?;
@@ -305,6 +311,11 @@ pub fn triton_binary_tail_sum(json_head: &[u8]) -> Result<u64, String> {
 }
 
 /// Validate a Triton binary request head and return the declared tail size.
+///
+/// # Errors
+///
+/// Returns the same client-facing validation messages as
+/// [`triton_binary_tail_sum`].
 pub fn validate_triton_binary_head(json_head: &[u8]) -> Result<u64, String> {
     let total = triton_binary_tail_sum(json_head)?;
     Ok(total)
@@ -376,6 +387,14 @@ pub fn parse_binary_output_request_head(
 /// The returned neutral response carries the JSON head plus the binary tail,
 /// `Inference-Header-Content-Length`, and `application/octet-stream`; the HTTP
 /// adapter renders it.
+///
+/// # Errors
+///
+/// Returns `CodecError::invalid` when the value is not a KServe envelope, a
+/// converted output lacks `datatype`/`shape`/a JSON `data` array or has a
+/// non-object `parameters` field, or a data element does not fit its declared
+/// datatype; `CodecError::Serialization` when the rewritten head fails to
+/// serialize.
 pub fn encode_binary_output(
     value: &Value,
     req: &BinaryOutputRequest,
@@ -471,6 +490,13 @@ pub fn encode_binary_output(
 
 // ===== datatype encoding =====
 
+/// Encode one JSON data element as little-endian bytes for `datatype`.
+///
+/// # Errors
+///
+/// Returns `CodecError::invalid` when `datatype` is unknown or a value does
+/// not fit it (non-numeric element, out-of-range integer, non-string `BYTES`
+/// element).
 pub fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, CodecError> {
     match datatype {
         "BOOL" => Ok(vec![if boolish(v) { 1 } else { 0 }]),

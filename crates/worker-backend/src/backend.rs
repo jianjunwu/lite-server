@@ -135,6 +135,15 @@ pub trait Backend: Send + Sync + 'static {
 
     // Bidi streaming; one session per connection.
 
+    /// Open one bidi session. Implementors return the session that will
+    /// receive `on_open`/`on_chunk`/`on_close` callbacks; the default rejects
+    /// bidi connections.
+    ///
+    /// # Errors
+    ///
+    /// Implementations return an error (typically `unsupported` or
+    /// `invalid_request`) when the connection cannot be served; the runtime
+    /// renders it as the session's terminal error frame.
     fn bidi(
         &self,
         _ctx: &RequestContext,

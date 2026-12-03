@@ -91,12 +91,25 @@ impl<B: Backend> WorkerBuilder<B> {
     }
 
     /// Parse the launch argv from the process environment and run.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerError::Args` when the launch argv violates the launch
+    /// contract; otherwise the same errors as [`Self::run_with_args`].
     pub fn run(self) -> Result<(), WorkerError> {
         let args = args::WorkerArgs::parse(std::env::args_os())?;
         self.run_with_args(args)
     }
 
     /// Run with explicitly supplied launch arguments (tests, embedders).
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerError::Setup` when backend setup fails,
+    /// `WorkerError::Transport` when the tokio runtime or the socket thread
+    /// cannot be built or the socket loop fails, `WorkerError::Io` on stdout
+    /// or socket I/O failure, and `WorkerError::Serialization` when the
+    /// handshake cannot be encoded.
     pub fn run_with_args(mut self, args: args::WorkerArgs) -> Result<(), WorkerError> {
         init_logging(&args.config.log_level);
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -175,6 +188,12 @@ impl<B: Backend> WorkerBuilder<B> {
 }
 
 /// Run a backend with the process launch argv.
+///
+/// # Errors
+///
+/// Returns the same errors as [`WorkerBuilder::run`]: `WorkerError::Args`
+/// for an invalid launch argv, otherwise setup/transport/I/O/serialization
+/// failures from running the worker.
 pub fn run<B: Backend>(backend: B) -> Result<(), WorkerError> {
     WorkerBuilder::new(backend).run()
 }

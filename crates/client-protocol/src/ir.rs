@@ -400,6 +400,11 @@ pub trait ProtocolCodec: Send + Sync {
     // only to satisfy the lint would add noise to every codec and transport
     // adapter on a path that is cold by definition.
     #[allow(clippy::result_large_err)]
+    /// # Errors
+    ///
+    /// Returns `CanonicalError` when the body is not valid for this protocol
+    /// (malformed JSON, schema violations, missing or invalid fields); the
+    /// error carries the client-facing status the transport adapter renders.
     fn decode(&self, body: Bytes, meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError>;
 
     fn encode(&self, output: InferOutput) -> ProtocolResponse;

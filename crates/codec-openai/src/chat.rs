@@ -7,6 +7,14 @@ use super::*;
 /// Validation is structural (the backend owns chat-template and schema
 /// semantics). Every rejection is an OpenAI `invalid_request_error` with the
 /// offending `param` so SDK clients surface a usable message.
+///
+/// # Errors
+///
+/// Returns `CanonicalError` (an OpenAI `invalid_request_error` carrying the
+/// offending `param`) when the body is not valid JSON, is not an object, or
+/// fails structural validation (missing/invalid `model`, `messages`,
+/// `stream`, `n`, token limits, sampling fields, `stop`, tools,
+/// `tool_choice`, `response_format`, logprobs, or `stream_options`).
 pub fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, CanonicalError> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|error| invalid_param(None, format!("request body is not valid JSON: {error}")))?;

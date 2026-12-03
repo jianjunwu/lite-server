@@ -63,6 +63,13 @@ impl<O> DecoupledSender<O> {
         Self { tx, cancellation }
     }
 
+    /// Queue one output chunk for the stream.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` when the stream was cancelled before the send, or
+    /// when the runtime already closed the channel (the stream is over and
+    /// the item is dropped).
     pub async fn send(&self, output: O) -> Result<(), BackendError> {
         if self.cancellation.is_cancelled() {
             return Err(BackendError::invalid_request("stream cancelled"));
@@ -75,6 +82,12 @@ impl<O> DecoupledSender<O> {
 
     /// End the stream: the runtime emits the terminal Done frame after the
     /// chunks already sent.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` when the stream was cancelled before the close, or
+    /// when the runtime already closed the channel (the close signal is
+    /// dropped; the stream is over either way).
     pub async fn close(&self) -> Result<(), BackendError> {
         if self.cancellation.is_cancelled() {
             return Err(BackendError::invalid_request("stream cancelled"));
@@ -86,6 +99,12 @@ impl<O> DecoupledSender<O> {
     }
 
     /// Fail the stream: the runtime emits an error frame and closes it.
+    ///
+    /// # Errors
+    ///
+    /// Never fails in practice: delivery is best-effort, so a closed channel
+    /// is ignored and `Ok` is returned. The `Result` is kept for symmetry
+    /// with `send`/`close`.
     pub async fn error(&self, error: BackendError) -> Result<(), BackendError> {
         let _ = self.tx.send(DecoupledEvent::Error(error)).await;
         Ok(())
@@ -163,6 +182,13 @@ impl<O> BidiSender<O> {
         Self { tx, cancellation }
     }
 
+    /// Queue one output chunk for the session.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` when the session was cancelled before the send, or
+    /// when the runtime already closed the channel (the session is over and
+    /// the item is dropped).
     pub async fn send(&self, output: O) -> Result<(), BackendError> {
         if self.cancellation.is_cancelled() {
             return Err(BackendError::invalid_request("session cancelled"));
@@ -175,6 +201,12 @@ impl<O> BidiSender<O> {
 
     /// End the session: the runtime runs `on_close` once more and then emits
     /// the terminal Done frame after the chunks already sent.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` when the session was cancelled before the close, or
+    /// when the runtime already closed the channel (the close signal is
+    /// dropped; the session is over either way).
     pub async fn close(&self) -> Result<(), BackendError> {
         if self.cancellation.is_cancelled() {
             return Err(BackendError::invalid_request("session cancelled"));
@@ -186,6 +218,12 @@ impl<O> BidiSender<O> {
     }
 
     /// Fail the session: the runtime emits an error frame and closes it.
+    ///
+    /// # Errors
+    ///
+    /// Never fails in practice: delivery is best-effort, so a closed channel
+    /// is ignored and `Ok` is returned. The `Result` is kept for symmetry
+    /// with `send`/`close`.
     pub async fn error(&self, error: BackendError) -> Result<(), BackendError> {
         let _ = self.tx.send(BidiEvent::Error(error)).await;
         Ok(())

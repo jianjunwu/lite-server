@@ -104,6 +104,15 @@ impl ServerProxy {
     }
 
     /// Run inference on another model through the core's public HTTP surface.
+    ///
+    /// # Errors
+    ///
+    /// - `invalid_request` when the target is this worker's own model version
+    ///   (rejected before sending to avoid a single-worker deadlock);
+    /// - `unavailable` when the loopback connection or request fails;
+    /// - `internal` for a non-http:// base, a request-build failure, or a
+    ///   non-2xx reply from the core (the message carries the status and a
+    ///   truncated body excerpt).
     pub async fn infer(
         &self,
         model: &str,
@@ -135,6 +144,13 @@ impl ServerProxy {
         })
     }
 
+    /// List the models the core reports over the loopback API.
+    ///
+    /// # Errors
+    ///
+    /// `unavailable` when the loopback connection or request fails;
+    /// `internal` when the core replies with a non-2xx status or a body that
+    /// is not the expected `{"models": [...]}` JSON shape.
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
         let reply = self.request("GET", "/v2/models", None, "").await?;
         let value: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|error| {
@@ -160,6 +176,12 @@ impl ServerProxy {
             .collect())
     }
 
+    /// Look up one loaded model by name.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` when no loaded model has the given name; otherwise the same
+    /// loopback and parsing errors as [`Self::list_models`].
     pub async fn get_model(&self, model: &str) -> Result<ModelInfo, BackendError> {
         self.list_models()
             .await?

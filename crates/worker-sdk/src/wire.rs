@@ -186,6 +186,12 @@ impl WorkerResponse {
         }
     }
 
+    /// Build a 200 response with a JSON body and `application/json` media type.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `serde_json` serialization error when `value` cannot be
+    /// encoded as JSON.
     pub fn json<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
         Ok(Self {
             data: Bytes::from(serde_json::to_vec(value)?),
