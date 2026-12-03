@@ -90,6 +90,22 @@ one-shots; document the rest.
   opened, so the window is small; closing it needs a cancelled-id set or
   open-time cancel check and is a protocol-behavior change, not hardening.
 
+## Alternatives considered
+
+**A global TaskTracker for every spawn.** Rejected: ownership already has
+natural homes — the session task owns its drain, the socket loop owns the cb
+step loop, the supervisor owns child pumps. A process-wide registry would
+centralize what is clearer local; `spawn_observed` covers the genuinely
+detached one-shots.
+
+**Fix only the bidi drain.** Rejected: the audit showed the cb step loop had
+the same class of leak (a permanent `RuntimeState` clone skipping teardown),
+so both class-(c) sites were fixed in the same pass.
+
+**Abort every detached task at shutdown.** Rejected: the (b) class already
+wakes on cancellation/EOF or is timeout-bounded; force-aborting would cut
+in-flight sends and cleanup short without a measured failure mode.
+
 ## Acceptance criteria
 
 - `fake_core_bidi_close_with_held_sender_completes`,
