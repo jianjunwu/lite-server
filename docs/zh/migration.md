@@ -23,7 +23,7 @@
 | M12 | 0.9.0 | `lite_server.helpers.openai` 已弃用；改用类型化 `ChatAPI` / `CompletionAPI` / `EmbeddingAPI`（见下文 M12） |
 | M13 | 0.9.0 | `server.max_inflight` 默认改为 4096（原 0 = 不限）；已过期 deadline 在模型调度前返回 504；worker 握手 v1 仍接受但告警（0.10 起强制 v2） |
 | M14 | 0.9.0 | Rust 公共 API：类型化 ID（`SequenceId` 字段私有化，改用 `new`/`as_u64`；`RequestId`、`ModelId`、`VersionId`、`StreamId`、`RouteId` 字段私有化并提供 `try_new`/`as_str`；`WorkerId` 私有 `u32` 字段，提供 `new`/`as_u32`；request context、execution context 与 resolved request 字段变为类型化）；不提供 `From<String>`，不暴露公开元组字段；HTTP/gRPC wire 不变 |
-| M15 | 0.9.0 | Rust 公共 API：`CanonicalError` 字段私有化（用 `new` + builder 构造，用访问器读取）；`ApiProtocol` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
+| M15 | 0.9.0 | Rust 公共 API：`CanonicalError` 字段私有化（用 `new` + builder 构造，用访问器读取）；`ApiProtocol`、`ErrorKind`、`WorkerStatus` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -421,7 +421,7 @@ engine 字段的代码。
 
 **Wire 影响：** 无——HTTP/gRPC 协议不变，protobuf 字段仍为 `String` / `u32`。
 
-## M15 — `CanonicalError` 字段私有化、`ApiProtocol` 非穷尽（0.9.0）
+## M15 — `CanonicalError` 字段私有化；`ApiProtocol`、`ErrorKind`、`WorkerStatus` 非穷尽（0.9.0）
 
 **变更内容：** `CanonicalError`（`lite_server::protocol::CanonicalError`）
 字段私有化，结构体标记 `#[non_exhaustive]`。使用
@@ -434,8 +434,15 @@ engine 字段的代码。
 `ApiProtocol` 标记 `#[non_exhaustive]`：对其 `match` 需要通配 `_` 分支。
 未来未知变体按 Legacy 渲染回退。
 
+`ErrorKind`（`worker_sdk::ErrorKind`，由 `lite-server-worker` 重导出）与
+`WorkerStatus`（`lite_server::registry::types::WorkerStatus`）同样标记
+`#[non_exhaustive]`：对其 `match` 需要通配 `_` 分支。对 `WorkerStatus`，
+未知未来状态应视为不可路由（非 `Ready` 本就不可路由）；对 `ErrorKind`，
+未知未来类别的 wire 渲染由运行时自身的映射决定，调用方不要为其硬编码
+状态码。
+
 **影响范围：** 使用结构体字面量构造 `CanonicalError`、直接读取其字段，或对
-`ApiProtocol` 做穷尽匹配的 Rust 代码。
+`ApiProtocol`、`ErrorKind`、`WorkerStatus` 做穷尽匹配的 Rust 代码。
 
 **迁移：**
 
@@ -464,7 +471,7 @@ let error = CanonicalError::new(
 .with_log_detail("bad request");
 ```
 
-对 `ApiProtocol` 的任何 `match` 补上 `_ => ...`。
+对 `ApiProtocol`、`ErrorKind`、`WorkerStatus` 的任何 `match` 补上 `_ => ...`。
 
 **Wire 影响：** 无——HTTP/gRPC 错误体、状态码与 code 逐字节不变。
 

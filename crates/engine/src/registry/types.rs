@@ -248,7 +248,12 @@ pub struct WorkerCapacity {
     pub available_slots: Option<u32>,
 }
 
+/// Lifecycle state of a single worker slot. `#[non_exhaustive]`: new states
+/// may be added, so downstream `match`es need a wildcard arm. Routing treats
+/// anything other than `Ready` as not routable, so an unknown future state
+/// must fail closed rather than be assumed servable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum WorkerStatus {
     Starting,
     Ready,

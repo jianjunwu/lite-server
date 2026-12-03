@@ -6,7 +6,12 @@
 use crate::wire::Headers;
 
 /// Stable error class carried into the structured wire body.
+///
+/// `#[non_exhaustive]`: new classes may be added, so downstream `match`es
+/// need a wildcard arm. The wire rendering of unknown future classes is
+/// decided here, not by callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     InvalidRequest,
     NotFound,

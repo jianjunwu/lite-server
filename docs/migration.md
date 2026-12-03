@@ -25,7 +25,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M12 | 0.9.0 | `lite_server.helpers.openai` is deprecated; implement the typed `ChatAPI` / `CompletionAPI` / `EmbeddingAPI` surface (see M12 below) |
 | M13 | 0.9.0 | `server.max_inflight` defaults to 4096 (was 0 = unlimited); an already-expired deadline fails with 504 BEFORE model dispatch; worker handshake v1 accepted with a deprecation warning (v2 required in 0.10) |
 | M14 | 0.9.0 | Rust public API: typed IDs (`SequenceId` has a private field and `new`/`as_u64`; `RequestId`, `ModelId`, `VersionId`, `StreamId`, and `RouteId` have private fields with `try_new`/`as_str`; `WorkerId` has a private `u32` field with `new`/`as_u32`; request context, execution context, and resolved-request fields are typed); no `From<String>`, no public tuple fields; no HTTP/gRPC wire change |
-| M15 | 0.9.0 | Rust public API: `CanonicalError` fields are private (construct with `new` + builder, read with accessors); `ApiProtocol` is `#[non_exhaustive]` so its matches need a `_` arm; no HTTP/gRPC wire change |
+| M15 | 0.9.0 | Rust public API: `CanonicalError` fields are private (construct with `new` + builder, read with accessors); `ApiProtocol`, `ErrorKind`, and `WorkerStatus` are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -499,7 +499,7 @@ the same `"ready"` / `"error"` strings and the v2 schema is byte-identical.
 **Wire impact:** none — the HTTP/gRPC protocol is unchanged and protobuf
 fields stay `String` / `u32`.
 
-## M15 — `CanonicalError` fields are private, `ApiProtocol` is non-exhaustive (0.9.0)
+## M15 — `CanonicalError` fields are private; `ApiProtocol`, `ErrorKind`, and `WorkerStatus` are non-exhaustive (0.9.0)
 
 **What changed:** `CanonicalError` (`lite_server::protocol::CanonicalError`)
 fields are now private and the struct is `#[non_exhaustive]`. Construct it with
@@ -512,8 +512,16 @@ fields are now private and the struct is `#[non_exhaustive]`. Construct it with
 `ApiProtocol` is `#[non_exhaustive]`: a `match` over its variants needs a
 wildcard `_` arm. An unknown future variant falls back to Legacy rendering.
 
+`ErrorKind` (`worker_sdk::ErrorKind`, re-exported by `lite-server-worker`) and
+`WorkerStatus` (`lite_server::registry::types::WorkerStatus`) are likewise
+`#[non_exhaustive]`: a `match` over either enum needs a wildcard `_` arm. For
+`WorkerStatus`, treat an unknown future state as not routable (anything other
+than `Ready` already is); for `ErrorKind`, an unknown future class is rendered
+by the runtime's own wire mapping, so do not hard-code a status for it.
+
 **Who is affected:** Rust code that built `CanonicalError` with a struct
-literal, read its fields directly, or exhaustively matched `ApiProtocol`.
+literal, read its fields directly, or exhaustively matched `ApiProtocol`,
+`ErrorKind`, or `WorkerStatus`.
 
 **Migrate:**
 
@@ -542,7 +550,7 @@ let error = CanonicalError::new(
 .with_log_detail("bad request");
 ```
 
-Add `_ => ...` to any `match` on `ApiProtocol`.
+Add `_ => ...` to any `match` on `ApiProtocol`, `ErrorKind`, or `WorkerStatus`.
 
 **Wire impact:** none — the rendered HTTP/gRPC error body, status, and code
 stay byte-identical.

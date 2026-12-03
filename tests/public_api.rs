@@ -31,6 +31,19 @@ fn public_paths_and_constructors_are_stable() {
     );
     let _protocol = ApiProtocol::Legacy;
 
+    // Non-exhaustive error/status enums: a downstream match must carry a
+    // wildcard arm, and a known variant must not fall through to it.
+    let wire = match worker_sdk::ErrorKind::Unavailable {
+        worker_sdk::ErrorKind::Unavailable => "server_error",
+        _ => "unexpected",
+    };
+    assert_eq!(wire, "server_error");
+    let routable = matches!(
+        lite_server::registry::types::WorkerStatus::Ready,
+        lite_server::registry::types::WorkerStatus::Ready
+    );
+    assert!(routable);
+
     // The boundary IR facade re-exports the client-protocol leaf crate.
     let _ir: Option<lite_server::application::ir::InferEnvelope> = None;
     let _error: Option<CanonicalError> = None;

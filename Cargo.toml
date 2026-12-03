@@ -300,6 +300,9 @@ telemetry = ["engine/telemetry"]
 
 [dev-dependencies]
 lite-server-testkit = { workspace = true }
+# trybuild cases assert the `ErrorKind` non-exhaustive contract from a
+# downstream crate; the root crate itself does not depend on the worker axis.
+worker-sdk = { workspace = true }
 insta = { workspace = true }
 tokio-test = "0.4"
 # rustls-based HTTP client: same TLS stack + ring provider as the server;
