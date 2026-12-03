@@ -86,9 +86,9 @@ pub(super) fn fail_batch_items(batch: &mut Vec<QueueItem>, err: &BatchError) {
 /// with a 4xx status_code (request-level) is forwarded verbatim, and a Batch
 /// response with per-item errors delivers each item's own response — both
 /// drain the batch.
-/// P2-1 扩缩指标：worker 饱和度 = 最热 worker 的并发 in-flight batch 数
-/// （label 白名单不含 worker_id，故以聚合 gauge 呈现，§6.5 约束 10）。
-/// 在 inflight 计数每次增/减后调用。
+/// Scaling metric: worker saturation = the hot worker's concurrent in-flight
+/// batch count (the label allowlist excludes worker_id, so it is exposed as an
+/// aggregate gauge). Called after each inflight increment/decrement.
 pub(super) fn update_worker_saturation(
     model_name: &str,
     version: &str,

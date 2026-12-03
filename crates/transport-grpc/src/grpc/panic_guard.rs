@@ -13,7 +13,7 @@
 //! panic is logged at ERROR with the RPC path.
 //!
 //! Scope: unary RPCs only. The streaming methods (`StreamInfer`,
-//! `DecoupledInfer`, `BidiStream`, and the Admin `UploadModel` /
+//! `DecoupledInfer`, `BidiStream`, and the Admin `UploadModel`
 //! `DownloadModel` stream carriers) own their stream lifecycle — response
 //! bodies contain panics in their forward/pump tasks — so
 //! [`is_streaming_rpc`] passes those paths through untouched and the two

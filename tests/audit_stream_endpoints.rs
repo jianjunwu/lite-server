@@ -1,29 +1,29 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! /audit 举证测试——ensemble 流式端点集成层(ensemble-streaming-plan
-//! §4.3/§4.4、D17/D18/D21/D33、P10/D40、D35)。
-//! 覆盖对象:
-//!   S1  P10 信号量在 open_tail_stream 之后才 acquire → 429 时 worker 流已开、
-//!       无 cancel,孤儿流泄漏(exec.rs:467-473 / 426-435);
-//!   S2  WS 聚合 idle/deadline 超时的 close 契约(stream.rs:1328-1341 vs §4.4
-//!       「close 1011 + {error:{code,message}}」);
-//!   S3  WS 多轮违规的 close 契约(stream.rs:1481-1487/1594-1599/1713 vs §4.4
-//!       「close 1003 + 错误 JSON」);
-//!   S4  gRPC bidi 声明式(envelope)模型多轮帧只 warn 不 InvalidArgument
-//!       (grpc/rpc/bidi.rs:477-486 vs §4.3/§4.4);
-//!   S5  h2 bidi 声明式模型多轮帧静默丢弃、无错误帧
-//!       (http/handlers/bidi.rs:229-241 vs §4.4「h2 同语义错误帧」)。
-//!   S6  WS 开流前早退(模型不存在/未就绪/首帧超时/首帧非法)静默关闭,
-//!       无错误 JSON、无 close code(stream.rs:1313/1327/1394/1412 vs
-//!       §4.4 注②「一律落 close frame(code + 错误 JSON)」);
-//!   S7  WS 聚合期 Ping/Pong 重置 idle 预算,周期 ping 使回收永不触发
-//!       (stream.rs:1589-1632 vs D17 聚合期 idle 约束);
-//!   S8  WS 聚合 idle/deadline 回收的 close reason 均坍缩为 "timeout",
-//!       不可区分(stream.rs:1642-1650 → error.rs:238 vs §4.4
-//!       reason=idle_timeout/deadline)。
-//! 真 server 子进程 + 模型夹具(与 tests/audit_ensemble_stream.rs 同构);
-//! 端口段 23100-23199。
+//! Evidence tests — ensemble streaming endpoint integration layer.
+//! Coverage:
+//! - Semaphore acquired only after open_tail_stream → on 429 the worker stream is already
+//!       open with no cancel, leaking an orphan stream (exec.rs:467-473 / 426-435);
+//! - WS aggregation idle/deadline timeout close contract (stream.rs:1328-1341 vs the
+//!       contractual "close 1011 + {error:{code,message}}");
+//! - WS multi-round violation close contract (stream.rs:1481-1487/1594-1599/1713 vs the
+//!       contractual "close 1003 + error JSON");
+//! - gRPC bidi declarative (envelope) model: multi-round frames only warn instead of
+//!       InvalidArgument (grpc/rpc/bidi.rs:477-486);
+//! - h2 bidi declarative model: multi-round frames are silently dropped, no error frame
+//!       (http/handlers/bidi.rs:229-241 vs the contractual "h2 same-semantics error frame").
+//! - WS pre-open early exits (model missing / not ready / first-frame timeout / invalid
+//!       first frame) close silently, with no error JSON and no close code
+//!       (stream.rs:1313/1327/1394/1412 vs the close-frame contract: always emit a close
+//!       frame (code + error JSON));
+//! - WS aggregation-phase Ping/Pong resets the idle budget, so periodic pings prevent
+//!       reclamation forever (stream.rs:1589-1632 vs the aggregation-phase idle constraint);
+//! - WS aggregation idle/deadline reclamation both collapse their close reason to "timeout"
+//!       and are indistinguishable (stream.rs:1642-1650 → error.rs:238 vs
+//!       reason=idle_timeout/deadline).
+//! Real server subprocess + model fixtures (same shape as tests/audit_ensemble_stream.rs);
+//! port block 23100-23199.
 
 use serde_json::{json, Value};
 use serial_test::serial;
@@ -34,9 +34,9 @@ use tokio::time::sleep;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-// ---------------------------------------------------------------------------
-// Harness(与 tests/audit_ensemble_stream.rs 同构;test target 间不共享代码)
-// ---------------------------------------------------------------------------
+//
+// Harness (same shape as tests/audit_ensemble_stream.rs; test targets do not share code)
+//
 
 fn project_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -49,7 +49,7 @@ fn lite_server_bin() -> std::path::PathBuf {
         .join("lite-server-core")
 }
 
-/// 端口段 23100-23199(审计任务分配段)。
+/// Port block 23100-23199.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(23100);
@@ -132,7 +132,7 @@ fn kill_stale_on_port(port: u16) {
 }
 
 fn http_client() -> reqwest::Client {
-    // macOS 系统代理会把 loopback 送进代理 —— 显式禁用。
+    // The macOS system proxy routes loopback through the proxy — disable it explicitly.
     reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
@@ -188,9 +188,9 @@ async fn wait_ready_all(base: &str, models: &[&str]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fixtures(最小集,每测试独立 repo)
-// ---------------------------------------------------------------------------
+//
+// Fixtures (minimal set, an independent repo per test)
+//
 
 fn write_model_py(repo: &std::path::Path, name: &str, py: &str) {
     let dir = repo.join(name).join("1");
@@ -295,7 +295,7 @@ class TailSlowAPI(LitAPI):
 }
 
 /// Slow streaming tail that LOGS every stream invocation (one line per
-/// StreamOpen) — the S1 orphan-stream witness.
+/// StreamOpen) — the orphan-stream witness.
 fn write_tail_mark(repo: &std::path::Path, log_path: &std::path::Path) {
     let py = r#"import time
 from lite_server import LitAPI
@@ -325,7 +325,7 @@ class TailMarkAPI(LitAPI):
     write_model_py(repo, "tail_mark", &py);
 }
 
-/// S1 fixture: pre → tail_mark (stream).
+/// Fixture: pre → tail_mark (stream).
 const ENS_MARK_YAML: &str = r#"ensemble:
   steps:
     - name: pre
@@ -341,7 +341,7 @@ const ENS_MARK_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-/// S2/S3 fixture (undeclared inputs → D17 aggregation on WS): pre → tail_slow.
+/// Fixture (undeclared inputs → aggregation on WS): pre → tail_slow.
 const ENS_WS_SLOW_YAML: &str = r#"ensemble:
   steps:
     - name: pre
@@ -357,7 +357,7 @@ const ENS_WS_SLOW_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-/// S4/S5 fixture (declared inputs → D33 envelope trigger): pre → tail_slow.
+/// Fixture (declared inputs → envelope trigger): pre → tail_slow.
 const ENS_MIMO_SLOW_YAML: &str = r#"ensemble:
   inputs:
     text:
@@ -457,12 +457,12 @@ async fn boot_minimal(
     )
 }
 
-// ---------------------------------------------------------------------------
-// S1: P10 permit acquired AFTER the tail worker stream opens → a 429-rejected
+//
+// Permit acquired AFTER the tail worker stream opens → a 429-rejected
 // request has already opened (and never cancels) a sub-model worker stream.
-// ---------------------------------------------------------------------------
+//
 
-/// P10 (D40/§6-P10 + exec.rs:463-473): with max_concurrent_streaming_dags = 1,
+/// Witness case (exec.rs:463-473): with max_concurrent_streaming_dags = 1,
 /// request A holds the only slot; request B is rejected 429 — but B's
 /// StreamOpen already reached the tail worker (the permit is acquired after
 /// open_tail_stream), and no StreamCancel follows (the EnsembleStream is
@@ -481,7 +481,7 @@ async fn test_audit_p10_reject_after_open_leaks_worker_stream() {
     let log_path = repo.join("tail_mark.log");
 
     let client = http_client();
-    // A: 4 chunks × 0.4s ≈ 1.6s — holds the only P10 slot.
+    // A: 4 chunks × 0.4s ≈ 1.6s — holds the only slot.
     let first = client
         .post(format!("{}/v2/models/ens_mark/events", base))
         .header("Content-Type", "application/json")
@@ -530,14 +530,14 @@ async fn test_audit_p10_reject_after_open_leaks_worker_stream() {
     let _ = first.text().await;
 }
 
-// ---------------------------------------------------------------------------
-// S2: WS aggregation idle timeout close contract (§4.4「聚合期 idle 超时」行:
-// close 1011 + {error:{code,message}})。
-// ---------------------------------------------------------------------------
+//
+// WS aggregation idle timeout close contract (aggregation-phase idle timeout:
+// close 1011 + {error:{code,message}}).
+//
 
-/// §4.4 + 注②(close code 为契约): an aggregating client that goes silent is
-/// reclaimed after decoupled_idle_timeout_secs — the server must send the
-/// contractual error JSON `{error:{code,message}}` and close with 1011.
+/// Close code is part of the contract: an aggregating client that goes silent
+/// is reclaimed after decoupled_idle_timeout_secs — the server must send the contractual error
+/// JSON `{error:{code,message}}` and close with 1011.
 /// Current code sends `{"error": "<string>"}` (no code) and a default
 /// (code-less) close frame (stream.rs:1328-1341).
 #[tokio::test]
@@ -604,12 +604,12 @@ async fn test_audit_ws_aggregation_idle_timeout_close_contract() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// S3: WS multi-round violation close contract (§4.4「组合不支持/会话式多轮」行:
-// close 1003 + {error:{code,message}})。
-// ---------------------------------------------------------------------------
+//
+// WS multi-round violation close contract (contract line "unsupported combination / conversational multi-round":
+// close 1003 + {error:{code,message}}).
+//
 
-/// §4.3/D33 + §4.4: data frames after the aggregation trigger are a
+/// + data frames after the aggregation trigger are a
 /// session-multi-round violation — contractual close = 1003 with
 /// `{error:{code,message}}`. Current code sends `{"error": "<string>"}` and a
 /// default close (stream.rs:1481-1487 reader → 1594-1599 writer → 1713 close).
@@ -631,7 +631,7 @@ async fn test_audit_ws_multi_round_close_contract() {
         .await
         .expect("WS connect");
 
-    // Data frame → close frame (aggregation trigger, D33) → extra data frame
+    // Data frame → close frame (aggregation trigger) → extra data frame
     // (multi-round violation). The slow tail keeps the downstream open while
     // the violation is processed.
     ws.send(Message::Text(r#"{"text":"one two three four"}"#.into()))
@@ -679,12 +679,12 @@ async fn test_audit_ws_multi_round_close_contract() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// S4: gRPC bidi — frames after the envelope trigger (declared-inputs model)
-// must fail with InvalidArgument (§4.3「会话式多轮 → gRPC InvalidArgument」,
-// §4.4「组合不支持」行), not be silently dropped with a warn log
-// (grpc/rpc/bidi.rs:477-486)。
-// ---------------------------------------------------------------------------
+//
+// gRPC bidi — frames after the envelope trigger (declared-inputs model)
+// must fail with InvalidArgument (contract "conversational multi-round → gRPC InvalidArgument",
+// "unsupported combination" line), not be silently dropped with a warn log
+// (grpc/rpc/bidi.rs:477-486).
+//
 
 #[cfg(unix)]
 #[tokio::test]
@@ -706,7 +706,7 @@ async fn test_audit_grpc_bidi_multi_round_invalid_argument() {
     let mut client = LiteServerClient::new(channel);
 
     let (tx, rx) = tokio::sync::mpsc::channel::<BidiChunk>(16);
-    // Envelope frame (declared inputs) — D33: executes immediately.
+    // Envelope frame (declared inputs) — executes immediately.
     tx.send(BidiChunk {
         stream_id: "t".into(),
         payload: Some(bidi_chunk::Payload::Open(BidiOpen {
@@ -765,12 +765,12 @@ async fn test_audit_grpc_bidi_multi_round_invalid_argument() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// S5: h2 bidi — frames after the envelope trigger (declared-inputs model)
-// must produce an error frame (§4.4「组合不支持」行:「h2 同语义错误帧」),
+//
+// h2 bidi — frames after the envelope trigger (declared-inputs model)
+// must produce an error frame (contract "unsupported combination" line: "h2 same-semantics error frame"),
 // not die silently with the dropped body stream
-// (http/handlers/bidi.rs:229-241)。
-// ---------------------------------------------------------------------------
+// (http/handlers/bidi.rs:229-241).
+//
 
 #[cfg(unix)]
 #[tokio::test]
@@ -785,7 +785,7 @@ async fn test_audit_h2_bidi_multi_round_error_frame() {
     wait_ready_all(&base, &["pre", "tail_slow", "ens_mimo_slow"]).await;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, reqwest::Error>>(16);
-    // Envelope frame (declared inputs) — D33: executes immediately.
+    // Envelope frame (declared inputs) — executes immediately.
     tx.send(Ok(lpm::encode_frame(&pb::BidiChunk {
         stream_id: "t".into(),
         payload: Some(pb::bidi_chunk::Payload::Open(pb::BidiOpen {
@@ -853,18 +853,18 @@ async fn test_audit_h2_bidi_multi_round_error_frame() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// S6: WS 开流前拒绝(model 不存在/未就绪/首帧超时/首帧非法)静默关闭
-//     (stream.rs:1313/1327/1394/1412 vs §4.4 注②「WS 一律落 close frame
-//     (code + 错误 JSON)」)。
-// ---------------------------------------------------------------------------
+//
+// WS pre-open rejection (model missing/not ready/first-frame timeout/invalid first frame) closes silently
+//     (stream.rs:1313/1327/1394/1412 vs the contract "WS always emits a close frame
+//     (code + error JSON)").
+//
 
-/// §4.4 注②:WS 无 HTTP 状态码,所有拒绝必须落成 close frame(code +
-/// {error:{code,message}})。S2-S5 修复(2026-08-14)把 ensemble 路径全部接
-/// 上了 ws_send_error,但 handle_ws_stream 的四个开流前早退点(模型解析失
-/// 败 / 未就绪 / 首帧超时 / 首帧为 Close 或错误帧)仍是裸
-/// `socket.close().await` —— 客户端既拿不到错误 JSON 也拿不到 close code,
-/// 「模型不存在」与「网络抖动」无法区分。
+/// WS has no HTTP status code, so every rejection must land as a close frame
+/// (code + {error:{code,message}}). The fix wired the whole ensemble path into
+/// ws_send_error, but handle_ws_stream's four pre-open early-exit points (model resolution
+/// failure / not ready / first-frame timeout / first frame is Close or an error frame) still use
+/// bare `socket.close().await` — the client gets neither error JSON nor close code, so
+/// "model missing" and "network jitter" are indistinguishable.
 #[tokio::test]
 #[serial]
 async fn test_audit_ws_early_reject_must_send_error_json_and_coded_close() {
@@ -921,17 +921,18 @@ async fn test_audit_ws_early_reject_must_send_error_json_and_coded_close() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// S7: WS 聚合期 Ping/Pong 重置 idle 预算(stream.rs:1589-1632 vs D17「聚合
-//     期受 idle 超时约束,防 N 连接 × max_request_body_bytes 钉死」)。
-// ---------------------------------------------------------------------------
+//
+// WS aggregation-phase Ping/Pong resets the idle budget (stream.rs:1589-1632 vs the
+//     "aggregation phase is subject to the idle timeout, preventing N connections × max_request_body_bytes pinning").
+//
 
-/// D17/§4.4:聚合期客户端沉寂超过 decoupled_idle_timeout_secs 必须被回收
-/// (close 1011)。聚合循环每轮从 `Instant::now()` 重算完整 idle 预算,而
-/// Ping/Pong 帧走 `Ok(_) => {}` 分支回到循环顶 —— 周期 ping 的客户端让
-/// idle 永远不可能触发,聚合缓冲(上限 max_request_body_bytes)被无限期
-/// 钉住,正是 D17 设计要防的「N 连接 = N 倍内存」形态。h2 端做对了:只有
-/// 完整 Data 帧才更新 last_activity(bidi.rs:331)。
+/// Aggregation-phase: a client silent for longer than decoupled_idle_timeout_secs must be
+/// reclaimed (close 1011). The aggregation loop recomputes the full idle budget from
+/// `Instant::now()` each round, while Ping/Pong frames take the `Ok(_) => {}` branch back to the
+/// top of the loop — a client that pings periodically makes idle impossible to trigger and the
+/// aggregation buffer (capped at max_request_body_bytes) is pinned indefinitely, exactly the
+/// "N connections = N times the memory" shape the design intends to prevent. The h2 side does it
+/// right: only a complete Data frame updates last_activity (bidi.rs:331).
 #[tokio::test]
 #[serial]
 async fn test_audit_ws_aggregation_ping_must_not_reset_idle_reclaim() {
@@ -996,17 +997,18 @@ async fn test_audit_ws_aggregation_ping_must_not_reset_idle_reclaim() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// S8: WS 聚合 idle/deadline 回收的 close reason 坍缩为 "timeout"
-//     (stream.rs:1642-1650 → ws_send_error:1070 → error.rs:238 vs §4.4
-//     「reason=deadline / reason=idle_timeout」)。
-// ---------------------------------------------------------------------------
+//
+// WS aggregation idle/deadline reclamation collapses its close reason to "timeout"
+//     (stream.rs:1642-1650 → ws_send_error:1070 → error.rs:238 vs the contractual
+//     "reason=deadline / reason=idle_timeout").
+//
 
-/// §4.4:聚合期 idle 超时的 close 契约是 1011 + reason=idle_timeout(与
-/// reason=deadline 可区分,客户端据此决策重试)。实现精心区分了两种消息
-/// 文本(stream.rs:1636-1648 的 deadline_fired 分支),但 CloseFrame 的
-/// reason 取 `e.error_code()`(ws_send_error:1070),InferenceTimeout 的
-/// code 恒为 "timeout"(error.rs:238)—— 两种超时在同一条连接上不可区分。
+/// Aggregation-phase idle timeout's close contract is 1011 + reason=idle_timeout
+/// (distinguishable from reason=deadline, so the client can decide whether to retry). The
+/// implementation carefully distinguishes the two message texts (the deadline_fired branch at
+/// stream.rs:1636-1648), but CloseFrame's reason takes `e.error_code()` (ws_send_error:1070),
+/// and InferenceTimeout's code is always "timeout" (error.rs:238) — the two timeouts are
+/// indistinguishable on the same connection.
 #[tokio::test]
 #[serial]
 async fn test_audit_ws_aggregation_idle_close_reason_must_distinguish_idle() {

@@ -1,8 +1,8 @@
-"""Audit tests for the early-return (ctx.early) mechanism.
+"""Regression tests for the early-return (ctx.early) mechanism.
 
-Originally written to demonstrate confirmed defects (B1: header priority
-inversion between finalize() and _build_route_response(); B2: bidi on_chunk
-early return skipping on_close).  Both defects are now fixed — these tests
+Originally written to demonstrate confirmed defects: header priority
+inversion between finalize() and _build_route_response(); bidi on_chunk
+early return skipping on_close.  Both defects are now fixed — these tests
 pass and serve as regression coverage.
 """
 
@@ -36,7 +36,7 @@ class _DummyAPI(LitAPI):
 
 
 # ===========================================================================
-# B1 — Header merge priority inverted between Pipeline.finalize() and
+# Header merge priority inverted between Pipeline.finalize() and
 #      _build_route_response() when early return carries headers that
 #      conflict with ctx.response_headers
 # ===========================================================================
@@ -104,7 +104,7 @@ class TestAuditB1_HeaderPriorityInversion:
 
 
 # ===========================================================================
-# B2 — Bidi on_chunk early return must call on_close cleanup and drop the
+# Bidi on_chunk early return must call on_close cleanup and drop the
 #      session, symmetric with the on_open early return path
 # ===========================================================================
 

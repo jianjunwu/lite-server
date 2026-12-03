@@ -1,4 +1,4 @@
-# Canary routing (P5-2): version v1 carries 20% of traffic, v2 80%.
+# Canary routing: version v1 carries 20% of traffic, v2 80%.
 # features.canary_override honors the x-lite-version request header so a
 # client can pin itself to a specific version (off by default — see README).
 server:

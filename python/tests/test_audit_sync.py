@@ -1,6 +1,5 @@
-"""Audit sync checks (read-only): proto/pb2 parity and Python/Rust ensemble
-schema parity after the ensemble-streaming (batches 0-6) and
-model-upload-and-retire (batches 0-4) plans.
+"""Sync checks (read-only): proto/pb2 parity and Python/Rust ensemble
+schema parity for the ensemble streaming, model upload, and model retire features.
 
 Mechanically verifies:
 - pb2 exposes the repository and config RPCs on the Admin service with the
@@ -45,7 +44,7 @@ ADMIN_RPCS = {
     ),
     "SetRouting": (False, False, "SetRoutingRequest", "SetRoutingResponse"),
     "GetModelStats": (False, False, "GetModelStatsRequest", "GetModelStatsResponse"),
-    # --- model-upload-and-retire plan batch 3 (7 RPCs) ---
+    # --- model upload / retire (7 RPCs) ---
     "DeleteVersion": (False, False, "DeleteVersionRequest", "DeleteVersionResponse"),
     "DeleteModel": (False, False, "DeleteModelRequest", "DeleteModelResponse"),
     "DeleteVersions": (
@@ -63,7 +62,7 @@ ADMIN_RPCS = {
     "UploadModel": (True, False, "UploadModelRequest", "UploadModelResponse"),
     "DownloadModel": (False, True, "DownloadModelRequest", "DownloadModelChunk"),
     "ListFiles": (False, False, "ListFilesRequest", "ListFilesResponse"),
-    # --- admin-enhancement plan (M1/M2/M5 config RPCs) ---
+    # --- admin config RPCs ---
     "GetModelConfig": (False, False, "GetModelConfigRequest", "GetModelConfigResponse"),
     "UpdateModelConfig": (
         False,
@@ -113,7 +112,7 @@ MESSAGE_FIELDS = {
     "ListFilesRequest": {"model_name": 1, "version": 2},
     "ListFilesResponse": {"model": 1, "version": 2, "files": 3},
     "FileEntry": {"name": 1, "size": 2, "modified": 3, "is_dir": 4},
-    # --- admin-enhancement plan config messages ---
+    # --- admin config messages ---
     "GetModelConfigRequest": {"model_name": 1, "version": 2},
     "GetModelConfigResponse": {
         "model": 1,

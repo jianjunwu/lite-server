@@ -12,7 +12,7 @@ pub use transport_common::tls::{
     principal_from_cert, TlsConfigStore, TlsProtocol, TLS_HANDSHAKE_TIMEOUT,
 };
 
-/// gRPC-side TLS incoming stream (P5-1): accepts TCP, runs each handshake in
+/// gRPC-side TLS incoming stream: accepts TCP, runs each handshake in
 /// its own task (a stalled handshake never blocks new accepts), and yields
 /// post-handshake `TlsStream<TcpStream>` items. tonic's blanket
 /// `Connected for TlsStream<TcpStream>` impl then puts `TlsConnectInfo`
@@ -401,7 +401,7 @@ mod tests {
 
     #[tokio::test]
     async fn mtls_rejects_client_without_certificate() {
-        // 蓝图测试项：mTLS 无客户端证书握手拒绝。
+        // mTLS rejects a handshake with no client certificate.
         let pki = TestPki::new("ca");
         let (store, _dir) = store_for(&pki, TlsProtocol::Grpc, true, "mtlsno");
         let (server, _client) = run_handshake(store, client_config(&pki, None), "localhost").await;

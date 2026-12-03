@@ -1,7 +1,7 @@
 //! Resumable chunked upload sessions (>1GiB model files).
 //!
 //! A session stages chunks under `{repo}/.tmp-upload-{sid}/` — the same
-//! staging prefix as the multipart upload, so startup tmp cleanup (H7)
+//! staging prefix as the multipart upload, so startup tmp cleanup
 //! covers crash residue. Chunks land atomically (body streams to a unique
 //! `{ci}.{uuid}.part` outside the session lock, then a lock-guarded rename), the
 //! received-set is rebuilt by scanning the chunk dir (never in-memory
@@ -45,7 +45,7 @@ fn default_chunk_size() -> u64 {
 }
 
 /// Bound on files per session and on concurrent sessions per model/version
-/// (abuse guards; the plan's v1 rule is "reject, clean up first").
+/// (abuse guards; the v1 rule is "reject, clean up first").
 const MAX_SESSION_FILES: usize = 1024;
 const MAX_ACTIVE_SESSIONS: usize = 8;
 
@@ -159,7 +159,7 @@ async fn scan_received(staging: &std::path::Path, file_index: usize) -> Vec<u64>
     received
 }
 
-/// Multipart-parity filename rule (B1): strip any path components, reject
+/// Multipart-parity filename rule: strip any path components, reject
 /// empty and dot-prefixed names.
 fn sanitize_upload_name(name: &str) -> Result<String, AppError> {
     let safe = std::path::Path::new(name)
@@ -240,8 +240,8 @@ pub async fn create_upload_session(
             is_lma,
         });
     }
-    // Reject at declaration time (F11b parity: the cap gates compressed
-    // upload bytes), not after the bytes already landed.
+    // Reject at declaration time — the cap gates compressed upload bytes —
+    // not after the bytes already landed.
     if let Some(max) = state.config.server.max_upload_bytes {
         if total > max {
             Err(AppError::PayloadTooLarge {

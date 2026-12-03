@@ -33,8 +33,8 @@ pub(super) fn health_probe_request(uid: String) -> pb::Request {
     }
 }
 
-// allow: register_model 单点 spawn 的健康探针管道,参数为探针间隔/超时/
-// 阈值等异构部件,无共享上下文可收。
+// allow: the health-probe pipeline spawned once per register_model; the
+// parameters (probe interval/timeout/threshold) are heterogeneous parts.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn health_checker(
     interval: Duration,

@@ -41,7 +41,8 @@ where
     type Rejection = ProtocolError;
 
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
-        // C9 (P2.1):拒绝按 T1 预筛协议渲染(extractor 期无 T2,header 强信号)。
+        // Rejections are rendered with the protocol from the header pre-screen
+        // (there is no body-envelope probe at extractor time; the header is the strong signal).
         let protocol = rejection_protocol(&req);
         match Json::<T>::from_request(req, state).await {
             Ok(Json(value)) => Ok(ApiJson(value)),
@@ -88,7 +89,7 @@ where
 
 // ---------------------------------------------------------------------------
 // RequestBody + ApiBody: Content-Type-aware body extraction with zero-copy
-// JSON validation (D1-D3).
+// JSON validation.
 // ---------------------------------------------------------------------------
 
 /// HTTP request body, dispatched on Content-Type.
@@ -101,10 +102,11 @@ pub enum RequestBody {
     Json(Bytes),
     /// Non-JSON content-type → raw bytes + normalized media type string.
     Raw(Bytes, String),
-    /// Triton Binary Tensor Data Extension(KServe V2 dataplane,阶段 1):
-    /// body = JSON 头 + 拼接二进制尾;`json_head_len` 为切分点。持有**完整
-    /// 原始 body**(不拼接不拷贝),需要哪段就 `Bytes::slice`(O(1) 视图)。
-    /// 仅 N>0 时构造;N=0 落回 Raw(v2 C3)。
+    /// Triton Binary Tensor Data Extension (KServe V2 dataplane):
+    /// body = JSON header + concatenated binary tail; `json_head_len` is the
+    /// split point. Holds the **complete original body** (no concatenation, no
+    /// copy); whichever segment is needed is obtained via `Bytes::slice` (O(1)
+    /// view). Constructed only when N > 0; N == 0 falls back to Raw.
     TritonBinary { body: Bytes, json_head_len: usize },
 }
 
@@ -127,12 +129,12 @@ impl RequestBody {
         }
     }
 
-    /// D43 (R24): the media type the request body carries, for a `passthrough`
-    /// step to re-state alongside the verbatim bytes. `None` for a JSON body —
-    /// which matches the historical shape, where a JSON step payload is sent
-    /// with no content-type header at all (the worker's default). TritonBinary
-    /// is `None` too: the container is not a business body, and R24 forbids
-    /// `passthrough` inside the declared-inputs ensembles that carry it.
+    /// The media type the request body carries, for a `passthrough` step to
+    /// re-state alongside the verbatim bytes. `None` for a JSON body — which
+    /// matches the historical shape, where a JSON step payload is sent with no
+    /// content-type header at all (the worker's default). TritonBinary is `None`
+    /// too: the container is not a business body, and `passthrough` is not
+    /// allowed inside the declared-inputs ensembles that carry it.
     pub fn content_type(&self) -> Option<String> {
         match self {
             RequestBody::Json(_) | RequestBody::TritonBinary { .. } => None,
@@ -140,7 +142,7 @@ impl RequestBody {
         }
     }
 
-    /// Triton Binary 切分点(仅 TritonBinary 变体有)。
+    /// Triton Binary split point (present only on the TritonBinary variant).
     pub fn json_head_len(&self) -> Option<usize> {
         match self {
             RequestBody::TritonBinary { json_head_len, .. } => Some(*json_head_len),
@@ -166,26 +168,28 @@ where
     type Rejection = ProtocolError;
 
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
-        // C9 (P2.1):拒绝按 T1 预筛协议渲染(extractor 期无 T2,header 强信号)。
+        // Rejections are rendered with the protocol from the header pre-screen
+        // (there is no body-envelope probe at extractor time; the header is the strong signal).
         let protocol = rejection_protocol(&req);
         // Materialize header decisions before moving the request into parts.
         let (is_json, content_type, has_content_encoding, content_length, ihcl) = {
             let headers = req.headers();
             let ct_header = headers.get(axum::http::header::CONTENT_TYPE);
             let is_json = match ct_header {
-                None => true,                       // missing → default to JSON (D2)
-                Some(v) => is_json_content_type(v), // parse failure → raw (D2)
+                None => true,                       // missing → default to JSON
+                Some(v) => is_json_content_type(v), // parse failure → raw
             };
             let content_type: Option<String> =
                 ct_header.and_then(|v| v.to_str().ok()).map(str::to_string);
             let has_encoding = headers.contains_key(axum::http::header::CONTENT_ENCODING);
-            // D4/D5 (P1): advertised body size for the 413 error body.
+            // Advertised body size for the 413 error body.
             let content_length = headers
                 .get(axum::http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            // C9 (阶段 1): `Inference-Header-Content-Length` 存在即 T1 强信号,
-            // 优先于 Content-Type 分流(Triton 客户端恒发 octet-stream)。
+            // `Inference-Header-Content-Length` present is a strong pre-screen signal,
+            // taking precedence over Content-Type dispatch (Triton clients always
+            // send octet-stream).
             let ihcl: Option<String> = headers
                 .get(INFERENCE_HEADER_CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
@@ -193,7 +197,7 @@ where
             (is_json, content_type, has_encoding, content_length, ihcl)
         };
 
-        // D6: no decompression layer — any Content-Encoding → 415.
+        // No decompression layer — any Content-Encoding → 415.
         if has_content_encoding {
             return Err(pe(
                 protocol,
@@ -217,9 +221,10 @@ where
                     )
                 })?;
 
-        // Triton Binary Tensor Data Extension(D2/C3):header 存在即优先于
-        // Content-Type 分流。N>0 → TritonBinary(JSON 头 &RawValue 校验 +
-        // Σ binary_data_size 结构校验);N==0 → 落回既有分流(byte-identical)。
+        // Triton Binary Tensor Data Extension: the header, when present, takes
+        // precedence over Content-Type dispatch. N > 0 → TritonBinary (JSON
+        // header &RawValue validation + Σ binary_data_size structural check);
+        // N == 0 → fall back to the existing dispatch (byte-identical).
         if let Some(raw) = ihcl {
             let n = raw.parse::<usize>().map_err(|_| {
                 pe(
@@ -255,11 +260,11 @@ where
                     json_head_len: n,
                 }));
             }
-            // N == 0 → 落回既有 Content-Type 分流(C3)
+            // N == 0 → fall back to the existing Content-Type dispatch
         }
 
         if is_json {
-            // D3: zero-allocation syntax validation via `&RawValue` —
+            // Zero-allocation syntax validation via `&RawValue` —
             // a full parse (not just first-byte sniffing), no DOM materialized.
             serde_json::from_slice::<&serde_json::value::RawValue>(&bytes).map_err(|e| {
                 pe(
@@ -287,8 +292,8 @@ pub(crate) fn protocol_capability(
     }
 }
 
-/// C9 (P2.1):拒绝路径的协议 = T1 预筛值(middleware 填充;无 middleware
-/// 的直挂单测 → Legacy,byte-identical)。
+/// Rejection-path protocol = the pre-screen value (filled by the middleware;
+/// a directly mounted unit test with no middleware → Legacy, byte-identical).
 pub(crate) fn rejection_protocol(req: &axum::extract::Request) -> ApiProtocol {
     req.extensions()
         .get::<crate::request_context::ProtocolHint>()
@@ -297,7 +302,7 @@ pub(crate) fn rejection_protocol(req: &axum::extract::Request) -> ApiProtocol {
         .unwrap_or_legacy()
 }
 
-/// 带协议的错误边界构造(C9)。
+/// Build an error boundary that carries the protocol.
 fn pe(protocol: ApiProtocol, error: AppError) -> ProtocolError {
     ProtocolError { error, protocol }
 }
@@ -307,16 +312,16 @@ fn pe(protocol: ApiProtocol, error: AppError) -> ProtocolError {
 /// the KServe codec; the extractor keeps only the transport split.
 pub(crate) use crate::protocol::kserve_codec::INFERENCE_HEADER_CONTENT_LENGTH;
 
-/// axum `Json` extractor's own JSON content-type predicate (D1):
+/// axum `Json` extractor's own JSON content-type predicate:
 /// `application/json` and `application/*+json`, case-insensitive, ignores
 /// parameters. Text subtypes (`text/json`) and unknown suffixes are NOT
 /// matched — safer than prefix matching, less risk of misclassification.
 pub(super) fn is_json_content_type(value: &axum::http::HeaderValue) -> bool {
     let Ok(value) = value.to_str() else {
-        return false; // non-ASCII garbage → raw (D2)
+        return false; // non-ASCII garbage → raw
     };
     let Ok(mime) = value.parse::<mime::Mime>() else {
-        return false; // parse failure → raw (D2)
+        return false; // parse failure → raw
     };
     mime.type_() == mime::APPLICATION
         && (mime.subtype() == mime::JSON
@@ -369,7 +374,7 @@ pub(crate) fn peer_ip_fallback_target(
 /// Middleware: inject the TCP peer IP as a fallback `x-real-ip` for direct
 /// (non-proxied) connections so client_ip is never empty for them
 /// (the 0.7.x regression). A no-op when `ConnectInfo` is unavailable (unix
-/// socket) or when a proxy header is already present. P-MW: the read side
+/// socket) or when a proxy header is already present. The read side
 /// converged on `RequestContext::client_ip` (`request_context::http_client_ip`,
 /// same header > peer precedence); this layer remains so the injected header
 /// also reaches `RequestMeta.headers` verbatim for workers.
@@ -419,7 +424,7 @@ fn enforce_auth(
     Ok(())
 }
 
-/// F-03: unknown-model auth gate. When the target model cannot be resolved,
+/// Unknown-model auth gate. When the target model cannot be resolved,
 /// an unauthenticated probe must not be able to distinguish "no such model"
 /// (404) from "no credentials" (401) — the differential leaks which models
 /// exist. If ANY registered model declares `policies.auth`, a request that
@@ -450,7 +455,7 @@ fn auth_gate_for_unknown_model(
     }
 }
 
-/// F-23: whether to emit the empty-IP-scope warning for this model — true on
+/// Whether to emit the empty-IP-scope warning for this model — true on
 /// the first call per model, false afterwards (process-wide dedup).
 fn should_warn_empty_ip_scope(model_name: &str) -> bool {
     static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -483,7 +488,7 @@ async fn enforce_rate_limit(
     // Empty IP scope (unix-socket path with no peer, or a proxy that sent no
     // client headers) collapses every request into one shared bucket — surface
     // it once per model so per-IP limiting silently degrading to a global cap
-    // is visible without flooding the log on every request (F-23).
+    // is visible without flooding the log on every request.
     if rl.key == "ip" && scope.is_empty() && should_warn_empty_ip_scope(model_name) {
         warn!(
             model = %model_name,
@@ -503,7 +508,7 @@ async fn enforce_rate_limit(
     }
 }
 
-// Header injection helpers moved to the protocol seam (P2.0) so error
+// Header injection helpers moved to the protocol seam so error
 // rendering lives in one place; re-exported here so existing call sites
 // (inference.rs / custom_routes.rs) are unchanged.
 pub(crate) use crate::protocol::inject_response_headers;
@@ -911,7 +916,7 @@ mod api_body_tests {
     }
 
     // ------------------------------------------------------------------
-    // test_body_limit_boundary (P0): == limit OK, limit+1 → 413
+    // test_body_limit_boundary: == limit OK, limit+1 → 413
     // ------------------------------------------------------------------
 
     #[tokio::test]
@@ -962,7 +967,7 @@ mod api_body_tests {
     }
 
     // ------------------------------------------------------------------
-    // test_api_body_scalar_json (P1): scalar JSON values pass validation
+    // test_api_body_scalar_json: scalar JSON values pass validation
     // ------------------------------------------------------------------
 
     #[tokio::test]
@@ -1038,7 +1043,7 @@ mod api_body_tests {
     }
 
     // ------------------------------------------------------------------
-    // test_api_body_custom_tensor_type (P0): non-JSON custom types → Raw
+    // test_api_body_custom_tensor_type: non-JSON custom types → Raw
     // ------------------------------------------------------------------
 
     #[tokio::test]
@@ -1066,7 +1071,7 @@ mod api_body_tests {
     }
 
     // ------------------------------------------------------------------
-    // test_api_body_json_byte_identical_non_canonical (P0):
+    // test_api_body_json_byte_identical_non_canonical:
     // non-canonical JSON (extra whitespace, Unicode escapes, key order)
     // must survive byte-identical — no Value normalisation, no re-serialize.
     // ------------------------------------------------------------------
@@ -1124,16 +1129,16 @@ mod api_body_tests {
     }
 
     // ------------------------------------------------------------------
-    // test_payload_ptr_identity (P0): Bytes clone shares same buffer
+    // test_payload_ptr_identity: Bytes clone shares same buffer
     // ------------------------------------------------------------------
 
     // ------------------------------------------------------------------
-    // /audit fdbd1c9 evidence tests (must FAIL on the audited commit)
+    // Tests for the behavior described below
     // ------------------------------------------------------------------
 
-    /// D4/D5 (P1 acceptance): when the client sent a Content-Length, the 413
-    /// error body must carry `actual_size` so clients can self-correct.
-    /// The audited commit hardcodes `actual_size: None` in map_body_rejection.
+    /// When the client sent a Content-Length, the 413 error body must carry
+    /// `actual_size` so clients can self-correct. The original implementation
+    /// hardcoded `actual_size: None` in map_body_rejection.
     #[tokio::test]
     async fn test_audit_413_reports_actual_size_when_content_length_known() {
         let app = test_app(8);
@@ -1160,7 +1165,7 @@ mod api_body_tests {
         );
     }
 
-    /// D9 parity: pin Rust's authoritative verdicts for the full probed
+    /// Parity: pin Rust's authoritative verdicts for the full probed
     /// Content-Type matrix. The Python `_is_json_content_type` must answer
     /// identically — locked by
     /// `TestAuditContentTypeParityMalformedParams` / the parity suite.
@@ -1209,7 +1214,7 @@ mod api_body_tests {
     fn test_request_body_bytes_shares_underlying_buffer() {
         // A Bytes clone must share the same underlying memory buffer
         // (refcount increment, O(1), zero extra copy). This is the
-        // foundational guarantee for the zero-copy chain D3/D13.
+        // foundational guarantee for the zero-copy chain.
         let data = vec![0u8; 4096]; // large enough for heap allocation
         let original = Bytes::from(data);
         let cloned = original.clone();
@@ -1261,7 +1266,7 @@ mod client_ip_tests {
     }
 
     // --- extract_client_ip: header-based resolution moved to
-    //     `request_context::http_client_ip` (P-MW); its tests moved with it. ---
+    //     `request_context::http_client_ip`; its tests moved with it. ---
 
     // --- peer_ip_fallback_target: should the layer inject the peer IP? ---
 
@@ -1358,7 +1363,7 @@ mod auth_policy_tests {
         assert!(enforce_auth(Some(&p), &h).is_ok());
     }
 
-    /// F-23: the empty-IP-scope warning fires once per model, not per
+    /// The empty-IP-scope warning fires once per model, not per
     /// request — a UDS deployment with key=ip rate limiting previously got
     /// one WARN line per request.
     #[test]
@@ -1375,7 +1380,7 @@ mod auth_policy_tests {
 mod d43_content_type_tests {
     use super::*;
 
-    /// D43: a `passthrough` step re-states the root's media type. A binary
+    /// A `passthrough` step re-states the root's media type. A binary
     /// root must carry its declared type (otherwise the sub-model would parse
     /// opaque bytes as JSON); JSON / TritonBinary keep the historical "no
     /// content-type header" shape.

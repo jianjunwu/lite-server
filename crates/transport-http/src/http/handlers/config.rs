@@ -1,11 +1,9 @@
-//! Model version config read endpoint (M1, .claude/admin-enhancement-plan.md
-//! §3.3).
+//! Model version config read endpoint.
 //!
 //! Returns the version's config.yaml as a JSON tree of *file* values — keys
 //! not written in the file do not appear (CLI/default overlays are a
 //! load-time concern, not file content). Secret values are redacted, and an
-//! etag over the file content supports optimistic concurrency for the M2
-//! PATCH.
+//! etag over the file content supports optimistic concurrency for the PATCH.
 
 pub use crate::application::admin::{ConfigPatchError, ConfigPatchMode, ConfigPatchRequest};
 #[cfg(test)]
@@ -32,7 +30,7 @@ pub async fn model_version_config_handler(
     ))
 }
 
-// ===== M5: server (instance) config read — plan §3.6 =====
+// ===== Server (instance) config read =====
 
 pub async fn server_config_handler(
     State(state): State<Arc<AppState>>,
@@ -40,7 +38,7 @@ pub async fn server_config_handler(
     Ok(Json(state.admin().server_config_json()?))
 }
 
-// ===== M2: PATCH (write) — plan §3.3 =====
+// ===== PATCH (write) =====
 
 pub async fn model_version_config_patch_handler(
     State(state): State<Arc<AppState>>,
@@ -378,7 +376,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    // ===== M2: merge-patch unit tests =====
+    // ===== merge-patch unit tests =====
 
     #[test]
     fn merge_patch_merges_nested_objects() {
@@ -410,7 +408,7 @@ mod tests {
         assert_eq!(target, json!({"a": 1}));
     }
 
-    // ===== M2: PATCH core tests =====
+    // ===== PATCH core tests =====
 
     /// `GET /config` redacts the API keys to the placeholder `["***"]`
     /// (`REDACTED_SUBTREES`, `config.rs:23`). Nothing on the server refuses that
@@ -896,10 +894,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    // ===== M5: server config read =====
+    // ===== server config read =====
 
     fn test_state_with(config: Config, cli: crate::config::CliOverrides) -> Arc<AppState> {
-        // No disk access in the M5 core — a non-existent repo path is fine.
+        // No disk access in the server-config read — a non-existent repo path is fine.
         let repo = PathBuf::from("/nonexistent-m5-repo");
         let registry = Arc::new(ModelRegistry::new());
         let inference_queue = Arc::new(InferenceQueue::new());
@@ -1054,9 +1052,9 @@ mod tests {
         assert!(out["redacted"].as_array().unwrap().is_empty());
     }
 
-    // ===== audit repros (feat/admin-enhancement review) =====
+    // ===== Defect reproductions =====
 
-    /// Audit config-M2: a camelCase `ifMatch` (or any unknown field) must be
+    /// A camelCase `ifMatch` (or any unknown field) must be
     /// rejected, not silently dropped — dropping it disables the etag
     /// precondition the client believes it holds.
     #[test]
@@ -1069,7 +1067,7 @@ mod tests {
         );
     }
 
-    /// Audit config-M1 (secrets at rest): PATCH must not widen the
+    /// Secrets at rest: PATCH must not widen the
     /// permissions of a config file that holds secrets, and the .bak backup
     /// (which preserves the PRE-rotation secrets) must be at least as
     /// strict as the original file.
@@ -1114,7 +1112,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// Audit config-H1a: the temp name is `.{file}.{pid}.tmp` — constant per
+    /// The temp name is `.{file}.{pid}.tmp` — constant per
     /// process — so two concurrent writes to the same path share one inode.
     /// The interleaving (both create before either rename) makes the second
     /// rename fail with ENOENT, and overlapping writes can tear the content.
@@ -1143,7 +1141,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// Audit config-H1b (lost update): two requests both validated against
+    /// Lost update: two requests both validated against
     /// the same etag E (the concurrent-PATCH window between check and
     /// write). Once the first lands, the second's precondition is stale and
     /// applying it must conflict — otherwise the first patch is silently
@@ -1185,10 +1183,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// Audit config-H2 (false reporting): when the rollback itself fails,
-    /// the client must be told the file was left in the broken state — the
-    /// current code only logs the rollback failure and the HTTP response
-    /// still claims "rolled back to the previous content".
+    /// False reporting: when the rollback itself fails,
+    /// the client must be told the file was left in the broken state rather
+    /// than receiving a response that still claims "rolled back to the
+    /// previous content".
     #[tokio::test]
     async fn rollback_failure_is_surfaced_in_the_error() {
         let repo = temp_repo("rollback-fail");
@@ -1237,7 +1235,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// Audit BFF-#4 (redaction gap): warmup sample headers are a designed
+    /// Redaction gap: warmup sample headers are a designed
     /// secret carrier (e.g. `Authorization: Bearer …` sent on the warmup
     /// request), but the redaction rules only cover `*_key`/`*_secret`
     /// leaves and the `policies.auth.keys` subtree — the bearer token is
@@ -1261,9 +1259,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    // ===== H3: control-plane write ledger (watcher suppression) =====
+    // ===== control-plane write ledger (watcher suppression) =====
 
-    /// H3: a PATCH write must be recorded in the worker manager's
+    /// A PATCH write must be recorded in the worker manager's
     /// control-plane write ledger (content-hash keyed), so the file watcher
     /// can recognize its own echo of the atomic rename and leave the PATCH
     /// mode's reload decision alone.
@@ -1302,7 +1300,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// H3: the rollback after a failed apply_reload is itself a
+    /// The rollback after a failed apply_reload is itself a
     /// control-plane write — the watcher must not fire a reload for the
     /// restored bytes either.
     #[tokio::test]
@@ -1355,7 +1353,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// H2 (service recovery): an apply_reload PATCH whose reload fails at
+    /// An apply_reload PATCH whose reload fails at
     /// RUNTIME (valid merged config, but the warmup sample file does not
     /// exist) must not leave the model unserving — the file is rolled back
     /// AND the version is brought back up with the previous config. A bare

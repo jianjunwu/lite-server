@@ -1,6 +1,6 @@
 //! axum adapters for the transport-neutral request context.
 //!
-//! The T1 types live in [`crate::request_context`]; this module only knows how
+//! The request-context types live in [`crate::request_context`]; this module only knows how
 //! to fill them from an HTTP request and how to extract them in handlers.
 
 use crate::client_ip::TrustedNetworks;
@@ -75,10 +75,10 @@ impl<S: Send + Sync> FromRequestParts<S> for HttpProtocolHint {
     }
 }
 
-/// HTTP `context_middleware`（蓝图 §4.0.2）：紧随 observability、在各消费者
-/// 前（D21），一次填充 `RequestContext` 入 request extensions。状态携带 P-XFF
-/// 的受信代理 CIDR 列表（`server.trusted_proxies`）；未配 → 空 → fail-safe
-/// 用直连 peer、忽略客户端 XFF/X-Real-IP。
+/// HTTP `context_middleware`: immediately inside observability and ahead of every
+/// consumer, it fills `RequestContext` once into request extensions. Its state
+/// carries the trusted-proxy CIDR list (`server.trusted_proxies`); unset → empty
+/// → fail-safe: use the direct peer and ignore client XFF/X-Real-IP.
 pub async fn context_middleware(
     State(trusted): State<Arc<TrustedNetworks>>,
     request: Request,
@@ -113,8 +113,9 @@ impl std::ops::Deref for HttpContext {
     }
 }
 
-/// Handler 侧 extractor：优先读 middleware 填充的 context；无 middleware
-/// （直挂 handler 的单测）时按同一规则现场合成，保证 handler 不 panic。
+/// Handler-side extractor: prefers the context filled by the middleware; when
+/// there is none (unit tests that mount the handler directly) it synthesizes one
+/// by the same rules, so handlers never panic.
 #[axum::async_trait]
 impl<S: Send + Sync> FromRequestParts<S> for HttpContext {
     type Rejection = std::convert::Infallible;
@@ -139,7 +140,7 @@ mod tests {
     use opentelemetry::Context;
     use tower::ServiceExt;
 
-    // ===== context_middleware：一次填充 =====
+    // ===== context_middleware: fill once =====
 
     #[tokio::test]
     async fn context_middleware_fills_request_context() {
@@ -180,7 +181,7 @@ mod tests {
         assert_eq!(parts.next(), Some("http"));
     }
 
-    // ===== P5-1: mTLS principal 传播 =====
+    // ===== mTLS principal propagation =====
 
     #[tokio::test]
     async fn context_middleware_propagates_tls_principal() {
@@ -229,7 +230,8 @@ mod tests {
 
     #[tokio::test]
     async fn context_middleware_reads_observability_request_id_stash() {
-        // 模拟 observability 在前 stash RequestId（生产栈中 observability 最外）。
+        // Simulate observability stashing the RequestId ahead of us (it is the
+        // outermost layer in the production stack).
         async fn stash_middleware(mut request: Request, next: Next) -> Response {
             request
                 .extensions_mut()
@@ -239,7 +241,8 @@ mod tests {
         async fn handler(cx: HttpContext) -> String {
             cx.inner.request_id
         }
-        // stash 在外（后挂），context_middleware 在内（先挂）——与生产栈同序。
+        // The stash sits outside (added last) and context_middleware inside
+        // (added first) — same order as the production stack.
         let app = axum::Router::new()
             .route("/t", axum::routing::get(handler))
             .layer(axum::middleware::from_fn_with_state(
@@ -260,7 +263,8 @@ mod tests {
 
     #[tokio::test]
     async fn context_middleware_reads_otel_stash_into_trace_cx() {
-        // D21 单一提取：context_middleware 读 observability 的 OTel stash。
+        // Single extraction point: context_middleware reads observability's OTel
+        // stash.
         async fn otel_stash_middleware(mut request: Request, next: Next) -> Response {
             let cx = Context::new().with_value(42u32);
             request.extensions_mut().insert(OtelParentContext(cx));
@@ -292,7 +296,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_trace_cx_empty_without_otel_stash() {
-        // P-TRACE 前无写入方：trace_cx 为空 Context。
+        // No writer before tracing: trace_cx is an empty Context.
         async fn handler(cx: HttpContext) -> String {
             format!("{}", cx.trace_cx.get::<u32>().is_none())
         }
@@ -313,7 +317,7 @@ mod tests {
         assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "true");
     }
 
-    // ===== extractor 兜底：无 middleware 时 handler 仍能拿到一致 context =====
+    // ===== extractor fallback: handlers still get a consistent context without middleware =====
 
     #[tokio::test]
     async fn extractor_synthesizes_context_without_middleware() {

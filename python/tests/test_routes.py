@@ -1,4 +1,4 @@
-"""Tests for the custom-route API (phase 2 litapi integration).
+"""Tests for the custom-route API.
 
 The ``@route`` decorator annotates LitAPI methods with a ``__route_defs__``
 list (no process-global state); the worker's ``_discover_routes`` collects
@@ -278,7 +278,7 @@ class TestRouteBodyParsing:
     """The worker is the only parser of a route body (the Rust edge forwards
     raw bytes), so a malformed body must surface as a client 400 — not the
     generic 500 server_error. A declared non-JSON content type is delivered
-    to the handler as raw bytes, mirroring Pipeline.run_single (D9)."""
+    to the handler as raw bytes, mirroring Pipeline.run_single."""
 
     @staticmethod
     def _inst():

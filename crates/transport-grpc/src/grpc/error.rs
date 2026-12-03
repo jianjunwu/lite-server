@@ -1,5 +1,5 @@
 //! Error mapping: worker/AppError error signals → gRPC status codes, with
-//! graded severity logging (P1-1) and retry-after metadata (§4.0.9).
+//! graded severity logging and retry-after metadata.
 
 use crate::error::AppError;
 use tonic::metadata::MetadataValue;
@@ -12,7 +12,7 @@ pub(super) fn http_status_to_grpc_code(http_status: u16) -> tonic::Code {
         401 => tonic::Code::Unauthenticated,
         403 => tonic::Code::PermissionDenied,
         404 => tonic::Code::NotFound,
-        // F-30: 405 Method Not Allowed — gRPC has no analogue; Unimplemented
+        // 405 Method Not Allowed — gRPC has no analogue; Unimplemented
         // ("this operation shape is not supported") is the conventional
         // mapping. It deliberately does NOT join is_client_class (locked by
         // test_server_fault_codes_log_at_error).
@@ -21,11 +21,11 @@ pub(super) fn http_status_to_grpc_code(http_status: u16) -> tonic::Code {
         // A backend that did not advertise the requested capability: the
         // operation shape is unsupported, not an internal fault.
         501 => tonic::Code::Unimplemented,
-        // F11b: upload size cap — align with tonic's own oversized-decode
+        // Upload size cap — align with tonic's own oversized-decode
         // behavior (ResourceExhausted) rather than falling through to Internal.
         413 => tonic::Code::ResourceExhausted,
         429 => tonic::Code::ResourceExhausted,
-        // F-18: 502 Bad Gateway (upstream crash/malformed response) is
+        // 502 Bad Gateway (upstream crash/malformed response) is
         // "upstream unavailable", not an internal server bug.
         502 => tonic::Code::Unavailable,
         503 => tonic::Code::Unavailable,
@@ -34,18 +34,18 @@ pub(super) fn http_status_to_grpc_code(http_status: u16) -> tonic::Code {
     }
 }
 
-/// Map an [`AppError`] to a gRPC [`Status`] for the Admin service (D4:
-/// centralized mapping — admin RPCs reuse this instead of inlining). Derives
+/// Map an [`AppError`] to a gRPC [`Status`] for the Admin service
+/// (centralized mapping — admin RPCs reuse this instead of inlining). Derives
 /// the gRPC code from the same HTTP status the REST path returns
 /// ([`AppError::IntoResponse`]) and carries only the sanitized public message
-/// (no internal detail / path leak, D4 details 白名单). Used by P6 Admin RPCs.
+/// (no internal detail / path leak, allowlisted details). Used by Admin RPCs.
 pub(crate) fn app_error_to_grpc_status(e: &AppError) -> Status {
     // ModelError carries its own status_code + model-author-facing detail.
     if let AppError::ModelError(d) = e {
         let code = http_status_to_grpc_code(d.status_code);
         return Status::new(code, format!("[{}] {}", d.error_type, d.detail));
     }
-    // E3/E5: deleting an active version without force is a state-precondition
+    // Deleting an active version without force is a state-precondition
     // failure (client must force or activate another version first), not a
     // resource-existence conflict — map it independently of the generic 409
     // (which stays AlreadyExists for worker-signalled conflicts).
@@ -53,7 +53,7 @@ pub(crate) fn app_error_to_grpc_status(e: &AppError) -> Status {
         return Status::new(tonic::Code::FailedPrecondition, e.client_message());
     }
     // client_message, not pub_error_message: the passthrough variants
-    // (InvalidRequestBody / InvalidQueryParam / Conflict / PayloadTooLarge /
+    // (InvalidRequestBody / InvalidQueryParam / Conflict / PayloadTooLarge
     // UnsupportedMediaType / Unauthorized) carry client-safe detail — the
     // same message contract as the HTTP JSON `error` field.
     let status = Status::new(
@@ -89,14 +89,14 @@ pub(super) fn error_type_to_grpc_code(error_type: &str) -> tonic::Code {
         "permission_denied_error" => tonic::Code::PermissionDenied,
         "not_found_error" => tonic::Code::NotFound,
         "service_unavailable" | "model_not_ready" => tonic::Code::Unavailable,
-        // P9-1: a decoupled stream on a model without predict_decoupled.
+        // A decoupled stream on a model without predict_decoupled.
         "not_implemented" => tonic::Code::FailedPrecondition,
-        // B2 (2026-08-28 audit, cluster A): a worker-side cooperative
+        // A worker-side cooperative
         // deadline cut must classify like the gateway-side deadline, not as
         // an internal server fault (clients branch retries on the code; the
         // metrics family derives from it too).
         "deadline_exceeded" => tonic::Code::DeadlineExceeded,
-        // B2: a recycle-evicted stream is a retryable transient (Q3 parity).
+        // A recycle-evicted stream is a retryable transient (parity).
         "worker_recycling" => tonic::Code::Unavailable,
         _ => tonic::Code::Internal,
     }
@@ -145,7 +145,7 @@ pub(super) fn model_error_status(code: tonic::Code, parsed: &ParsedModelError) -
     )
 }
 
-/// Whether a gRPC status code is a client-class error (P1-1). Mirrors the
+/// Whether a gRPC status code is a client-class error. Mirrors the
 /// HTTP 4xx/5xx split in error.rs: client-class codes log at info, server
 /// faults at error. ResourceExhausted (429) is client-class so a saturated
 /// rate limiter doesn't flood error logs; Cancelled is client-initiated.
@@ -164,11 +164,12 @@ pub(super) fn is_client_class(code: tonic::Code) -> bool {
     )
 }
 
-/// gRPC 状态码 → 请求指标 status 族（P2-1，蓝图 §4.3 P2-1）：成功 → "2xx"；
-/// 客户端类（与 `is_client_class` 同集——InvalidArgument/NotFound/OutOfRange/
-/// Unauthenticated/PermissionDenied/ResourceExhausted(限流)/Cancelled）→ "4xx"；
-/// 其余服务端故障（Internal/Unavailable/DeadlineExceeded 等）→ "5xx"。
-/// queue-full/过载返 Unavailable 天然落 "5xx"（§4.0.9 收口，D5：无 protocol label）。
+/// gRPC status code → request-metric status family: success → "2xx";
+/// client-class (the same set as `is_client_class` — InvalidArgument/NotFound/
+/// OutOfRange/Unauthenticated/PermissionDenied/ResourceExhausted (rate
+/// limiting)/Cancelled) → "4xx"; other server faults (Internal/Unavailable/
+/// DeadlineExceeded, etc.) → "5xx". queue-full/overload returning Unavailable
+/// naturally lands in "5xx" (no protocol label).
 pub(super) fn grpc_code_to_status_family(code: tonic::Code) -> &'static str {
     match code {
         tonic::Code::Ok => "2xx",
@@ -179,8 +180,8 @@ pub(super) fn grpc_code_to_status_family(code: tonic::Code) -> &'static str {
 
 /// Classify a pre-open rejection of a gRPC STREAMING rpc for
 /// `liteserver_stream_rejected_total`. Both capacity gates surface as
-/// `ResourceExhausted`: the ensemble P10 slot (`StreamingCapacityExceeded`)
-/// and the per-model stream-concurrency permit (G4) — both are genuinely
+/// `ResourceExhausted`: the ensemble slot (`StreamingCapacityExceeded`)
+/// And the per-model stream-concurrency permit — both are genuinely
 /// concurrency rejections. Everything else that fails before the response
 /// opens (auth, unknown model, validation, ...) is an early reject, matching
 /// the HTTP adapter's `reject_reason` semantics.
@@ -191,7 +192,7 @@ pub(super) fn grpc_stream_reject_reason(code: tonic::Code) -> &'static str {
     }
 }
 
-/// Log a gRPC error status with graded severity, then return it (P1-1 parity
+/// Log a gRPC error status with graded severity, then return it (parity
 /// with HTTP error.rs:256-270 — gRPC handlers previously logged nothing).
 pub(crate) fn err(status: Status) -> Status {
     if is_client_class(status.code()) {
@@ -212,7 +213,7 @@ pub(crate) fn err(status: Status) -> Status {
 
 /// Attach a `retry-after` trailing metadata (seconds) to a Status — the gRPC
 /// analogue of HTTP's `Retry-After` header for load-shedding / admission
-/// rejection (§4.0.9; same metadata key the rate limiter uses).
+/// rejection (same metadata key the rate limiter uses).
 pub(crate) fn with_retry_after(mut status: Status, secs: u32) -> Status {
     if let Ok(v) = MetadataValue::try_from(secs.to_string().as_str()) {
         status.metadata_mut().insert("retry-after", v);
@@ -279,7 +280,7 @@ mod tests {
         }
     }
 
-    // --- P1-1: graded error logging (client-class → info, server faults → error) ---
+    // --- graded error logging (client-class → info, server faults → error) ---
 
     #[test]
     fn test_is_client_class_codes_log_at_info() {
@@ -318,7 +319,7 @@ mod tests {
 
     #[test]
     fn should_classify_stream_reject_reason() {
-        // Both capacity gates (ensemble P10 slot, per-model G4 permit) map
+        // Both capacity gates (ensemble slot, per-model permit) map
         // StreamingCapacityExceeded → 429 → ResourceExhausted; rate limiting
         // is rejected in the interceptor before these wrappers and never
         // reaches this classifier.
@@ -348,9 +349,10 @@ mod tests {
 
     #[test]
     fn should_map_client_error_codes_to_4xx() {
-        // 蓝图映射: InvalidArgument/NotFound/OutOfRange/Unauthenticated/
-        // PermissionDenied/ResourceExhausted → "4xx"（ResourceExhausted
-        // 专给限流，§4.0.9）。Cancelled 是客户端主动断开，同类。
+        // Mapping: InvalidArgument/NotFound/OutOfRange/Unauthenticated/
+        // PermissionDenied/ResourceExhausted → "4xx" (ResourceExhausted is
+        // reserved for rate limiting). Cancelled is a client-initiated
+        // disconnect, same class.
         for code in [
             tonic::Code::InvalidArgument,
             tonic::Code::NotFound,
@@ -366,8 +368,9 @@ mod tests {
 
     #[test]
     fn should_map_server_fault_codes_to_5xx() {
-        // 蓝图映射: Internal/Unavailable/DeadlineExceeded → "5xx"；
-        // queue-full/过载返 Unavailable 天然落此族（§4.0.9）。
+        // Mapping: Internal/Unavailable/DeadlineExceeded → "5xx";
+        // queue-full/overload returning Unavailable naturally lands in this
+        // family.
         for code in [
             tonic::Code::Internal,
             tonic::Code::Unavailable,
@@ -386,7 +389,7 @@ mod tests {
         assert_eq!(http_status_to_grpc_code(401), tonic::Code::Unauthenticated);
         assert_eq!(http_status_to_grpc_code(403), tonic::Code::PermissionDenied);
         assert_eq!(http_status_to_grpc_code(404), tonic::Code::NotFound);
-        // F-30: 405 Method Not Allowed is a client-class "this RPC shape is
+        // 405 Method Not Allowed is a client-class "this RPC shape is
         // not supported" signal, not an internal server fault — gRPC has no
         // 405 analogue; Unimplemented is the conventional mapping.
         assert_eq!(http_status_to_grpc_code(405), tonic::Code::Unimplemented);
@@ -433,7 +436,7 @@ mod tests {
             error_type_to_grpc_code("model_error"),
             tonic::Code::InvalidArgument
         );
-        // P9-1: decoupled stream on a model without predict_decoupled.
+        // Decoupled stream on a model without predict_decoupled.
         assert_eq!(
             error_type_to_grpc_code("not_implemented"),
             tonic::Code::FailedPrecondition
@@ -570,13 +573,15 @@ mod tests {
 
 #[cfg(test)]
 mod audit_tests {
-    //! /audit 举证(P-ENSEMBLE-GRPC 面,蓝图 §4.0.9 + §4.1):ensemble 子步骤
-    //! queue-full 的错误映射缺口。子模型队列满 → execute_step 产
-    //! `AppError::QueueFull` → rpc/infer.rs:124 经 `app_error_to_grpc_status`
-    //! 映射。§4.0.9 收口:queue-full/过载 → Unavailable(落 5xx)**+ retry-after**
-    //! (对齐 HTTP `Retry-After`,error.rs HTTP 侧 QueueFull 恒挂 Retry-After: 1;
-    //! gRPC 直连路径 rpc/infer.rs queue-full 也经 `with_retry_after` 兑现)。
-    //! 但此集中映射不挂 retry-after → gRPC ensemble 客户端拿不到退避信号。
+    //! Evidence (ensemble face): the error-mapping gap for a queue-full in an
+    //! ensemble sub-step. A full sub-model queue → execute_step produces
+    //! `AppError::QueueFull` → rpc/infer.rs:124 maps it via
+    //! `app_error_to_grpc_status`. The contract is queue-full/overload →
+    //! Unavailable (5xx) **+ retry-after** (matching HTTP `Retry-After`; the
+    //! HTTP side always attaches Retry-After: 1 for QueueFull, and the direct
+    //! gRPC path rpc/infer.rs also honors it via `with_retry_after`). This
+    //! centralized mapping previously omitted retry-after, so a gRPC ensemble
+    //! client got no backoff signal.
     use super::app_error_to_grpc_status;
     use crate::error::AppError;
 
@@ -596,14 +601,17 @@ mod audit_tests {
         );
     }
 
-    /// /audit 举证(流式面,数据假设维度):worker 在 `meta.deadline_unix_ns`
-    /// 到期时协作式截断流,发 `StreamError{error_type: "deadline_exceeded"}`
-    /// (python/lite_server/worker/streaming.py `_consume_stream` 的
-    /// deadline_cut 分支)。同一事件由 gateway 侧 recv_chunk 触发时产
-    /// `Status::deadline_exceeded` + `StreamCloseReason::Deadline`;由 worker
-    /// 侧触发时也必须同类——客户端按 code 做重试决策,指标 family 也由
-    /// `grpc_code_to_status_family(grpc_err.code())` 派生。当前映射表无此
-    /// 臂,落 `_ => Internal`:截断被误报为服务器故障(reason=worker_error)。
+    /// Evidence (streaming face, data-assumption dimension): when
+    /// `meta.deadline_unix_ns` expires, the worker cooperatively cuts the stream
+    /// and sends `StreamError{error_type: "deadline_exceeded"}` (the deadline_cut
+    /// branch of `_consume_stream` in python/lite_server/worker/streaming.py).
+    /// The same event, when triggered by the gateway's recv_chunk, yields
+    /// `Status::deadline_exceeded` + `StreamCloseReason::Deadline`; when
+    /// triggered by the worker it must classify the same way — clients decide
+    /// retries by code, and the metric family also derives from
+    /// `grpc_code_to_status_family(grpc_err.code())`. The mapping table
+    /// previously lacked this arm, falling to `_ => Internal`: the cut was
+    /// misreported as a server fault (reason=worker_error).
     #[test]
     fn test_audit_data_worker_deadline_cut_must_map_to_deadline_exceeded() {
         assert_eq!(
@@ -614,8 +622,8 @@ mod audit_tests {
         );
     }
 
-    /// B2 (cluster A): a recycle eviction frame is a retryable transient —
-    /// Unavailable (Q3 parity), never an internal server fault.
+    /// A recycle eviction frame is a retryable transient —
+    /// Unavailable (parity), never an internal server fault.
     #[test]
     fn test_audit_data_worker_recycling_maps_to_unavailable() {
         assert_eq!(

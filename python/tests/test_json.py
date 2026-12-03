@@ -1,5 +1,5 @@
 """Contract tests for lite_server._json and the unified request-JSON parser
-(P1: orjson migration)."""
+."""
 
 import json
 
@@ -42,7 +42,7 @@ def test_parse_request_json_contract():
 
 
 def test_worker_parse_is_pipeline_parse():
-    # P1 merge: the worker-side duplicate (_parse_json_payload) must be the
+    # Merge: the worker-side duplicate (_parse_json_payload) must be the
     # pipeline's single implementation, re-exported under its old name.
     from lite_server.pipeline import _parse_request_json
     from lite_server.worker.common import _parse_json_payload

@@ -17,7 +17,7 @@
                 .unwrap(),
             BIDI_CONTENT_TYPE
         );
-        drop(body_tx); // body EOF → D4 Close
+        drop(body_tx); // body EOF → Close
 
         let body_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
@@ -36,11 +36,11 @@
             matches!(frames[1].payload, Some(pb::bidi_chunk::Payload::Close(_))),
             "terminal downstream frame must be Close"
         );
-        // §6.5: server-generated stream_id echoed on every frame.
+        // Server-generated stream_id echoed on every frame.
         assert!(frames[0].stream_id.starts_with("http-bidi-"));
         assert_eq!(frames[0].stream_id, frames[1].stream_id);
 
-        // Worker saw Open; the D4 half-close delivered Close (the EOF-Close
+        // Worker saw Open; the half-close delivered Close (the EOF-Close
         // may race the worker's own Done, so don't assert full ordering).
         let mut seen = Vec::new();
         while let Ok(a) = actions.recv_timeout(std::time::Duration::from_secs(3)) {
@@ -58,7 +58,7 @@
 
     /// PAIR worker: Open → `chunks` data frames, then a Done. Used to overflow
     /// the 64-slot outgoing channel so a stalled (not-reading) client wedges the
-    /// forwarder's bare `tx.send` (H2B-1).
+    /// forwarder's bare `tx.send`.
     fn spawn_flood_worker(
         endpoint: String,
         chunks: usize,

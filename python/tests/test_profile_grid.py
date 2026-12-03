@@ -1,5 +1,5 @@
 """GridSpec: nested-grid enumeration, declaration-state constraints, and the
-cross-product cap (plan §2.3/§2.4)."""
+cross-product cap."""
 
 import pytest
 
@@ -75,7 +75,7 @@ class TestDeclarationRules:
             GridSpec(batching_declared=True, knobs={"max_batch_size": []})
 
     def test_concurrency_zero_or_negative_rejected(self):
-        # AUDIT B6 (data assumption): knob values are validated >= 1 but the
+        # Knob values are validated >= 1 but the
         # concurrency ladder is not. `--concurrency 0` builds zero benchmark
         # workers (range(0) → no requests → an empty trial with throughput 0),
         # silently burning a reload cycle on fake data instead of failing fast.

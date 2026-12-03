@@ -71,10 +71,11 @@ def _chunk_id(request_id: str | None, model: str) -> str:
 
 
 def parse_chat_request(request: dict) -> dict:
-    """解析 `/v1/chat/completions` 请求体 → 规范化 dict。
+    """Parse a `/v1/chat/completions` request body into a normalized dict.
 
-    返回 `{model, messages, stream, temperature?, max_tokens?, ...}`(原样
-    透传其他字段,模型语义归模型)。缺 `messages` 或非列表 → 400。
+    Returns `{model, messages, stream, temperature?, max_tokens?, ...}` (other
+    fields are passed through as-is; model semantics stay with the model).
+    Missing `messages` or a non-list value -> 400.
     """
     if not isinstance(request, dict):
         raise HTTPException(
@@ -100,7 +101,7 @@ def build_chat_response(
     request_id: str | None = None,
     finish_reason: str = "stop",
 ) -> dict:
-    """unary chat 响应:`chat.completion` 形状。"""
+    """Unary chat response: `chat.completion` shape."""
     return {
         "id": _request_id(request_id),
         "object": "chat.completion",
@@ -121,8 +122,8 @@ def build_chat_chunk(
     request_id: str | None = None,
     finish_reason: str | None = None,
 ) -> dict:
-    """SSE chunk:`chat.completion.chunk` 形状(`data: {json}` 逐 chunk,
-    server 追加 `data: [DONE]`)。同一条流的每个 chunk 共享 `id`。"""
+    """SSE chunk: `chat.completion.chunk` shape (`data: {json}` per chunk,
+    the server appends `data: [DONE]`). Every chunk of a stream shares `id`."""
     return {
         "id": _chunk_id(request_id, model),
         "object": "chat.completion.chunk",
@@ -143,7 +144,7 @@ def build_completions_response(
     request_id: str | None = None,
     finish_reason: str = "stop",
 ) -> dict:
-    """`/v1/completions` unary 响应:`text_completion` 形状。"""
+    """`/v1/completions` unary response: `text_completion` shape."""
     return {
         "id": _request_id(request_id),
         "object": "text_completion",
@@ -163,8 +164,8 @@ def build_embeddings_response(
     model: str,
     request_id: str | None = None,
 ) -> dict:
-    """`/v1/embeddings` 响应:`{object: list, data: [{object: embedding, ...}],
-    model}` 形状。`embedding` 接受 list 或 numpy 数组。"""
+    """`/v1/embeddings` response: `{object: list, data: [{object: embedding,
+    ...}], model}` shape. `embedding` accepts a list or a numpy array."""
     if hasattr(embedding, "tolist"):
         embedding = embedding.tolist()
     return {

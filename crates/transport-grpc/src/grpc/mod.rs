@@ -1,7 +1,9 @@
-// tonic 边界一律以 `Status` 为错误类型(service trait 与 interceptor 签名
-// 由 tonic 固定,不可 Box),`Result<_, Status>` 自带 ~180B 栈帧;这是 RPC
-// 边界而非热路径,模块级放行 result_large_err(对齐 tonic 生态惯例;与
-// AppError 侧 adf47bb Box 化根治的决定不冲突——那里的 Err 是自控类型)。
+// The tonic boundary always uses `Status` as its error type (the service trait
+// and interceptor signatures are fixed by tonic and cannot be boxed), and
+// `Result<_, Status>` carries a ~180B stack frame. This is an RPC boundary,
+// not a hot path, so allow result_large_err at module level (matching the tonic
+// ecosystem convention; it does not conflict with the decision to fix the
+// AppError side by boxing — there the Err is a type we control).
 #![allow(clippy::result_large_err)]
 use crate::{access_control::EndpointClass, callback::CallbackRunner, error::AppError};
 use crate::{app::state::AppState, proto::liteserver as pb};
@@ -34,7 +36,7 @@ pub use pb::lite_server_server::{LiteServer, LiteServerServer};
 
 /// Shared state for the gRPC service.
 #[derive(Clone)]
-/// RAII in-flight guard (P4-2): inc on creation, dec on drop. Mirrors the HTTP
+/// RAII in-flight guard: inc on creation, dec on drop. Mirrors the HTTP
 /// middleware so gRPC inference counts toward the graceful-shutdown `pending`
 /// tally. For unary RPCs the guard spans the whole handler; for streaming RPCs
 /// it is dropped when the handler returns the stream (the open phase) — the
@@ -57,38 +59,41 @@ pub struct GrpcService {
     registry: Arc<ModelRegistry>,
     worker_manager: Arc<WorkerManager>,
     streaming_metrics: bool,
-    /// P5-2 (蓝图 §4.4, D16): features.canary_override——false（默认）时
-    /// `x-lite-version` pin 被忽略（debug 日志），true 时参与版本解析
-    /// （优先级：显式 version > pin > routing_pick > active，与 HTTP 一致）。
+    /// `features.canary_override`: when false (the default) the
+    /// `x-lite-version` pin is ignored (debug log only); when true it
+    /// participates in version resolution (precedence: explicit version >
+    /// pin > routing_pick > active, matching HTTP).
     canary_override: bool,
-    /// features.grpc_streaming——false 时三个流式 RPC（stream_infer /
-    /// decoupled_infer / bidi_stream）入口直接返回 Unimplemented（在
-    /// InflightGuard/admission 之前），batch_infer（unary）不受影响。
+    /// `features.grpc_streaming`: when false, the three streaming RPCs
+    /// (stream_infer / decoupled_infer / bidi_stream) return Unimplemented
+    /// directly at entry (before InflightGuard/admission); batch_infer (unary)
+    /// is unaffected.
     grpc_streaming: bool,
     callback_runner: Arc<CallbackRunner>,
-    /// Graceful-shutdown in-flight tracker (P4-2). Held by the service so every
+    /// Graceful-shutdown in-flight tracker. Held by the service so every
     /// inference handler can inc on entry / dec on exit — mirrors the HTTP
     /// middleware; together they make the drain-time `pending` count accurate.
     shutdown_state: Arc<crate::server::ShutdownState>,
     /// Per-request inference deadline. Mirrors the REST path's
     /// `config.server.timeout` so gRPC and HTTP share one request budget.
     server_timeout: Duration,
-    /// P9-1 DecoupledInfer: server-side idle timeout for a decoupled stream.
+    /// DecoupledInfer: server-side idle timeout for a decoupled stream.
     /// None = disabled (stream lives until model close / client cancel).
     /// Derived from `config.server.decoupled_idle_timeout_secs` (0 → None).
     decoupled_idle_timeout: Option<Duration>,
-    /// Shared per-instance rate limiter（P3-1：构造上移 server/mod.rs，HTTP/gRPC
-    /// 共用同一实例 + 60s cleanup task）。进程内 DashMap → per-instance（多副本
-    /// 实际限额 = N×配置值；全局限流属上游网关职责，§4.1 P3-1 评审 2.2）。
+    /// Shared per-instance rate limiter (constructed in server/mod.rs and shared
+    /// by HTTP/gRPC along with the 60s cleanup task). The in-process DashMap
+    /// makes it per-instance (with N replicas the effective limit is N× the
+    /// configured value; global rate limiting is the upstream gateway's job).
     rate_limiter: Arc<crate::rate_limit::RateLimiter>,
-    /// P-ENSEMBLE-GRPC (蓝图 §4.1, D23): full AppState to dispatch ensemble
-    /// models through `execute_ensemble`. Ensemble models have no workers, so
-    /// unary infer must route to the DAG executor instead of the worker queue
-    /// — mirroring HTTP `do_infer`. Built once in `start_grpc_server` from the
-    /// same shared pieces (registry/worker_manager/queue/config/repo_path/…),
-    /// overriding `shutdown_state` to the real in-flight tracker.
+    /// Full AppState to dispatch ensemble models through `execute_ensemble`.
+    /// Ensemble models have no workers, so unary infer must route to the DAG
+    /// executor instead of the worker queue — mirroring HTTP `do_infer`. Built
+    /// once in `start_grpc_server` from the same shared pieces
+    /// (registry/worker_manager/queue/config/repo_path/…), overriding
+    /// `shutdown_state` to the real in-flight tracker.
     app_state: Arc<AppState>,
-    /// P-XFF: trusted-proxy CIDRs for client-IP cleansing (parsed once at
+    /// Trusted-proxy CIDRs for client-IP cleansing (parsed once at
     /// startup from `server.trusted_proxies`). Empty → fail-safe (gRPC TCP
     /// peer used, client XFF/X-Real-IP ignored — prevents forged-IP
     /// rate-limit bypass). Consumed by `finalize_context` in every handler.
@@ -147,10 +152,10 @@ impl GrpcService {
         }
     }
 
-    /// P-FLOW (§4.0.9): admit one inference request against the global cap.
+    /// Admit one inference request against the global cap.
     /// Returns an RAII guard — unary handlers hold it for the handler scope;
     /// streaming handlers pass it into their forward task so the slot is held
-    /// for the STREAM's lifetime (RN-13 O2, HTTP SSE/WS parity). Rejects with
+    /// for the STREAM's lifetime (HTTP SSE/WS parity). Rejects with
     /// Unavailable + retry-after at cap; no-op when `max_inflight` is 0
     /// (unlimited).
     ///
@@ -184,17 +189,19 @@ impl LiteServer for GrpcService {
         request: Request<pb::InferRequest>,
     ) -> Result<Response<pb::InferResponse>, Status> {
         let _guard = InflightGuard::new(self.shutdown_state.clone());
-        // P-FLOW (§4.0.9): global in-flight admission cap (health/admin RPCs
+        // Global in-flight admission cap (health/admin RPCs
         // are separate services and never reach here). Held for the handler
         // scope (unary spans the full call).
         let _admission = self
             .acquire_admission()
             .map_err(|s| metadata::echo_early_rejection(s, &request))?;
-        // P2-1 请求指标：成功/失败统一在此记一次（version label 取解析后版本，
-        // 解析失败保持请求原值；D5 无 protocol label，与 HTTP 共享计数）。
-        // P2-2 回显：request_id/processing-time 注入响应或错误 metadata（对齐
-        // HTTP observability_middleware 错误路径回显）。
-        // P2-3 span：覆盖 handler 全程（字段与 HTTP info_span! 一致）。
+        // Request metrics: recorded once here for success and failure alike
+        // (the version label uses the resolved version, falling back to the
+        // requested value when resolution fails; there is no protocol label, so
+        // the count is shared with HTTP). Echo: request_id/processing-time are
+        // injected into the response or error metadata (matching HTTP
+        // observability_middleware on the error path). span: covers the whole
+        // handler (fields match the HTTP info_span!).
         let start = Instant::now();
         let model_label = request.get_ref().model_name.clone();
         let span_version = if request.get_ref().version.is_empty() {
@@ -202,17 +209,18 @@ impl LiteServer for GrpcService {
         } else {
             request.get_ref().version.clone()
         };
-        // P-MW 审计修复：span 的 request_id 与 interceptor 校验后的
-        // RequestContext 同源——直接重提取会绕过 is_valid_request_id（非法值
-        // 上 span，与回显/RequestMeta 的 UUID 分叉）。无 context（直调单测）
-        // 才回退重提取。
+        // The span's request_id shares its source with the interceptor-validated
+        // RequestContext — re-extracting it directly would bypass
+        // is_valid_request_id (an invalid value would reach the span and diverge
+        // from the UUID used for echo/RequestMeta). Only when there is no
+        // context (direct-call unit tests) do we fall back to re-extraction.
         let span_rid = request
             .extensions()
             .get::<crate::request_context::RequestContext>()
             .map(|rc| rc.request_id.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| metadata_request_id(request.metadata()));
-        // FD-2: D11 body fields on the inference span (HTTP handler parity).
+        // Body fields on the inference span (HTTP handler parity).
         let body_bytes = request.get_ref().data.len() as i64;
         let body_kind = crate::grpc::payload::body_kind_label(&request.get_ref().headers);
         let span = tracing::info_span!(
@@ -224,14 +232,14 @@ impl LiteServer for GrpcService {
             request_id = %span_rid,
             worker_id = tracing::field::Empty,
             attempt = tracing::field::Empty,
-            // P5-2: canary pin 命中时由 canary_pin record（蓝图 §4.4）。
+            // Recorded by canary_pin when a canary pin hits.
             pinned_version = tracing::field::Empty,
             trace_id = tracing::field::Empty,
             span_id = tracing::field::Empty,
             body_bytes,
             body_kind,
         );
-        // P-TRACE: link the inference span to the inbound trace (D21 — read the
+        // Link the inference span to the inbound trace (read the
         // interceptor-stashed RequestContext; no second propagator extract).
         if let Some(rc) = request
             .extensions()
@@ -251,7 +259,7 @@ impl LiteServer for GrpcService {
                     .registry
                     .get(&model_label, Some(&version_label))
                     .is_some();
-            // D44/D46: the worker's status_code rides the response — a
+            // The worker's status_code rides the response — a
             // sub-model / output-step override must land in its own family,
             // not "2xx" (HTTP parity: status_family(single.status_code)).
             let worker_status_code = result
@@ -275,13 +283,13 @@ impl LiteServer for GrpcService {
         request: Request<pb::BatchInferRequest>,
     ) -> Result<Response<pb::BatchInferResponse>, Status> {
         let _guard = InflightGuard::new(self.shutdown_state.clone());
-        // P-FLOW (§4.0.9): global in-flight admission cap (health/admin RPCs
+        // Global in-flight admission cap (health/admin RPCs
         // are separate services and never reach here). Held for the handler
         // scope (unary spans the full call).
         let _admission = self
             .acquire_admission()
             .map_err(|s| metadata::echo_early_rejection(s, &request))?;
-        // P2-1 请求指标 + P2-2 回显 + P2-3 span（同 infer 包装）。
+        // Request metrics + echo + span, same wrapper as infer.
         let start = Instant::now();
         let model_label = request.get_ref().model_name.clone();
         let span_version = if request.get_ref().version.is_empty() {
@@ -289,17 +297,18 @@ impl LiteServer for GrpcService {
         } else {
             request.get_ref().version.clone()
         };
-        // P-MW 审计修复：span 的 request_id 与 interceptor 校验后的
-        // RequestContext 同源——直接重提取会绕过 is_valid_request_id（非法值
-        // 上 span，与回显/RequestMeta 的 UUID 分叉）。无 context（直调单测）
-        // 才回退重提取。
+        // The span's request_id shares its source with the interceptor-validated
+        // RequestContext — re-extracting it directly would bypass
+        // is_valid_request_id (an invalid value would reach the span and diverge
+        // from the UUID used for echo/RequestMeta). Only when there is no
+        // context (direct-call unit tests) do we fall back to re-extraction.
         let span_rid = request
             .extensions()
             .get::<crate::request_context::RequestContext>()
             .map(|rc| rc.request_id.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| metadata_request_id(request.metadata()));
-        // FD-2: D11 body fields (batch body size = Σ items).
+        // Body fields (batch body size = Σ items).
         let body_bytes = request
             .get_ref()
             .items
@@ -316,14 +325,14 @@ impl LiteServer for GrpcService {
             request_id = %span_rid,
             worker_id = tracing::field::Empty,
             attempt = tracing::field::Empty,
-            // P5-2: canary pin 命中时由 canary_pin record（蓝图 §4.4）。
+            // Recorded by canary_pin when a canary pin hits.
             pinned_version = tracing::field::Empty,
             trace_id = tracing::field::Empty,
             span_id = tracing::field::Empty,
             body_bytes,
             body_kind,
         );
-        // P-TRACE: link the inference span to the inbound trace (D21 — read the
+        // Link the inference span to the inbound trace (read the
         // interceptor-stashed RequestContext; no second propagator extract).
         if let Some(rc) = request
             .extensions()
@@ -343,7 +352,7 @@ impl LiteServer for GrpcService {
                     .registry
                     .get(&model_label, Some(&version_label))
                     .is_some();
-            // D44/D46: a batch is ONE request whose per-element worker
+            // A batch is ONE request whose per-element worker
             // `status_code`s are client-visible — record under the worst
             // element's family so a batch of failed elements is not counted
             // 2xx (no HTTP batch analogue; a per-element counter does not
@@ -383,16 +392,17 @@ impl LiteServer for GrpcService {
             ));
         }
         let _guard = InflightGuard::new(self.shutdown_state.clone());
-        // P-FLOW (§4.0.9): global in-flight admission cap (health/admin RPCs
-        // are separate services and never reach here). RN-13 (O2): the guard
+        // Global in-flight admission cap (health/admin RPCs
+        // are separate services and never reach here). The guard
         // rides into the forward task — held for the stream's lifetime.
         let admission = self
             .acquire_admission()
             .map_err(|s| metadata::echo_early_rejection(s, &request))?;
-        // P2-1 请求指标：open 失败在此记一次；open 成功后由转发 task 在流
-        // 关闭处记一次整体 duration（蓝图 §4.3 P2-1 stream/bidi 语义）。
-        // P2-2 回显：注入 stream open 的 initial metadata（processing-time 为
-        // 开流耗时，蓝图 §4.0.4）。P2-3 span 同 infer。
+        // Request metrics: an open failure is recorded here; after a successful
+        // open the forward task records the overall duration once when the
+        // stream closes (stream/bidi semantics). Echo: injected into the stream
+        // open's initial metadata (processing-time is the stream-open latency).
+        // span is the same as infer.
         let start = Instant::now();
         let model_label = request.get_ref().model_name.clone();
         let span_version = if request.get_ref().version.is_empty() {
@@ -400,17 +410,18 @@ impl LiteServer for GrpcService {
         } else {
             request.get_ref().version.clone()
         };
-        // P-MW 审计修复：span 的 request_id 与 interceptor 校验后的
-        // RequestContext 同源——直接重提取会绕过 is_valid_request_id（非法值
-        // 上 span，与回显/RequestMeta 的 UUID 分叉）。无 context（直调单测）
-        // 才回退重提取。
+        // The span's request_id shares its source with the interceptor-validated
+        // RequestContext — re-extracting it directly would bypass
+        // is_valid_request_id (an invalid value would reach the span and diverge
+        // from the UUID used for echo/RequestMeta). Only when there is no
+        // context (direct-call unit tests) do we fall back to re-extraction.
         let span_rid = request
             .extensions()
             .get::<crate::request_context::RequestContext>()
             .map(|rc| rc.request_id.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| metadata_request_id(request.metadata()));
-        // FD-2: D11 body fields on the inference span (HTTP handler parity).
+        // Body fields on the inference span (HTTP handler parity).
         let body_bytes = request.get_ref().data.len() as i64;
         let body_kind = crate::grpc::payload::body_kind_label(&request.get_ref().headers);
         let span = tracing::info_span!(
@@ -422,16 +433,16 @@ impl LiteServer for GrpcService {
             request_id = %span_rid,
             worker_id = tracing::field::Empty,
             attempt = tracing::field::Empty,
-            // P5-2: canary pin 命中时由 canary_pin record（蓝图 §4.4）。
+            // Recorded by canary_pin when a canary pin hits.
             pinned_version = tracing::field::Empty,
             trace_id = tracing::field::Empty,
             span_id = tracing::field::Empty,
             body_bytes,
             body_kind,
-            // G3:转发 task 内补记(单 span 覆盖 open→全流→close)。
+            // Recorded inside the forward task (one span covers open→stream→close).
             stream_id = tracing::field::Empty,
         );
-        // P-TRACE: link the inference span to the inbound trace (D21 — read the
+        // Link the inference span to the inbound trace (read the
         // interceptor-stashed RequestContext; no second propagator extract).
         if let Some(rc) = request
             .extensions()
@@ -453,7 +464,7 @@ impl LiteServer for GrpcService {
             .instrument(span)
             .await;
         if let Err(s) = &result {
-            // A2 (leak-gap-audit-0821): raw labels only for a (model, version)
+            // Raw labels only for a (model, version)
             // that resolved to a registry entry — never-registered pairs
             // record under the constant label (permanent series otherwise).
             let registered = self
@@ -462,12 +473,12 @@ impl LiteServer for GrpcService {
                 .is_some();
             let (m, v) =
                 crate::metrics::prometheus::reject_labels(registered, &model_label, &version_label);
-            // §6.3.3: the adapter wrapper owns the request-level outcome and
+            // The adapter wrapper owns the request-level outcome and
             // counts the rejection once — `record_stream_rejected` records
             // requests_total internally. `reason` classifies capacity
-            // rejections (P10 / G4, both ResourceExhausted) so the gRPC
+            // rejections (both ResourceExhausted) so the gRPC
             // surface feeds `liteserver_stream_rejected_total` too, not only
-            // the generic requests_total (observability-gap audit 2026-10-16).
+            // the generic requests_total.
             crate::metrics::prometheus::record_stream_rejected(
                 m,
                 v,
@@ -490,12 +501,12 @@ impl LiteServer for GrpcService {
                 "gRPC streaming is disabled (features.grpc_streaming = false)",
             ));
         }
-        // P9-1 DecoupledInfer (蓝图 §4.4): same InflightGuard / span / metric /
-        // header-echo wrapper as stream_infer; the lifetime difference (model
-        // holds the channel open past predict_decoupled) is in _impl.
+        // DecoupledInfer: same InflightGuard / span / metric / header-echo
+        // wrapper as stream_infer; the lifetime difference (model holds the
+        // channel open past predict_decoupled) is in _impl.
         let _guard = InflightGuard::new(self.shutdown_state.clone());
-        // P-FLOW (§4.0.9): global in-flight admission cap (health/admin RPCs
-        // are separate services and never reach here). RN-13 (O2): the guard
+        // Global in-flight admission cap (health/admin RPCs
+        // are separate services and never reach here). The guard
         // rides into the forward task — held for the stream's lifetime.
         let admission = self
             .acquire_admission()
@@ -507,17 +518,18 @@ impl LiteServer for GrpcService {
         } else {
             request.get_ref().version.clone()
         };
-        // P-MW 审计修复：span 的 request_id 与 interceptor 校验后的
-        // RequestContext 同源——直接重提取会绕过 is_valid_request_id（非法值
-        // 上 span，与回显/RequestMeta 的 UUID 分叉）。无 context（直调单测）
-        // 才回退重提取。
+        // The span's request_id shares its source with the interceptor-validated
+        // RequestContext — re-extracting it directly would bypass
+        // is_valid_request_id (an invalid value would reach the span and diverge
+        // from the UUID used for echo/RequestMeta). Only when there is no
+        // context (direct-call unit tests) do we fall back to re-extraction.
         let span_rid = request
             .extensions()
             .get::<crate::request_context::RequestContext>()
             .map(|rc| rc.request_id.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| metadata_request_id(request.metadata()));
-        // FD-2: D11 body fields on the inference span (HTTP handler parity).
+        // Body fields on the inference span (HTTP handler parity).
         let body_bytes = request.get_ref().data.len() as i64;
         let body_kind = crate::grpc::payload::body_kind_label(&request.get_ref().headers);
         let span = tracing::info_span!(
@@ -535,10 +547,10 @@ impl LiteServer for GrpcService {
             span_id = tracing::field::Empty,
             body_bytes,
             body_kind,
-            // G3:转发 task 内补记(单 span 覆盖 open→全流→close)。
+            // Recorded inside the forward task (one span covers open→stream→close).
             stream_id = tracing::field::Empty,
         );
-        // P-TRACE: link the inference span to the inbound trace (D21 — read the
+        // Link the inference span to the inbound trace (read the
         // interceptor-stashed RequestContext; no second propagator extract).
         if let Some(rc) = request
             .extensions()
@@ -560,7 +572,7 @@ impl LiteServer for GrpcService {
             .instrument(span)
             .await;
         if let Err(s) = &result {
-            // A2 (leak-gap-audit-0821): raw labels only for a (model, version)
+            // Raw labels only for a (model, version)
             // that resolved to a registry entry — never-registered pairs
             // record under the constant label (permanent series otherwise).
             let registered = self
@@ -569,12 +581,12 @@ impl LiteServer for GrpcService {
                 .is_some();
             let (m, v) =
                 crate::metrics::prometheus::reject_labels(registered, &model_label, &version_label);
-            // §6.3.3: the adapter wrapper owns the request-level outcome and
+            // The adapter wrapper owns the request-level outcome and
             // counts the rejection once — `record_stream_rejected` records
             // requests_total internally. `reason` classifies capacity
-            // rejections (P10 / G4, both ResourceExhausted) so the gRPC
+            // rejections (both ResourceExhausted) so the gRPC
             // surface feeds `liteserver_stream_rejected_total` too, not only
-            // the generic requests_total (observability-gap audit 2026-10-16).
+            // the generic requests_total.
             crate::metrics::prometheus::record_stream_rejected(
                 m,
                 v,
@@ -598,14 +610,15 @@ impl LiteServer for GrpcService {
             ));
         }
         let _guard = InflightGuard::new(self.shutdown_state.clone());
-        // P-FLOW (§4.0.9): global in-flight admission cap (health/admin RPCs
-        // are separate services and never reach here). RN-13 (O2): the guard
+        // Global in-flight admission cap (health/admin RPCs
+        // are separate services and never reach here). The guard
         // rides into the session task — held for the session's lifetime.
         let admission = self
             .acquire_admission()
             .map_err(|s| metadata::echo_early_rejection(s, &request))?;
-        // P2-1 请求指标 + P2-2 回显（同 stream_infer；model 在 BidiOpen 前未知，
-        // 早期失败以空 label 记录；request_id 来自 transport metadata）。
+        // Request metrics + echo (same as stream_infer; the model is unknown
+        // before BidiOpen, so early failures are recorded under empty labels;
+        // request_id comes from transport metadata).
         let start = Instant::now();
         let mut model_label = String::new();
         let mut version_label = String::new();
@@ -621,7 +634,7 @@ impl LiteServer for GrpcService {
             )
             .await;
         if let Err(s) = &result {
-            // A2 (leak-gap-audit-0821): raw labels only for a (model, version)
+            // Raw labels only for a (model, version)
             // that resolved to a registry entry — never-registered pairs
             // record under the constant label (permanent series otherwise).
             let registered = self
@@ -630,12 +643,12 @@ impl LiteServer for GrpcService {
                 .is_some();
             let (m, v) =
                 crate::metrics::prometheus::reject_labels(registered, &model_label, &version_label);
-            // §6.3.3: the adapter wrapper owns the request-level outcome and
+            // The adapter wrapper owns the request-level outcome and
             // counts the rejection once — `record_stream_rejected` records
             // requests_total internally. `reason` classifies capacity
-            // rejections (P10 / G4, both ResourceExhausted) so the gRPC
+            // rejections (both ResourceExhausted) so the gRPC
             // surface feeds `liteserver_stream_rejected_total` too, not only
-            // the generic requests_total (observability-gap audit 2026-10-16).
+            // the generic requests_total.
             crate::metrics::prometheus::record_stream_rejected(
                 m,
                 v,
@@ -650,7 +663,7 @@ impl LiteServer for GrpcService {
 
 /// Options for [`start_grpc_server`] — named fields instead of a
 /// 15-positional-arg list (1.96 too_many_arguments batch; aligns with the
-/// HTTP side's `ServerOptions` precedent, 85313c5).
+/// HTTP side's `ServerOptions` precedent).
 pub struct GrpcServerOptions {
     pub host: String,
     pub port: u16,
@@ -666,7 +679,7 @@ pub struct GrpcServerOptions {
     pub tls: Option<Arc<crate::tls::TlsConfigStore>>,
     pub config: crate::config::Config,
     pub has_hot_reload: Arc<std::sync::atomic::AtomicBool>,
-    /// M5: CLI overrides captured at startup (server config source labels).
+    /// CLI overrides captured at startup (server config source labels).
     pub cli_overrides: crate::config::CliOverrides,
 }
 
@@ -692,11 +705,11 @@ pub async fn start_grpc_server(
         has_hot_reload,
         cli_overrides,
     } = options;
-    // P-ENSEMBLE-GRPC (蓝图 §4.1): build an AppState so the unary infer handler
-    // can dispatch ensemble models through execute_ensemble (ensemble models have
-    // no workers). Built from the same shared pieces as HTTP's AppState; the
-    // shutdown_state is overridden to the real in-flight tracker so ensemble
-    // sub-step queue submits and the handler's InflightGuard share one tally.
+    // Build an AppState so the unary infer handler can dispatch ensemble models
+    // through execute_ensemble (ensemble models have no workers). Built from
+    // the same shared pieces as HTTP's AppState; the shutdown_state is
+    // overridden to the real in-flight tracker so ensemble sub-step queue
+    // submits and the handler's InflightGuard share one tally.
     let repo_path = PathBuf::from(&config.model_repository.path);
     let mut app_state = AppState::new(
         registry.clone(),
@@ -712,14 +725,14 @@ pub async fn start_grpc_server(
     app_state.cli_overrides = cli_overrides;
     let app_state = Arc::new(app_state);
 
-    // P7-1 (蓝图 §4.2): endpoint-class access control — value_env/value_file
-    // resolved here so a missing source fails fast at startup. Each service
-    // mounts the interceptor with its own class (挂载矩阵 §4.0.3).
+    // Endpoint-class access control — value_env/value_file resolved here so a
+    // missing source fails fast at startup. Each service mounts the interceptor
+    // with its own class (mount matrix).
     let access_control = Arc::new(crate::access_control::AccessControl::build(
         &config.access_control,
     )?);
 
-    // P-XFF: parse trusted-proxy CIDRs once (fail-fast on a bad entry). Shared
+    // Parse trusted-proxy CIDRs once (fail-fast on a bad entry). Shared
     // by the service interceptors and the handler-side `finalize_context`.
     let trusted = Arc::new(config.server.trusted_networks()?);
 
@@ -733,7 +746,7 @@ pub async fn start_grpc_server(
         shutdown_state,
         server_timeout,
         rate_limiter,
-        // P9-1: decoupled stream idle timeout (0 → disabled / None).
+        // Decoupled stream idle timeout (0 → disabled / None).
         decoupled_idle_timeout: if config.server.decoupled_idle_timeout_secs > 0.0 {
             Some(Duration::from_secs_f32(
                 config.server.decoupled_idle_timeout_secs,
@@ -746,7 +759,7 @@ pub async fn start_grpc_server(
     });
     let max_request_body_bytes = config.server.max_request_body_bytes;
     let server = LiteServerServer::new(service);
-    // P1-3: gzip response compression is opt-in and applies to the
+    // gzip response compression is opt-in and applies to the
     // LiteServer inference service only (Admin/health stay uncompressed).
     let server = if grpc_config.response_compression {
         server
@@ -755,7 +768,7 @@ pub async fn start_grpc_server(
     } else {
         server
     };
-    // P-FLOW (§4.0.9): per-request decode cap. Oversized messages decode-fail
+    // Per-request decode cap. Oversized messages decode-fail
     // with ResourceExhausted (tonic's fixed mapping). None = tonic default 4MB;
     // the config default is Some(64 MiB) since 0.8.3 (shared with the HTTP body cap).
     let server = if let Some(n) = max_request_body_bytes {
@@ -763,11 +776,11 @@ pub async fn start_grpc_server(
     } else {
         server
     };
-    // P-MW (蓝图 §4.0.3, D20) + P7-1: pre-decode interceptor fills RequestContext
-    // into request extensions AND enforces endpoint-class access control. The
-    // LiteServer inference service carries the Inference class. Pre-call semantics
-    // only: it cannot touch responses/Status, so echo (P2-2) and error logging
-    // (P1-1) stay in handlers. Transparent to unary/stream/bidi.
+    // Pre-decode interceptor fills RequestContext into request extensions AND
+    // enforces endpoint-class access control. The LiteServer inference service
+    // carries the Inference class. Pre-call semantics only: it cannot touch
+    // responses/Status, so echo and error logging stay in handlers. Transparent
+    // to unary/stream/bidi.
     // Panic containment (0.9.0 gate): a panic in a unary handler/codec/use
     // case maps to a generic INTERNAL status instead of killing the
     // connection task; streaming RPC paths pass through (their bodies own
@@ -785,7 +798,7 @@ pub async fn start_grpc_server(
 
     // Standard gRPC health checking (grpc.health.v1): the reporter lives in
     // the WorkerManager, which syncs "" and per-model services on every
-    // status transition and coordinator tick (phase 3).
+    // status transition and coordinator tick.
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
     let reporter = Arc::new(health_sink::TonicHealthReporter::new(health_reporter));
     worker_manager.set_grpc_health_reporter(reporter).await;
@@ -799,7 +812,7 @@ pub async fn start_grpc_server(
         ),
     );
 
-    // RN-2 (resource-leak-plan): gRPC concurrency bounds. tonic spawns a task
+    // gRPC concurrency bounds. tonic spawns a task
     // per request; streaming RPCs bypass the inference queue; admin upload/
     // download move large buffers — none of that had a transport-level cap.
     const GRPC_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 256;
@@ -809,11 +822,11 @@ pub async fn start_grpc_server(
     /// over the cap, RPCs queue on the semaphore instead of spawning work).
     const GRPC_GLOBAL_CONCURRENCY_LIMIT: usize = 4096;
 
-    // P1-2: HTTP/2 keepalive / window / frame tuning — applied to every tonic
-    // server below (main, and the admin server when grpc.admin_bind is set: P7-2).
+    // HTTP/2 keepalive / window / frame tuning — applied to every tonic
+    // server below (main, and the admin server when grpc.admin_bind is set:).
     let make_builder = || {
         let mut builder = tonic::transport::Server::builder();
-        // RN-2 (resource-leak-plan): bound RPC fan-out. tonic spawns a task
+        // Bound RPC fan-out. tonic spawns a task
         // per request and streaming RPCs bypass the queue, so without limits
         // a client can fan out unbounded concurrent work (each holding
         // payload + stream state). Per-connection caps stop single-conn
@@ -836,22 +849,22 @@ pub async fn start_grpc_server(
         builder
     };
 
-    // P6 Admin service (蓝图 §4.1): mirrors the HTTP admin REST handlers.
-    // Built from the same AppState as the inference service above — the
-    // repository RPCs (delete/drift/upload/download/list) reuse the HTTP
-    // handlers' shared cores through it.
+    // Admin service: mirrors the HTTP admin REST handlers. Built from the same
+    // AppState as the inference service above — the repository RPCs
+    // (delete/drift/upload/download/list) reuse the HTTP handlers' shared cores
+    // through it.
     let admin_service =
         crate::grpc::admin::GrpcAdminService::new(app_state.clone(), access_control.clone());
     let admin_server = crate::grpc::admin::AdminServer::new(admin_service);
-    // P-FLOW (§4.0.9): same per-request decode cap as inference.
+    // Same per-request decode cap as inference.
     let admin_server = if let Some(n) = max_request_body_bytes {
         admin_server.max_decoding_message_size(n)
     } else {
         admin_server
     };
-    // P-MW 挂载矩阵 (§4.0.3) + P7-1: Admin service 挂 service_interceptor——
-    // request_id / mTLS principal 供审计日志（D27），admin 类 access_control
-    // fail-closed（未配置仅 loopback；D14）。
+    // Mount matrix: the Admin service mounts service_interceptor — request_id
+    // mTLS principal feed the audit log, and the admin access_control class is
+    // fail-closed (loopback-only when unconfigured).
     // Panic containment (0.9.0 gate): same unary boundary as the inference
     // service above; the Admin stream carriers (Upload/DownloadModel) pass
     // through inside the guard.
@@ -865,11 +878,11 @@ pub async fn start_grpc_server(
         ),
     );
 
-    // P7-2 admin_bind (蓝图 §4.2): when unset, a single server serves all three
-    // services (unchanged behavior). When set, Admin splits onto a second server
+    // admin_bind: when unset, a single server serves all three services
+    // (unchanged behavior). When set, Admin splits onto a second server
     // (Admin + health) bound to admin_bind — the main port keeps LiteServer +
     // health, so Admin RPCs are reachable ONLY via admin_bind (transport
-    // isolation layered on P7-1's class isolation). Both servers share state and
+    // isolation layered on top of class isolation). Both servers share state and
     // observe the same shutdown signal. admin_server is conditionally consumed
     // (into main when no admin_bind, into the admin server otherwise), so it is
     // staged in an Option and taken.
@@ -912,7 +925,7 @@ pub async fn start_grpc_server(
         main_router
     };
 
-    // P4-2: one shutdown signal shared by every server (main + admin). Shared so
+    // One shutdown signal shared by every server (main + admin). Shared so
     // both observers fire on the single shutdown_rx; tls_incoming also takes a clone.
     let shutdown = futures::FutureExt::shared(async move {
         let _ = shutdown_rx.await;
@@ -976,9 +989,9 @@ pub async fn start_grpc_server(
     Ok(())
 }
 
-/// Resolve a `grpc.admin_bind` target into (host, port, socket_mode) (P7-2). A
+/// Resolve a `grpc.admin_bind` target into (host, port, socket_mode). A
 /// `unix:/path` target carries owner-only 0o600 — a world-writable admin socket
-/// would let any local user reach admin and bypass P7-1's fail-closed (评审 1.4).
+/// would let any local user reach admin and bypass fail-closed.
 /// A TCP `host:port` is split; socket_mode is unused on TCP (returned 0o600 for
 /// uniformity with the UDS branch).
 fn resolve_admin_bind(admin_bind: &str) -> Result<(String, u16, u32), AppError> {
@@ -1000,13 +1013,14 @@ fn resolve_admin_bind(admin_bind: &str) -> Result<(String, u16, u32), AppError> 
     Ok((host.to_string(), port, 0o600))
 }
 
-/// Serve a tonic router on a bind target (P7-2 factored out of the single-server
+/// Serve a tonic router on a bind target (factored out of the single-server
 /// path so the main and admin servers share it). `host` is `unix:/path` (port
 /// ignored) or a TCP host. `owner_only` (admin UDS) additionally requires the
 /// bound socket be owned by the current process with no group/other permission
 /// bits, so a misconfigured admin socket cannot weaken fail-closed.
-// allow: main/admin 两调用点的异构绑定参数(router/地址/TLS/权限/关停),收
-// struct 只是把列表搬家,无消歧收益。
+// allow: the main/admin call sites have heterogeneous binding parameters
+// (router/address/TLS/permissions/shutdown); collecting them into a struct
+// would just move the list around with no clarity benefit.
 #[allow(clippy::too_many_arguments)]
 async fn serve_grpc_router(
     router: tonic::transport::server::Router<
@@ -1057,7 +1071,7 @@ async fn serve_grpc_router(
             )));
         }
     } else if let Some(tls_store) = tls {
-        // P5-1: TLS/mTLS termination over TCP (main port only). Our own incoming
+        // TLS/mTLS termination over TCP (main port only). Our own incoming
         // (tls.rs) terminates TLS per connection from the rotating store, so the
         // cert reloader's swap applies to the NEXT handshake; tonic's blanket
         // `Connected for TlsStream<TcpStream>` keeps remote_addr() and peer certs.
@@ -1083,7 +1097,7 @@ async fn serve_grpc_router(
             .parse()
             .map_err(|e| AppError::Config(format!("invalid {} address: {}", label, e)))?;
         tracing::info!("Starting {} on {}", label, addr);
-        // P4-2: graceful shutdown — tonic stops accepting new connections (sends
+        // Graceful shutdown — tonic stops accepting new connections (sends
         // GOAWAY) and drains in-flight RPCs; bounded by the caller's
         // graceful_timeout + abort backstop.
         router
@@ -1142,7 +1156,7 @@ fn check_uds_owner(path: &str, label: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Admin UDS hardening (评审 1.4): after bind+chmod, the socket must be owned by
+/// Admin UDS hardening: after bind+chmod, the socket must be owned by
 /// the current process AND have NO group/other permission bits — otherwise any
 /// local user could connect and bypass admin fail-closed.
 #[cfg(unix)]
@@ -1181,9 +1195,9 @@ fn enforce_owner_only_uds(path: &str, label: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Effective HTTP/2 keepalive parameters (P1-2): `(interval, timeout)`.
+/// Effective HTTP/2 keepalive parameters: `(interval, timeout)`.
 /// `None` when keepalive is disabled (interval unset OR 0 — the project's
-/// 0=off convention; F-01: a zero interval would reach hyper as
+/// 0=off convention; a zero interval would reach hyper as
 /// `Duration::ZERO` and ping on every poll of an active connection).
 /// The timeout defaults to 20s when only the interval is configured; a
 /// configured 0 falls back to that default (a zero timeout would drop the
@@ -1221,8 +1235,9 @@ mod tests {
 
 #[cfg(test)]
 mod request_metrics_tests {
-    //! P2-1: gRPC 4 RPC 记请求指标（与 HTTP 共享 REQUESTS_TOTAL，无 protocol
-    //! label，D5）+ §4.0.9 收口（queue-full → Unavailable 落 5xx）。
+    //! The four gRPC RPCs record request metrics (sharing REQUESTS_TOTAL with
+    //! HTTP, no protocol label), and queue-full maps to Unavailable and thus
+    //! lands in the 5xx family.
     use super::*;
     use crate::callback::CallbackRunner;
     use crate::config::ModelConfig;
@@ -1236,7 +1251,7 @@ mod request_metrics_tests {
     use std::collections::HashMap;
     use tokio::sync::{mpsc, oneshot};
 
-    // --- handler 级指标记录 ---
+    // --- handler-level metric recording ---
 
     fn test_config(
         max_batch_size: usize,
@@ -1284,7 +1299,7 @@ mod request_metrics_tests {
             "error".to_string(),
             Arc::new(CallbackRunner::new()),
         ));
-        // P-ENSEMBLE-GRPC: GrpcService now carries an AppState for ensemble
+        // GrpcService now carries an AppState for ensemble
         // dispatch. These unit tests exercise LitAPI models, so the AppState is
         // never used for ensemble — a minimal one suffices. Admission stays
         // unlimited here so this helper does not constrain the tests.
@@ -1312,7 +1327,7 @@ mod request_metrics_tests {
             rate_limiter: Arc::new(crate::rate_limit::RateLimiter::default()),
             decoupled_idle_timeout,
             app_state,
-            trusted: Arc::new(Vec::new()), // P-XFF trusted — empty (fail-safe) in unit tests.
+            trusted: Arc::new(Vec::new()), // trusted — empty (fail-safe) in unit tests.
         })
     }
 
@@ -1341,8 +1356,8 @@ mod request_metrics_tests {
             None,
         );
         let service = build_service(registry, queue);
-        // stream/bidi 走 worker_manager.get_zmq_clients（不经 queue）——
-        // 测试不经 spawn_workers，用 test hook 直接填充。
+        // stream/bidi go through worker_manager.get_zmq_clients (not the
+        // queue) — tests bypass spawn_workers and fill them via a test hook.
         service
             .worker_manager
             .insert_zmq_clients_for_test(model, "1", vec![client])
@@ -1380,7 +1395,7 @@ mod request_metrics_tests {
         );
     }
 
-    /// D44/D46: a worker-reported non-2xx `status_code` must land in its own
+    /// A worker-reported non-2xx `status_code` must land in its own
     /// metric family even though `Status.code == "Ok"` — HTTP parity
     /// (`http/handlers/inference.rs` records `status_family(single.status_code)`).
     /// Before the fix `record_grpc_request_end` hardcoded "2xx" for every `Ok`.
@@ -1423,7 +1438,7 @@ mod request_metrics_tests {
             Arc::new(InferenceQueue::new()),
         );
 
-        // A2: model-not-found records under the constant ~unknown~ label
+        // Model-not-found records under the constant ~unknown~ label
         // (shared across tests → assert at-least-one); the requested name
         // must NOT get its own series.
         let counter = REQUESTS_TOTAL.with_label_values(&[
@@ -1451,7 +1466,7 @@ mod request_metrics_tests {
         );
     }
 
-    // --- P5-2: handler 级 canary pin（蓝图 §4.4：metadata 优先，fallback proto headers map）---
+    // --- handler-level canary pin (metadata first, falling back to the proto headers map) ---
 
     /// Two ready versions ("1","2") each backed by an ok-worker; v1 is active
     /// with weights 100/0, so a served "2" can only come from the canary pin.
@@ -1482,7 +1497,7 @@ mod request_metrics_tests {
                 None,
             );
         }
-        // activate = hard cutover（§4.3）：active=v1 且权重 100/0。
+        // activate = hard cutover: active=v1 with weights 100/0.
         registry.activate_version(model, "1").unwrap();
         build_service_with_canary(registry, queue, canary_override)
     }
@@ -1567,10 +1582,10 @@ mod request_metrics_tests {
         );
     }
 
-    // --- B1: readiness gate must check the RESOLVED version, not the raw
+    // --- readiness gate must check the RESOLVED version, not the raw
     //     request version (HTTP inference.rs:76 checks Some(&resolved)).
     //     On the broken code the gate inspects the active Ready v1 and the
-    //     request falls through to a dispatch error ("queue not available" /
+    // request falls through to a dispatch error ("queue not available"
     //     "no workers available") — Unavailable, but never the gate's
     //     "not ready" message, which is what these tests assert. ---
 
@@ -1740,7 +1755,7 @@ mod request_metrics_tests {
         );
     }
 
-    // --- F-03: streaming paths must match unary infer's auth-first ordering
+    // --- streaming paths must match unary infer's auth-first ordering
     //     and its unknown-model gate (no existence / readiness oracle). ---
 
     fn secured_policies() -> crate::config::ModelPolicies {
@@ -1760,7 +1775,7 @@ mod request_metrics_tests {
         }
     }
 
-    /// A registry with one secured+ready model (which arms the F-03 gate) and
+    /// A registry with one secured+ready model (which arms the gate) and
     /// one secured model that is registered but NOT serving.
     fn secured_registry() -> (Arc<ModelRegistry>, GrpcService) {
         use crate::registry::types::VersionStatus;
@@ -1794,7 +1809,7 @@ mod request_metrics_tests {
         (registry, service)
     }
 
-    /// F-03: an unauthenticated request to a NONEXISTENT model must yield
+    /// An unauthenticated request to a NONEXISTENT model must yield
     /// Unauthenticated on every streaming RPC — never NotFound, which would
     /// leak which models exist.
     #[tokio::test]
@@ -1841,7 +1856,7 @@ mod request_metrics_tests {
         );
     }
 
-    /// F-03: an unauthenticated request to a registered-but-NOT-SERVING model
+    /// An unauthenticated request to a registered-but-NOT-SERVING model
     /// must yield Unauthenticated, not Unavailable("... is not ready") — auth
     /// runs before the readiness check on every streaming RPC (unary parity).
     #[tokio::test]
@@ -2002,7 +2017,7 @@ mod request_metrics_tests {
             rate_limiter: Arc::new(crate::rate_limit::RateLimiter::default()),
             decoupled_idle_timeout: None,
             app_state,
-            trusted: Arc::new(Vec::new()), // P-XFF trusted — empty (fail-safe) in this test.
+            trusted: Arc::new(Vec::new()), // trusted — empty (fail-safe) in this test.
         });
 
         // Saturate the single admission slot.
@@ -2056,7 +2071,7 @@ mod request_metrics_tests {
 
     #[tokio::test]
     async fn p_flow_streaming_admission_held_for_stream_lifetime() {
-        // RN-13 (O2): the admission slot must be held for the STREAM's
+        // The admission slot must be held for the STREAM's
         // lifetime, not released when the handler returns the response
         // stream (the pre-fix header-semantic). With cap=1, an open stream
         // saturates the cap; after the stream is dropped (and the stalled
@@ -2202,10 +2217,10 @@ mod request_metrics_tests {
         );
     }
 
-    // ===== P2-2: x-request-id / x-processing-time-ms 回显 =====
+    // ===== x-request-id / x-processing-time-ms echo =====
 
-    /// 带 `x-client-request-id` metadata 的请求 → 响应 metadata 回显
-    /// `x-request-id`（同值）+ `x-processing-time-ms`（蓝图 §4.1 P2-2）。
+    /// A request with `x-client-request-id` metadata → the response metadata
+    /// echoes `x-request-id` (same value) + `x-processing-time-ms`.
     #[tokio::test]
     async fn should_echo_request_id_and_processing_time_on_success() {
         let model = "echo_ok";
@@ -2231,7 +2246,7 @@ mod request_metrics_tests {
         );
     }
 
-    /// 错误路径同样回显（对齐 HTTP observability 错误路径）。
+    /// Echoes on the error path too (matching the HTTP observability error path).
     #[tokio::test]
     async fn should_echo_request_id_on_error_path() {
         let service = build_service(
@@ -2257,23 +2272,30 @@ mod request_metrics_tests {
         );
     }
 
-    // ===== P2-3: handler tracing span =====
+    // ===== handler tracing span =====
 
-    /// handler 创建 `inference` span，字段与 HTTP info_span! 一致（model/version/
-    /// request_id）。在专用线程上 set_default 一个 span-recording Layer + 自有
-    /// current_thread runtime——block_on 在持有 guard 的同一线程轮询，span 创建
-    /// 必然走该线程的 scoped subscriber。蓝图建议 tracing-test，但其属性宏在
-    /// 本工具链未注入 `logs`，故用等价方案。
+    /// The handler creates an `inference` span whose fields match the HTTP
+    /// info_span! (model/version/request_id). A span-recording Layer is
+    /// set_default on a dedicated thread with its own current_thread runtime —
+    /// block_on polls on the same thread that holds the guard, so span creation
+    /// necessarily goes through that thread's scoped subscriber. tracing-test
+    /// was the suggested approach, but its attribute macro does not inject
+    /// `logs` on this toolchain, so an equivalent approach is used.
     ///
-    /// 并行套件稳定性：tracing 的 callsite interest 是进程级全局缓存。全进程仅
-    /// 注册过 ≤1 个 dispatch 时走 `has_just_one` 快路径——首个执行本 callsite 的
-    /// 【无 subscriber】线程（如其他并行测试的 tokio worker）会用 NoSubscriber 把
-    /// interest 缓存成 NEVER，之后所有线程的 `info_span!` 宏直接短路返回
-    /// `Span::none()`，scoped subscriber 根本不会被询问（曾致本测试 ~50% 假阴性）。
-    /// 修复：常驻两个存活 dispatch（锚点 + 录制）使快路径永久失效——此后任何
-    /// interest 重建都带上本测试的 dispatch（默认 Layer 投 always，合并不同意见
-    /// 至少得 SOMETIMES），且 `Dispatch::new` 触发的全量重建会修复测试开始前已
-    /// 被毒化的缓存。锚点须存活到 join 之后（interest 只认存活的 dispatch）。
+    /// Parallel-suite stability: tracing's callsite interest is a process-global
+    /// cache. When only ≤1 dispatch has ever been registered process-wide, the
+    /// `has_just_one` fast path applies — the first thread to execute this
+    /// callsite with NO subscriber (e.g. another parallel test's tokio worker)
+    /// caches the interest as NEVER via NoSubscriber, after which every thread's
+    /// `info_span!` macro short-circuits to `Span::none()` and the scoped
+    /// subscriber is never consulted (this previously caused ~50% false
+    /// negatives in this test). Fix: keep two live dispatches (anchor +
+    /// recorder) so the fast path is permanently disabled — any subsequent
+    /// interest rebuild then includes this test's dispatch (the default Layer
+    /// votes always, and merging differing votes yields at least SOMETIMES), and
+    /// the full rebuild triggered by `Dispatch::new` repairs a cache poisoned
+    /// before the test started. The anchor must outlive join (interest only
+    /// counts live dispatches).
     #[test]
     fn should_create_inference_span_with_fields() {
         use std::sync::{Arc, Mutex};
@@ -2309,8 +2331,9 @@ mod request_metrics_tests {
 
         let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
         let recorded_thread = recorded.clone();
-        // 见上方 doc comment：两个 dispatch 都先注册好再执行 handler，保证
-        // `has_just_one` 为 false 且缓存已被本测试的 always 票重建过。
+        // See the doc comment above: both dispatches are registered before the
+        // handler runs, ensuring `has_just_one` is false and the cache has been
+        // rebuilt with this test's always vote.
         let _anchor = tracing::Dispatch::new(
             tracing_subscriber::registry().with(SpanLayer(Arc::new(Mutex::new(Vec::new())))),
         );
@@ -2361,7 +2384,7 @@ mod request_metrics_tests {
         );
     }
 
-    // ===== Task A: gRPC worker metrics (infer / stream / decoupled / batch) =====
+    // ===== gRPC worker metrics (infer / stream / decoupled / batch) =====
     //
     // HTTP already records worker metrics on the SSE/WS Done frames; the gRPC
     // paths carried the field but never recorded. These guard the four new
@@ -2661,13 +2684,13 @@ mod request_metrics_tests {
         );
     }
 
-    // ===== Task D: streaming callbacks (request on open; response on Done/Error;
+    // ===== streaming callbacks (request on open; response on Done/Error;
     //       cancel/disconnect does not fire) =====
     //
     // bidi shares the identical fire_inference_request/response calls and
     // Done/Error arms — covered by stream/decoupled here + structural parity
     // (bidi's own channel-level coverage uses `bidi_open_request`, see the
-    // FD-4 terminal-error test below).
+    // terminal-error test below).
 
     /// PAIR worker answering a stream Open with one Error frame — drives the
     /// response-on-error path.
@@ -2926,7 +2949,7 @@ mod request_metrics_tests {
     }
 
     /// Build an in-process client bidi request stream carrying one
-    /// gRPC-framed BidiOpen (then EOF → the server's D4 close). tonic 0.13
+    /// gRPC-framed BidiOpen (then EOF → the server's close). tonic 0.13
     /// exposes `Streaming::new_request`; the body is an axum Body over an
     /// mpsc channel, so no real h2 transport is needed.
     fn bidi_open_request(
@@ -2967,7 +2990,7 @@ mod request_metrics_tests {
         Request::new(streaming)
     }
 
-    /// FD-4 (audit 2026-08-06): a worker Error frame is TERMINAL on the gRPC
+    /// A worker Error frame is TERMINAL on the gRPC
     /// bidi path — the response channel must yield exactly one `Err(status)`
     /// and nothing after it. tonic's encode layer stops polling the source
     /// stream at the first `Err` item (codec/encode.rs), so a trailing
@@ -3011,8 +3034,8 @@ mod request_metrics_tests {
         );
     }
 
-    // ===== FD-1 (audit 2026-08-06): gRPC gateway-side payload JSON =====
-    // validation — parity with HTTP ApiBody (D3) and h2 bidi B1. Malformed
+    // ===== gRPC gateway-side payload JSON =====
+    // validation — parity with HTTP ApiBody and h2 bidi. Malformed
     // JSON under a JSON content-type must be rejected with InvalidArgument
     // BEFORE any worker stream is opened; raw content-types pass through
     // opaque; empty payloads skip validation (Python
@@ -3140,7 +3163,7 @@ mod request_metrics_tests {
                 model_name: model.to_string(),
                 version: "1".to_string(),
                 data: Bytes::from_static(b"not-json{"),
-                headers: HashMap::new(), // missing CT → JSON default (D2 parity)
+                headers: HashMap::new(), // missing CT → JSON default (parity)
                 sequence_id: None,
             }))
             .await
@@ -3168,8 +3191,8 @@ mod request_metrics_tests {
         assert_eq!(resp.get_ref().data.as_ref(), b"{\"ok\":true}");
     }
 
-    // ===== FD-2 (audit 2026-08-06): gRPC inference spans must carry =====
-    // body_bytes / body_kind like every HTTP handler (D11). The wrappers set
+    // ===== gRPC inference spans must carry =====
+    // body_bytes / body_kind like every HTTP handler. The wrappers set
     // them as span-creation values (request.get_ref() is in scope), so the
     // layer captures attributes in on_new_span.
 
@@ -3206,7 +3229,7 @@ mod request_metrics_tests {
 
     /// Run `f` on a dedicated thread with a span-recording dispatcher and
     /// return the captured (span name, fields) pairs. Same double-dispatch
-    /// anti-poisoning trick as the HTTP D11 span tests.
+    /// anti-poisoning trick as the HTTP span tests.
     fn with_span_recording<F: FnOnce() + Send + 'static>(
         f: F,
     ) -> Vec<(String, Vec<(String, String)>)> {
@@ -3354,7 +3377,7 @@ mod request_metrics_tests {
         );
     }
 
-    /// FD-5 (audit 2026-08-06): with no client grpc-timeout and
+    /// With no client grpc-timeout and
     /// server.timeout disabled, the wait for the first bidi message falls
     /// back to the decoupled idle budget — a connected-but-silent client
     /// cannot pin the handler forever. (Bounded-red: the outer timeout fails
@@ -3510,7 +3533,7 @@ mod request_metrics_tests {
         );
     }
 
-    // ===== Task E: always-on chunk-idle reclaim (方案 C) =====
+    // ===== always-on chunk-idle reclaim =====
     //
     // A stalled stream (worker sends one chunk, then hangs) with NO client
     // deadline must be reclaimed by the always-on chunk-idle (decoupled parity),
@@ -3673,9 +3696,11 @@ mod request_metrics_tests {
             c5xx.get() > before,
             "stalled stream must be reclaimed by the always-on idle → 5xx"
         );
-        // S4/S5:idle 回收 → kind=idle,stream_kind=grpc_stream。
-        // (测试 service streaming_metrics=false —— errors 随门控,此处断言
-        // 零记录,门控矩阵由 prometheus 单测覆盖;门控开的行为见 SSE idle 用例。)
+        // Idle reclaim → kind=idle, stream_kind=grpc_stream.
+        // (The test service has streaming_metrics=false, so errors are gated
+        // off; this asserts zero records. The gating matrix is covered by
+        // prometheus unit tests; the gate-on behavior is covered by the SSE
+        // idle case.)
         let errs = crate::metrics::prometheus::STREAM_ERRORS_TOTAL.with_label_values(&[
             model,
             "1",
@@ -3685,18 +3710,20 @@ mod request_metrics_tests {
         assert_eq!(errs.get(), 0.0, "D9: errors gated off in this test service");
     }
 
-    /// S2:gRPC stream 客户端断开(tx.send Err → 下游不 drain)→
-    /// STREAM_CANCELLED_TOTAL +1,REQUESTS_TOTAL 保持 2xx(D1)。
+    /// gRPC stream client disconnect (tx.send Err → downstream stops draining)
+    /// → STREAM_CANCELLED_TOTAL +1, REQUESTS_TOTAL stays 2xx.
     #[tokio::test]
     async fn should_record_stream_cancelled_on_client_disconnect() {
         use crate::metrics::prometheus::STREAM_CANCELLED_TOTAL;
         let model = "met_stream_cancel";
         let endpoint = metric_test_endpoint(model);
-        // spawn_stall_worker:Open → one chunk, then stall——forwarder 从 recv_chunk
-        // 拿到 chunk 后 tx.send 因下游已 drop 而失败 → break(cancel)。
+        // spawn_stall_worker: Open → one chunk, then stall — after the
+        // forwarder gets a chunk from recv_chunk, tx.send fails because the
+        // downstream was dropped → break (cancel).
         let _worker = spawn_stall_worker(endpoint.clone());
         let mut service = ready_service_with_worker(model, endpoint).await;
-        // D9:cancelled 随 streaming_metrics 门控——测试默认 service 关,显式开。
+        // cancelled is gated by streaming_metrics — off by default in the test
+        // service, enabled explicitly here.
         service.streaming_metrics = true;
         tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -3716,7 +3743,7 @@ mod request_metrics_tests {
             .await
             .expect("stream must open");
 
-        // 客户端立即丢弃响应不 drain → tx.send Err。
+        // The client drops the response immediately without draining → tx.send Err.
         drop(resp.into_inner());
         wait_for(|| canc.get() >= canc_before + 1.0, "stream cancelled").await;
         assert_eq!(
@@ -3731,10 +3758,11 @@ mod request_metrics_tests {
         );
     }
 
-    // ===== G3 (批次 4):gRPC 流式 span 覆盖全流 + stream_id =====
+    // ===== gRPC stream span covers the whole stream + stream_id =====
 
-    /// 捕获 on_new_span/on_record 字段与 on_enter 顺序,验证转发 task 在
-    /// inference span 内执行(单 span 覆盖 open→全流→close)且 stream_id 已补记。
+    /// Captures on_new_span/on_record fields and on_enter order to verify the
+    /// forward task runs inside the inference span (one span covers
+    /// open→stream→close) and stream_id is recorded.
     #[derive(Default)]
     struct G3Rec {
         names: std::collections::HashMap<tracing::span::Id, String>,
@@ -3806,7 +3834,8 @@ mod request_metrics_tests {
         }
     }
 
-    /// 断言 helper:inference span 存在、stream_id 已记录、转发 task enter 过。
+    /// Assertion helper: the inference span exists, stream_id is recorded, and
+    /// the forward task entered it.
     fn assert_forwarder_span(rec: &G3Rec) {
         let mut inf_id = None;
         let mut stream_id = None;
@@ -3843,11 +3872,13 @@ mod request_metrics_tests {
         lite_server_testkit::test_tracing::ensure_always_on_subscriber();
         let handle = std::thread::spawn(move || {
             let _guard = tracing::dispatcher::set_default(&recording);
-            // 与 g5_close_log_carries_chunks_field 同法:scoped default 生效
-            // 期间 rebuild——其他测试可能已把 inference span callsite 的
-            // interest 缓存成 NEVER(宏短路,scoped dispatch 不再被咨询),
-            // rebuild 时 DISPATCHERS 含本 scoped dispatch,interest 重算为
-            // sometimes/always,span 必然可达本 layer。
+            // Same approach as g5_close_log_carries_chunks_field: rebuild while
+            // the scoped default is in effect — other tests may have cached the
+            // inference span callsite's interest as NEVER (the macro short-
+            // circuits and the scoped dispatch is no longer consulted); during
+            // the rebuild DISPATCHERS includes this scoped dispatch, so the
+            // interest is recomputed as sometimes/always and the span
+            // necessarily reaches this layer.
             tracing::callsite::rebuild_interest_cache();
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -3887,11 +3918,13 @@ mod request_metrics_tests {
         lite_server_testkit::test_tracing::ensure_always_on_subscriber();
         let handle = std::thread::spawn(move || {
             let _guard = tracing::dispatcher::set_default(&recording);
-            // 与 g5_close_log_carries_chunks_field 同法:scoped default 生效
-            // 期间 rebuild——其他测试可能已把 inference span callsite 的
-            // interest 缓存成 NEVER(宏短路,scoped dispatch 不再被咨询),
-            // rebuild 时 DISPATCHERS 含本 scoped dispatch,interest 重算为
-            // sometimes/always,span 必然可达本 layer。
+            // Same approach as g5_close_log_carries_chunks_field: rebuild while
+            // the scoped default is in effect — other tests may have cached the
+            // inference span callsite's interest as NEVER (the macro short-
+            // circuits and the scoped dispatch is no longer consulted); during
+            // the rebuild DISPATCHERS includes this scoped dispatch, so the
+            // interest is recomputed as sometimes/always and the span
+            // necessarily reaches this layer.
             tracing::callsite::rebuild_interest_cache();
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -3931,11 +3964,13 @@ mod request_metrics_tests {
         lite_server_testkit::test_tracing::ensure_always_on_subscriber();
         let handle = std::thread::spawn(move || {
             let _guard = tracing::dispatcher::set_default(&recording);
-            // 与 g5_close_log_carries_chunks_field 同法:scoped default 生效
-            // 期间 rebuild——其他测试可能已把 inference span callsite 的
-            // interest 缓存成 NEVER(宏短路,scoped dispatch 不再被咨询),
-            // rebuild 时 DISPATCHERS 含本 scoped dispatch,interest 重算为
-            // sometimes/always,span 必然可达本 layer。
+            // Same approach as g5_close_log_carries_chunks_field: rebuild while
+            // the scoped default is in effect — other tests may have cached the
+            // inference span callsite's interest as NEVER (the macro short-
+            // circuits and the scoped dispatch is no longer consulted); during
+            // the rebuild DISPATCHERS includes this scoped dispatch, so the
+            // interest is recomputed as sometimes/always and the span
+            // necessarily reaches this layer.
             tracing::callsite::rebuild_interest_cache();
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

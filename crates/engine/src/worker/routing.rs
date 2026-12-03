@@ -163,8 +163,8 @@ pub fn pick_streaming_worker(
 
     // 2. sequence_id stickiness (best-effort) → 3. affinity_key rendezvous →
     //    skip-ejected/random.
-    // P8-1 审计 B1：proto3 零值（空串）归一化为「未携带」，否则零值客户端
-    // 被归组到同一粘性 key。
+    // Normalize the proto3 zero value (empty string) to "absent"; otherwise
+    // zero-value clients are grouped under one sticky key.
     let seq_normalized = crate::sequence::normalize_sequence_id(meta.sequence_id.as_deref());
     let preferred = seq_normalized.and_then(|seq| {
         let w = seq_registry.lookup(seq, model, version)?;
@@ -476,11 +476,13 @@ mod tests {
         );
     }
 
-    // ===== /audit P8-1 举证测试（2026-08-09）=====
+    // ===== Audit tests =====
 
-    /// 数据维度：流式直连路径同样不得把 proto3 零值 `Some("")` 当真实 sequence。
-    /// 当前 `record("", ...)` 会在注册表建空串条目，把后续所有显式置空的
-    /// 客户端粘性归组到同一 worker（HTTP 侧空 x-sequence-id 被丢弃，无此问题）。
+    /// Data dimension: the streaming direct path must not treat the proto3
+    /// zero value `Some("")` as a real sequence either. Today `record("", ...)`
+    /// creates an empty-string registry entry, grouping all clients that
+    /// explicitly clear the field onto one worker (the HTTP side drops an
+    /// empty x-sequence-id, so it does not have this problem).
     #[test]
     fn test_audit_data_empty_sequence_id_not_recorded_by_streaming_pick() {
         let outlier = OutlierState::new(2);

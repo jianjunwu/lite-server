@@ -296,7 +296,7 @@ describe('ModelsPage live chips', () => {
       inRepo: true,
       hasLoaded: true,
     };
-    // One page-level poll fans out to every card (plan §8).
+    // One page-level poll fans out to every card.
     mockTimelineSnapshots = [
       { model: 'echo', version: 'v1', entries: [{ timestamp: 1, qps: 10, p99_ms: 100, queue_depth: 2, active_workers: 1, active_streams: 3, rss_mb: 100 }] },
       { model: 'echo', version: 'v2', entries: [{ timestamp: 1, qps: 20, p99_ms: 200, queue_depth: 4, active_workers: 1, active_streams: 5, rss_mb: 50 }] },

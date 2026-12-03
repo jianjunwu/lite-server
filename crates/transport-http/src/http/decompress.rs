@@ -4,8 +4,8 @@
 //! gzip-decoding stream before extraction, so `DefaultBodyLimit` caps
 //! DECOMPRESSED bytes (zip-bomb guard) and decode errors surface as body
 //! errors → `Bytes` rejection → the existing `map_body_rejection` envelope.
-//! `/bidi` routes are exempt (frame timeliness); their own D6 check keeps
-//! rendering the 415 envelope.
+//! `/bidi` routes are exempt (frame timeliness); their own `Content-Encoding`
+//! check keeps rendering the 415 envelope.
 
 use axum::extract::Request;
 use axum::middleware::Next;
@@ -31,7 +31,7 @@ pub(crate) async fn request_decompression_middleware(req: Request, next: Next) -
     };
     // `/bidi` exempt (mirrors request_body_timeout_middleware, http/mod.rs):
     // frame streams must not be buffered by a decoder; the bidi handler's own
-    // D6 check renders the 415 envelope.
+    // `Content-Encoding` check renders the 415 envelope.
     if req.uri().path().ends_with("/bidi") {
         return next.run(req).await;
     }
@@ -124,7 +124,7 @@ mod tests {
         }
     }
 
-    /// Mimics the bidi handler's D6 gate: any Content-Encoding → 415.
+    /// Mimics the bidi handler's gate: any Content-Encoding → 415.
     async fn bidi_gate(req: Request) -> Response {
         if req.headers().contains_key(CONTENT_ENCODING) {
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();

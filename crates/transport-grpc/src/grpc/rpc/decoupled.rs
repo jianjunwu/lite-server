@@ -1,7 +1,7 @@
-//! Decoupled infer RPC (P9-1, 蓝图 §4.4 D18): a stream whose channel the
+//! Decoupled infer RPC: a stream whose channel the
 //! MODEL controls — predict_decoupled returns before close(), the worker
 //! pushes N async chunks, ending with sender.close(). Thin translation layer
-//! (D3): resolve → auth → rate-limit → open a decoupled stream → forward
+//! resolve → auth → rate-limit → open a decoupled stream → forward
 //! chunks; only the idle-timeout wrapper and the DecoupledResponse mapping
 //! differ from stream_infer.
 
@@ -34,13 +34,13 @@ impl GrpcService {
         span: tracing::Span,
         admission: crate::admission::AdmissionGuard,
     ) -> Result<Response<ReceiverStream<Result<pb::DecoupledResponse, Status>>>, Status> {
-        // P9-1 (蓝图 §4.4, D18): DecoupledInfer = a stream whose channel the
-        // MODEL controls — predict_decoupled returns before close(), the worker
-        // pushes N async chunks, ending with sender.close(). Reuses the ZMQ
-        // stream mechanism with StreamOpen.decoupled=true; the only new logic
-        // vs stream_infer is the idle-timeout wrapper and the DecoupledResponse
-        // mapping. Thin translation layer (D3): resolve → auth → rate-limit →
-        // open a decoupled stream → forward chunks.
+        // DecoupledInfer = a stream whose channel the MODEL controls —
+        // predict_decoupled returns before close(), the worker pushes N async
+        // chunks, ending with sender.close(). Reuses the ZMQ stream mechanism
+        // with StreamOpen.decoupled=true; the only new logic vs stream_infer is
+        // the idle-timeout wrapper and the DecoupledResponse mapping. Thin
+        // translation layer: resolve → auth → rate-limit → open a decoupled
+        // stream → forward chunks.
         let remote_addr = request.remote_addr();
         let (grpc_metadata, extensions, req) = request.into_parts();
         let cx = interceptor::finalize_context(
@@ -79,7 +79,7 @@ impl GrpcService {
                     .routing_pick(model_name)
                     .or_else(|| self.registry.get_active_version(model_name))
                     .ok_or_else(|| {
-                        // F-03: gate unknown-model probes (see
+                        // Gate unknown-model probes (see
                         // gate_unknown_model_grpc) — unary `infer` parity.
                         err(gate_unknown_model_grpc(
                             &self.registry,
@@ -93,13 +93,13 @@ impl GrpcService {
         self.registry.touch_last_used(model_name, &resolved_version);
         *version_label = resolved_version.clone();
 
-        // F-03: policy checks BEFORE the readiness check — an unauthenticated
+        // Policy checks BEFORE the readiness check — an unauthenticated
         // probe must get Unauthenticated whether the model is missing, not
         // ready, or fine (auth first, then rate limit). Unary `infer` parity.
         // The ensemble-contract rejection rides along: it is a client-contract
         // error, independent of readiness.
         if let Some(mv) = self.registry.get(model_name, Some(&resolved_version)) {
-            // F-03: the policy gates run BEFORE the model-type check — an
+            // The policy gates run BEFORE the model-type check — an
             // unauthenticated probe must not learn that a model is an
             // ensemble, and the rate-limit bucket is consulted for every
             // request (unary `infer` parity).
@@ -110,8 +110,8 @@ impl GrpcService {
                 model_name,
                 &client_ip,
             )?;
-            // §4.4: an ensemble has no workers — DecoupledInfer has no
-            // ensemble branch (the §4.5 target matrix does not list it), so
+            // An ensemble has no workers — DecoupledInfer has no
+            // ensemble branch (the target matrix does not list it), so
             // fail with the friendly InvalidArgument instead of falling
             // through to the misleading "no workers available".
             if mv.model_type == crate::registry::types::ModelType::Ensemble {
@@ -129,12 +129,12 @@ impl GrpcService {
             ))));
         }
 
-        // FD-1: gateway-side JSON validation (HTTP ApiBody/B1 parity) —
+        // Gateway-side JSON validation (HTTP ApiBody parity) —
         // malformed JSON under a JSON content-type is rejected before a
         // worker stream is opened; raw content-types pass through opaque.
         crate::grpc::payload::validate_json_payload(&req.headers, &req.data).map_err(err)?;
 
-        // P-DEADLINE (§4.0.10): carry to worker; the always-on decoupled idle
+        // Carry to worker; the always-on decoupled idle
         // reclaim stays, with an overall deadline layered on when the CLIENT
         // specifies one.
         let deadline = crate::deadline::resolve_from_grpc(
@@ -143,7 +143,7 @@ impl GrpcService {
                 .and_then(|v| v.to_str().ok()),
             self.server_timeout.as_secs_f32(),
         );
-        // B1 (cluster A): only a client-specified deadline rides the stream
+        // Only a client-specified deadline rides the stream
         // meta — no server.timeout fallback truncation.
         let meta = worker_request_meta(
             "/predict",
@@ -155,7 +155,8 @@ impl GrpcService {
             req.data.clone(),
         );
         let stream_id = format!("grpc-decoupled-{}", Uuid::new_v4());
-        // G3:补记 stream_id,转发 spawn 在 span 内执行(单 span 覆盖全流)。
+        // Record stream_id; the forwarding spawn runs inside the span (one span
+        // covers the whole stream).
         span.record("stream_id", stream_id.as_str());
         span.record("attempt", 0u32);
 
@@ -168,7 +169,7 @@ impl GrpcService {
             return Err(err(Status::unavailable("no workers available")));
         }
 
-        // Task F: shared streaming worker pick (B3 hints: x-lite-worker-id pin >
+        // Shared streaming worker pick (hints: x-lite-worker-id pin >
         // sequence_id stickiness > x-lite-affinity-key rendezvous >
         // skip-ejected/random). A bad pin → InvalidArgument.
         let outlier = self
@@ -193,13 +194,13 @@ impl GrpcService {
                 err(crate::grpc::with_retry_after(Status::unavailable(msg), 1))
             }
         })?;
-        // G4: stream concurrency cap — rejected pre-open (ResourceExhausted).
+        // Stream concurrency cap — rejected pre-open (ResourceExhausted).
         let permit = self
             .app_state
             .inference_queue
             .try_acquire_stream_permit(model_name, &resolved_version)
             .map_err(|e| err(Status::resource_exhausted(e.to_string())))?;
-        // G1/G3: count the in-flight stream on its slot; the guard moves
+        // Count the in-flight stream on its slot; the guard moves
         // into the forward task below (see the guard's doc).
         let inflight_guard = outlier
             .map(|o| crate::streaming::StreamInflightGuard::new(o, worker_id).with_permit(permit));
@@ -219,12 +220,12 @@ impl GrpcService {
             .send_stream(open_req, stream_id.clone())
             .await
             .map_err(|e| {
-                // D4: the transport error's Display carries the internal ZMQ
+                // The transport error's Display carries the internal ZMQ
                 // endpoint — log it, return the sanitized Status.
                 tracing::warn!(error = %e, "worker decoupled stream open failed");
                 err(app_error_to_grpc_status(&e))
             })?;
-        // G3: count the stream toward the slot's max_requests budget.
+        // Count the stream toward the slot's max_requests budget.
         self.app_state.inference_queue.record_stream_served(
             model_name,
             &resolved_version,
@@ -232,7 +233,7 @@ impl GrpcService {
         );
         span.record("worker_id", worker_id as i64);
 
-        // Task D: fire InferenceRequest once the worker stream opened (streaming
+        // Fire InferenceRequest once the worker stream opened (streaming
         // bypasses the queue) and arm the response callback. `self` is not
         // captured by the spawn, so clone the runner here (unary parity).
         let cb_runner = self.callback_runner.clone();
@@ -247,7 +248,7 @@ impl GrpcService {
         };
         crate::callback::fire_inference_request(&cb_runner, &req_ctx);
 
-        // RN-14: per-stream channel depth is operator-tunable (default 64).
+        // Per-stream channel depth is operator-tunable (default 64).
         let (tx, rx) = mpsc::channel(self.app_state.config.server.stream_channel_size.max(1));
         let cancel_client = client.clone();
 
@@ -264,7 +265,7 @@ impl GrpcService {
             );
         }
 
-        // P-DEADLINE + P9-1: always-on decoupled idle reclaim, plus an overall
+        // Always-on decoupled idle reclaim, plus an overall
         // deadline layered on only when the CLIENT specified one.
         let stream_idle = self.decoupled_idle_timeout;
         let stream_deadline = if deadline.client_specified {
@@ -272,10 +273,10 @@ impl GrpcService {
         } else {
             None
         };
-        // B10 (leak-gap-audit-0821): Panic收口 — the forward task is a
-        // DETACHED spawn; without catch_forward_panic a body panic becomes a
-        // clean client EOF (D35 violation), loses the Panic terminal metric,
-        // and never cancels the worker stream. Mirrors grpc_stream's wrapper.
+        // Panic handling — the forward task is a DETACHED spawn; without
+        // catch_forward_panic a body panic becomes a clean client EOF, loses
+        // the Panic terminal metric, and never cancels the worker stream.
+        // Mirrors grpc_stream's wrapper.
         let panic_model = metrics_model.clone();
         let panic_version = metrics_version.clone();
         let panic_stream_id = stream_id.clone();
@@ -283,24 +284,26 @@ impl GrpcService {
         let panic_start = start;
         tokio::spawn(async move {
             crate::streaming::catch_forward_panic("grpc_decoupled", async move {
-            // G1/G3: per-slot in-flight stream count, held for the stream's
+            // Per-slot in-flight stream count, held for the stream's
             // lifetime; dropped when this forward task ends (any exit).
             let _inflight_guard = inflight_guard;
-            // RN-13 (O2): the admission slot is held for the stream's
+            // The admission slot is held for the stream's
             // lifetime (the wrapper acquired it before open; early open
             // failures dropped it back).
             let _admission_guard = admission;
             let open_time = std::time::Instant::now();
             let mut first_chunk = true;
             let mut last_chunk_time = open_time;
-            // P2-1：流关闭时记一次整体 duration；中途 worker 错误按其状态族记。
+            // Record the overall duration once at close; mid-stream worker
+            // errors are recorded by their status family.
             let mut stream_family = "2xx";
-            // S1/S2:收口枚举——各 break 点只置 reason,尾部 record_stream_terminal
-            // 统一消费(family/cancelled 单一来源;Error 帧 family 按 grpc code 覆盖)。
+            // Terminal-reason enum: each break point only sets `reason`; the tail
+            // record_stream_terminal consumes it uniformly (a single source for
+            // family/cancelled; an Error frame's family is overridden by the gRPC code).
             let reason;
-            // S6:per-stream 输出字节(Σ chunk.data.len(),收口统一上报)。
+            // Per-stream output bytes (Σ chunk.data.len()), reported once at close.
             let mut output_bytes: u64 = 0;
-            // G5:per-stream chunk 数(close 日志字段,收口统一上报,非 metric)。
+            // Per-stream chunk count (a close-time log field, reported once at close, not a metric).
             let mut chunks: u64 = 0;
 
             loop {
@@ -309,7 +312,7 @@ impl GrpcService {
                 {
                     Ok(Some(c)) => c,
                     Ok(None) => {
-                        // G5: the actor dropped the route (worker died
+                        // The actor dropped the route (worker died
                         // mid-stream) — terminal: end with an Err(Status)
                         // item so a killed worker is distinguishable from
                         // the worker's normal EOF.
@@ -329,7 +332,7 @@ impl GrpcService {
                             "decoupled stream closed: deadline/idle elapsed"
                         );
                         stream_family = "5xx";
-                        // F-11/D35 (§4.4): a mid-stream reclaim — deadline OR
+                        // A mid-stream reclaim — deadline OR
                         // idle — is terminal for the client: end with an
                         // Err(Status) item so truncated output is
                         // distinguishable from the worker's normal EOF
@@ -344,7 +347,7 @@ impl GrpcService {
                                 Status::deadline_exceeded("stream closed: idle timeout")
                             }
                         };
-                        // L1: bounded terminal send — see TERMINAL_SEND_TIMEOUT.
+                        // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.
                         let _ = tokio::time::timeout(
                             streaming::TERMINAL_SEND_TIMEOUT,
                             tx.send(Err(err(status))),
@@ -369,10 +372,10 @@ impl GrpcService {
                             crate::metrics::prometheus::record_stream_chunk(&metrics_model, &metrics_version, "grpc");
                         }
                         let resp = pb::DecoupledResponse { data: c.data.clone(), is_final: false };
-                        // L1 (resource-leak-plan): deadline + idle-bounded
+                        // Deadline + idle-bounded
                         // send — a stopped reader must not pin the stream
                         // past the armed deadline nor defeat the recv-side
-                        // idle reclaim (P0-2; see streaming::send_bounded).
+                        // idle reclaim (see streaming::send_bounded).
                         match streaming::send_bounded(stream_deadline, stream_idle, tx.send(Ok(resp))).await {
                             streaming::SendOutcome::Sent(Ok(())) => {}
                             streaming::SendOutcome::Sent(Err(_)) => {
@@ -405,7 +408,7 @@ impl GrpcService {
                             Err(_) => err(Status::internal(e.message.clone())),
                         };
                         stream_family = grpc_code_to_status_family(grpc_err.code());
-                        // L1: bounded terminal send — see TERMINAL_SEND_TIMEOUT.
+                        // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.
                         let _ = tokio::time::timeout(
                             streaming::TERMINAL_SEND_TIMEOUT,
                             tx.send(Err(grpc_err)),
@@ -416,7 +419,7 @@ impl GrpcService {
                     }
                     Some(pb::stream_response::Payload::Done(done)) => {
                         reason = crate::metrics::prometheus::StreamCloseReason::Done;
-                        // Task A: record worker-reported metrics (HTTP parity).
+                        // Record worker-reported metrics (HTTP parity).
                         crate::metrics::prometheus::record_worker_metrics(
                             &metrics_model,
                             &metrics_version,
@@ -424,20 +427,21 @@ impl GrpcService {
                         );
                         // Model called sender.close(): emit the terminal is_final
                         // frame, then end the gRPC stream.
-                        // L1: bounded terminal send — see TERMINAL_SEND_TIMEOUT.
+                        // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.
                         let _ = tokio::time::timeout(
                             streaming::TERMINAL_SEND_TIMEOUT,
                             tx.send(Ok(pb::DecoupledResponse { data: Default::default(), is_final: true })),
                         )
                         .await;
-                        // Task D: terminal frame → InferenceResponse.
+                        // Terminal frame → InferenceResponse.
                         crate::callback::fire_inference_response(&cb_runner, &req_ctx, start);
                         break;
                     }
                     _ => {}
                 }
             }
-            // S1/S2/S4/S6 收口:无条件 record_request_end + 门控内 cancelled/errors/duration/bytes/close。
+            // Terminal close-out: record_request_end unconditionally, plus gated
+            // cancelled/errors/duration/bytes/close.
             crate::metrics::prometheus::record_stream_terminal(
                 &metrics_model,
                 &metrics_version,
@@ -452,11 +456,11 @@ impl GrpcService {
             );
             // Cleanup: cancel the worker. send_raw = fire-and-forget: a
             // stream-cancel gets no unary reply, so this avoids the phantom
-            // 300s await of send() (对齐 HTTP stream.rs cancel path).
+            // 300s await of send() (matching the HTTP stream.rs cancel path).
             let cancel_req = streaming::build_stream_cancel(stream_id);
             let _ = cancel_client.send_raw(cancel_req).await;
             }, move || async move {
-                // B10 Panic臂: record the Panic terminal + cancel the worker
+                // Panic arm: record the Panic terminal + cancel the worker
                 // stream (the decoupled model's async generator otherwise
                 // pushes into a dead channel until IT decides to close).
                 crate::metrics::prometheus::record_stream_terminal(
@@ -636,7 +640,7 @@ mod tests {
         (svc, worker)
     }
 
-    // ===== F-11 (functional-defects-plan, D35) =============================
+    // ===== =============================
     // When the client deadline fires mid-stream, the decoupled stream must
     // end with an Err(Status) item — the gRPC stream forwarder already does
     // this (src/grpc/rpc/stream.rs:316-321 sends Err(deadline_exceeded)),
@@ -699,7 +703,7 @@ mod tests {
         );
     }
 
-    // ===== D4 (leak): transport errors must not reach the client ============
+    // ===== (leak): transport errors must not reach the client ============
 
     /// GrpcService with one ready model whose single worker client is bound to
     /// an UNBINDABLE endpoint — the actor records a fatal
@@ -774,7 +778,7 @@ mod tests {
         })
     }
 
-    /// D4 (leak): a worker open failure's Display names the internal ZMQ
+    /// Internal leak: a worker open failure's Display names the internal ZMQ
     /// endpoint ("Failed to bind ZMQ PAIR to ipc://…"). The client-visible
     /// Status must be the sanitized mapper output ("transport error"), not the
     /// hand-rolled `Status::internal(format!("worker stream error: {e}"))`.

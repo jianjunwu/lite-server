@@ -53,8 +53,8 @@ function formatValue(v: unknown): string {
   return String(v);
 }
 
-/** M5 read-only config tab: search + per-section grouped rows, each
- * `path | value | source badge` (plan §4.2). Secrets arrive redacted. */
+/** read-only config tab: search + per-section grouped rows, each
+ * `path | value | source badge`. Secrets arrive redacted. */
 function ConfigTab({ instanceId }: { instanceId: string }) {
   const { t } = useTranslation();
   const neutrals = useNeutrals();
@@ -72,7 +72,7 @@ function ConfigTab({ instanceId }: { instanceId: string }) {
   }, [query.data, filter]);
 
   if (query.isError) {
-    // 404 on instances predating M5; anything else (unreachable, 401 without
+    // 404 on instances predating the endpoint; anything else (unreachable, 401 without
     // an admin key) gets the same degraded copy — the rest of the page works.
     return <Empty description={t('instance.config.unsupported')} />;
   }
@@ -142,7 +142,7 @@ function tabLabel(icon: React.ReactNode, text: string) {
   );
 }
 
-/** M5: instance detail page (plan §4.2). The instance comes from the :id
+/** Instance detail page. The instance comes from the :id
  * route param and is fixed for the whole page — links out pin ?i={id}. */
 export function InstanceDetailPage() {
   const { t } = useTranslation();
@@ -224,11 +224,11 @@ export function InstanceDetailPage() {
 
   const models: ModelListItem[] = modelsQuery.data?.models ?? [];
 
-  // /v2/models returns one row per (model, version); the L1 grid is one
-  // card per model (plan §3.2), so dedupe by name.
+  // /v2/models returns one row per (model, version); the grid is one
+  // card per model, so dedupe by name.
   const uniqueModels = [...new Map(models.map((m) => [m.name, m])).values()];
 
-  // L1 model entry cards (plan §3.2): the /v2/models row carries name,
+  // model entry cards: the /v2/models row carries name,
   // loaded version, status, type and total workers; health adds the version
   // count and active version. Ready/total worker split lives on the version
   // layer (VersionInfo), not at instance level.

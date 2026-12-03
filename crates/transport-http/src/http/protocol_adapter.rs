@@ -38,7 +38,7 @@ pub(crate) fn render_protocol_response(response: ProtocolResponse) -> Response {
 /// Render one codec stream frame as an SSE event.
 ///
 /// Native and OpenAI end with `data: [DONE]`; KServe/Triton generate closes
-/// the connection with no terminal marker (D9). Start frames carry response
+/// the connection with no terminal marker. Start frames carry response
 /// metadata and are consumed by the transport before the body begins.
 pub(crate) fn render_sse_frame(protocol: ClientProtocol, frame: ProtocolFrame) -> Option<Event> {
     match frame {

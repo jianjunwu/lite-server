@@ -1,5 +1,5 @@
-//! Canary pin (`x-lite-version`) extraction/validation (P5-2, 蓝图 §4.4 D16)
-//! and bidi version resolution (explicit > pin > routing_pick > active).
+//! Canary pin (`x-lite-version`) extraction/validation and bidi version
+//! resolution (explicit > pin > routing_pick > active).
 
 use super::error::err;
 use crate::registry::ModelRegistry;
@@ -7,15 +7,17 @@ use std::collections::HashMap;
 use tonic::metadata::MetadataMap;
 use tonic::Status;
 
-/// P5-2 (蓝图 §4.4, D16): 提取并校验 `x-lite-version` canary pin——metadata 优先，
-/// fallback proto headers map（bidi 无 headers map，调用方传空 map → 仅 metadata）。
+/// Extract and validate the `x-lite-version` canary pin — metadata first,
+/// falling back to the proto headers map (bidi has no headers map, so callers
+/// pass an empty map → metadata only).
 ///
-/// - `canary_override=false`（默认）→ `Ok(None)` + debug 日志：pin 完全不参与解析
-///   （连非法值也不校验，与 HTTP 侧开关关行为一致）。
-/// - 开关开：非法 pin → InvalidArgument（与 HTTP validate_version 同一守卫，B4
-///   parity）；pin 版本未注册 → NotFound。
-/// - pin 命中在当前 span 记 `pinned_version`（bidi 的 span 在解析后才创建，
-///   由调用方自行 record）。
+/// - `canary_override=false` (the default) → `Ok(None)` + debug log: the pin is
+///   not involved in resolution at all (even invalid values are not validated,
+///   matching the HTTP side when the switch is off).
+/// - Switch on: an invalid pin → InvalidArgument (the same guard as HTTP
+///   validate_version, for parity); a pin to an unregistered version → NotFound.
+/// - A pin hit records `pinned_version` on the current span (the bidi span is
+///   created after resolution, so the caller records it itself).
 pub(super) fn canary_pin(
     registry: &ModelRegistry,
     canary_override: bool,
@@ -56,11 +58,11 @@ pub(super) fn canary_pin(
     Ok(Some(pin))
 }
 
-/// Resolve the serving version for `bidi_stream` (P0-2 parity with
-/// unary/batch/stream): version="" → canary pin (P5-2, 开关开时由
-/// [`canary_pin`] 提供) → weighted routing pick (§4.3), falling
-/// back to the active version; explicit version passes through. Stamps
-/// `last_used_at` for LRU eviction on the resolved version.
+/// Resolve the serving version for `bidi_stream` (parity with
+/// unary/batch/stream): version="" → canary pin (provided by [`canary_pin`]
+/// when the switch is on) → weighted routing pick, falling back to the active
+/// version; an explicit version passes through. Stamps `last_used_at` for LRU
+/// eviction on the resolved version.
 ///
 /// The protocol layer only passes parameters — the actual routing decision
 /// is delegated to the registry (`routing_pick` / `get_active_version`).
@@ -95,7 +97,7 @@ mod tests {
     use crate::config::ModelConfig;
     use crate::registry::types::ModelType;
 
-    // --- P0-2: bidi version resolution parity (routing_pick + touch_last_used) ---
+    // --- bidi version resolution parity (routing_pick + touch_last_used) ---
 
     fn bidi_test_registry() -> ModelRegistry {
         let reg = ModelRegistry::new();
@@ -169,7 +171,7 @@ mod tests {
         assert_eq!(resolved, "2");
     }
 
-    // --- P5-2: canary_override 开关 + x-lite-version pin（蓝图 §4.4, D16）---
+    // --- canary_override switch + x-lite-version pin ---
 
     fn canary_metadata(pin: &str) -> MetadataMap {
         let mut md = MetadataMap::new();
@@ -209,7 +211,7 @@ mod tests {
         let reg = bidi_test_registry();
         let pin = canary_pin(&reg, false, "m1", &canary_metadata("1"), &HashMap::new()).unwrap();
         assert_eq!(pin, None, "canary_override=false → pin 被忽略");
-        // 非法 pin 在开关关时同样不校验、不报错。
+        // An invalid pin is likewise not validated or reported when the switch is off.
         let pin = canary_pin(&reg, false, "m1", &canary_metadata("a b"), &HashMap::new()).unwrap();
         assert_eq!(pin, None);
     }

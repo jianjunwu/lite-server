@@ -134,7 +134,7 @@ class ReportGenerator:
         """Save JSON and Markdown reports to output_dir; returns the JSON path.
 
         Model names with path separators are sanitized so the files always
-        land directly inside output_dir (audit B8).
+        land directly inside output_dir.
         """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)

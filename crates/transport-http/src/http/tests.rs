@@ -80,7 +80,7 @@ async fn test_disable_keepalive_middleware_adds_connection_close() {
     );
 }
 
-// ===== F-07: accept-error classification + injected-loop tests =====
+// ===== Accept-error classification + injected-loop tests =====
 
 #[cfg(unix)]
 #[test]
@@ -108,7 +108,7 @@ fn f07_accept_error_classification() {
     }
 }
 
-/// F-07: a stream of transient accept errors must not kill the loop;
+/// A stream of transient accept errors must not kill the loop;
 /// shutdown still ends it cleanly.
 #[cfg(unix)]
 #[tokio::test]
@@ -137,7 +137,7 @@ async fn f07_transient_accept_errors_are_retried_not_fatal() {
     );
 }
 
-/// F-07: a non-transient accept error stays fatal.
+/// A non-transient accept error stays fatal.
 #[cfg(unix)]
 #[tokio::test]
 async fn f07_fatal_accept_error_ends_the_loop() {
@@ -230,13 +230,12 @@ async fn test_without_keepalive_disabled_no_connection_close() {
     );
 }
 
-// ===== L1 (memory-leak): connection-task JoinSet must not accumulate =====
+// ===== connection-task JoinSet must not accumulate =====
 
-/// L1 reproduction (RED): `serve_tcp`'s `connections` JoinSet retains every
-/// completed connection task until shutdown (`join_next` in the shutdown
-/// branch only). Across the server's lifetime each completed connection
-/// leaves a JoinHandle behind — unbounded growth proportional to the total
-/// number of connections ever accepted.
+/// `serve_tcp`'s `connections` JoinSet must not retain every completed
+/// connection task until shutdown (`join_next` in the shutdown branch only).
+/// Otherwise each completed connection leaves a JoinHandle behind — unbounded
+/// growth proportional to the total number of connections ever accepted.
 ///
 /// The observer seam (`connection_tasks`) mirrors `connections.len()` after
 /// every spawn, so the test asserts the retained count stays bounded after
@@ -324,7 +323,7 @@ async fn l1_completed_connection_tasks_stay_bounded() {
     );
 }
 
-// ===== P-FLOW (§4.0.9) admission + body limit =====
+// ===== Admission + body limit =====
 
 /// Unconfigured `access_control.admin` is enforced as `is_loopback`
 /// (`access_control.rs:154-156`), where `is_loopback` is read from the TCP
@@ -636,7 +635,7 @@ async fn p_flow_admission_unlimited_when_cap_zero() {
 
 #[tokio::test]
 async fn p_flow_admission_holds_slot_across_unary_inference() {
-    // Regression (6f032a1, RN-13/D9-A): the middleware parked the guard in
+    // Regression: the middleware parked the guard in
     // the request-extensions cell but kept no reference in scope, and the
     // unary handlers never take it out (unlike streaming handlers). The
     // guard was dropped when the handler's extractors consumed the request
@@ -906,11 +905,11 @@ async fn test_observability_headers_on_error_responses() {
     );
 }
 
-// ===== P-MW: production stack order (observability → context_middleware) =====
+// ===== production stack order (observability → context_middleware) =====
 
 #[tokio::test]
 async fn test_context_reads_single_request_id_fill_by_observability() {
-    // 蓝图 §4.0.5: one fill, many readers — the handler's RequestContext
+    // One fill, many readers — the handler's RequestContext
     // must carry the SAME request_id observability echoes on the response,
     // and the client_ip from the request headers.
     async fn cx_handler(cx: crate::http::context::HttpContext) -> String {
@@ -959,8 +958,8 @@ async fn test_context_reads_single_request_id_fill_by_observability() {
 
 // ===== Source guards that span transport and engine layers =====
 
-/// P-MW guard: HTTP handlers read RequestContext instead of extracting the
-/// request id/client IP inline.
+/// Guard: HTTP handlers read RequestContext instead of extracting the request
+/// id/client IP inline.
 #[test]
 fn http_handlers_do_not_extract_inline() {
     for (name, src) in [
@@ -985,8 +984,8 @@ fn http_handlers_do_not_extract_inline() {
     }
 }
 
-/// B4 guard: the http.server span must stamp `endpoint.class` at creation so
-/// the per-class sampler can see it.
+/// Guard: the http.server span must stamp `endpoint.class` at creation so the
+/// per-class sampler can see it.
 #[test]
 fn http_server_span_stamps_endpoint_class() {
     let src = include_str!("mod.rs");

@@ -45,7 +45,7 @@ def main(argv=None):
     serve_parser.add_argument("--shutdown-stream-grace-ms", type=int, help="Milliseconds a stream may finish wrap-up after the shutdown cancel (must fit inside graceful-timeout with 500ms margin)")
     serve_parser.add_argument("--threads", type=int, help="Number of Tokio worker threads (default: auto = CPU cores)")
     serve_parser.add_argument("--keepalive-timeout", type=float, help="HTTP keep-alive timeout in seconds (0=disabled)")
-    # Worker resilience (§3)
+    # Worker resilience
     serve_parser.add_argument("--ejection-error-threshold", type=int, help="Consecutive errors before a worker is ejected (0=disable)")
     serve_parser.add_argument("--ejection-timeout", type=float, help="Seconds a worker stays ejected before auto-recovery")
     serve_parser.add_argument("--ejection-max-percent", type=int, help="Max %% of workers ejectable at once (1-100)")
@@ -200,7 +200,7 @@ def main(argv=None):
                                      "renamed from --profile by protocol-compat 批次 3; "
                                      "--profile is kept as a deprecated alias)")
 
-    # profile (config search; plan .claude/tune-config-search-plan.md)
+    # profile (config search)
     profile_parser = subparsers.add_parser(
         "profile",
         help="Search configuration space against a running server "
@@ -288,7 +288,7 @@ def main(argv=None):
     profile_parser.add_argument("--recover", action="store_true",
                                 help="Restore config.yaml byte-exact from a stale "
                                      ".profile.backup, then exit")
-    # Benchmark passthrough (stream/bidi/LLM/TTS/STT scenarios, plan §2.11)
+    # Benchmark passthrough (stream/bidi/LLM/TTS/STT scenarios)
     profile_stream_group = profile_parser.add_mutually_exclusive_group()
     profile_stream_group.add_argument("--stream", action="store_true", default=False)
     profile_stream_group.add_argument("--bidi", action="store_true", default=False)
@@ -685,7 +685,7 @@ def _run_concurrency_sweep(args, levels: list[int], duration, run_one) -> int:
             _print_bidi_section(result)
         results.append((c, result))
 
-        # Per-level threshold gate (A4)
+        # Per-level threshold gate
         level_rc = _check_threshold_gate(result, args)
         if level_rc == 99:
             worst_rc = 99
@@ -705,7 +705,7 @@ def _run_concurrency_sweep(args, levels: list[int], duration, run_one) -> int:
                   f"{r.p95:>8.1f} {r.p99:>8.1f} {r.max_latency:>8.1f}")
         print(f"{'='*70}")
     else:
-        # A5: all levels failed → exit 1 (consistent with single-run mode)
+        # All levels failed → exit 1 (consistent with single-run mode)
         return 1
 
     # Export sweep results
@@ -727,7 +727,7 @@ def _check_threshold_gate(result: "BenchmarkResult", args) -> int:
             violations.append(f"error rate {rate:.3f} > {args.max_error_rate}")
     if args.max_p99 is not None and result.p99 > args.max_p99:
         violations.append(f"p99 {result.p99:.2f}ms > {args.max_p99}ms")
-    # Stream thresholds (R3) — use getattr for backward compat
+    # Stream thresholds — use getattr for backward compat
     max_ttft_ms = getattr(args, "max_ttft_ms", None)
     max_rtf = getattr(args, "max_rtf", None)
     if max_ttft_ms is not None and result.stream_metrics is not None:
@@ -744,7 +744,7 @@ def _check_threshold_gate(result: "BenchmarkResult", args) -> int:
                 violations.append(
                     f"RTF p99 {rtf_p99:.2f} > {max_rtf}"
                 )
-    # goodput/SLO attainment gate (批次 4, plan §8.1 A2)
+    # goodput/SLO attainment gate
     if getattr(args, "goodput", None) is not None \
             and result.stream_metrics is not None \
             and result.stream_metrics.goodput is not None:
@@ -853,7 +853,7 @@ def _print_stream_section(result: "BenchmarkResult") -> None:
 
 
 def _print_bidi_section(result: "BenchmarkResult") -> None:
-    """Print bidi session metrics section (批次 2)."""
+    """Print bidi session metrics section."""
     bm = result.bidi_metrics
     if bm is None:
         return
@@ -914,7 +914,7 @@ def _benchmark_request_url(args) -> str:
 
 
 def _payload_source(args) -> str:
-    """Describe the payload source for the export contract (A10)."""
+    """Describe the payload source for the export contract."""
     if args.payload_random is not None:
         return f"random-template: {args.payload_random}"
     if args.payload is not None:
@@ -1018,7 +1018,7 @@ def _cmd_benchmark(args):
                           args.model_type)
             return 2
 
-    # goodput/SLO (批次 4, plan §8.1)
+    # goodput/SLO
     goodput_slo = None
     if args.goodput is not None:
         if not args.stream:
@@ -1043,7 +1043,7 @@ def _cmd_benchmark(args):
             _logger.error("--slo-attainment must be in (0, 1]")
             return 2
 
-    # tokenizer (批次 4, plan §8.2)
+    # tokenizer
     token_counter = None
     if args.tokenizer is not None:
         if not args.stream:
@@ -1272,7 +1272,7 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
 
     With ``processes > 1`` the level runs across that many OS processes
     (each with its own event loop + client); raw samples are merged exactly
-    in the parent (方案 A). ``pool`` reuses a ChildPool across levels (profile
+    in the parent. ``pool`` reuses a ChildPool across levels (profile
     trials); None spawns fresh children per level. ``min_samples`` overrides
     the engine's sample-size warning threshold (children pass 1 so only the
     merged check fires)."""
@@ -1416,7 +1416,7 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
                     metadata=grpc_metadata,
                 )
 
-            # Scenario wrappers (plan §7.2): cancel / slow-consumer injection
+            # Scenario wrappers: cancel / slow-consumer injection
             if args.cancel_after is not None:
                 from lite_server.benchmark.scenario import with_cancel_after
 
@@ -1500,7 +1500,7 @@ async def _run_benchmark_level_multiproc(args, concurrency, *, url, payloads, pa
     ``--requests``; in rate mode, ``rate / processes``) and runs the full
     transport stack in its own process + event loop.  Children return raw
     samples; ``merge_child_results`` recomputes every aggregate on the
-    union (方案 A).  ``pool`` (a ChildPool) reuses worker processes across
+    union.  ``pool`` (a ChildPool) reuses worker processes across
     levels — profile pays the spawn cost once for all trials.
     """
     from lite_server.benchmark.multiproc import (
@@ -1564,7 +1564,7 @@ async def _run_benchmark_level_multiproc(args, concurrency, *, url, payloads, pa
 def _benchmark_child_process(args, *, concurrency, url, payloads, pacing, duration,
                              goodput_slo, trust_env, child_requests=None,
                              child_rate=None, child_warmup=None):
-    """Multiprocessing-spawn entry for one benchmark level (方案 A).
+    """Multiprocessing-spawn entry for one benchmark level.
 
     Module-level (spawn pickles by reference).  Rebuilds the non-picklable
     closures (payload_factory, token_counter) from ``args``, applies the
@@ -1656,7 +1656,7 @@ def _cmd_analyze(args):
 
 
 def _cmd_profile(args):
-    """Profile config search (plan tune-config-search-plan.md): thin shell over
+    """Profile config search: thin shell over
     ProfileEngine. CLI responsibilities: arg mapping, preflight, grid
     construction, benchmark-runner assembly, checkpoint export, exit codes
     (0 success / 2 failure incl. preflight refusal, restore failure, breaker)."""
@@ -1690,7 +1690,7 @@ def _cmd_profile(args):
         validate_objective,
     )
 
-    # --recover: byte-exact restore from a stale backup, then exit (plan §2.6.1)
+    # --recover: byte-exact restore from a stale backup, then exit
     if args.recover:
         from lite_server.profile.config_writer import (
             ConfigEditError,
@@ -1755,7 +1755,7 @@ def _cmd_profile(args):
                               "[open_payload, chunk1, chunk2, ...]")
                 return 2
 
-    # Scenario params (plan §2.11): fixed per scenario, not swept
+    # Scenario params: fixed per scenario, not swept
     scenario = {
         "stream": bool(args.stream),
         "bidi": bool(args.bidi),
@@ -1793,7 +1793,7 @@ def _cmd_profile(args):
         # Loopback admin: bypass proxy env vars (macOS system proxy would
         # route localhost through the proxy and 502 every check).
         async with httpx.AsyncClient(timeout=30.0, trust_env=not _loopback) as client:
-            # 0. Resume: read the checkpoint (plan §2.10). Campaign hash must
+            # 0. Resume: read the checkpoint. Campaign hash must
             #    match — stale data for a new grid/scenario is refused.
             resumed_trials: list = []
             resume_done: set[str] = set()
@@ -1806,7 +1806,7 @@ def _cmd_profile(args):
                 resumed_trials = read_trials(args.resume)
                 resume_done = completed_keys(resumed_trials)
 
-            # 1. Preflight (hard gates, §2.4)
+            # 1. Preflight (hard gates)
             try:
                 preflight = await run_preflight(
                     admin_url=args.admin_url,
@@ -1823,7 +1823,7 @@ def _cmd_profile(args):
                 return 2
 
             # 2. Grid: declaration-state defaults, or manual mode — explicit
-            #    --sweep-knob REPLACES the defaults entirely (plan §2.3).
+            #    --sweep-knob REPLACES the defaults entirely.
             knobs = {} if args.sweep_knob else default_knobs(
                 preflight.batching_declared,
                 preflight.continuous_batching,
@@ -1871,7 +1871,7 @@ def _cmd_profile(args):
                 )
                 return 2
 
-            # 3. Objective legality matrix (§2.7): fail-fast before any run
+            # 3. Objective legality matrix: fail-fast before any run
             try:
                 validate_objective(
                     args.objective, constraints, scenario,
@@ -1919,7 +1919,7 @@ def _cmd_profile(args):
                 _logger.error("--search-mode quick does not support --resume")
                 return 2
 
-            # Stage 2 (plan §2.10): a complete checkpoint with new constraints
+            # Stage 2: a complete checkpoint with new constraints
             # re-analyzes without re-running the load.
             all_points = [ConfigPoint(values={}), *grid.config_points()]
             all_keys = {f"{trial_key_for_point(p)}@{c}" for p in all_points
@@ -1933,7 +1933,7 @@ def _cmd_profile(args):
                 )
 
             if args.search_mode == "quick":
-                # Hill climb (plan §2.5): single-key steps, bounded by
+                # Hill climb: single-key steps, bounded by
                 # --max-trials; the engine restores the baseline afterwards.
                 # The quick path bypasses engine.run(), so the backup anchor
                 # and the stale-backup gate are managed here.
@@ -1956,7 +1956,7 @@ def _cmd_profile(args):
                         engine, grid, args.objective, max_trials=args.max_trials,
                     )
                 except (KeyboardInterrupt, asyncio.CancelledError):
-                    # §2.6.1: interrupted mid-search — best-effort restore so
+                    # Interrupted mid-search — best-effort restore so
                     # the repo is never left on a swept point (the quick path
                     # bypasses engine.run()'s finally).
                     await _best_effort_restore(engine, config_path)
@@ -1982,7 +1982,7 @@ def _cmd_profile(args):
                     return 2
                 trials = resumed_trials + result.trials
 
-            # Winner retest (plan decision point 9): measure top-1 once more;
+            # Winner retest: measure top-1 once more;
             # a deviation beyond the threshold is flagged in the report.
             from lite_server.profile.rank import rank_trials
 
@@ -1995,7 +1995,7 @@ def _cmd_profile(args):
                     # engine.run()'s finally removed the .profile.backup
                     # anchor — re-anchor before measure_point edits the
                     # config, or restore() has no original bytes to return
-                    # to (B11: the repo would be left on the swept config).
+                    # to (the repo would otherwise be left on the swept config).
                     from lite_server.profile.config_writer import (
                         backup_path_for,
                         write_backup,
@@ -2050,7 +2050,7 @@ def _point_key_values(point) -> str:
 
 
 async def _best_effort_restore(engine, config_path) -> None:
-    """§2.6.1: interrupted paths (quick search / winner retest bypass
+    """Interrupted paths (quick search / winner retest bypass
     engine.run()'s finally) restore the original config best-effort. The
     backup is kept when the restore itself fails so --recover can still fix
     the repo; on success the anchor is removed for a clean exit."""
@@ -2141,7 +2141,7 @@ async def _finish_profile(args, trials, grid, campaign, scenario, constraints,
     else:
         print("\nNo trial satisfies the constraints — nothing to recommend.")
 
-    # Recommendation config diff (§2.8): original text → recommended text
+    # Recommendation config diff: original text → recommended text
     if ranking.recommendations():
         try:
             from lite_server.profile.config_writer import (
@@ -2158,7 +2158,7 @@ async def _finish_profile(args, trials, grid, campaign, scenario, constraints,
         except ConfigEditError as e:
             _logger.warning("cannot render recommendation diff: %s", e)
 
-    # --apply-recommendation (plan decision point 8): leave top-1 applied
+    # --apply-recommendation: leave top-1 applied
     if args.apply_recommendation and ranking.recommendations():
         best = ranking.recommendations()[0]
         from lite_server.profile.config_writer import edit_config
@@ -2292,7 +2292,7 @@ def _profile_measure_fn(args, client, server_pid=None, trust_env=True, pool=None
 
     async def measure(concurrency: int) -> dict:
         # Local server: sample the process tree (RSS/CPU) concurrently — the
-        # sampling window equals the measurement window (plan §2.7).
+        # sampling window equals the measurement window.
         sampler = None
         if server_pid is not None:
             from lite_server.profile.process import sample_until_cancelled

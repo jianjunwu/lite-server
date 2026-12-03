@@ -8,13 +8,13 @@ use tracing::warn;
 
 use super::*;
 
-/// E7 (batch 4④, R13/D11/R14): multi-sink validation.
-///  - `output` × `outputs` are mutually exclusive (E2 二选一);
+/// Multi-sink validation.
+///  - `output` and `outputs` are mutually exclusive;
 ///  - alias names are identifiers; each ref must be a legal sink ref
-///    (`$stepX` / `$stepX.ALIAS[.path]` / `$inputs.NAME[.path]`, R13) —
-///    refs to absentable steps are ALLOWED (the D5 null channel);
+///    (`$stepX` / `$stepX.ALIAS[.path]` / `$inputs.NAME[.path]`) —
+///    refs to absentable steps are allowed (the null channel);
 ///  - a streaming DAG with outputs must have EXACTLY one alias pointing at
-///    the streaming step (D11/R14) — outputs is then validation-only, the
+///    the streaming step — outputs is then validation-only, the
 ///    response stays the stream.
 fn validate_outputs_rules(
     steps: &[EnsembleStep],

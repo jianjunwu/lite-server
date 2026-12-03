@@ -3,7 +3,7 @@
 
 // Port block for this file: 18241-18245 (fixed — kill_stale_servers needs
 // stable ports). Must not overlap integration_test.rs (18092-18099/18212-18232),
-// audit_ensemble_stream.rs (19700段) or model_repository_test.rs (20000段).
+// audit_ensemble_stream.rs (port block 19700) or model_repository_test.rs (port block 20000).
 
 use serde_json::json;
 use std::process::{Command, Stdio};
@@ -331,7 +331,7 @@ async fn wait_ready(base: &str, model: &str) -> bool {
     false
 }
 
-/// H6: after a restart, an up-to-date extracted directory must NOT be
+/// After a restart, an up-to-date extracted directory must NOT be
 /// re-unpacked (extractall would clobber local edits) — the artifact's
 /// mtime is older than the directory it produced.
 #[tokio::test]
@@ -383,7 +383,7 @@ async fn test_lma_restart_preserves_local_edits_when_artifact_older() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-/// H6: a replaced artifact (newer mtime) must re-unpack normally —
+/// A replaced artifact (newer mtime) must re-unpack normally —
 /// the updated content lands via staging + swap.
 #[tokio::test]
 async fn test_lma_restart_reunpacks_when_artifact_newer() {

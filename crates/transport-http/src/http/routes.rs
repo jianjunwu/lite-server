@@ -58,7 +58,7 @@ async fn access_log_middleware(
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let model = model.to_string();
-    // P-XFF (评审 1.2): log the cleansed client_ip (the rate-limit key source)
+    // Log the cleansed client_ip (the rate-limit key source)
     // alongside the raw XFF (truncated) so a mis-attributed limit / forged-XFF
     // attempt is traceable back to its origin hop.
     let client_ip = request
@@ -89,7 +89,7 @@ async fn access_log_middleware(
 pub fn create_routes(shared: Arc<AppState>) -> Router {
     let mut router = Router::new();
 
-    // Built-in health probes (phase 3) — fixed HTTP-layer endpoints, not
+    // Built-in health probes — fixed HTTP-layer endpoints, not
     // overridable by @route declarations.
     router = router
         .route("/health", get(health_handler))
@@ -102,9 +102,10 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         .route("/info", get(info_handler))
         // Metrics
         .route("/metrics", get(metrics_handler))
-        // KServe V2 管理面(阶段 3,批次 3,D8):server metadata / health 别名 /
-        // 规范形状模型元数据 / bare load alias(G14)。注册前这些路径落
-        // route_fallback(404),注册后行为变化——G17 回归测试锁定。
+        // KServe V2 admin surface: server metadata / health aliases / canonical-
+        // shape model metadata / bare load alias. Before these were registered
+        // the paths fell through to route_fallback (404); registering them
+        // changes that behavior — a regression test locks it down.
         .route("/v2", get(v2_server_metadata_handler))
         .route("/v2/health/live", get(livez_handler))
         .route("/v2/health/ready", get(readyz_handler))
@@ -122,11 +123,11 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         .route("/v2/models/:model_name/versions/:version/health", get(model_health_version_handler))
         // Admin: repository index
         .route("/v2/repository/index", post(repository_index_handler))
-        // Admin: config↔disk drift report (E4, read-only)
+        // Admin: config↔disk drift report (read-only)
         .route("/v2/repository/drift", get(repository_drift_handler))
-        // Admin: load (bare aliases the active version since G14/批次 3;
-        // §4.4 删除理由——静默默认 version 1——由 alias 解析 active 取代,
-        // 不恢复静默默认)
+        // Admin: load (bare aliases the active version; the old silent default
+        // of version 1 was replaced by alias resolution to the active version
+        // and is not restored)
         .route("/v2/repository/models/:model_name/load", post(bare_load_model_handler))
         .route("/v2/repository/models/:model_name/versions/:version/load", post(load_model_handler))
         // Admin: unload (bare = active version; versioned = explicit)
@@ -136,8 +137,8 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         .route("/v2/models/:model_name/reload", post(reload_model_handler))
         .route("/v2/models/:model_name/versions/:version/reload", post(reload_version_handler))
         // Admin: upload/download/list files
-        // D1: artifact uploads are gated by `server.max_upload_bytes`
-        // (default None = unlimited, F11b), NOT by the inference body cap —
+        // Artifact uploads are gated by `server.max_upload_bytes`
+        // (default None = unlimited), NOT by the inference body cap —
         // axum 0.7.9's Multipart consumes DefaultBodyLimit, so the upload
         // routes opt out explicitly (fields stream to staging, RAM is
         // bounded without the body limit).
@@ -157,31 +158,31 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
             post(complete_upload_session))
         .route("/v2/repository/models/:model_name/versions/:version/upload-sessions/:session_id/files/:file_index/chunks/:chunk_index",
             put(put_session_chunk).route_layer(axum::extract::DefaultBodyLimit::disable()))
-        // Admin: model-level upload (F8, .lma only — version from manifest)
+        // Admin: model-level upload (.lma only — version from manifest)
         .route("/v2/repository/models/:model_name/upload",
             post(upload_model_package_handler).route_layer(axum::extract::DefaultBodyLimit::disable()))
-        // Admin: model-level download (F9, bare = active version)
+        // Admin: model-level download (bare = active version)
         .route("/v2/repository/models/:model_name/download", get(download_model_package_handler))
         // Admin: delete version
         .route("/v2/models/:model_name/versions/:version", delete(delete_version_handler))
-        // Admin: batch retire (E2) — same path as list versions, DELETE method
+        // Admin: batch retire — same path as list versions, DELETE method
         .route("/v2/models/:model_name/versions", delete(delete_versions_handler))
         // Admin: activate version
         .route("/v2/models/:model_name/versions/:version/activate", post(activate_version_handler))
-        // Admin: model version config read (M1) and merge-patch write (M2)
+        // Admin: model version config read and merge-patch write
         .route("/v2/models/:model_name/versions/:version/config",
             get(model_version_config_handler).patch(model_version_config_patch_handler))
-        // Admin: effective server config read with source labels (M5). No
+        // Admin: effective server config read with source labels. No
         // model segment → access_log_target None → classify_http_path Admin
         // (fail-closed to loopback when access_control is unconfigured).
         .route("/v2/server/config", get(server_config_handler))
-        // Admin: weighted/canary routing weights (§4.3)
+        // Admin: weighted/canary routing weights
         .route("/v2/models/:model_name/routing", put(set_routing_handler));
 
     // The inference data plane (infer/generate, SSE/WS/h2 streaming, /v1/*)
     // is NOT static here: the codecs declare it and `protocol::mount` below
-    // mounts it through `route_handler_table` (P-CORS: preflight is handled
-    // by cors_middleware, no per-route .options()).
+    // mounts it through `route_handler_table` (preflight is handled by
+    // cors_middleware, no per-route .options()).
 
     // Feature-gated routes: mounted only when their toggle is on, so a disabled
     // feature 404s at the router. Handlers are untouched — tests that build
@@ -208,14 +209,14 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
             get(compare_versions_handler),
         );
     }
-    // Custom @route dispatch (phase 2) is handled by the fallback handler
+    // Custom @route dispatch is handled by the fallback handler
     // (see http::route_fallback): exact system leaves above are matched by
     // axum; any other `/v2/models/:m/<tail>` path falls through to it and is
     // matched against the model version's declared routes. (A catch-all
     // `/{*tail}` route is rejected by matchit because `:model_name` already
     // has deeper registered children.)
 
-    // D11 P2.2: the app-owned codec registry is the single protocol
+    // The app-owned codec registry is the single protocol
     // registration point — codecs declare the data-plane RouteSpecs and mount
     // resolves each RouteHandler key in the transport handler table (missing
     // key = startup error; a feature-gated entry stays unmounted). Must run
@@ -232,7 +233,7 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         .fallback(crate::http::route_fallback)
         .method_not_allowed_fallback(crate::http::method_not_allowed_fallback);
 
-    // Panic containment (0.9.0 gate): every unary route — static admin
+    // Panic containment: every unary route — static admin
     // plane, codec data plane, and the custom-route fallback — renders a
     // panicking handler as the canonical 500 instead of dropping the
     // connection. Streaming routes are excluded inside the layer (their
@@ -333,7 +334,7 @@ fn route_handler_table(features: &FeaturesConfig) -> RouteHandlerTable<Arc<AppSt
             method_router(m, ws_decoupled_version_handler)
         }),
     );
-    // D3: h2 bidi endpoints — gated on streaming + http_bidi (default true).
+    // h2 bidi endpoints — gated on streaming + http_bidi (default true).
     let bidi = features.streaming && features.http_bidi;
     table.insert(
         RouteHandler::H2Bidi,
@@ -642,14 +643,14 @@ mod tests {
         assert_eq!(access_log_target("/v2/repository/index"), None);
         assert_eq!(access_log_target("/health"), None);
         assert_eq!(access_log_target("/v2/models/"), None);
-        // 批次 3 新增路由:全部 admin 类,不落 inference 日志
+        // Newly added routes: all admin-class, never access-logged as inference
         assert_eq!(access_log_target("/v2"), None);
         assert_eq!(access_log_target("/v2/health/live"), None);
         assert_eq!(access_log_target("/v2/health/ready"), None);
-        assert_eq!(access_log_target("/v2/models/m"), None); // 模型元数据
-        assert_eq!(access_log_target("/v2/models/m/versions/2"), None); // versioned 元数据
+        assert_eq!(access_log_target("/v2/models/m"), None); // model metadata
+        assert_eq!(access_log_target("/v2/models/m/versions/2"), None); // versioned metadata
         assert_eq!(access_log_target("/v2/repository/models/m/load"), None); // bare load
-                                                                             // 批次 4:generate 归 inference 族(同 /events 流式日志)
+                                                                             // generate belongs to the inference family (streaming logs like /events)
         assert_eq!(
             access_log_target("/v2/models/m/generate"),
             Some(("m", None))

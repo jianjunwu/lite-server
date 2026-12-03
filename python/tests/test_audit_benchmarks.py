@@ -1,6 +1,6 @@
-"""Audit tests for benchmarks/scripts — defects found during /audit review.
+"""Regression tests for benchmarks/scripts — defects found during review.
 
-B1 (fallback api_path mismatch) is now fixed — the test passes and serves
+The fallback api_path mismatch is now fixed — the test passes and serves
 as regression coverage.
 """
 
@@ -24,12 +24,12 @@ def run_litserve():
 
 
 # ---------------------------------------------------------------------------
-# B1 — LitServe fallback must serve at the api_path compare.py benchmarks
+# LitServe fallback must serve at the api_path compare.py benchmarks
 #      against: /v2/models/{args.model}/infer
 # ---------------------------------------------------------------------------
 
 class TestAuditB1_FallbackApiPathMismatch:
-    """B1 (P1, fixed): the fallback built-in must serve at the requested
+    """The fallback built-in must serve at the requested
     model's api_path, so wait_for_server sees a healthy server."""
 
     def test_fallback_api_path_matches_requested_model(self, run_litserve):

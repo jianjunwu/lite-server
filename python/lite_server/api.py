@@ -38,7 +38,7 @@ class _MetricSpec:
 
 
 class ResponseSender(Protocol):
-    """Push handle handed to :meth:`LitAPI.predict_decoupled` (P9-1).
+    """Push handle handed to :meth:`LitAPI.predict_decoupled`.
 
     The model calls ``await send(obj)`` per chunk and ``await close()`` to
     end the stream. After ``close()`` or a server-side cancel, ``closed`` is
@@ -177,7 +177,7 @@ class LitAPI:
         self._metric_specs: List[_MetricSpec] = []
         self._metric_values: List[Tuple[int, float]] = []
         self._metric_lock = threading.Lock()
-        # M4: latest accelerator reading per (device, accel); drained into the
+        # Latest accelerator reading per (device, accel); drained into the
         # next response's Metrics proto (see report_accelerator_metrics).
         self._accelerator_readings: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
@@ -239,7 +239,7 @@ class LitAPI:
 
         To access per-request context, declare a second parameter named
         exactly ``ctx``.  In single-request mode ``ctx`` is one
-        :class:`RequestContext`; in batch mode (when ``batch`` /
+        class:`RequestContext`; in batch mode (when ``batch`` /
         ``unbatch`` are overridden) it is a ``list[RequestContext]``
         aligned with the batch, and ``x`` is the batched input.
         """
@@ -344,7 +344,7 @@ class LitAPI:
         memory_total_bytes: float | None = None,
         temperature_celsius: float | None = None,
     ) -> None:
-        """Report a vendor-neutral accelerator reading (M4).
+        """Report a vendor-neutral accelerator reading.
 
         Readings are device-scoped, not request-scoped: each call overwrites
         the buffered reading for its ``(device, accel)`` pair, and the latest
@@ -426,7 +426,7 @@ class LitAPI:
         raise NotImplementedError
 
     async def predict_decoupled(self, data: Any, sender: "ResponseSender") -> None:
-        """Decoupled 1:N inference (P9-1 DecoupledInfer).
+        """Decoupled 1:N inference.
 
         Unlike :meth:`stream_predict` (a generator the worker *pulls* from),
         the model receives a push ``sender`` handle and may **return before

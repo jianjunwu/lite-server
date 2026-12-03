@@ -7,7 +7,7 @@
 use std::sync::Arc;
 pub use transport_common::admission::{AdmissionCounter, AdmissionGuard, AdmissionPriority};
 
-/// RN-13 (resource-leak-plan, D9-A): transfer cell for the admission guard.
+/// Transfer cell for the admission guard.
 ///
 /// The HTTP admission middleware parks the guard in this cell (a clone rides
 /// the request extensions, one stays in the middleware scope). Streaming

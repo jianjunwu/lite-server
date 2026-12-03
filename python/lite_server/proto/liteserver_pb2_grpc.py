@@ -71,7 +71,7 @@ class LiteServerServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def DecoupledInfer(self, request, context):
-        """P9-1 (蓝图 §4.4, D18): one request → worker pushes N async responses
+        """One request → worker pushes N async responses
         over a long-lived channel whose lifetime the model controls (returns
         before close). Reuses the ZMQ stream mechanism with StreamOpen.decoupled.
         """
@@ -205,12 +205,13 @@ class LiteServer(object):
 
 
 class AdminStub(object):
-    """===== Admin Service (P6, 蓝图 §4.1) =====
+    """===== Admin Service =====
 
     18 RPCs mirroring the HTTP admin REST surface. Additive ONLY: a new service
-    and new messages; no existing message/field is touched (proto 双用途 gRPC+ZMQ，
-    additive 对 ZMQ wire 向后安全). gRPC reflection (评审低#12) 已实现：opt-in
-    配置 `grpc.reflection: true`（默认关），见 src/grpc/reflection.rs。
+    and new messages; no existing message/field is touched (proto serves both gRPC
+    and ZMQ; additive changes are backward-safe on the ZMQ wire). gRPC reflection
+    is implemented: opt-in config `grpc.reflection: true` (off by default), see
+    src/grpc/reflection.rs.
     """
 
     def __init__(self, channel):
@@ -327,12 +328,13 @@ class AdminStub(object):
 
 
 class AdminServicer(object):
-    """===== Admin Service (P6, 蓝图 §4.1) =====
+    """===== Admin Service =====
 
     18 RPCs mirroring the HTTP admin REST surface. Additive ONLY: a new service
-    and new messages; no existing message/field is touched (proto 双用途 gRPC+ZMQ，
-    additive 对 ZMQ wire 向后安全). gRPC reflection (评审低#12) 已实现：opt-in
-    配置 `grpc.reflection: true`（默认关），见 src/grpc/reflection.rs。
+    and new messages; no existing message/field is touched (proto serves both gRPC
+    and ZMQ; additive changes are backward-safe on the ZMQ wire). gRPC reflection
+    is implemented: opt-in config `grpc.reflection: true` (off by default), see
+    src/grpc/reflection.rs.
     """
 
     def GetInfo(self, request, context):
@@ -402,9 +404,9 @@ class AdminServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def DeleteVersion(self, request, context):
-        """Repository lifecycle (model-upload-and-retire plan: G3 + E5 + F3) —
+        """Repository lifecycle —
         delete/drift parity with the HTTP endpoints of the same name, plus
-        file transfer RPCs. Additive-only, same as the P6 block above.
+        file transfer RPCs. Additive-only, same as the Admin block above.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -447,7 +449,7 @@ class AdminServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def GetModelConfig(self, request, context):
-        """M1 (admin-enhancement plan): model version config read — mirrors
+        """Model version config read — mirrors
         GET /v2/models/:m/versions/:v/config. Additive-only.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -455,7 +457,7 @@ class AdminServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def UpdateModelConfig(self, request, context):
-        """M2: model version config write — mirrors
+        """Model version config write — mirrors
         PATCH /v2/models/:m/versions/:v/config. Additive-only.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -463,7 +465,7 @@ class AdminServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def GetServerConfig(self, request, context):
-        """M5: server config read with source labels — mirrors
+        """Server config read with source labels — mirrors
         GET /v2/server/config. Additive-only.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -586,12 +588,13 @@ def add_AdminServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class Admin(object):
-    """===== Admin Service (P6, 蓝图 §4.1) =====
+    """===== Admin Service =====
 
     18 RPCs mirroring the HTTP admin REST surface. Additive ONLY: a new service
-    and new messages; no existing message/field is touched (proto 双用途 gRPC+ZMQ，
-    additive 对 ZMQ wire 向后安全). gRPC reflection (评审低#12) 已实现：opt-in
-    配置 `grpc.reflection: true`（默认关），见 src/grpc/reflection.rs。
+    and new messages; no existing message/field is touched (proto serves both gRPC
+    and ZMQ; additive changes are backward-safe on the ZMQ wire). gRPC reflection
+    is implemented: opt-in config `grpc.reflection: true` (off by default), see
+    src/grpc/reflection.rs.
     """
 
     @staticmethod

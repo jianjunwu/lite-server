@@ -169,7 +169,7 @@ function ModelCard({
   const workersReady = loaded.reduce((sum, v) => sum + v.workers.ready, 0);
   const workersTotal = loaded.reduce((sum, v) => sum + v.workers.total, 0);
 
-  // L2 live chips (plan §4): QPS/queue/RSS/streams summed across the model's
+  // live chips: QPS/queue/RSS/streams summed across the model's
   // versions, p99 maxed — same sumField/maxField policy as MetricsPage.
   const live = useMemo(() => {
     const entries = Object.values(latestByVersion);
@@ -354,8 +354,8 @@ export function ModelsPage() {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'all' | MergedModelStatus>('all');
 
-  // One page-level timeline poll feeds the L2 chips and the expanded
-  // version-card grid (plan §8) — no per-card timeline requests.
+  // One page-level timeline poll feeds the chips and the expanded
+  // version-card grid — no per-card timeline requests.
   const timelineQuery = useTimelineAll(instanceId, 10_000);
   const latestByModel = useMemo(() => {
     const map: Record<string, Record<string, TimelineEntry>> = {};

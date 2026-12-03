@@ -535,10 +535,10 @@ async fn shutdown_must_deliver_terminal_error_to_inflight_streams() {
     let _ = worker.join();
 }
 
-// 回归防护: actor 曾以 try_recv + poll(100ms)/rcvtimeo(100ms) 交替轮询,
-// 空闲周期 200ms —— 低并发(串行)请求每个恒定 +~200ms(0.7.7 基线实测
-// c=1 p50=203ms)。命令通道接入 inproc wake socket 后,空闲往返必须远
-// 低于一个 poll 周期。
+// Regression guard: the actor used to alternate try_recv with poll(100ms)/
+// rcvtimeo(100ms), adding a constant ~200ms per low-concurrency (serial)
+// request (0.7.7 baseline: c=1 p50=203ms). After the inproc wake socket joined
+// the command channel, the idle round trip must be far below one poll tick.
 #[tokio::test]
 async fn idle_unary_round_trip_not_gated_by_actor_poll_tick() {
     #[cfg(unix)]
@@ -991,11 +991,13 @@ async fn send_raw_is_fire_and_forget_for_bidi_chunks() {
     let _ = worker.join();
 }
 
-// ── F4/F6 闸门测试 ──────────────────────────────────────────────────
-// 决定走 Strategy 1(复用 bound PAIR socket)还是 Strategy 2(可换 slot + 代际 endpoint)。
-// 声称: `WorkerZmqClient` 的 bound PAIR socket 在对端(worker 进程)死后,
-//   不重 bind 即可接受新对端连接、流量恢复。
-// 绿 → Strategy 1 可行且最简(respawn 不新建 client);红 → 走 Strategy 2。
+// ── Strategy 1/2 gate test ──────────────────────────────────────────
+// Decides between Strategy 1 (reuse the bound PAIR socket) and Strategy 2
+// (replaceable slot + generation endpoint). Claim: after the peer (worker
+// process) dies, the `WorkerZmqClient` bound PAIR socket can accept a new peer
+// connection and resume traffic without rebinding.
+// Green → Strategy 1 is viable and simplest (respawn creates no new client);
+// red → Strategy 2.
 #[tokio::test]
 async fn bound_pair_survives_peer_death_and_reconnect() {
     #[cfg(unix)]
@@ -1010,9 +1012,10 @@ async fn bound_pair_survives_peer_death_and_reconnect() {
     #[cfg(windows)]
     let endpoint = format!("tcp://127.0.0.1:{}", 32000 + std::process::id() % 1000);
 
-    // 回一个 echo(uid)+ 标记 data 的 Single 响应后退出(= worker 进程死亡:
-    // socket 与 ctx 逆序释放)。注意 ctx 必须与 s 同为函数局部、不可放入子作用域,
-    // 否则 ctx 先于 socket 释放会 use-after-free。
+    // Respond to one echo(uid) + marked-data Single request, then exit (= worker
+    // process death: socket and ctx released in reverse order). Note that ctx
+    // must stay function-local with s, never in a child scope — otherwise ctx
+    // could be released before the socket, causing a use-after-free.
     fn run_worker(endpoint: String, marker: &'static [u8]) {
         let ctx = zmq::Context::new();
         let s = ctx.socket(zmq::PAIR).expect("worker socket");
@@ -1042,13 +1045,14 @@ async fn bound_pair_survives_peer_death_and_reconnect() {
         let _ = s.send(resp.encode_to_vec(), 0);
     }
 
-    // Strategy 1 要复用的 bound 端(真实 actor,带 wake socket + poll 循环)。
+    // The bound end Strategy 1 would reuse (a real actor with a wake socket and
+    // poll loop).
     let client = WorkerZmqClient::new(endpoint.clone());
 
-    // ── peer-1:连接、答一个请求后死亡 ──
+    // ── peer-1: connect, answer one request, then die ──
     let ep = endpoint.clone();
     let w1 = std::thread::spawn(move || run_worker(ep, b"{\"peer\":1}"));
-    tokio::time::sleep(Duration::from_millis(200)).await; // 让 bind + connect 建立
+    tokio::time::sleep(Duration::from_millis(200)).await; // Let bind + connect establish
 
     let r1 = client
         .send_with_timeout(
@@ -1064,14 +1068,16 @@ async fn bound_pair_survives_peer_death_and_reconnect() {
         .await
         .expect("peer-1 send");
     assert_eq!(r1.uid, "peer-1");
-    let _ = w1.join(); // peer-1 彻底死亡(对端 socket 关闭)
+    let _ = w1.join(); // peer-1 is fully dead (the peer socket closed)
 
-    // ── peer-2 连同一 endpoint:若 bound PAIR 接受新对端,Strategy 1 成立 ──
+    // ── peer-2 connects to the same endpoint: if the bound PAIR accepts a new
+    // peer, Strategy 1 holds ──
     let ep = endpoint.clone();
     let w2 = std::thread::spawn(move || run_worker(ep, b"{\"peer\":2}"));
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // 决定性 recv:若 bound actor 没接受 peer-2,send 在此超时返回 Err。
+    // Decisive recv: if the bound actor did not accept peer-2, send times out
+    // here with Err.
     let r2 = client
         .send_with_timeout(
             pb::Request {

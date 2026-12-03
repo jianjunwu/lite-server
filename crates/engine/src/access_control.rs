@@ -1,14 +1,13 @@
-//! P7-1 endpoint-class access control (蓝图 §4.2, D13/D14).
+//! Endpoint-class access control.
 //!
 //! Coarse gate in front of every HTTP route and gRPC RPC, keyed by endpoint
 //! CLASS (`Admin` / `Inference` / `Health`) × protocol (`http` / `grpc`).
 //! Default (unconfigured) is **fail-closed for admin** (loopback only) and
-//! **public for inference/health** — see D14. This is independent of, and stacks
-//! in front of, the per-model `policies.auth` gate (`enforce_auth`).
+//! **public for inference/health**. This is independent of, and stacks in front
+//! of, the per-model `policies.auth` gate (`enforce_auth`).
 //!
 //! loopback is decided from the transport peer address, NEVER from `X-Forwarded-
-//! For` (XFF is client-forgable; aligned with P-XFF). UDS has no peer address →
-//! treated as loopback.
+//! For` (XFF is client-forgable). UDS has no peer address → treated as loopback.
 
 use crate::callback::Protocol;
 use crate::config::{AccessControlConfig, EndpointControl};
@@ -25,8 +24,8 @@ pub enum EndpointClass {
 }
 
 impl EndpointClass {
-    /// OTel span 属性 `endpoint.class` 的取值（P-TRACE 分类采样，
-    /// telemetry::otel::PerClassSampler 依据此值分流采样率）。
+    /// Value of the OTel span attribute `endpoint.class` (the per-class sampler
+    /// uses it to choose the sampling rate).
     pub fn as_str(&self) -> &'static str {
         match self {
             EndpointClass::Admin => "admin",
@@ -61,8 +60,8 @@ enum ResolvedControl {
     Unconfigured,
     Public,
     /// Require a key: compare the named header to `secret` in constant time.
-    /// `fingerprint` = SHA-256 hex 前缀（12 字符）of `secret`——审计归因用
-    /// （D27），日志不落密钥本体。
+    /// `fingerprint` = 12-char SHA-256 hex prefix of `secret` for audit
+    /// attribution; the secret itself never reaches logs.
     Key {
         header: String,
         secret: Vec<u8>,
@@ -297,7 +296,7 @@ impl AccessControl {
 
     /// True if the admin class would deny a non-loopback peer under the current
     /// policy — used by startup pre-checks to warn operators who relied on the
-    /// pre-P7-1 "bind = open" admin behavior (蓝图 §6.2 迁移保障).
+    /// legacy "bind = open" admin behavior.
     pub fn admin_denies_non_loopback(&self) -> bool {
         matches!(
             self.cell(EndpointClass::Admin, ProtocolAxis::Http),
@@ -308,9 +307,10 @@ impl AccessControl {
         )
     }
 
-    /// SHA-256 指纹（12 hex）of the configured key for (class, protocol)——
-    /// 审计归因（D27 key 指纹字段）：标识用了哪把 key（轮换前后可区分），
-    /// 日志不落密钥本体。非 key 模式（public/未配置）返回 None。
+    /// 12-char SHA-256 hex fingerprint of the configured key for (class,
+    /// protocol) — audit attribution: identifies which key was used
+    /// (distinguishable across rotations) without logging the secret. None in
+    /// non-key modes (public/unconfigured).
     pub fn key_fingerprint(&self, class: EndpointClass, protocol: Protocol) -> Option<&str> {
         match self.cell(class, protocol_axis(protocol)) {
             ResolvedControl::Key { fingerprint, .. } => Some(fingerprint),
@@ -428,15 +428,18 @@ pub fn ct_contains(keys: &[String], value: &str) -> bool {
     found
 }
 
-/// OpenAI-compact 专属鉴权门(openai-compact 方案 2026-08-09):只锁 /v1
-/// 5 端点,不影响其他协议。与 access-control Key 模式共享 EndpointControl
-/// 形状与常量时间比对,差异:header 为 `authorization` 时接受 `Bearer <key>`
-/// (RFC 6750 剥前缀后比对,官方 openai SDK 的标准形式),无 loopback 豁免
-/// (配了就要 key,本地开发不配即可)。由 /v1 路由 handler 入口的
-/// check_openai_gate 独家消费;解析在启动期完成(缺 secret 源 fail-fast)。
+/// OpenAI-compact-only auth gate: locks only the /v1 endpoints, leaving other
+/// protocols unaffected. Shares the EndpointControl shape and constant-time
+/// comparison with access-control Key mode; the difference is that an
+/// `authorization` header accepts `Bearer <key>` (prefix stripped per RFC 6750,
+/// the standard form used by the official OpenAI SDK), with no loopback
+/// exemption (configured means a key is required; local development can omit
+/// it). Consumed exclusively by check_openai_gate at the /v1 route handler
+/// entry; parsing completes at startup (fail-fast on a missing secret source).
 ///
-/// 常量时间性质:header 缺失/scheme 存在性在线上本就可见,提前返回不泄漏
-/// secret;secret 字节始终经 `ct_eq` 全量比对。
+/// Constant-time property: a missing header or scheme presence is already
+/// visible on the wire, so early returns leak no secret; secret bytes always go
+/// through a full `ct_eq` comparison.
 #[derive(Debug, Clone)]
 pub struct OpenaiAuthGate {
     header: String,
@@ -491,7 +494,7 @@ impl OpenaiAuthGate {
         ct_eq(presented.as_bytes(), &self.secret)
     }
 
-    /// 401 归因消息用(不落密钥本体)。
+    /// Used in the 401 attribution message (never logs the secret).
     pub fn header_name(&self) -> &str {
         &self.header
     }
@@ -550,12 +553,13 @@ pub fn access_log_target(path: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
-/// Classify an HTTP request path into an endpoint class (蓝图 §4.2). Health
+/// Classify an HTTP request path into an endpoint class. Health
 /// probes are an exact allowlist; inference = anything `access_log_target`
 /// treats as a model inference/custom-route path; everything else is admin.
 pub fn classify_http_path(path: &str) -> EndpointClass {
-    // /v2/health/live|ready 是 livez/readyz 的别名路由(routes.rs,批次 3)
-    // ——k8s 探针/KServe SDK 远程探活的目标路径,与本体同类(审计修复 B6)。
+    // /v2/health/live|ready are alias routes for livez/readyz — k8s probes
+    // and KServe SDK remote liveness target them, so they share the originals'
+    // class.
     if matches!(
         path,
         "/health" | "/livez" | "/readyz" | "/startupz" | "/v2/health/live" | "/v2/health/ready"
@@ -565,8 +569,8 @@ pub fn classify_http_path(path: &str) -> EndpointClass {
     if access_log_target(path).is_some() {
         return EndpointClass::Inference;
     }
-    // 批次 5(openai-compact):/v1/* 归 inference 族——否则 fail-closed
-    // 默认把 /v1 当 Admin,拒绝公共访问。
+    // /v1/* belongs to the inference family — otherwise the fail-closed
+    // default would treat /v1 as Admin and reject public access.
     if path.starts_with("/v1/") {
         return EndpointClass::Inference;
     }
@@ -576,8 +580,9 @@ pub fn classify_http_path(path: &str) -> EndpointClass {
 /// Convenience alias used by callers that already hold the shared policy.
 pub type SharedAccessControl = Arc<AccessControl>;
 
-/// SHA-256 hex 前缀（12 字符）of a secret。高熵 API key 的截断哈希可安全
-/// 入日志做归因；与 tls.rs 证书指纹同族（sha2 直依赖）。
+/// 12-char SHA-256 hex prefix of a secret. A truncated hash of a high-entropy
+/// API key is safe to log for attribution; same family as the TLS certificate
+/// fingerprints in tls.rs (sha2 direct dependency).
 fn secret_fingerprint(secret: &[u8]) -> String {
     use sha2::Digest;
     use std::fmt::Write as _;
@@ -617,12 +622,12 @@ mod tests {
         }
     }
 
-    // ===== default semantics (D14 fail-closed admin) =====
+    // ===== Default semantics (fail-closed admin) =====
 
     #[test]
     fn classify_http_path_v1_is_inference() {
-        // 批次 5(openai-compact):/v1/* 归 inference 族——否则 fail-closed
-        // 默认把 /v1 当 Admin,拒绝公共访问。
+        // /v1/* belongs to the inference family — otherwise the fail-closed
+        // default would treat /v1 as Admin and reject public access.
         assert_eq!(
             classify_http_path("/v1/chat/completions"),
             EndpointClass::Inference
@@ -639,12 +644,13 @@ mod tests {
         );
     }
 
-    /// /audit protocol-compat 举证(2026-08-08,当前 FAIL):
-    /// /v2/health/live|ready 是 livez/readyz 的别名路由(routes.rs:117-118,
-    /// 批次 3 为 k8s 探针/KServe 生态而加),但分类落 Admin——默认
-    /// fail-closed 下非 loopback 探针被 401 拒绝,draining_gate 的探针
-    /// 豁免表(http/mod.rs draining_gate)同样不含这两个路径,排水期
-    /// liveness 别名 503 会诱发 k8s 误杀。别名应与本体同类(Health)。
+    /// Audit protocol-compat evidence: /v2/health/live|ready are alias routes
+    /// for livez/readyz (routes.rs:117-118, added for k8s probes/KServe
+    /// ecosystem), but they used to classify as Admin — under the default
+    /// fail-closed policy a non-loopback probe got 401, and the draining gate's
+    /// probe exemption table (http/mod.rs draining_gate) did not include these
+    /// two paths either, so a draining-period liveness alias 503 could trigger
+    /// a k8s false kill. Aliases must share the originals' class (Health).
     #[test]
     fn test_audit_v2_health_aliases_classify_as_health() {
         assert_eq!(classify_http_path("/v2/health/live"), EndpointClass::Health);
@@ -944,7 +950,7 @@ mod tests {
         assert!(!ac.admin_denies_non_loopback());
     }
 
-    // ===== D27 key 指纹（审计归因）=====
+    // ===== Key fingerprint (audit attribution) =====
 
     #[test]
     fn key_fingerprint_is_sha256_prefix_of_configured_secret() {
@@ -961,12 +967,13 @@ mod tests {
             .expect("key 模式必须有指纹");
         assert_eq!(fp.len(), 12);
         assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
-        // 与 secret 的 SHA-256 前缀一致（独立重算，防实现自证）
+        // Matches the SHA-256 prefix of the secret (recomputed independently,
+        // so the implementation does not prove itself)
         use sha2::Digest;
         let digest = sha2::Sha256::digest(b"secret-token-123");
         let expected: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(fp, expected);
-        // 不落明文
+        // No plaintext
         assert!(!fp.contains("secret"));
     }
 
@@ -1008,13 +1015,13 @@ mod tests {
             ac.key_fingerprint(EndpointClass::Admin, Protocol::Http),
             None
         );
-        // 未配置 → None
+        // Unconfigured → None
         let ac = AccessControl::default();
         assert_eq!(
             ac.key_fingerprint(EndpointClass::Admin, Protocol::Http),
             None
         );
-        // key 只配在 http 轴时 grpc 轴 → None
+        // Key configured only on the http axis → grpc axis returns None
         let ac = AccessControl::build(&AccessControlConfig {
             admin: ProtocolControl {
                 http: Some(key_ctrl("x-admin-key", "tok")),
@@ -1050,12 +1057,13 @@ mod tests {
         );
     }
 
-    // ===== OpenaiAuthGate(openai-compact 专属门,只锁 /v1 5 端点)=====
+    // ===== OpenaiAuthGate (locks only the /v1 endpoints) =====
     //
-    // 与 access-control Key 模式共享 EndpointControl 形状与常量时间比对,
-    // 差异:header 为 authorization 时接受 `Bearer <key>`(RFC 6750 剥前缀),
-    // 无 loopback 豁免(配了就要 key),由 /v1 路由 handler 入口的
-    // check_openai_gate 独家消费。
+    // Shares the EndpointControl shape and constant-time comparison with
+    // access-control Key mode; the difference is that an `authorization` header
+    // accepts `Bearer <key>` (RFC 6750 prefix stripped), with no loopback
+    // exemption (configured means a key is required). Consumed exclusively by
+    // check_openai_gate at the /v1 route handler entry.
 
     fn gate_ctrl(header: &str, secret: &str) -> EndpointControl {
         EndpointControl::Key {
@@ -1079,11 +1087,12 @@ mod tests {
         let gate = OpenaiAuthGate::build(Some(&gate_ctrl("authorization", "sk-secret")))
             .unwrap()
             .expect("key 模式必须产出 gate");
-        // 官方 openai SDK 的标准形式:Authorization: Bearer <key>。
+        // Official OpenAI SDK form: Authorization: Bearer <key>.
         assert!(gate.check(lookup(&hdrs(&[("authorization", "Bearer sk-secret")]))));
-        // RFC 6750 scheme 大小写不敏感。
+        // The RFC 6750 scheme is case-insensitive.
         assert!(gate.check(lookup(&hdrs(&[("authorization", "bearer sk-secret")]))));
-        // 裸值等值保留(直接配完整 "Bearer xxx" 的兼容)。
+        // A raw value matches verbatim (compatibility with configuring the full
+        // "Bearer xxx").
         assert!(gate.check(lookup(&hdrs(&[("authorization", "sk-secret")]))));
     }
 
@@ -1100,8 +1109,8 @@ mod tests {
 
     #[test]
     fn openai_gate_non_authorization_header_raw_only() {
-        // 自定义 header(如 x-api-key)保持 access-control 语义:全值比对,
-        // 不剥 Bearer。
+        // A custom header (e.g. x-api-key) keeps access-control semantics:
+        // full-value comparison, no Bearer stripping.
         let gate = OpenaiAuthGate::build(Some(&gate_ctrl("x-api-key", "k")))
             .unwrap()
             .unwrap();
@@ -1111,9 +1120,10 @@ mod tests {
 
     #[test]
     fn openai_gate_configured_header_case_insensitive_for_scheme() {
-        // 配置写 "Authorization" 时同样启用 Bearer 语义(eq_ignore_ascii_case)。
-        // header 查找本身的大小写不敏感由生产 HeaderMap 提供(HashMap 测试
-        // impl 是大小写敏感的),这里只验证 gate 的 scheme 判定。
+        // Configuring "Authorization" also enables Bearer semantics
+        // (eq_ignore_ascii_case). Header lookup case-insensitivity itself comes
+        // from the production HeaderMap (the HashMap test impl is
+        // case-sensitive); this only verifies the scheme check.
         let gate = OpenaiAuthGate::build(Some(&gate_ctrl("Authorization", "sk-x")))
             .unwrap()
             .unwrap();

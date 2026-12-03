@@ -1,4 +1,4 @@
-//! Panic containment at the unary HTTP request boundary (0.9.0 gate).
+//! Panic containment at the unary HTTP request boundary.
 //!
 //! axum/hyper do not catch panics for you (see transport-common
 //! `shutdown.rs`): a panic in a unary handler, codec, or use case unwinds
@@ -89,7 +89,7 @@ async fn unary_panic_containment(request: Request, next: Next) -> Response {
                 panic = %panic,
                 "contained a panic in a unary HTTP handler"
             );
-            // F-17 parity with route_fallback: KServe dataplane URLs get the
+            // Parity with route_fallback: KServe dataplane URLs get the
             // flat `{"error": ...}` body, everything else the Legacy
             // envelope.
             let protocol = if path.starts_with("/v2/") {

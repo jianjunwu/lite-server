@@ -527,11 +527,10 @@ pub(crate) async fn execute_step(
         })?;
 
     if mv.model_type == ModelType::Ensemble {
-        // E1 (batch 3): nested ensemble — recurse with depth+1, the SAME
-        // version snapshot (D36: a parent and child resolving the same model
-        // share one resolution) and the shared parent deadline (E1: 递归共享
-        // 父 deadline). The child request is the step's assembled payload
-        // (params already merged, E3) re-materialized as a value.
+        // Nested ensemble — recurse with depth+1, the SAME version snapshot
+        // (a parent and child resolving the same model share one resolution)
+        // and the shared parent deadline. The child request is the step's
+        // assembled payload (params already merged) re-materialized as a value.
         if contains_ancestor(ancestors, &step.model, &resolved_version) {
             return Err(AppError::InvalidRequestBody(format!(
                 "ensemble recursion detected: {} v{} is already on the active nesting chain",
@@ -686,7 +685,7 @@ pub(crate) async fn execute_step(
         )));
     }
 
-    // P-TRACE (蓝图 §4.3 ensemble 接线，防 trace 断裂): the sub-step RequestMeta
+    // Ensemble span wiring, to keep traces intact: the sub-step RequestMeta
     // would otherwise carry empty headers, orphaning every step span from the
     // parent request trace. Build a child `ensemble.step` span linked to the
     // current (parent) trace and build the meta INSIDE the span — the single
@@ -694,7 +693,7 @@ pub(crate) async fn execute_step(
     // worker spans land as children of the step (request_id is already
     // `{parent}:{step}`, trace follows the same shape).
     let mut step_headers = HashMap::new();
-    // D42 (R23): seed from the parent request pool FIRST — the two blocks
+    // Seed from the parent request pool FIRST — the two blocks
     // below overwrite, so a server-set header always wins over a forwarded one.
     seed_forwarded_headers(&mut step_headers, &step.forward_headers, request_headers);
     // B3 (E7): when the step input is binary, tell the worker via content-type.

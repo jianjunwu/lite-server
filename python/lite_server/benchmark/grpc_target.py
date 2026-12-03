@@ -1,10 +1,10 @@
-"""gRPC streaming target for benchmark engine (批次 1c, plan §2.5.3/§3.4).
+"""gRPC streaming target for benchmark engine.
 
 Consumes ``StreamInfer`` / ``DecoupledInfer`` RPCs and yields ``StreamChunk``
 instances.  All ``grpc`` / pb2_grpc imports are function-local (grpcio is a
 dev dependency, not a package dependency).
 
-Error mapping keeps the four-bucket vocabulary (plan §2.5.3):
+Error mapping keeps the four-bucket vocabulary:
 ``UNAVAILABLE`` → connect, ``DEADLINE_EXCEEDED`` → timeout, every other
 non-OK status → ``RequestGrpcError`` (kind ``"status"``).
 """

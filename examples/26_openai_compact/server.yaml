@@ -10,11 +10,11 @@ orchestration:
     - chat
     - embed
 
-# openai-compact(/v1) 专属鉴权(可选,默认不启用):
-# 只锁 /v1 5 端点,不影响 /v2、gRPC、自定义路由与 admin;无 loopback 豁免。
-# 单 key 支持;轮换改环境变量即可。与 per-model policies.auth 独立叠加。
+# Openai-compact (v1) dedicated auth (optional, disabled by default):
+# Locks only the 5 /v1 endpoints; does not affect /v2, gRPC, custom routes or admin; no loopback exemption.
+# Single-key support; rotate by changing the env var. Stacks independently with per-model policies.auth.
 # openai_compact:
 #   auth:
 #     mode: key
-#     key: authorization          # OpenAI 标准:Authorization: Bearer <key>
-#     value_env: OPENAI_API_KEY   # 或 value: "sk-..." / value_file: <路径>
+# key: authorization # OpenAI standard: Authorization: Bearer <key>
+# value_env: OPENAI_API_KEY # or value: "sk-..." / value_file: <path>

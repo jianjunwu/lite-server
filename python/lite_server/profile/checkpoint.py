@@ -1,9 +1,9 @@
-"""Trial records and campaign hashing (plan §2.8).
+"""Trial records and campaign hashing.
 
 Trial granularity = (config point, concurrency level); each trial is one JSON
 record, i.e. the checkpoint. campaign_hash(model + version + knob set +
 scenario + metric caliber) guards `--resume` against reusing old data for a
-new grid (used by batch 2; fields land in batch 1).
+new grid.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from pathlib import Path
 # conventions / streaming metrics evolve.
 METRIC_CALIBER = "v1"
 
-# trial JSON schema_version (since batch 1)
+# trial JSON schema_version
 TRIAL_SCHEMA_VERSION = 1
 
 
@@ -71,7 +71,7 @@ def campaign_hash(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-# ---- checkpoint persistence (plan §2.8/§2.10) -------------------------------
+# ---- checkpoint persistence -------------------------------
 
 
 def trial_key(trial: TrialRecord) -> str:

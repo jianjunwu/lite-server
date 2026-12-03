@@ -1,8 +1,9 @@
-"""Audit reproduction tests for commits 7c256c9 + f3902c1 (hook rename +
-JsonSchemaValidator move to wire-payload hooks).
+"""Regression tests for the hook rename and
+JsonSchemaValidator move to wire-payload hooks.
 
-Each test encodes the contract stated in the commit messages / docstrings and
-currently FAILS — proving the defect. No implementation code is modified.
+Each test encodes the documented contract and pinned a real defect when it
+was written; it fails without the fix and passes with it. No implementation
+code is modified.
 """
 
 import json
@@ -38,7 +39,7 @@ class TestWirePayloadValidationGaps:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("body", [b"null", b"123", b'"plain text"'])
     async def test_data_scalar_body_bypasses_object_input_schema(self, body):
-        """7c256c9 contract: an invalid request is rejected 400 and no model
+        """Contract: an invalid request is rejected 400 and no model
         code (decode included) ever runs.  A JSON scalar / null body violates
         a type:object input_schema, yet _reject's dict/list guard (designed
         for decoded tensors in the on_input era) skips it — the scalar walks
@@ -65,7 +66,7 @@ class TestWirePayloadValidationGaps:
         11) — sets ctx.early, and _run_chain stops before later hooks.  With
         the header callback registered before JsonSchemaValidator,
         output_schema validation silently never runs: invalid responses ship
-        as 200.  Pre-7c256c9 the validator lived in the on_output chain, which
+        as 200. Previously the validator lived in the on_output chain, which
         always ran before any on_response-time respond."""
 
         class AddHeaders(Callback):

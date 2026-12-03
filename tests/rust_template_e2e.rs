@@ -9,7 +9,7 @@
 //! and serves a unary request through the real core. The shipped template
 //! keeps its crates.io version requirement — only the copy generated here is
 //! rewritten to a path dependency, because the worker crate is not published
-//! at the branch version.
+//! at the current version.
 
 #![cfg(unix)]
 

@@ -1,7 +1,8 @@
-//! Triton Binary Tensor Data Extension extractor 测试(阶段 1,批次 1)。
+//! Tests for the Triton Binary Tensor Data Extension extractor.
 //!
-//! 门禁:kserve wire 夹具移植(`test_infer_type.py:262` 的 546B JSON 头 +
-//! 14B 二进制尾,Rust 测试常量)+ 全部 G19 wire 健壮性规则。
+//! Gates: a port of the kserve wire fixture (the 546B JSON head + 14B binary
+//! tail from `test_infer_type.py:262`, as Rust test constants) plus all wire
+//! robustness rules.
 
 use super::*;
 use axum::body::Body;
@@ -24,10 +25,10 @@ impl HasBodyLimit for Arc<TestState> {
     }
 }
 
-/// kserve-master `test_infer_type.py:262` wire 夹具移植:
-/// 546B JSON 头(input1 走 JSON data、input2/input3 二进制)+
-/// `\x04\x00\x00\x00test`(BYTES 4B 长度前缀 + "test")+ 6B FP16 LE。
-/// Σ binary_data_size = 8 + 6 = 14 == tail 长度。
+/// Port of the kserve-master `test_infer_type.py:262` wire fixture:
+/// 546B JSON head (input1 uses JSON data, input2/input3 are binary) +
+/// `\x04\x00\x00\x00test` (BYTES 4B length prefix + "test") + 6B FP16 LE.
+/// Σ binary_data_size = 8 + 6 = 14 == tail length.
 const KSERVE_WIRE_HEAD: &str = r#"{"id":"4be4e82f-5500-420a-a5c5-ac86841e271b","model_name":"test_model","inputs":[{"name":"input1","shape":[3],"datatype":"INT32","parameters":{"test-str":"dummy"},"data":[1,2,3]},{"name":"input2","shape":[1],"datatype":"BYTES","parameters":{"test-int":2,"binary_data_size":8}},{"name":"input3","shape":[3],"datatype":"FP16","parameters":{"binary_data_size":6}}],"outputs":[{"name":"output-0","parameters":{"test-str":"dummy","test-bool":true,"test-int":100}},{"name":"output-1","parameters":{"test-str":"dummy","test-bool":true,"test-int":100}}]}"#;
 const KSERVE_WIRE_TAIL: &[u8] = b"\x04\x00\x00\x00test\xcd<f@fB";
 
@@ -67,7 +68,8 @@ fn test_app(max_body: usize) -> axum::Router {
         .with_state(state)
 }
 
-/// POST 并返回响应。body = 完整 wire(JSON 头 + 二进制尾)。
+/// POST and return the response. body = the complete wire (JSON head + binary
+/// tail).
 async fn post(
     app: &axum::Router,
     body: Vec<u8>,
@@ -93,8 +95,8 @@ async fn read_body(response: axum::response::Response) -> Vec<u8> {
         .to_vec()
 }
 
-/// 走全部四个 echo 路由,断言 kind/head-len/tail-len/bytes 回显(head/tail
-/// 逐字节不变)。
+/// Hit all four echo routes and assert kind/head-len/tail-len/bytes echo back
+/// (head/tail byte-for-byte identical).
 async fn assert_triton_split(app: &axum::Router, body: Vec<u8>, head_len: usize) {
     let head = body[..head_len].to_vec();
     let tail = body[head_len..].to_vec();
@@ -147,7 +149,7 @@ async fn assert_triton_split(app: &axum::Router, body: Vec<u8>, head_len: usize)
         .unwrap();
     assert_eq!(read_body(resp).await, tail.len().to_string().as_bytes());
 
-    // bytes 全量回显(逐字节不变)
+    // The full bytes are echoed back (byte-for-byte identical)
     let resp = app
         .clone()
         .oneshot(
@@ -167,10 +169,10 @@ async fn assert_triton_split(app: &axum::Router, body: Vec<u8>, head_len: usize)
     assert_eq!(&echoed[head_len..], &tail, "二进制尾逐字节不变");
 }
 
-// ===== 门禁:kserve wire 夹具移植(mixed inputs 一起覆盖) =====
+// ===== Gate: kserve wire fixture port (covers mixed inputs together) =====
 
-/// 夹具本身:546B JSON 头(input1 JSON data + input2/3 二进制)+ 14B tail
-/// → TritonBinary,Σ 8+6=14 校验通过,切分正确。
+/// The fixture itself: 546B JSON head (input1 JSON data + input2/3 binary) +
+/// 14B tail → TritonBinary, Σ 8+6=14 validates, split is correct.
 #[tokio::test]
 async fn test_triton_binary_kserve_wire_fixture() {
     let head = KSERVE_WIRE_HEAD;
@@ -233,7 +235,7 @@ async fn test_triton_binary_kserve_wire_fixture() {
     assert_eq!(&echoed[546..], KSERVE_WIRE_TAIL, "二进制尾逐字节不变");
 }
 
-// ===== G19 wire 健壮性 =====
+// ===== Wire robustness =====
 
 #[tokio::test]
 async fn test_triton_binary_single_input() {
@@ -269,7 +271,7 @@ async fn test_triton_binary_size_mismatch() {
 #[tokio::test]
 async fn test_triton_binary_malformed_header() {
     let app = test_app(64 * 1024 * 1024);
-    // 非数字
+    // Not a number
     let resp = app
         .clone()
         .oneshot(
@@ -284,7 +286,7 @@ async fn test_triton_binary_malformed_header() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    // 超 body len
+    // Exceeds body len
     let resp = app
         .clone()
         .oneshot(
@@ -303,7 +305,8 @@ async fn test_triton_binary_malformed_header() {
 
 #[tokio::test]
 async fn test_triton_binary_zero_header() {
-    // C3:N==0 → 落回既有 Content-Type 分流(octet-stream → Raw),byte-identical
+    // N==0 → fall back to the existing Content-Type split (octet-stream → Raw),
+    // byte-identical
     let app = test_app(64 * 1024 * 1024);
     let resp = app
         .clone()
@@ -358,7 +361,7 @@ async fn test_triton_binary_invalid_json_head() {
 
 #[tokio::test]
 async fn test_triton_binary_no_header_regression() {
-    // 无 header → 既有 json/raw 分流 byte-identical(回归)
+    // No header → the existing json/raw split stays byte-identical (regression)
     let app = test_app(64 * 1024 * 1024);
     let resp = app
         .clone()
@@ -390,7 +393,7 @@ async fn test_triton_binary_no_header_regression() {
 
 #[tokio::test]
 async fn test_triton_binary_missing_size_param() {
-    // input 无 binary_data_size 且无 data → 400
+    // input has neither binary_data_size nor data → 400
     let head = r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP32"}]}"#;
     let mut body = head.as_bytes().to_vec();
     body.extend_from_slice(&[0u8; 8]);
@@ -401,7 +404,8 @@ async fn test_triton_binary_missing_size_param() {
 
 #[tokio::test]
 async fn test_triton_binary_mixed_inputs() {
-    // 部分 input 走 JSON data、部分二进制 → Σ 只加二进制者(夹具覆盖,单测简版)
+    // Some inputs use JSON data, others are binary → Σ only counts the binary
+    // ones (the fixture covers this; this is the simplified unit-test version)
     let head = r#"{"inputs":[{"name":"json_in","shape":[2],"datatype":"INT32","data":[1,2]},{"name":"bin_in","shape":[1],"datatype":"BYTES","parameters":{"binary_data_size":6}}]}"#;
     let mut body = head.as_bytes().to_vec();
     body.extend_from_slice(b"\x04\x00\x00\x00hi");
@@ -411,7 +415,8 @@ async fn test_triton_binary_mixed_inputs() {
 
 #[tokio::test]
 async fn test_triton_binary_size_overflow() {
-    // 巨大 binary_data_size(2^63)→ checked arithmetic 400,不 wrap 不 panic
+    // Huge binary_data_size (2^63) → checked arithmetic gives 400; no wrap, no
+    // panic
     let head = r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","parameters":{"binary_data_size":9223372036854775808}}]}"#;
     let mut body = head.as_bytes().to_vec();
     body.extend_from_slice(&[0u8; 4]);
@@ -432,7 +437,7 @@ async fn test_triton_binary_duplicate_input_name() {
 
 #[tokio::test]
 async fn test_triton_binary_negative_size() {
-    // 负数
+    // Negative
     let head = r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","parameters":{"binary_data_size":-1}}]}"#;
     let mut body = head.as_bytes().to_vec();
     body.extend_from_slice(&[0u8; 4]);
@@ -440,7 +445,7 @@ async fn test_triton_binary_negative_size() {
     let resp = post(&app, body, Some(head.len())).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-    // 浮点
+    // Floating point
     let head = r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","parameters":{"binary_data_size":2.5}}]}"#;
     let mut body = head.as_bytes().to_vec();
     body.extend_from_slice(&[0u8; 4]);
@@ -450,7 +455,7 @@ async fn test_triton_binary_negative_size() {
 
 #[tokio::test]
 async fn test_triton_binary_empty_tail() {
-    // N == body.len()、全 size 0 → 合法
+    // N == body.len(), all sizes 0 → valid
     let head = r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","parameters":{"binary_data_size":0}}]}"#;
     let app = test_app(64 * 1024 * 1024);
     let resp = app
@@ -472,7 +477,8 @@ async fn test_triton_binary_empty_tail() {
 
 #[tokio::test]
 async fn test_triton_binary_header_beats_content_type() {
-    // header + application/json → 仍走 TritonBinary(容错,Triton 客户端恒发 octet-stream)
+    // header + application/json → still goes through TritonBinary (lenient;
+    // Triton clients always send octet-stream)
     let head = r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP32","parameters":{"binary_data_size":8}}]}"#;
     let mut body = head.as_bytes().to_vec();
     body.extend_from_slice(&[0u8; 8]);
@@ -495,7 +501,7 @@ async fn test_triton_binary_header_beats_content_type() {
 
 #[tokio::test]
 async fn test_triton_binary_body_limit() {
-    // 超 max_request_body_bytes → 413(既有层)
+    // Exceeds max_request_body_bytes → 413 (existing layer)
     let head = r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP32","parameters":{"binary_data_size":200}}]}"#;
     let mut body = head.as_bytes().to_vec();
     body.extend_from_slice(&[0u8; 200]);
@@ -504,10 +510,10 @@ async fn test_triton_binary_body_limit() {
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-// ===== P2.1(批次 2):C9 extractor 拒绝协议感知 =====
+// ===== Extractor rejection protocol awareness =====
 
-/// Production-stack router: `context_middleware` fills the T1 context and the
-/// protocol hint, so extractor rejections render the hinted error envelope.
+/// Production-stack router: `context_middleware` fills the request context and
+/// the protocol hint, so extractor rejections render the hinted error envelope.
 fn prod_test_app(max_body: usize) -> axum::Router {
     let state = Arc::new(TestState { max_body });
     axum::Router::new()
@@ -523,13 +529,14 @@ fn prod_test_app(max_body: usize) -> axum::Router {
         .with_state(state)
 }
 
-/// C9:同请求 ± IHCL header——畸形 body + header → 扁平 400;无 header →
-/// OpenAI 形状字节不变。
+/// The same request ± the IHCL header — malformed body + header → flat 400;
+/// without the header → OpenAI shape, bytes unchanged.
 #[tokio::test]
 async fn test_api_body_rejection_protocol_aware_flat() {
     let app = prod_test_app(64 * 1024 * 1024);
 
-    // IHCL header 存在 → T1 定 Kserve → extractor 拒绝渲染扁平错误体
+    // IHCL header present → the strong signal sets Kserve → extractor rejection
+    // renders the flat error body
     let resp = app
         .clone()
         .oneshot(
@@ -550,8 +557,9 @@ async fn test_api_body_rejection_protocol_aware_flat() {
         "KServe-mode 拒绝必须是扁平错误体,got: {v}"
     );
 
-    // 同请求无 header → Legacy → OpenAI 形状(字节不变);用 JSON
-    // content-type 的畸形 body 触发 extractor 拒绝
+    // The same request without the header → Legacy → OpenAI shape (bytes
+    // unchanged); use a malformed body with JSON content-type to trigger the
+    // extractor rejection
     let resp = app
         .oneshot(
             Request::builder()
@@ -571,7 +579,7 @@ async fn test_api_body_rejection_protocol_aware_flat() {
     );
 }
 
-/// C9:413(超 body 上限)+ IHCL header → 扁平。
+/// 413 (over body limit) + IHCL header → flat.
 #[tokio::test]
 async fn test_api_body_413_kserve_flat() {
     let app = prod_test_app(100);

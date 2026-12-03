@@ -275,12 +275,13 @@ fn main() {
             let cfg = resolved.config();
 
             // Initialize logging (level from config, overridable via --log-level CLI).
-            // P-TRACE: build the OTel layer first (no-op unless telemetry.enabled +
+            // Build the OTel layer first (no-op unless telemetry.enabled +
             // feature) so it rides the same subscriber; the 0.30 BatchSpanProcessor
             // uses its own dedicated thread (no runtime context required).
-            // 对账修复：OTLP exporter 构造会经 tonic connect_lazy 向当前 reactor
-            // spawn 后台任务——init 必须在 runtime 上下文中执行（enter 借用，
-            // 不 block_on；spawn 的任务随后面 block_on 泵动）。
+            // Reconciliation fix: constructing the OTLP exporter spawns
+            // background tasks on the current reactor via tonic connect_lazy —
+            // init must run inside the runtime context (enter, not block_on;
+            // spawned tasks are later pumped by block_on).
             let rt = build_runtime(cfg.server.threads);
             let otel_layer = {
                 let _rt_guard = rt.enter();

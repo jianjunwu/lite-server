@@ -19,7 +19,7 @@ fn stream_start_frame(sid: &str) -> pb::StreamResponse {
 /// the HTTP task is scheduled. The actor freed the unary slot on stream
 /// done (sender dropped) AND frames are buffered — both select arms are
 /// ready. Buffered frames must always win; Unary(None) here becomes a
-/// spurious WorkerCrashed 500 (seen on ubuntu CI, 0.7.7 tag run).
+/// spurious WorkerCrashed 500 (previously seen on CI).
 #[tokio::test]
 async fn first_route_reply_prefers_buffered_frames_over_closed_unary() {
     for _ in 0..20 {

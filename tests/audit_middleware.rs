@@ -1,9 +1,10 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! /audit 举证测试——P-MW 中间件收敛面（蓝图 §4.0.1/§4.0.2/§4.0.3/§4.0.5）。
-//! 命名 test_audit_<维度>_<场景>；在当前代码上 FAIL，证明缺陷存在；修复后转绿
-//! 作为回归锁。仅新增测试，不改实现。
+//! Evidence tests — middleware convergence surface.
+//! Named test_audit_<dimension>_<scenario>; they FAIL on the current code,
+//! proving the defect exists, and turn green as a regression lock after the fix.
+//! Tests only; no implementation changes.
 
 use lite_server::access_control::{AccessControl, EndpointClass};
 use lite_server::callback::CallbackRunner;
@@ -60,16 +61,17 @@ fn build_grpc_service(max_inflight: usize) -> (GrpcService, Arc<AppState>) {
     (service, app_state)
 }
 
-/// 举证 B2（控制流/字段填充遗漏）：gRPC Admin 服务的 interceptor 对缺省的
-/// request_id 不做 UUID v4 兜底——inference 路径由 handler 的 finalize_context
-/// 兜底、HTTP 由 observability_middleware 兜底，Admin/health 无 finalize 步骤，
-/// D27 审计记录（admin.rs `audit()` 读 cx.request_id）恒为空串。
+/// Evidence (control-flow / field-population omission): the gRPC Admin service
+/// interceptor does not backfill a missing request_id with a UUID v4 — the
+/// inference path backfills in the handler's finalize_context and HTTP backfills
+/// in observability_middleware, but Admin/health has no finalize step, so the
+/// audit record (admin.rs `audit()` reads cx.request_id) is always an empty string.
 #[test]
 fn test_audit_control_grpc_admin_interceptor_generates_request_id_when_absent() {
     let ac = Arc::new(AccessControl::build(&AccessControlConfig::default()).unwrap());
     let mut interceptor = service_interceptor(ac, EndpointClass::Admin, Arc::new(Vec::new()));
-    // 无 metadata、无 remote_addr（UDS 形态）：unconfigured admin → loopback
-    // fail-closed → 本请求应放行。
+    // No metadata, no remote_addr (UDS shape): unconfigured admin → loopback
+    // fail-closed → this request should be allowed.
     let request =
         interceptor(tonic::Request::new(())).expect("unconfigured admin + no peer is loopback");
     let cx = request
@@ -84,14 +86,15 @@ fn test_audit_control_grpc_admin_interceptor_generates_request_id_when_absent() 
     );
 }
 
-/// 举证 B4（双栈 parity / 错误路径回显缺失）：gRPC admission 拒绝
-/// （max_inflight 超限 → Unavailable）发生在 handler 的 echo 包装之前 → 响应
-/// metadata 无 x-request-id / x-processing-time-ms。HTTP 同场景 503 经最外层
-/// observability 恒带回显；P2-2 明确「错误路径同样回显」。
+/// Evidence (dual-stack parity / missing error-path echo): a gRPC admission
+/// rejection (max_inflight exceeded → Unavailable) happens before the handler's
+/// echo wrapper → the response metadata has no x-request-id / x-processing-time-ms.
+/// The same HTTP scenario returns 503 through the outermost observability layer,
+/// which always echoes them; the contract requires error paths to echo as well.
 #[tokio::test]
 async fn test_audit_parity_grpc_admission_rejection_echoes_request_id() {
     let (service, app_state) = build_grpc_service(1);
-    // 占满唯一 admission 槽位。
+    // Saturate the single admission slot.
     let _held = app_state.admission.try_acquire().expect("cap=1 admits one");
 
     let mut request = tonic::Request::new(pb::InferRequest {

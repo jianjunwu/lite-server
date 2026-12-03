@@ -1,4 +1,4 @@
-//! P-FLOW (§4.0.9): global in-flight admission control.
+//! Global in-flight admission control.
 //!
 //! A process-wide cap on concurrently-admitted *inference* requests, used to
 //! shed load before memory/CPU saturate. Health and admin traffic is exempt

@@ -68,7 +68,7 @@ impl RateLimiter {
     /// contention on a single bucket. The whole critical section is synchronous
     /// math, hence std::sync::Mutex rather than tokio::sync::Mutex.
     pub fn acquire(&self, key: &str, rpm: f64, burst: f64) -> AcquireResult {
-        // C1: a non-positive rpm is a misconfigured policy. Fail closed with a
+        // A non-positive rpm is a misconfigured policy. Fail closed with a
         // sane Retry-After — otherwise the bucket drains its burst tokens and
         // later requests compute retry_after = (1-0)/0, saturating to u64::MAX.
         //
@@ -143,7 +143,7 @@ impl RateLimiter {
         }
     }
 
-    /// Evict buckets idle longer than *max_age*.  Returns the number removed.
+    /// Evict buckets idle longer than *max_age*. Returns the number removed.
     /// Called periodically from a background task to prevent unbounded growth
     /// when `key="ip"`.
     pub fn cleanup_stale(&self, max_age: Duration) -> usize {
@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn test_acquire_rejects_misconfigured_nonpositive_rpm() {
-        // C1: rpm <= 0 is a misconfigured policy. Previously the first request
+        // Rpm <= 0 is a misconfigured policy. Previously the first request
         // drained the burst bucket and later requests computed retry_after =
         // (1-0)/0 → saturated to u64::MAX. Fail closed with a sane Retry-After.
         let limiter = RateLimiter::default();
@@ -367,7 +367,7 @@ mod tests {
 #[test]
 fn test_subnormal_positive_rpm_rejects_with_sane_retry_after() {
     // A positive-but-subnormal rpm (e.g. "1e-320" parsed from config)
-    // passes the C1 guard (rpm <= 0.0) but makes the refill rate
+    // Passes the guard (rpm <= 0.0) but makes the refill rate
     // effectively zero — the raw wait then saturates `as u64`, so every
     // client gets Retry-After: u64::MAX (~584 billion years) and the
     // bucket rejects forever. (1e-320, not 1e-330: the latter underflows

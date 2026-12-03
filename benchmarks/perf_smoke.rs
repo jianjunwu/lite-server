@@ -1,20 +1,22 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! P-PERF-a（蓝图 §4.0.8）：perf-smoke——关键路径性能烟测（自含，零外部工具）。
+//! perf-smoke — critical-path performance smoke test (self-contained, zero external tools).
 //!
-//! 对常驻模型做三类测量：HTTP unary infer / gRPC unary infer / SSE 流式，
-//! 输出 p50/p99/吞吐 JSON（stdout + target/perf-smoke.json）。模型为零计算
-//! echo（`benchmarks/models/echo_model` / `echo_stream_model`），故读数逼近
-//! **server 侧可控开销**（协议层+队列+横切），即 §4.0.8 SLO 的锚定对象。
+//! Measures three kinds against resident models: HTTP unary infer / gRPC unary infer
+//! SSE streaming, emitting p50/p99/throughput JSON (stdout + target/perf-smoke.json).
+//! The models are zero-compute echo (`benchmarks/models/echo_model` / `echo_stream_model`),
+//! so the readings approximate **server-side controllable overhead** (protocol layer + queue
+//! + cross-cutting) — the anchor for the SLO targets.
 //!
-//! 用法：
-//!   cargo build --release --example perf_smoke   # 需先 cargo build --release
-//!   cargo run  --release --example perf_smoke
+//! Usage:
+//! Cargo build --release --example perf_smoke # requires cargo build --release first
+//! cargo run --release --example perf_smoke
 //!
-//! 本地/手动测量工具（未接入 CI：共享 runner 方差 >30%，CI 性能门要么抖动
-//! 要么抓不到东西；待低方差 runner 再议）。永不以非零码退出——报告异常以 0
-//! 退出但打印 ERROR（不挡 shell），回归看两次运行之间的差值。
+//! Local/manual measurement tool (not wired into CI: shared runners vary >30%, so a CI
+//! performance gate would either flake or catch nothing; revisit once a low-variance runner
+//! is available). Never exits non-zero — it reports anomalies with exit 0 but prints ERROR
+//! (does not block the shell); regressions are read from the delta between two runs.
 
 use futures::stream::{self, StreamExt};
 use lite_server::proto::liteserver as pb;
@@ -31,7 +33,7 @@ const SSE_CHUNKS: u32 = 20;
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     if let Err(e) = run().await {
-        // 测量工具：报告失败不以非零码退出（不挡 shell），但必须可见。
+        // Measurement tool: failure is reported without a non-zero exit (does not block the shell) but must be visible.
         eprintln!("perf-smoke ERROR: {e}");
     }
 }
@@ -48,8 +50,8 @@ async fn run() -> Result<(), String> {
     let http_port = free_port()?;
     let grpc_port = free_port()?;
 
-    // 起服务（配方同 tests/integration_test.rs：LITESERVER_DIE_WITH_PARENT 让
-    // 服务在父进程退出时自尽——含 panic/SIGKILL，无需 RAII guard）。
+    // Start the service (same recipe as tests/integration_test.rs: LITESERVER_DIE_WITH_PARENT
+    // makes the service die with the parent — including panic/SIGKILL, so no RAII guard is needed).
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("serve")
         .arg("--port")
@@ -80,7 +82,7 @@ async fn run() -> Result<(), String> {
     load_model(&client, http_port, "echo_model").await?;
     load_model(&client, http_port, "echo_stream_model").await?;
 
-    // ---- 测量 ----
+    // ---- Measurement ----
     let http = bench_http_unary(&client, http_port).await?;
     eprintln!("[perf-smoke] http_unary done");
     let grpc = bench_grpc_unary(grpc_port).await?;
@@ -88,7 +90,7 @@ async fn run() -> Result<(), String> {
     let sse = bench_sse(&client, http_port).await?;
     eprintln!("[perf-smoke] sse_stream done");
 
-    // ---- 停机 ----
+    // ---- Shutdown ----
     if let Some(c) = child.take() {
         kill_server(c);
     }
@@ -181,7 +183,7 @@ async fn load_model(client: &reqwest::Client, port: u16, model: &str) -> Result<
     Err(format!("{model} not ready within 30s"))
 }
 
-/// 延迟样本 → {n, rps, p50_ms, p99_ms, mean_ms}。
+/// Latency samples → {n, rps, p50_ms, p99_ms, mean_ms}.
 fn summarize(samples: &[f64], wall: Duration) -> serde_json::Value {
     let mut s = samples.to_vec();
     s.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -206,7 +208,7 @@ fn summarize(samples: &[f64], wall: Duration) -> serde_json::Value {
     })
 }
 
-/// HTTP unary infer：POST /v2/models/echo_model/infer，{"input":1}。
+/// HTTP unary infer: POST /v2/models/echo_model/infer, {"input":1}.
 async fn bench_http_unary(
     client: &reqwest::Client,
     port: u16,
@@ -251,7 +253,7 @@ async fn bench_http_unary(
     }))
 }
 
-/// gRPC unary infer：LiteServer.Infer(echo_model)。
+/// gRPC unary infer: LiteServer.Infer(echo_model).
 async fn bench_grpc_unary(port: u16) -> Result<serde_json::Value, String> {
     let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
         .map_err(|e| e.to_string())?
@@ -294,8 +296,8 @@ async fn bench_grpc_unary(port: u16) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// SSE 流式：POST /v2/models/echo_stream_model/events，{"n":20}。
-/// 测开流延迟（首字节）、逐 chunk 间隔、整流时长。
+/// SSE streaming: POST /v2/models/echo_stream_model/events, {"n":20}.
+/// Measures stream-open latency (first byte), per-chunk interval, and total stream duration.
 async fn bench_sse(client: &reqwest::Client, port: u16) -> Result<serde_json::Value, String> {
     let url = format!("http://127.0.0.1:{port}/v2/models/echo_stream_model/events");
     let wall_start = Instant::now();
@@ -326,7 +328,7 @@ async fn bench_sse(client: &reqwest::Client, port: u16) -> Result<serde_json::Va
                         open = Some(now.duration_since(start).as_secs_f64());
                     }
                     buf.push_str(&String::from_utf8_lossy(&bytes));
-                    // SSE 事件以空行分隔——逐完整事件记录间隔。
+                    // SSE events are separated by blank lines — record the interval per complete event.
                     while let Some(pos) = buf.find("\n\n") {
                         buf.drain(..pos + 2);
                         intervals.push(now.duration_since(last).as_secs_f64());

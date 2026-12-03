@@ -1,16 +1,18 @@
-//! gRPC server reflection（评审低#12, opt-in）：`grpc.reflection: true` 时挂载
-//! v1 reflection 服务，grpcurl/grpcui 免本地 proto 副本即可发现 LiteServer /
-//! Admin / health。默认关闭。
+//! gRPC server reflection (opt-in): when `grpc.reflection: true`, mount the v1
+//! reflection service so grpcurl/grpcui can discover LiteServer / Admin
+//! health without local proto copies. Off by default.
 //!
-//! 挂 **Admin 访问类**——schema 元数据属 admin 面信息：fail-closed（未配置
-//! `access_control` 时仅 loopback 可达），与 Admin service 同一暴露口径。
+//! Mounted on the **Admin access class** — schema metadata is admin-plane
+//! information: fail-closed (reachable only over loopback when `access_control`
+//! is unconfigured), the same exposure policy as the Admin service.
 //!
-//! 服务构建（`tonic_reflection::server::Builder`）内联在 `start_grpc_server`
-//! 挂载点——`build_v1` 返回 `impl Trait`，无法在此为独立 helper 命名类型。
+//! Service construction (`tonic_reflection::server::Builder`) is inlined at the
+//! `start_grpc_server` mount point — `build_v1` returns `impl Trait`, so a
+//! standalone helper cannot name the type here.
 
 #[cfg(test)]
 mod tests {
-    //! 验收：grpc.reflection=true → 反射可枚举服务；默认 false → Unimplemented。
+    //! Acceptance: grpc.reflection=true → reflection can enumerate services; default false → Unimplemented.
     use crate::callback::CallbackRunner;
     use crate::config::Config;
     use crate::grpc::start_grpc_server;
@@ -40,8 +42,9 @@ mod tests {
             .port()
     }
 
-    /// 向 `port` 发一次 ListServices 反射查询。服务未挂载 → Err(Unimplemented)；
-    /// 端口尚未就绪 → Err(Unavailable)（调用方据此重试）。
+    /// Send one ListServices reflection query to `port`. Service not mounted →
+    /// Err(Unimplemented); port not ready yet → Err(Unavailable) (the caller
+    /// retries on that).
     async fn list_services(port: u16) -> Result<Vec<String>, Status> {
         let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
             .expect("valid endpoint")
@@ -70,7 +73,7 @@ mod tests {
         }
     }
 
-    /// 以真实 `start_grpc_server` 起服务（loopback，全默认态 + reflection 开关）。
+    /// Start the service with the real `start_grpc_server` (loopback, all defaults + the reflection switch).
     async fn start_server(port: u16, reflection: bool) -> tokio::sync::oneshot::Sender<()> {
         let registry = Arc::new(ModelRegistry::new());
         let queue = Arc::new(InferenceQueue::new());

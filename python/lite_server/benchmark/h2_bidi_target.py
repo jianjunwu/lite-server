@@ -1,4 +1,4 @@
-"""h2 bidi transport target for benchmark engine (批次 3 Part A, plan §7.1).
+"""h2 bidi transport target for benchmark engine.
 
 Maps the HTTP/2 ``/bidi`` endpoint (docs/streaming.md) onto the
 ``bidi_session`` IO contract.  Framing is LPM (1B flag=0 + 4B BE length +

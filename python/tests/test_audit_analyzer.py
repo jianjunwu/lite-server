@@ -1,4 +1,4 @@
-"""Audit tests for lite_server.analyzer — defects found during /audit review.
+"""Regression tests for lite_server.analyzer — defects found during review.
 
 Each test demonstrates a confirmed defect by FAILING against the current code.
 These tests do NOT modify any implementation code.
@@ -18,11 +18,11 @@ from lite_server.analyzer.static import StaticAnalyzer
 
 
 # ---------------------------------------------------------------------------
-# B1 — concurrency=0 causes infinite hang (Semaphore(0) deadlocks forever)
+# concurrency=0 causes infinite hang (Semaphore(0) deadlocks forever)
 # ---------------------------------------------------------------------------
 
 class TestAuditB1_ConcurrencyZeroDeadlock:
-    """B1 (P0): BenchmarkEngine.run with concurrency=0 hangs indefinitely."""
+    """BenchmarkEngine.run with concurrency=0 hangs indefinitely."""
 
     @pytest.mark.asyncio
     async def test_data_concurrency_zero_hangs_indefinitely(self):
@@ -45,11 +45,11 @@ class TestAuditB1_ConcurrencyZeroDeadlock:
 
 
 # ---------------------------------------------------------------------------
-# B2 — concurrency < 0 crashes with ValueError
+# Concurrency < 0 crashes with ValueError
 # ---------------------------------------------------------------------------
 
 class TestAuditB2_NegativeConcurrency:
-    """B2 (P0): BenchmarkEngine.run with negative concurrency crashes."""
+    """BenchmarkEngine.run with negative concurrency crashes."""
 
     @pytest.mark.asyncio
     async def test_data_negative_concurrency_value_error(self):
@@ -69,11 +69,11 @@ class TestAuditB2_NegativeConcurrency:
 
 
 # ---------------------------------------------------------------------------
-# B3 — yaml.safe_load can return non-dict, breaking downstream consumers
+# Yaml.safe_load can return non-dict, breaking downstream consumers
 # ---------------------------------------------------------------------------
 
 class TestAuditB3_YamlScalarConfig:
-    """B3 (P1): scalar config.yaml is an LS004 error finding, not a type surprise."""
+    """Scalar config.yaml is an LS004 error finding, not a type surprise."""
 
     def test_data_yaml_scalar_returns_string_not_dict(self, tmp_path):
         """When config.yaml contains a scalar (not a mapping), analysis reports
@@ -94,11 +94,11 @@ class TestAuditB3_YamlScalarConfig:
 
 
 # ---------------------------------------------------------------------------
-# B4 — to_markdown / to_console crash on non-numeric benchmark fields
+# to_markdown / to_console crash on non-numeric benchmark fields
 # ---------------------------------------------------------------------------
 
 class TestAuditB4_ReportFormatCrash:
-    """B4 (P1): schema v1 renderers must tolerate partial/non-conforming dicts."""
+    """Schema v1 renderers must tolerate partial/non-conforming dicts."""
 
     def test_data_to_markdown_crashes_on_none_throughput(self):
         """Missing sections fall back to placeholders instead of crashing."""
@@ -116,11 +116,11 @@ class TestAuditB4_ReportFormatCrash:
 
 
 # ---------------------------------------------------------------------------
-# B5 — list_models and analyze_model use inconsistent directory layouts
+# list_models and analyze_model use inconsistent directory layouts
 # ---------------------------------------------------------------------------
 
 class TestAuditB5_InconsistentDirectoryLayout:
-    """B5 (P1): list_models() looks in model_repo/ but analyze_model doesn't."""
+    """list_models() looks in model_repo/ but analyze_model doesn't."""
 
     @pytest.fixture
     def repo_with_model(self, tmp_path):
@@ -153,11 +153,11 @@ class TestAuditB5_InconsistentDirectoryLayout:
 
 
 # ---------------------------------------------------------------------------
-# B6 — path traversal via model_name parameter
+# Path traversal via model_name parameter
 # ---------------------------------------------------------------------------
 
 class TestAuditB6_PathTraversal:
-    """B6 (P1): analyze_model allows path traversal through model_name."""
+    """analyze_model allows path traversal through model_name."""
 
     def test_scope_path_traversal_via_model_name(self, tmp_path):
         """Passing '../something' as model_name is rejected with ValueError."""
@@ -170,11 +170,11 @@ class TestAuditB6_PathTraversal:
 
 
 # ---------------------------------------------------------------------------
-# B7 — to_dict() silently truncates errors to 5
+# to_dict() silently truncates errors to 5
 # ---------------------------------------------------------------------------
 
 class TestAuditB7_ErrorTruncation:
-    """B7 (P2): BenchmarkResult.to_dict() silently truncates errors to 5."""
+    """BenchmarkResult.to_dict() silently truncates errors to 5."""
 
     def test_pure_to_dict_silently_truncates_errors(self):
         """to_dict only returns first 5 errors, losing data without warning."""
@@ -194,11 +194,11 @@ class TestAuditB7_ErrorTruncation:
 
 
 # ---------------------------------------------------------------------------
-# B9 — empty model_name slips past the sanitizer and analyzes the repo root
+# Empty model_name slips past the sanitizer and analyzes the repo root
 # ---------------------------------------------------------------------------
 
 class TestAuditB9_EmptyModelName:
-    """B9 (P2, fixed): analyze_model("") is rejected as an invalid name.
+    """analyze_model("") is rejected as an invalid name.
 
     ``Path(repo) / "" == repo``, which exists — an empty model name used to
     scan the repository root. It now raises ValueError (→ CLI exit 2)."""
@@ -212,11 +212,11 @@ class TestAuditB9_EmptyModelName:
 
 
 # ---------------------------------------------------------------------------
-# B8 — save() creates subdirectories when model name contains "/"
+# save() creates subdirectories when model name contains "/"
 # ---------------------------------------------------------------------------
 
 class TestAuditB8_ModelNamePathInjection:
-    """B8 (P2): save() creates unexpected subdirectories when model has '/'."""
+    """save() creates unexpected subdirectories when model has '/'."""
 
     def test_scope_model_name_with_slash_crashes_or_creates_subdirectory(self, tmp_path):
         """Model name containing '/' causes crash or unexpected subdirectories."""

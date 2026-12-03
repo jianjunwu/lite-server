@@ -24,11 +24,11 @@ pub struct TimelineEntry {
     pub p99_ms: f64,
     pub queue_depth: i64,
     pub active_workers: i64,
-    /// G6:活跃流式连接(STREAMING_CONNECTIONS 跨 protocol 求和;
-    /// streaming_metrics 关时 gauge 恒 0,随之 0——继承既有门控语义)。
+    /// Active streaming connections (STREAMING_CONNECTIONS summed across
+    /// protocols; zero when streaming_metrics is off, inheriting that gate).
     pub active_streams: i64,
-    // ===== M3: fields sampled from the existing Prometheus registry (zero
-    // new recording points; blueprint 6.5 #10/#12 — no new labels, no new
+    // ===== Fields sampled from the existing Prometheus registry (zero
+    // new recording points — no new labels, no new
     // hot-path instrumentation). Older instances omit them entirely; the UI
     // treats absent fields as "instance version not supported".
     /// Accepted but unfinished requests (IN_FLIGHT_REQUESTS gauge).
@@ -313,8 +313,9 @@ impl TimelineAggregator {
         // connections, TTFT/TBT histograms, stream bytes, tokens).
         let families = &ctx.families;
 
-        // G6:活跃流式连接——跨 protocol 求和(read_gauge 传固定 label 会因
-        // 基数不符 panic,须遍历子序列过滤)。
+        // Active streaming connections — summed across protocols (passing a
+        // fixed label set to read_gauge panics on cardinality mismatch, so walk
+        // the child series and filter).
         let active_streams = read_active_streams(families, model, version);
 
         let in_flight =
@@ -764,9 +765,10 @@ fn read_gauge(gauge: &GaugeVec, labels: &[&str]) -> f64 {
     gauge.with_label_values(labels).get()
 }
 
-/// G6:STREAMING_CONNECTIONS 跨 protocol 求和(按 model/version 过滤)。
-/// 不硬编码 protocol 值——耐未来新增(评审更正:read_gauge 的
-/// with_label_values 要求 3 个 label,传 2 个会基数不符 panic)。
+/// STREAMING_CONNECTIONS summed across protocols (filtered by model/version).
+/// The protocol values are not hardcoded, so new protocols keep working
+/// (read_gauge's with_label_values requires 3 labels; passing 2 panics on
+/// cardinality mismatch).
 fn read_active_streams(
     families: &[prometheus::proto::MetricFamily],
     model: &str,

@@ -1,4 +1,4 @@
-/** M2 client-side draft logic (admin-enhancement plan §4.3): deep merge-patch
+/** client-side draft logic: deep merge-patch
  * construction (RFC 7386), merged-result preview, and stable stringify for
  * the diff view. Pure functions — the vitest target. */
 

@@ -32,7 +32,7 @@ pub(crate) fn client_protocol(
     }
 }
 
-/// Build the T2 envelope from the transport-classified body.
+/// Build the protocol envelope from the transport-classified body.
 ///
 /// Native and KServe payloads stay byte-resident (the IR is a view, not a
 /// copy). OpenAI bodies are decoded into the typed chat shape; richer OpenAI
@@ -122,16 +122,16 @@ pub(crate) fn ensemble_input_from_body(
             })?;
             Ok(crate::ensemble::EnsembleValue::Json(v))
         }
-        // B3 (E6): binary root input — Raw bytes go straight to the first layer.
+        // Binary root input — Raw bytes go straight to the first layer.
         RequestBody::Raw(bytes, ct) => Ok(crate::ensemble::EnsembleValue::Binary(
             bytes.clone(),
             ct.clone(),
             None,
             None,
         )),
-        // MIMO (D31/D32): transport de-framing only — the TritonBinary
-        // container splits into the KServe JSON head + binary tail; all
-        // envelope VALIDATION stays single-point in parse_root_inputs (D39).
+        // MIMO: transport de-framing only — the TritonBinary container splits
+        // into the KServe JSON head + binary tail; all envelope VALIDATION
+        // stays single-point in parse_root_inputs.
         // Undeclared ensembles keep their historical 400 there.
         RequestBody::TritonBinary {
             body,
@@ -158,7 +158,7 @@ pub async fn infer_handler(
     hint: HttpProtocolHint,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    // P-CORS: CORS headers are attached by `cors_middleware` (no longer per-handler).
+    // CORS headers are attached by `cors_middleware` (no longer per-handler).
     run_infer(
         state,
         model_name,
@@ -193,11 +193,11 @@ pub async fn infer_version_handler(
     .await
 }
 
-// ===== Triton Generate extension (D9) =====
+// ===== Triton Generate extension =====
 
-/// D9: `/generate` is a JSON alias of `/infer` (one unary response, reusing
+/// `/generate` is a JSON alias of `/infer` (one unary response, reusing
 /// `run_infer`). The endpoint is its own signal; there is no request-level
-/// opt-in and no feature gate (J3: unary is the infer alias). The request side
+/// opt-in and no feature gate (unary is the infer alias). The request side
 /// reuses `ApiBody`, including Triton binary: the server only de-frames and
 /// forwards, while worker semantics stay in the worker.
 pub async fn generate_handler(
@@ -242,8 +242,8 @@ pub async fn generate_version_handler(
     .await
 }
 
-/// Protocol-aware infer entry point (D11): T1 pre-filter + T2 envelope
-/// resolution select the semantic protocol; errors cross the
+/// Protocol-aware infer entry point: header pre-filter + envelope resolution
+/// select the semantic protocol; errors cross the
 /// [`ProtocolError`] boundary for rendering. The
 /// `binary_data_output` response conversion runs after that boundary.
 #[allow(clippy::too_many_arguments)]
@@ -257,8 +257,8 @@ pub async fn run_infer(
     cx: RequestContext,
     hint: ProtocolHint,
 ) -> Result<Response, ProtocolError> {
-    // Early errors (validation, before T2 resolution) render with the T1
-    // pre-filter value (C9).
+    // Early errors (validation, before envelope resolution) render with the
+    // header pre-filter value.
     crate::validation::validate_identifier(&model_name).map_err(|e| ProtocolError {
         error: e,
         protocol: hint.unwrap_or_legacy(),
@@ -269,10 +269,10 @@ pub async fn run_infer(
             protocol: hint.unwrap_or_legacy(),
         })?;
     }
-    // T2 envelope resolution runs only when T1 is absent; a strong T1 signal
-    // short-circuits, keeping binary/raw paths free.
+    // Envelope resolution runs only when the header pre-filter is absent; a
+    // strong header signal short-circuits, keeping binary/raw paths free.
     let protocol = crate::protocol::detect::resolve(hint.0, &body.bytes());
-    // D5/D6: a KServe request with the binary_data_output flag switches on
+    // A KServe request with the binary_data_output flag switches on
     // response conversion. Off by default (zero cost off the KServe path); the
     // double condition prevents a collision with a model's own schema.
     let binary_output = if protocol == crate::protocol::ApiProtocol::Kserve {
@@ -354,13 +354,13 @@ async fn do_infer(
         &route,
     );
     async move {
-        // A1 (round2): pre-dispatch rejections (404/503/401/429/400) must count
-        // toward requests_total — streaming parity (S1b). Post-dispatch failures
+        // Pre-dispatch rejections (404/503/401/429/400) must count toward
+        // requests_total — streaming parity. Post-dispatch failures
         // record at their own sites below; this closure covers only exits before
         // a successful queue submit. Version label: the resolved version, or the
         // requested one ("" when absent) if resolution itself failed.
         let handler_start = Instant::now();
-        // A2 (leak-gap-audit-0821): reject labels stay raw only when the
+        // Reject labels stay raw only when the
         // (model, version) pair resolved to a registry entry. A never-registered
         // pair (unknown model / ghost version) is never unloaded, so its series
         // are permanent — under model-name enumeration the families grow
@@ -374,7 +374,7 @@ async fn do_infer(
                 handler_start.elapsed().as_secs_f64(),
             );
         };
-        // F-03: gate unknown-model probes — when any model on the server
+        // Gate unknown-model probes — when any model on the server
         // declares policies.auth, a resolution failure must not be
         // distinguishable from "no credentials" (see auth_gate_for_unknown_model).
         let reject_version = version.clone().unwrap_or_default();
@@ -387,23 +387,23 @@ async fn do_infer(
                     return Err(e);
                 }
             };
-        // P5-2: record the honored pin on the inference span (Span::current() is
+        // Record the honored pin on the inference span (Span::current() is
         // this span — the block is instrumented; same pattern as the body fields
         // below). resolve_version itself is side-effect-free.
         if let Some(p) = &pinned {
             tracing::Span::current().record("pinned_version", p.as_str());
         }
-        // P-DEADLINE (§4.0.10): resolved once — shared by the ensemble cascade and
+        // Deadline resolved once — shared by the ensemble cascade and
         // the unary worker wait. Client `x-lite-timeout` else server.timeout.
         let deadline = crate::deadline::resolve_from_http(&headers, state.config.server.timeout);
 
-        // D11: record body size with content-type label (before any processing).
+        // Record body size with content-type label (before any processing).
         prometheus::record_request_body_bytes(body.kind(), &route, body.bytes().len());
-        // D11: enrich inference span with body metadata.
+        // Enrich the inference span with body metadata.
         tracing::Span::current().record("body_bytes", body.bytes().len() as i64);
         tracing::Span::current().record("body_kind", body.kind());
 
-        // F-03: policy checks BEFORE the readiness check — an unauthenticated
+        // Policy checks BEFORE the readiness check — an unauthenticated
         // probe must get 401 whether the model is missing, not ready, or fine
         // (auth first, then rate limit).
         let infer = crate::application::infer_use_case::InferUseCase::new(state.inference_deps());
@@ -442,9 +442,9 @@ async fn do_infer(
             return Err(e);
         }
 
-        // T2: resolve once, after model/version resolution and the auth and
-        // rate-limit decisions. Everything downstream reads this value; no stage
-        // patches it.
+        // Resolve the request once, after model/version resolution and the auth
+        // and rate-limit decisions. Everything downstream reads this value; no
+        // stage patches it.
         let resolved = crate::application::resolved_request::ResolvedRequest::resolve(
             crate::application::resolved_request::ResolvedRequestParts {
                 request_id: request_id.clone(),
@@ -471,8 +471,8 @@ async fn do_infer(
             },
         );
 
-        // T3: this dispatch attempt. The cancellation token is the only shared
-        // mutable handle; everything else is captured at attempt start.
+        // This is one dispatch attempt. The cancellation token is the only
+        // shared mutable handle; everything else is captured at attempt start.
         let exec = crate::application::execution_context::ExecutionContext::new(
             crate::application::execution_context::ExecutionContextParts {
                 deadline_unix_ns: deadline.unix_ns,
@@ -557,9 +557,9 @@ async fn do_infer(
                     return Err(e);
                 }
             };
-            // D37 (batch 0): signature converged — execution-face opts; later
-            // batches add fields (dag_selector) without touching call sites.
-            // E8-1 (D38): the dag selector rides the HTTP request header.
+            // Signature converged on execution-face opts; new fields
+            // (dag_selector) are added without touching call sites. The dag
+            // selector rides the HTTP request header.
             let dag_selector = match crate::ensemble::dag_selector_from_http(&headers) {
                 Ok(v) => v,
                 Err(e) => {
@@ -573,8 +573,8 @@ async fn do_infer(
                 deadline_client_specified: deadline.client_specified,
                 decoupled: false,
                 dag_selector,
-                // D42 (R23) / D43 (R24): forwarding context — the HTTP request
-                // headers and the body exactly as received.
+                // Forwarding context — the HTTP request headers and the body
+                // exactly as received.
                 request_headers: crate::ensemble::header_pool_from_http(&headers),
                 request_body: Some(body.bytes()),
                 request_content_type: body.content_type(),
@@ -595,7 +595,7 @@ async fn do_infer(
                     return Err(e);
                 }
             };
-            // B3 (E6) egress: Json → historical Json(response).into_response();
+            // Egress: Json → historical Json(response).into_response();
             // Binary → body bytes + content-type header (mirror unary passthrough,
             // inference.rs:266-283).
             return ensemble_outcome_response(
@@ -643,8 +643,8 @@ async fn do_infer(
             .await;
         }
 
-        // H8a: queue submission and the deadline/cancellation wait live in the
-        // use case; the handler only translates transport and renders the reply.
+        // Queue submission and the deadline/cancellation wait live in the use
+        // case; the handler only translates transport and renders the reply.
         let response = infer
             .execute(&cx, &resolved, &exec, payload_bytes, start)
             .await?;
@@ -669,15 +669,15 @@ async fn do_infer(
                             &req_ctx,
                             start,
                         );
-                        // P1 (unary binary passthrough): a non-JSON media_type
+                        // Unary binary passthrough: a non-JSON media_type
                         // declares the payload opaque bytes — forward `data`
                         // verbatim (no parse, no re-encode). The JSON path
                         // (media_type empty or application/json) keeps the
                         // parse/re-encode, byte-identical to before.
                         //
-                        // P3: the response is rendered through the native codec
+                        // The response is rendered through the native codec
                         // and the HTTP adapter, so the handler only translates
-                        // the worker frame into the neutral IR + T4 facts.
+                        // the worker frame into the neutral IR and render facts.
                         let passthrough = !single.media_type.is_empty()
                             && !single.media_type.starts_with("application/json");
                         let (payload, media_type) = if passthrough {
@@ -696,7 +696,7 @@ async fn do_infer(
                                 Some("application/json; charset=utf-8".to_string()),
                             )
                         } else {
-                            // F-02: the JSON path (declared application/json, or
+                            // The JSON path (declared application/json, or
                             // legacy empty media_type) must carry VALID JSON —
                             // parse strictly and re-encode (byte-identical guard:
                             // sorted-key re-encode is pinned). A corrupt payload
@@ -1083,7 +1083,7 @@ fn worker_error(
     AppError::WorkerCrashed(msg)
 }
 
-/// D44 (2026-10-15): attach the OUTPUT step's worker response metadata to the
+/// Attach the OUTPUT step's worker response metadata to the
 /// ensemble response. Headers go through `inject_response_headers_into`, which
 /// applies the same `BLOCKED_RESPONSE_HEADERS` policy as the direct unary path
 /// — a worker can add `x-tenant-id` but can never override `content-type` or
@@ -1100,13 +1100,13 @@ fn apply_step_meta(response: &mut Response, meta: Option<&crate::ensemble::StepR
     crate::protocol::inject_response_headers_into(response.headers_mut(), &meta.headers);
 }
 
-/// B7 (round2): ensemble unary egress — every exit records the top-level
+/// Ensemble unary egress — every exit records the top-level
 /// request exactly once (success 2xx; streaming-DAG-on-unary contract
 /// violation 4xx; response-build failure 5xx). Sub-model steps are not HTTP
 /// requests and are not counted: one request = one count, matching the
 /// non-ensemble unary path.
 ///
-/// D44: the recorded family comes from the FINAL response status, not from
+/// The recorded family comes from the FINAL response status, not from
 /// `Ok(_)`: the output step's worker may override the status (`apply_step_meta`),
 /// so "the egress succeeded" no longer implies "the client got a 2xx". The
 /// direct path does the same (`status_family(single.status_code)` alongside its
@@ -1130,12 +1130,12 @@ fn ensemble_outcome_response(
         );
         resp
     };
-    // D44: the OUTPUT step's worker response metadata rides the Unary
+    // The OUTPUT step's worker response metadata rides the Unary
     // outcome; only unary ensembles have one.
     let (value, meta) = match result {
         crate::ensemble::EnsembleOutcome::Unary(value, meta) => (value, meta),
         crate::ensemble::EnsembleOutcome::Stream(_) => {
-            // D1: a unary endpoint calling a streaming DAG is a client
+            // A unary endpoint calling a streaming DAG is a client
             // contract violation — 400 (aggregating chunks would fake
             // unary semantics and hide backpressure/memory risk).
             return finish(Err(AppError::InvalidRequestBody(
@@ -1145,7 +1145,7 @@ fn ensemble_outcome_response(
     };
     let resp = match value {
         crate::ensemble::EnsembleValue::Json(v) => Ok(Json(v).into_response()),
-        // P2 (batch 6): a raw-resident whole output emits its ORIGINAL
+        // A raw-resident whole output emits its ORIGINAL
         // bytes — zero copy, zero re-serialize at the response boundary.
         crate::ensemble::EnsembleValue::RawJson(raw) => Response::builder()
             .status(axum::http::StatusCode::OK)
@@ -1160,7 +1160,7 @@ fn ensemble_outcome_response(
             .header(axum::http::header::CONTENT_TYPE, &ct)
             .body(axum::body::Body::from(data))
             .map_err(|e| AppError::Internal(format!("build response: {e}"))),
-        // E7 (D31): the multi-sink response — JSON head + binary tail
+        // The multi-sink response — JSON head + binary tail
         // with the Inference-Header-Content-Length split header
         // (kserve.rs convention). A tail-less envelope degrades to
         // plain JSON (build_response never emits one with an empty
@@ -1196,8 +1196,8 @@ pub(super) async fn resolve_version(
     version: Option<String>,
     headers: &HeaderMap,
 ) -> Result<(String, Option<String>), AppError> {
-    // Precedence (§4.3/§4.4): explicit version > x-lite-version header pin
-    // (features.canary_override=on, P5-2) > weighted routing pick > active
+    // Precedence: explicit version > x-lite-version header pin
+    // (features.canary_override=on) > weighted routing pick > active
     // version. Returns (resolved, honored pin) — callers record the pin on
     // their inference span, which for SSE/WS/h2 bidi is created AFTER this
     // resolves (Span::current() here is the handler span; gRPC bidi pattern,
@@ -1260,7 +1260,7 @@ mod streaming_tests {
 
     #[test]
     fn test_build_request_meta_reads_context() {
-        // P-MW: request_id / client_ip come from the RequestContext filled
+        // request_id / client_ip come from the RequestContext filled
         // once by context_middleware — never re-extracted from headers here.
         let headers = HeaderMap::new();
         let payload_bytes = bytes::Bytes::from_static(b"{\"x\": 1}");
@@ -1273,8 +1273,8 @@ mod streaming_tests {
     }
 }
 
-/// Round2 A1: unary pre-dispatch rejections must count toward
-/// `requests_total` (streaming parity, S1b) — 404/503/401/429 exits were
+/// Unary pre-dispatch rejections must count toward
+/// `requests_total` (streaming parity) — 404/503/401/429 exits were
 /// silent before.
 #[cfg(test)]
 mod rejection_metrics_tests {
@@ -1330,7 +1330,7 @@ mod rejection_metrics_tests {
     }
 
     /// Unknown model → 404 (resolution failure) must record requests_total.
-    /// A2 (leak-gap-audit-0821): a never-registered pair records under the
+    /// A never-registered pair records under the
     /// constant ~unknown~ label — nothing ever unloads it, so raw-label
     /// recording is a permanent, unbounded series per probe.
     #[tokio::test]
@@ -1364,7 +1364,7 @@ mod rejection_metrics_tests {
         );
     }
 
-    /// A2: cardinality bound — an enumeration of unknown model names grows
+    /// Cardinality bound — an enumeration of unknown model names grows
     /// the request families by O(1), not O(probes).
     #[tokio::test]
     async fn unary_unknown_model_enumeration_is_cardinality_capped() {
@@ -1547,7 +1547,7 @@ mod rejection_metrics_tests {
         assert_eq!(requests_total("a1_auth", "1", "4xx"), before + 1.0);
     }
 
-    // ===== Round2 B7: ensemble unary success counts requests_total =====
+    // ===== Ensemble unary success counts requests_total =====
 
     /// Ensemble unary success (Json egress) must record the top-level
     /// request as 2xx — sub-model steps are not counted (one request = one
@@ -1587,7 +1587,7 @@ mod rejection_metrics_tests {
 mod d44_egress_tests {
     use super::*;
 
-    /// D44: the ensemble egress injects the output step's status and headers,
+    /// The ensemble egress injects the output step's status and headers,
     /// reusing the same `BLOCKED_RESPONSE_HEADERS` policy as the direct unary
     /// path — a worker may add headers but never override `content-type`.
     #[test]
@@ -1617,7 +1617,7 @@ mod d44_egress_tests {
         );
     }
 
-    /// D44: `status_code: 0` means "the worker supplied none" — the transport
+    /// `status_code: 0` means "the worker supplied none" — the transport
     /// keeps its own status. `None` metadata is a complete no-op.
     #[test]
     fn absent_metadata_leaves_the_response_untouched() {
@@ -1640,7 +1640,7 @@ mod d44_egress_tests {
 
 #[cfg(test)]
 mod audit_d44_metrics_tests {
-    //! /audit (2026-10-15): D44 lets the worker's `status_code` override the
+    //! The worker's `status_code` can override the
     //! ensemble egress' HTTP status (`apply_step_meta`), so the metric family
     //! must be read off the FINAL response — `Ok(_) => "2xx"` counted a 503
     //! response as 2xx, putting the same worker metadata in a different family
@@ -1670,7 +1670,7 @@ mod audit_d44_metrics_tests {
         );
         let resp = ensemble_outcome_response("audit_d44_fam", "1", Instant::now(), outcome)
             .expect("the JSON egress builds");
-        // The worker's status IS applied to the response (D44) …
+        // The worker's status IS applied to the response …
         assert_eq!(resp.status().as_u16(), 503);
         // … so the recorded family must describe the response the client got.
         assert_eq!(

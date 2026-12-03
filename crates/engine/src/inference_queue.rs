@@ -49,12 +49,12 @@ pub struct QueueItem {
     /// RAII decrement for the per-version in-flight counter, attached by
     /// [`InferenceQueue::try_submit`] on acceptance. Drops with the item —
     /// after its response is sent, or when the item is discarded — so no
-    /// completion path can leak the count (§4.2 graceful drain).
+    /// completion path can leak the count (graceful drain).
     pub inflight_guard: Option<InflightGuard>,
     /// Enqueue time (scaling metric): sampled for queue_wait_seconds at
     /// first dispatch.
     pub enqueued_at: Instant,
-    /// G6: synthetic warmup traffic (P-WARM). Batch-level dispatch metrics
+    /// Synthetic warmup traffic. Batch-level dispatch metrics
     /// (latency histogram / batch size / per-worker inference totals) skip
     /// all-warmup batches so cold-start dummy inferences never pollute the
     /// series that exist to expose first-request spikes on real traffic.
@@ -116,7 +116,7 @@ impl Drop for QueueDepthGuard {
 }
 
 /// Decrements the per-version in-flight counter and the
-/// `liteserver_in_flight_requests` gauge on drop (§4.2 + P2-1 扩缩指标).
+/// `liteserver_in_flight_requests` gauge on drop.
 pub struct InflightGuard {
     counter: Arc<AtomicUsize>,
     model: String,
@@ -136,7 +136,7 @@ pub enum QueueError {
     Closed,
     NotFound,
     Full,
-    /// B3 direct-mode: `x-lite-worker-id` named a worker that does not exist or
+    /// Direct-mode: `x-lite-worker-id` named a worker that does not exist or
     /// is currently ejected. Rejected at submit so a bad pin fails fast with a
     /// clear error (HTTP 400 / gRPC InvalidArgument) instead of silently
     /// rerouting deep in the collector.
@@ -196,23 +196,23 @@ struct VersionQueue {
     outlier: Arc<OutlierState>,
     /// Health-checker task handle (abortable); `None` if health checks disabled.
     health_checker: Option<std::sync::Arc<tokio::task::JoinHandle<()>>>,
-    /// Requests accepted but not yet completed (§4.2 graceful drain).
+    /// Requests accepted but not yet completed (graceful drain).
     inflight_requests: Arc<AtomicUsize>,
-    /// Worker count at registration — bounds-checks B3 direct pins at submit.
+    /// Worker count at registration — bounds-checks direct pins at submit.
     worker_count: usize,
-    /// G3: dispatch handle + per-slot batch inflight counters, retained so
+    /// Dispatch handle + per-slot batch inflight counters, retained so
     /// the streaming direct path (which bypasses this queue) can still count
     /// its opens toward the max_requests budget via
     /// [`InferenceQueue::record_stream_served`].
     dispatch: Arc<BatchDispatch>,
     worker_inflight: Vec<Arc<AtomicUsize>>,
-    /// G3 escape hatch: when false, streams never touch the budget (legacy).
+    /// Escape hatch: when false, streams never touch the budget (legacy).
     count_streams_budget: bool,
-    /// G4: per-version stream concurrency cap (limit 0 = unlimited).
+    /// Per-version stream concurrency cap (limit 0 = unlimited).
     stream_concurrency: Arc<StreamConcurrency>,
 }
 
-/// Handle to a draining queue (§4.2). The collector stays alive so
+/// Handle to a draining queue. The collector stays alive so
 /// already-accepted items finish; call [`DrainHandle::wait_idle`] to await
 /// completion, then [`DrainHandle::abort`] to stop the collector + health
 /// checker for good.
@@ -244,11 +244,11 @@ impl DrainHandle {
 /// Per-model-version inference queue with batch aggregation.
 pub struct InferenceQueue {
     queues: DashMap<String, VersionQueue>,
-    /// P8-1: shared sequence→worker affinity map. The batch collector records
+    /// Shared sequence→worker affinity map. The batch collector records
     /// and consults it here; the streaming direct path shares the same `Arc`
     /// (threaded out via [`Self::sequence_registry`]).
     sequence_registry: Arc<SequenceRegistry>,
-    /// P8-1 (B2): affinity load-balance thresholds.
+    /// Affinity load-balance thresholds.
     balance: BalanceConfig,
 }
 
@@ -283,8 +283,9 @@ impl InferenceQueue {
     }
 
     /// Register a model version and start its batch collector task.
-    // allow: 生命周期注册入口,参数为 worker/clients/通道等异构运行时部件,
-    // 由 worker lifecycle 单点组装;批发送链路已收 BatchTunables/BatchDispatch。
+    // allow: the lifecycle registration entry point; the parameters are
+    // heterogeneous runtime parts (workers/clients/channels) assembled at one
+    // worker-lifecycle site. The batch send path already groups its tunables.
     #[allow(clippy::too_many_arguments)]
     pub fn register_model(
         &self,
@@ -329,10 +330,11 @@ impl InferenceQueue {
         }
 
         let worker_count = workers.len();
-        // B3 direct-pin 边界检查口径：dispatch 索引空间是 zmq_clients（生产上
-        // 与 worker_infos 等长；单测常传空 worker_infos + 真实 clients）。
+        // Direct-pin bounds use the zmq_clients index space (equal in length to
+        // worker_infos in production; unit tests often pass empty worker_infos
+        // with real clients).
         let dispatch_workers = zmq_clients.len();
-        // G3: per-slot batch inflight counters live here (not inside the
+        // Per-slot batch inflight counters live here (not inside the
         // collector) so the streaming direct path can reuse them for its own
         // budget accounting via the retained VersionQueue handle.
         let worker_inflight: Vec<Arc<AtomicUsize>> = (0..dispatch_workers)
@@ -421,7 +423,7 @@ impl InferenceQueue {
         );
     }
 
-    /// Begin a graceful drain (§4.2): remove the queue from the registry so
+    /// Begin a graceful drain: remove the queue from the registry so
     /// new submissions fail with [`QueueError::NotFound`], but keep the
     /// collector alive to finish already-accepted items. The returned handle
     /// reports in-flight completion and owns the final abort.
@@ -448,9 +450,11 @@ impl InferenceQueue {
         let key = model_version_key(model_name, version);
         let (sender, counter) = {
             let entry = self.queues.get(&key).ok_or(QueueError::NotFound)?;
-            // B3 direct-mode (x-lite-worker-id): 提交即校验 pin——worker 不存在
-            // 或已剔除 → fail-fast（HTTP 400 / gRPC InvalidArgument），不让坏 pin
-            // 潜入 collector 静默改路由。校验在计数前，拒绝不占容量/指标。
+            // Direct mode (x-lite-worker-id): validate the pin at submission —
+            // an unknown or ejected worker fails fast (HTTP 400 / gRPC
+            // InvalidArgument) instead of letting a bad pin sneak into the
+            // collector and silently change routing. Validation precedes
+            // counting, so a rejection consumes no capacity or metrics.
             if let Some(w) = direct_pin(&item) {
                 if w >= entry.worker_count {
                     return Err(QueueError::InvalidWorker(format!(
@@ -512,7 +516,7 @@ impl InferenceQueue {
         self.queues.get(&key).map(|entry| entry.outlier.clone())
     }
 
-    /// G3: count one streaming request toward the slot's max_requests budget.
+    /// Count one streaming request toward the slot's max_requests budget.
     /// Called at stream open by the direct streaming paths (SSE/WS/gRPC/bidi/
     /// decoupled, custom routes, per ensemble DAG node) — they bypass this
     /// queue, so without this hook a pure-streaming worker would never
@@ -545,7 +549,7 @@ impl InferenceQueue {
             .sum()
     }
 
-    /// Q2-at-shutdown: grace-cancel every in-flight stream across all
+    /// At shutdown: grace-cancel every in-flight stream across all
     /// versions (`reason` + `grace_ms`, same protocol as the rolling-recycle
     /// negotiated close). Returns per-version `(model, version, asked)`
     /// counts of streams asked to wrap up.
@@ -601,7 +605,7 @@ impl InferenceQueue {
         evicted
     }
 
-    /// G4: take one stream-concurrency slot for the version
+    /// Take one stream-concurrency slot for the version
     /// (`max_concurrent_streams`). The returned permit releases on drop —
     /// callers fold it into the stream's RAII guard so every exit shape
     /// returns the slot. Errors with `StreamingCapacityExceeded` (429 /
@@ -669,7 +673,7 @@ mod tests {
 
     mod extra;
 
-    // ===== P8-1 picker tests =====
+    // ===== Picker tests =====
 
     fn mk_inflight(loads: &[usize]) -> Vec<Arc<AtomicUsize>> {
         loads
@@ -793,7 +797,7 @@ mod tests {
         assert_ne!(a, 0, "an ejected worker is never chosen");
     }
 
-    // ===== B3 hint 消费：affinity_key 内容亲和 + direct_worker_id 直连钉住 =====
+    // ===== Hint consumption: affinity_key content affinity + direct_worker_id pinning =====
 
     pub(super) fn meta_with_headers(headers: &[(&str, &str)]) -> Arc<pb::RequestMeta> {
         Arc::new(pb::RequestMeta {
@@ -904,7 +908,7 @@ mod tests {
 
     #[test]
     fn health_probe_carries_explicit_marker() {
-        // N5: the health probe must be identifiable by an explicit marker,
+        // The health probe must be identifiable by an explicit marker,
         // not by its empty body — an empty-body real request (e.g. gRPC Infer
         // with no data) must run the model instead of being short-circuited
         // into a fake 200.
@@ -921,7 +925,8 @@ mod tests {
         }
     }
 
-    /// 注册一个 2-worker 版本（echo worker 以各自 tag 回应，可分辨落点）。
+    /// Register a 2-worker version (echo workers reply with their own tags, so
+    /// the landing worker is identifiable).
     async fn two_worker_queue(name: &str) -> (InferenceQueue, Arc<OutlierState>) {
         let queue = InferenceQueue::new();
         let config = ModelConfig {
@@ -946,7 +951,8 @@ mod tests {
         (queue, outlier)
     }
 
-    /// PAIR worker：每个请求回一个 data=tag 的 Single（分辨请求落点用）。
+    /// PAIR worker: reply to each request with a Single whose data is the tag
+    /// (used to identify the landing worker).
     fn spawn_tagged_worker(endpoint: String, tag: Vec<u8>) -> std::thread::JoinHandle<()> {
         use prost::Message;
         std::thread::spawn(move || {
@@ -983,7 +989,8 @@ mod tests {
             matches!(err, QueueError::InvalidWorker(_)),
             "pin 到不存在的 worker → InvalidWorker，got {err:?}"
         );
-        // 拒绝不消耗队列容量/计数——随后合法提交必须成功。
+        // A rejection consumes no queue capacity/count — a subsequent valid
+        // submission must succeed.
         let ok = hint_item("ok", meta_with_headers(&[]));
         assert!(queue.try_submit("m", "1", ok).is_ok());
     }
@@ -1003,7 +1010,7 @@ mod tests {
             "pin 已剔除 worker → InvalidWorker"
         );
 
-        // pin 健康 worker 仍放行。
+        // Pinning a healthy worker is still allowed.
         let ok = hint_item("ok", meta_with_headers(&[("x-lite-worker-id", "0")]));
         assert!(queue.try_submit("m", "1", ok).is_ok());
     }
@@ -1031,7 +1038,7 @@ mod tests {
 
     // ===== Key pre-computation tests =====
 
-    /// Dead-waiter dispatch (audit 2026-08-20): when the gateway's
+    /// Dead-waiter dispatch: when the gateway's
     /// per-request deadline fires first (http/handlers/inference.rs drops
     /// response_rx on timeout), the QueueItem stays queued and is STILL
     /// dispatched — a dead item occupies a max_batch_size slot, the worker
@@ -1040,7 +1047,7 @@ mod tests {
     /// client deadline shorter than it still dispatches dead requests. The
     /// collector must prune items whose waiter is gone
     /// (response_tx.is_closed()) BEFORE dispatch — the same
-    /// "don't burn worker compute on dead clients" contract the B2 CbRemove
+    /// "don't burn worker compute on dead clients" contract the CbRemove
     /// sweep enforces on the ZMQ side.
     #[tokio::test]
     async fn collector_must_not_dispatch_items_whose_waiter_timed_out() {
@@ -1164,7 +1171,7 @@ mod tests {
         );
     }
 
-    // ===== Graceful drain tests (§4.2) =====
+    // ===== Graceful drain tests =====
 
     /// Spawn a PAIR-socket worker that answers every unary request with a
     /// Single Error carrying the given numeric `status_code` — a
@@ -1394,7 +1401,7 @@ mod tests {
         );
     }
 
-    // ===== Phase 1: Bytes-based zero-copy tests =====
+    // ===== Bytes-based zero-copy tests =====
 
     #[test]
     fn test_queue_item_data_is_bytes() {
@@ -1616,7 +1623,7 @@ mod tests {
         assert!(resp.metrics.is_none());
     }
 
-    // ===== Phase 2: Arc<RequestMeta> zero-copy tests =====
+    // ===== Arc<RequestMeta> zero-copy tests =====
 
     #[test]
     fn test_queue_item_meta_is_arc() {
@@ -1713,7 +1720,7 @@ mod tests {
 
     #[test]
     fn test_outlier_never_ejects_when_threshold_zero() {
-        // §3: ejection_error_threshold == 0 disables outlier ejection entirely.
+        // ejection_error_threshold == 0 disables outlier ejection entirely.
         let cfg = EjectionConfig {
             error_threshold: 0,
             timeout: Duration::from_secs(30),
@@ -1730,7 +1737,7 @@ mod tests {
 
     #[test]
     fn test_outlier_ejects_at_configured_threshold() {
-        // §3: the threshold is configurable (here 2, not the default 3).
+        // the threshold is configurable (here 2, not the default 3).
         let cfg = EjectionConfig {
             error_threshold: 2,
             timeout: Duration::from_secs(30),
@@ -1790,11 +1797,12 @@ mod tests {
         );
     }
 
-    // ===== 熔断器：指数退避 + 半开试探（B1 sgl-router 清单兑现）=====
+    // ===== Circuit breaker: exponential backoff + half-open probes =====
 
-    /// 短超时熔断配置：threshold=1 即熔断。base 200ms / 上限 2000ms（不是 60ms：
-    /// 半开/退避测试用真实 sleep,60ms base + 80ms sleep 只留 20ms 余量,macOS
-    /// CI 定时器抖动会翻转边界断言;200ms base 留 ~100ms 余量,稳）。
+    /// Short-timeout breaker config: threshold=1 ejects immediately. base 200ms /
+    /// cap 2000ms (not 60ms: half-open/backoff tests use real sleeps, and a 60ms
+    /// base with an 80ms sleep leaves only 20ms of margin; macOS CI timer jitter
+    /// flips boundary assertions. A 200ms base leaves ~100ms, which is stable).
     fn breaker_cfg() -> EjectionConfig {
         EjectionConfig {
             error_threshold: 1,
@@ -1825,7 +1833,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300)); // > 200ms base → half-open
         assert!(!outlier.is_ejected(0), "退避期满 → 半开（可试探）");
 
-        // 半开试探失败 → 立即重熔断（不等 threshold）；series 1→2，退避升为 2×base。
+        // A failed half-open probe re-opens immediately (without waiting for
+        // the threshold); series 1→2, so the backoff doubles.
         assert!(
             outlier.record_error(0),
             "half-open probe failure is a new ejection event"
@@ -1854,9 +1863,9 @@ mod tests {
             1
         );
         std::thread::sleep(Duration::from_millis(300));
-        assert!(!outlier.is_ejected(0)); // 半开
+        assert!(!outlier.is_ejected(0)); // half-open
 
-        outlier.record_success(0); // 试探成功 → 闭合 + 退避级数清零
+        outlier.record_success(0); // probe succeeds → close + reset the series
         assert!(!outlier.is_ejected(0));
         assert_eq!(outlier.consecutive_errors(0), 0);
         assert_eq!(
@@ -1865,7 +1874,8 @@ mod tests {
             "success closes the circuit and resets the backoff series"
         );
 
-        // 级数已清零：再次熔断回到 series 1（base 退避），而非 2×base。
+        // Series is reset: the next ejection returns to series 1 (base
+        // backoff), not 2×base.
         outlier.record_error(0);
         assert!(outlier.is_ejected(0));
         assert_eq!(
@@ -1899,11 +1909,12 @@ mod tests {
 
     #[test]
     fn closed_worker_success_clears_errors_without_touching_series() {
-        // 闭合态普通成功：清零连续错误（既有语义），不影响退避级数。
+        // Ordinary success while closed: clears consecutive errors without
+        // touching the backoff series.
         let outlier = OutlierState::with_config(1, &breaker_cfg());
         outlier.record_error(0);
         assert!(outlier.is_ejected(0));
-        outlier.reset(0); // 模拟进程替换：全清
+        outlier.reset(0); // Simulate process replacement: clear everything
         outlier.record_success(0);
         assert!(!outlier.is_ejected(0));
         assert_eq!(outlier.consecutive_errors(0), 0);
@@ -2054,7 +2065,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_rn7_kill_escalation_must_cap_at_three_consecutive_kills() {
-        // RN-7: a slow-starting worker (startup longer than threshold x probe
+        // A slow-starting worker (startup longer than threshold x probe
         // interval) is repeatedly killed and respawned with no cap on
         // consecutive kill signals. The planned fix caps escalation at 3
         // consecutive kills, then gives up with a warning. This test pins the
@@ -2095,7 +2106,7 @@ mod tests {
     #[tokio::test]
     async fn test_record_error_returns_true_only_on_new_ejection() {
         // Callers use the return value to record the per-(model, version)
-        // ejection metric exactly once per ejection (§4.6).
+        // ejection metric exactly once per ejection.
         let outlier = OutlierState::new(1);
         assert!(!outlier.record_error(0), "below threshold");
         assert!(!outlier.record_error(0), "below threshold");
@@ -2579,7 +2590,7 @@ mod tests {
         assert!(!outlier.claim_recycle(1));
     }
 
-    // ===== Per-slot in-flight stream accounting (G1/G3 地基) =====
+    // ===== Per-slot in-flight stream accounting =====
     // Streaming bypasses the queue, so the batch inflight counters never see
     // it; the recycle drain needs its own per-slot stream count.
 
@@ -2615,7 +2626,7 @@ mod tests {
         assert_eq!(outlier.stream_inflight(0), 0);
     }
 
-    // ===== G1/G3: stream-aware recycle drain + stream budget counting =====
+    // ===== Stream-aware recycle drain + stream budget counting =====
 
     /// budget_dispatch with an explicit stream drain bound (the drain tests
     /// need it short; the default helper keeps it long enough that only the
@@ -2683,7 +2694,7 @@ mod tests {
         })
     }
 
-    /// T2: an in-flight stream on the slot holds the recycle drain — the
+    /// An in-flight stream on the slot holds the recycle drain — the
     /// respawn signal must not fire until the stream ends.
     #[tokio::test]
     async fn should_wait_for_inflight_streams_before_recycle_respawn() {
@@ -2706,7 +2717,7 @@ mod tests {
         assert_eq!(sig.reason, "rolling_recycle");
     }
 
-    /// T3: the stream drain bound elapsed with a stream still in flight →
+    /// The stream drain bound elapsed with a stream still in flight →
     /// the slot's streams are evicted (client-visible terminal Error frame
     /// naming the recycle) and the respawn proceeds.
     #[tokio::test]
@@ -2747,7 +2758,7 @@ mod tests {
         assert_eq!(sig.worker_id, 0);
     }
 
-    /// Q2: before evicting, the slot's streams get a grace cancel
+    /// Before evicting, the slot's streams get a grace cancel
     /// (reason=recycle + grace_ms); a stream whose model wraps up within the
     /// window ends with its own chunk + Done — no eviction error, and the
     /// respawn proceeds once the count drains.
@@ -2849,7 +2860,7 @@ mod tests {
         assert_eq!(sig.worker_id, 0);
     }
 
-    /// Q2: a stream that ignores the grace cancel (model keeps pushing past
+    /// A stream that ignores the grace cancel (model keeps pushing past
     /// the window) is evicted after the grace elapses — same client-visible
     /// error frame as the no-grace path.
     #[tokio::test]
@@ -2894,7 +2905,7 @@ mod tests {
         assert_eq!(sig.worker_id, 0);
     }
 
-    /// T4 (unit half): streams count toward max_requests when the flag is
+    /// Streams count toward max_requests when the flag is
     /// on; the second stream on the slot crosses a threshold of 2.
     #[tokio::test]
     async fn should_count_streams_toward_max_requests_when_enabled() {
@@ -2908,7 +2919,7 @@ mod tests {
         );
     }
 
-    /// T4 (escape hatch): with the flag off, streams never touch the budget
+    /// With the flag off, streams never touch the budget
     /// (legacy behavior preserved).
     #[tokio::test]
     async fn should_not_count_streams_when_flag_disabled() {
@@ -2922,9 +2933,9 @@ mod tests {
         );
     }
 
-    // ===== G4: max_concurrent_streams (per-version stream concurrency cap) =====
+    // ===== max_concurrent_streams (per-version stream concurrency cap) =====
 
-    /// T6 (unit half): the cap admits up to `limit` concurrent streams and
+    /// The cap admits up to `limit` concurrent streams and
     /// rejects the next one; a released permit re-admits.
     #[tokio::test]
     async fn should_cap_concurrent_streams_per_version() {
@@ -2947,7 +2958,7 @@ mod tests {
         );
     }
 
-    /// T6 (default): limit 0 = unlimited (backward compatible).
+    /// Limit 0 = unlimited (backward compatible).
     #[tokio::test]
     async fn should_not_cap_streams_when_limit_is_zero() {
         let (queue, _outlier, _rx) = streaming_capped_queue("snocap", 0).await;
@@ -3435,7 +3446,7 @@ mod tests {
         }
     }
 
-    // ===== B1: Retry mechanism dead code =====
+    // ===== Retry mechanism dead code =====
 
     /// Spawn a PAIR-socket worker that answers every request with an Error
     /// status. Used by the retry-dead-code test to simulate a failing worker.
@@ -3470,7 +3481,7 @@ mod tests {
         })
     }
 
-    /// B1 (P0): The retry mechanism in send_batch_with_retry is dead code.
+    /// The retry mechanism in send_batch_with_retry is dead code.
     ///
     /// do_send_batch drains all batch items (sends error responses to every
     /// caller) in every one of its Err(()) return paths.  When
@@ -3601,7 +3612,7 @@ mod tests {
         );
     }
 
-    /// B2 (P1): request_timeout must not be silently capped by the ZMQ-level
+    /// request_timeout must not be silently capped by the ZMQ-level
     /// backstop timeout.
     ///
     /// Regression: `zmq_client.send()` used to apply a hardcoded inner timeout
@@ -3652,7 +3663,7 @@ mod tests {
         );
     }
 
-    // ===== P2-1 扩展: 扩缩一等指标 =====
+    // ===== First-class scaling metrics =====
 
     /// Register a single-worker model backed by a slow echo worker (delay per
     /// request), returning the queue. Caller submits and awaits the response.
@@ -3703,7 +3714,7 @@ mod tests {
         resp_rx
     }
 
-    /// Audit (2026-08-22, resource-leak/observability sweep): aborting the
+    /// Aborting the
     /// collector (register_model's stale-abort on reload, DrainHandle::abort
     /// on unload-grace timeout) drops items that were already dequeued —
     /// `inc_queue_depth` ran at recv — but never dispatched, so no
@@ -3833,7 +3844,7 @@ mod tests {
         );
     }
 
-    // ===== P-FLOW B1 (§4.0.9): priority queue + queue-timeout REJECT =====
+    // ===== Priority queue + queue-timeout REJECT =====
 
     fn b1_item(uid: &str, priority_header: Option<i32>) -> QueueItem {
         let (response_tx, _response_rx) = oneshot::channel();
@@ -3993,14 +4004,16 @@ mod tests {
         assert!(opt.is_some(), "queue_timeout=0 must not reject");
     }
 
-    // ===== /audit P8-1 举证测试（2026-08-09）=====
+    // ===== Audit tests =====
 
-    /// 数据维度：proto3 零值 `sequence_id = Some("")` 必须视同 ABSENT。
-    /// HTTP 侧在提取时丢弃空 `x-sequence-id`（inference.rs `.filter(!empty)`），
-    /// gRPC 侧 `req.sequence_id.clone()` 直传——空串在此处被当成真实 key：
-    /// 所有显式置空字段的 gRPC 客户端被静默归入同一条粘性映射（热点），
-    /// 违反 proto 注释 "Absent = no affinity (behavior unchanged)" 与双侧 parity。
-    /// 同站点的 affinity_key 分支恰恰有空串过滤（`.filter(|s| !s.is_empty())`）。
+    /// Data dimension: the proto3 zero value `sequence_id = Some("")` must be
+    /// treated as ABSENT. The HTTP side drops an empty `x-sequence-id` on
+    /// extraction (inference.rs `.filter(!empty)`), while gRPC passes
+    /// `req.sequence_id.clone()` through — an empty string becomes a real key,
+    /// silently grouping every gRPC client that explicitly cleared the field
+    /// into one sticky mapping (a hotspot), violating the proto comment
+    /// "Absent = no affinity (behavior unchanged)" and cross-surface parity.
+    /// The affinity_key branch at the same site does filter empty strings.
     #[test]
     fn test_audit_data_empty_sequence_id_treated_as_absent_in_batch_affinity() {
         let reg = SequenceRegistry::new(Duration::from_secs(60), 16);
@@ -4015,9 +4028,10 @@ mod tests {
         );
     }
 
-    /// 偏离复核锁（蓝图裁定 rendezvous 取代 least-loaded 回退）：HRW 最小扰动——
-    /// worker 下线时只有落在它身上的 sequence 迁移，其余必须原地不动。
-    /// 纯函数性质（SipHash 定键），无统计波动。
+    /// Deviation review lock (rendezvous replaces the least-loaded fallback):
+    /// HRW minimal disruption — when a worker leaves, only the sequences that
+    /// landed on it migrate; everything else stays put. A pure-function property
+    /// (fixed SipHash keys), with no statistical noise.
     #[test]
     fn test_audit_pure_rendezvous_minimal_perturbation_on_worker_loss() {
         let outlier = OutlierState::new(4);
@@ -4041,8 +4055,9 @@ mod tests {
         }
     }
 
-    /// 偏离复核锁：rendezvous 分布均匀性。4000 个 sequence 在 4 worker 上
-    /// 期望 ~1000/worker；DefaultHasher 定键使计数为固定值，±30% 宽带不会抖动。
+    /// Deviation review lock: rendezvous distribution uniformity. 4000 sequences
+    /// over 4 workers expect ~1000 each; fixed DefaultHasher keys make the count
+    /// deterministic, so the ±30% band never jitters.
     #[test]
     fn test_audit_pure_rendezvous_distribution_uniform() {
         let outlier = OutlierState::new(4);
@@ -4060,7 +4075,7 @@ mod tests {
         }
     }
 
-    /// M4 evidence (resource-leak sweep 2026-08-16): the batch collector
+    /// The batch collector
     /// increments `liteserver_queue_depth` AT DEQUEUE (batch_collector,
     /// inference_queue.rs:1713/1735) before `check_queue_timeout`; a
     /// queue-timeout REJECT drops the item (`reject_queue_timeout`) while the
@@ -4228,7 +4243,7 @@ mod tests {
         }
     }
 
-    /// G6: warmup traffic is synthetic load — it must NOT pollute the
+    /// Warmup traffic is synthetic load — it must NOT pollute the
     /// queue-level inference metrics (latency histogram, batch size,
     /// per-worker inference totals). The warmup's cold-start requests are
     /// exactly the slow outliers those series exist to expose on real
@@ -4311,7 +4326,7 @@ mod tests {
         assert_eq!(after.3, before.3 + 1, "real request must record queue wait");
     }
 
-    /// F2 (warmup-gaps audit): warmup traffic must NOT consume the
+    /// Warmup traffic must NOT consume the
     /// per-slot max_requests recycle budget. Worker-scope warmup multiplies
     /// the unit count by the worker count — if those counted, a big enough
     /// sample set would cross the threshold during load and recycle a slot
@@ -4398,7 +4413,7 @@ mod tests {
         assert!(signal.graceful);
     }
 
-    /// F3 (warmup-gaps audit): a retrying all-warmup batch must not count
+    /// A retrying all-warmup batch must not count
     /// against RETRIES_TOTAL either — the retry series is a real-traffic
     /// health signal, and respawn re-warms retry against a dead predecessor's
     /// siblings by design.
@@ -4484,7 +4499,7 @@ mod tests {
         );
     }
 
-    /// F5 (warmup-gaps audit): the collector must never batch a warmup item
+    /// The collector must never batch a warmup item
     /// together with live traffic. A mixed batch with conflicting
     /// x-lite-worker-id pins drops BOTH pins (conflict fallback) — the warmup
     /// unit then lands on a random worker (the re-warm reports success while

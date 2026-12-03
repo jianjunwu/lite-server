@@ -22,7 +22,7 @@
     },
     "crates/engine/src/metrics/prometheus.rs": {
       "expires": "0.10.0",
-      "lines": 3381,
+      "lines": 3383,
       "owner": "E7"
     },
     "crates/engine/src/worker/lifecycle.rs": {

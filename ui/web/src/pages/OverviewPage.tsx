@@ -15,7 +15,7 @@ import { SPACE } from '../tokens';
 import { useNeutrals } from '../context/ThemeModeContext';
 import { formatMs, formatNumber } from '../components/format';
 
-// Asymmetric card rhythm (plan §4.1): wide/narrow alternating pairs.
+// Asymmetric card rhythm: wide/narrow alternating pairs.
 const CARD_SPANS = [14, 10, 10, 14];
 
 // Poll healthy instances briskly; back off when one is down so a dead
@@ -133,7 +133,7 @@ export function OverviewPage() {
   // the hero must say so instead of claiming "All 0 versions ready".
   const allDown = !checking && instances.length > 0 && unreachable === instances.length;
 
-  // The hero statement IS the monitoring conclusion (plan §3): quiet good
+  // The hero statement IS the monitoring conclusion: quiet good
   // news when all is well, colored when something needs attention.
   const tone = checking
     ? 'ink'
@@ -220,7 +220,7 @@ export function OverviewPage() {
             marginBottom: SPACE[8],
           }}
         >
-          {/* Live group: hero numerals stay the focus (plan §3.1). */}
+          {/* Live group: hero numerals stay the focus. */}
           <StatNum label={t('overview.fleetQps')} value={formatNumber(fleetQps)}>
             <EChart option={sparkOption} height={48} />
           </StatNum>
@@ -255,7 +255,7 @@ export function OverviewPage() {
         <Row gutter={[SPACE[5], SPACE[5]]}>
           {instances.map((inst, idx) => (
             <Col xs={24} md={CARD_SPANS[idx % CARD_SPANS.length]} key={inst.id}>
-              {/* L0 instance card — the whole card links into the detail. */}
+              {/* Instance card — the whole card links into the detail. */}
               <InstanceCard
                 inst={inst}
                 health={healthQueries[idx].data}

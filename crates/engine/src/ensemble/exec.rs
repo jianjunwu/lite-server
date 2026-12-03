@@ -364,8 +364,8 @@ impl StreamingCapacityState {
     }
 
     /// Acquire `n` slots — pipeline chains weight by their streaming-step
-    /// count (D40: 末步 = 1, k 链 = k; the residency derivation M = N × D_stream
-    /// scales linearly with the chain length).
+    /// count (terminal step = 1, a k-chain = k; the residency derivation
+    /// M = N × D_stream scales linearly with the chain length).
     pub fn try_acquire_many(&self, n: usize) -> Result<StreamingPermit, AppError> {
         match self.semaphore.clone().try_acquire_many_owned(n as u32) {
             Ok(permit) => {
@@ -581,13 +581,13 @@ pub async fn execute_ensemble_inner(
             &mut step_metas,
         )
         .await?;
-        // P10 (D40): the permit is WEIGHTED by the chain's streaming-step
-        // count (末步 = 1, k 链 = k — residency scales linearly with the
-        // chain length). Acquire BEFORE spawning the chain: a 429-rejected
-        // request must be side-effect-free on sub-model workers (no worker
-        // stream is opened without a permit).
+        // The permit is WEIGHTED by the chain's streaming-step count (terminal
+        // step = 1, a k-chain = k — residency scales linearly with the chain
+        // length). Acquire BEFORE spawning the chain: a 429-rejected request
+        // must be side-effect-free on sub-model workers (no worker stream is
+        // opened without a permit).
         //
-        // §6.3.3: the rejection is counted ONCE, by the adapter wrapper (the
+        // The rejection is counted ONCE, by the adapter wrapper (the
         // layer that owns the request-level outcome) — it maps this
         // `StreamingCapacityExceeded` to the "concurrency_limit" reason.
         // Recording here as well double-counted one 429.
@@ -1412,12 +1412,12 @@ pub(crate) fn validate_pipeline_chunk(prev_step_name: &str, data: &[u8]) -> Resu
         })
 }
 
-/// §4.2: a pipeline chain consumer — one nested send_stream sub-call PER
-/// upstream chunk (chunk → 组包 → sub-stream → forward). D20: each sub-call
-/// carries request_id `{parent}:{step}:{chunk_seq}`. D18: a failed
-/// downstream send cancels this step's worker; the chain-handle list is
-/// updated per sub-stream (tail inserted at index 0, others appended) and
-/// each sub-stream's handle is removed when it terminates (L1).
+/// A pipeline chain consumer — one nested send_stream sub-call PER upstream
+/// chunk (chunk → assemble → sub-stream → forward). Each sub-call carries
+/// request_id `{parent}:{step}:{chunk_seq}`. A failed downstream send cancels
+/// this step's worker; the chain-handle list is updated per sub-stream (tail
+/// inserted at index 0, others appended) and each sub-stream's handle is
+/// removed when it terminates.
 /// `upstream_handle_id` is the head stream's handle id — passed only to the
 /// FIRST consumer, which drops it once the upstream head has terminated
 /// (Done/terminal Error/channel close); a consumer-side bail leaves the
@@ -1615,8 +1615,8 @@ pub(crate) async fn consume_stream_consumer(
         }
     }
     // Upstream exhausted (Done or channel close) = the chain finished
-    // normally — synthesize the terminal Done downstream (P0-1). The tail's
-    // Done fires the adapter's close收口 with a clean reason (the per-chunk
+    // normally — synthesize the terminal Done downstream. The tail's Done
+    // fires the adapter's close path with a clean reason (the per-chunk
     // sub-stream Dones were never forwarded); a mid hop's Done terminates the
     // next hop promptly instead of hanging its recv on channel teardown.
     if !error_terminated {
@@ -1933,8 +1933,9 @@ pub(crate) async fn ensure_sub_model_loaded(
     let load_start = Instant::now();
     info!("Auto-loading sub-model {} v{} for ensemble", model, version);
     let sub_model_dir = crate::validation::resolve_model_dir(&state.repo_path, model, version)?;
-    // 配置解析/校验失败必须可见(同 reconcile:不再 unwrap_or_default
-    // 静默回退默认配置;M7 迁移哨兵依赖此错误上浮)。
+    // Config parse/validation failures must be visible (same as reconcile: no
+    // more unwrap_or_default silently falling back to the default config; the
+    // migration sentinel relies on this error surfacing).
     let mut config = match crate::config::load_model_config(&sub_model_dir.join("config.yaml")) {
         Ok(c) => c,
         Err(e) => {
@@ -2122,12 +2123,12 @@ async fn execute_stream_step(
                     ))
                 })?;
 
-            // P-TRACE (同 execute_step): step-level span links to the parent
+            // Same as execute_step: the step-level span links to the parent
             // trace; the meta is built INSIDE the span so the single builder
             // injects the step's context and the worker spans land as children
             // of the step.
             let mut step_headers = HashMap::new();
-            // D42 (R23): seed from the parent pool first — content-type (below)
+            // Seed from the parent pool first — content-type (below)
             // and trace propagation (the builder's inject) then overwrite, so a
             // forwarded header can never win over a server-set one.
             seed_forwarded_headers(
@@ -2735,14 +2736,15 @@ mod audit_0822_tests {
         );
     }
 
-    /// /audit 举证(流式面,控制流维度):E1/D4 —— `stream: true` 的 step 指向
-    /// ensemble 子模型是「不支持的组合」,必须快速失败 400
-    /// (`InvalidRequestBody`,§4.4「组合不支持」行)。exec.rs:1608-1614 的 D4
-    /// 检查位于 D19 退避轮询(1567-1601)之后,而 ensemble 模型 workers 恒空
-    /// → `streaming_worker_ready`(1436)永远为 false → 轮询只能以 30 次重试
-    /// 耗尽(503 ModelNotReady)或 deadline 快速失败(504 InferenceTimeout)
-    /// 退出,D4 检查对其目标场景是死代码。客户端白等一轮退避还拿到错误的
-    /// 状态码归属。
+    /// Audit evidence (streaming surface, control-flow dimension): a step with
+    /// `stream: true` pointing at an ensemble sub-model is an unsupported
+    /// combination and must fail fast with 400 (`InvalidRequestBody`). The check
+    /// at exec.rs:1608-1614 sits after the backoff polling loop (1567-1601),
+    /// while ensemble-model workers are always empty → `streaming_worker_ready`
+    /// (1436) is always false → the loop can only exit after 30 retries
+    /// (503 ModelNotReady) or a deadline fast-fail (504 InferenceTimeout), so the
+    /// check is dead code for its target scenario. The client waits through a
+    /// needless backoff round and still gets the wrong status attribution.
     #[tokio::test]
     async fn test_audit_control_streaming_step_to_ensemble_must_fail_fast() {
         let state = audit_state();
@@ -2900,18 +2902,23 @@ mod audit_0822_tests {
         })
     }
 
-    /// /audit 举证(流式面,顺序/数据维度):D35 建流期 retry 的首帧 peek 超时
-    /// 预算 `peek_bound` 在 exec.rs:1797-1799 于循环外按「进入时的
-    /// step_deadline 余量」计算一次,之后每次重试都用同一个陈旧值。前几次
-    /// 尝试的 send/peek/退避已消耗预算,后续 peek 仍能等到「进入时刻 +
-    /// 原始余量」,建流窗口可显著越过 step_deadline(D35:retry 窗口 =
-    /// send_stream 至首个非 Error 帧,受 step 墙钟上限约束)。
+    /// Audit evidence (streaming surface, ordering/data dimension): the
+    /// first-frame peek timeout budget `peek_bound` for a retried stream setup
+    /// is computed once outside the loop at exec.rs:1797-1799 from the
+    /// step_deadline remainder at entry, and every retry reuses that stale
+    /// value. Earlier attempts' send/peek/backoff already consumed budget, yet
+    /// later peeks can still wait until "entry time + the original remainder",
+    /// so the stream-setup window can significantly exceed step_deadline (the
+    /// retry window runs from send_stream to the first non-Error frame, bounded
+    /// by the step's wall clock).
     ///
-    /// 场景:timeout_secs=1.5、retries=3;前 3 次建流立刻收到 Error 帧,
-    /// 退避 50+100+200ms;第 4 次建流 worker 沉默。正确行为:第 4 次 peek
-    /// 只剩「deadline − 已耗」的余量,函数在 ~1.5s 返回;当前行为:第 4 次
-    /// peek 仍等满进入时的 1500ms,~2.1s 才返回。open_count 看守排除
-    /// 「环境太慢导致第 4 次尝试根本没发生」的假通过。
+    /// Scenario: timeout_secs=1.5, retries=3; the first three setups immediately
+    /// receive an Error frame, backoff 50+100+200ms; the fourth setup's worker
+    /// stays silent. Correct behavior: the fourth peek has only
+    /// "deadline − elapsed" left, so the function returns at ~1.5s. Current
+    /// behavior: the fourth peek still waits the full 1500ms from entry and
+    /// returns at ~2.1s. The open_count guard rules out a false pass where the
+    /// environment was too slow for a fourth attempt to happen at all.
     #[tokio::test]
     async fn test_audit_order_d35_retry_peek_must_recompute_remaining_budget() {
         let state = audit_state();
@@ -2963,17 +2970,19 @@ mod audit_0822_tests {
         );
     }
 
-    /// /audit 举证(流式面,资源/控制流维度):forward_stream 的跳级墙钟上限
-    /// (D35,exec.rs:936-960)只包裹 `rx.recv()`;chunk 分支的
-    /// `tx.send(chunk).await`(967)无界。下游 64 槽 channel 满且消费方停滞
-    /// 时,hop 阻塞在 send 里,deadline 永远无法触发:无 Error 帧、无 cancel,
-    /// 直到适配层 idle 回收兜底(`decoupled_idle_timeout_secs = 0` 时无限挂起,
-    /// P10 许可/链路任务树一并泄漏)。
+    /// Audit evidence (streaming surface, resource/control-flow dimension):
+    /// forward_stream's per-hop wall-clock bound (exec.rs:936-960) wraps only
+    /// `rx.recv()`; the chunk branch's `tx.send(chunk).await` (967) is
+    /// unbounded. When the downstream 64-slot channel fills and the consumer
+    /// stalls, the hop blocks in send and the deadline can never fire: no Error
+    /// frame, no cancel, until the adapter's idle reclaim takes over (with
+    /// `decoupled_idle_timeout_secs = 0` it hangs forever, leaking the permit
+    /// and the chain task tree).
     ///
-    /// 场景:上游瞬间供给 100 个 chunk(> 下游 64 槽),下游 receiver 永不
-    /// 排空,hop deadline = 100ms。正确行为:deadline 触发,hop 以
-    /// error-terminated 结束;当前行为:forward_stream 永久阻塞在第 65 个
-    /// send 上。
+    /// Scenario: upstream instantly supplies 100 chunks (> the downstream's 64
+    /// slots), the downstream receiver never drains, hop deadline = 100ms.
+    /// Correct behavior: the deadline fires and the hop ends error-terminated.
+    /// Current behavior: forward_stream blocks forever on the 65th send.
     #[tokio::test]
     async fn test_audit_resource_forward_stream_send_must_not_escape_hop_deadline() {
         let (up_tx, up_rx) = mpsc::channel(128);

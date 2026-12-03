@@ -1,11 +1,11 @@
-//! P-TRACE (调研 A5 / D34): OpenTelemetry GenAI semantic-convention attribute names,
+//! OpenTelemetry GenAI semantic-convention attribute names,
 //! centralized in ONE place.
 //!
 //! `gen_ai.*` semconv is still **Development** as of 2026-07 (moved to a separate
 //! repo in 2026-06, no versioned release, large rename in 2025-08). We therefore
 //! **do not pin specific fields** — we centralize the names we emit here so any
 //! future semconv churn is a one-file edit, not a hunt across handlers. Re-evaluate
-//! when a stable `gen_ai.*` release lands (蓝图 §2.2 观察名单, 6–12 months).
+//! when a stable `gen_ai.*` release lands (watchlist, 6–12 months).
 //!
 //! These are span attribute *keys*; values are recorded on inference spans
 //! (model/version/request_id already ride the existing `info_span!` fields — the

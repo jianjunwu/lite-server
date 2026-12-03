@@ -128,7 +128,7 @@ class TestConfigYamlStructure:
         assert "on_error_http" in text
 
     def test_example_contains_ejection_max_timeout(self, tmp_path):
-        """Worker Resilience reference should include ejection_max_timeout (B1)."""
+        """Worker Resilience reference should include ejection_max_timeout."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         example = root / "model_repo" / "my_model" / "1" / "config.yaml.example"
@@ -176,7 +176,7 @@ class TestServerYamlEnhanced:
         assert "features:" in text
 
     def test_no_transport_field(self, tmp_path):
-        """transport was removed from ServerConfig (commit 95518e0)."""
+        """transport was removed from ServerConfig."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()
@@ -187,7 +187,7 @@ class TestTemplateRustSchemaParity:
     """Templates must list every Rust-schema supported key (drift guard vs config.rs)."""
 
     def test_example_contains_queue_timeout_keys(self, tmp_path):
-        """D1 (P-FLOW B1): config.yaml.example should surface queue_timeout_secs/action."""
+        """Config.yaml.example should surface queue_timeout_secs/action."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "model_repo" / "my_model" / "1" / "config.yaml.example").read_text()
@@ -195,7 +195,7 @@ class TestTemplateRustSchemaParity:
         assert "queue_timeout_action" in text
 
     def test_server_yaml_contains_balance_thresholds(self, tmp_path):
-        """D2 (P8-1): server.yaml should expose affinity load-balance thresholds."""
+        """Server.yaml should expose affinity load-balance thresholds."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()
@@ -203,7 +203,7 @@ class TestTemplateRustSchemaParity:
         assert "balance_rel_threshold" in text
 
     def test_server_yaml_telemetry_contains_all_export_keys(self, tmp_path):
-        """D3 (P-TRACE): telemetry block should list all 8 export knobs."""
+        """Telemetry block should list all 8 export knobs."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()
@@ -222,14 +222,14 @@ class TestTemplateRustSchemaParity:
         assert "max_queue_size: 2048" in text
 
     def test_server_yaml_features_contains_canary_override(self, tmp_path):
-        """D4 (P5-2): features block should expose the canary pin override."""
+        """Features block should expose the canary pin override."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()
         assert "canary_override" in text
 
     def test_server_yaml_orchestration_models_shows_weights(self, tmp_path):
-        """D5 (canary §4.3): orchestration.models example should show weights."""
+        """Orchestration.models example should show weights."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()

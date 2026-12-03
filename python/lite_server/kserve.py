@@ -1,12 +1,15 @@
-"""KServe V2 信封 helper(G15,阶段 2)。
+"""KServe V2 envelope helper.
 
-`parse_inputs`:把 `ctx.binary_data` 的 memoryview 按 JSON 头
-datatype/shape 转成 `np.ndarray` **视图**(零拷贝;BYTES 解析为
-`list[bytes]`)——`np.frombuffer` 范式人人手写的封装;`build_response`:
-信封构造(JSON data 数组 + id 回显)。
-analyzer `kserve-v2` profile 的 LS401 codec 对称检查的正解。
+`parse_inputs`: turn the memoryview in `ctx.binary_data` into an
+`np.ndarray` **view** according to the JSON header datatype/shape
+(zero-copy; BYTES parses to `list[bytes]`) — a wrapper for the
+`np.frombuffer` pattern everyone hand-writes; `build_response`:
+envelope construction (JSON data array + id echo).
+The reference implementation for the analyzer `kserve-v2` profile's LS401
+codec-symmetry check.
 
-依赖 numpy(dev/benchmark extra,非 core)——导入本模块即需要 numpy。
+Depends on numpy (dev/benchmark extra, not core) — importing this module
+requires numpy.
 """
 
 from __future__ import annotations
@@ -17,8 +20,9 @@ import numpy as np
 
 from lite_server.exceptions import HTTPException
 
-# KServe datatype → numpy dtype。BF16 无原生 dtype,以 uint16 视图呈现
-# (内容即 bfloat16 位模式,转换归用户)。
+# KServe datatype -> numpy dtype. BF16 has no native dtype; it is exposed
+# as a uint16 view (the content is the bfloat16 bit pattern; conversion is
+# up to the user).
 _NP_DTYPE: dict[str, type[np.generic]] = {
     "BOOL": np.bool_,
     "INT8": np.int8,
@@ -32,7 +36,7 @@ _NP_DTYPE: dict[str, type[np.generic]] = {
     "FP16": np.float16,
     "FP32": np.float32,
     "FP64": np.float64,
-    "BF16": np.uint16,  # bfloat16 位模式视图
+    "BF16": np.uint16,  # bfloat16 bit-pattern view
 }
 
 _NP_DTYPE_INV: dict[np.dtype, str] = {
@@ -52,8 +56,9 @@ _NP_DTYPE_INV: dict[np.dtype, str] = {
 
 
 def _decode_bytes_elements(mv: memoryview, name: str) -> list[bytes]:
-    """BYTES datatype:每元素 4B LE 长度前缀 + 内容(与 Rust 响应侧
-    `encode_value` 的 BYTES 臂对称)。截断/越界 → 400。"""
+    """BYTES datatype: each element is a 4B LE length prefix plus content
+    (symmetric with the BYTES arm of `encode_value` on the Rust response
+    side). Truncation/out-of-bounds -> 400."""
     out: list[bytes] = []
     offset = 0
     total = len(mv)
@@ -76,13 +81,15 @@ def _decode_bytes_elements(mv: memoryview, name: str) -> list[bytes]:
 
 
 def parse_inputs(ctx) -> dict[str, np.ndarray | list[bytes]]:
-    """`ctx.binary_data`(memoryview 视图)→ `{name: np.ndarray}` 视图
-    (BYTES → `list[bytes]`,审计修复 B11:与 Rust 响应侧对称)。
+    """`ctx.binary_data` (memoryview view) -> `{name: np.ndarray}` view
+    (BYTES -> `list[bytes]`, symmetric with the Rust response side).
 
-    按 JSON 头 `inputs[].datatype/shape` 映射并 reshape——零拷贝
-    (np.frombuffer 直接接受 memoryview)。非 Triton 请求
-    (`binary_data` 为 None)→ `{}`。shape 与数据量矛盾 / 尾长不被
-    itemsize 整除 → 400(审计修复 B5:客户端输入错误不得逃逸为 500)。
+    Maps and reshapes according to the JSON header
+    `inputs[].datatype/shape` — zero-copy (np.frombuffer accepts a
+    memoryview directly). Non-Triton requests (`binary_data` is None) ->
+    `{}`. Shape inconsistent with the data length / tail length not
+    divisible by itemsize -> 400 (client input errors must not escape as
+    500).
     """
     if ctx.binary_data is None:
         return {}
@@ -121,9 +128,9 @@ def parse_inputs(ctx) -> dict[str, np.ndarray | list[bytes]]:
                 error_type="invalid_request_error", code="invalid_triton_binary_head",
             )
         try:
-            arr = np.frombuffer(mv, dtype=dtype)  # 零拷贝视图
+            arr = np.frombuffer(mv, dtype=dtype)  # zero-copy view
             if shape is not None:
-                arr = arr.reshape(shape)  # 视图
+                arr = arr.reshape(shape)  # view
         except (ValueError, TypeError) as e:
             raise HTTPException(
                 400, f"input {name} data does not match declared datatype/shape: {e}",
@@ -134,11 +141,14 @@ def parse_inputs(ctx) -> dict[str, np.ndarray | list[bytes]]:
 
 
 def build_response(outputs: dict[str, np.ndarray], request_id: str | None = None) -> dict:
-    """构造 KServe 信封 dict:`{id?, outputs: [{name, shape, datatype, data}]}`。
+    """Build a KServe envelope dict: `{id?, outputs: [{name, shape,
+    datatype, data}]}`.
 
-    `data` = row-major **扁平**数组(KServe 规范:JSON data 为 1-D,维数由
-    `shape` 描述——多维嵌套会被 Rust 响应转换层拒绝);客户端需要二进制
-    时在请求侧加 `binary_data_output` flag,由 server 响应转换层二进制化。
+    `data` is a row-major **flat** array (KServe spec: JSON data is 1-D and
+    `shape` describes the dimensions — multi-dimensional nesting is
+    rejected by the Rust response conversion layer); clients needing binary
+    add the `binary_data_output` flag on the request side, and the server
+    response conversion layer binarizes it.
     """
     out = []
     for name, arr in outputs.items():
@@ -154,7 +164,7 @@ def build_response(outputs: dict[str, np.ndarray], request_id: str | None = None
             "name": name,
             "shape": list(arr.shape),
             "datatype": datatype,
-            "data": arr.flatten().tolist(),  # 1-D row-major;嵌套会 400
+            "data": arr.flatten().tolist(),  # 1-D row-major; nesting yields 400
         })
     resp: dict = {"outputs": out}
     if request_id:

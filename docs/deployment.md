@@ -13,7 +13,7 @@ window.
 
 ### What the server does on SIGTERM
 
-1. **Health fails fast (LB 摘流).** The shared `draining` flag flips on at
+1. **Health fails fast (LB drains the instance).** The shared `draining` flag flips on at
    the very start of shutdown:
    - HTTP `/livez`, `/readyz` → `503` (`{"status":"draining"}`).
    - The gRPC `grpc.health.v1` overall service (`""`) → `NOT_SERVING`.

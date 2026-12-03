@@ -41,10 +41,10 @@ pub(crate) fn request_binary_output_flag(body: &RequestBody) -> bool {
     parse_binary_output_request(body, "", None).is_some()
 }
 
-/// Convert a worker response into the binary-tensor response shape (D6).
+/// Convert a worker response into the binary-tensor response shape.
 ///
-/// Non-JSON worker media types and non-2xx responses pass through untouched
-/// (G21: the worker's explicit media type wins).
+/// Non-JSON worker media types and non-2xx responses pass through untouched:
+/// the worker's explicit media type wins.
 pub(crate) async fn convert_response(
     resp: Response,
     req: &BinaryOutputRequest,
@@ -105,7 +105,7 @@ mod tests {
         .expect("envelope request must parse")
     }
 
-    // ===== 请求特征(D5 双条件) =====
+    // ===== Request features (dual condition) =====
 
     #[test]
     fn test_parse_top_level_flag() {
@@ -128,7 +128,8 @@ mod tests {
 
     #[test]
     fn test_parse_flag_without_envelope_shape_none() {
-        // 自有 schema 撞名:有同名 flag 但非信封形状 → 不启用(双条件防御)
+        // Native-schema name collision: a same-named flag but not envelope-shaped
+        // → not enabled (dual-condition defense)
         let body = RequestBody::Json(Bytes::from(
             r#"{"outputs":[{"binary_data":true}]}"#.to_string(),
         ));
@@ -141,14 +142,14 @@ mod tests {
             r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}]}"#.to_string(),
         ));
         assert!(parse_binary_output_request(&body, "m", None).is_none());
-        // Raw(无 header 裸二进制)→ None
+        // Raw (bare binary without a header) → None
         let raw = RequestBody::Raw(Bytes::from(vec![1u8]), "application/octet-stream".into());
         assert!(parse_binary_output_request(&raw, "m", None).is_none());
     }
 
     #[test]
     fn test_parse_triton_binary_head_flag() {
-        // Triton 客户端 flag 在 JSON 头内
+        // The Triton client flag lives inside the JSON head
         let head = r#"{"id":"r1","inputs":[{"name":"a","shape":[2],"datatype":"FP32","parameters":{"binary_data_size":8}}],"outputs":[{"name":"o1","parameters":{"binary_data":true}}]}"#;
         let mut body_bytes = head.as_bytes().to_vec();
         body_bytes.extend_from_slice(&[0u8; 8]);
@@ -160,7 +161,7 @@ mod tests {
         assert_eq!(r.binary_outputs.as_deref(), Some(&["o1".to_string()][..]));
     }
 
-    // ===== 编码(D6/D7) =====
+    // ===== Encoding =====
 
     #[tokio::test]
     async fn test_encode_fp32_le() {
@@ -224,7 +225,7 @@ mod tests {
 
     #[test]
     fn test_encode_fp16() {
-        // 1.0 → 0x3C00;0.5 → 0x3800;-2.0 → 0xC000(精确半精度)
+        // 1.0 → 0x3C00; 0.5 → 0x3800; -2.0 → 0xC000 (exact half precision)
         assert_eq!(f64_to_f16_bits(1.0), 0x3C00);
         assert_eq!(f64_to_f16_bits(0.5), 0x3800);
         assert_eq!(f64_to_f16_bits(-2.0), 0xC000);
@@ -242,7 +243,7 @@ mod tests {
         assert_eq!(f64_to_bf16_bits(-2.0), 0xC000);
     }
 
-    // ===== 响应转换(D6) =====
+    // ===== Response conversion =====
 
     #[tokio::test]
     async fn test_binary_output_fp32_full() {
@@ -277,7 +278,7 @@ mod tests {
         assert_eq!(body.len() - head_len, 8, "二进制尾 = 2 × FP32");
         assert_eq!(&body[head_len..head_len + 4], &1.0f32.to_le_bytes());
         assert_eq!(&body[head_len + 4..], &2.0f32.to_le_bytes());
-        // JSON 头:id 回显 + model_name/version + binary_data_size
+        // JSON head: id echoed back + model_name/version + binary_data_size
         let head: Value = serde_json::from_slice(&body[..head_len]).unwrap();
         assert_eq!(head["id"], "r1");
         assert_eq!(head["model_name"], "m1");
@@ -291,7 +292,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_binary_output_per_output_flag_mixed() {
-        // 混合输出:仅命中者进二进制尾,未命中保留 JSON data
+        // Mixed outputs: only matching outputs go into the binary tail; the rest
+        // keep their JSON data
         let r = req(
             r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"outputs":[{"name":"bin_out","parameters":{"binary_data":true}}]}"#,
         );
@@ -360,7 +362,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_binary_output_worker_media_type_wins() {
-        // G21:worker 非 JSON media_type + flag → 原样返回(不转换)
+        // Worker non-JSON media_type + flag → return as-is (no conversion)
         let r = req(
             r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true}}"#,
         );
@@ -380,7 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_binary_output_worker_error_untouched() {
-        // 非 2xx(worker 错误响应)→ 原样
+        // Non-2xx (worker error response) → as-is
         let r = req(
             r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true}}"#,
         );
@@ -422,11 +424,12 @@ mod tests {
         assert!(head.get("id").is_none(), "无请求 id 则省略");
     }
 
-    // ===== /audit protocol-compat 举证(2026-08-08,当前代码上 FAIL) =====
+    // ===== Protocol-compatibility evidence =====
 
-    /// 数据假设:FP16 denormal 分支移位溢出。|v| < ~2^-100(如 1e-31,f32
-    /// 可表示)时 new_exp ≤ -85 → shift = 43 - new_exp > 128 → u128 移位
-    /// 溢出(debug panic / release 位掩码垃圾值)。RNE 正确结果 = +0。
+    /// Data assumption: the FP16 denormal branch overflows on shift. For |v| <
+    /// ~2^-100 (e.g. 1e-31, representable in f32), new_exp ≤ -85 → shift =
+    /// 43 - new_exp > 128 → u128 shift overflow (debug panic / release
+    /// bit-mask garbage). The correct RNE result is +0.
     #[test]
     fn test_audit_fp16_tiny_magnitude_shift_overflow() {
         let enc = encode_value("FP16", &json!(1e-31_f64))
@@ -434,10 +437,11 @@ mod tests {
         assert_eq!(enc, vec![0u8, 0u8], "1e-31 must round to +0 in FP16 (RNE)");
     }
 
-    /// 数据假设:INT/UINT 超范围静默截断为低 N 字节(INT8 300 → 44),
-    /// wire 数据损坏。KServe/numpy 对账:numpy 2.5.1 `np.array(300,
-    /// dtype=np.int8)` 抛 OverflowError;「不猜」原则(缺 datatype/shape
-    /// → 400)同样适用于越界值 → 必须 400。
+    /// Data assumption: out-of-range INT/UINT values are silently truncated to
+    /// the low N bytes (INT8 300 → 44), corrupting the wire data. KServe/numpy
+    /// cross-check: numpy 2.5.1 `np.array(300, dtype=np.int8)` raises
+    /// OverflowError; the "don't guess" principle (missing datatype/shape → 400)
+    /// applies equally to out-of-range values → must be 400.
     #[test]
     fn test_audit_int_out_of_range_silent_truncation() {
         assert!(
@@ -453,9 +457,11 @@ mod tests {
         assert!(encode_value("INT8", &json!(-200)).is_err());
     }
 
-    /// 数据假设:命中输出的 `parameters` 已存在但非对象时,`data` 被删除而
-    /// `binary_data_size` 写入被静默跳过(entry 命中非 Object)→ 客户端
-    /// 拿不到切分长度,wire 响应损坏。必须 400(不猜)。
+    /// Data assumption: when the matched output's `parameters` already exists
+    /// but is not an object, `data` is removed while the `binary_data_size`
+    /// write is silently skipped (the entry is a non-Object) → the client cannot
+    /// get the split length and the wire response is corrupt. Must be 400
+    /// (don't guess).
     #[tokio::test]
     async fn test_audit_convert_non_object_parameters_loses_binary_size() {
         let r = req(
@@ -485,12 +491,13 @@ mod tests {
         }
     }
 
-    /// 测试辅助:从响应 body 读 inference-header-content-length(仅上面的
-    /// panic 分支用,正常路径到不了)。
+    /// Test helper: read inference-header-content-length from the response body
+    /// (used only by the panic branch above; the normal path never reaches it).
     fn resp_header_len(body: &[u8]) -> usize {
-        // body = head || tail;head 是 JSON,找到 outputs 即够——直接解析到
-        // 第一个非 JSON 字节不可行,改为:本测试的 head 必含 "outputs"。
-        // 简化:扫描 { 起点后逐字节尝试解析前缀。
+        // body = head || tail; head is JSON, so finding outputs is enough —
+        // parsing up to the first non-JSON byte is infeasible; instead: this
+        // test's head always contains "outputs". Simplification: scan from the
+        // start of { and try parsing each prefix byte by byte.
         for i in 1..=body.len() {
             if serde_json::from_slice::<Value>(&body[..i]).is_ok() {
                 return i;

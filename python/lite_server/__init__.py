@@ -3,7 +3,8 @@
 try:
     from importlib.metadata import version
 
-    # 0.8.3 起 PyPI 包名改为 miraserver;lite-server 是老安装名,兼容保留。
+    # Since 0.8.3 the PyPI package is named miraserver; lite-server is the
+    # legacy install name kept for compatibility.
     try:
         __version__ = version("miraserver")
     except Exception:
@@ -127,7 +128,7 @@ __all__ = [
     "BackgroundTask",
     "encode_tensor",
     "Headers",
-    # E9-A: declarative ensemble DAG authoring (declaration only)
+    # Declarative ensemble DAG authoring (declaration only)
     "EnsembleDAG",
     "Step",
     "InputDecl",

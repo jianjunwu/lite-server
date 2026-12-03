@@ -8,16 +8,17 @@ use tracing::info;
 /// Per-worker ejection state.
 pub(super) struct EjectedWorker {
     ejected_at: Instant,
-    /// false = Open（熔断中，不可选）；true = HalfOpen（退避期满，试探放行——
-    /// 一次失败立即以更久退避重熔断，一次成功即闭合并清零退避级数）。
+    /// false = Open (circuit open, not selectable); true = HalfOpen (backoff
+    /// elapsed, trial allowed — one failure re-opens with a longer backoff, one
+    /// success closes and resets the series).
     half_open: bool,
 }
 
 /// Per-worker outlier detection tracking.
 pub(super) struct WorkerOutlier {
     consecutive_errors: AtomicUsize,
-    /// 连续熔断级数：无成功闭合的累计熔断次数。退避时长 =
-    /// `min(base × 2^(series−1), max_timeout)`（sgl-router 清单：指数退避）。
+    /// Consecutive ejection series: ejections without a successful close.
+    /// Backoff = `min(base × 2^(series−1), max_timeout)` (exponential).
     pub(super) ejection_series: AtomicUsize,
     pub(super) ejected: Mutex<Option<EjectedWorker>>,
     /// RN-7 (D11): consecutive health-kill escalations without an intervening
@@ -62,7 +63,7 @@ pub struct EjectionConfig {
     pub timeout: Duration,
     /// Max % of workers ejectable at once (1-100).
     pub max_percent: usize,
-    /// Cap for the exponential ejection backoff (per-worker 熔断器, B1).
+    /// Cap for the exponential ejection backoff (per-worker circuit breaker).
     pub max_timeout: Duration,
     /// Max % of workers that may roll-recycle at once (1-100); the concurrent
     /// claim cap is `(workers × percent / 100).max(1)`, mirroring
@@ -131,13 +132,15 @@ impl OutlierState {
             consecutive_threshold: config.error_threshold,
             base_ejection_time: config.timeout,
             max_ejection_percent: config.max_percent,
-            // 防御：上限不得小于 base（配置失误时退化为固定退避）。
+            // Defense: the cap must not be below base (a misconfiguration would
+            // fall back to a fixed backoff).
             max_ejection_time: config.max_timeout.max(config.timeout),
         }
     }
 
-    /// 第 `series` 次连续熔断的退避时长：`base × 2^(series−1)`，封顶 max。
-    /// 指数封顶 2^20——再高也被 max 截断，且避免 Duration::mul_f64 溢出 panic。
+    /// Backoff for the `series`-th consecutive ejection: `base × 2^(series−1)`,
+    /// capped at max. The exponent is capped at 2^20 — higher values are
+    /// truncated by max anyway, and this avoids a Duration::mul_f64 overflow.
     pub(super) fn backoff(&self, series: usize) -> Duration {
         let shift = series.saturating_sub(1).min(20) as i32;
         self.base_ejection_time
@@ -396,8 +399,10 @@ impl OutlierState {
     /// ejects the worker, so callers can record the per-(model, version)
     /// ejection metric exactly once (§4.6).
     ///
-    /// 半开特例（熔断器）：半开态的试探请求失败 → 立即重熔断（不等阈值），
-    /// 退避级数 +1（指数退避拉长），同样返回 `true`（新熔断事件）。
+    /// Half-open special case (circuit breaker): a failed trial request
+    /// re-opens immediately (without waiting for the threshold), increments the
+    /// backoff series (longer exponential backoff), and also returns `true`
+    /// (a new ejection event).
     pub fn record_error(&self, worker_idx: usize) -> bool {
         let w = match self.workers.get(worker_idx) {
             Some(w) => w,
@@ -419,8 +424,9 @@ impl OutlierState {
                 );
                 return true;
             }
-            // Open 中的 worker 不经正常挑选（仅 all-ejected 兜底路径可达）——
-            // 失败只计数，不改变既有熔断。
+            // An Open worker is not picked normally (only reachable via the
+            // all-ejected fallback) — failures only count and do not change
+            // the existing ejection.
             if guard.is_some() {
                 w.consecutive_errors.fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -475,9 +481,10 @@ impl OutlierState {
 
     /// Check if a worker is currently ejected, recovering if ejection time has passed.
     ///
-    /// 熔断语义：Open 退避期满 → 转 HalfOpen（返回 false = 可试探，错误计数清零
-    /// 让试探独立计）；HalfOpen 返回 false（试探放行中）；Open 未期满 → true。
-    /// 注意 HalfOpen 不等于恢复——试探结果由 record_success/record_error 收口。
+    /// Circuit semantics: Open past its backoff → HalfOpen (returns false =
+    /// trial allowed, error count reset so the trial counts independently);
+    /// HalfOpen returns false (trial in flight); Open before expiry → true.
+    /// HalfOpen is not recovery — record_success/record_error decides.
     pub fn is_ejected(&self, worker_idx: usize) -> bool {
         let w = match self.workers.get(worker_idx) {
             Some(w) => w,

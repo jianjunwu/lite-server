@@ -1,4 +1,4 @@
-"""Tests for the E9-A analyzer consistency rule (dag.py ↔ config.yaml).
+"""Tests for the analyzer consistency rule (dag.py ↔ config.yaml).
 
 A model directory may carry a `dag.py` that declares the ensemble DAG via
 `lite_server.ensemble.EnsembleDAG`. The analyzer evaluates the declaration

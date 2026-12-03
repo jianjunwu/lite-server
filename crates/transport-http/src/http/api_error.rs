@@ -67,7 +67,7 @@ impl IntoResponse for ProtocolError {
 /// Map a `Bytes` body-extraction rejection to [`AppError`].
 /// Length-limit (body too large) → `PayloadTooLarge`; everything else →
 /// `InvalidRequestBody`. `actual_size` is the client-advertised Content-Length
-/// when present (D4/D5: lets clients self-correct); chunked/unknown-length
+/// when present (lets clients self-correct); chunked/unknown-length
 /// bodies carry None.
 pub(crate) fn map_body_rejection(
     rejection: axum::extract::rejection::BytesRejection,
@@ -484,7 +484,7 @@ mod tests {
         );
     }
 
-    // ===== C7: client errors (incl. 429) log at info, server errors at error =====
+    // ===== Client errors (incl. 429) log at info, server errors at error =====
 
     use lite_server_testkit::test_tracing::event_counts;
 

@@ -23,8 +23,8 @@ mod version_routing_tests {
         test_state_with(Config::default())
     }
 
-    /// P5-2 (蓝图 §4.4): features.canary_override=true 的 state —— x-lite-version
-    /// pin 仅在开关开时生效。
+    /// State with features.canary_override=true — the x-lite-version pin only
+    /// takes effect while this switch is on.
     fn test_state_canary() -> Arc<AppState> {
         let mut config = Config::default();
         config.features.canary_override = true;
@@ -70,8 +70,9 @@ mod version_routing_tests {
         }
     }
 
-    /// C3 (P4-2): /readyz and /livez must flip to 503 the moment the draining
-    /// flag is set, so the LB摘流 at the start of graceful shutdown.
+    /// /readyz and /livez must flip to 503 the moment the draining flag is set,
+    /// so the LB stops routing to this instance at the start of graceful
+    /// shutdown.
     #[tokio::test]
     async fn readyz_and_livez_go_503_when_draining() {
         use std::sync::atomic::Ordering;
@@ -145,11 +146,12 @@ mod version_routing_tests {
         assert_eq!(pin.as_deref(), Some("1"), "honored pin must be returned");
     }
 
-    // ===== P5-2: features.canary_override 开关门控（蓝图 §4.4, D16）=====
+    // ===== features.canary_override switch gating =====
 
     #[tokio::test]
     async fn switch_off_ignores_pin_and_uses_weights() {
-        // canary_override 默认 false：pin header 被忽略，权重路由决定版本。
+        // canary_override defaults to false: the pin header is ignored and
+        // weight routing picks the version.
         let state = test_state();
         register_ready(&state, "m", &["1", "2"]);
         state
@@ -165,7 +167,8 @@ mod version_routing_tests {
 
     #[tokio::test]
     async fn switch_off_ignores_invalid_pin_without_error() {
-        // 开关关时 pin 完全不参与解析——非法值也不校验、不报 400。
+        // With the switch off the pin plays no part in resolution — invalid
+        // values are neither validated nor rejected with a 400.
         let state = test_state();
         register_ready(&state, "m", &["1"]);
         state.registry.activate_version("m", "1").unwrap();
@@ -178,7 +181,8 @@ mod version_routing_tests {
 
     #[tokio::test]
     async fn switch_on_pin_to_unknown_version_is_not_found() {
-        // 开关开 + pin 指向未注册版本 → 404（蓝图 §4.4：版本不存在→NotFound）。
+        // Switch on + pin to an unregistered version → 404 (a missing version
+        // maps to NotFound).
         let state = test_state_canary();
         register_ready(&state, "m", &["1"]);
         state.registry.activate_version("m", "1").unwrap();
@@ -225,14 +229,15 @@ mod version_routing_tests {
         assert!(matches!(err, AppError::ModelNotFound(_)), "got {err:?}");
     }
 
-    // ===== B4: x-lite-version header must pass validate_version =====
+    // ===== x-lite-version header must pass validate_version =====
 
-    /// Regression for B4: the header pin used to reach downstream lookups
+    /// Regression: the header pin used to reach downstream lookups
     /// unvalidated, while versioned URL paths are guarded by
     /// `validate_version`. Invalid header values are rejected (400), same
     /// as invalid path versions. (Values with control chars can't appear
     /// in a HeaderValue at all, so only representable cases are tested.)
-    /// P5-2: 校验仅在 features.canary_override=true 时进行（开关关→pin 整体忽略）。
+    /// Validation runs only when features.canary_override=true (switch off →
+    /// the pin is ignored entirely).
     #[tokio::test]
     async fn invalid_header_pin_is_rejected() {
         let state = test_state_canary();
@@ -264,7 +269,7 @@ mod version_routing_tests {
         assert_eq!(pin.as_deref(), Some("2"));
     }
 
-    // ===== PUT /v2/models/:m/routing (§4.3) =====
+    // ===== PUT /v2/models/:m/routing =====
 
     fn routing_router(state: Arc<AppState>) -> Router {
         Router::new()
@@ -336,7 +341,7 @@ mod version_routing_tests {
 
     #[tokio::test]
     async fn activate_hard_switches_weights() {
-        // Explicit activate = hard cutover (§4.3): target gets weight 100,
+        // Explicit activate = hard cutover: target gets weight 100,
         // every other version 0.
         let state = test_state();
         register_ready(&state, "m", &["1", "2"]);
@@ -368,12 +373,12 @@ mod version_routing_tests {
         assert_eq!(state.registry.get("m", Some("2")).unwrap().weight, 100);
     }
 
-    // ===== §4.4: bare vs versioned resolution =====
+    // ===== Bare vs versioned resolution =====
 
     #[tokio::test]
     async fn bare_unload_targets_active_not_weighted_pick() {
-        // Admin ops on the bare path always target the active version (§4.4
-        // decision) — never the routing pick, even at 100% weight.
+        // Admin ops on the bare path always target the active version —
+        // never the routing pick, even at 100% weight.
         let state = test_state();
         register_ready(&state, "m", &["1", "2"]);
         state
@@ -444,7 +449,7 @@ mod version_routing_tests {
 
     #[tokio::test]
     async fn bare_health_uses_routing_pick() {
-        // Traffic-facing bare endpoints resolve via routing (§4.3) — unlike
+        // Traffic-facing bare endpoints resolve via routing — unlike
         // admin ops.
         let state = test_state();
         register_ready(&state, "m", &["1", "2"]);
@@ -510,7 +515,7 @@ mod version_routing_tests {
     #[tokio::test]
     async fn bare_timeline_defaults_to_active_not_1() {
         // The old default was the literal string "1" regardless of what is
-        // actually active (§4.0 bug list).
+        // actually active.
         let state = test_state();
         register_ready(&state, "m", &["2"]);
         state.registry.activate_version("m", "2").unwrap();
@@ -539,7 +544,7 @@ mod version_routing_tests {
         );
     }
 
-    // ===== M3: step downsampling + coverage headers =====
+    // ===== step downsampling + coverage headers =====
 
     async fn get(app: Router, uri: &str) -> axum::response::Response {
         app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -628,7 +633,7 @@ mod version_routing_tests {
         TIMELINE.remove("m3_step", "1").await;
     }
 
-    // ===== M4: accelerator endpoint =====
+    // ===== accelerator endpoint =====
 
     #[tokio::test]
     #[serial_test::serial(accelerator)]
@@ -696,7 +701,7 @@ mod version_routing_tests {
         );
     }
 
-    // ===== §4.5: multi-version health =====
+    // ===== Multi-version health =====
 
     #[tokio::test]
     async fn versions_endpoint_returns_multi_version_overview() {
@@ -750,7 +755,7 @@ mod version_routing_tests {
 
     #[tokio::test]
     async fn server_health_groups_versions_by_model() {
-        // §4.5: /health nests per-version entries under their model with the
+        // /health nests per-version entries under their model with the
         // active_version pointer.
         let state = test_state();
         register_ready(&state, "m", &["1", "2"]);
@@ -790,7 +795,7 @@ mod version_routing_tests {
 
     #[tokio::test]
     async fn versioned_preflight_uses_hit_version_cors_policy() {
-        // P-CORS: a versioned route's preflight must answer with that version's
+        // A versioned route's preflight must answer with that version's
         // CORS policy, not the active version's. CORS is now a middleware
         // (preflight short-circuits before routing), not a per-route .options().
         use crate::config::{CorsPolicy, ModelPolicies};
@@ -845,9 +850,10 @@ mod version_routing_tests {
 
     #[tokio::test]
     async fn preflight_with_disallowed_method_gets_no_cors_headers() {
-        // 蓝图 P-CORS ⑥：预检仅当 Origin 命中 **且 method/headers 全在清单内**
-        // 才附 CORS 头。本测试断言清单外 method（DELETE ∉ allow_methods）的预检
-        // 不得附 ACAO。
+        // A preflight gets CORS headers only when the Origin matches **and**
+        // both method/headers are on the allowlist. This test asserts that a
+        // preflight for an off-list method (DELETE ∉ allow_methods) carries no
+        // ACAO.
         use crate::config::{CorsPolicy, ModelPolicies};
         let state = test_state();
         register_ready(&state, "m", &["1"]);
@@ -875,7 +881,8 @@ mod version_routing_tests {
                 crate::http::cors::cors_middleware,
             ))
             .with_state(state.clone());
-        // DELETE 不在 allow_methods 清单内 → 蓝图 ⑥ 预检不得附 CORS 头。
+        // DELETE is not on the allow_methods list → the preflight must carry no
+        // CORS headers.
         let resp = app
             .oneshot(
                 Request::builder()
@@ -897,9 +904,10 @@ mod version_routing_tests {
 
     #[tokio::test]
     async fn no_origin_request_still_carries_vary_origin() {
-        // 蓝图 P-CORS ④：`Vary: Origin` 必须始终附加——无 Origin 的响应也可能
-        // 被缓存再服务给带 Origin 的请求（缓存正确性）。本测试断言无 Origin
-        // 响应仍带 Vary: origin。
+        // `Vary: Origin` must always be attached — a response without an Origin
+        // may be cached and served to a request that has one (cache
+        // correctness). This test asserts that an Origin-less response still
+        // carries Vary: origin.
         use crate::config::{CorsPolicy, ModelPolicies};
         let state = test_state();
         register_ready(&state, "m", &["1"]);
@@ -925,7 +933,8 @@ mod version_routing_tests {
                 crate::http::cors::cors_middleware,
             ))
             .with_state(state.clone());
-        // 同源/非浏览器请求不带 Origin → 蓝图 ④ Vary: Origin 仍须附加。
+        // Same-origin / non-browser requests carry no Origin → Vary: Origin must
+        // still be attached.
         let resp = app
             .oneshot(
                 Request::builder()
@@ -951,7 +960,7 @@ mod version_routing_tests {
 
     #[tokio::test]
     async fn cors_middleware_no_acao_for_disallowed_origin_on_actual_request() {
-        // P-CORS security: an Origin not in the allowlist gets NO ACAO on the
+        // An Origin not in the allowlist gets NO ACAO on the
         // actual response (browser blocks); Vary: Origin is still set.
         use crate::config::{CorsPolicy, ModelPolicies};
         let state = test_state();
@@ -1006,13 +1015,13 @@ mod version_routing_tests {
         assert!(vary.contains(&"origin"), "Vary: Origin must still be set");
     }
 
-    // ===== B1: WS readiness must check the resolved version =====
+    // ===== WS readiness must check the resolved version =====
 
-    /// Regression for B1: `handle_ws_stream` used to gate on the ACTIVE
+    /// Regression: `handle_ws_stream` used to gate on the ACTIVE
     /// version's readiness (`is_ready(model, None)`), so a WS pinned via
     /// `x-lite-version` to a Ready non-active version was closed whenever
     /// the active version was not Ready.
-    /// P5-2: pin 生效需 features.canary_override=true。
+    /// The pin takes effect only with features.canary_override=true.
     #[tokio::test]
     async fn ws_stream_readiness_uses_resolved_version_not_active() {
         use futures::StreamExt;
@@ -1067,7 +1076,7 @@ mod version_routing_tests {
             "server closed a WS pinned to a Ready version — readiness gate used the active version, got {first:?}"
         );
     }
-    /// Round2 B5: the AppState alert engine must take its thresholds from
+    /// The AppState alert engine must take its thresholds from
     /// `config.alerts`, not the hardcoded default (legacy default 100/500 —
     /// a queue depth of 7 only fires when the configured warning is lower).
     #[tokio::test]
@@ -1096,11 +1105,11 @@ mod version_routing_tests {
     }
 }
 
-// ===== B3: custom-route callback gap =====
+// ===== Custom-route callback gap =====
 
 #[cfg(test)]
 mod custom_route_callback_tests {
-    /// B3 (P1): `dispatch_custom_route` does not fire `on_inference_request`
+    /// `dispatch_custom_route` does not fire `on_inference_request`
     /// or `on_inference_response` callbacks, unlike the inference paths
     /// (`do_infer`, `sse_infer_impl`, `handle_ws_stream`).
     ///
@@ -1155,10 +1164,9 @@ mod custom_route_callback_tests {
             .iter()
             .any(|l| l.contains("fire_inference_response"));
 
-        // B3: The defect — dispatch_custom_route does NOT fire inference
-        // callbacks (the spec says model-level callbacks cover both inference
-        // and custom routes). These assertions FAIL against current code.
-        // When fixed, they will pass.
+        // dispatch_custom_route must fire both inference callbacks — the spec
+        // says model-level callbacks cover both inference and custom routes.
+        // These assertions lock that behavior.
         assert!(
             fn_has_req_cb,
             "B3: dispatch_custom_route must fire on_inference_request \

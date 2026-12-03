@@ -1,5 +1,5 @@
-//! Response metadata: request_id/processing-time echo headers (P2-2),
-//! per-request metric recording (P2-1), and custom-header injection with
+//! Response metadata: request_id/processing-time echo headers,
+//! per-request metric recording, and custom-header injection with
 //! hop-by-hop filtering.
 
 use super::error::grpc_code_to_status_family;
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Response, Status};
 
-/// Extract the inbound OTel parent context from gRPC metadata (D21 single
+/// Extract the inbound OTel parent context from gRPC metadata (single
 /// extraction invariant). This is the pre-split `telemetry::extract_grpc`
 /// entry point; the engine owns the propagator/baggage logic and takes a
 /// header-lookup closure so it stays transport-free.
@@ -16,12 +16,14 @@ pub fn extract_grpc(metadata: &MetadataMap) -> crate::telemetry::Context {
     crate::telemetry::extract_with(|key| metadata.get(key).and_then(|v| v.to_str().ok()))
 }
 
-/// P2-3：从入站 metadata 取 request_id（span 字段用；与 interceptor 同源）。
-/// 提取入站 `x-client-request-id`（空→空串）。**套用与 interceptor 相同的
-/// `is_valid_request_id` 校验**（P-MW 审计修复：非法值——超长/非 ASCII——
-/// 返回空串，由下游 UUID 兜底；否则 span 上的 request_id 会与校验后回显/
-/// RequestMeta 的值分叉）。优先消费 RequestContext.request_id，本函数仅为
-/// 无 interceptor 场景的回退。
+/// Take request_id from inbound metadata (for span fields; same source as the
+/// interceptor). Extracts inbound `x-client-request-id` (empty → empty string).
+/// **Applies the same `is_valid_request_id` validation as the interceptor**
+/// (an invalid value — too long / non-ASCII — returns an empty string, with the
+/// downstream UUID as fallback; otherwise the span's request_id would diverge
+/// from the validated value used for echo/RequestMeta). The context's
+/// request_id is preferred; this function is only a fallback for paths without
+/// the interceptor.
 pub(super) fn metadata_request_id(metadata: &MetadataMap) -> String {
     metadata
         .get("x-client-request-id")
@@ -31,9 +33,10 @@ pub(super) fn metadata_request_id(metadata: &MetadataMap) -> String {
         .unwrap_or_default()
 }
 
-/// P2-2：将 `x-request-id` + `x-processing-time-ms` 注入响应/错误 metadata
-///（对齐 HTTP observability_middleware 错误路径回显）。interceptor 是 pre-call
-/// 无法改响应（评审 1.12），故回显在 handler 出口统一完成。
+/// Inject `x-request-id` + `x-processing-time-ms` into response/error metadata
+/// (matching HTTP observability_middleware on the error path). The interceptor
+/// is pre-call and cannot modify responses, so echo is done uniformly at the
+/// handler exit.
 pub(super) fn echo_grpc_response_headers<T>(
     result: Result<Response<T>, Status>,
     request_id: &str,
@@ -52,10 +55,12 @@ pub(super) fn echo_grpc_response_headers<T>(
     }
 }
 
-/// P2-2 parity（对账修复）：admission 等 guard 的早期拒绝发生在 handler 出口
-/// 的 echo 包装之前——把回显前移到 guard 处，拒绝响应同样携带
-/// `x-request-id`/`x-processing-time-ms`（对齐 HTTP observability 最外层恒回显）。
-/// request_id 优先取 interceptor 校验填充的 RequestContext（含 UUID 兜底）。
+/// Echo parity: early rejections from guards such as admission happen before
+/// the handler-exit echo wrapper — move the echo forward to the guard so the
+/// rejection response also carries `x-request-id`/`x-processing-time-ms`
+/// (matching HTTP observability, which always echoes at the outermost layer).
+/// request_id prefers the interceptor-validated RequestContext (including its
+/// UUID fallback).
 pub(super) fn echo_early_rejection<T>(mut status: Status, request: &tonic::Request<T>) -> Status {
     let rid = request
         .extensions()
@@ -71,7 +76,8 @@ pub(super) fn echo_early_rejection<T>(mut status: Status, request: &tonic::Reque
     status
 }
 
-/// 注入回显 header（request_id 缺省/非法则跳过该项；processing-time 恒定注入）。
+/// Inject the echo headers (skip request_id when absent/invalid; processing-time
+/// is always injected).
 fn inject_echo_headers(metadata: &mut MetadataMap, request_id: &str, elapsed: Duration) {
     if !request_id.is_empty() {
         if let Ok(v) = MetadataValue::try_from(request_id) {
@@ -84,7 +90,7 @@ fn inject_echo_headers(metadata: &mut MetadataMap, request_id: &str, elapsed: Du
 }
 
 /// Map a worker-reported HTTP status code to a request-metric family —
-/// D44 parity with `http/handlers::status_family`: `0` (unset) counts as
+/// parity with `http/handlers::status_family`: `0` (unset) counts as
 /// success.
 fn worker_status_family(status_code: i32) -> &'static str {
     match status_code / 100 {
@@ -96,9 +102,10 @@ fn worker_status_family(status_code: i32) -> &'static str {
     }
 }
 
-/// P2-1：unary 请求指标统一记录点（成功 "2xx"；错误按 `grpc_code_to_status_family`）。
+/// Unified unary request-metric recording point (success → "2xx"; errors follow
+/// `grpc_code_to_status_family`).
 ///
-/// D44/D46: a `Status.code == "Ok"` response is not necessarily a 2xx — the
+/// A `Status.code == "Ok"` response is not necessarily a 2xx — the
 /// worker's `status_code` (the output step's override) is client-visible on
 /// `InferResponse`/`BatchInferResponse`, so the family comes from it when
 /// present, mirroring the HTTP side (`status_family(single.status_code)`).
@@ -114,7 +121,7 @@ pub(super) fn record_grpc_request_end<T>(
         Ok(_) => worker_status_family(worker_status_code),
         Err(s) => grpc_code_to_status_family(s.code()),
     };
-    // A2 (leak-gap-audit-0821): unresolved pairs record under a constant
+    // Unresolved pairs record under a constant
     // label — their series would otherwise be permanent.
     let (m, v) = crate::metrics::prometheus::reject_labels(registered, model, version);
     crate::metrics::prometheus::record_request_end(m, v, family, start.elapsed().as_secs_f64());
@@ -136,8 +143,8 @@ const BLOCKED_RESPONSE_HEADERS: &[&str] = &[
     "upgrade",
 ];
 
-/// D46: the worker response headers a gRPC client should see, as they go into
-/// `InferResponse.headers`.
+/// Returns the worker response headers a gRPC client should see, as they go
+/// into `InferResponse.headers`.
 ///
 /// Still filters `BLOCKED_RESPONSE_HEADERS`: those describe the HTTP hop (or
 /// are set by the server on every other face), so a worker may not put them on
@@ -155,10 +162,10 @@ pub(super) fn response_headers_for_grpc(
 
 #[cfg(test)]
 mod audit_tests {
-    //! /audit 举证（P-MW 面，蓝图 §4.0.5）：span 的 request_id 来源
-    //! `metadata_request_id` 是对入站 metadata 的重复提取，且不套用
-    //! `is_valid_request_id` 校验——与 interceptor→finalize 链路（回显
-    //! x-request-id / RequestMeta.request_id 的来源）读到的值不一致。
+    //! Regression evidence: the span's request_id source `metadata_request_id`
+    //! must apply the same `is_valid_request_id` validation as the
+    //! interceptor→finalize chain, so the span's request_id matches the echoed
+    //! x-request-id / RequestMeta.request_id.
     use super::metadata_request_id;
     use crate::grpc::interceptor::finalize_context;
     use std::collections::HashMap;
@@ -166,9 +173,11 @@ mod audit_tests {
 
     #[test]
     fn test_audit_data_span_request_id_diverges_from_validated_context() {
-        // 513 字符的 x-client-request-id：is_valid_request_id 拒收（>512）。
-        // interceptor 校验 → 空 → finalize 生成 UUID（回显/RequestMeta 读到 UUID）；
-        // metadata_request_id 只滤空串 → span 读到 513 字符的非法原值。
+        // A 513-character x-client-request-id: is_valid_request_id rejects it
+        // (>512). The interceptor validates → empty → finalize generates a UUID
+        // (echo/RequestMeta read the UUID); metadata_request_id would only
+        // filter the empty string → the span would read the invalid 513-char
+        // original.
         let oversized = "x".repeat(513);
         let mut md = MetadataMap::new();
         md.insert(
@@ -176,7 +185,7 @@ mod audit_tests {
             oversized.parse().unwrap(),
         );
         let finalized = finalize_context(None, &md, &HashMap::new(), None, &[]);
-        // 前提确认：finalize 链路确实拒绝了非法值（生成 UUID）。
+        // Precondition check: the finalize chain indeed rejected the invalid value (generated a UUID).
         assert!(uuid::Uuid::parse_str(&finalized.request_id).is_ok());
         assert_ne!(finalized.request_id, oversized);
 

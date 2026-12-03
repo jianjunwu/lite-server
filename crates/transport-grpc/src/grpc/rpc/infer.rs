@@ -1,6 +1,6 @@
 //! Unary infer RPC: routed through the unified InferenceQueue (the same path
 //! as REST, so gRPC inherits batching / least-loaded selection / outlier
-//! ejection / retry / max_requests recycling), plus the P-ENSEMBLE-GRPC
+//! ejection / retry / max_requests recycling), plus the
 //! DAG-executor dispatch for ensemble models.
 
 use super::worker_request_meta;
@@ -56,8 +56,8 @@ impl GrpcService {
             return Err(err(Status::invalid_argument(e.to_string())));
         }
 
-        // version="" → canary pin (P5-2, 开关开) → weighted routing pick (§4.3),
-        // falling back to active. 优先级与 HTTP resolve_version 一致（蓝图 §4.4）。
+        // version="" resolves as: canary pin (when the switch is on) → weighted
+        // routing pick → active version, matching HTTP resolve_version order.
         let resolved_version = match version {
             Some(v) => v.to_string(),
             None => match canary_pin(
@@ -68,7 +68,7 @@ impl GrpcService {
                 &req.headers,
             )? {
                 Some(pin) => pin,
-                // F-03: gate unknown-model probes (see gate_unknown_model_grpc).
+                // Gate unknown-model probes (see gate_unknown_model_grpc).
                 None => self
                     .registry
                     .routing_pick(model_name)
@@ -86,7 +86,7 @@ impl GrpcService {
         self.registry.touch_last_used(model_name, &resolved_version);
         *version_label = resolved_version.clone();
 
-        // F-03: policy checks BEFORE the readiness check — an
+        // Policy checks BEFORE the readiness check — an
         // unauthenticated probe must get Unauthenticated whether the model
         // is missing, not ready, or fine (auth first, then rate limit).
         if let Some(mv) = self.registry.get(model_name, Some(&resolved_version)) {
@@ -129,7 +129,7 @@ impl GrpcService {
             .map_err(|e| err(app_error_to_grpc_status(&e)))?;
         }
 
-        // P-ENSEMBLE-GRPC (蓝图 §4.1, D23): ensemble models have no workers —
+        // Ensemble models have no workers —
         // dispatch through the DAG executor instead of the worker queue,
         // mirroring HTTP `do_infer` (inference.rs). Thin translation layer:
         // proto request → execute_ensemble args; orchestration is not duplicated.
@@ -137,22 +137,23 @@ impl GrpcService {
         // HTTP which also only ensembles in do_infer).
         if let Some(mv) = self.registry.get(model_name, Some(&resolved_version)) {
             if mv.model_type == ModelType::Ensemble {
-                // B3 (E6): gRPC ensemble — parse JSON into Json variant,
+                // gRPC ensemble — parse JSON into Json variant,
                 // fall back to Binary so malformed JSON is no longer silently
                 // swallowed as Value::Null (the old unwrap_or behaviour).
-                // MIMO (D32): the LSBE-1 container splits into the envelope
+                // MIMO: the LSBE-1 container splits into the envelope
                 // (declared-inputs ensembles); transport de-framing only.
                 let ensemble_input = crate::ensemble::ensemble_payload_from_bytes(
                     &req.data,
-                    // 审计 E-B1 修复:保留 proto headers 声明的 content-type
-                    // (HTTP parity:Raw(bytes, ct) 保留声明值);未声明才回退。
+                    // Keep the content-type declared in the proto headers
+                    // (HTTP parity: Raw(bytes, ct) keeps the declared value);
+                    // fall back only when none is declared.
                     // Header names are case-insensitive (proto map holds the
                     // client's spelling) — look up through the shared helper.
                     crate::grpc::payload::header_value(&req.headers, "content-type")
                         .map(str::to_string),
                 )
                 .map_err(|e| err(app_error_to_grpc_status(&e)))?;
-                // P-DEADLINE: resolve here (grpc_metadata still in scope) and
+                // Resolve here (grpc_metadata still in scope) and
                 // pass to the ensemble cascade.
                 let ensemble_deadline = crate::deadline::resolve_from_grpc(
                     grpc_metadata
@@ -160,8 +161,8 @@ impl GrpcService {
                         .and_then(|v| v.to_str().ok()),
                     self.server_timeout.as_secs_f32(),
                 );
-                // D37 (batch 0): signature converged — execution-face opts.
-                // E8-1 (D38): the dag selector rides the gRPC metadata.
+                // Signature converged — execution-face opts.
+                // The dag selector rides the gRPC metadata.
                 let opts = crate::ensemble::EnsembleExecOpts {
                     client_ip: client_ip.clone(),
                     deadline_unix_ns: ensemble_deadline.unix_ns,
@@ -171,13 +172,13 @@ impl GrpcService {
                         &grpc_metadata,
                     )
                     .map_err(|e| err(app_error_to_grpc_status(&e)))?,
-                    // D42 (R23) / D43 (R24): forwarding context — the gRPC
+                    // Forwarding context — the gRPC
                     // request metadata and the element's data as received.
                     request_headers: crate::grpc::ensemble_meta::header_pool_from_grpc(
                         &grpc_metadata,
                     ),
                     request_body: Some(req.data.clone()),
-                    // D43 (R24): JSON must not be re-stated as opaque-binary
+                    // JSON must not be re-stated as opaque-binary
                     // media type — `request_content_type` returns None for a
                     // JSON content-type (HTTP `RequestBody::content_type`
                     // parity), so a passthrough step parses it as JSON.
@@ -193,7 +194,7 @@ impl GrpcService {
                 )
                 .await
                 .map_err(|e| err(app_error_to_grpc_status(&e)))?;
-                // B3 (E6) egress: Json → serialized bytes (historical path);
+                // Egress: Json → serialized bytes (historical path);
                 // Binary → raw bytes (CT dropped, gRPC has no media_type field;
                 // client must know the model contract, consistent with gRPC
                 // unary semantics).
@@ -205,7 +206,7 @@ impl GrpcService {
                         bytes::Bytes::from(serde_json::to_vec(&v).unwrap_or_default()),
                         meta,
                     ),
-                    // P2 (batch 6): raw-resident output → original bytes.
+                    // Raw-resident output → original bytes.
                     crate::ensemble::EnsembleOutcome::Unary(
                         crate::ensemble::EnsembleValue::RawJson(raw),
                         meta,
@@ -214,15 +215,15 @@ impl GrpcService {
                         crate::ensemble::EnsembleValue::Binary(b, _ct, ..),
                         meta,
                     ) => (b, meta),
-                    // E7 (D32): the multi-sink response rides the LSBE-1
+                    // The multi-sink response rides the LSBE-1
                     // container — the binary tail has no InferResponse field.
-                    // The head+tail form carries no D44 response metadata.
+                    // The head+tail form carries no response metadata.
                     crate::ensemble::EnsembleOutcome::Unary(
                         crate::ensemble::EnsembleValue::Envelope { head, tail },
                         _,
                     ) => (crate::ensemble::encode_lsbe1(&head, &tail), None),
                     crate::ensemble::EnsembleOutcome::Stream(_) => {
-                        // D1: a unary endpoint calling a streaming DAG is a
+                        // A unary endpoint calling a streaming DAG is a
                         // client contract violation — InvalidArgument (parity
                         // with the HTTP 400).
                         return Err(err(app_error_to_grpc_status(
@@ -233,7 +234,7 @@ impl GrpcService {
                         )));
                     }
                 };
-                // D44/D46: the OUTPUT step's worker response metadata rides
+                // The OUTPUT step's worker response metadata rides
                 // the same `InferResponse` fields as the direct path's.
                 return Ok(Response::new(pb::InferResponse {
                     data,
@@ -248,17 +249,18 @@ impl GrpcService {
             }
         }
 
-        // FD-1: gateway-side JSON validation (HTTP ApiBody D3 parity). The
+        // Gateway-side JSON validation (HTTP ApiBody parity). The
         // ensemble branch above is excluded on purpose — gRPC ensemble treats
-        // `data` as opaque bytes (B3/E6) and keeps that semantic.
+        // `data` as opaque bytes and keeps that semantic.
         crate::grpc::payload::validate_json_payload(&req.headers, &req.data).map_err(err)?;
 
-        // P8-1 (B3): envelope hints — debug 记录；消费点在队列（priority/affinity_key/direct_worker_id）。
+        // Envelope hints — logged at debug; consumed by the queue
+        // (priority/affinity_key/direct_worker_id).
         let hints = crate::request_context::RequestHints::from_grpc(&req.headers);
         if !hints.is_empty() {
             tracing::debug!(?hints, "envelope hints received");
         }
-        // P-DEADLINE (§4.0.10): resolve the per-request deadline from the
+        // Resolve the per-request deadline from the
         // client's `grpc-timeout` metadata, falling back to `server.timeout`.
         let deadline = crate::deadline::resolve_from_grpc(
             grpc_metadata
@@ -322,7 +324,7 @@ impl GrpcService {
             Ok(()) => match crate::deadline::remaining(deadline.unix_ns) {
                 Some(t) => match tokio::time::timeout(t, response_rx).await {
                     Ok(Ok(resp)) => resp,
-                    // F-18: response channel closed (worker crash/recycle) is
+                    // Response channel closed (worker crash/recycle) is
                     // "upstream unavailable" — Unavailable + retry-after,
                     // matching the HTTP 502 mapping (was Internal, which
                     // clients treat as a non-retryable server bug).
@@ -351,8 +353,9 @@ impl GrpcService {
                 },
             },
             Err(crate::inference_queue::QueueError::Full) => {
-                // §4.0.9: queue-full/过载 → Unavailable（落 5xx）+
-                // retry-after（对齐 HTTP Retry-After）；ResourceExhausted 专给限流（P3-1）。
+                // Queue full / overload → Unavailable (a 5xx) + retry-after
+                // (matching HTTP Retry-After); ResourceExhausted is reserved
+                // for rate limiting.
                 return Err(err(with_retry_after(
                     Status::unavailable(format!(
                         "queue full for {} {}",
@@ -362,13 +365,14 @@ impl GrpcService {
                 )));
             }
             Err(crate::inference_queue::QueueError::InvalidWorker(msg)) => {
-                // B3 direct-mode: x-lite-worker-id 不存在/已剔除 → InvalidArgument
-                // （对齐 HTTP 400，客户端错误不落 5xx）。
+                // Direct mode: an x-lite-worker-id that is missing or already
+                // ejected → InvalidArgument (matching HTTP 400; client errors
+                // must not surface as 5xx).
                 return Err(err(Status::invalid_argument(msg)));
             }
             Err(crate::inference_queue::QueueError::NoLiveWorkers(msg)) => {
                 // Crash-death gate: every worker process has exited →
-                // Unavailable（对齐 HTTP 503 fail-fast）。
+                // Unavailable (matching HTTP 503 fail-fast).
                 return Err(err(with_retry_after(Status::unavailable(msg), 1)));
             }
             Err(_) => {
@@ -379,7 +383,7 @@ impl GrpcService {
             }
         };
 
-        // Task A: record worker-reported metrics (HTTP parity). The metrics field
+        // Record worker-reported metrics (HTTP parity). The metrics field
         // rides on the top-level Response (proto field 40); infer carries it on
         // the InferResponse but never recorded it before.
         crate::metrics::prometheus::record_worker_metrics(
@@ -422,7 +426,7 @@ impl GrpcService {
                         Err(err(Status::internal(msg)))
                     }
                     _ => {
-                        // D44/D46: the worker's response metadata rides the
+                        // The worker's response metadata rides the
                         // InferResponse fields — the ONE channel, shared with
                         // the ensemble egress (previously this was injected as
                         // response metadata instead, so the two paths carried

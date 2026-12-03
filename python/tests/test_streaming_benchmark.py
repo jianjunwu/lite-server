@@ -1,6 +1,6 @@
-"""Tests for streaming benchmark — PR-4.
+"""Tests for streaming benchmark.
 
-Phases 1–5: datatypes → stream_metrics → run_stream → sse_target → CLI.
+Covers datatypes → stream_metrics → run_stream → sse_target → CLI.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from lite_server.benchmark.benchmark import (
 )
 
 
-# ── Phase 1: Datatypes ──────────────────────────────────────────────────────
+# ── Datatypes ──────────────────────────────────────────────────────
 
 class TestStreamChunk:
     def test_defaults(self):
@@ -255,7 +255,7 @@ class TestBenchmarkResultStreamExtension:
         assert d["stream"] is None
 
 
-# ── Phase 2: stream_metrics.py ───────────────────────────────────────────────
+# ── stream_metrics.py ───────────────────────────────────────────────
 
 class TestComputeStreamMetricsLLM:
     """LLM model type: token-based metrics."""
@@ -508,7 +508,7 @@ class TestComputeStreamMetricsEdgeCases:
 
 
 class TestGenericModelType:
-    """--model-type generic: common section only, no LLM/TTS/STT metrics (§3.2)."""
+    """--model-type generic: common section only, no LLM/TTS/STT metrics."""
 
     def test_generic_in_model_types(self):
         from lite_server.benchmark.stream_metrics import MODEL_TYPES
@@ -567,7 +567,7 @@ class TestGenericModelType:
         assert sm.ttft_ms["mean"] == 0.0
 
 
-# ── Phase 3: run_stream() adapter ────────────────────────────────────────────
+# ── run_stream() adapter ────────────────────────────────────────────
 
 class TestRunStreamAdapter:
     """Adapter wraps AsyncIterator[StreamChunk] as unary callable for run()."""
@@ -684,7 +684,7 @@ class TestRunStreamAdapter:
 
     @pytest.mark.asyncio
     async def test_generic_model_type_accepted(self):
-        """model_type='generic' runs and reports common section only (§3.2)."""
+        """model_type='generic' runs and reports common section only."""
         engine = BenchmarkEngine()
 
         async def target(payload):
@@ -801,7 +801,7 @@ class TestRunStreamAdapter:
         assert result.stream_metrics.total_ms["mean"] == pytest.approx(30.0, abs=10.0)
 
 
-# ── Phase 4: sse_target.py ───────────────────────────────────────────────────
+# ── sse_target.py ───────────────────────────────────────────────────
 
 class TestSSETarget:
     """SSE wire-format parsing via fake httpx stream()."""
@@ -1027,7 +1027,7 @@ class TestSSETarget:
         assert client.last_kwargs.get("json") == {"key": "val"}
 
 
-# ── Phase 4g: grpc_target.py (批次 1c, plan §2.5.3/§3.4) ─────────────────────
+# ── grpc_target.py ──────────────────────────────────────────────────────────
 
 class TestGrpcTarget:
     """gRPC StreamInfer/DecoupledInfer targets over a fake channel."""
@@ -1191,7 +1191,7 @@ class TestGrpcTarget:
 
         assert [c.data for c in chunks] == [b"f1"]
 
-    # ── Error mapping (四分桶) ────────────────────────────────────────────
+    # ── Error mapping (four buckets) ──────────────────────────────────────
 
     @pytest.mark.asyncio
     async def test_unavailable_maps_to_connect_error(self):
@@ -1253,7 +1253,7 @@ class TestGrpcTarget:
                 pass
 
 
-# ── Phase 4w: ws_target.py (批次 1d, plan §2.5.2/§3.4 R4) ───────────────────
+# ── ws_target.py ────────────────────────────────────────────────────────────
 
 class _FakeConnectionClosedOK(Exception):
     pass
@@ -1270,7 +1270,7 @@ class _FakeInvalidHandshake(Exception):
 class TestWsTarget:
     """WS /stream + /decoupled-stream targets over a fake websockets module.
 
-    Wire protocol (R4): C→S first frame = Text JSON payload; S→C chunks are
+    Wire protocol: C→S first frame = Text JSON payload; S→C chunks are
     Binary frames; Text frames are control only ({"done":true} terminal,
     {"error":...} error).
     """
@@ -1515,7 +1515,7 @@ class TestWsTarget:
                 pass
 
 
-# ── Phase 5: CLI ─────────────────────────────────────────────────────────────
+# ── CLI ─────────────────────────────────────────────────────────────
 
 class TestStreamingCLI:
     """CLI thin-shell tests: arg parsing, URL routing, flags, thresholds."""
@@ -1669,7 +1669,7 @@ class TestStreamingCLI:
         url = post_calls[0][0]
         assert "/infer" in url
 
-    # ── Endpoint routing (§3.4) ──────────────────────────────────────────
+    # ── Endpoint routing ──────────────────────────────────────────
 
     def test_endpoint_decoupled_uses_decoupled_url(self, monkeypatch):
         """--stream --endpoint decoupled → /v2/models/{m}/decoupled."""
@@ -1751,7 +1751,7 @@ class TestStreamingCLI:
         assert data["config"]["endpoint"] == "decoupled"
         assert data["stream"]["mode"] == "generic"
 
-    # ── Transport routing (批次 1e, plan §2.5) ───────────────────────────
+    # ── Transport routing ────────────────────────────────────────────────
 
     @staticmethod
     def _fake_ws_cli_env(messages=None):
@@ -1989,7 +1989,7 @@ class TestStreamingCLI:
         out = capsys.readouterr().out
         assert "TTFT" in out or "ttft" in out.lower()
 
-    # ── Threshold gates (R3) ─────────────────────────────────────────────
+    # ── Threshold gates ─────────────────────────────────────────────
 
     def test_max_ttft_ms_violation_exits_99(self, monkeypatch):
         """--max-ttft-ms with p99 above threshold → exit 99."""
@@ -2089,7 +2089,7 @@ class TestStreamingCLI:
             ])
         assert exc_info.value.code == 2
 
-    # ── Combination matrix (R1) ──────────────────────────────────────────
+    # ── Combination matrix ──────────────────────────────────────────
 
     def test_stream_with_sweep(self, monkeypatch, capsys):
         """--stream + --concurrency 1:3:1 → sweep with stream per level."""
@@ -2133,7 +2133,7 @@ class TestStreamingCLI:
         assert rc == 0
 
 
-# ── Phase 4s: scenario wrappers (批次 3 Part B, plan §7.2) ───────────────────
+# ── scenario wrappers ───────────────────────────────────────────────────────
 
 class TestScenarioWrappers:
     """with_cancel_after / with_read_delay — transport-agnostic target wrappers."""
@@ -2256,7 +2256,7 @@ class TestScenarioWrappers:
         assert rc == 0
 
 
-# ── Phase 6: goodput/SLO (批次 4 Part A, plan §8.1) ──────────────────────────
+# ── goodput/SLO ─────────────────────────────────────────────────────────────
 
 class TestGoodputSLO:
     """parse_goodput + compute_goodput: per-request SLO attainment."""
@@ -2382,7 +2382,7 @@ class TestGoodputSLO:
         assert d["goodput"]["attainment"] == 1.0
 
 class TestGoodputCLI:
-    """--goodput / --slo-attainment CLI wiring (批次 4 Part A)."""
+    """--goodput / --slo-attainment CLI wiring."""
 
     def test_goodput_without_stream_exits_2(self):
         from lite_server import cli
@@ -2461,10 +2461,10 @@ class TestGoodputCLI:
         assert data["config"]["goodput"] == "ttft:999999"
 
 
-# ── Phase 7: tokenizer 精确计数 (批次 4 Part B, plan §8.2) ────────────────────
+# ── tokenizer exact counting ────────────────────────────────────────────────
 
 class TestTokenizerCounter:
-    """TokenizerCounter: client-side exact token counting (B2-B4)."""
+    """TokenizerCounter: client-side exact token counting."""
 
     @staticmethod
     def _fake_tokenizer():

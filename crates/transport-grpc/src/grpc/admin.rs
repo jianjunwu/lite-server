@@ -1,18 +1,18 @@
-//! P6 Admin gRPC service (蓝图 §4.1).
+//! Admin gRPC service.
 //!
-//! Mirrors the HTTP admin REST handlers as a thin translation layer (D3):
+//! Mirrors the HTTP admin REST handlers as a thin translation layer:
 //! parse proto → invoke the shared `AdminUseCase` → serialize response.
 //! Control-plane mutations (Load / Unload / Reload / Activate /
-//! SetRouting) emit a structured audit log from the use case (D27, target
+//! SetRouting) emit a structured audit log from the use case (target
 //! `lite_server::audit` — underscore form so the default `lite_server=<level>`
 //! EnvFilter prefix matches it) carrying principal / peer / request_id /
-//! operation /
-//! target / before-after / result.
+//! operation / target / before-after / result.
 //!
 //! Errors reuse the centralized mapper `super::app_error_to_grpc_status`
-//! (D4 — no inline mapping here). Access control (fail-closed admin) lands in
-//! P7-1; until then Admin is reachable wherever the gRPC server binds (parity
-//! with the current HTTP admin surface, which is open to the bind address).
+//! (no inline mapping here). Access control (fail-closed admin) is not
+//! wired here yet; until then Admin is reachable wherever the gRPC server
+//! binds (parity with the current HTTP admin surface, which is open to the
+//! bind address).
 
 use crate::access_control::AccessControl;
 use crate::app::state::AppState;
@@ -32,13 +32,14 @@ use tonic::{Request, Response, Status};
 pub use pb::admin_server::{Admin, AdminServer};
 
 pub struct GrpcAdminService {
-    /// Shared state with the HTTP handlers (registry / worker_manager /
-    /// config / repo_path / ...). The gRPC server builds the same AppState
+    /// Shared state with the HTTP handlers (registry / worker_manager
+    /// config / repo_path...). The gRPC server builds the same AppState
     /// as the HTTP path (grpc/mod.rs), so the repository RPCs reuse the
-    /// HTTP handlers' shared cores directly (G3/E5/F3 parity — no dual
+    /// HTTP handlers' shared cores directly (parity — no dual
     /// implementation drift).
     app_state: Arc<AppState>,
-    /// D27 审计的 key 指纹来源（配置在 build 期解析，fail-fast 已在启动路径）。
+    /// Source of the key fingerprint for control-plane auditing (resolved at
+    /// build time; fail-fast happens on the startup path).
     /// The AppState built by the gRPC path carries the default instance —
     /// audits use THIS resolved one instead.
     access_control: Arc<AccessControl>,
@@ -52,8 +53,8 @@ impl GrpcAdminService {
         }
     }
 
-    /// D27 控制面审计——委托共享助手（`src/audit.rs`），与 HTTP admin 同
-    /// 记录形状（含 key 指纹）。
+    /// Control-plane audit — delegates to the shared helper (`src/audit.rs`) and
+    /// records the same shape as the HTTP admin (including the key fingerprint).
     fn audit(
         &self,
         cx: &Option<RequestContext>,
@@ -75,22 +76,22 @@ impl GrpcAdminService {
 }
 
 /// Map an [`AppError`] to a gRPC [`Status`], routed through the centralized
-/// mapper and the graded logger (D4 + P1-1 parity).
+/// mapper and the graded logger (parity).
 fn to_status(e: AppError) -> Status {
     super::err(super::app_error_to_grpc_status(&e))
 }
 
-/// F-13: bound on a single download-chunk send — a stalled (connected but
+/// Bound on a single download-chunk send — a stalled (connected but
 /// not reading) client must not park the download task and its file handle
 /// forever.
 const DOWNLOAD_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Pump `file` into `tx` in 1 MiB chunks (wire 定稿) with a terminal frame
+/// Pump `file` into `tx` in 1 MiB chunks (wire format) with a terminal frame
 /// carrying sha256 + size (DecoupledResponse idiom). Every send — chunk,
 /// mid-stream read error, and terminal frame — is bounded by
 /// [DOWNLOAD_SEND_TIMEOUT]: a stalled (connected but not reading) client
 /// must not park the download task, its file handle, or the pack temp-dir
-/// cleanup guard riding in the spawned task (F-13/L2).
+/// cleanup guard riding in the spawned task.
 async fn pump_download_chunks(
     mut file: tokio::fs::File,
     path: std::path::PathBuf,
@@ -129,7 +130,7 @@ async fn pump_download_chunks(
                 let _ = tokio::time::timeout(
                     DOWNLOAD_SEND_TIMEOUT,
                     // The offending path was logged above; keep it out of the
-                    // client-visible Status (D4).
+                    // client-visible Status.
                     tx.send(Err(Status::internal("read failed mid-download"))),
                 )
                 .await;
@@ -137,7 +138,7 @@ async fn pump_download_chunks(
             }
         }
     }
-    // L2: the terminal frame gets the same bound as chunk sends — a client
+    // The terminal frame gets the same bound as chunk sends — a client
     // stalled exactly at EOF with a full channel must not park this task.
     let _ = tokio::time::timeout(
         DOWNLOAD_SEND_TIMEOUT,
@@ -324,7 +325,7 @@ impl Admin for GrpcAdminService {
         crate::validation::validate_identifier(&model_name).map_err(to_status)?;
         crate::validation::validate_version(&version).map_err(to_status)?;
 
-        // Shared core with the HTTP handler (M7 fail-closed config read,
+        // Shared core with the HTTP handler (fail-closed config read,
         // hot-reload flag, auto-activate, audit).
         self.app_state
             .admin()
@@ -474,7 +475,7 @@ impl Admin for GrpcAdminService {
             }
             req.get_ref().weights.clone()
         } else {
-            // P5-2 canary 糖: convert (canary_version, canary_percent) to weights.
+            // Canary sugar: convert (canary_version, canary_percent) to weights.
             let canary_version = req.get_ref().canary_version.as_deref().ok_or_else(|| {
                 super::err(Status::invalid_argument(
                     "SetRouting: `canary_version` required when `weights` is absent",
@@ -592,7 +593,7 @@ impl Admin for GrpcAdminService {
         Ok(Response::new(pb::GetModelStatsResponse { stats }))
     }
 
-    // ===== Repository lifecycle (G3 + E5 + F3) =====
+    // ===== Repository lifecycle (+) =====
     //
     // These mirror the HTTP repository endpoints by reusing the shared
     // cores extracted from the HTTP handlers (delete/scan logic in
@@ -653,7 +654,7 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::DeleteVersionsResponse>, Status> {
         let cx = req.extensions().get::<RequestContext>().cloned();
         let r = req.into_inner();
-        // keep == 0 means unset (wire 定稿: the HTTP keep=0 validation
+        // keep == 0 means unset (wire format: the HTTP keep=0 validation
         // cannot apply to a proto uint32, where absence is 0).
         let keep = r.keep.filter(|k| *k > 0).map(|k| k as usize);
         let versions = if r.versions.is_empty() {
@@ -725,7 +726,7 @@ impl Admin for GrpcAdminService {
         let cx = req.extensions().get::<RequestContext>().cloned();
         let mut stream = req.into_inner();
 
-        // Loose-field wire (定稿): the FIRST message carries the metadata;
+        // Loose-field wire: the FIRST message carries the metadata;
         // every subsequent message carries file content.
         let first = stream
             .message()
@@ -750,11 +751,11 @@ impl Admin for GrpcAdminService {
         // Optional bool: absent → true, aligning with the HTTP ?load=
         // default.
         let load = first.load.unwrap_or(true);
-        // G2 (webui-ownership §7): optional bool, absent → false, aligning
+        // Optional bool, absent → false, aligning
         // with HTTP ?force= — no implicit overwrite on the gRPC surface.
         let force = first.force.unwrap_or(false);
 
-        // H3: stage everything first, commit atomically at the end — same
+        // Stage everything first, commit atomically at the end — same
         // pipeline as the HTTP multipart handlers (finalize_upload below).
         let staging = self
             .app_state
@@ -785,7 +786,7 @@ impl Admin for GrpcAdminService {
                     "file message lacks a file_name".to_string(),
                 )));
             }
-            // B1: strip path components (same rule as the HTTP branch) — a
+            // Strip path components (same rule as the HTTP branch) — a
             // `../` or absolute name would otherwise escape the staging dir.
             let safe_name = std::path::Path::new(&file_name)
                 .file_name()
@@ -809,7 +810,7 @@ impl Admin for GrpcAdminService {
             }
 
             total_bytes = total_bytes.saturating_add(msg.data.len() as u64);
-            // F11b: cumulative upload size cap.
+            // Cumulative upload size cap.
             if let Some(max) = self.app_state.config.server.max_upload_bytes {
                 if total_bytes > max {
                     return Err(to_status(AppError::PayloadTooLarge {
@@ -831,7 +832,7 @@ impl Admin for GrpcAdminService {
                             file_name
                         ))));
                     }
-                    // Wire 定稿: at most one .lma per UploadModel — counted
+                    // Wire format: at most one .lma per UploadModel — counted
                     // per FILE, so chunked .lma streams are not rejected.
                     if is_lma {
                         lma_count += 1;
@@ -918,7 +919,7 @@ impl Admin for GrpcAdminService {
         let cx = req.extensions().get::<RequestContext>().cloned();
         let r = req.into_inner();
         crate::validation::validate_identifier(&r.model_name).map_err(to_status)?;
-        // Bare → active version (F9, same semantics as bare ready).
+        // Bare → active version (same semantics as bare ready).
         let version = match r.version {
             Some(v) => {
                 crate::validation::validate_version(&v).map_err(to_status)?;
@@ -950,12 +951,12 @@ impl Admin for GrpcAdminService {
             &src.audit_detail,
         );
 
-        // Stream the file in 1 MiB chunks (wire 定稿) with a terminal frame
+        // Stream the file in 1 MiB chunks (wire format) with a terminal frame
         // carrying sha256 + size (DecoupledResponse idiom). The source — and
         // its pack temp-dir cleanup guard — lives until the spawned task
         // ends (stream done or client gone).
         //
-        // F-13: open the file BEFORE replying — an open failure must fail
+        // Open the file BEFORE replying — an open failure must fail
         // the RPC itself (a zero-chunk OK stream is indistinguishable from a
         // successful empty download), and a mid-stream read failure must
         // surface as an Err item instead of a silent truncation.
@@ -964,7 +965,7 @@ impl Admin for GrpcAdminService {
             Err(e) => {
                 tracing::warn!("DownloadModel: open {} failed: {}", src.path.display(), e);
                 // The offending path was logged above; keep it out of the
-                // client-visible Status (D4 — no path leak).
+                // client-visible Status (no path leak).
                 return Err(match e.kind() {
                     std::io::ErrorKind::NotFound => {
                         Status::not_found("model artifact no longer exists")
@@ -1539,7 +1540,7 @@ mod tests {
         let model = "gms_m";
         let reg = two_version_registry(model);
         let svc = build_admin_service(reg);
-        // Seed the per-worker counter (P6) and a request counter + duration.
+        // Seed the per-worker counter and a request counter + duration.
         prometheus::record_worker_inference(model, "1", 0, 7);
         prometheus::record_request_end(model, "1", "2xx", 0.020);
 
@@ -1724,12 +1725,12 @@ mod tests {
         let _ = shutdown_tx.send(());
     }
 
-    // ===== Repository RPCs (G3/E5/F3, model-upload-and-retire plan) =====
+    // ===== Repository RPCs =====
     //
-    // Parity tests aligned with the HTTP cases (plan 3.5): force semantics,
+    // Parity tests aligned with the HTTP cases: force semantics,
     // keep sorting, partial-failure detail, drift structure, the three file
     // RPCs, DownloadModel stream integrity (sha256 terminal frame) and
-    // DeleteVersion linked-artifact cleanup (G5 alignment, D4).
+    // DeleteVersion linked-artifact cleanup (alignment).
 
     fn unique_repo(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -1763,7 +1764,7 @@ mod tests {
         pb::admin_client::AdminClient::new(channel)
     }
 
-    // ===== DeleteVersion (G3, aligned with the HTTP G1/E3 cases) =====
+    // ===== DeleteVersion (aligned with the HTTP cases) =====
 
     #[tokio::test]
     async fn delete_version_removes_disk_version_and_is_idempotent() {
@@ -1873,7 +1874,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    // ===== DeleteVersions (E2 parity) =====
+    // ===== DeleteVersions (parity) =====
 
     #[tokio::test]
     async fn delete_versions_keep_retains_highest() {
@@ -1957,7 +1958,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    // ===== DeleteModel (E1 parity) =====
+    // ===== DeleteModel (parity) =====
 
     #[tokio::test]
     async fn delete_model_removes_dir_and_all_linked_artifacts() {
@@ -2011,7 +2012,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    // ===== RepositoryDrift (E4 parity) =====
+    // ===== RepositoryDrift (parity) =====
 
     fn strategy(name: &str, versions_to_load: &[&str]) -> crate::config::ModelStrategyConfig {
         crate::config::ModelStrategyConfig {
@@ -2076,7 +2077,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    // ===== UploadModel / DownloadModel / ListFiles (F3, wire 定稿) =====
+    // ===== UploadModel / DownloadModel / ListFiles =====
 
     #[tokio::test]
     async fn upload_list_download_round_trip_over_real_transport() {
@@ -2180,7 +2181,7 @@ mod tests {
     async fn download_model_serves_original_artifact_without_repack() {
         let repo = unique_repo("e2e-artifact");
         make_disk_version(&repo, "mymodel", "1").await;
-        // F10b passthrough: a retained artifact is served byte-identical
+        // Passthrough: a retained artifact is served byte-identical
         // (no python pack involved).
         let artifact_bytes = b"FAKE-ORIGINAL-ARTIFACT-BYTES";
         tokio::fs::write(repo.join("mymodel_v1.lma"), artifact_bytes)
@@ -2264,13 +2265,13 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// F-13 (functional-defects-plan.md): `File::open` failure inside the
+    /// `File::open` failure inside the
     /// download task is only logged and swallowed (warn + return) — the
     /// RPC already replied OK, so the client receives a zero-chunk empty
     /// stream indistinguishable from a successful download. The fix must
     /// surface the failure as a non-OK status (NotFound/Internal) through
     /// the channel. Red: the current implementation returns OK + empty
-    /// stream. (A chmod-000 file is a deterministic open-failure: exists /
+    /// stream. (A chmod-000 file is a deterministic open-failure: exists
     /// canonicalize / metadata all succeed, open(O_RDONLY) fails EACCES —
     /// no delete race needed.)
     #[cfg(unix)]
@@ -2310,7 +2311,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// M7 (fail-closed): a `config.yaml` whose `policies.auth.keys` references
+    /// Fail-closed: a `config.yaml` whose `policies.auth.keys` references
     /// an UNSET `${VAR}` is a load error. The gRPC LoadModel path must fail
     /// with a status naming the config problem — never `unwrap_or_default()`,
     /// which would load the model with its auth/rate-limit policies silently
@@ -2363,7 +2364,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// L2 (leak-gap-audit-0820): the terminal frame's send must be bounded
+    /// The terminal frame's send must be bounded
     /// by DOWNLOAD_SEND_TIMEOUT like every other send in the pump. A client
     /// that stops reading with the channel exactly full at EOF must not
     /// park the download task (file handle + pack temp-dir guard) forever.
@@ -2446,7 +2447,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// G2 (webui-ownership §7): gRPC UploadModel must align with the HTTP
+    /// gRPC UploadModel must align with the HTTP
     /// surface — uploading onto an existing version without force is
     /// AlreadyExists (no implicit overwrite); explicit force overwrites.
     #[tokio::test]
@@ -2531,7 +2532,7 @@ mod tests {
     async fn upload_model_lma_uses_manifest_version_and_lands_flat() {
         // Pack a real .lma with the python CLI (same helper pattern as the
         // HTTP e2e tests), then model-level upload it: the version must
-        // come from the manifest (wire 定稿: version absent → F8).
+        // come from the manifest (wire format: the version may be absent).
         let pack_tmp = unique_repo("pack-src");
         let model_dir = pack_tmp.join("pkgmodel").join("2");
         std::fs::create_dir_all(&model_dir).unwrap();
@@ -2606,14 +2607,14 @@ mod tests {
             .into_inner();
         assert!(resp.success);
         assert_eq!(resp.version, "2", "version must come from the manifest");
-        // Flat landing (batch-0 placement fix): no {name}/{v}/{v}/ nesting.
+        // Flat landing (placement fix): no {name}/{v}/{v}/ nesting.
         assert!(repo.join("pkgmodel").join("2").join("model.py").exists());
         assert!(!repo.join("pkgmodel").join("2").join("2").exists());
-        // F10a retention feeds the F10b passthrough.
+        // Retention feeds the passthrough.
         assert!(repo.join(".artifacts").join("pkgmodel_v2.lma").exists());
 
         // Full download serves the retained artifact byte-identical
-        // (F10b passthrough — no repack).
+        // (passthrough — no repack).
         let mut stream = client
             .download_model(pb::DownloadModelRequest {
                 model_name: "pkgmodel".to_string(),
@@ -2644,7 +2645,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&pack_tmp).await;
     }
 
-    // ===== Audit-evidence tests (batch 3+4 review) =====
+    // ===== Audit-evidence tests =====
 
     #[tokio::test]
     async fn upload_model_first_message_file_data_is_not_silently_dropped() {
@@ -2739,7 +2740,7 @@ mod tests {
 
     #[test]
     fn delete_version_audit_carries_request_context() {
-        // D27: control-plane mutations audit principal / peer / request_id.
+        // Control-plane mutations audit principal / peer / request_id.
         // The gRPC interceptor stashes a RequestContext in the request
         // extensions (the older Admin RPCs read it from there); the
         // repository RPCs must thread it into the audit record too.
@@ -2809,11 +2810,11 @@ mod tests {
         assert_eq!(get("client_ip"), "10.1.2.3");
     }
 
-    // ===== Wire-validation + pack-path coverage (plan F3/F11 test matrix) =====
+    // ===== Wire-validation + pack-path coverage =====
 
     #[tokio::test]
     async fn upload_model_cumulative_cap_is_resource_exhausted() {
-        // F11b: the cumulative cap applies across chunks of the stream.
+        // The cumulative cap applies across chunks of the stream.
         let repo = unique_repo("cap");
         let mut config = config_with_repo(&repo);
         config.server.max_upload_bytes = Some(10);
@@ -2875,7 +2876,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_model_rejects_multiple_lma_artifacts() {
-        // Wire 定稿: at most one .lma per UploadModel (counted per FILE, so
+        // Wire format: at most one .lma per UploadModel (counted per FILE, so
         // chunked single-.lma streams pass).
         let repo = unique_repo("multi-lma");
         let (port, shutdown_tx, _handle) = spawn_admin_grpc_server_with_repo(
@@ -3063,9 +3064,9 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&out).await;
     }
 
-    // ===== E5 error-code mapping coverage (2026-08-14 audit gap) =====
+    // ===== error-code mapping coverage =====
 
-    /// E5: HTTP 400-class validation failures map to InvalidArgument.
+    /// HTTP 400-class validation failures map to InvalidArgument.
     #[tokio::test]
     async fn delete_versions_invalid_requests_are_invalid_argument() {
         let repo = unique_repo("delvs-invalid");
@@ -3107,7 +3108,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// E5: drift with an invalid model name → InvalidArgument.
+    /// Drift with an invalid model name → InvalidArgument.
     #[tokio::test]
     async fn repository_drift_invalid_model_name_is_invalid_argument() {
         let repo = unique_repo("drift-invalid");
@@ -3124,7 +3125,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// E5: a missing model maps to NotFound (list files + download).
+    /// A missing model maps to NotFound (list files + download).
     #[tokio::test]
     async fn missing_model_is_not_found() {
         let repo = unique_repo("missing-model");
@@ -3152,7 +3153,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    // ===== GetModelConfig (M1) =====
+    // ===== GetModelConfig =====
 
     #[tokio::test]
     async fn get_model_config_returns_redacted_tree_and_etag() {
@@ -3204,7 +3205,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
-    // ===== GetServerConfig (M5) =====
+    // ===== GetServerConfig =====
 
     #[tokio::test]
     async fn get_server_config_returns_tree_sources_and_redaction() {
@@ -3257,7 +3258,7 @@ mod tests {
             .contains(&"access_control.admin.http.value".to_string()));
     }
 
-    // ===== UpdateModelConfig (M2) =====
+    // ===== UpdateModelConfig =====
 
     #[tokio::test]
     async fn update_model_config_write_only_writes_and_returns_etag() {

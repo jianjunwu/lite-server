@@ -80,7 +80,7 @@ export function UploadDrawer({ open, onClose, existingModels, model }: UploadDra
       onClose();
       return 'ok';
     } catch (err) {
-      // Version exists (M1 guard): the caller decides — offer the overwrite
+      // Version exists (guard): the caller decides — offer the overwrite
       // confirm rather than failing outright. Chunked uploads resume, so the
       // force retry does not resend bytes.
       if (!force && isVersionExistsConflict(err)) return 'conflict';

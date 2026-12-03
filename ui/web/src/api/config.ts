@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from './client';
 
-/** M1 (admin-enhancement plan §3.3): model version config read — file values
+/** Model version config read — file values
  * as a generic JSON tree, secrets already redacted server-side. */
 export interface ModelConfigResponse {
   model: string;
@@ -28,13 +28,13 @@ export function useModelConfig(
       ),
     enabled: instanceId !== null && model !== '' && version !== '',
     // Edit mode pauses polling so a background refresh can't clobber the
-    // local draft (plan §4.0).
+    // local draft.
     refetchInterval: opts?.pausePolling ? false : 30_000,
     retry: 1,
   });
 }
 
-// ---- M2: PATCH (plan §3.3) -------------------------------------------------
+// ---- PATCH -------------------------------------------------
 
 export type ConfigPatchMode = 'apply_reload' | 'write_only' | 'dry_run';
 
@@ -76,12 +76,12 @@ export function patchModelConfig(
   );
 }
 
-// ---- M5: server (instance) config read (plan §3.6) -------------------------
+// ---- server (instance) config read -------------------------
 
 export type ServerConfigSource = 'cli' | 'file' | 'default';
 
 /** Effective server Config as a JSON tree with per-leaf source labels.
- * Sources are approximate (see plan §3.6): a value explicitly written into
+ * Sources are approximate: a value explicitly written into
  * the file that equals the built-in default reads as "default". Secrets
  * arrive already redacted server-side. */
 export interface ServerConfigResponse {

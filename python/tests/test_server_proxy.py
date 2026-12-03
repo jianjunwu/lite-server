@@ -215,7 +215,7 @@ class TestAdminStubs:
 
 
 class TestRegistryProxyAudit:
-    """Audit: a 2xx non-JSON body must surface as ServerProxyError, not a raw
+    """A 2xx non-JSON body must surface as ServerProxyError, not a raw
     JSON decode error (the documented error contract)."""
 
     def test_non_json_200_raises_server_proxy_error(self, base_url):

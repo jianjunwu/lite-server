@@ -167,7 +167,7 @@ async fn watcher_must_flush_within_a_bounded_window_under_continuous_churn() {
     );
 }
 
-// ===== P1/P2: watcher lifecycle events → reconcile trigger (control_mode = "auto") =====
+// ===== Watcher lifecycle events → reconcile trigger (control_mode = "auto") =====
 
 use crate::config::ModelConfig;
 use crate::registry::types::ModelType;
@@ -328,7 +328,7 @@ async fn auto_mode_live_version_file_change_is_file_level_not_lifecycle() {
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
 
-/// L4 (leak-gap-audit-0820): `last_reload` cooldown entries must be
+/// `last_reload` cooldown entries must be
 /// dropped once the (model, version) is no longer loaded. Unload happens
 /// via entries the watcher does not own (Admin API, reconcile task,
 /// dir-gone), so the watcher — the map's owner — prunes stale keys on
@@ -387,7 +387,7 @@ async fn last_reload_prunes_entries_for_unloaded_versions() {
 /// FILE_CHANGED hook and reload directly — max_batch_size & co. are
 /// constructor parameters that an in-process refresh cannot change; if the
 /// model overrides on_file_changed (returns handled=true) and config.yaml
-/// took the hook path, the change would be silently swallowed (plan §0.1).
+/// took the hook path, the change would be silently swallowed.
 /// The model code deliberately overrides on_file_changed to return handled,
 /// proving the bypass: old behavior = hook wins, config unchanged; new
 /// behavior = direct reload, the on-disk value lands.
@@ -520,7 +520,7 @@ async fn manual_mode_removed_version_unloads_directly() {
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
 
-// ===== P2: reconcile loop (tick resync + event trigger) =====
+// ===== Reconcile loop (tick resync + event trigger) =====
 
 #[tokio::test]
 async fn file_watcher_forwards_events_when_always_forward_without_hot_reload() {
@@ -563,7 +563,7 @@ async fn file_watcher_forwards_events_when_always_forward_without_hot_reload() {
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
-/// B2 regression: manual mode (always_forward=false) with a loaded model
+/// Regression: manual mode (always_forward=false) with a loaded model
 /// whose hot_reload=false drops ALL file events at the watcher gate.
 /// This breaks the "dir gone → unload" invariant — if the user deletes a
 /// version directory, the watcher never forwards the event, so the model
@@ -623,7 +623,7 @@ async fn manual_mode_watcher_forwards_events_when_models_loaded() {
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
-/// P2 counterpart: manual mode with an EMPTY registry keeps skipping
+/// Counterpart: manual mode with an EMPTY registry keeps skipping
 /// events — nothing is loaded, so no model can need reload or unload.
 #[tokio::test]
 async fn manual_mode_watcher_skips_events_when_registry_empty() {
@@ -831,11 +831,11 @@ fn manual_mode_file_edit_in_unloaded_version_does_not_warn() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-// ===== /audit 604c558: two confirmed defects (tests must FAIL on current code) =====
+// ===== Audit: two confirmed defects (regression locks) =====
 
 #[test]
 fn audit_manual_mode_version_dir_moved_into_repo_warns_new_version() {
-    // 数据/范围假设: a new version directory deployed by rename/move
+    // Data/range assumption: a new version directory deployed by rename/move
     // (the standard atomic-deploy pattern, e.g. `mv staging repo/m/2`
     // on the same filesystem) is delivered by notify as
     // EventKind::Modify(ModifyKind::Name(RenameMode::To)) — IN_MOVED_TO
@@ -894,7 +894,7 @@ fn audit_manual_mode_version_dir_moved_into_repo_warns_new_version() {
 
 #[test]
 fn audit_manual_mode_subdir_create_inside_unloaded_version_does_not_warn() {
-    // 范围假设: creating a SUBDIRECTORY inside an existing, unloaded
+    // Range assumption: creating a SUBDIRECTORY inside an existing, unloaded
     // version dir (e.g. `mkdir repo/m/1/checkpoints`) delivers a Create
     // event whose path is the subdirectory — the version dir itself is
     // NOT new, so the "New version ... not loading" WARN must not fire.
@@ -994,7 +994,7 @@ fn audit_manual_mode_dir_mtime_churn_on_unloaded_version_does_not_warn() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-// ===== H3: config PATCH writes must not echo back as watcher reloads =====
+// ===== Config PATCH writes must not echo back as watcher reloads =====
 //
 // A config.yaml PATCH carries its own reload semantics (write_only = no
 // reload; apply_reload = the PATCH itself reloaded). Its atomic rename

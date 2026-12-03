@@ -1,4 +1,4 @@
-//! Per-model policy enforcement at the handler layer (P-MW D6: the
+//! Per-model policy enforcement at the handler layer (the
 //! interceptor runs pre-decode and cannot know the model name): API-key auth
 //! and rate limiting, mirroring the HTTP layer.
 
@@ -47,7 +47,7 @@ pub(super) fn enforce_auth_grpc(
     Ok(())
 }
 
-/// F-03: unknown-model auth gate — gRPC mirror of the HTTP gate
+/// Unknown-model auth gate — gRPC mirror of the HTTP gate
 /// (`http/handlers/mod.rs::auth_gate_for_unknown_model`). When the target
 /// model cannot be resolved and ANY registered model declares
 /// `policies.auth`, a request carrying credentials valid for at least one
@@ -77,12 +77,14 @@ pub(super) fn gate_unknown_model_grpc(
     }
 }
 
-/// gRPC 限流（P3-1，对齐 HTTP `enforce_rate_limit`）：policy 来自
-/// `ModelVersion.policies.rate_limit`；`key=="ip"` 用清洗后 client_ip，否则
-/// `/predict` 路由 scope（同模型所有推理共享一桶）。超限 → ResourceExhausted
-/// （**专给限流**，落 4xx）+ `retry-after` metadata（§4.0.9 收口；queue-full/
-/// 过载用 Unavailable）。无 policy 不限；`rpm<=0` fail-closed（RateLimiter 内置）。
-/// 限流放 handler：interceptor 在 decode 前取不到 model 名（D6）。
+/// gRPC rate limiting (matching HTTP `enforce_rate_limit`): the policy comes
+/// from `ModelVersion.policies.rate_limit`; `key=="ip"` uses the sanitized
+/// client_ip, otherwise the `/predict` route scope (all inferences for the same
+/// model share one bucket). Over the limit → ResourceExhausted (**reserved for
+/// rate limiting**, counts as 4xx) + `retry-after` metadata (queue-full/overload
+/// uses Unavailable). No policy → unlimited; `rpm<=0` is fail-closed (built
+/// into RateLimiter). Rate limiting lives in the handler: the interceptor
+/// cannot get the model name before decode.
 pub(super) fn enforce_grpc_rate_limit(
     rate_limiter: &crate::rate_limit::RateLimiter,
     rl: Option<&crate::config::RateLimitPolicy>,
@@ -111,7 +113,7 @@ pub(super) fn enforce_grpc_rate_limit(
                 "rate limit exceeded for {} (retry in {}s)",
                 model_name, retry_after_secs
             ));
-            // retry-after 经 metadata 回传（对齐 HTTP Retry-After header）。
+            // retry-after is returned via metadata (matching the HTTP Retry-After header).
             if let Ok(v) = MetadataValue::try_from(retry_after_secs.to_string().as_str()) {
                 status.metadata_mut().insert("retry-after", v);
             }
@@ -173,7 +175,7 @@ mod tests {
         assert!(enforce_auth_grpc(Some(&policy(&[])), &md, &HashMap::new()).is_ok());
     }
 
-    // ===== P3-1: gRPC 限流 =====
+    // ===== gRPC rate limiting =====
 
     fn rl(rpm: f64, key: &str, burst: Option<f64>) -> RateLimitPolicy {
         RateLimitPolicy {
@@ -183,20 +185,21 @@ mod tests {
         }
     }
 
-    /// 无 policy 不限（直通 Ok）。
+    /// No policy → unlimited (straight through to Ok).
     #[test]
     fn rate_limit_no_policy_is_unlimited() {
         let limiter = crate::rate_limit::RateLimiter::default();
         assert!(enforce_grpc_rate_limit(&limiter, None, "m", "1.2.3.4").is_ok());
     }
 
-    /// 超限返 ResourceExhausted + retry-after metadata（§4.0.9：ResourceExhausted
-    /// 专给限流，落 4xx；queue-full/过载才是 Unavailable）。
+    /// Over the limit returns ResourceExhausted + retry-after metadata
+    /// (ResourceExhausted is reserved for rate limiting and counts as 4xx;
+    /// queue-full/overload is the case that returns Unavailable).
     #[test]
     fn rate_limit_over_limit_returns_resource_exhausted_with_retry_after() {
         let limiter = crate::rate_limit::RateLimiter::default();
-        let policy = rl(1.0, "ip", None); // 极低配额
-                                          // 首个请求耗尽配额，第二个被拒。
+        let policy = rl(1.0, "ip", None); // Very low quota.
+                                          // The first request consumes the quota, the second is rejected.
         let _ = enforce_grpc_rate_limit(&limiter, Some(&policy), "rlm", "9.9.9.9");
         let err = enforce_grpc_rate_limit(&limiter, Some(&policy), "rlm", "9.9.9.9").unwrap_err();
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
@@ -207,17 +210,17 @@ mod tests {
         );
     }
 
-    /// key="ip"：不同 IP 各自独立桶（互不影响）。
+    /// key="ip": different IPs get independent buckets (no interference).
     #[test]
     fn rate_limit_key_ip_separates_buckets_by_ip() {
         let limiter = crate::rate_limit::RateLimiter::default();
         let policy = rl(1.0, "ip", None);
         let _ = enforce_grpc_rate_limit(&limiter, Some(&policy), "m", "10.0.0.1");
-        // 不同 IP 不受 10.0.0.1 的桶耗尽影响。
+        // A different IP is unaffected by the 10.0.0.1 bucket being exhausted.
         assert!(enforce_grpc_rate_limit(&limiter, Some(&policy), "m", "10.0.0.2").is_ok());
     }
 
-    /// rpm<=0 fail-closed（RateLimiter 内置：rate=0 直接拒，retry_after 兜底）。
+    /// rpm<=0 is fail-closed (built into RateLimiter: rate=0 rejects outright, with retry_after as fallback).
     #[test]
     fn rate_limit_zero_rpm_fails_closed() {
         let limiter = crate::rate_limit::RateLimiter::default();

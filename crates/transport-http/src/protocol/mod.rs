@@ -1,4 +1,4 @@
-//! Protocol-layer seam (D11).
+//! Protocol-layer seam.
 //!
 //! The one cross-protocol concern is the HTTP error body: the semantic
 //! protocol (`ApiProtocol`) selects the wire shape and rendering is dispatched
@@ -106,7 +106,7 @@ fn axum_path(template: &str) -> String {
     template.replace('{', ":").replace('}', "")
 }
 
-/// Protocol route-mount seam (D11): `create_routes` calls this before the
+/// Protocol route-mount seam: `create_routes` calls this before the
 /// fallback. The app-owned codec registry is the single protocol registration
 /// point: each codec declares its data-plane `RouteSpec`s, and this adapter
 /// mounts them through the handler table. Management-plane routes (health,
@@ -140,7 +140,7 @@ pub(crate) fn mount<S: Clone + Send + Sync + 'static>(
 
 /// Render an error response: log level, status, protocol body, headers.
 pub fn render(err: CanonicalError, protocol: ApiProtocol) -> Response {
-    // C7: client errors (4xx, including 429) log at info so a saturated rate
+    // Client errors (4xx, including 429) log at info so a saturated rate
     // limiter does not flood error logs; only server failures (5xx) are
     // operational errors. A model error is a deliberate rejection and logs at
     // info.

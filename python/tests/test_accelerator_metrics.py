@@ -1,4 +1,4 @@
-"""M4: report_accelerator_metrics helper + collect_metrics drain semantics."""
+"""report_accelerator_metrics helper + collect_metrics drain semantics."""
 
 from lite_server.api import LitAPI
 from lite_server.pipeline import collect_metrics
@@ -48,7 +48,7 @@ class TestReportAcceleratorMetrics:
         assert len(api._accelerator_readings) == 4
 
     def test_should_cap_unique_device_pairs(self):
-        """Audit BFF-#8: the buffer is keyed by worker-controlled (device,
+        """The buffer is keyed by worker-controlled (device,
         accel) strings with no bound — a buggy model reporting unique device
         names grows per-worker memory without limit between responses. The
         Rust side caps at MAX_ACCELERATOR_DEVICES=64; the Python buffer must

@@ -1,9 +1,10 @@
-//! 协议层 seam 测试(P2.0 纯迁移门禁,批次 0;P2.1 检测,P2.2 路由 seam,
-//! 批次 2)。
+//! Protocol-layer seam tests (detection and route-seam coverage).
 //!
-//! 门禁 = 既有全套测试不改一行全绿 + 快照基准:
-//! `test_protocol_openai_renderer_byte_identical*`(精确字节快照)、
-//! `test_canonical_error_values_preserved`、`test_protocol_openai_renderer_log_levels_c7`。
+//! Gates = the existing full test suite passing without a single line changed,
+//! plus snapshot baselines:
+//! `test_protocol_openai_renderer_byte_identical*` (exact byte snapshots),
+//! `test_canonical_error_values_preserved`, and
+//! `test_protocol_openai_renderer_log_levels_c7`.
 
 use super::detect;
 use super::{render, ApiProtocol, ErrorStatus};
@@ -12,8 +13,9 @@ use crate::http::api_error::ProtocolError;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 
-/// render 一个 AppError → (status, headers, body bytes)。协议感知路径走
-/// `into_canonical`,与生产 `ProtocolError::into_response` 同一管线。
+/// Render an AppError → (status, headers, body bytes). The protocol-aware path
+/// goes through `into_canonical`, the same pipeline as production
+/// `ProtocolError::into_response`.
 async fn render_canonical(
     err: AppError,
     protocol: ApiProtocol,
@@ -34,10 +36,11 @@ fn json_headers() -> HeaderMap {
     m
 }
 
-// ===== test_protocol_openai_renderer_byte_identical(P2.0 快照门禁) =====
+// ===== test_protocol_openai_renderer_byte_identical (snapshot gate) =====
 
-/// 全部常规变体的精确字节快照(status/content-type/body,无多余 header)。
-/// 快照取自 0.8.3 现状 `AppError::into_response` 输出(P2.0 零行为变化)。
+/// Exact byte snapshots for all normal variants (status/content-type/body, no
+/// extra headers). Snapshots come from the 0.8.3 `AppError::into_response`
+/// output (zero behavior change).
 #[tokio::test]
 async fn test_protocol_openai_renderer_byte_identical() {
     let cases: Vec<(AppError, StatusCode, &str)> = vec![
@@ -150,8 +153,9 @@ async fn test_protocol_openai_renderer_byte_identical() {
     }
 }
 
-/// ModelError 快照:code 为 None 时 wire 输出 null(Option 保留,字节不变);
-/// 模型作者 header 逐字透传(非 hop-by-hop)。
+/// ModelError snapshot: when code is None the wire output is null (the Option is
+/// preserved, bytes unchanged); model-author headers pass through verbatim (not
+/// hop-by-hop).
 #[tokio::test]
 async fn test_protocol_openai_renderer_byte_identical_model_error() {
     // code: None → wire "code": null
@@ -171,7 +175,7 @@ async fn test_protocol_openai_renderer_byte_identical_model_error() {
         r#"{"error":{"code":null,"message":"input must be non-negative","param":"temperature","type":"INVALID_INPUT"}}"#
     );
 
-    // code: Some + 模型 header(retry-after/x-trace)透传
+    // code: Some + model headers (retry-after/x-trace) pass through
     let err = AppError::ModelError(Box::new(ModelErrorData {
         status_code: 503,
         error_type: "model_error".to_string(),
@@ -194,8 +198,9 @@ async fn test_protocol_openai_renderer_byte_identical_model_error() {
     );
 }
 
-/// PayloadTooLarge 快照:413 + extra{max_size, actual_size} 合入 error 对象;
-/// actual_size 缺失时 wire 输出 null(现状行为)。
+/// PayloadTooLarge snapshot: 413 + extra{max_size, actual_size} merged into the
+/// error object; when actual_size is missing the wire output is null (current
+/// behavior).
 #[tokio::test]
 async fn test_protocol_openai_renderer_byte_identical_413() {
     let err = AppError::PayloadTooLarge {
@@ -222,7 +227,8 @@ async fn test_protocol_openai_renderer_byte_identical_413() {
     );
 }
 
-/// QueueFull / RateLimitExceeded 快照:retry-after header + 字节不变。
+/// QueueFull / RateLimitExceeded snapshots: retry-after header + unchanged
+/// bytes.
 #[tokio::test]
 async fn test_protocol_openai_renderer_byte_identical_retry_after() {
     let err = AppError::QueueFull("q".to_string());
@@ -255,13 +261,15 @@ async fn test_protocol_openai_renderer_byte_identical_retry_after() {
     );
 }
 
-// ===== test_canonical_error_values_preserved(P2.0 门禁) =====
+// ===== test_canonical_error_values_preserved (gate) =====
 
-/// canonical 字段 == 现 code/status/message/type 语义(逐变体)。
+/// canonical fields == the existing code/status/message/type semantics (per
+/// variant).
 #[test]
 fn test_canonical_error_values_preserved() {
-    // 常规变体:status/type/code/message/param 与现状映射一致;headers 仅
-    // QueueFull/RateLimitExceeded 有 retry-after;from_model 仅 ModelError。
+    // Normal variants: status/type/code/message/param map consistently with the
+    // existing behavior; only QueueFull/RateLimitExceeded have a retry-after;
+    // only ModelError sets from_model.
     let c = AppError::ModelNotFound("bert".into()).into_canonical();
     assert_eq!(c.status, ErrorStatus::NOT_FOUND);
     assert_eq!(c.error_type, "not_found_error");
@@ -314,7 +322,8 @@ fn test_canonical_error_values_preserved() {
         "request body too large: 250 bytes exceeds the 100 bytes limit"
     );
 
-    // ModelError:status/type/code 来自模型数据;code 保留 Option(None → wire null)
+    // ModelError: status/type/code come from model data; code stays an Option
+    // (None → wire null)
     let c = AppError::ModelError(Box::new(ModelErrorData {
         status_code: 503,
         error_type: "model_error".into(),
@@ -348,12 +357,13 @@ fn test_canonical_error_values_preserved() {
     assert_eq!(c.param.as_deref(), Some("temperature"));
 }
 
-// ===== test_protocol_openai_renderer_log_levels_c7(P2.0 门禁) =====
+// ===== test_protocol_openai_renderer_log_levels_c7 (gate) =====
 
 use lite_server_testkit::test_tracing::event_counts;
 
-/// C7:4xx(含 429)log at info;5xx log at error;model error log at info。
-/// 与 error.rs 既有 LevelCounter 测试断言一致(渲染路径迁移后行为不变)。
+/// 4xx (including 429) log at info; 5xx log at error; model errors log at
+/// info. Matches the existing LevelCounter assertions in error.rs (behavior
+/// unchanged after the render-path migration).
 #[tokio::test]
 async fn test_protocol_openai_renderer_log_levels_c7() {
     let c = event_counts(|| {
@@ -386,7 +396,7 @@ async fn test_protocol_openai_renderer_log_levels_c7() {
     assert_eq!(c.error, 1, "5xx must still log at error");
     assert_eq!(c.info, 0);
 
-    // model error:非服务器故障,log at info
+    // model error: not a server fault, log at info
     let c = event_counts(|| {
         let _ = render(
             AppError::ModelError(Box::new(ModelErrorData {
@@ -405,9 +415,10 @@ async fn test_protocol_openai_renderer_log_levels_c7() {
     assert_eq!(c.info, 1);
 }
 
-// ===== KServe renderer + 分派矩阵 =====
+// ===== KServe renderer + dispatch matrix =====
 
-/// Kserve 扁平错误体:`{"error": "<message>"}`;extra 丢弃;状态码语义不变。
+/// Kserve flat error body: `{"error": "<message>"}`; extra is dropped; status
+/// code semantics stay the same.
 #[tokio::test]
 async fn test_kserve_renderer_flat() {
     // generic
@@ -419,7 +430,7 @@ async fn test_kserve_renderer_flat() {
         r#"{"error":"model not found"}"#
     );
 
-    // model error(message = 模型 detail,不 sanitize)
+    // model error (message = model detail, not sanitized)
     let err = AppError::ModelError(Box::new(ModelErrorData {
         status_code: 400,
         error_type: "INVALID_INPUT".into(),
@@ -435,7 +446,7 @@ async fn test_kserve_renderer_flat() {
         r#"{"error":"input must be non-negative"}"#
     );
 
-    // 413:extra 丢弃,message 取 canonical.message
+    // 413: extra is dropped, message comes from canonical.message
     let err = AppError::PayloadTooLarge {
         max_size: 1048576,
         actual_size: Some(2097152),
@@ -454,8 +465,9 @@ async fn render_kserve_flat(err: AppError) -> (StatusCode, Vec<u8>) {
     (status, body)
 }
 
-/// 同一 CanonicalError 按 ApiProtocol 分派:Legacy→OpenAI 形状、Kserve→扁平;
-/// 状态码跨协议一致;错误码语义(canonical.code)不变。
+/// The same CanonicalError dispatches by ApiProtocol: Legacy → OpenAI shape,
+/// Kserve → flat; status codes are consistent across protocols; error-code
+/// semantics (canonical.code) are unchanged.
 #[tokio::test]
 async fn test_render_dispatch_matrix() {
     let makers: Vec<fn() -> AppError> = vec![
@@ -483,7 +495,7 @@ async fn test_render_dispatch_matrix() {
         let (legacy_status, _, legacy_body) = render_canonical(make(), ApiProtocol::Legacy).await;
         let (kserve_status, _, kserve_body) = render_canonical(make(), ApiProtocol::Kserve).await;
         assert_eq!(kserve_status, legacy_status, "状态码跨协议一致");
-        // Legacy 形状:error 对象;Kserve 形状:error 字符串
+        // Legacy shape: error is an object; Kserve shape: error is a string
         let legacy: serde_json::Value = serde_json::from_slice(&legacy_body).unwrap();
         let kserve: serde_json::Value = serde_json::from_slice(&kserve_body).unwrap();
         assert!(legacy["error"].is_object(), "Legacy 形状 = error 对象");
@@ -491,16 +503,17 @@ async fn test_render_dispatch_matrix() {
     }
 }
 
-// ===== ProtocolError 边界 =====
+// ===== ProtocolError boundary =====
 
-/// `From<AppError>` 默认 Legacy(既有调用点零改动)。
+/// `From<AppError>` defaults to Legacy (existing call sites need no change).
 #[test]
 fn test_protocol_error_from_apperror_defaults_legacy() {
     let pe: ProtocolError = AppError::ModelNotFound("x".into()).into();
     assert_eq!(pe.protocol, ApiProtocol::Legacy);
 }
 
-/// ProtocolError::into_response 走 render 管线,与 AppError shim 逐字节一致。
+/// ProtocolError::into_response goes through the render pipeline and is
+/// byte-for-byte identical to the AppError shim.
 #[tokio::test]
 async fn test_protocol_error_matches_apperror_shim() {
     let shim_body = axum::body::to_bytes(
@@ -520,8 +533,9 @@ async fn test_protocol_error_matches_apperror_shim() {
     assert_eq!(shim_body, pe_body);
 }
 
-/// CanonicalError 快照中 status/error_type/code/message 是 wire 输出的唯一来源
-/// (protocol/ 之外零 wire JSON 拼装的静态锚点:assert 既有 shim 与 render 一致)。
+/// In the CanonicalError snapshot, status/error_type/code/message are the sole
+/// source of the wire output (a static anchor proving no wire JSON is assembled
+/// outside protocol/: assert the existing shim and render agree).
 #[test]
 fn test_canonical_error_fields_are_stable() {
     let c = AppError::InvalidRequestBody("bad".into()).into_canonical();
@@ -536,11 +550,12 @@ fn test_canonical_error_fields_are_stable() {
     assert!(c.log_detail.contains("invalid request body"));
 }
 
-// ===== P2.1 检测(detect) =====
+// ===== Detection (detect) =====
 
 #[test]
 fn test_t1_prefilter_ihcl_header() {
-    // header 存在(含 "0")→ Kserve;缺失 → None(C9:header 是强信号)
+    // Header present (including "0") → Kserve; absent → None (the header is a
+    // strong signal)
     use axum::http::HeaderMap;
     let mut h = HeaderMap::new();
     h.insert("inference-header-content-length", "546".parse().unwrap());
@@ -564,7 +579,8 @@ fn test_t1_prefilter_ihcl_header() {
 
 #[test]
 fn test_t1_prefilter_other_paths() {
-    // 无 IHCL header 的其他路径 → None(信封主判在 T2)
+    // Other paths without an IHCL header → None (envelope detection is the
+    // second stage)
     assert_eq!(
         detect::t1_prefilter("/health", &axum::http::HeaderMap::new()),
         None
@@ -573,11 +589,12 @@ fn test_t1_prefilter_other_paths() {
 
 #[test]
 fn test_t2_envelope_double_condition() {
-    // 命中:完整信封
+    // Match: complete envelope
     let body = br#"{"id":"r1","inputs":[{"name":"a","shape":[2],"datatype":"FP32","data":[1,2]}]}"#;
     assert!(detect::t2_kserve_envelope(body));
 
-    // 不命中:缺 inputs / 空 inputs / 缺 name/shape/datatype / 非对象 input / 非 JSON
+    // No match: missing inputs / empty inputs / missing name/shape/datatype /
+    // non-object input / non-JSON
     assert!(!detect::t2_kserve_envelope(br#"{"id":"r1"}"#));
     assert!(!detect::t2_kserve_envelope(br#"{"id":"r1","inputs":[]}"#));
     assert!(!detect::t2_kserve_envelope(
@@ -596,22 +613,23 @@ fn test_t2_envelope_double_condition() {
 #[test]
 fn test_detect_resolve_precedence() {
     use axum::http::HeaderMap;
-    // T1 有 → T1(强信号,不等 T2;Triton 二进制/Raw 路径零 T2 成本)
+    // Strong signal present → take it (don't wait for envelope detection; the
+    // Triton binary/Raw paths pay no envelope cost)
     let envelope = br#"{"inputs":[{"name":"a","shape":[2],"datatype":"FP32","data":[1,2]}]}"#;
     assert_eq!(detect::resolve(None, envelope), ApiProtocol::Kserve);
-    // T1 无 + 信封 → Kserve
+    // No strong signal + envelope → Kserve
     let mut h = HeaderMap::new();
     h.insert("inference-header-content-length", "10".parse().unwrap());
     assert_eq!(
         detect::resolve(Some(ApiProtocol::Kserve), b"not-envelope"),
         ApiProtocol::Kserve
     );
-    // 否则 Legacy
+    // Otherwise Legacy
     assert_eq!(detect::resolve(None, br#"{"x":1}"#), ApiProtocol::Legacy);
     assert_eq!(detect::resolve(None, b"not-json"), ApiProtocol::Legacy);
 }
 
-// ===== P2.2 路由 seam(codec registry 挂载) =====
+// ===== Route seam (codec registry mounting) =====
 
 /// Stub handler table: every key the registry's codecs declare resolves to a
 /// trivial `ok` handler (state type `()`), so mount behavior is testable
@@ -647,8 +665,8 @@ async fn probe(app: &axum::Router, method: &str, uri: &str) -> StatusCode {
         .status()
 }
 
-/// mount 挂载 codec 声明的全部数据面路由(路径模板 `{param}` 转 axum
-/// `:param`),未声明路径仍 404。
+/// Mount serves every data-plane route a codec declares (path templates
+/// `{param}` become axum `:param`); undeclared paths still 404.
 #[tokio::test]
 async fn test_protocol_mount_serves_codec_routes() {
     let registry = super::codec_registry();
@@ -676,7 +694,7 @@ async fn test_protocol_mount_serves_codec_routes() {
         StatusCode::OK
     );
     assert_eq!(probe(&app, "GET", "/v1/models/m").await, StatusCode::OK);
-    // 方法不匹配 → 405(路径已注册);未声明路径 → 404。
+    // Method mismatch → 405 (the path is registered); undeclared path → 404.
     assert_eq!(
         probe(&app, "GET", "/v2/models/m/infer").await,
         StatusCode::METHOD_NOT_ALLOWED
@@ -684,8 +702,8 @@ async fn test_protocol_mount_serves_codec_routes() {
     assert_eq!(probe(&app, "GET", "/nope").await, StatusCode::NOT_FOUND);
 }
 
-/// fail-closed:codec 声明的 handler key 不在表中 → 启动错误(panic),
-/// 绝不静默 404。
+/// Fail-closed: a handler key declared by a codec but missing from the table is
+/// a startup error (panic), never a silent 404.
 #[test]
 #[should_panic(expected = "no such key")]
 fn test_protocol_mount_missing_handler_key_fails_closed() {
@@ -698,7 +716,8 @@ fn test_protocol_mount_missing_handler_key_fails_closed() {
     let _ = super::mount(axum::Router::new(), &registry, &table);
 }
 
-/// 特性门关闭的条目(Some→None)不挂载:路径 404,其余路由不受影响。
+/// Entries gated off (Some → None) are not mounted: the path 404s while the
+/// other routes are unaffected.
 #[tokio::test]
 async fn test_protocol_mount_feature_gated_entry_stays_unmounted() {
     let registry = super::codec_registry();
@@ -717,7 +736,8 @@ async fn test_protocol_mount_feature_gated_entry_stays_unmounted() {
     );
 }
 
-/// 路径模板校验:axum 风格的 `:` 参数是 IR 泄漏,fail-closed。
+/// Path-template validation: an axum-style `:` parameter is IR leakage and
+/// fails closed.
 #[test]
 #[should_panic(expected = "not axum")]
 fn test_protocol_mount_rejects_axum_style_template() {

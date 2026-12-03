@@ -88,9 +88,10 @@ pub(super) struct Affinity {
 /// on its `RequestMeta`. Returns `None` when no item carries a sequence_id —
 /// non-affinity dispatch, which the picker then routes exactly as before.
 ///
-/// B3 内容亲和：无 `sequence_id` 的项回落 `x-lite-affinity-key`——作为纯
-/// rendezvous 哈希 key（无注册表跟踪，preferred=None，无状态确定性路由）；
-/// 两类 key 同时存在时 `sequence_id` 优先（它是 affinity_key 的特例）。
+/// Content affinity: items without a `sequence_id` fall back to
+/// `x-lite-affinity-key` as a pure rendezvous hash key (no registry tracking,
+/// preferred=None, stateless deterministic routing). When both keys are
+/// present, `sequence_id` wins (it is a special case of affinity_key).
 pub(super) fn batch_affinity(
     batch: &[QueueItem],
     reg: &SequenceRegistry,
@@ -102,7 +103,7 @@ pub(super) fn batch_affinity(
     let mut disagree = false;
     for item in batch {
         let meta = item.meta.as_ref();
-        // P8-1 审计 B1：空串零值归一化为未携带（见 sequence::normalize_sequence_id）。
+        // Normalize the proto3 zero value to absent (see sequence::normalize_sequence_id).
         let seq =
             crate::sequence::normalize_sequence_id(meta.and_then(|m| m.sequence_id.as_deref()));
         let key = seq.or_else(|| {
@@ -114,7 +115,8 @@ pub(super) fn batch_affinity(
         if first_seq.is_none() {
             first_seq = Some(key.to_string());
         }
-        // 注册表粘性只跟 sequence_id（affinity_key 本身已是确定性哈希路由）。
+        // Registry stickiness tracks only sequence_id (affinity_key is already
+        // deterministic hash routing).
         if let Some(seq) = seq {
             if let Some(w) = reg.lookup(seq, model, version) {
                 match agreed {

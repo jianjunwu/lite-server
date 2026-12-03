@@ -14,9 +14,9 @@ use std::sync::Arc;
 // ===== Health =====
 
 /// Liveness: the process is up — deliberately checks nothing else (no
-/// models/ZMQ/DB) so a model failure never cascades into a pod restart. C3
-/// (P4-2): once draining, returns 503 so a liveness-based LB stops sending
-/// traffic during the drain window (the process is still alive, just retiring).
+/// models/ZMQ/DB) so a model failure never cascades into a pod restart. Once
+/// draining, it returns 503 so a liveness-based LB stops sending traffic
+/// during the drain window (the process is still alive, just retiring).
 pub async fn livez_handler(State(state): State<Arc<AppState>>) -> Response {
     if state.draining.load(std::sync::atomic::Ordering::Relaxed) {
         return (
@@ -29,8 +29,9 @@ pub async fn livez_handler(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// Readiness: 200 while at least one version can serve (Ready or Impaired);
-/// 503 otherwise. A single failed model never takes readiness down. C3 (P4-2):
-/// also 503 once draining — readiness is the primary LB摘流 signal.
+/// 503 otherwise. A single failed model never takes readiness down. It also
+/// returns 503 once draining — readiness is the primary signal the LB uses to
+/// stop routing to this instance.
 pub async fn readyz_handler(State(state): State<Arc<AppState>>) -> Response {
     if state.draining.load(std::sync::atomic::Ordering::Relaxed) {
         return (
@@ -74,7 +75,7 @@ pub async fn startupz_handler(State(state): State<Arc<AppState>>) -> Response {
 /// loaded_at. `status` mirrors the readyz predicate.
 pub async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let summary = state.admin().health_summary();
-    // §4.5: per-version entries grouped under their model, carrying the
+    // Per-version entries grouped under their model, carrying the
     // active_version pointer; the use case owns the grouping.
     let models: Vec<Value> = summary
         .models
@@ -89,7 +90,7 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
                         "status": v.status,
                         "workers": v.workers,
                         "loaded_at": v.loaded_at,
-                        // P-WARM / KServe ModelStatus: failure reason when status == failed.
+                        // KServe ModelStatus: failure reason when status == failed.
                         "last_failure": v.last_failure,
                     })
                 })
@@ -143,7 +144,7 @@ pub async fn metrics_handler() -> impl IntoResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct TimelineQuery {
-    /// M3: server-side downsampling — keep every Nth point (anchored at the
+    /// Server-side downsampling — keep every Nth point (anchored at the
     /// latest). Absent/1 = full resolution.
     step: Option<usize>,
 }
@@ -158,7 +159,7 @@ fn parse_step(query: &TimelineQuery) -> Result<usize, AppError> {
     }
 }
 
-/// M3: retention-window headers — X-Timeline-Coverage (max_points x
+/// Retention-window headers — X-Timeline-Coverage (max_points x
 /// interval, seconds) lets clients clamp selectable time ranges honestly;
 /// X-Timeline-Interval is the point spacing needed to pick a step.
 fn timeline_headers() -> [(HeaderName, String); 2] {
@@ -206,7 +207,7 @@ async fn timeline_json(model_name: &str, version: &str, step: usize) -> impl Int
     )
 }
 
-/// Bare timeline = the active version (§4.4; the old default was the literal
+/// Bare timeline = the active version (the old default was the literal
 /// string "1" regardless of what is actually active).
 pub async fn timeline_model_handler(
     State(state): State<Arc<AppState>>,
@@ -222,7 +223,7 @@ pub async fn timeline_model_handler(
     Ok(timeline_json(&model_name, &version, step).await)
 }
 
-/// Versioned timeline = the explicit version (§4.4).
+/// Versioned timeline = the explicit version.
 pub async fn timeline_model_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     Query(query): Query<TimelineQuery>,
@@ -243,7 +244,7 @@ pub async fn alerts_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
     Json(json!({ "alerts": alerts }))
 }
 
-// ===== Accelerator (M4) =====
+// ===== Accelerator =====
 
 /// Latest worker-reported accelerator reading per (device, accel). Read-only
 /// and model-agnostic (device-scoped data carries no model label); empty

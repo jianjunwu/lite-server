@@ -6,8 +6,9 @@ use std::fs;
 
 #[test]
 fn telemetry_protocol_http_fails_validation_when_enabled() {
-    // B6：protocol=http 本期未实现（docs 已标 reserved）——enabled 时启动
-    // fail-fast，而非 warn 后 telemetry 整体静默关闭。
+    // protocol=http is not implemented yet (docs mark it reserved) — when
+    // enabled, fail fast at startup instead of warning and silently disabling
+    // telemetry.
     let mut cfg = Config::default();
     cfg.telemetry.enabled = true;
     cfg.telemetry.protocol = TelemetryProtocol::Http;
@@ -18,7 +19,7 @@ fn telemetry_protocol_http_fails_validation_when_enabled() {
         err.to_string().contains("telemetry.protocol"),
         "报错须点名字段: {err}"
     );
-    // grpc（默认）与 enabled=false 不受影响。
+    // grpc (the default) and enabled=false are unaffected.
     cfg.telemetry.protocol = TelemetryProtocol::Grpc;
     assert!(cfg.validate().is_ok());
     cfg.telemetry.protocol = TelemetryProtocol::Http;
@@ -36,8 +37,8 @@ fn warmup_policy_default_is_disabled() {
 
 #[test]
 fn warmup_samples_parse_with_iteration_defaults() {
-    // 新 schema（M7）：samples 列表覆盖多输入形状/batch（Triton ModelWarmup
-    // 范式）；iterations 缺省 1。
+    // New schema: the samples list covers multiple input shapes/batches
+    // (the Triton ModelWarmup pattern); iterations defaults to 1.
     let p: WarmupPolicy = serde_yaml::from_str(
             "enabled: true\nsamples:\n  - input_ref: warmup/batch1.json\n  - input_ref: warmup/batch8.json\n    iterations: 4\ntimeout_secs: 10.0\n",
         )
@@ -52,7 +53,7 @@ fn warmup_samples_parse_with_iteration_defaults() {
 
 #[test]
 fn warmup_scope_defaults_to_worker() {
-    // G1 (Q1 ruling): every worker process has its own engine state (CUDA
+    // Every worker process has its own engine state (CUDA
     // graphs / allocator pools), so the default must warm ALL workers —
     // `worker` scope, not the legacy version-wide single pass.
     let p: WarmupPolicy =
@@ -80,8 +81,8 @@ fn warmup_scope_invalid_value_rejected() {
 
 #[test]
 fn warmup_respawn_flag_defaults_to_true() {
-    // G2: a respawned replacement worker is a cold process, so re-warming
-    // after respawn defaults on (Q2 ruling 2026-08-18); `respawn: false`
+    // A respawned replacement worker is a cold process, so re-warming
+    // after respawn defaults on; `respawn: false`
     // opts out.
     let p: WarmupPolicy =
         serde_yaml::from_str("enabled: true\nsamples:\n  - input_ref: warmup/input.json\n")
@@ -97,7 +98,7 @@ fn warmup_respawn_flag_defaults_to_true() {
 
 #[test]
 fn warmup_batch4_knobs_parse_with_defaults() {
-    // G4/G5/G7: total budget / concurrency / retries are all additive —
+    // Total budget / concurrency / retries are all additive —
     // defaults preserve the pre-knob behavior (no total budget, serial,
     // fail-fast).
     let p: WarmupPolicy =
@@ -214,8 +215,9 @@ fn warmup_sample_route_and_header_validation() {
 
 #[test]
 fn warmup_legacy_fields_fail_fast_with_migration_pointer() {
-    // M7：旧 dummy_input_ref/iterations 形态 → fail-fast 点名迁移（D30 硬
-    // 切换；静默 no-op 会悄悄放回首请求尖峰——比报错更糟）。
+    // Legacy dummy_input_ref/iterations shapes fail fast and point at the
+    // migration (hard cutover; a silent no-op would quietly restore the
+    // first-request spike — worse than an error).
     for yaml in [
         "enabled: true\niterations: 2\ndummy_input_ref: warmup/input.json\n",
         "enabled: true\ndummy_input_ref: warmup/input.json\n",
@@ -238,15 +240,16 @@ fn warmup_enabled_requires_nonempty_samples_with_input_ref() {
     let p: WarmupPolicy =
         serde_yaml::from_str("enabled: true\nsamples:\n  - input_ref: \"\"\n").unwrap();
     assert!(p.validate().is_err(), "empty input_ref → fail-fast");
-    // 显式 enabled:false + 空 samples 合法（预热关闭的显式表达）。
+    // Explicit enabled:false plus empty samples is valid (an explicit warmup-off).
     let p: WarmupPolicy = serde_yaml::from_str("enabled: false\n").unwrap();
     assert!(p.validate().is_ok());
 }
 
 #[test]
 fn warmup_legacy_config_file_fails_load() {
-    // 端到端：含旧字段的 config.yaml 经 load_model_config 直接报错（reconcile
-    // /ensemble 的吞错点已改为可见错误，不会再静默 default）。
+    // End to end: a config.yaml with legacy fields fails directly in
+    // load_model_config (the reconcile/ensemble swallow points now surface
+    // visible errors instead of silently defaulting).
     let tmp = std::env::temp_dir().join(format!("liteserver-warmup-m7-{}", std::process::id()));
     fs::create_dir_all(&tmp).unwrap();
     let path = tmp.join("config.yaml");
@@ -312,7 +315,7 @@ fn test_config_defaults() {
     assert!(cfg.features.streaming);
     assert!(cfg.features.websocket_streaming);
     assert!(cfg.features.streaming_metrics);
-    // P5-2 (蓝图 §4.4, D16): x-lite-version pin 默认关闭（breaking）。
+    // x-lite-version pinning is off by default (breaking).
     assert!(!cfg.features.canary_override);
     assert_eq!(cfg.orchestration.control_mode, "explicit");
     assert_eq!(cfg.orchestration.poll_interval, 30);
@@ -322,12 +325,12 @@ fn test_config_defaults() {
 fn test_canary_override_deserializes_from_yaml() {
     let cfg: Config = serde_yaml::from_str("features:\n  canary_override: true\n").unwrap();
     assert!(cfg.features.canary_override);
-    // Unset → default false (breaking 默认关).
+    // Unset → default false (the breaking default is off).
     let cfg: Config = serde_yaml::from_str("features:\n  streaming: true\n").unwrap();
     assert!(!cfg.features.canary_override);
 }
 
-/// Round2 B5: alert thresholds are configurable; defaults preserve the
+/// Alert thresholds are configurable; defaults preserve the
 /// legacy hardcoded AlertThresholds (100/500/500/2000) so existing
 /// deployments see zero behavior change.
 #[test]
@@ -339,7 +342,7 @@ fn alerts_config_defaults_match_legacy_hardcoded() {
     assert_eq!(cfg.alerts.p99_ms_critical, 2000.0);
 }
 
-/// F-19: `max_request_body_bytes: 0` rejects EVERY request body (HTTP 413
+/// `max_request_body_bytes: 0` rejects EVERY request body (HTTP 413
 /// on anything non-empty, gRPC decode-fails every message) — almost
 /// certainly an operator typo. Fail fast at validation with guidance
 /// instead of serving a server that refuses all inference traffic.
@@ -366,7 +369,7 @@ fn alerts_config_parses_partial_yaml() {
     assert_eq!(cfg.alerts.queue_depth_warning, 100);
 }
 
-/// Round2 B6: timeline/p99 window knobs live in the metrics section;
+/// Timeline/p99 window knobs live in the metrics section;
 /// defaults preserve the legacy constants (30 points × 10 s, 1000-sample
 /// p99 window, no age bound).
 #[test]
@@ -560,7 +563,7 @@ fn should_parse_custom_metric_namespace() {
     assert!(cfg.metrics.enabled, "enabled keeps its default when unset");
 }
 
-/// Pre-deployment validation gaps (audit 2026-08-20): `config-check` and
+/// Pre-deployment validation gaps: `config-check` and
 /// `validate_server_config` run only `Config::validate`, so fields
 /// checked ONLY at serve time pass the gate and fail at boot instead:
 /// - metrics.metric_namespace ("9bad" fails register_gie_metrics at boot)
@@ -612,7 +615,6 @@ fn should_reject_serve_time_only_invalid_configs_at_validate() {
     );
 }
 
-/// Audit (2026-08-22, resource-leak/observability sweep):
 /// `shutdown_stream_grace_ms` >= `graceful_timeout` silently breaks the
 /// shutdown negotiated-close contract (server/mod.rs
 /// close_streams_for_shutdown): `fire_after = window − grace − margin`
@@ -620,7 +622,7 @@ fn should_reject_serve_time_only_invalid_configs_at_validate() {
 /// starts; and when the HTTP/gRPC drain join completes the closer is
 /// aborted before `fail_all_streams` runs — in-flight streams get no
 /// terminal error frame and the evicted/closed metrics never record.
-/// The combination must fail config-check (A6 precedent: serve-time-only
+/// The combination must fail config-check (serve-time-only
 /// invariants belong in the pre-deployment gate).
 #[test]
 fn should_reject_shutdown_stream_grace_exceeding_graceful_window() {
@@ -646,7 +648,7 @@ fn should_reject_shutdown_stream_grace_exceeding_graceful_window() {
 
 #[test]
 fn test_grpc_http2_config_defaults_off() {
-    // P1-2: everything off by default — no keepalive, tonic-default window/frame.
+    // Everything off by default — no keepalive, tonic-default window/frame.
     let cfg = Config::default();
     assert_eq!(cfg.grpc.http2_keepalive_interval_secs, None);
     assert_eq!(cfg.grpc.http2_keepalive_timeout_secs, None);
@@ -656,7 +658,7 @@ fn test_grpc_http2_config_defaults_off() {
 
 #[test]
 fn test_grpc_admin_bind_parse_and_default() {
-    // P7-2: admin_bind is unset by default (single server, all 3 services).
+    // admin_bind is unset by default (single server, all 3 services).
     assert!(Config::default().grpc.admin_bind.is_none());
     let yaml = "grpc:\n  admin_bind: unix:/var/run/lite-server-admin.sock\n";
     let cfg: Config = serde_yaml::from_str(yaml).unwrap();
@@ -671,7 +673,7 @@ fn test_grpc_admin_bind_parse_and_default() {
 
 #[test]
 fn test_grpc_response_compression_config() {
-    // P1-3: off by default; opt-in via grpc.response_compression.
+    // Off by default; opt-in via grpc.response_compression.
     assert!(!Config::default().grpc.response_compression);
     let yaml = "grpc:\n  response_compression: true\n";
     let cfg: Config = serde_yaml::from_str(yaml).unwrap();
@@ -680,7 +682,7 @@ fn test_grpc_response_compression_config() {
 
 #[test]
 fn test_server_compression_config() {
-    // P1-4: off by default; opt-in via server.compression.
+    // Off by default; opt-in via server.compression.
     assert!(!Config::default().server.compression);
     let yaml = "server:\n  compression: true\n";
     let cfg: Config = serde_yaml::from_str(yaml).unwrap();
@@ -696,7 +698,7 @@ fn test_request_decompression_config() {
     assert!(cfg.server.request_decompression);
 }
 
-// ===== P-XFF: trusted_proxies =====
+// ===== trusted_proxies =====
 
 #[test]
 fn trusted_origins_defaults_empty_and_parses_from_yaml() {
@@ -997,7 +999,7 @@ fn test_model_defaults_yaml_roundtrip() {
     assert_eq!(parsed.model_defaults.request_timeout, Some(120.0));
 }
 
-// --- ServerTunables (tunables: section, H1-H7) ---
+// --- ServerTunables (tunables: section) ---
 
 #[test]
 fn test_server_tunables_defaults_match_former_hardcoded_values() {

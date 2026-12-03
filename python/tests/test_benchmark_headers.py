@@ -67,7 +67,7 @@ class TestCliFailFast:
 
 
 class TestParseHeaderArgsControlChars:
-    """Audit findings: control characters must be rejected at parse time.
+    """control characters must be rejected at parse time.
 
     The CLI promises fail-fast (exit 2) for bad --header values, but today
     only the *name* is checked for whitespace.  A value containing CR/LF

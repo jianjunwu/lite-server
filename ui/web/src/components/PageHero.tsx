@@ -25,7 +25,7 @@ interface PageHeroProps {
 /**
  * Hero layer of a page: one live statement, generous whitespace.
  * The statement is generated from real-time data — quiet good news when
- * all is well, colored when something needs attention (plan §3).
+ * all is well, colored when something needs attention.
  */
 export function PageHero({ eyebrow, statement, tone = 'ink', subline, extra, live, liveState = 'live' }: PageHeroProps) {
   const { t } = useTranslation();

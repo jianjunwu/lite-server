@@ -1,4 +1,4 @@
-# Advanced routing (P8-1 / P9-1): sequence_id sticky routing across 3
+# Advanced routing: sequence_id sticky routing across 3
 # workers, and DecoupledInfer 1:N push streaming over gRPC.
 server:
   http_port: 8000

@@ -1,7 +1,7 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! Defect pin (2026-10-16 bug hunt): the readiness surfaces and the
+//! Defect pin: the readiness surfaces and the
 //! request-path gate must never disagree about whether a version serves.
 //!
 //! The original defect: `reconcile_version_status` (`src/worker/health.rs`)
@@ -17,7 +17,7 @@
 //! request re-warms the slot lazily" — could not run either, because no request
 //! could get past the gate to re-warm.
 //!
-//! The agreed resolution (user decision) was to SPLIT the state rather than
+//! The agreed resolution was to SPLIT the state rather than
 //! widen the gate:
 //!   - `Impaired` (new) = some workers ejected, the rest still serving. What a
 //!     partially-impaired version now becomes. Request gates accept it.

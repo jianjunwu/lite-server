@@ -1,7 +1,8 @@
-"""Triton Binary Tensor Data Extension worker 侧切分测试(阶段 1,批次 1)。
+"""Triton Binary Tensor Data Extension worker-side split tests.
 
-覆盖 D4 规则:inference-header-content-length > 0 → ctx.request = JSON 头 dict、
-ctx.binary_data = {name: memoryview};header=0/垃圾值 → 既有分流;batch 路径不解析。
+Covers the rules: inference-header-content-length > 0 -> ctx.request = JSON
+head dict, ctx.binary_data = {name: memoryview}; header=0/garbage -> existing
+split; batch paths are not parsed.
 """
 
 import json
@@ -23,7 +24,8 @@ class _EchoAPI(LitAPI):
         pass
 
     def predict(self, x):
-        # 固定可序列化输出:本文件断言的是 ctx.request/binary_data,不是回显
+        # fixed serializable output: these tests assert ctx.request/binary_data,
+        # not echo
         return {"echo": "ok"}
 
 
@@ -42,7 +44,7 @@ def _make_meta(headers=None, **overrides):
 
 
 class _Capture(Callback):
-    """在 before_decode_request 捕获 ctx(request/binary_data 已就位)。"""
+    """Capture ctx in before_decode_request (request/binary_data are already set)."""
 
     def __init__(self):
         self.ctx = None
@@ -57,14 +59,14 @@ def _triton_body(head, tail):
 
 
 # ============================================================================
-# run_single 切分
+# run_single splitting
 # ============================================================================
 
 
 class TestRunSingleTritonBinary:
     @pytest.mark.asyncio
     async def test_run_single_triton_binary(self):
-        """header > 0 → ctx.request = JSON 头 dict;binary_data = {name: 视图}。"""
+        """header > 0 -> ctx.request = JSON head dict; binary_data = {name: view}."""
         head = {
             "id": "req-1",
             "inputs": [
@@ -91,7 +93,8 @@ class TestRunSingleTritonBinary:
 
     @pytest.mark.asyncio
     async def test_run_single_triton_binary_mixed_inputs(self):
-        """部分 input 走 JSON data、部分二进制 → Σ 只加二进制者。"""
+        """Some inputs use JSON data and some are binary -> Σ only adds the
+        binary ones."""
         head = {
             "inputs": [
                 {"name": "json_in", "shape": [2], "datatype": "INT32", "data": [1, 2]},
@@ -112,7 +115,7 @@ class TestRunSingleTritonBinary:
 
     @pytest.mark.asyncio
     async def test_split_binary_inputs_size_mismatch(self):
-        """Σ 不匹配 → HTTPException 400(on_error 路径)。"""
+        """Σ mismatch -> HTTPException 400 (on_error path)."""
         head = {"inputs": [
             {"name": "a", "parameters": {"binary_data_size": 8}},
         ]}
@@ -122,7 +125,7 @@ class TestRunSingleTritonBinary:
 
     @pytest.mark.asyncio
     async def test_split_binary_inputs_duplicate_name(self):
-        """重名 → HTTPException 400(与 Rust 侧双保险)。"""
+        """Duplicate names -> HTTPException 400 (double-checked on the Rust side)."""
         head = {"inputs": [
             {"name": "a", "parameters": {"binary_data_size": 2}},
             {"name": "a", "parameters": {"binary_data_size": 2}},
@@ -133,14 +136,15 @@ class TestRunSingleTritonBinary:
 
 
 # ============================================================================
-# header=0 / 垃圾值 / 无 header 的既有分流
+# existing split for header=0 / garbage value / no header
 # ============================================================================
 
 
 class TestDispatchFallbacks:
     @pytest.mark.asyncio
     async def test_triton_binary_zero_header_raw_passthrough(self):
-        """header=0 → 落回既有 raw 路径,ctx.request = 原始 bytes,不误 400(C3)。"""
+        """header=0 -> falls back to the existing raw path, ctx.request =
+        original bytes, no spurious 400."""
         cap = _Capture()
         pipe = Pipeline.build(_EchoAPI(), [cap])
         meta = _make_meta(headers={
@@ -153,7 +157,7 @@ class TestDispatchFallbacks:
 
     @pytest.mark.asyncio
     async def test_triton_binary_garbage_header_value(self):
-        """header 非数字 → 降级既有 json 分流,不 500(C3)。"""
+        """non-numeric header -> falls back to the existing json split, no 500."""
         cap = _Capture()
         pipe = Pipeline.build(_EchoAPI(), [cap])
         meta = _make_meta(headers={
@@ -166,7 +170,7 @@ class TestDispatchFallbacks:
 
     @pytest.mark.asyncio
     async def test_no_header_keeps_existing_paths(self):
-        """无 header → json/bytes 既有行为回归。"""
+        """no header -> existing json/bytes behavior is unchanged."""
         cap = _Capture()
         pipe = Pipeline.build(_EchoAPI(), [cap])
         await pipe.run_single(b'{"x": 1}', _make_meta())  # json
@@ -181,7 +185,7 @@ class TestDispatchFallbacks:
 
     @pytest.mark.asyncio
     async def test_binary_data_defaults_none(self):
-        """纯 JSON 请求 → binary_data 保持 None(默认值)。"""
+        """pure JSON request -> binary_data stays None (the default)."""
         cap = _Capture()
         pipe = Pipeline.build(_EchoAPI(), [cap])
         await pipe.run_single(b'{"x": 1}', _make_meta())
@@ -189,19 +193,20 @@ class TestDispatchFallbacks:
 
 
 # ============================================================================
-# batch 路径不支持(C8)
+# batch paths unsupported
 # ============================================================================
 
 
 class TestBatchUnsupported:
     @pytest.mark.asyncio
     async def test_triton_binary_batch_unsupported(self):
-        """batch 不解析该 header:垃圾值防御降级,不 500、不切分(C8)。"""
+        """batch does not parse this header: garbage values degrade
+        defensively, no 500 and no splitting."""
         seen = {}
 
         class BatchModel(_EchoAPI):
             def decode_request(self, request, ctx):
-                # batch 路径 ctx.binary_data 恒 None,request = item.data 原样
+                # batch path ctx.binary_data is always None; request = item.data as-is
                 seen["binary_data"] = ctx.binary_data
                 return request
 

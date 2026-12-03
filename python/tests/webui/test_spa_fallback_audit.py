@@ -1,4 +1,4 @@
-"""Audit: unknown /api/* GETs must 404, not fall through to the SPA shell.
+"""Unknown /api/* GETs must 404, not fall through to the SPA shell.
 
 ``_SpaFiles.get_response`` catches every 404 and serves ``index.html`` —
 including for ``/api/...`` paths the routers don't own, so a typo'd or

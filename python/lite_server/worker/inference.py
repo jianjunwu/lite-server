@@ -126,7 +126,7 @@ def setup_logging(worker_id: int, level_str: str = "info"):
         handler.setFormatter(_LevelPrefixFormatter())
         root.addHandler(handler)
     # Ensure lite_server namespace has a path to stderr, without double-emitting
-    # via root propagation (B4).
+    # via root propagation.
     ls_logger = logging.getLogger("lite_server")
     ls_logger.setLevel(level)
     ls_logger.propagate = False
@@ -474,12 +474,13 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
             await _close_bidi_quietly(entry.on_close, entry.ctx, sid, log)
             active_streams.pop(sid, None)
         elif isinstance(entry, _DecoupledSession):
-            # P9-1: signal the decoupled sender so the model's push loop can
+            # Signal the decoupled sender so the model's push loop can
             # release resources (cooperative cancel, no StreamDone).
             entry.sender.cancel()
-            # B5(审计):shutdown 回收也须 fire on_stream_close——消息 cancel
-            # 路径对同会话类型 fire "cancel"(streaming.py),uni-stream 任务
-            # 取消也经 CancelledError handler fire。
+            # Shutdown cleanup must also fire on_stream_close — the message
+            # cancel path fires "cancel" for the same session type
+            # (streaming.py), and uni-stream task cancellation also fires it
+            # through the CancelledError handler.
             pipe = _get_pipeline(lit_api)
             if pipe is not None:
                 await pipe.run_on_stream_close(entry.ctx, "cancel")
@@ -661,7 +662,7 @@ def worker_main():
         try:
             socket.connect(args.endpoint)
             socket.setsockopt(zmq.LINGER, 0)
-            # K5 (resource-leak-plan): OS-level TCP keepalive — a dead server
+            # OS-level TCP keepalive — a dead server
             # host is reaped by the kernel even with no frames in flight.
             # No-op on ipc endpoints. Matches the server side (zmq.rs).
             socket.setsockopt(zmq.TCP_KEEPALIVE, 1)
@@ -692,7 +693,7 @@ def worker_main():
         try:
             async_socket.connect(args.endpoint)
             async_socket.setsockopt(zmq.LINGER, 0)
-            # K5: see the sync socket above.
+            # See the sync socket above.
             async_socket.setsockopt(zmq.TCP_KEEPALIVE, 1)
             async_socket.setsockopt(zmq.TCP_KEEPALIVE_IDLE, 60)
             async_socket.setsockopt(zmq.TCP_KEEPALIVE_INTVL, 10)

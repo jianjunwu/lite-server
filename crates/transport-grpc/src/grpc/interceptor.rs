@@ -1,14 +1,15 @@
-//! gRPC interceptor：pre-decode 一次填充 `RequestContext`（蓝图 §4.0.3 / D20）。
+//! gRPC interceptor: fills `RequestContext` once, pre-decode.
 //!
-//! **职责边界（评审 1.12）**：tonic `.interceptor()` 是 pre-call 语义——只做
-//! 提取+填充，无法修改响应、无法拦截 Status；回显（P2-2）/错误日志（P1-1）/
-//! 错误路径注入仍留 handler。
+//! **Responsibility boundary**: tonic `.interceptor()` has pre-call semantics —
+//! it only extracts and fills; it cannot modify responses or intercept Status,
+//! so echo / error logging / error-path injection stay in the handler.
 //!
-//! **pre/post-decode 切分（D20）**：interceptor 在 decode 前执行，只见
-//! transport metadata（HTTP/2 headers）与 peer 地址；protobuf body 里的
-//! `headers` map（REST→gRPC bridge）此时不可见，其 fallback 由 handler 在
-//! post-decode 经 `finalize_context` 一次完成（T1 extension 实例不被回写，
-//! handler 得到的是 finalize 后的副本）。
+//! **pre/post-decode split**: the interceptor runs before decode and sees only
+//! transport metadata (HTTP/2 headers) and the peer address; the protobuf
+//! body's `headers` map (REST→gRPC bridge) is not visible here. Its fallback is
+//! applied once by the handler after decode via `finalize_context` (the
+//! extension instance is not written back; the handler gets the finalized
+//! copy).
 
 use crate::access_control::{AccessControl, EndpointClass};
 use crate::callback::Protocol;
@@ -21,13 +22,15 @@ use tonic::metadata::MetadataMap;
 use tonic::{Request, Status};
 use uuid::Uuid;
 
-/// gRPC pre-decode 填充：仅从 transport metadata 提取。
-/// `request_id` / `client_ip` 为空串表示 metadata 未提供，留待
-/// `finalize_context` 应用 proto `headers` map fallback / peer 兜底 /
-/// UUID 生成——interceptor 看不到 proto body，不能提前定案。
+/// gRPC pre-decode fill: extraction from transport metadata only.
+/// An empty `request_id` / `client_ip` means the metadata did not provide it;
+/// it is left for `finalize_context` to apply the proto `headers` map fallback,
+/// the peer fallback, or UUID generation — the interceptor cannot see the proto
+/// body, so it must not decide early.
 ///
-/// client_ip 经 P-XFF fail-safe 清洗（`extract_client_ip`）：peer 锚定，
-/// 受信代理才信任 metadata XFF/X-Real-IP。重复 XFF 头按出现序合并。
+/// client_ip is sanitized by the XFF fail-safe (`extract_client_ip`): the peer
+/// anchors it, and metadata XFF/X-Real-IP is trusted only from a trusted proxy.
+/// Repeated XFF headers are merged in appearance order.
 pub(crate) fn from_grpc_metadata(
     metadata: &MetadataMap,
     _remote_addr: Option<SocketAddr>,
@@ -38,9 +41,10 @@ pub(crate) fn from_grpc_metadata(
         .and_then(|v| v.to_str().ok())
         .filter(|s| crate::validation::is_valid_request_id(s))
         .map(String::from)
-        // 留空是有意设计:proto headers 回退只在字段留空时生效
-        // (post-decode finalize 的职责);UUID 兜底由 finalize_context
-        // (inference)或 service_interceptor(Admin/health)按职责完成。
+        // Leaving it empty is deliberate: the proto headers fallback only takes
+        // effect when the field is empty (post-decode finalize's job); the UUID
+        // fallback is done by finalize_context (inference) or
+        // service_interceptor (Admin/health) according to their roles.
         .unwrap_or_default();
     let xff = metadata_xff(metadata, "x-forwarded-for");
     let x_real_ip = metadata_first(metadata, "x-real-ip");
@@ -57,9 +61,9 @@ pub(crate) fn from_grpc_metadata(
         client_ip,
         trace_cx: crate::telemetry::extract_with(|key| {
             metadata.get(key).and_then(|v| v.to_str().ok())
-        }), // P-TRACE: W3C parent
+        }), // W3C parent
         protocol: Protocol::Grpc,
-        principal: None, // P5-1: context_interceptor 随后按 TlsConnectInfo 填充
+        principal: None, // context_interceptor fills this from TlsConnectInfo afterwards
     }
 }
 
@@ -76,7 +80,7 @@ fn metadata_first(metadata: &MetadataMap, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// P7-1 production interceptor for one tonic service: fills `RequestContext`
+/// Production interceptor for one tonic service: fills `RequestContext`
 /// (pre-call, same as `context_interceptor`) AND enforces endpoint-class access
 /// control for the service's class. Mounted per-service with the matching class
 /// (LiteServer=Inference, Admin=Admin, health=Health) — the class is known at
@@ -91,9 +95,10 @@ pub fn service_interceptor(
         let remote = request.remote_addr();
         let mut cx = from_grpc_metadata(request.metadata(), remote, &trusted);
         cx.principal = tls_principal(request.extensions());
-        // D27（对账修复）:Admin/health 的 handler 无 post-decode finalize
-        // 步骤——request_id 在此兜底 UUID v4(否则审计记录恒空串)。Inference
-        // 保持留空:proto headers 回退优先级由 finalize_context 维持。
+        // Admin/health handlers have no post-decode finalize step — request_id
+        // falls back to a UUID v4 here (otherwise the audit record would always
+        // be an empty string). Inference stays empty: the proto headers fallback
+        // precedence is maintained by finalize_context.
         if cx.request_id.is_empty() && !matches!(class, EndpointClass::Inference) {
             cx.request_id = Uuid::new_v4().to_string();
         }
@@ -117,24 +122,25 @@ pub fn service_interceptor(
     }
 }
 
-/// tonic `.interceptor()` 入口（挂载矩阵 §4.0.3：LiteServer 与 health 服务
-/// 都挂）：pre-call 提取 + 填充 `RequestContext` 入 request extensions。
-/// 对 unary / server-streaming / bidi 语义透明（每次 RPC 调用前执行一次，
-/// 不触碰消息流）。P-XFF：trusted 取空（fail-safe）——生产栈用
-/// `service_interceptor` 注入真实 trusted。
+/// tonic `.interceptor()` entry point (mounted on both LiteServer and health
+/// services): pre-call extraction plus filling `RequestContext` into request
+/// extensions. Transparent to unary / server-streaming / bidi semantics (it
+/// runs once before every RPC call and never touches the message stream).
+/// XFF: trusted is empty (fail-safe) — the production stack uses
+/// `service_interceptor` to inject the real trusted set.
 pub fn context_interceptor(mut request: Request<()>) -> Result<Request<()>, Status> {
     let mut cx = from_grpc_metadata(request.metadata(), request.remote_addr(), &[]);
-    // P5-1: TLS 连接经 tonic 的 TlsConnectInfo 携带 mTLS 客户端证书 → T1
-    // principal（明文 TCP/UDS 恒为 None）。
+    // TLS connections carry the mTLS client certificate via tonic's
+    // TlsConnectInfo → principal (plain TCP/UDS is always None).
     cx.principal = tls_principal(request.extensions());
     request.extensions_mut().insert(cx);
     Ok(request)
 }
 
-/// 从 transport extensions 提取 mTLS 客户端 principal：自定义 TLS incoming
-/// （`tls::tls_incoming`）产出 `TlsStream<TcpStream>`，tonic 的 blanket
-/// `Connected` impl 据此把 `TlsConnectInfo<TcpConnectInfo>`（含 peer certs）
-/// 放进 extensions。
+/// Extract the mTLS client principal from transport extensions: the custom TLS
+/// incoming (`tls::tls_incoming`) yields `TlsStream<TcpStream>`, so tonic's
+/// blanket `Connected` impl puts `TlsConnectInfo<TcpConnectInfo>` (including
+/// peer certs) into the extensions.
 fn tls_principal(extensions: &tonic::Extensions) -> Option<String> {
     let info = extensions
         .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>(
@@ -143,13 +149,16 @@ fn tls_principal(extensions: &tonic::Extensions) -> Option<String> {
     certs.first().map(crate::tls::principal_from_cert)
 }
 
-/// post-decode finalize：proto `headers` map 的 fallback 只有 decode 后可见。
-/// - `cx` 为 None（interceptor 未运行，如直调 handler 的测试）时先按
-///   interceptor 同一规则从 metadata 合成；
-/// - request_id：metadata 已定案则保留，否则 proto headers 有效值，再否则
-///   UUID v4；
-/// - client_ip：metadata 已定案则保留，否则 proto headers 经 P-XFF 清洗
-///   （`extract_client_ip`），再否则 transport peer 地址，最后空串。
+/// post-decode finalize: the proto `headers` map fallback is visible only after
+/// decode.
+/// - When `cx` is None (the interceptor did not run, e.g. a test calling the
+///   handler directly), synthesize it from metadata using the same rules as the
+///   interceptor;
+/// - request_id: keep it if already decided from metadata; otherwise use a
+///   valid proto headers value; otherwise a UUID v4;
+/// - client_ip: keep it if already decided from metadata; otherwise apply the
+///   XFF fail-safe to proto headers (`extract_client_ip`); otherwise the
+///   transport peer address; finally the empty string.
 pub(crate) fn finalize_context(
     cx: Option<RequestContext>,
     metadata: &MetadataMap,
@@ -202,7 +211,7 @@ mod tests {
         Some(format!("{ip}:5000").parse().unwrap())
     }
 
-    // ===== interceptor：一次填充入 extensions =====
+    // ===== interceptor: fill extensions once =====
 
     #[test]
     fn interceptor_fills_request_context_extensions() {
@@ -230,8 +239,8 @@ mod tests {
 
     #[test]
     fn interceptor_passes_request_through_untouched() {
-        // 流式语义护栏：interceptor 只在 extensions 里加 context，不改
-        // metadata / message（pre-call 透明）。
+        // Streaming-semantics guard: the interceptor only adds context to the
+        // extensions; it does not modify metadata / message (pre-call transparent).
         let mut request = Request::new(());
         *request.metadata_mut() = md_with(&[("x-api-key", "sk-a")]);
         let request = context_interceptor(request).unwrap();
@@ -247,16 +256,18 @@ mod tests {
 
     #[test]
     fn interceptor_leaves_fields_empty_when_metadata_absent() {
-        // 不提前生成 UUID / 不套用 peer：proto headers fallback 只有在
-        // 字段留空时才可能生效（post-decode finalize 的职责）。
+        // No early UUID generation / no peer application: the proto headers
+        // fallback can only take effect when the field is empty (post-decode
+        // finalize's job).
         let request = context_interceptor(Request::new(())).unwrap();
         let cx = request.extensions().get::<RequestContext>().unwrap();
         assert_eq!(cx.request_id, "");
         assert_eq!(cx.client_ip, "");
     }
 
-    // ===== from_grpc_metadata：metadata 侧提取（原 extract_request_id /
-    //       extract_client_ip 的 metadata 分支，测试随迁） =====
+    // ===== from_grpc_metadata: metadata-side extraction (the metadata branch
+    //       of the former extract_request_id / extract_client_ip, tests moved
+    //       along) =====
 
     #[test]
     fn metadata_request_id_valid_value() {
@@ -275,7 +286,7 @@ mod tests {
 
     #[test]
     fn metadata_client_ip_prefers_xff_over_real_ip() {
-        // 无 peer（UDS）+ 空 trusted：保留 header 优先语义。
+        // No peer (UDS) + empty trusted: header precedence is preserved.
         let md = md_with(&[("x-forwarded-for", "10.0.0.1"), ("x-real-ip", "10.0.0.2")]);
         assert_eq!(from_grpc_metadata(&md, None, &[]).client_ip, "10.0.0.1");
     }
@@ -286,11 +297,11 @@ mod tests {
         assert_eq!(from_grpc_metadata(&md, None, &[]).client_ip, "10.0.0.2");
     }
 
-    // ===== P-XFF（gRPC 侧）：peer 锚定 fail-safe =====
+    // ===== XFF (gRPC side): peer-anchored fail-safe =====
 
     #[test]
     fn metadata_client_ip_untrusted_peer_ignores_forged_xff() {
-        // 非受信 TCP peer 携带 XFF → 忽略 XFF，用 peer（防伪造）。
+        // An untrusted TCP peer carrying XFF → ignore XFF and use the peer (anti-forgery).
         let md = md_with(&[("x-forwarded-for", "10.0.0.99")]);
         assert_eq!(
             from_grpc_metadata(&md, addr("203.0.113.7"), &[]).client_ip,
@@ -308,8 +319,8 @@ mod tests {
         );
     }
 
-    // ===== finalize_context：post-decode fallback（原 extract_* 的 proto
-    //       headers / peer / UUID 分支，测试随迁） =====
+    // ===== finalize_context: post-decode fallback (the proto headers / peer
+    //       UUID branches of the former extract_*, tests moved along) =====
 
     #[test]
     fn finalize_keeps_metadata_request_id_over_proto_headers() {
@@ -346,8 +357,9 @@ mod tests {
 
     #[test]
     fn finalize_keeps_metadata_client_ip_over_proto_headers() {
-        // 无 peer（UDS）→ metadata XFF 生效（fail-safe 不触发）；metadata 命中
-        // 后 finalize 不覆盖。proto XFF 10.0.0.3 被忽略（cx 已非空）。
+        // No peer (UDS) → metadata XFF applies (the fail-safe does not trigger);
+        // once metadata matches, finalize does not overwrite. The proto XFF
+        // 10.0.0.3 is ignored (cx is already non-empty).
         let md = md_with(&[("x-forwarded-for", "10.0.0.1")]);
         let proto = headers_with(&[("x-forwarded-for", "10.0.0.3")]);
         let cx = finalize_context(None, &md, &proto, None, &[]);
@@ -363,7 +375,7 @@ mod tests {
 
     #[test]
     fn finalize_falls_back_to_proto_headers_client_ip() {
-        // 无 peer（UDS）+ metadata 缺 → proto headers XFF 生效。
+        // No peer (UDS) + metadata absent → the proto headers XFF applies.
         let proto = headers_with(&[("x-forwarded-for", "10.0.0.3")]);
         let cx = finalize_context(None, &MetadataMap::new(), &proto, None, &[]);
         assert_eq!(cx.client_ip, "10.0.0.3");
@@ -371,7 +383,7 @@ mod tests {
 
     #[test]
     fn finalize_falls_back_to_remote_addr() {
-        // 无 header → peer（非受信直连 peer 即客户端）。
+        // No header → peer (an untrusted direct peer is the client).
         let cx = finalize_context(
             None,
             &MetadataMap::new(),
@@ -390,7 +402,7 @@ mod tests {
 
     #[test]
     fn finalize_untrusted_peer_ignores_proto_xff() {
-        // P-XFF: 非受信 peer + proto headers XFF → 忽略 XFF，用 peer。
+        // XFF: an untrusted peer + proto headers XFF → ignore XFF and use the peer.
         let proto = headers_with(&[("x-forwarded-for", "10.0.0.99")]);
         let cx = finalize_context(None, &MetadataMap::new(), &proto, addr("192.168.1.1"), &[]);
         assert_eq!(cx.client_ip, "192.168.1.1");
@@ -418,9 +430,10 @@ mod tests {
 
     #[test]
     fn finalize_respects_interceptor_filled_context() {
-        // interceptor 已填充（生产路径）：finalize 不覆盖已定案字段。request
-        // 无 remote_addr（UDS）→ metadata 缺 XFF 时 client_ip 留空，finalize
-        // 用 proto headers XFF（无 peer → header 优先）。
+        // The interceptor already filled it (production path): finalize does not
+        // overwrite decided fields. The request has no remote_addr (UDS) → when
+        // metadata lacks XFF, client_ip stays empty and finalize uses the proto
+        // headers XFF (no peer → header precedence).
         let md = md_with(&[("x-client-request-id", "from-metadata")]);
         let request = context_interceptor({
             let mut r = Request::new(());
@@ -441,10 +454,10 @@ mod tests {
         );
     }
 
-    // ===== 护栏：gRPC handler 不再各自 inline 提取 request_id/client_ip =====
+    // ===== guard: gRPC handlers no longer extract request_id/client_ip inline individually =====
 
-    /// b37ddb8 拆分后 handler 生产代码在 rpc/*.rs——护栏必须扫描这些文件，
-    /// 只扫 mod.rs 会空转（2026-08-09 对账发现）。
+    /// After the split, handler production code lives in rpc/*.rs — the guard
+    /// must scan those files; scanning only mod.rs would be a no-op.
     const HANDLER_SOURCES: [(&str, &str); 6] = [
         ("mod.rs", include_str!("mod.rs")),
         ("rpc/infer.rs", include_str!("rpc/infer.rs")),
@@ -470,10 +483,11 @@ mod tests {
         }
     }
 
-    /// P1-1 文本护栏（蓝图 §4.1）：gRPC 错误返回一律走 `err()` 分级日志助手
-    /// （客户端类→info!、其余→error!），流式路径与 unary 同式。
-    /// 本测试断言每一处 `model_error_status(` 调用都带 `err(` 包裹。
-    /// error.rs 内的调用是 Status 构造器内部使用，不属于本护栏范围。
+    /// Text guard: gRPC error returns always go through the `err()` graded
+    /// logging helper (client-class → info!, others → error!), and streaming
+    /// paths use the same form as unary. This test asserts every
+    /// `model_error_status(` call is wrapped in `err(`. Calls inside error.rs
+    /// are internal Status-constructor use and are out of scope for this guard.
     #[test]
     fn streaming_model_errors_go_through_graded_logging() {
         let mut total_calls = 0usize;
@@ -484,8 +498,9 @@ mod tests {
                 .lines()
                 .enumerate()
                 .filter(|(_, l)| {
-                    // 调用点必须同行带 `err(model_error_status(`；
-                    // 定义行（fn model_error_status）与测试用例不计。
+                    // A call site must carry `err(model_error_status(` on the
+                    // same line; definition lines (fn model_error_status) and
+                    // test cases are excluded.
                     l.contains("model_error_status(")
                         && !l.contains("err(model_error_status")
                         && !l.trim_start().starts_with("fn model_error_status")
@@ -498,8 +513,9 @@ mod tests {
                 "P1-1: 结构化 model error 必须经 err() 分级日志，未包裹: {unguarded:?}"
             );
         }
-        // 反空转断言：护栏必须真的扫到调用点（当前 infer/stream/bidi/decoupled
-        // 各 1 处），否则文件迁移后护栏静默失效而无人察觉。
+        // Anti-no-op assertion: the guard must actually find call sites (one
+        // each in infer/stream/bidi/decoupled today); otherwise a file move
+        // could silently disable the guard unnoticed.
         assert!(
             total_calls >= 4,
             "P1-1 护栏空转：仅扫到 {total_calls} 处 model_error_status( 调用，应 >=4"

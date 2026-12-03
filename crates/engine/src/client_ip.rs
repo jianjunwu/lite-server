@@ -1,30 +1,37 @@
-//! P-XFF 受信代理 client-IP 清洗（蓝图 §4.3 P-XFF，fail-safe，peer 锚定）。
+//! Trusted-proxy client-IP cleansing (fail-safe, peer-anchored).
 //!
-//! 现状（修复前）的 `extract_client_ip` / `http_client_ip` 把客户端的
-//! `X-Forwarded-For` 整串当真——任何直连客户端都能伪造 XFF，从而用一串假 IP
-//! 绕过按 IP 限流（key="ip"）。本模块用 **peer 锚定**算法取首个不受信 hop，
-//! 默认 `trusted_proxies` 为空 → 直接用 TCP peer、忽略所有 XFF/X-Real-IP。
+//! The old `extract_client_ip` / `http_client_ip` treated the client's whole
+//! `X-Forwarded-For` string as truth — any direct client could forge XFF and
+//! bypass per-IP rate limiting (key="ip") with a string of fake addresses.
+//! This module uses a **peer-anchored** algorithm to take the first untrusted
+//! hop; with the default empty `trusted_proxies` it uses the TCP peer directly
+//! and ignores all XFF/X-Real-IP.
 //!
-//! **算法（评审 1.2，peer 锚定为第一步）**:
-//! 1. peer 存在且 ∉ trusted_proxies → **直接用 peer，忽略 XFF/X-Real-IP**
-//!    （防直连伪造；这是修复前主路径漏写的核心安全步）。
-//! 2. peer 存在且 ∈ trusted → XFF 从右向左首个非受信段 = 客户端；
-//!    遇非法段即**终止**右移（不跳过）；全受信 → 取最左。
-//! 3. peer 为 None（UDS 无 `ConnectInfo`，无锚点）→ 保留既有 header 优先语义
-//!    （XFF > X-Real-IP），不引入新行为。
-//! 4. 无可用 XFF → X-Real-IP（仅 peer 受信/无锚点时）→ peer → None。
+//! **Algorithm (peer anchoring is step one)**:
+//! 1. peer exists and ∉ trusted_proxies → **use the peer, ignore XFF/X-Real-IP**
+//!    (blocks direct forgery; this is the core security step the old main path
+//!    missed).
+//! 2. peer exists and ∈ trusted → the first non-trusted segment walking XFF
+//!    right-to-left is the client; an invalid segment **terminates** the walk
+//!    (no skipping); if every hop is trusted, take the leftmost.
+//! 3. peer is None (UDS has no `ConnectInfo`, no anchor) → keep the existing
+//!    header-first semantics (XFF > X-Real-IP); no new behavior.
+//! 4. no usable XFF → X-Real-IP (only when the peer is trusted or absent) →
+//!    peer → None.
 //!
-//! **fail-safe 默认**: trusted 空 → 用 peer（防伪造绕过限流）。CIDR 匹配用
-//! `ipnet`（纯 Rust 跨平台）。loopback 判定与 P7-1 协同（用 peer 不用 XFF）。
+//! **Fail-safe default**: empty trusted → use the peer (prevents forged
+//! bypass). CIDR matching uses `ipnet` (pure Rust, cross-platform). Loopback
+//! decisions use the peer, not XFF, consistently with access control.
 
 use ipnet::IpNet;
 use std::net::IpAddr;
 
-/// `trusted_proxies` 条目解析后的受信网络集合（CIDR 或单 IP）。
+/// Parsed trusted networks from the `trusted_proxies` entries (CIDR or bare IP).
 pub type TrustedNetworks = Vec<IpNet>;
 
-/// 解析单个 `trusted_proxies` 条目：先按 CIDR 解析，失败则按裸 IP 解析为
-/// `/32`（v4）或 `/128`（v6）。两者皆失败 → None（调用方在启动期收集错误）。
+/// Parse one `trusted_proxies` entry: CIDR first, falling back to a bare IP as
+/// `/32` (v4) or `/128` (v6). Both failing → None (the caller collects errors
+/// at startup).
 pub fn parse_network(entry: &str) -> Option<IpNet> {
     if let Ok(net) = entry.trim().parse::<IpNet>() {
         return Some(net);
@@ -36,13 +43,14 @@ pub fn parse_network(entry: &str) -> Option<IpNet> {
     }
 }
 
-/// `ip` 是否落在任一受信 CIDR 段内（v4/v6 不匹配返回 false）。
+/// Whether `ip` falls inside any trusted CIDR (v4/v6 mismatches return false).
 fn is_trusted(ip: IpAddr, trusted: &[IpNet]) -> bool {
     trusted.iter().any(|net| net.contains(&ip))
 }
 
-/// 把（可能多个、按 RFC 出现序的）`X-Forwarded-For` 段合并成一条逗号分隔串。
-/// 调用方负责按 header 出现序喂入，本函数仅用 `", "` 连接。
+/// Merge (possibly several, in RFC appearance order) `X-Forwarded-For`
+/// segments into one comma-separated string. The caller supplies them in header
+/// order; this function only joins with `", "`.
 pub fn merge_xff(values: impl IntoIterator<Item = impl AsRef<str>>) -> Option<String> {
     let joined: Vec<String> = values
         .into_iter()
@@ -56,11 +64,13 @@ pub fn merge_xff(values: impl IntoIterator<Item = impl AsRef<str>>) -> Option<St
     }
 }
 
-/// 在 XFF 串上从右向左走，返回首个非受信段（= 客户端）：
-/// - 遇受信段 → 继续左移；
-/// - 遇非受信但合法的段 → 该段即客户端；
-/// - 遇非法段 → **终止**（不信任更左的段），返回 None（fail-safe）；
-/// - 走完整条链全受信 → 取最左段（best-guess 客户端）。
+/// Walk the XFF string right-to-left and return the first non-trusted segment
+/// (= the client):
+/// - trusted segment → keep moving left;
+/// - untrusted but valid segment → that segment is the client;
+/// - invalid segment → **terminate** (do not trust segments further left) and
+///   return None (fail-safe);
+/// - entire chain trusted → take the leftmost segment (best-guess client).
 fn walk_xff(xff: &str, trusted: &[IpNet]) -> Option<IpAddr> {
     let segs: Vec<&str> = xff
         .split(',')
@@ -86,14 +96,15 @@ fn walk_xff(xff: &str, trusted: &[IpNet]) -> Option<IpAddr> {
         return Some(c);
     }
     if hit_invalid {
-        // 链中有非法段，终止右移——更左的段不可信，fail-safe 返回 None。
+        // An invalid segment terminates the walk — segments further left are
+        // untrusted, so fail-safe to None.
         return None;
     }
-    // 整条链合法且全受信 → 最左段（best-guess 客户端）。
+    // Whole chain valid and trusted → leftmost segment (best-guess client).
     segs.iter().filter_map(|s| s.parse::<IpAddr>().ok()).next()
 }
 
-/// 仅从 header 解析（不含 peer 兜底）：XFF > X-Real-IP。
+/// Header-only resolution (no peer fallback): XFF > X-Real-IP.
 fn resolve_from_headers(
     xff: Option<&str>,
     x_real_ip: Option<&str>,
@@ -112,11 +123,13 @@ fn resolve_from_headers(
     None
 }
 
-/// 权威 client-IP 清洗入口（蓝图 P-XFF）。`xff`/`x_real_ip` 为合并后的整串
-/// （重复 XFF 头由调用方按 RFC 出现序合并，见 [`merge_xff`]）。`peer` 为
-/// 直连 TCP/UDS peer（None = 无 `ConnectInfo`，如 UDS）。
+/// Authoritative client-IP cleansing entry point. `xff`/`x_real_ip` are the
+/// merged whole strings (repeated XFF headers are merged by the caller in RFC
+/// order, see [`merge_xff`]). `peer` is the direct TCP/UDS peer (None = no
+/// `ConnectInfo`, e.g. UDS).
 ///
-/// 返回 `Option<IpAddr>`：None = 无任何来源（UDS 无 peer 且无 header）。
+/// Returns `Option<IpAddr>`: None = no source at all (UDS with no peer and no
+/// header).
 pub fn extract_client_ip(
     xff: Option<&str>,
     x_real_ip: Option<&str>,
@@ -124,11 +137,14 @@ pub fn extract_client_ip(
     trusted: &[IpNet],
 ) -> Option<IpAddr> {
     match peer {
-        // ① peer 存在且不受信 → 用 peer，忽略所有 header（防伪造）。
+        // 1. Peer exists and is untrusted → use the peer, ignore all headers
+        //    (anti-forgery).
         Some(p) if !is_trusted(p, trusted) => Some(p),
-        // ② peer 受信：走 header；header 全无 → 回落 peer（受信代理本身）。
+        // 2. Trusted peer: use headers; if none, fall back to the peer (the
+        //    trusted proxy itself).
         Some(p) => resolve_from_headers(xff, x_real_ip, trusted).or(Some(p)),
-        // ③ peer None（UDS 无锚点）：保留既有 header 优先语义；全无 → None。
+        // 3. Peer is None (UDS, no anchor): keep header-first semantics; none
+        //    at all → None.
         None => resolve_from_headers(xff, x_real_ip, trusted),
     }
 }
@@ -147,7 +163,7 @@ mod tests {
         Some(ip(s))
     }
 
-    // ===== parse_network：CIDR + 裸 IP =====
+    // ===== parse_network: CIDR + bare IP =====
 
     #[test]
     fn parse_network_accepts_cidr_and_bare_ip() {
@@ -170,28 +186,31 @@ mod tests {
         assert!(parse_network("  10.0.0.0/8  ").is_some());
     }
 
-    // ===== fail-safe 默认：trusted 空 =====
+    // ===== Fail-safe default: empty trusted =====
 
     #[test]
     fn empty_trusted_uses_peer_and_ignores_xff() {
-        // 直连客户端伪造 XFF → 必须忽略，用 peer（修复前会信 XFF）。
+        // A direct client forging XFF → must be ignored, use the peer (before
+        // the fix XFF was trusted).
         let r = extract_client_ip(Some("10.0.0.99"), None, peer("203.0.113.7"), &[]);
         assert_eq!(r, Some(ip("203.0.113.7")));
     }
 
     #[test]
     fn empty_trusted_uses_xff_when_no_peer() {
-        // UDS 无 peer：保留既有 header 优先语义（无锚点，不引入新行为）。
+        // UDS has no peer: keep the existing header-first semantics (no anchor,
+        // no new behavior).
         let r = extract_client_ip(Some("10.0.0.1"), None, None, &[]);
         assert_eq!(r, Some(ip("10.0.0.1")));
     }
 
-    // ===== 评审 1.2：非受信 peer 携带 XFF → 忽略 XFF =====
+    // ===== Untrusted peer carrying XFF → ignore XFF =====
 
     #[test]
     fn untrusted_peer_with_xff_ignores_xff() {
         let trusted = nets(&["10.0.0.0/8"]);
-        // peer 203.0.113.7 不在受信段 → 用 peer，忽略 XFF（即使 XFF 看似合法）。
+        // Peer 203.0.113.7 is not trusted → use the peer and ignore XFF (even
+        // when XFF looks valid).
         let r = extract_client_ip(
             Some("10.0.0.5, 10.0.0.6"),
             None,
@@ -208,11 +227,11 @@ mod tests {
         assert_eq!(r, Some(ip("203.0.113.7")));
     }
 
-    // ===== ② 受信 peer：右向左走 XFF =====
+    // ===== Trusted peer: walk XFF right-to-left =====
 
     #[test]
     fn single_trusted_proxy_yields_rightmost_untrusted() {
-        // 客户端 → 受信代理(10.0.0.1) → us。XFF=[client]。
+        // Client → trusted proxy (10.0.0.1) → us. XFF=[client].
         let trusted = nets(&["10.0.0.0/8"]);
         let r = extract_client_ip(Some("203.0.113.55"), None, peer("10.0.0.1"), &trusted);
         assert_eq!(r, Some(ip("203.0.113.55")));
@@ -220,7 +239,7 @@ mod tests {
 
     #[test]
     fn multi_hop_walks_right_to_left_to_first_untrusted() {
-        // client → p1(受信) → p2(受信) → us。XFF=[client, p1, p2]。
+        // Client → p1 (trusted) → p2 (trusted) → us. XFF=[client, p1, p2].
         let trusted = nets(&["10.0.0.0/8"]);
         let xff = "203.0.113.55, 10.0.0.1, 10.0.0.2";
         let r = extract_client_ip(Some(xff), None, peer("10.0.0.2"), &trusted);
@@ -229,36 +248,40 @@ mod tests {
 
     #[test]
     fn all_trusted_hops_yield_leftmost() {
-        // 整条链全受信 → 取最左（best-guess 客户端）。
+        // Entire chain trusted → take the leftmost (best-guess client).
         let trusted = nets(&["10.0.0.0/8"]);
         let xff = "10.0.0.7, 10.0.0.8, 10.0.0.9";
         let r = extract_client_ip(Some(xff), None, peer("10.0.0.9"), &trusted);
         assert_eq!(r, Some(ip("10.0.0.7")));
     }
 
-    // ===== 非法段终止（不跳过）=====
+    // ===== An invalid segment terminates (does not skip) =====
 
     #[test]
     fn invalid_segment_terminates_walk_not_skips() {
-        // XFF=[真客户端, GARBAGE, 受信代理]。从右走：受信代理(continue)、
-        // GARBAGE(非法→终止)。真客户端在非法段左侧 → 不可信 → fail-safe 回落。
+        // XFF=[real client, GARBAGE, trusted proxy]. Walking from the right:
+        // trusted proxy (continue), GARBAGE (invalid → terminate). The real
+        // client is left of the invalid segment → untrusted → fail-safe falls
+        // back.
         let trusted = nets(&["10.0.0.0/8"]);
         let xff = "203.0.113.55, GARBAGE, 10.0.0.1";
         let r = extract_client_ip(Some(xff), None, peer("10.0.0.1"), &trusted);
-        // 终止于非法段，无合法非受信候选 → 回落受信 peer。
+        // Terminated at the invalid segment; no valid untrusted candidate → fall
+        // back to the trusted peer.
         assert_eq!(r, Some(ip("10.0.0.1")));
     }
 
     #[test]
     fn invalid_segment_before_untrusted_still_terminates() {
-        // XFF=[受信代理, GARBAGE]。从右：GARBAGE→终止。无候选 → 回落 peer。
+        // XFF=[trusted proxy, GARBAGE]. From the right: GARBAGE → terminate.
+        // No candidate → fall back to the peer.
         let trusted = nets(&["10.0.0.0/8"]);
         let xff = "10.0.0.1, not-an-ip";
         let r = extract_client_ip(Some(xff), None, peer("10.0.0.1"), &trusted);
         assert_eq!(r, Some(ip("10.0.0.1")));
     }
 
-    // ===== ④ 无 XFF → X-Real-IP / peer =====
+    // ===== No XFF → X-Real-IP / peer =====
 
     #[test]
     fn trusted_peer_no_xff_uses_real_ip() {
@@ -279,11 +302,12 @@ mod tests {
         assert_eq!(extract_client_ip(None, None, None, &[]), None);
     }
 
-    // ===== 重复 XFF 头合并（RFC 出现序）=====
+    // ===== Repeated XFF headers merged (RFC appearance order) =====
 
     #[test]
     fn merge_xff_preserves_rfc_order() {
-        // 两个 XFF 头按出现序合并后右向左走，取首个非受信。
+        // Two XFF headers merged in appearance order, then walked right-to-left
+        // for the first untrusted segment.
         let merged = merge_xff(["203.0.113.55, 10.0.0.1", "10.0.0.2"]).unwrap();
         let trusted = nets(&["10.0.0.0/8"]);
         let r = extract_client_ip(Some(&merged), None, peer("10.0.0.2"), &trusted);
@@ -296,11 +320,11 @@ mod tests {
         assert_eq!(merge_xff(std::iter::empty::<&str>()), None);
     }
 
-    // ===== v4/v6 混合 =====
+    // ===== v4/v6 mix =====
 
     #[test]
     fn mixed_v4_v6_segments() {
-        // 受信代理含 v6；客户端 v4。
+        // The trusted proxy is v6; the client is v4.
         let trusted = nets(&["2001:db8::/32"]);
         let xff = "203.0.113.55, 2001:db8::1";
         let r = extract_client_ip(Some(xff), None, peer("2001:db8::1"), &trusted);
@@ -314,11 +338,12 @@ mod tests {
         assert_eq!(r, Some(ip("2001:db8::42")));
     }
 
-    // ===== property-style：受信 peer + 单段 XFF = 该段 =====
+    // ===== Property-style: trusted peer + single-segment XFF = that segment =====
 
     #[test]
     fn fuzz_single_segment_xff_under_trusted_proxy() {
-        // 任意合法单段 XFF，在受信 peer 下都应原样返回（清洗不篡改合法输入）。
+        // Any valid single-segment XFF under a trusted peer must be returned
+        // verbatim (cleansing never alters valid input).
         let trusted = nets(&["10.0.0.0/8"]);
         for raw in [
             "1.2.3.4",
@@ -340,7 +365,8 @@ mod tests {
 
     #[test]
     fn fuzz_untrusted_peer_always_ignores_headers() {
-        // 任意 header 组合，非受信 peer → 一律用 peer（核心 fail-safe 不变式）。
+        // For any header combination, an untrusted peer always wins (the core
+        // fail-safe invariant).
         let trusted = nets(&["10.0.0.0/8"]);
         for (xff, xri) in [
             (Some("10.0.0.5"), None),
@@ -357,26 +383,28 @@ mod tests {
         }
     }
 
-    // ===== loopback 判定不靠 XFF（与 P7-1 协同）=====
+    // ===== Loopback decisions do not rely on XFF =====
 
     #[test]
     fn loopback_peer_untrusted_when_not_configured() {
-        // 127.0.0.1 不在 trusted → 用 127.0.0.1（即 peer），XFF 被忽略。
-        // P7-1 的 loopback 判定也用 peer，不用 XFF——一致。
+        // 127.0.0.1 is not trusted → use 127.0.0.1 (the peer); XFF is ignored.
+        // Access-control loopback decisions also use the peer, not XFF —
+        // consistent.
         let r = extract_client_ip(Some("10.0.0.99"), None, peer("127.0.0.1"), &[]);
         assert_eq!(r, Some(ip("127.0.0.1")));
     }
 }
 
-/// §6.7 解析面 property 测试（proptest）：XFF/CIDR 清洗的安全不变式——
-/// 非受信 peer 恒胜、结果无捏造、非法段终止右移（不跳过）。
+/// Parser property tests (proptest): safety invariants of XFF/CIDR cleansing —
+/// an untrusted peer always wins, results are never fabricated, and an invalid
+/// segment terminates the walk (no skipping).
 #[cfg(test)]
 mod prop_tests {
     use super::*;
     use proptest::prelude::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    /// 任意 v4/v6 地址。
+    /// Any v4/v6 address.
     fn arb_ip() -> impl Strategy<Value = IpAddr> {
         prop_oneof![
             any::<u32>().prop_map(|b| IpAddr::from(Ipv4Addr::from(b))),
@@ -384,7 +412,7 @@ mod prop_tests {
         ]
     }
 
-    /// 任意合法 CIDR。
+    /// Any valid CIDR.
     fn arb_net() -> impl Strategy<Value = IpNet> {
         prop_oneof![
             (any::<u32>(), 0u8..=32)
@@ -394,7 +422,8 @@ mod prop_tests {
         ]
     }
 
-    /// XFF 段：合法 IP / v4-ish / v6-ish / 纯垃圾混合，逼近真实畸形输入。
+    /// XFF segments: valid IPs / v4-ish / v6-ish / pure garbage, approximating
+    /// real malformed input.
     fn arb_segment() -> impl Strategy<Value = String> {
         prop_oneof![
             3 => arb_ip().prop_map(|ip| ip.to_string()),
@@ -404,8 +433,8 @@ mod prop_tests {
         ]
     }
 
-    /// 受信 peer 场景：50% 概率把一个由 peer 派生的网段塞进 trusted，
-    /// 保证假设 `is_trusted(p)` 有足量通过样本。
+    /// Trusted-peer scenario: with 50% probability, add a peer-derived network
+    /// to trusted, so the `is_trusted(p)` assumption has enough passing samples.
     fn arb_trusted_scenario(
     ) -> impl Strategy<Value = (Vec<String>, Option<IpAddr>, IpAddr, Vec<IpNet>)> {
         (
@@ -426,7 +455,8 @@ mod prop_tests {
     }
 
     proptest! {
-        /// 核心 fail-safe 不变式：非受信 peer 一律胜出，header 再花哨也忽略。
+        /// Core fail-safe invariant: an untrusted peer always wins; headers are
+        /// ignored no matter how elaborate.
         #[test]
         fn untrusted_peer_always_wins(
             xff in prop::option::of(prop::collection::vec(arb_segment(), 0..6)
@@ -440,13 +470,15 @@ mod prop_tests {
             prop_assert_eq!(r, Some(p));
         }
 
-        /// 无捏造：返回 IP 必来自 peer / X-Real-IP / 某个合法 XFF 段。
-        /// 且若来自 XFF 段，其下标必在"最右非法段"右侧（非法段终止右移，不跳过）。
+        /// No fabrication: the returned IP comes from the peer / X-Real-IP / a
+        /// valid XFF segment. If it comes from XFF, its index is to the right of
+        /// the rightmost invalid segment (an invalid segment terminates the walk;
+        /// no skipping).
         #[test]
         fn result_never_fabricated_and_respects_termination(
             (segs, xri, p, trusted) in arb_trusted_scenario(),
         ) {
-            prop_assume!(is_trusted(p, &trusted)); // 走 header 路径
+            prop_assume!(is_trusted(p, &trusted)); // exercises the header path
             let xff = segs.join(", ");
             let xri_s = xri.map(|i| i.to_string());
             let r = extract_client_ip(Some(&xff), xri_s.as_deref(), Some(p), &trusted);
@@ -454,7 +486,8 @@ mod prop_tests {
             if r == p || Some(r) == xri {
                 return Ok(());
             }
-            // 与 walk_xff 同口径清洗段序列（split/trim/滤空）后比对
+            // Clean the segment sequence exactly like walk_xff
+            // (split/trim/filter empty) before comparing
             let cleaned: Vec<&str> =
                 xff.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
             prop_assert!(
@@ -472,8 +505,9 @@ mod prop_tests {
             }
         }
 
-        /// parse_network 与 std 解析严格等价：Some ⟺ trim 后按 IpNet 或 IpAddr 可解析；
-        /// 裸 IP 条目必含其自身（/32、/128 主机路由）。
+        /// parse_network is strictly equivalent to std parsing: Some ⟺ the
+        /// trimmed input parses as IpNet or IpAddr; a bare-IP entry contains
+        /// itself (/32, /128 host routes).
         #[test]
         fn parse_network_iff_std_parses(s in ".*") {
             let parsed = parse_network(&s);
@@ -485,7 +519,8 @@ mod prop_tests {
             }
         }
 
-        /// merge_xff：None ⟺ 全空白；Some 时 = 各非空段 trim 后按 ", " 连接（保序）。
+        /// merge_xff: None ⟺ all blank; Some = each non-empty segment trimmed
+        /// and joined with ", " (order preserved).
         #[test]
         fn merge_xff_preserves_segments(
             vals in prop::collection::vec("[a-zA-Z0-9.: ]{0,12}", 0..6),

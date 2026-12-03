@@ -40,7 +40,7 @@ pub async fn upload_model_handler(
     crate::validation::validate_identifier(&model_name)?;
     crate::validation::validate_version(&version)?;
 
-    // H3: everything lands in a staging dir first and is moved into place
+    // Everything lands in a staging dir first and is moved into place
     // atomically after the whole request succeeds. Failures and timeouts
     // leave no partial files and no empty version dirs: the guard removes
     // staging, and the target is only created by the final rename.
@@ -53,7 +53,7 @@ pub async fn upload_model_handler(
     let _staging_guard = StagingGuard(staging.clone());
 
     // Ingest-only loop: stream every field into the staging dir
-    // (F11a, RAM bounded by chunk size). Unpacking/validation/commit run
+    // (RAM bounded by chunk size). Unpacking/validation/commit run
     // in the shared tail (finalize_upload) — same for the gRPC
     // UploadModel RPC.
     let mut staged: Vec<StagedUploadFile> = Vec::new();
@@ -83,7 +83,7 @@ pub async fn upload_model_handler(
                     "a version upload accepts a single .lma artifact".to_string(),
                 ))?;
             }
-            // B1: strip any path components (same rule as the raw branch)
+            // Strip any path components (same rule as the raw branch)
             // — multer returns the filename unsanitized, so a `../` or
             // absolute filename would otherwise escape the staging dir.
             let safe_name = std::path::Path::new(&filename)
@@ -183,7 +183,7 @@ pub async fn upload_model_handler(
 
 // ===== Shared upload tail (HTTP handlers + gRPC UploadModel RPC) =====
 
-/// F8: model-level upload — accepts exactly one `.lma` artifact; the
+/// Model-level upload — accepts exactly one `.lma` artifact; the
 /// version comes from the package manifest (the URL carries no version).
 /// Reuses the staging/swap/auto-load pipeline of the versioned endpoint.
 pub async fn upload_model_package_handler(
@@ -236,7 +236,7 @@ pub async fn upload_model_package_handler(
             ))?;
         }
 
-        // B1: strip any path components (same rule as the raw branch of
+        // Strip any path components (same rule as the raw branch of
         // the versioned endpoint) — multer returns the filename
         // unsanitized, so a `../` or absolute filename would otherwise
         // escape the staging dir.
@@ -315,9 +315,8 @@ pub async fn upload_model_package_handler(
 }
 
 /// Stream a multipart field to `dest`, returning the bytes written
-/// (F11a: RAM bounded by chunk size instead of buffering the whole field).
-/// F11a: stream a multipart field to disk (RAM bounded by chunk size).
-/// F11b/R6: the cumulative upload cap is enforced BEFORE writing each
+/// (RAM bounded by chunk size instead of buffering the whole field).
+/// The cumulative upload cap is enforced BEFORE writing each
 /// chunk — the cap must bound disk usage during ingestion, not merely
 /// reject after an oversize field already landed (parity with the gRPC
 /// UploadModel per-message check). `prior_total` is the running total
@@ -362,7 +361,7 @@ pub struct DownloadQuery {
     pub file: Option<String>,
 }
 
-/// F1: streams the packed .lma file as the response body (memory O(chunk)
+/// Streams the packed .lma file as the response body (memory O(chunk)
 /// instead of O(file)) and removes its temp dir when the stream is done.
 /// Generic over the reader so range downloads can pass a seek+take'd file.
 #[pin_project::pin_project]
@@ -404,7 +403,7 @@ pub async fn download_model_handler(
     .map_err(ApiError::from)
 }
 
-/// Shared download core (versioned endpoint + F9's model-level endpoint).
+/// Shared download core (versioned endpoint + model-level endpoint).
 /// Resumable: advertises Accept-Ranges/ETag on every response, serves a
 /// single byte range as 206, and falls back to the full 200 body when
 /// If-Range names a stale representation (the client restarts from zero).
@@ -463,7 +462,7 @@ async fn download_version_impl(
         &format!("{}{}", src.audit_detail, audit_suffix),
     );
 
-    // F1: stream the file instead of buffering it whole; Content-Length
+    // Stream the file instead of buffering it whole; Content-Length
     // lets the client see progress/size up front. The pack temp dir (when
     // any) is cleaned when the body stream is dropped.
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -508,7 +507,7 @@ async fn download_version_impl(
         .map_err(|e| AppError::Internal(format!("build response: {}", e)))
 }
 
-/// F9: model-level download — bare targets the active version (§4.4),
+/// Model-level download — bare targets the active version,
 /// `?version=` overrides; no active version and no explicit version is a
 /// 404 (same semantics as bare ready).
 #[derive(Deserialize)]
@@ -1129,10 +1128,10 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// D1 (audit): the inference request-body cap (DefaultBodyLimit on the
-    /// whole router, http/mod.rs) must NOT reject artifact uploads — F11b's
-    /// ruling is `max_upload_bytes` (default None = unlimited) as the ONLY
-    /// gate. axum 0.7.9's Multipart DOES consume DefaultBodyLimit, so the
+    /// The inference request-body cap (DefaultBodyLimit on the whole router,
+    /// http/mod.rs) must NOT reject artifact uploads — `max_upload_bytes`
+    /// (default None = unlimited) is the ONLY gate. axum 0.7.9's Multipart
+    /// DOES consume DefaultBodyLimit, so the
     /// upload routes carry their own `DefaultBodyLimit::disable()`. Mirror
     /// the production layering: global 1 KiB cap, upload a larger file.
     #[tokio::test]
@@ -1425,7 +1424,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== Staging / Atomic Placement Tests (plan H3/H4, F10a) =====
+    // ===== Staging / Atomic Placement Tests =====
 
     #[tokio::test]
     async fn test_upload_corrupted_lma_leaves_no_residue() {
@@ -1456,7 +1455,7 @@ mod upload_download_tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-        // H3: a failed upload must leave nothing behind — no empty version
+        // A failed upload must leave nothing behind — no empty version
         // directory, no staging residue, no retained artifact. The staging
         // guard's removal is spawned, so wait briefly for it.
         assert!(
@@ -1765,7 +1764,7 @@ mod upload_download_tests {
 
         assert_eq!(response.status(), StatusCode::OK);
 
-        // F10a: the original .lma must be retained byte-identically in
+        // The original .lma must be retained byte-identically in
         // <repo>/.artifacts/{name}_v{version}.lma (downloads can then
         // serve it back without repacking and keep the author signature).
         let retained = tmp.join(".artifacts").join("mymodel_v1.lma");
@@ -1779,9 +1778,9 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== H1: unpack subprocess timeout =====
+    // ===== unpack subprocess timeout =====
 
-    /// A hung unpack must be killed after the timeout (H1) instead of
+    /// A hung unpack must be killed after the timeout instead of
     /// holding the upload forever. Uses a fake interpreter so the test
     /// does not touch the process-global python resolution env vars.
     #[cfg(unix)]
@@ -1826,8 +1825,6 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== Batch 2: F1/F2/F4/F6/F11b =====
-
     fn test_app_state_with_config(repo_path: std::path::PathBuf, config: Config) -> Arc<AppState> {
         let registry = Arc::new(ModelRegistry::new());
         let inference_queue = Arc::new(InferenceQueue::new());
@@ -1851,7 +1848,7 @@ mod upload_download_tests {
         ))
     }
 
-    /// F1: single-file downloads must carry a Content-Length header equal
+    /// Single-file downloads must carry a Content-Length header equal
     /// to the file size (streaming enables it; whole-buffer responses
     /// don't need it and don't set it).
     #[tokio::test]
@@ -1894,7 +1891,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// F1: whole-directory .lma downloads must also carry Content-Length.
+    /// Whole-directory .lma downloads must also carry Content-Length.
     /// serial(download_tmp): this test creates a `lite-server-download-*`
     /// dir in the SHARED system temp; the semaphore-leak test scans that
     /// prefix — they must not interleave.
@@ -1942,7 +1939,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// F6: `?file=` pointing at a directory must be a 400, not an Io 500.
+    /// `?file=` pointing at a directory must be a 400, not an Io 500.
     #[tokio::test]
     async fn test_download_file_targeting_directory_is_400() {
         let tmp = std::env::temp_dir().join(format!("lite-server-dl-dir-{}", std::process::id()));
@@ -1976,7 +1973,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// F6: `?file=` that does not exist must be a 404, not an Io 500.
+    /// `?file=` that does not exist must be a 404, not an Io 500.
     #[tokio::test]
     async fn test_download_nonexistent_file_is_404() {
         let tmp =
@@ -2009,7 +2006,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// F2: the pack temp dir must be removed once the response body stream
+    /// The pack temp dir must be removed once the response body stream
     /// is consumed (the .lma file lives inside it, so cleanup is bound to
     /// the stream's end via the guard). Unit-level so the assertion polls
     /// only this test's own dir — an HTTP-level test would race the temp
@@ -2045,7 +2042,7 @@ mod upload_download_tests {
         }
     }
 
-    /// F11b: uploads exceeding `server.max_upload_bytes` must be 413.
+    /// Uploads exceeding `server.max_upload_bytes` must be 413.
     #[tokio::test]
     async fn test_upload_exceeding_max_upload_bytes_is_413() {
         let tmp =
@@ -2084,7 +2081,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// F11b: the declared unpacked total must be USABLE, not merely parsed.
+    /// The declared unpacked total must be USABLE, not merely parsed.
     #[test]
     fn declared_unpacked_bytes_requires_a_usable_size() {
         let manifest: Value = serde_json::from_str(
@@ -2107,7 +2104,7 @@ mod upload_download_tests {
         );
     }
 
-    /// F11b: cap enforcement — a declaration over the cap is 413, an
+    /// Cap enforcement — a declaration over the cap is 413, an
     /// unmeasurable one is a hard failure (never a pass).
     #[tokio::test]
     async fn unpacked_size_cap_rejects_over_cap_and_unmeasurable_manifests() {
@@ -2162,7 +2159,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// F11b end-to-end: an artifact whose manifest declares no files at all
+    /// End-to-end: an artifact whose manifest declares no files at all
     /// must fail the upload when the cap is configured — it used to read as
     /// "declared 0 ≤ cap" and commit.
     #[tokio::test]
@@ -2213,7 +2210,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== F8: model-level upload =====
+    // ===== model-level upload =====
 
     #[tokio::test]
     async fn test_model_level_upload_lma_places_files_and_reports_real_load() {
@@ -2260,7 +2257,7 @@ mod upload_download_tests {
         // Files land at {name}/{v}/model.py — no nesting.
         assert!(tmp.join("mymodel").join("2").join("model.py").exists());
         assert!(!tmp.join("mymodel").join("2").join("2").exists());
-        // F10a applies to the model-level path too.
+        // This applies to the model-level path too.
         assert!(tmp.join(".artifacts").join("mymodel_v2.lma").exists());
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
@@ -2363,7 +2360,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== F9: model-level download =====
+    // ===== model-level download =====
 
     async fn model_dl_state(tmp: &std::path::Path) -> Arc<AppState> {
         let (state, registry) = test_app_state_with_registry(tmp.to_path_buf());
@@ -2481,7 +2478,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== F10b: original-artifact passthrough + drift patch =====
+    // ===== original-artifact passthrough + drift patch =====
 
     #[tokio::test]
     async fn test_download_serves_retained_artifact_byte_identical() {
@@ -2489,7 +2486,7 @@ mod upload_download_tests {
             std::env::temp_dir().join(format!("lite-server-f10b-artifacts-{}", std::process::id()));
         tokio::fs::create_dir_all(&tmp).await.unwrap();
 
-        // Upload an .lma (F10a retains it in .artifacts/).
+        // Upload an .lma (retained in .artifacts/).
         let lma = pack_fixture_lma(&tmp, "mymodel", "1").await;
         let original = tokio::fs::read(&lma).await.unwrap();
 
@@ -2635,9 +2632,9 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== H1/H2: download subprocess timeout + shared semaphore =====
+    // ===== download subprocess timeout + shared semaphore =====
 
-    /// H1: a hung pack subprocess must be killed (bounded wait), not held
+    /// A hung pack subprocess must be killed (bounded wait), not held
     /// open forever.
     #[cfg(unix)]
     #[tokio::test]
@@ -2684,7 +2681,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// H2/C7: the shared file-op semaphore permits exactly 4 concurrent
+    /// The shared file-op semaphore permits exactly 4 concurrent
     /// subprocesses — the 5th acquire with a short timeout must fail
     /// (starvation protection). The hold window is tiny so parallel tests
     /// queue briefly rather than failing.
@@ -2712,7 +2709,7 @@ mod upload_download_tests {
             .expect("permit must be available again after release");
     }
 
-    /// F4: downloads must emit a `control_plane` audit record with
+    /// Downloads must emit a `control_plane` audit record with
     /// action=download and the model/version fields.
     #[test]
     fn download_emits_structured_audit() {
@@ -2766,7 +2763,7 @@ mod upload_download_tests {
         );
     }
 
-    // ===== Audit 2026-08-14: defect reproductions (batches 0-2) =====
+    // ===== Defect reproductions =====
 
     /// Build a multipart body carrying multiple file fields.
     fn multipart_body_multi(boundary: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
@@ -2787,7 +2784,7 @@ mod upload_download_tests {
         body
     }
 
-    /// Audit B1 (scope assumption): the .lma branch builds the staging path
+    /// Scope assumption: the .lma branch builds the staging path
     /// from the RAW multipart filename (`staging.join(&filename)`) — multer
     /// does not sanitize it, so a `../` filename escapes the staging dir and
     /// writes attacker bytes outside it (the raw-file branch sanitizes via
@@ -2833,7 +2830,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Audit B1 (model-level variant): upload_model_package_handler has its
+    /// Model-level variant: upload_model_package_handler has its
     /// own `staging.join(&filename)` site with the same missing sanitize.
     #[tokio::test]
     async fn test_model_level_upload_lma_filename_traversal_cannot_escape_staging() {
@@ -2877,11 +2874,11 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Audit B2 (ordering assumption): the F10a artifact retention runs
-    /// BEFORE the size cap is enforced — a .lma that exceeds
-    /// max_upload_bytes is rejected with 413, yet its artifact has already
-    /// been copied into .artifacts/. A rejected upload must retain nothing:
-    /// the orphan would be served back by F10b as the version's truth even
+    /// Ordering assumption: the artifact retention runs BEFORE the size cap
+    /// is enforced — a .lma that exceeds max_upload_bytes is rejected with
+    /// 413, yet its artifact has already been copied into .artifacts/. A
+    /// rejected upload must retain nothing: the orphan would be served back
+    /// as the version's truth even
     /// though the upload never committed.
     #[tokio::test]
     async fn test_upload_oversize_lma_does_not_retain_artifact() {
@@ -2930,7 +2927,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Audit B2 (model-level variant): a valid .lma first field is unpacked
+    /// Model-level variant: a valid .lma first field is unpacked
     /// and retained in .artifacts/; when a LATER field is rejected (raw
     /// files are not accepted model-level), the request fails but the
     /// artifact copy survives — an orphan the commit never produced.
@@ -2989,10 +2986,10 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Audit B4 (resource assumption): the download handler creates its
-    /// pack temp dir BEFORE acquiring the file-op semaphore, and the
-    /// acquire's `?` early-return has no cleanup — a semaphore-timeout
-    /// rejection leaks a `lite-server-download-*` dir (F2 mandated cleanup
+    /// Resource assumption: the download handler creates its pack temp dir
+    /// BEFORE acquiring the file-op semaphore, and the acquire's `?`
+    /// early-return has no cleanup — a semaphore-timeout rejection leaks a
+    /// `lite-server-download-*` dir (cleanup is mandated
     /// on every early-return). Exhaust the permits, then a download with a
     /// tiny acquire timeout is refused; no new temp dir may remain.
     #[tokio::test]
@@ -3076,7 +3073,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Audit R2 (pipe-drain ordering, H1 helper): `wait_child_bounded`
+    /// Pipe-drain ordering: `wait_child_bounded`
     /// waits for child exit BEFORE draining the piped stdout/stderr. A
     /// child that writes more than the OS pipe buffer (~64KB) blocks on
     /// write and never exits, so the bounded wait always escalates to the
@@ -3138,7 +3135,7 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== F1: whole-model delete serializes against in-flight uploads =====
+    // ===== whole-model delete serializes against in-flight uploads =====
 
     /// delete_model_core holds the model WRITE guard; finalize_upload holds
     /// a READ guard across commit + auto-load. A delete must wait for the
@@ -3207,7 +3204,7 @@ mod upload_download_tests {
             .expect("write guard must be acquirable after readers release");
     }
 
-    // ===== F2: atomic artifact retention =====
+    // ===== atomic artifact retention =====
 
     /// A failed retention copy (missing source) must leave nothing at the
     /// served artifact name and no temp residue — a partial copy would

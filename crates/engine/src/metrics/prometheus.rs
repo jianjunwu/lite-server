@@ -26,8 +26,10 @@ lazy_static! {
         HistogramOpts::new(
             "liteserver_request_duration_seconds",
             "End-to-end request latency"
-        // S7/D8:桶追加 30/60/120——S1 落地后分钟级流时长经 record_request_end
-        // 进入该 histogram(现桶顶 10s 会让长流全落 +Inf)。纯增量,既有观测不迁移。
+        // Buckets extended to 30/60/120: minute-scale stream durations now flow
+        // into this histogram via record_request_end, and the old 10s top would
+        // put every long stream in +Inf. Purely additive — existing observations
+        // are not migrated.
         ).buckets(vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0]),
         &["model", "version"]
     ).unwrap();
@@ -50,9 +52,9 @@ lazy_static! {
         &["model", "version", "action", "status"]
     ).unwrap();
 
-    // G6 (P-WARM): warmup observability. Duration covers every terminal run
+    // Warmup observability. Duration covers every terminal run
     // (success AND failure — a failed warmup's wall time is diagnostic too);
-    // the counter's status label is the closed WarmupStatus enum (§6.5 #10).
+    // the counter's status label is the closed WarmupStatus enum.
     pub static ref MODEL_WARMUP_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_model_warmup_total",
@@ -69,10 +71,10 @@ lazy_static! {
         &["model", "version"]
     ).unwrap();
 
-    // H2: reload-failure service recovery. Fires only when a reload's
+    // Reload-failure service recovery. Fires only when a reload's
     // post-unload load failed and the lifecycle layer attempted a restore
     // with the previous config; the status label is the closed
-    // ReloadRestoreStatus enum (§6.5 #10).
+    // ReloadRestoreStatus enum.
     pub static ref MODEL_RELOAD_RESTORE_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_model_reload_restore_total",
@@ -105,7 +107,7 @@ lazy_static! {
         &["model", "version"]
     ).unwrap();
 
-    // P-WARM (§4.3): per-version readiness. 1 while serving (Ready/Impaired),
+    // Per-version readiness. 1 while serving (Ready/Impaired),
     // 0 otherwise (Pending/Loading/WarmingUp/Failed/Unloading) — so a version
     // held in WarmingUp or parked in Failed is visible to scrapers/LB checks.
     pub static ref MODEL_READY: GaugeVec = GaugeVec::new(
@@ -122,9 +124,10 @@ lazy_static! {
             "liteserver_ensemble_step_latency_seconds",
             "Per-step latency in ensemble DAG"
         ).buckets(vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0]),
-        // Round2 B4:桶追加 10/30/60——冷启动子模型/慢 step >5s 不落 +Inf
-        // (与 S7 REQUEST_DURATION/TTFT 同模式,纯增量)。
-        // depth (m6/E1): nesting depth of the ensemble containing the step —
+        // Buckets extended to 10/30/60: cold-start sub-models and slow steps
+        // over 5s no longer land in +Inf (same pattern as REQUEST_DURATION and
+        // TTFT; purely additive).
+        // depth: nesting depth of the ensemble containing the step —
         // bounded by the depth limit (8), so cardinality stays contained.
         &["ensemble", "step", "model", "version", "depth"]
     ).unwrap();
@@ -159,8 +162,9 @@ lazy_static! {
         HistogramOpts::new(
             "liteserver_streaming_ttft_seconds",
             "Time to first token in streaming"
-        // S7:桶追加 5/10/30/60——大模型冷启动 TTFT>2.5s(旧桶顶)不落 +Inf。
-        // 纯增量,既有观测不迁移。
+        // Buckets extended to 5/10/30/60: large-model cold-start TTFT above the
+        // old 2.5s top no longer lands in +Inf. Purely additive — existing
+        // observations are not migrated.
         ).buckets(vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0]),
         &["model", "version", "protocol"]
     ).unwrap();
@@ -169,7 +173,8 @@ lazy_static! {
         HistogramOpts::new(
             "liteserver_streaming_tbt_seconds",
             "Time between tokens in streaming"
-        // S7:桶追加 1/2.5/5——慢解码 chunk 间隔不落 +Inf(旧桶顶 0.5s)。
+        // Buckets extended to 1/2.5/5: slow-decode chunk intervals no longer
+        // land in +Inf (the old 0.5s top).
         ).buckets(vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]),
         &["model", "version", "protocol"]
     ).unwrap();
@@ -182,8 +187,9 @@ lazy_static! {
         &["model", "version", "protocol"]
     ).unwrap();
 
-    // S2:客户端中断的流(与 requests_total 2xx 并存——服务器确实处理了,
-    // 由独立 counter 承担区分责任,D1)。门控随 features.streaming_metrics(D9)。
+    // Client-interrupted streams (these coexist with requests_total 2xx — the
+    // server did handle them, and a separate counter carries the distinction).
+    // Gated on features.streaming_metrics.
     pub static ref STREAM_CANCELLED_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_stream_cancelled_total",
@@ -192,11 +198,12 @@ lazy_static! {
         &["model", "version", "protocol"]
     ).unwrap();
 
-    // S4:流错误/停滞计数(S4)。kind 是封闭枚举(worker_error|deadline|idle|
-    // protocol|panic),由 StreamCloseReason::error_kind 映射;cancel/done/
-    // worker_eof 不进。stream_kind 是 S5 的 6 值封闭枚举(sse|ws|http2|
-    // grpc_stream|grpc_bidi|grpc_decoupled)——仅新增指标带,既有 protocol
-    // label 值不改(D2)。门控随 streaming_metrics(D9)。
+    // Stream error/stall counts. `kind` is a closed enum (worker_error|deadline|
+    // idle|protocol|panic) mapped from StreamCloseReason::error_kind; cancel/
+    // done/worker_eof are excluded. `stream_kind` is a six-value closed enum
+    // (sse|ws|http2|grpc_stream|grpc_bidi|grpc_decoupled) — a new metric band
+    // only, existing `protocol` label values are unchanged. Gated on
+    // streaming_metrics.
     pub static ref STREAM_ERRORS_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_stream_errors_total",
@@ -205,7 +212,8 @@ lazy_static! {
         &["model", "version", "stream_kind", "kind"]
     ).unwrap();
 
-    // S6:流时长(open→close)直方图;桶覆盖秒~分钟级流时长。
+    // Stream duration (open→close) histogram; buckets span second- to
+    // minute-scale stream durations.
     pub static ref STREAM_DURATION_SECONDS: HistogramVec = HistogramVec::new(
         HistogramOpts::new(
             "liteserver_stream_duration_seconds",
@@ -214,7 +222,7 @@ lazy_static! {
         &["model", "version", "stream_kind"]
     ).unwrap();
 
-    // S6:流输出字节(Σ chunk.data.len())。
+    // Stream output bytes (Σ chunk.data.len()).
     pub static ref STREAM_OUTPUT_BYTES_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_stream_output_bytes_total",
@@ -223,11 +231,11 @@ lazy_static! {
         &["model", "version", "stream_kind"]
     ).unwrap();
 
-    // Round2 A6: dedicated stream rejection counter. `reason` is a bounded
-    // enum: "concurrency_limit" (P10 ensemble streaming DAG cap — a capacity
-    // signal) | "early_reject" (S1b pre-open rejections: resolve/auth/
+    // Dedicated stream rejection counter. `reason` is a bounded
+    // enum: "concurrency_limit" (ensemble streaming DAG cap — a capacity
+    // signal) | "early_reject" (pre-open rejections: resolve/auth/
     // rate-limit/not-ready/first-frame). NOT gated on streaming_metrics —
-    // rejection accounting parallels requests_total (D9: only the detailed
+    // rejection accounting parallels requests_total (only the detailed
     // stream lifecycle metrics are gated).
     pub static ref STREAM_REJECTED_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
@@ -254,9 +262,9 @@ lazy_static! {
         &["model", "version", "worker_id"]
     ).unwrap();
 
-    // P6 GetModelStats.WorkerStats.inference_count — per-worker inference
-    // dispatches. The worker_id label is precedent (WORKER_HEALTH_STATUS) and
-    // was explicitly approved for this counter (蓝图 §6.5 约束 10 评审).
+    // GetModelStats.WorkerStats.inference_count — per-worker inference
+    // dispatches. The worker_id label follows the WORKER_HEALTH_STATUS
+    // precedent and was explicitly approved for this counter.
     pub static ref WORKER_INFERENCE_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_worker_inference_total",
@@ -333,16 +341,16 @@ lazy_static! {
         &["model", "version"]
     ).unwrap();
 
-    // P10 (D40): concurrent streaming ensemble DAGs (global, no model label —
-    // same口径 as the semaphore; per-model visibility comes from the existing
-    // record_stream_open/terminal model labels, aligning with the m4 label
-    // cardinality constraint).
+    // Concurrent streaming ensemble DAGs (global, no model label — the same
+    // accounting basis as the semaphore; per-model visibility comes from the
+    // existing record_stream_open/terminal model labels, aligning with the
+    // label-cardinality constraint).
     pub static ref ENSEMBLE_STREAMING_ACTIVE: prometheus::IntGauge = prometheus::IntGauge::new(
         "ensemble_streaming_active",
         "Number of concurrent streaming ensemble DAGs (P10 semaphore in use)"
     ).unwrap();
 
-    // m4: sub-model autoload wait (P6 cold-start tracking).
+    // Sub-model autoload wait for cold-start tracking.
     pub static ref ENSEMBLE_AUTOLOAD_WAIT: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
             "ensemble_autoload_wait_seconds",
@@ -350,7 +358,7 @@ lazy_static! {
         )
     ).unwrap();
 
-    // m4 (§4.2): cumulative backpressure time on chain inter-hop channels.
+    // Cumulative backpressure time on chain inter-hop channels.
     pub static ref ENSEMBLE_PIPELINE_CHANNEL_SATURATION: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
             "ensemble_pipeline_channel_saturation_seconds",
@@ -358,7 +366,7 @@ lazy_static! {
         )
     ).unwrap();
 
-    // m4 (§4.2): pipeline chain depth (streaming steps on the chain).
+    // Pipeline chain depth (streaming steps on the chain).
     pub static ref ENSEMBLE_PIPELINE_CHAIN_DEPTH: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
             "ensemble_pipeline_chain_depth",
@@ -366,7 +374,7 @@ lazy_static! {
         )
     ).unwrap();
 
-    // m4 (§4.3): bidi upstream aggregation observability.
+    // Bidi upstream aggregation observability.
     pub static ref ENSEMBLE_BIDI_AGGREGATE_BYTES: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
             "ensemble_bidi_aggregate_bytes",
@@ -380,9 +388,11 @@ lazy_static! {
         )
     ).unwrap();
 
-    // ===== P-TRACE 导出健康（对账 A5）：OTel 管线自身的可观测 =====
-    // ended→exported 的差值≈丢弃（BSP 队列满丢弃不可直接观测，以差值逼近）；
-    // export_failures 直接计数导出失败。telemetry 关闭时恒 0。
+    // ===== Export health: observability of the OTel pipeline itself =====
+    // The ended→exported difference approximates drops (drops from a full BSP
+    // queue are not directly observable, so the difference is used as a proxy);
+    // export_failures counts export failures directly. Always 0 when telemetry
+    // is off.
     pub static ref OTEL_SPANS_ENDED_TOTAL: prometheus::IntCounter = prometheus::IntCounter::new(
         "liteserver_otel_spans_ended_total",
         "Total spans ended (entered the OTel export pipeline)"
@@ -396,10 +406,11 @@ lazy_static! {
         "Total failed OTLP span export batches"
     ).unwrap();
 
-    // ===== P2-1 扩展: 扩缩一等指标（autoscaling 信号）=====
-    // label 仅封闭枚举 model/version（§6.5 约束 10）。
+    // ===== Autoscaling signal metrics =====
+    // Labels are the closed enums model/version only.
 
-    /// 已接受但未完成的请求数（per model/version），含排队中与处理中。
+    /// Requests accepted but not yet completed (per model/version), including
+    /// both queued and processing.
     pub static ref IN_FLIGHT_REQUESTS: GaugeVec = GaugeVec::new(
         prometheus::Opts::new(
             "liteserver_in_flight_requests",
@@ -408,7 +419,7 @@ lazy_static! {
         &["model", "version"]
     ).unwrap();
 
-    /// 排队等待时长（提交 → 首次派发，含攒批等待）。
+    /// Queue wait time (submission → first dispatch, including batching wait).
     pub static ref QUEUE_WAIT_SECONDS: HistogramVec = HistogramVec::new(
         HistogramOpts::new(
             "liteserver_queue_wait_seconds",
@@ -417,9 +428,9 @@ lazy_static! {
         &["model", "version"]
     ).unwrap();
 
-    /// HTTP request body size histogram (D11: Content-Type dispatch
-    /// observability). `content_type` = "json" | "raw" | "triton_binary"
-    /// (阶段 1);`route` = matched-path pattern. Buckets cover 1 KB to 256 MB
+    /// HTTP request body size histogram (Content-Type dispatch
+    /// observability). `content_type` = "json" | "raw" | "triton_binary";
+    /// `route` = matched-path pattern. Buckets cover 1 KB to 256 MB
     /// so the distribution is visible for small JSON payloads through large
     /// tensor bodies.
     pub static ref HTTP_REQUEST_BODY_BYTES: HistogramVec = HistogramVec::new(
@@ -434,9 +445,10 @@ lazy_static! {
         &["content_type", "route"]
     ).unwrap();
 
-    /// Worker 饱和度：各 worker 并发 in-flight batch 数的最大值（最热
-    /// worker）。label 白名单不含 worker_id，故以聚合 gauge 呈现；
-    /// autoscaler 结合 liteserver_active_workers 解读。
+    /// Worker saturation: the max concurrent in-flight batch count across
+    /// workers (the hottest worker). The label allowlist excludes worker_id,
+    /// so this is exposed as an aggregate gauge; autoscalers read it together
+    /// with liteserver_active_workers.
     pub static ref WORKER_SATURATION: GaugeVec = GaugeVec::new(
         prometheus::Opts::new(
             "liteserver_worker_saturation",
@@ -445,7 +457,7 @@ lazy_static! {
         &["model", "version"]
     ).unwrap();
 
-    /// C1 (resource-leak-plan): callback dispatches dropped by the
+    /// Callback dispatches dropped by the
     /// concurrency gate (reason="concurrency") or cut by callbacks.timeout_secs
     /// (reason="timeout"). Callbacks are fire-and-forget; these counters make
     /// the loss visible.
@@ -457,17 +469,17 @@ lazy_static! {
         &["reason"]
     ).unwrap();
 
-    /// L4 (resource-leak-plan): open HTTP connections by transport
+    /// Open HTTP connections by transport
     /// (tcp|tls|uds). Connection-level observability was missing entirely —
     /// request-level metrics cannot see idle keep-alive connections, TLS
     /// handshakes, or slowloris holds. Incremented at accept, decremented
-    /// when the connection task ends (K1's reaper makes the decrement
+    /// when the connection task ends (the reaper makes the decrement
     /// observable on idle close).
     ///
     /// Blind spot: the tls series counts only POST-handshake connections
     /// (CountedTlsStream is constructed after the handshake completes), so a
     /// slowloris stall mid-handshake is invisible here. That phase is bounded
-    /// by the RN-1 handshake semaphore; observe it via the semaphore if
+    /// by the handshake semaphore; observe it via the semaphore if
     /// needed, not by widening this gauge's label set.
     pub static ref HTTP_CONNECTIONS: GaugeVec = GaugeVec::new(
         prometheus::Opts::new(
@@ -487,14 +499,14 @@ lazy_static! {
 }
 
 // Pre-allocated custom metric objects, indexed by numeric ID (from register_metric).
-// Vec shrinks only via M6b unload deregistration (swap_remove + index
+// Vec shrinks only via unload deregistration (swap_remove + index
 // fix-up); registration is idempotent (duplicate specs reuse existing index).
 lazy_static! {
     static ref CUSTOM_GAUGE_OBJECTS: std::sync::Mutex<Vec<GaugeVec>> = std::sync::Mutex::new(Vec::new());
     static ref CUSTOM_COUNTER_OBJECTS: std::sync::Mutex<Vec<CounterVec>> = std::sync::Mutex::new(Vec::new());
     static ref CUSTOM_HISTOGRAM_OBJECTS: std::sync::Mutex<Vec<HistogramVec>> = std::sync::Mutex::new(Vec::new());
     static ref CUSTOM_METRIC_INDEX: std::sync::Mutex<HashMap<String, (String, usize)>> = std::sync::Mutex::new(HashMap::new());
-    /// M6b: live (model, version) references per pre-registered family key
+    /// Live (model, version) references per pre-registered family key
     /// ("name:type") — a family object is deregistered once its last
     /// referencing version unloads (see deregister_unreferenced_custom_families).
     static ref CUSTOM_FAMILY_REFS: std::sync::Mutex<HashMap<String, std::collections::HashSet<(String, String)>>> =
@@ -560,10 +572,12 @@ pub fn register_metrics() -> Result<(), prometheus::Error> {
     REGISTRY.register(Box::new(SHUTDOWN_DRAIN_SECONDS.clone()))?;
     REGISTRY.register(Box::new(SHUTDOWN_STREAMS_CLOSED_TOTAL.clone()))?;
     REGISTRY.register(Box::new(SHUTDOWN_STREAMS_EVICTED_TOTAL.clone()))?;
-    // P10 (D40) + m4: ensemble streaming capacity gauge and batch-0/1
-    // histograms — unregistered collectors never reach /metrics.
+    // Ensemble streaming capacity gauge and batch-0/1 histograms —
+    // unregistered collectors never reach /metrics.
     REGISTRY.register(Box::new(ENSEMBLE_STREAMING_ACTIVE.clone()))?;
     REGISTRY.register(Box::new(ENSEMBLE_AUTOLOAD_WAIT.clone()))?;
+    REGISTRY.register(Box::new(ENSEMBLE_PIPELINE_CHANNEL_SATURATION.clone()))?;
+    REGISTRY.register(Box::new(ENSEMBLE_PIPELINE_CHAIN_DEPTH.clone()))?;
     REGISTRY.register(Box::new(ENSEMBLE_BIDI_AGGREGATE_BYTES.clone()))?;
     REGISTRY.register(Box::new(ENSEMBLE_BIDI_AGGREGATE_SECONDS.clone()))?;
     REGISTRY.register(Box::new(OTEL_SPANS_ENDED_TOTAL.clone()))?;
@@ -574,7 +588,7 @@ pub fn register_metrics() -> Result<(), prometheus::Error> {
     REGISTRY.register(Box::new(WORKER_SATURATION.clone()))?;
     REGISTRY.register(Box::new(HTTP_REQUEST_BODY_BYTES.clone()))?;
     REGISTRY.register(Box::new(HTTP_CONNECTIONS.clone()))?;
-    // Round2 B3: build info + process metrics. INFO is set here (not lazily)
+    // Build info + process metrics. INFO is set here (not lazily)
     // so it is exported from process start even before the first scrape.
     REGISTRY.register(Box::new(INFO.clone()))?;
     REGISTRY.register(Box::new(PROCESS_RSS_BYTES.clone()))?;
@@ -588,32 +602,37 @@ pub fn register_metrics() -> Result<(), prometheus::Error> {
     INFO.with_label_values(&[env!("CARGO_PKG_VERSION")])
         .set(1.0);
     REGISTRY.register(Box::new(CALLBACK_DISPATCH_DROPPED.clone()))?;
-    // M4: vendor-neutral accelerator families (fixed names, device+accel
+    // Vendor-neutral accelerator families (fixed names, device+accel
     // labels; empty until a worker reports — registration is ungated, the
     // record path is gated on features.accelerator_metrics).
     crate::metrics::accelerator::register(&REGISTRY)?;
     Ok(())
 }
 
-// ===== GIE/EPP 指标语义对齐（P2-1 扩展, D32）=====
+// ===== GIE/EPP metric semantic alignment =====
 //
-// `/metrics` 暴露语义对齐的 TotalQueuedRequests 与 KVCacheUtilization gauge，
-// 命名经 `metrics.metric_namespace` 可配置兼容 `vllm:*` 模式（vLLM 指标名
-// 2025–2026 发生过重命名，兼容层不硬编码 vllm 名——后缀是本服务的稳定语义
-// 名，namespace 是部署侧适配 EPP 的杠杆）。
+// `/metrics` exposes semantically aligned TotalQueuedRequests and
+// KVCacheUtilization gauges. The name is configurable through
+// `metrics.metric_namespace` for compatibility with the `vllm:*` pattern (vLLM
+// metric names were renamed in 2025–2026, so the compatibility layer does not
+// hardcode vllm names — the suffix is this service's stable semantic name,
+// while the namespace is the deployment-side lever for EPP adaptation).
 //
-// TotalQueuedRequests 映射既有 liteserver_queue_depth：在 inc/dec_queue_depth
-// 内同步镜像（构造上即同步，无双写漂移）。KVCacheUtilization 无 KV 概念，
-// 上报 N/A (NaN)。
+// TotalQueuedRequests mirrors the existing liteserver_queue_depth: the mirror
+// is updated synchronously inside inc/dec_queue_depth (synchronous by
+// construction, so there is no dual-write drift). KVCacheUtilization has no KV
+// concept and reports N/A (NaN).
 lazy_static! {
-    /// 已注册的 GIE TotalQueuedRequests gauge（namespace → vec）。生产只有
-    /// 一个 namespace（启动注册一次）；测试可注册多个——镜像写入全部，
-    /// 避免测试间注册顺序竞争。
+    /// Registered GIE TotalQueuedRequests gauges (namespace → vec). Production
+    /// has a single namespace (registered once at startup); tests may register
+    /// several — the mirror writes to all of them to avoid registration-order
+    /// races between tests.
     static ref GIE_TOTAL_QUEUED_REQUESTS: std::sync::RwLock<std::collections::HashMap<String, GaugeVec>> =
         std::sync::RwLock::new(std::collections::HashMap::new());
 }
 
-/// Prometheus metric name 的合法 namespace 段（`[a-zA-Z_:][a-zA-Z0-9_:]*`）。
+/// A valid namespace segment for a Prometheus metric name
+/// (`[a-zA-Z_:][a-zA-Z0-9_:]*`).
 pub(crate) fn is_valid_metric_namespace(ns: &str) -> bool {
     let mut chars = ns.chars();
     match chars.next() {
@@ -623,9 +642,11 @@ pub(crate) fn is_valid_metric_namespace(ns: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
 }
 
-/// 注册 GIE/EPP 语义 gauge：`{namespace}:total_queued_requests{model,version}`
-/// 与 `{namespace}:kv_cache_utilization`（NaN）。server 启动时调用一次；
-/// 重复注册同 namespace 幂等。非法 namespace 报错（启动配置快速失败）。
+/// Register the GIE/EPP semantic gauges:
+/// `{namespace}:total_queued_requests{model,version}` and
+/// `{namespace}:kv_cache_utilization` (NaN). Called once at server startup;
+/// re-registering the same namespace is idempotent. An invalid namespace
+/// returns an error so startup config fails fast.
 pub fn register_gie_metrics(namespace: &str) -> Result<(), prometheus::Error> {
     if !is_valid_metric_namespace(namespace) {
         return Err(prometheus::Error::Msg(format!(
@@ -638,7 +659,7 @@ pub fn register_gie_metrics(namespace: &str) -> Result<(), prometheus::Error> {
         .write()
         .unwrap_or_else(|e| e.into_inner());
     if guard.contains_key(namespace) {
-        return Ok(()); // 同 namespace 重复注册幂等
+        return Ok(()); // re-registering the same namespace is idempotent
     }
     let queued = GaugeVec::new(
         prometheus::Opts::new(
@@ -668,7 +689,7 @@ pub fn gather_metrics() -> String {
     buffer
 }
 
-// ===== Process & build info metrics (round2 B3) =====
+// ===== Process & build info metrics =====
 
 lazy_static! {
     /// Build info; always 1. Deployment/version identification for rollouts.
@@ -731,8 +752,8 @@ pub struct WorkerPidEntry {
     pub start_time: Option<u64>,
 }
 
-/// Defensive bound on the worker PID registry (AGG-1-style). Worker counts
-// are config-bounded in practice; the cap only guards against hook bugs.
+/// Defensive bound on the worker PID registry. Worker counts
+/// are config-bounded in practice; the cap only guards against hook bugs.
 pub const MAX_WORKER_PID_ENTRIES: usize = 4096;
 
 /// Insert into the worker PID registry, respecting MAX_WORKER_PID_ENTRIES.
@@ -926,17 +947,17 @@ pub fn record_request_end(model: &str, version: &str, status: &str, duration_sec
         .with_label_values(&[model, version])
         .observe(duration_secs);
     super::aggregator::TIMELINE.record_latency(model, version, duration_secs);
-    // P-TRACE C4: OTel metrics overlay (no-op unless telemetry.metrics_enabled +
+    // OTel metrics overlay (no-op unless telemetry.metrics_enabled +
     // feature). Exemplar-ready plumbing; opentelemetry_sdk 0.30 stubs exemplars.
     crate::telemetry::record_request_duration(status, duration_secs);
 }
 
 /// Constant label for reject-path recording when the requested (model,
-/// version) never resolved to a registry entry (A2, leak-gap-audit-0821):
+/// version) never resolved to a registry entry:
 /// such a pair is never unloaded, so remove_version_metrics never reaps its
 /// series and an unauthenticated client enumerating model names would grow
 /// REQUESTS_TOTAL / REQUEST_DURATION (a 14-bucket histogram per series)
-/// linearly and permanently — the Prometheus-side parity of the AGG-1
+/// linearly and permanently — the Prometheus-side parity of the
 /// TIMELINE cap. Registered pairs (any status, including not-ready/failed)
 /// keep their real labels: per-model reject observability is an intentional
 /// contract. The `~` is outside the valid model name charset (validation.rs:
@@ -954,7 +975,7 @@ pub fn reject_labels<'a>(registered: bool, model: &'a str, version: &'a str) -> 
     }
 }
 
-/// Record HTTP request body size with content-type and route labels (D11).
+/// Record HTTP request body size with content-type and route labels.
 pub fn record_request_body_bytes(content_type: &str, route: &str, size_bytes: usize) {
     HTTP_REQUEST_BODY_BYTES
         .with_label_values(&[content_type, route])
@@ -987,7 +1008,7 @@ pub fn dec_queue_depth(model: &str, version: &str) {
     mirror_gie_queued(model, version, -1.0);
 }
 
-/// Late-dec self-heal (audit 2026-08-22 B5): after remove_version_metrics
+/// Late-dec self-heal: after remove_version_metrics
 /// purges a series, a late paired dec (e.g. a detached send_batch task's
 /// InflightGuard dropping post-unload) would otherwise resurrect the series
 /// at -1 — and the next load of the same version would start the gauge at
@@ -1001,8 +1022,9 @@ fn floor_gauge_at_zero(g: &prometheus::Gauge) {
     }
 }
 
-/// GIE TotalQueuedRequests 镜像（构造上与 liteserver_queue_depth 同步，无双写
-/// 漂移）；register_gie_metrics 之前调用为 no-op。
+/// GIE TotalQueuedRequests mirror (synchronous with liteserver_queue_depth by
+/// construction, so there is no dual-write drift); a no-op before
+/// register_gie_metrics is called.
 fn mirror_gie_queued(model: &str, version: &str, delta: f64) {
     let guard = GIE_TOTAL_QUEUED_REQUESTS
         .read()
@@ -1014,23 +1036,24 @@ fn mirror_gie_queued(model: &str, version: &str, delta: f64) {
     }
 }
 
-// ===== 扩缩一等指标（P2-1 扩展）=====
+// ===== Autoscaling signal metrics =====
 
-/// 排队等待时长采样（提交 → 首次派发）。
+/// Queue wait time sample (submission → first dispatch).
 pub fn observe_queue_wait(model: &str, version: &str, secs: f64) {
     QUEUE_WAIT_SECONDS
         .with_label_values(&[model, version])
         .observe(secs);
 }
 
-/// Worker 饱和度（最热 worker 的并发 in-flight batch 数）。
+/// Worker saturation (concurrent in-flight batch count of the hottest worker).
 pub fn set_worker_saturation(model: &str, version: &str, value: f64) {
     WORKER_SATURATION
         .with_label_values(&[model, version])
         .set(value);
 }
 
-/// 已接受未完成请求数（in_flight_requests）增减。
+/// Increment/decrement the accepted-but-unfinished request count
+/// (in_flight_requests).
 pub fn inc_in_flight(model: &str, version: &str) {
     IN_FLIGHT_REQUESTS
         .with_label_values(&[model, version])
@@ -1052,8 +1075,8 @@ pub fn record_model_load(model: &str, version: &str, success: bool) {
         .inc();
 }
 
-/// G6: terminal status of a warmup run — the closed label set of
-/// `liteserver_model_warmup_total` (§6.5 #10: label values are closed enums).
+/// Terminal status of a warmup run — the closed label set of
+/// `liteserver_model_warmup_total` (label values are closed enums).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarmupStatus {
     Success,
@@ -1071,7 +1094,7 @@ impl WarmupStatus {
     }
 }
 
-/// G6: record one terminal warmup run — duration always observed (a failed
+/// Record one terminal warmup run — duration always observed (a failed
 /// run's wall time is diagnostic too), counter bumped by status.
 pub fn record_model_warmup(model: &str, version: &str, secs: f64, status: WarmupStatus) {
     MODEL_WARMUP_DURATION
@@ -1082,9 +1105,9 @@ pub fn record_model_warmup(model: &str, version: &str, secs: f64, status: Warmup
         .inc();
 }
 
-/// H2: outcome of a reload-failure restore with the previous config — the
+/// Outcome of a reload-failure restore with the previous config — the
 /// closed status label set of `liteserver_model_reload_restore_total`
-/// (§6.5 #10: label values are closed enums).
+/// (label values are closed enums).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadRestoreStatus {
     /// The version came back up with the previous config (service restored).
@@ -1102,7 +1125,7 @@ impl ReloadRestoreStatus {
     }
 }
 
-/// H2: record one restore attempt's terminal outcome.
+/// Record one restore attempt's terminal outcome.
 pub fn record_model_reload_restore(model: &str, version: &str, status: ReloadRestoreStatus) {
     MODEL_RELOAD_RESTORE_TOTAL
         .with_label_values(&[model, version, status.as_str()])
@@ -1121,29 +1144,29 @@ pub fn set_active_workers(model: &str, version: &str, count: f64) {
         .set(count);
 }
 
-/// P10 (D40): reflect the global streaming-DAG semaphore's in-use count.
+/// Reflect the global streaming-DAG semaphore's in-use count.
 pub fn set_ensemble_streaming_active(count: usize) {
     ENSEMBLE_STREAMING_ACTIVE.set(count as i64);
 }
 
-/// m4: sub-model autoload wait duration (histogram) — the dominant cold-TTFT
-/// term for ensemble DAGs (P6 tracks it).
+/// Sub-model autoload wait duration (histogram) — the dominant cold-TTFT
+/// term for ensemble DAGs.
 pub fn record_ensemble_autoload_wait_seconds(secs: f64) {
     ENSEMBLE_AUTOLOAD_WAIT.observe(secs);
 }
 
-/// m4 (§4.3): bidi upstream aggregation — bytes aggregated + elapsed time.
+/// Bidi upstream aggregation — bytes aggregated + elapsed time.
 pub fn record_ensemble_bidi_aggregate(bytes: usize, seconds: f64) {
     ENSEMBLE_BIDI_AGGREGATE_BYTES.observe(bytes as f64);
     ENSEMBLE_BIDI_AGGREGATE_SECONDS.observe(seconds);
 }
 
-/// m4 (§4.2): pipeline chain depth — streaming steps on the chain.
+/// Pipeline chain depth — streaming steps on the chain.
 pub fn record_ensemble_pipeline_chain_depth(depth: usize) {
     ENSEMBLE_PIPELINE_CHAIN_DEPTH.observe(depth as f64);
 }
 
-/// m4 (§4.2): cumulative time a chain hop's channel was FULL (backpressure).
+/// Cumulative time a chain hop's channel was FULL (backpressure).
 pub fn record_ensemble_pipeline_channel_saturation_seconds(secs: f64) {
     ENSEMBLE_PIPELINE_CHANNEL_SATURATION.observe(secs);
 }
@@ -1158,7 +1181,7 @@ pub fn remove_version_weight(model: &str, version: &str) {
     let _ = VERSION_WEIGHT.remove_label_values(&[model, version]);
 }
 
-/// P-WARM (§4.3): set per-version readiness (1 = serving Ready/Impaired,
+/// Set per-version readiness (1 = serving Ready/Impaired,
 /// 0 = not serving, incl. WarmingUp/Failed). Called from the health sync on
 /// every status transition so the gauge tracks the live state machine.
 pub fn set_model_ready(model: &str, version: &str, ready: bool) {
@@ -1167,12 +1190,12 @@ pub fn set_model_ready(model: &str, version: &str, ready: bool) {
         .set(if ready { 1.0 } else { 0.0 });
 }
 
-/// P-WARM: drop the readiness gauge label when a version is unloaded.
+/// Drop the readiness gauge label when a version is unloaded.
 pub fn remove_model_ready(model: &str, version: &str) {
     let _ = MODEL_READY.remove_label_values(&[model, version]);
 }
 
-/// Round2 B2: drop every per-(model,version) series on version unload.
+/// Drop every per-(model,version) series on version unload.
 /// Long-running servers (tune/profile campaigns cycle many versions)
 /// otherwise grow the in-process label set without bound; Prometheus keeps
 /// the scraped history — the series simply goes stale (standard target
@@ -1181,11 +1204,11 @@ pub fn remove_model_ready(model: &str, version: &str) {
 ///
 /// Scope: built-in per-version families + the GIE queued mirror + the
 /// worker-reported dynamic families and pre-registered custom families
-/// (PROM-1) + ENSEMBLE_STEP_LATENCY (M8: its model/version labels belong to
+/// + ENSEMBLE_STEP_LATENCY (its model/version labels belong to
 /// the step's sub-model and age out with the *sub-model's* unload — this
 /// purge IS that aging path). Deliberately excluded: MODEL_LOAD_TOTAL (the
 /// load/unload event log — the one series operators query *after* an
-/// unload), VERSION_SWITCHES_TOTAL (routing history, aged per B16).
+/// unload), VERSION_SWITCHES_TOTAL (routing history, aged separately).
 pub fn remove_version_metrics(model: &str, version: &str) {
     let families = REGISTRY.gather();
     macro_rules! purge {
@@ -1349,7 +1372,7 @@ pub fn remove_version_metrics(model: &str, version: &str) {
         ["model", "version"]
     );
     purge!(BATCH_SIZE, "liteserver_batch_size", ["model", "version"]);
-    // M8: sub-model unload ages out its ensemble step-latency series
+    // Sub-model unload ages out its ensemble step-latency series
     // (ensemble/step/depth values enumerated via gather).
     purge!(
         ENSEMBLE_STEP_LATENCY,
@@ -1364,7 +1387,7 @@ pub fn remove_version_metrics(model: &str, version: &str) {
     for g in guard.values() {
         let _ = g.remove_label_values(&[model, version]);
     }
-    // PROM-1: worker-reported dynamic families (prefill_ms / decode_ms /
+    // Worker-reported dynamic families (prefill_ms / decode_ms /
     // tokens_generated_total + worker gauges/counters/histograms) and the
     // pre-registered custom metric objects. Only the (model, version) SERIES
     // are dropped — the family objects/index are process-global and shared.
@@ -1428,7 +1451,7 @@ pub fn remove_version_metrics(model: &str, version: &str) {
         "liteserver_model_reload_restore_total",
         ["model", "version", "status"]
     );
-    // B16: routing history ages out for the unloaded version — purge
+    // Routing history ages out for the unloaded version — purge
     // VERSION_SWITCHES_TOTAL series whose from OR to names it (the standard
     // purge's model+version filter can't match its label shape). Series
     // between surviving versions stay.
@@ -1454,16 +1477,16 @@ pub fn remove_version_metrics(model: &str, version: &str) {
             }
         }
     }
-    // M6b: deregister pre-registered custom FAMILY OBJECTS whose last live
+    // Deregister pre-registered custom FAMILY OBJECTS whose last live
     // (model, version) reference just unloaded (series purge above only
     // drops the label sets).
     deregister_unreferenced_custom_families(model, version);
 }
 
-/// B6 (leak-gap-audit-0821): deregister ONLY the custom-metric state of a
+/// Deregister ONLY the custom-metric state of a
 /// version — the failed-load funnels use this instead of the full
 /// remove_version_metrics purge: a Failed version stays in the registry
-/// (D33) and its built-in series (warmup outcome, rejects) are live
+/// and its built-in series (warmup outcome, rejects) are live
 /// observability, but its custom FAMILY OBJECTS and refs must not leak
 /// (a Failed version never sees the unload-time purge).
 pub(crate) fn remove_custom_version_metrics(model: &str, version: &str) {
@@ -1549,7 +1572,7 @@ pub fn record_ensemble_step_latency(
 
 // ===== Streaming metrics =====
 
-/// L4: HTTP connection-level gauge. `transport` is one of tcp|tls|uds.
+/// HTTP connection-level gauge. `transport` is one of tcp|tls|uds.
 /// Not gated on streaming_metrics — connection accounting is a server-level
 /// resource signal, not a per-stream feature.
 pub fn record_http_connection_open(transport: &str) {
@@ -1560,8 +1583,9 @@ pub fn record_http_connection_close(transport: &str) {
     HTTP_CONNECTIONS.with_label_values(&[transport]).dec();
 }
 
-/// `stream_id`/`decoupled` 仅用于 G5 生命周期日志(metrics label 不含)。
-/// 门控继承:调用点都在 `if stream_metrics` 内。
+/// `stream_id`/`decoupled` are used only for the stream lifecycle log (they are
+/// not metric labels). Gating is inherited: every call site is inside
+/// `if stream_metrics`.
 pub fn record_stream_open(
     model: &str,
     version: &str,
@@ -1572,7 +1596,7 @@ pub fn record_stream_open(
     STREAMING_CONNECTIONS
         .with_label_values(&[model, version, protocol])
         .inc();
-    // G5:流 open 生命周期事件。
+    // Stream open lifecycle event.
     tracing::info!(
         model,
         version,
@@ -1587,8 +1611,9 @@ pub fn record_stream_chunk(model: &str, version: &str, protocol: &str) {
     STREAMING_CHUNKS_TOTAL
         .with_label_values(&[model, version, protocol])
         .inc();
-    // G2:OTel 流式镜像(双重门控:调用点在 streaming_metrics 内,OTel 侧
-    // metrics_enabled 关时 meter 为 no-op)。
+    // OTel streaming mirror (double-gated: the call site is inside
+    // streaming_metrics, and on the OTel side the meter is a no-op when
+    // metrics_enabled is off).
     crate::telemetry::record_stream_chunks(protocol, 1);
 }
 
@@ -1598,42 +1623,45 @@ pub fn record_stream_close(model: &str, version: &str, protocol: &str) {
         .dec();
 }
 
-// ===== S1/S2 (批次 1):流收口统一记录 =====
+// ===== Unified stream-close recording =====
 
-/// 流关闭收口枚举(评审优化):各"静默 break"点**只置 reason**,close 收口统一
-/// 消费。family 映射 + cancelled(S2)/errors(S4,批次 3)/duration/bytes(S6,
-/// 批次 3)单一来源;G5 close 日志的 reason 同源。HTTP 路径 family 由
-/// [`StreamCloseReason::status_family`] 派生;gRPC 的 Error 帧按其 grpc code
-/// 映射覆盖(既有语义,不在此枚举内)。
+/// Stream-close reason enum: each "silent break" point only **sets the
+/// reason**, and the close funnel consumes it centrally. The family mapping
+/// plus cancelled/errors/duration/bytes all come from this single source, and
+/// the close log uses the same reason. On the HTTP path the family is derived
+/// from [`StreamCloseReason::status_family`]; gRPC Error frames override it
+/// with their grpc code mapping (existing semantics, not covered by this enum).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamCloseReason {
-    /// 正常 Done 帧完成。
+    /// Completed normally with a Done frame.
     Done,
-    /// Error 帧 / worker 报错。
+    /// Error frame / worker-reported error.
     Error,
-    /// 客户端中断(下游 send 失败 / 断开 / decoupled cancel 帧)。
+    /// Client interruption (downstream send failure / disconnect / decoupled
+    /// cancel frame).
     Cancel,
-    /// 整体 deadline 超时(RecvElapsed::Deadline)。
+    /// Overall deadline timeout (RecvElapsed::Deadline).
     Deadline,
-    /// chunk idle 超时(RecvElapsed::Idle)。
+    /// Chunk idle timeout (RecvElapsed::Idle).
     Idle,
-    /// worker 无 Done 直接 EOF。
+    /// Worker EOF without a Done frame.
     WorkerEof,
-    /// WS 协议违规(decoupled 数据帧 / 未知控制帧)。
+    /// WS protocol violation (decoupled data frame / unknown control frame).
     Protocol,
-    /// writer 任务 panic(仅 WS 可达)。
+    /// Writer task panic (reachable only over WS).
     Panic,
-    /// m7 (D20): ensemble streaming step produced a binary chunk on a text
+    /// Ensemble streaming step produced a binary chunk on a text
     /// endpoint (SSE/OpenAI) after the stream opened — closed with an Error
-    /// frame; the static D7 binary-flag 400 was not set for this model.
+    /// frame; the static binary-flag 400 was not set for this model.
     TypeMismatch,
 }
 
 impl StreamCloseReason {
-    /// D7 family 映射:done/cancel→2xx;error/deadline/idle/panic/worker_eof→5xx;
-    /// protocol→4xx。gRPC 的 Error 帧除外(按其 grpc code 映射)。
-    /// G5:worker_eof 自 2xx 移入 5xx——worker 中途死亡(回收/健康强杀/unload)
-    /// 是服务端故障,不得在指标上与正常结束(Done)混淆。
+    /// Family mapping: done/cancel→2xx; error/deadline/idle/panic/worker_eof
+    /// →5xx; protocol→4xx. gRPC Error frames are the exception (mapped by
+    /// their grpc code). worker_eof moved from 2xx to 5xx — a worker dying
+    /// mid-stream (recycle/health kill/unload) is a server-side failure and
+    /// must not be conflated with a normal end (Done) in the metrics.
     pub fn status_family(self) -> &'static str {
         match self {
             StreamCloseReason::Done | StreamCloseReason::Cancel => "2xx",
@@ -1647,9 +1675,9 @@ impl StreamCloseReason {
         }
     }
 
-    /// S4:errors kind 映射——error→worker_error、deadline→deadline、
-    /// idle→idle、protocol→protocol、panic→panic(仅 WS 可达)、
-    /// worker_eof→worker_eof(G5);cancel/done 不进 errors(None)。
+    /// Error-kind mapping: error→worker_error, deadline→deadline,
+    /// idle→idle, protocol→protocol, panic→panic (reachable only over WS),
+    /// worker_eof→worker_eof; cancel/done do not enter errors (None).
     pub fn error_kind(self) -> Option<&'static str> {
         match self {
             StreamCloseReason::Error => Some("worker_error"),
@@ -1664,17 +1692,20 @@ impl StreamCloseReason {
     }
 }
 
-/// 流 close 收口(S1/S2/S4/S6):无条件 `record_request_end`(不门控);门控内
-/// (streaming_metrics)记 cancelled(S2)、errors(S4)、duration/bytes(S6)与
-/// `record_stream_close`。
-/// `protocol` 是 cancelled 的 label(批次 1,既有 protocol 值);`stream_kind`
-/// 是 S5 的 6 值封闭枚举,供 errors/duration/bytes 使用(D2:既有 protocol
-/// label 值不改)。`output_bytes` 是流内 Σ chunk.data.len()(chunk 处累加)。
-/// `chunks` 是流内 chunk 数(同处累加,仅 G5 close 日志字段,非 metric label;
-/// WS writer panic 臂传 0——panic 时不可知,与 output_bytes 同)。
-/// `family` 由调用方传:HTTP 用 `reason.status_family()`,gRPC 的 Error 帧
-/// 按 grpc code 映射覆盖(既有语义)。exactly-once 由任务尾部单一收口保证。
-#[allow(clippy::too_many_arguments)] // metrics 收口 API:参数即 label/事件字段,struct 化改全部调用点
+/// Stream-close funnel: unconditional `record_request_end` (not gated); when
+/// gated (streaming_metrics) also records cancelled, errors, duration/bytes,
+/// and `record_stream_close`.
+/// `protocol` is the label for cancelled (existing protocol values);
+/// `stream_kind` is the six-value closed enum used by errors/duration/bytes
+/// (existing protocol label values are unchanged). `output_bytes` is the
+/// in-stream Σ chunk.data.len() (accumulated at each chunk). `chunks` is the
+/// in-stream chunk count (accumulated at the same place; only a close-log
+/// field, not a metric label; the WS writer panic arm passes 0 because it is
+/// unknown at panic time, same as output_bytes). `family` is supplied by the
+/// caller: HTTP uses `reason.status_family()`, while gRPC Error frames
+/// override it with their grpc code mapping (existing semantics). Exactly-once
+/// is guaranteed by the single funnel at the end of the task.
+#[allow(clippy::too_many_arguments)] // metrics funnel API: parameters are labels/event fields; struct-izing would change every call site
 pub fn record_stream_terminal(
     model: &str,
     version: &str,
@@ -1689,8 +1720,9 @@ pub fn record_stream_terminal(
 ) {
     let duration_secs = open_time.elapsed().as_secs_f64();
     record_request_end(model, version, family, duration_secs);
-    // G5:流 close 生命周期事件(reason 即收口枚举,单一来源);error/cancel
-    // 降级 warn。不门控——排查通道,metrics 关时仍可见。
+    // Stream close lifecycle event (reason is the close-reason enum, a single
+    // source); error/cancel are logged at warn. Not gated — this is a
+    // troubleshooting channel, still visible when metrics are off.
     tracing::info!(
         model,
         version,
@@ -1721,7 +1753,8 @@ pub fn record_stream_terminal(
         STREAM_DURATION_SECONDS
             .with_label_values(&[model, version, stream_kind])
             .observe(duration_secs);
-        // G2:OTel 流式镜像(双重门控:streaming_metrics ∩ telemetry.metrics_enabled)。
+        // OTel streaming mirror (double-gated: streaming_metrics ∩
+        // telemetry.metrics_enabled).
         crate::telemetry::record_stream_duration(stream_kind, duration_secs);
         if output_bytes > 0 {
             STREAM_OUTPUT_BYTES_TOTAL
@@ -1732,10 +1765,13 @@ pub fn record_stream_terminal(
     }
 }
 
-/// S1(b)/D7:open 前的早期拒绝也计一次请求(对齐 gRPC wrapper 双点语义)。
-/// family 由调用方按 `AppError::http_status` 映射;version 未解析时传请求
-/// 原值(可为空串)。与 close 收口互斥——open 失败不会抵达收口点,无重复计数。
-/// Round2 A6:同时记专属 counter(reason 有界:concurrency_limit|early_reject)。
+/// Early rejection before open also counts as one request (matching the
+/// two-point semantics of the gRPC wrapper). `family` is mapped by the caller
+/// from `AppError::http_status`; when the version is unresolved, the request's
+/// raw value is passed (it may be an empty string). Mutually exclusive with the
+/// close funnel — a failed open never reaches the funnel, so there is no
+/// double counting. Also records the dedicated counter (bounded reason:
+/// concurrency_limit|early_reject).
 pub fn record_stream_rejected(
     model: &str,
     version: &str,
@@ -1785,7 +1821,7 @@ pub fn observe_batch_size(model: &str, version: &str, size: usize) {
 // ===== Custom metrics from Python workers =====
 
 /// Record metrics reported by a Python worker, tagged by the serving
-/// (model, version) of the response (§4.6).
+/// (model, version) of the response.
 pub fn record_worker_metrics(
     model: &str,
     version: &str,
@@ -1842,7 +1878,7 @@ pub fn record_worker_metrics(
                 .with_label_values(&[model, version])
                 .inc_by(m.tokens_generated as f64);
         }
-        // M4: device-scoped accelerator readings ride the same piggyback
+        // Device-scoped accelerator readings ride the same piggyback
         // channel but are NOT (model, version) tagged — the neutral families
         // key on (device, accel) only.
         if !m.accelerator.is_empty() {
@@ -1883,7 +1919,7 @@ fn custom_family_name(name: &str, metric_type: &str) -> Option<String> {
 /// Pre-register custom metric objects during model setup.
 /// Each spec is (name, type) where type is "gauge", "counter", or "histogram".
 /// Objects are stored in order — the index IS the numeric ID used at record time.
-/// M6b: (model, version) is recorded as a live reference of every declared
+/// (model, version) is recorded as a live reference of every declared
 /// family; the family object is deregistered when its last referencing
 /// version unloads (remove_version_metrics).
 pub fn register_custom_metrics(model: &str, version: &str, specs: &[(&str, &str)]) {
@@ -2002,7 +2038,7 @@ pub fn register_custom_metrics(model: &str, version: &str, specs: &[(&str, &str)
     );
 }
 
-/// M6b: drop this version's reference on every pre-registered custom family;
+/// Drop this version's reference on every pre-registered custom family;
 /// a family whose last live reference is gone is deregistered (index entry,
 /// object Vec slot, REGISTRY registration). The numeric-ID index is
 /// positional, so swap_remove is paired with a fix-up of the moved object's
@@ -2175,7 +2211,7 @@ pub fn record_stream_ttft(model: &str, version: &str, protocol: &str, ttft_secs:
     STREAMING_TTFT
         .with_label_values(&[model, version, protocol])
         .observe(ttft_secs);
-    // G2:OTel 镜像。
+    // OTel mirror.
     crate::telemetry::record_stream_ttft(protocol, ttft_secs);
 }
 
@@ -2183,7 +2219,7 @@ pub fn record_stream_tbt(model: &str, version: &str, protocol: &str, tbt_secs: f
     STREAMING_TBT
         .with_label_values(&[model, version, protocol])
         .observe(tbt_secs);
-    // G2:OTel 镜像。
+    // OTel mirror.
     crate::telemetry::record_stream_tbt(protocol, tbt_secs);
 }
 
@@ -2202,7 +2238,7 @@ pub fn set_worker_health(model: &str, version: &str, worker_id: usize, healthy: 
         .set(if healthy { 1.0 } else { 0.0 });
 }
 
-/// Per-worker inference dispatch count (P6 GetModelStats). Incremented at every
+/// Per-worker inference dispatch count (GetModelStats). Incremented at every
 /// dispatch site: the queue's batch dispatch (unary infer) and the gRPC direct
 /// paths (batch/stream/bidi). `count` = logical inferences in the dispatch
 /// (batch size for batched sends, 1 for a stream/bidi open).
@@ -2221,7 +2257,7 @@ pub fn worker_inference_count(model: &str, version: &str, worker_id: usize) -> u
         .get() as u64
 }
 
-/// G1/Q1 observability: streams force-evicted by a rolling-recycle
+/// Streams force-evicted by a rolling-recycle
 /// stream-drain timeout. A rising value means long streams are being cut —
 /// tune `recycle_stream_drain_timeout_secs` or `max_requests`.
 pub fn record_recycle_streams_evicted(model: &str, version: &str, count: u64) {
@@ -2237,7 +2273,7 @@ pub fn set_draining(draining: bool) {
     DRAINING.set(if draining { 1 } else { 0 });
 }
 
-/// Q2-at-shutdown observability: drain duration (shutdown start → HTTP/gRPC
+/// Shutdown drain observability: drain duration (shutdown start → HTTP/gRPC
 /// drain finished). Compare against `graceful_timeout`: a value pinned at
 /// the timeout means the backstop fired.
 pub fn record_shutdown_drain(seconds: f64) {
@@ -2508,7 +2544,7 @@ mod tests {
         );
     }
 
-    /// P1 PROM-1 evidence (project-resource-leak-sweep-0815.md): worker-reported
+    /// Worker-reported
     /// families (`lite_server_prefill_ms`/`decode_ms`/`tokens_generated_total`,
     /// created at :1055-1096) and pre-registered custom families
     /// (`register_custom_metrics` :1103-1160) are DELIBERATELY excluded from the
@@ -2581,7 +2617,7 @@ mod tests {
         }
     }
 
-    /// M8 evidence (resource-leak sweep 2026-08-16): ENSEMBLE_STEP_LATENCY
+    /// ENSEMBLE_STEP_LATENCY
     /// carries a (ensemble, step, model, version, depth) label set, but
     /// `remove_version_metrics` never purges this family — the family's own
     /// doc comment promises the series "age out on sub-model unload" while no
@@ -2616,7 +2652,7 @@ mod tests {
         );
     }
 
-    /// G6: warmup runs must be observable — a duration histogram plus a
+    /// Warmup runs must be observable — a duration histogram plus a
     /// closed-enum status counter, both per (model, version).
     #[test]
     fn warmup_metrics_record_duration_and_classify_status() {
@@ -2649,7 +2685,7 @@ mod tests {
         );
     }
 
-    /// G6 (§6.5 #11): the warmup families carry (model, version) labels, so
+    /// The warmup families carry (model, version) labels, so
     /// they must join the remove_version_metrics purge list — unloading a
     /// version must not leave warmup series behind.
     #[test]
@@ -2673,7 +2709,7 @@ mod tests {
         );
     }
 
-    /// M6b evidence (resource-leak sweep 2026-08-16): `remove_version_metrics`
+    /// `remove_version_metrics`
     /// purges the (model, version) SERIES (so the sibling test
     /// `test_worker_metric_series_survive_version_purge` passes), but the
     /// pre-registered custom metric FAMILY OBJECTS — the entries in
@@ -2718,7 +2754,7 @@ mod tests {
             "precondition: the (model, version) reference must be recorded"
         );
         // Unload the model: its family object + index entry must be removed
-        // (no other model references it). Pre-M6b code never deregistered a
+        // (no other model references it). Earlier code never deregistered a
         // family object — both survived forever.
         remove_version_metrics(model, version);
         assert!(
@@ -2747,7 +2783,7 @@ mod tests {
         );
     }
 
-    /// Custom-metric id misattribution (found during M6b review, 2026-08-16):
+    /// Custom-metric id misattribution:
     /// worker-side `metric_id` is a PER-TYPE ordinal within the worker's own
     /// declaration order (python api.py `register_metric`), while the
     /// CUSTOM_*_OBJECTS vecs are PROCESS-GLOBAL. Recording indexes the global
@@ -2805,7 +2841,7 @@ mod tests {
         );
     }
 
-    /// Shared-family refcount gap (audit 2026-08-20): two versions declaring
+    /// Shared-family refcount gap: two versions declaring
     /// the SAME custom metric name (the common rolling-deploy shape — v1 and
     /// v2 of one model export the same metric) share one family object.
     /// Unloading BOTH versions must deregister the family.
@@ -2867,7 +2903,7 @@ mod tests {
         );
     }
 
-    /// B16 (leak-gap-audit-0821): VERSION_SWITCHES_TOTAL is excluded from
+    /// VERSION_SWITCHES_TOTAL is excluded from
     /// the standard purge because its from/to labels don't match the
     /// version filter — but with N versions churning, N² series then stay
     /// forever. The routing-history argument holds only for LIVE versions:
@@ -2936,7 +2972,7 @@ mod tests {
         );
     }
 
-    /// Audit (2026-08-22, resource-leak/observability sweep): a `dec` that
+    /// A `dec` that
     /// lands AFTER `remove_version_metrics` has purged the series must not
     /// resurrect it at -1. Trigger: unload grace times out with requests in
     /// flight (lifecycle.rs warns "unloading anyway"), `drain.abort()` kills
@@ -3002,7 +3038,7 @@ mod tests {
         );
     }
 
-    // ===== Audit: B3 — mutex poisoning in record_worker_metrics =====
+    // ===== Mutex poisoning in record_worker_metrics =====
 
     /// `record_worker_metrics` recovers from a poisoned `CUSTOM_GAUGES` mutex
     /// via `unwrap_or_else(|e| e.into_inner())`, consistent with other
@@ -3035,7 +3071,7 @@ mod tests {
         record_worker_metrics("poison_m", "1", Some(&metrics));
     }
 
-    // ===== Audit: B1 — worker metrics recorded exactly once per request =====
+    // ===== Worker metrics recorded exactly once per request =====
 
     /// Regression test for the double-recording defect: `record_worker_metrics`
     /// used to be called from **two** call sites for every non-streaming
@@ -3085,7 +3121,7 @@ mod tests {
         );
     }
 
-    // ===== Audit: B4 — record_request_end is a plain synchronous fn =====
+    // ===== record_request_end is a plain synchronous fn =====
 
     /// `record_request_end` performs only synchronous operations
     /// (`REQUESTS_TOTAL.inc()`, `REQUEST_DURATION.observe()`, and
@@ -3128,7 +3164,7 @@ mod tests {
         record_custom_metrics("poison_cm_model", "1", &gauges, &[], &[]);
     }
 
-    // ===== P2-1 扩展: GIE/EPP 指标语义对齐 =====
+    // ===== GIE/EPP metric semantic alignment =====
 
     #[test]
     fn should_expose_total_queued_requests_under_configured_namespace() {
@@ -3162,7 +3198,7 @@ mod tests {
 
     #[test]
     fn should_expose_kv_cache_utilization_as_nan() {
-        // lite-server 无 KV cache 概念——按 D32 上报 N/A (NaN)。
+        // lite-server has no KV-cache concept — report N/A (NaN).
         register_gie_metrics("gie_p21c").unwrap();
         let output = gather_metrics();
         assert!(
@@ -3194,7 +3230,7 @@ mod tests {
         assert!(register_gie_metrics("vllm").is_ok());
     }
 
-    // ===== P2-1 扩展: 扩缩一等指标 =====
+    // ===== Autoscaling signal metrics =====
 
     #[test]
     fn should_record_in_flight_requests_gauge() {
@@ -3238,13 +3274,13 @@ mod tests {
         );
     }
 
-    // ===== S1/S2: StreamCloseReason 收口 + record_stream_terminal =====
+    // ===== StreamCloseReason funnel + record_stream_terminal =====
 
     #[test]
     fn stream_close_reason_maps_status_family() {
         use StreamCloseReason::*;
         assert_eq!(Done.status_family(), "2xx");
-        // G5: a worker dying mid-stream is a server-side failure, NOT a
+        // A worker dying mid-stream is a server-side failure, NOT a
         // clean end — it must be distinguishable from Done in the metrics.
         assert_eq!(WorkerEof.status_family(), "5xx");
         assert_eq!(Cancel.status_family(), "2xx");
@@ -3255,7 +3291,7 @@ mod tests {
         assert_eq!(Protocol.status_family(), "4xx");
     }
 
-    /// S1 不门控:streaming_metrics=false 时 record_request_end 仍须记录。
+    /// Not gated: record_request_end must still record when streaming_metrics=false.
     #[test]
     fn record_stream_terminal_records_request_end_ungated() {
         let model = "term_ungated";
@@ -3285,7 +3321,7 @@ mod tests {
         );
     }
 
-    /// S2/D1 门控开:cancel → cancelled +1,requests 保持 2xx,close 递减连接。
+    /// Gated on: cancel → cancelled +1, requests stay 2xx, close decrements connections.
     #[test]
     fn record_stream_terminal_cancel_counts_when_gated() {
         let model = "term_cancel_on";
@@ -3335,7 +3371,7 @@ mod tests {
         );
     }
 
-    /// D9 门控关:cancelled 与 record_stream_close 都不记录,requests_total 仍记录。
+    /// Gated off: neither cancelled nor record_stream_close records, but requests_total still does.
     #[test]
     fn record_stream_terminal_cancel_not_counted_when_gated_off() {
         let model = "term_cancel_off";
@@ -3385,7 +3421,7 @@ mod tests {
         );
     }
 
-    /// D7:WS 协议违规 → 4xx family。
+    /// WS protocol violation → 4xx family.
     #[test]
     fn record_stream_terminal_protocol_maps_4xx() {
         let model = "term_proto";
@@ -3414,7 +3450,7 @@ mod tests {
         );
     }
 
-    /// WS writer panic(仅 WS 可达)→ 5xx。
+    /// WS writer panic (reachable only over WS) → 5xx.
     #[test]
     fn record_stream_terminal_panic_maps_5xx() {
         let model = "term_panic";
@@ -3443,12 +3479,14 @@ mod tests {
         );
     }
 
-    /// S7/D8:REQUEST_DURATION 桶追加 30/60/120——S1 落地后分钟级流时长经
-    /// record_request_end 进入该 histogram,不能全落 +Inf(旧桶顶 10s)。
+    /// REQUEST_DURATION buckets extended to 30/60/120: minute-scale stream
+    /// durations now flow into this histogram via record_request_end, so they
+    /// must not all land in +Inf (the old 10s top).
     #[test]
     fn request_duration_buckets_extend_to_minute_streams() {
-        // gather 走 REGISTRY——先注册(AlreadyReg 忽略,aggregator 测试同款
-        // 先例);否则单独/子集运行时 family 缺失(B4 修复)。
+        // gather reads REGISTRY — register first (AlreadyReg is ignored, matching
+        // the aggregator-test precedent); otherwise the family is missing when
+        // this test runs alone or as part of a subset.
         let _ = register_metrics();
         let model = "dur_minute_m";
         let version = "1";
@@ -3478,7 +3516,9 @@ mod tests {
                 le30.get_cumulative_count() >= 1,
                 "15s observation must land in le=30 bucket"
             );
-            // gather 不输出显式 +Inf 桶——用总样本数对比 le30 累积计数证明无溢出。
+            // gather does not emit an explicit +Inf bucket — compare the total
+            // sample count against the le30 cumulative count to prove no
+            // overflow.
             assert_eq!(
                 hist.get_sample_count(),
                 le30.get_cumulative_count(),
@@ -3488,7 +3528,8 @@ mod tests {
         assert!(found, "histogram series for {model} not found");
     }
 
-    /// gather 指定 model/version 序列的直方图桶累积计数(不存在/未观测 → 0)。
+    /// Cumulative histogram bucket count for the given model/version series in
+    /// gather (missing/unobserved → 0).
     fn histogram_bucket_count(metric_name: &str, model: &str, le: f64) -> u64 {
         let families = REGISTRY.gather();
         let family = families
@@ -3512,10 +3553,12 @@ mod tests {
         0
     }
 
-    /// S7:TTFT 桶追加 5/10/30/60——大模型冷启动 TTFT>2.5s(旧桶顶)不落 +Inf。
+    /// TTFT buckets extended to 5/10/30/60: large-model cold-start TTFT above
+    /// the old 2.5s top no longer lands in +Inf.
     #[test]
     fn streaming_ttft_buckets_extend_for_cold_start() {
-        // 同上:先注册,单独/子集运行不依赖其他测试的注册副作用(B4 修复)。
+        // As above: register first so running alone or as part of a subset does
+        // not depend on another test's registration side effects.
         let _ = register_metrics();
         let model = "ttft_bucket_m";
         let version = "1";
@@ -3527,8 +3570,9 @@ mod tests {
         );
     }
 
-    /// Round2 B4:ENSEMBLE_STEP_LATENCY 桶追加 10/30/60——冷启动子模型/慢
-    /// step >5s(旧桶顶)不落 +Inf,与 S7 REQUEST_DURATION/TTFT 同模式。
+    /// ENSEMBLE_STEP_LATENCY buckets extended to 10/30/60: cold-start
+    /// sub-models and slow steps over the old 5s top no longer land in +Inf,
+    /// matching the REQUEST_DURATION/TTFT pattern.
     #[test]
     fn ensemble_step_latency_buckets_extend_past_5s() {
         let _ = register_metrics();
@@ -3541,9 +3585,9 @@ mod tests {
         );
     }
 
-    // ===== Round2 A6: dedicated stream rejection counter =====
+    // ===== Dedicated stream rejection counter =====
 
-    /// Concurrency-limit rejections (P10, ensemble streaming DAG cap) must be
+    /// Concurrency-limit rejections (ensemble streaming DAG cap) must be
     /// visible apart from other 4xx: they signal capacity exhaustion (scale
     /// up), not client errors. requests_total keeps its record (backward
     /// compat); the dedicated counter carries a bounded `reason` label.
@@ -3586,7 +3630,7 @@ mod tests {
         );
     }
 
-    // ===== Round2 B2: version-unload label cleanup =====
+    // ===== Version-unload label cleanup =====
 
     /// Unloading a version must remove every per-(model,version) series —
     /// long-running servers (tune/profile campaigns cycle many versions)
@@ -3606,7 +3650,7 @@ mod tests {
         record_worker_inference(model, version, 0, 3);
         record_stream_rejected(model, version, "4xx", 0.001, "concurrency_limit");
         inc_health_check(model, version, "ok");
-        // H2: the reload-restore counter is a per-version family and must be
+        // The reload-restore counter is a per-version family and must be
         // covered by the purge (seeded here so the leftover check below
         // proves it).
         record_model_reload_restore(model, version, ReloadRestoreStatus::Restored);
@@ -3655,8 +3699,8 @@ mod tests {
         );
     }
 
-    /// H2: the reload-restore counter records both outcomes under the closed
-    /// status label set (§6.5 #10) and is aged out by remove_version_metrics
+    /// The reload-restore counter records both outcomes under the closed
+    /// status label set and is aged out by remove_version_metrics
     /// like every other per-version family.
     #[test]
     fn reload_restore_counter_records_by_outcome_and_is_purged() {
@@ -3698,7 +3742,7 @@ mod tests {
         assert_eq!(leftover, 0, "restore series must be purged on unload");
     }
 
-    // ===== Round2 B3: info + process metrics =====
+    // ===== Info + process metrics =====
 
     fn gather_family_value(metric_name: &str) -> Option<f64> {
         REGISTRY
@@ -3941,7 +3985,7 @@ mod tests {
         clear_worker_pids(mb, v);
     }
 
-    /// Registry insert is capped (AGG-1-style bound); overwriting an existing
+    /// Registry insert is capped; overwriting an existing
     /// key is always allowed, even at the cap.
     #[test]
     fn should_reject_registry_insert_beyond_cap() {
@@ -3983,10 +4027,11 @@ mod tests {
         ));
     }
 
-    /// S7:TBT 桶追加 1/2.5/5——慢解码 chunk 间隔不落 +Inf(旧桶顶 0.5s)。
+    /// TBT buckets extended to 1/2.5/5: slow-decode chunk intervals no longer
+    /// land in +Inf (the old 0.5s top).
     #[test]
     fn streaming_tbt_buckets_extend_for_slow_decode() {
-        // 同上:先注册(B4 修复)。
+        // As above: register first.
         let _ = register_metrics();
         let model = "tbt_bucket_m";
         let version = "1";
@@ -3998,12 +4043,14 @@ mod tests {
         );
     }
 
-    // ===== G1 (批次 4):OPEN_CONNECTIONS 死代码已删除 =====
+    // ===== OPEN_CONNECTIONS dead code removed =====
 
-    /// G1:删除后 gather 不再暴露 open_connections(编译级 + 输出级双重保证)。
+    /// After removal, gather no longer exposes open_connections (guaranteed at
+    /// both the compile and output level).
     #[test]
     fn open_connections_removed_from_gather() {
-        // 先注册——否则空注册表下断言恒真(子集运行空转,B4 修复)。
+        // Register first — otherwise the assertion is vacuously true on an empty
+        // registry (a no-op when running a subset).
         let _ = register_metrics();
         let output = gather_metrics();
         assert!(
@@ -4013,7 +4060,7 @@ mod tests {
         );
     }
 
-    // ===== S4/S5/S6 (批次 3):errors 计数 + stream_kind label + duration/bytes =====
+    // ===== Error counts + stream_kind label + duration/bytes =====
 
     #[test]
     fn stream_close_reason_maps_error_kind() {
@@ -4024,12 +4071,12 @@ mod tests {
         assert_eq!(Protocol.error_kind(), Some("protocol"));
         assert_eq!(Panic.error_kind(), Some("panic"));
         assert_eq!(Done.error_kind(), None);
-        // G5: worker EOF mid-stream counts as an error (kind=worker_eof).
+        // Worker EOF mid-stream counts as an error (kind=worker_eof).
         assert_eq!(WorkerEof.error_kind(), Some("worker_eof"));
         assert_eq!(Cancel.error_kind(), None);
     }
 
-    /// S4:Error reason → STREAM_ERRORS_TOTAL{kind=worker_error} +1(门控开)。
+    /// Error reason → STREAM_ERRORS_TOTAL{kind=worker_error} +1 (gated on).
     #[test]
     fn record_stream_terminal_error_kind_counts_when_gated() {
         let model = "term_err_on";
@@ -4058,7 +4105,7 @@ mod tests {
         );
     }
 
-    /// S4:cancel/done/worker_eof 不进 errors。
+    /// cancel/done/worker_eof do not enter errors.
     #[test]
     fn record_stream_terminal_cancel_does_not_count_error_kind() {
         let model = "term_err_cancel";
@@ -4094,7 +4141,7 @@ mod tests {
         }
     }
 
-    /// S6:duration 有观测、bytes 累加(门控开)。
+    /// duration is observed and bytes accumulate (gated on).
     #[test]
     fn record_stream_terminal_records_duration_and_bytes_when_gated() {
         let model = "term_s6_on";
@@ -4133,7 +4180,8 @@ mod tests {
         );
     }
 
-    /// D9 门控矩阵:cancelled/errors/duration/bytes 零记录,requests_total 仍记录。
+    /// Gating matrix: cancelled/errors/duration/bytes record nothing,
+    /// requests_total still records.
     #[test]
     fn record_stream_terminal_gated_off_skips_errors_duration_bytes() {
         let model = "term_all_off";
@@ -4192,7 +4240,7 @@ mod tests {
         );
     }
 
-    // ===== P6: per-worker inference counter (GetModelStats source) =====
+    // ===== Per-worker inference counter (GetModelStats source) =====
 
     #[test]
     fn should_record_worker_inference_total_per_worker() {
@@ -4218,11 +4266,11 @@ mod tests {
         assert_eq!(worker_inference_count(model, version, 99), 0);
     }
 
-    // ===== G5 (批次 4 审计修复):close 日志携带 chunks 字段 =====
+    // ===== Close log carries the chunks field =====
 
-    /// 方案 .claude/observability-gaps.md §2.12:close 事件须携带
-    /// `时长/chunks/bytes + reason`。断言 "stream closed" 事件的字段清单含
-    /// chunks 且值即收口传入的 per-stream chunk 数。
+    /// The close event must carry `duration/chunks/bytes + reason`. This
+    /// asserts that the "stream closed" event's field list includes chunks and
+    /// that its value is the per-stream chunk count passed to the funnel.
     #[test]
     fn g5_close_log_carries_chunks_field() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -4235,7 +4283,8 @@ mod tests {
             message: Option<String>,
         }
         impl tracing::field::Visit for FieldPairs {
-            // record_str/record_i64/... 的默认实现均转发 record_debug。
+            // The default record_str/record_i64/... implementations all forward
+            // to record_debug.
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
                 self.fields
                     .push((field.name().to_string(), format!("{value:?}")));
@@ -4269,10 +4318,12 @@ mod tests {
         );
         lite_server_testkit::test_tracing::ensure_always_on_subscriber();
         tracing::dispatcher::with_default(&dispatch, || {
-            // 确定性:并行套件中其他测试可能先把同一 callsite 的 interest 缓存
-            // 成 NEVER(此后宏短路,scoped dispatch 不再被咨询)。在 scoped
-            // default 生效期间 rebuild——DISPATCHERS 含本 scoped dispatch,
-            // interest 被重算为 sometimes/always,事件必然可达本 layer。
+            // Determinism: in a parallel suite another test may have already
+            // cached this callsite's interest as NEVER (after which the macro
+            // short-circuits and the scoped dispatch is no longer consulted).
+            // Rebuild while the scoped default is active — DISPATCHERS includes
+            // this scoped dispatch, so interest is recomputed as
+            // sometimes/always and the event necessarily reaches this layer.
             tracing::callsite::rebuild_interest_cache();
             record_stream_terminal(
                 "g5_chunks_model",
@@ -4307,12 +4358,12 @@ mod tests {
         );
     }
 
-    // ===== /audit 2026-08-12: ensemble batch-0/1 metric registration =====
+    // ===== Ensemble batch-0/1 metric registration =====
 
     /// Resource/observability assumption: a lazily-defined collector that is
     /// never registered is silently absent from /metrics gather() output.
-    /// The P10 gauge and m4 histograms must be exported (plan §4.1/§4.3/§6
-    /// D40: `ensemble_streaming_active` observes the semaphore in-use count).
+    /// The ensemble streaming gauge and histograms must be exported
+    /// (`ensemble_streaming_active` observes the semaphore in-use count).
     #[test]
     fn ensemble_batch01_metrics_are_registered() {
         let _ = register_metrics(); // AlreadyReg on repeat runs is fine

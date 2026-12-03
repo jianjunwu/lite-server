@@ -1,6 +1,6 @@
-"""End-to-end smoke (plan batch 1): a real in-process server + a model whose
+"""End-to-end smoke: a real in-process server + a model whose
 predict() returns its constructor max_batch_size. The profile run must
-measure values that CHANGE with the swept config — the direct §0.1 mechanism
+measure values that CHANGE with the swept config — the direct mechanism
 check: if reload_model reused the registry's stale config, every trial would
 serve the same old value and this test fails.
 
@@ -154,7 +154,7 @@ def _find_key(obj, key):
 class TestProfileSmoke:
     @pytest.mark.asyncio
     async def test_measured_value_follows_swept_config(self, live_server):
-        """§0.1 mechanism check: after write → ReloadModel → Ready, the served
+        """mechanism check: after write → ReloadModel → Ready, the served
         max_batch_size must be the NEW value (worker rebuilt with constructor
         args from the re-read config)."""
         admin_url = live_server["admin_url"]
@@ -261,7 +261,7 @@ class TestProfileSmoke:
 
 class TestProfileCliIntegration:
     """End-to-end CLI: stage-2 re-analysis from a checkpoint, campaign-hash
-    mismatch refusal, and interrupted-run continuation (plan §2.10)."""
+    mismatch refusal, and interrupted-run continuation."""
 
     def test_stage2_reanalyze_with_new_constraints(self, live_server, tmp_path):
         """A complete checkpoint + --resume re-analyzes without re-running load."""
@@ -392,7 +392,7 @@ class TestQuickSearchSmoke:
                     "config.yaml.profile.backup").exists()
 
     def test_quick_mode_interrupt_restores_original_config(self, live_server, monkeypatch):
-        # AUDIT B4 (resource assumption): plan §2.6.1 requires
+        # The contract requires
         # SIGINT/SIGTERM → best-effort restore of the original config. The
         # quick path bypasses engine.run() — no signal handlers, no
         # try/finally — so a KeyboardInterrupt mid-search leaves config.yaml

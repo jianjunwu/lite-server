@@ -40,7 +40,7 @@ fn cors_state(max_inflight: usize) -> Arc<AppState> {
 async fn test_audit_order_admission_503_carries_cors_acao() {
     let state = cors_state(1);
     let admission = state.admission.clone();
-    // 生产同序（外→内，修复后）：cors → admission → route。
+    // Production order (outside → inside): cors → admission → route.
     let app = Router::new()
         .route(
             "/v2/models/foo/infer",
@@ -54,7 +54,7 @@ async fn test_audit_order_admission_503_carries_cors_acao() {
             state,
             crate::http::cors::cors_middleware,
         ));
-    // 占满唯一 admission 槽位 → 下一个 inference 请求 503。
+    // Fill the only admission slot → the next inference request gets a 503.
     let _held = admission.try_acquire().expect("cap=1 admits one");
 
     let response = tower::ServiceExt::oneshot(
@@ -81,7 +81,7 @@ async fn test_audit_order_admission_503_carries_cors_acao() {
 async fn test_audit_order_draining_503_carries_cors_acao() {
     let state = cors_state(0);
     let draining = Arc::new(AtomicBool::new(true));
-    // 生产同序（外→内，修复后）：cors → draining_gate → route。
+    // Production order (outside → inside): cors → draining_gate → route.
     let app = Router::new()
         .route(
             "/v2/models/foo/infer",

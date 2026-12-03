@@ -1,6 +1,6 @@
 //! Compatibility re-export for the composition state.
 //!
-//! `AppState` moved to the composition root (`app::state`, H2). Internal code
+//! `AppState` moved to the composition root (`app::state`). Internal code
 //! keeps importing through this module during the transition; new code should
 //! use `crate::app::AppState`. The trait impl stays here because its trait is
 //! an HTTP handler concern and must not pull `http` into the root.

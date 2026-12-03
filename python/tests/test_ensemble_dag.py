@@ -1,4 +1,4 @@
-"""E9-A: declarative ensemble DAG authoring surface (python/lite_server/ensemble.py).
+"""Declarative ensemble DAG authoring surface (python/lite_server/ensemble.py).
 
 The Python declaration must serialize to a config.yaml that is byte-for-byte
 equivalent (semantically) to the handwritten form the Rust orchestrator
@@ -130,7 +130,7 @@ def test_output_and_outputs_are_mutually_exclusive():
         )
 
 
-# ===== MIMO declarations (D31 InputDecl / D10 StepOutputDecl) =====
+# ===== MIMO declarations =====
 
 
 def test_input_decl_json_optional_default():
@@ -232,7 +232,7 @@ def test_mimo_binary_chain_matches_handwritten_yaml():
     assert dag.to_config() == handwritten
 
 
-# ===== E8-1 dags form =====
+# ===== dags form =====
 
 
 def test_dags_form_with_per_set_inputs():
@@ -330,7 +330,7 @@ def test_step_output_rejects_unknown_type():
 
 
 def test_step_rejects_non_positive_timeout_like_rust_schema():
-    # The Rust schema rejects timeout_secs <= 0 at load time (E5: "must be a
+    # The Rust schema rejects timeout_secs <= 0 at load time ("must be a
     # positive, finite duration"). The module docstring promises a serialized
     # config is "always loadable" — a declaration accepting 0 (or NaN/inf)
     # would serialize a config the server refuses.
@@ -349,13 +349,13 @@ def test_step_rejects_inf_timeout_like_rust_schema():
 
 
 def test_ensemble_dag_rejects_empty_dags():
-    # Rust rejects "ensemble.dags declares no sets (E8-1)" at load time.
+    # Rust rejects "ensemble.dags declares no sets" at load time.
     with pytest.raises(ValueError, match="dags"):
         EnsembleDAG(dags={})
 
 
 def test_input_decl_rejects_required_with_default_like_rust_schema():
-    # Rust R2: "required: true conflicts with a default" is a load-time
+    # Rust: "required: true conflicts with a default" is a load-time
     # Config error. The declaration must not serialize configs the server
     # cannot load.
     with pytest.raises(ValueError, match="required"):
@@ -382,7 +382,7 @@ def test_to_config_full_fills_step_defaults():
         "retries": None,
         "outputs": None,
         "when": None,
-        # D42/D43: step-level forwarding / passthrough defaults. The allowlist
+        # Step-level forwarding / passthrough defaults. The allowlist
         # default is `[]` (Rust's `Vec` + `serde(default)`: an absent key and an
         # empty list are the same plan, so canonicalizing either to `None` would
         # report drift against a YAML writing `forward_headers: []`).
@@ -416,7 +416,7 @@ def test_canonical_ensemble_block_roundtrip_is_idempotent():
     assert canonical_ensemble_block(full) == full
 
 
-# ===== D41 body-field dag selector =====
+# ===== body-field dag selector =====
 
 
 def test_dag_selector_serializes_in_dags_form():
@@ -491,9 +491,9 @@ def test_to_config_full_fills_dag_selector_default():
 
 
 def test_dag_selector_forbids_empty_inputs_decl():
-    # R22 parity (audit 2026-10-12): the server deserializes `inputs: {}`
+    # Parity: the server deserializes `inputs: {}`
     # into Some(empty map), so inputs_decl.is_some() holds and the load
-    # fails with R22. The Python mirror must reject the same combination —
+    # fails. The Python mirror must reject the same combination —
     # `any(s.inputs ...)` treats an empty dict as falsy and lets it
     # through, deferring the failure to server load time.
     with pytest.raises(ValueError, match="R22"):
@@ -508,7 +508,7 @@ def test_dag_selector_forbids_empty_inputs_decl():
         )
 
 
-# ===== D42/R23 + D43/R24 (2026-10-15): header / body passthrough =====
+# ===== header / body passthrough =====
 
 
 def test_r23_rejects_server_managed_and_transport_headers():
@@ -554,7 +554,7 @@ def test_r24_empty_inputs_still_emitted_without_passthrough():
 
 
 def test_new_step_keys_do_not_create_false_drift():
-    """A minimal YAML that predates D42/D43 must canonicalize equal to the
+    """A minimal YAML that predates the passthrough keys must canonicalize equal to the
     declaration — the defaults are filled on both sides.
 
     Both sides are the `ensemble:` BLOCK (`to_config(full=True)["ensemble"]`,

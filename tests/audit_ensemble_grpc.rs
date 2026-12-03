@@ -1,10 +1,11 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! /audit 举证测试——P-ENSEMBLE-GRPC gRPC ensemble 派发面（蓝图 §4.1 + D23，
-//! parity 基准 = HTTP do_infer ensemble 分支 src/http/handlers/inference.rs）。
-//! 命名 test_audit_<维度>_<场景>；在当前代码上 FAIL，证明缺陷存在；修复后转绿
-//! 作为回归锁。仅新增测试，不改实现。
+//! Evidence tests — gRPC ensemble dispatch surface (parity baseline = the HTTP
+//! do_infer ensemble branch in src/http/handlers/inference.rs).
+//! Named test_audit_<dimension>_<scenario>; they FAIL on the current code, proving the
+//! defect exists, and turn green as a regression lock after the fix. Tests only; no
+//! implementation changes.
 
 use serde_json::{json, Value};
 use serial_test::serial;
@@ -15,9 +16,9 @@ use tokio::time::sleep;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-// ---------------------------------------------------------------------------
-// Helpers（与 tests/integration_test.rs 同构；test target 间不共享代码）
-// ---------------------------------------------------------------------------
+//
+// Helpers (same shape as tests/integration_test.rs; test targets do not share code)
+//
 
 fn project_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -30,7 +31,7 @@ fn lite_server_bin() -> std::path::PathBuf {
         .join("lite-server-core")
 }
 
-/// 单调端口分配（19600 起，避开 integration_test.rs 的 19000 段）。
+/// Monotonic port allocation (starting at 19600, avoiding integration_test.rs's 19000 block).
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(19600);
@@ -179,19 +180,20 @@ async fn grpc_tcp_channel(grpc_port: u16) -> tonic::transport::Channel {
         .expect("grpc connect")
 }
 
-// ---------------------------------------------------------------------------
-// B1（数据维度）:gRPC ensemble 二进制入口丢弃客户端声明的 content-type
-// ---------------------------------------------------------------------------
 //
-// 缺陷:src/grpc/rpc/infer.rs:100-107 —— JSON 解析失败落 Binary 时硬编码
-// "application/octet-stream",完全不读 `req.headers["content-type"]`。parity
-// 基准(HTTP do_infer ensemble 分支,inference.rs:187-189):Raw(bytes, ct) 保留
-// 请求的真实 Content-Type 并随 step_headers 传给子模型 worker(worker 据此分流
-// JSON/裸字节,且用户 hook 可读 ctx.meta.headers["content-type"])。gRPC 的 proto
-// headers map 是其声明 CT 的唯一信道(非 ensemble 路径会原样转发给 worker),
-// ensemble 分支却把它丢了。
+// Data dimension: the gRPC ensemble binary entry point drops the client-declared content-type
+//
+//
+// Defect: src/grpc/rpc/infer.rs:100-107 — when JSON parsing fails and falls back to Binary,
+// it hardcodes "application/octet-stream" and never reads `req.headers["content-type"]`.
+// Parity baseline (HTTP do_infer ensemble branch, inference.rs:187-189): Raw(bytes, ct) keeps
+// the request's real Content-Type and passes it via step_headers to the sub-model worker
+// (the worker routes JSON vs. raw bytes based on it, and user hooks can read
+// ctx.meta.headers["content-type"]). The gRPC proto headers map is the only channel for
+// declaring its CT (non-ensemble paths forward it verbatim to the worker), but the ensemble
+// branch drops it.
 
-/// 回显子模型:把 worker 实际看到的 content-type 放进 {"out": ...} 返回。
+/// Echo sub-model: returns the content-type the worker actually saw in {"out": ...}.
 fn write_ct_echo_model(repo: &std::path::Path) {
     let dir = repo.join("ct_echo/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -222,7 +224,7 @@ class CtEchoAPI(LitAPI):
     .unwrap();
 }
 
-/// 单步 ensemble:$request 整体引用 → 二进制原样透传 + content-type 进 step_headers。
+/// Single-step ensemble: a whole `$request` reference → binary passes through verbatim + content-type goes into step_headers.
 fn write_ct_ensemble(repo: &std::path::Path) {
     let dir = repo.join("ens_ct/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -284,10 +286,10 @@ async fn test_audit_data_grpc_ensemble_binary_input_drops_declared_content_type(
     load_model(&base, "ct_echo", "1").await;
     load_model(&base, "ens_ct", "1").await;
 
-    // 非 JSON 二进制负载 + 显式声明的 content-type。
+    // Non-JSON binary payload + explicitly declared content-type.
     let payload: &[u8] = b"\x89PNG\r\n\x1a\nnot-json";
 
-    // HTTP parity 基准(应先通过):Raw(bytes, ct) 保留声明的 CT。
+    // HTTP parity baseline (should pass first): Raw(bytes, ct) keeps the declared CT.
     let http_resp = reqwest::Client::new()
         .post(format!("{}/v2/models/ens_ct/infer", base))
         .header("content-type", "image/png")
@@ -308,7 +310,7 @@ async fn test_audit_data_grpc_ensemble_binary_input_drops_declared_content_type(
         http_body
     );
 
-    // gRPC:proto headers map 声明同样的 content-type。
+    // gRPC: the proto headers map declares the same content-type.
     let channel = grpc_tcp_channel(grpc_port).await;
     let mut client = LiteServerClient::new(channel);
     let resp = client
@@ -336,11 +338,11 @@ async fn test_audit_data_grpc_ensemble_binary_input_drops_declared_content_type(
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// 对账 C（覆盖测试，非举证）：跨协议 parity + DAG 错误映射
-// ---------------------------------------------------------------------------
+//
+// Reconciliation C (coverage test, not evidence): cross-protocol parity + DAG error mapping
+//
 
-/// 引用不存在子模型的 ensemble（DAG 错误在 infer 期暴露）。
+/// Ensemble referencing a non-existent sub-model (DAG error surfaces at infer time).
 fn write_missing_sub_ensemble(repo: &std::path::Path) {
     let dir = repo.join("ens_missing/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -406,8 +408,8 @@ async fn test_grpc_http_ensemble_parity_and_dag_not_found_mapping() {
     let mut client = LiteServerClient::new(channel);
     let json_payload = serde_json::to_vec(&json!({"x": 1})).unwrap();
 
-    // 1) 跨协议 parity：同一 ensemble 模型、同一 JSON 输入，HTTP 与 gRPC
-    //    输出逐字节等价。
+    // 1) Cross-protocol parity: the same ensemble model and the same JSON input produce
+    //    byte-for-byte equivalent output via HTTP and gRPC.
     let http_resp = reqwest::Client::new()
         .post(format!("{}/v2/models/ens_ct/infer", base))
         .header("content-type", "application/json")
@@ -436,10 +438,11 @@ async fn test_grpc_http_ensemble_parity_and_dag_not_found_mapping() {
         "HTTP 与 gRPC 对同一 ensemble 模型产出必须一致"
     );
 
-    // 2) DAG 错误映射：子模型不存在 → gRPC NotFound / HTTP 404。
-    // 语义注记:子模型「不存在」在 ensemble 里先被就绪检查拦下——
-    // not loaded ⇒ not ready(ModelNotReady → 503/Unavailable),双侧一致
-    // 即为「映射正确」(蓝图测试条的真意是双协议同错同码,而非特定 404)。
+    // 2) DAG error mapping: sub-model missing → gRPC NotFound / HTTP 404.
+    // Semantic note: in an ensemble, a "missing" sub-model is first stopped by the readiness
+    // check — not loaded ⇒ not ready (ModelNotReady → 503/Unavailable); being consistent on
+    // both sides is what "correct mapping" means (the test's real intent is both protocols
+    // failing the same way with the same code, not a specific 404).
     let err = client
         .infer(InferRequest {
             model_name: "ens_missing".to_string(),
@@ -469,9 +472,9 @@ async fn test_grpc_http_ensemble_parity_and_dag_not_found_mapping() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// D30 (batch 3): gRPC batch × ensemble — element-wise DAG execution
-// ---------------------------------------------------------------------------
+//
+// gRPC batch × ensemble — element-wise DAG execution
+//
 
 /// Unary echo sub-model for the batch fixtures.
 fn write_batch_echo(repo: &std::path::Path) {
@@ -504,8 +507,8 @@ class EchoAPI(LitAPI):
     .unwrap();
 }
 
-/// Minimal streaming tail (never executed — the D30 reject fires on the
-/// plan's stream marker before any element runs).
+/// Minimal streaming tail (never executed — the reject fires on the
+/// stream marker before any element runs).
 fn write_batch_stream_tail(repo: &std::path::Path) {
     let dir = repo.join("stream_tail/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -568,7 +571,7 @@ fn write_batch_ensembles(repo: &std::path::Path) {
     .unwrap();
 }
 
-/// Boot a server with the D30 fixtures (explicit loads via the API).
+/// Boot a server with the fixtures (explicit loads via the API).
 #[cfg(unix)]
 async fn boot_batch_server() -> (String, u16, ServerGuard, std::path::PathBuf) {
     let http_port = next_test_port();
@@ -614,7 +617,7 @@ async fn boot_batch_server() -> (String, u16, ServerGuard, std::path::PathBuf) {
     )
 }
 
-/// D30: batch × ensemble happy — elements run in parallel and the response
+/// Batch × ensemble happy — elements run in parallel and the response
 /// preserves request order; each element = the DAG's unary output.
 #[cfg(unix)]
 #[tokio::test]
@@ -661,8 +664,8 @@ async fn test_audit_d30_batch_ensemble_elements_ordered() {
     }
 }
 
-/// D30: element-level failures ride the element's status (the RPC stays Ok —
-/// batch semantics); the mapped §4.4 unary-row code rides the message.
+/// Element-level failures ride the element's status (the RPC stays Ok —
+/// batch semantics); the mapped unary-row code rides the message.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -704,7 +707,7 @@ async fn test_audit_d30_batch_ensemble_element_error_mapped() {
     assert_eq!(String::from_utf8_lossy(&items[2].data), r#"{"echo":"c"}"#);
 }
 
-/// D30: a streaming DAG via batch → whole-RPC InvalidArgument (no
+/// A streaming DAG via batch → whole-RPC InvalidArgument (no
 /// element-level streaming).
 #[cfg(unix)]
 #[tokio::test]
@@ -736,8 +739,8 @@ async fn test_audit_d30_batch_ensemble_streaming_dag_invalid_argument() {
     );
 }
 
-/// §4.4 friendly error: an ensemble model on gRPC DecoupledInfer must get a
-/// clear InvalidArgument (the §4.5 matrix has no gRPC-decoupled ensemble
+/// Friendly error: an ensemble model on gRPC DecoupledInfer must get a
+/// clear InvalidArgument (the matrix has no gRPC-decoupled ensemble
 /// row), not the misleading "no workers available" Unavailable.
 #[cfg(unix)]
 #[tokio::test]
@@ -775,18 +778,18 @@ async fn test_audit_grpc_decoupled_ensemble_friendly_error() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// FIX 5（D43/R24 维度）: gRPC / HTTP 对 "JSON 根是否算二进制" 必须一致
-// ---------------------------------------------------------------------------
 //
-// 缺陷:gRPC 侧把客户端声明的 content-type 原样喂给
-// `EnsembleExecOpts.request_content_type`（infer.rs:144），即使负载是 JSON；
-// HTTP 侧对 JSON 体故意返回 None（http/handlers/mod.rs `RequestBody::content_type`）。
-// 于是 `passthrough: true` 且目标是"声明 inputs 的嵌套 ensemble"的步骤，
-// gRPC 把 JSON 根当成不透明二进制 → 子 ensemble 以 R18（"raw binary bodies
-// have no envelope semantics"）拒绝 → InvalidArgument；同一请求走 HTTP 成功。
+// gRPC / HTTP must agree on "whether a JSON root counts as binary"
+//
+//
+// Defect: the gRPC side feeds the client-declared content-type verbatim into
+// `EnsembleExecOpts.request_content_type` (infer.rs:144), even when the payload is JSON;
+// the HTTP side deliberately returns None for JSON bodies (http/handlers/mod.rs `RequestBody::content_type`).
+// So for a step with `passthrough: true` targeting a "nested ensemble with declared inputs",
+// gRPC treats the JSON root as opaque binary → the child ensemble rejects it under ("raw binary bodies
+// have no envelope semantics") → InvalidArgument; the same request succeeds over HTTP.
 
-/// 恒等回显子模型：assembled 输入原样回传在 {"got": ...}。
+/// Identity echo sub-model: returns the assembled input verbatim in {"got": ...}.
 fn write_fix5_echo_model(repo: &std::path::Path) {
     let dir = repo.join("fix5_echo/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -817,8 +820,8 @@ class Fix5EchoAPI(LitAPI):
     .unwrap();
 }
 
-/// 子 ensemble 声明 `inputs`（R17/R18 信封）——原始二进制体会被 R18 拒绝，
-/// 因此只有"被解析成 JSON 的根"才能通过。
+/// Child ensemble declares `inputs` (envelope) — a raw binary body is rejected,
+/// so only a root that has been "parsed as JSON" can pass.
 fn write_fix5_decl_child(repo: &std::path::Path) {
     let dir = repo.join("ens_fix5_child/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -840,8 +843,8 @@ ensemble:
     .unwrap();
 }
 
-/// 父 ensemble 唯一步骤为 `passthrough: true`，目标是声明 inputs 的子 ensemble
-/// ——客户端的 JSON 根必须"解析后"抵达子 ensemble。
+/// The parent ensemble's only step is `passthrough: true`, targeting a child ensemble that
+/// declares inputs — the client's JSON root must arrive at the child ensemble "after parsing".
 fn write_fix5_pt_parent(repo: &std::path::Path) {
     let dir = repo.join("ens_fix5_parent/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -905,7 +908,7 @@ async fn test_grpc_http_json_passthrough_root_parity() {
 
     let body = serde_json::to_vec(&json!({"text": "hello"})).unwrap();
 
-    // HTTP parity 基准（应先通过）: JSON 根 → 子 ensemble 收到解析后的信封。
+    // HTTP parity baseline (should pass first): JSON root → child ensemble receives the parsed envelope.
     let http_resp = reqwest::Client::new()
         .post(format!("{}/v2/models/ens_fix5_parent/infer", base))
         .header("content-type", "application/json")
@@ -924,7 +927,7 @@ async fn test_grpc_http_json_passthrough_root_parity() {
         "HTTP baseline: the child echo must carry the input, got: {http_text}"
     );
 
-    // gRPC: 同一请求形状（JSON content-type）必须一致地成功。
+    // gRPC: the same request shape (JSON content-type) must succeed consistently.
     let channel = grpc_tcp_channel(grpc_port).await;
     let mut client = LiteServerClient::new(channel);
     let result = client

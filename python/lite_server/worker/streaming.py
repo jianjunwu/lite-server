@@ -1,6 +1,6 @@
 """Streaming responses (chunk sequences) and bidirectional sessions.
 
-Split out of ``inference.py`` (0.7.7 debt-free phase 1) — pure move, no
+Split out of ``inference.py`` — pure move, no
 behavior change. Public import paths through ``inference.py`` are preserved
 via its bottom re-export block.
 """
@@ -43,8 +43,7 @@ def _close_stream_source(source, pipe, log: logging.Logger, stream_id: str) -> N
     (early return / error / deadline cut / cancel — close is idempotent on
     an exhausted source).
 
-    Sync generators close on the generator thread, fire-and-forget (PY-2:
-    awaiting ``close()`` behind a blocked ``next()`` on the single lite-gen
+    Sync generators close on the generator thread, fire-and-forget (awaiting ``close()`` behind a blocked ``next()`` on the single lite-gen
     thread would wedge this task); asyncgens get a detached ``aclose()``
     task whose exception is retrieved so it never logs "never retrieved".
     Plain iterables without ``close`` (lists, etc.) need no cleanup.
@@ -176,12 +175,13 @@ class _BidiSession:
         self.on_close = on_close
         self.ctx = ctx
         self.closed = False
-        # S3:per-stream 输出 chunk 计数(on_chunk 输出 + final chunk,close 时上报)。
+        # Per-stream output chunk count (on_chunk outputs + final chunk,
+        # reported at close).
         self.chunk_count = 0
 
 
 class _DecoupledSession:
-    """Per-stream state for decoupled (predict_decoupled) streaming (P9-1).
+    """Per-stream state for decoupled (predict_decoupled) streaming.
 
     The channel stays open after predict_decoupled returns; the model pushes
     via ``sender`` and ends with ``sender.close()``. Outlives the open call,
@@ -197,9 +197,9 @@ class _DecoupledSession:
 
 
 class _ResponseSender:
-    """Concrete :class:`lite_server.api.ResponseSender` (P9-1) handed to
+    """Concrete :class:`lite_server.api.ResponseSender` handed to
     ``predict_decoupled``. The model pushes via :meth:`send` and ends with
-    :meth:`close`; after ``close()``/:meth:`cancel` the sender is closed and
+    meth:`close`; after ``close()``/:meth:`cancel` the sender is closed and
     further calls are no-ops.
 
     Lives on the worker's single asyncio loop, so no locking is needed — but
@@ -221,7 +221,8 @@ class _ResponseSender:
         # and close() itself within the window; hard cancel fires on expiry.
         self.closing = False
         self._hard_cancel_handle: asyncio.TimerHandle | None = None
-        # S3:per-stream chunk 计数(近似 tokens_generated 口径,close 时上报)。
+        # Per-stream chunk count (approximate tokens_generated basis,
+        # reported at close).
         self._chunk_count = 0
 
     async def send(self, obj: Any) -> None:
@@ -260,10 +261,10 @@ class _ResponseSender:
         if self.closed:
             return  # cancel/close landed during postprocess: drop the late chunk
         if self._ctx.early is not None:
-            # S3:early 帧也是 1 个 chunk——已发计数 +1 一并上报。
+            # An early frame is also one chunk — report the emitted count + 1.
             await _send_stream_early(self._socket, self._stream_id, self._ctx.early,
                                      self._lit_api, tokens_generated=self._chunk_count + 1)
-            # An early return ends the stream. B7(审计): _send_stream_early
+            # An early return ends the stream. _send_stream_early
             # already emitted the terminal Done — close() would send a SECOND
             # one (dropped by the Rust actor with an "unknown uid" warn and
             # inconsistent metrics). Reclaim the session + fire the close
@@ -285,10 +286,11 @@ class _ResponseSender:
         if self._hard_cancel_handle is not None:
             self._hard_cancel_handle.cancel()
             self._hard_cancel_handle = None
-        # B3(审计):terminal-first——先摘会话再 await;否则 cancel 在 close
-        # 挂起期间落地会对同一流再 fire 一次 on_stream_close(与 send() 错误
-        # 路径同模式;server cancel 路径先 pop 再 fire,此处先 pop 则其找不到
-        # 会话)。
+        # Terminal-first: remove the session before awaiting; otherwise a
+        # cancel landing while close is suspended would fire on_stream_close
+        # a second time for the same stream (same pattern as the send() error
+        # path; the server cancel path pops before firing, and popping first
+        # here means it cannot find the session).
         self._active_streams.pop(self._stream_id, None)
         metrics = collect_metrics(self._lit_api, tokens_generated=self._chunk_count)
         await self._socket.send(_make_stream_done(self._stream_id, metrics).SerializeToString())
@@ -361,7 +363,7 @@ async def _send_bidi_final_chunk(
     still sends ``StreamDone``.
 
     Returns True iff the chunk was actually sent — the caller counts it
-    toward ``tokens_generated`` (S3) only for emitted chunks.
+    toward ``tokens_generated`` only for emitted chunks.
     """
     ctx.output = output
     ctx.early = None
@@ -382,8 +384,9 @@ async def _send_stream_early(socket, stream_id: str, early_response, lit_api: Li
                              tokens_generated: int | None = None) -> None:
     """Send an early-return response as a stream chunk + StreamDone.
 
-    ``tokens_generated`` (S3):early 帧计入 1 个 chunk,调用点按上下文提供
-    已发 chunk 数 + 1(本帧);无上下文(open 时 preprocess early)传 1。
+    ``tokens_generated``: an early frame counts as 1 chunk; the call site
+    supplies the emitted chunk count + 1 (this frame) when context is
+    available, or 1 with no context (preprocess-early at open).
     """
     body, _headers = unwrap_response(early_response)
     resp_bytes = serialize_body(body)
@@ -490,7 +493,7 @@ async def _handle_stream_async(
                     lit_api, entry.ctx, on_close_output, stream_id, socket, log
                 ):
                     final_chunk = 1
-                # S3:per-stream chunk 数 = on_chunk 输出 + final chunk。
+                # Per-stream chunk count = on_chunk outputs + final chunk.
                 metrics = collect_metrics(lit_api, tokens_generated=entry.chunk_count + final_chunk)
                 await socket.send(_make_stream_done(stream_id, metrics).SerializeToString())
                 await pipe.run_on_stream_close(entry.ctx, "done")
@@ -505,7 +508,7 @@ async def _handle_stream_async(
             except asyncio.CancelledError:
                 pass
         elif isinstance(entry, _DecoupledSession):
-            # P9-1: cooperative cancel — signal the sender so the model's push
+            # Cooperative cancel — signal the sender so the model's push
             # loop stops. No StreamDone on cancel (matches bidi/uni semantics).
             entry.sender.cancel()
             await pipe.run_on_stream_close(entry.ctx, "cancel")
@@ -616,7 +619,7 @@ async def _handle_stream_open_async(
     stream_id = stream_req.stream_id
     open_req = stream_req.open
     data = open_req.data if open_req else b""
-    # §6.3: meta fallback is unified across bidi / predict-fallback /
+    # Meta fallback is unified across bidi / predict-fallback /
     # uni-stream — RequestContext.meta is never None.
     meta = _meta_from_proto(open_req.meta) if open_req and open_req.HasField("meta") else RequestMeta(
         route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
@@ -644,7 +647,7 @@ async def _handle_stream_open_async(
         active_streams[stream_id] = task
         return
 
-    # --- Decoupled streaming (predict_decoupled, P9-1) --------------------
+    # --- Decoupled streaming (predict_decoupled) --------------------------
     # The additive StreamOpen.decoupled flag is set by the Rust DecoupledInfer
     # handler. Distinct from stream_predict: the channel stays open after
     # predict_decoupled returns — the model pushes via sender and ends with
@@ -678,10 +681,12 @@ async def _handle_stream_open_async(
                                         detail=str(e))
             return
         if ctx.early is not None:
-            # S3:open 时 preprocess early——early 是唯一输出,计 1 个 chunk。
+            # preprocess-early at open — the early response is the only
+            # output, so count 1 chunk.
             await _send_stream_early(socket, stream_id, ctx.early, lit_api, tokens_generated=1)
-            # B4(审计):early 终止同样 fire on_stream_close(uni-stream/bidi
-            # early 路径均 fire "done",decoupled 不得例外)。
+            # Early termination must fire on_stream_close too (both the
+            # uni-stream and bidi early paths fire "done"; decoupled is no
+            # exception).
             await pipe.run_on_stream_close(ctx, "done")
             return
 
@@ -728,9 +733,10 @@ async def _handle_stream_open_async(
             return
         if ctx.early is not None:
             await _send_stream_early(socket, stream_id, ctx.early, lit_api)
-            # B4(审计): preprocess early 终止同样 fire on_stream_close——
-            # decoupled preprocess early 与 bidi on_open-early 均 fire "done",
-            # 唯独此分支曾漏发(清理/计费钩子静默丢失)。
+            # preprocess-early termination must also fire on_stream_close —
+            # decoupled preprocess early and bidi on_open-early both fire
+            # "done"; only this branch used to miss it (cleanup/billing
+            # hooks were silently lost).
             await pipe.run_on_stream_close(ctx, "done")
             return
 
@@ -881,7 +887,7 @@ async def _handle_stream_chunk_async(
     data = stream_req.chunk.data if stream_req.chunk else b""
 
     try:
-        # D9: same Content-Type dispatch as the open path — a stream opened
+        # Same Content-Type dispatch as the open path — a stream opened
         # with a non-JSON content-type receives mid-stream chunks as raw
         # bytes; the content-type is locked at open time via the session ctx.
         if _is_json_content_type(_payload_content_type(session.ctx.meta.headers)):
@@ -952,7 +958,7 @@ async def _handle_stream_chunk_async(
     if session.closed:
         return  # cancel landed during postprocess: drop the late chunk
     if ctx.early is not None:
-        # S3:early 帧 = 1 个输出 chunk。
+        # An early frame counts as 1 output chunk.
         await _send_stream_early(socket, stream_id, ctx.early, lit_api,
                                  tokens_generated=session.chunk_count + 1)
         # Symmetric with the on_open early path: release the session now.
@@ -968,7 +974,7 @@ async def _handle_stream_chunk_async(
 
 _SENTINEL = object()
 
-# PY-1: event-loop yield policy for the async-generator consume loop. A
+# Event-loop yield policy for the async-generator consume loop. A
 # no-await async generator would otherwise monopolize the loop (every awaited
 # op in the loop body completes synchronously for a plain model). The clock
 # is checked only every N chunks (amortized ~2.5ns/chunk), and the loop
@@ -1007,7 +1013,7 @@ async def _process_stream_chunk(
                                     detail=f"encode failed: {e}")
         return False
     if ctx.early is not None:
-        # S3:early 帧 = 1 个 chunk(stats 尚未 +1)。
+        # An early frame counts as 1 chunk (stats not yet incremented).
         await _send_stream_early(socket, stream_id, ctx.early, lit_api,
                                  tokens_generated=stats["chunks"] + 1 if stats else None)
         await pipe.run_on_stream_close(ctx, "done")
@@ -1022,7 +1028,7 @@ async def _process_stream_chunk(
 
 
 def _deadline_passed(ctx: RequestContext) -> bool:
-    """P-DEADLINE: True when the per-request deadline (UNIX ns) has passed.
+    """True when the per-request deadline (UNIX ns) has passed.
 
     ``None`` (no deadline) → False (unbounded, behavior unchanged). Wall-clock
     comparison because ``deadline_unix_ns`` is an absolute UNIX timestamp.
@@ -1057,14 +1063,14 @@ async def _consume_stream(
             async for output in generator:
                 if not await _process_stream_chunk(lit_api, pipe, ctx, output, stream_id, socket, log, stats):
                     return
-                # P-DEADLINE (§4.0.10): cooperative check between chunks — stop
+                # Cooperative check between chunks — stop
                 # emitting once the deadline has passed (best-effort resource
                 # release; the server also hard-closes the stream).
                 if _deadline_passed(ctx):
                     log.info("stream %s stopping: deadline reached", stream_id)
                     deadline_cut = True
                     break
-                # PY-1: bounded loop yield — a no-await generator must not
+                # Bounded loop yield — a no-await generator must not
                 # starve recv / heartbeat / watchdog / task.cancel().
                 since_check += 1
                 if since_check >= _LOOP_YIELD_CHECK_CHUNKS:
@@ -1085,7 +1091,7 @@ async def _consume_stream(
                     break
     except asyncio.CancelledError:
         # Propagate cancellation; the source is closed in the finally below
-        # (fire-and-forget — PY-2: awaiting close behind a blocked next() on
+        # (fire-and-forget: awaiting close behind a blocked next() on
         # the single lite-gen thread would wedge this task).
         await pipe.run_on_stream_close(ctx, "cancel")
         raise

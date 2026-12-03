@@ -1,22 +1,25 @@
-//! 统一请求上下文 `RequestContext`（蓝图 §4.0.1，分层模型 T1 层）。
+//! Unified request context `RequestContext` (the T1 layer).
 //!
-//! 由前置 middleware（HTTP `context_middleware`）/ interceptor（gRPC，见
-//! `grpc/interceptor.rs`）**一次填充** request extensions，各消费方
-//! （observability 回显、rate-limit、access_log、worker `RequestMeta`、
-//! callback）从 context 读取，消除 request_id/client_ip 的重复提取（D19）。
+//! Populated ONCE into request extensions by the outermost middleware (HTTP
+//! `context_middleware`) / interceptor (gRPC, see `grpc/interceptor.rs`);
+//! consumers (observability echo, rate-limit, access_log, worker
+//! `RequestMeta`, callback) read from the context, eliminating duplicate
+//! request_id/client_ip extraction.
 //!
-//! **T1 不可变**：`RequestContext` 一经填充即只读；post-decode 阶段补充的
-//! model/version 属 T2，是独立 extensions 类型，不回写 T1。
+//! **T1 is immutable**: `RequestContext` is read-only once populated; the
+//! model/version added after decode belong to T2, a separate extensions type,
+//! and never write back into T1.
 //!
 //! The semantic protocol is not part of T1: the header/path prefilter value is
 //! [`ProtocolHint`], a sibling extensions type. T1 carries transport identity,
 //! authentication, and tracing only; the semantic protocol belongs to the codec
 //! layer.
 //!
-//! **OTel 单一提取（评审 1.11，D21 不变式）**：observability 最外提取 OTel
-//! parent context 并 stash 入 extensions（`OtelParentContext`），
-//! `context_middleware` 读取该 stash 填充 `trace_cx`；任何层禁止二次
-//! propagator extract。P-TRACE 未落地前无写入方，`trace_cx` 为空 `Context`。
+//! **Single OTel extraction**: the observability layer extracts the OTel
+//! parent context once and stashes it in extensions (`OtelParentContext`);
+//! `context_middleware` reads that stash to fill `trace_cx`; no layer may
+//! extract the propagator a second time. Before tracing is enabled there is no
+//! writer, and `trace_cx` is an empty `Context`.
 
 use crate::callback::Protocol;
 use crate::client_ip::{extract_client_ip, merge_xff};
@@ -46,25 +49,29 @@ impl std::fmt::Display for RequestId {
     }
 }
 
-/// T1 请求级上下文：一次填充、处处消费。
+/// T1 request-level context: populated once, consumed everywhere.
 ///
-/// 注：`client_ip` 本期为原始字符串（与既有提取语义逐字节一致：XFF 整串
-/// 透传、无来源时为空串）。蓝图 §4.0.1 目标类型是 `IpAddr`，但那依赖
-/// P-XFF 的受信代理清洗（取首个不受信 hop）——P-XFF 落地时再把字段收紧为
-/// `IpAddr`，本期改动必须行为不变。
+/// Note: `client_ip` is a raw string for now (byte-for-byte identical to the
+/// existing extraction: the whole XFF string passes through, empty when there
+/// is no source). The target type is `IpAddr`, but that depends on
+/// trusted-proxy cleansing (taking the first untrusted hop) — tighten the field
+/// to `IpAddr` when that lands; this change must be behavior-preserving.
 #[derive(Clone, Debug)]
 pub struct RequestContext {
-    /// 请求 ID（HTTP header / gRPC metadata 提取一次，或 UUID v4 兜底）。
+    /// Request ID (extracted once from an HTTP header / gRPC metadata, or a
+    /// UUID v4 fallback).
     pub request_id: String,
-    /// 客户端 IP（P-XFF 清洗后应为 `IpAddr`，见上注）。
+    /// Client IP (should be `IpAddr` after trusted-proxy cleansing; see the
+    /// note above).
     pub client_ip: String,
-    /// OTel parent context（P-TRACE：读 observability 的 stash；未启用 OTel
-    /// 时为空 `Context`）。
+    /// OTel parent context (read from the observability stash; empty `Context`
+    /// when OTel is disabled).
     pub trace_cx: Context,
-    /// 入站协议（复用 callback.rs 的 `Protocol`）。
+    /// Inbound protocol (reuses `Protocol` from callback.rs).
     pub protocol: Protocol,
-    /// mTLS 客户端身份（P5-1：TLS acceptor 经 extension 注入；未启用 TLS 或
-    /// 单向 TLS 时为 None）。本期仅供访问日志/审计，access_control 不消费。
+    /// mTLS client identity (injected by the TLS acceptor through an extension;
+    /// None when TLS is disabled or unidirectional). Access logs/audit only;
+    /// access_control does not consume it.
     pub principal: Option<String>,
 }
 
@@ -90,18 +97,21 @@ impl ProtocolHint {
     }
 }
 
-/// observability 提取的 OTel parent context 的 stash 槽位（D21 单一提取
-/// 不变式：observability 写、context_middleware 读，禁止二次 extract）。
-/// P-TRACE 落地前无写入方，`context_middleware` 读到缺省即空 `Context`。
+/// Stash slot for the OTel parent context extracted by observability (single-
+/// extraction invariant: observability writes, context_middleware reads; no
+/// second extraction). Before tracing is enabled there is no writer, so
+/// `context_middleware` sees the default empty `Context`.
 #[derive(Clone, Debug)]
 pub struct OtelParentContext(pub Context);
 
-/// HTTP client_ip 清洗（P-XFF）：把 header + TCP peer 经
-/// [`crate::client_ip::extract_client_ip`] 的 fail-safe 受信代理算法清洗成
-/// 单个 IP 字符串。`trusted` 由 `context_middleware` 的状态注入（生产栈）；
-/// 无锚点（UDS 无 `ConnectInfo`）时保留既有 header 优先语义。无任何来源 → 空串。
+/// HTTP client_ip cleansing: run headers + the TCP peer through
+/// [`crate::client_ip::extract_client_ip`]'s fail-safe trusted-proxy algorithm
+/// into a single IP string. `trusted` is injected by `context_middleware`'s
+/// state (production stack); without an anchor (UDS has no `ConnectInfo`) the
+/// existing header-first semantics are kept. No source at all → empty string.
 ///
-/// 重复 `X-Forwarded-For` 头按 RFC 出现序合并（`merge_xff`），再传入清洗。
+/// Repeated `X-Forwarded-For` headers are merged in RFC order (`merge_xff`),
+/// then cleansed.
 pub(crate) fn http_client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -134,17 +144,20 @@ fn header_first(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 impl RequestContext {
-    /// HTTP 侧填充规则（middleware 主路径与 extractor 兜底路径共用同一规则，
-    /// 保证 handler 在无 middleware 的单测里也能拿到一致的 context）：
-    /// - request_id：observability stash 的 `RequestId` extension 优先，否则
-    ///   UUID v4（生产栈 observability 恒在最外，stash 恒存在）；
-    /// - client_ip：`http_client_ip`（P-XFF 清洗：header + peer > 空串）；
-    /// - trace_cx：observability stash 的 `OtelParentContext`，缺省为空
-    ///   `Context`（P-TRACE 前恒为空）。
+    /// HTTP population rules (shared by the middleware main path and the
+    /// extractor fallback, so handlers in middleware-less unit tests see the
+    /// same context):
+    /// - request_id: the observability stash's `RequestId` extension first,
+    ///   otherwise UUID v4 (in production observability is always outermost, so
+    ///   the stash is always present);
+    /// - client_ip: `http_client_ip` (cleansing: header + peer > empty string);
+    /// - trace_cx: the observability stash's `OtelParentContext`, defaulting to
+    ///   an empty `Context`.
     ///
-    /// `trusted` 由 middleware 状态注入（生产）；extractor/兜底路径传 `&[]`
-    /// （fail-safe：直连 peer 优先，忽略客户端 header）。`peer` 由传输适配器
-    /// 从自己的连接信息（`ConnectInfo`）取出，engine 不依赖 axum。
+    /// `trusted` is injected by middleware state (production); the
+    /// extractor/fallback path passes `&[]` (fail-safe: the direct peer wins,
+    /// client headers are ignored). `peer` comes from the transport adapter's
+    /// own connection info (`ConnectInfo`); the engine does not depend on axum.
     pub fn from_http_parts(
         parts: &Parts,
         peer: Option<SocketAddr>,
@@ -232,7 +245,8 @@ mod tests {
 
     #[test]
     fn request_hints_expected_cost_removed() {
-        // expected_cost 已移除（定义即债务）——旧 header 静默忽略，不进 hints。
+        // expected_cost has been removed (defining it was the debt) — the old
+        // header is silently ignored and not added to hints.
         let h = headers_with(&[("x-lite-expected-cost", "1.25")]);
         assert!(RequestHints::from_http(&h).is_empty());
     }
@@ -268,12 +282,13 @@ mod tests {
         h
     }
 
-    // ===== http_client_ip 优先级（收敛自原 handlers::extract_client_ip +
-    //       peer_ip_fallback 的组合语义） =====
+    // ===== http_client_ip precedence (converged from the old
+    //       handlers::extract_client_ip + peer_ip_fallback combined semantics) =====
 
     #[test]
     fn http_client_ip_prefers_x_forwarded_for() {
-        // 无 peer（UDS）+ 空 trusted：保留既有 header 优先语义。
+        // No peer (UDS) + empty trusted: the existing header-first semantics
+        // are kept.
         let h = headers_with(&[("x-forwarded-for", "10.0.0.1"), ("x-real-ip", "10.0.0.2")]);
         assert_eq!(http_client_ip(&h, None, &[]), "10.0.0.1");
     }
@@ -292,7 +307,7 @@ mod tests {
 
     #[test]
     fn http_client_ip_falls_back_to_peer_for_direct_connections() {
-        // 直连（无代理头）：TCP peer 即客户端。
+        // Direct connection (no proxy headers): the TCP peer is the client.
         let peer: SocketAddr = "203.0.113.7:5000".parse().unwrap();
         assert_eq!(
             http_client_ip(&HeaderMap::new(), Some(peer), &[]),
@@ -302,8 +317,9 @@ mod tests {
 
     #[test]
     fn http_client_ip_untrusted_peer_ignores_forged_xff() {
-        // P-XFF fail-safe：非受信 peer 携带 XFF → 忽略 XFF，用 peer
-        // （修复前会信 XFF，可伪造绕过 key=ip 限流）。
+        // Fail-safe for untrusted peers: an untrusted peer sending XFF → ignore
+        // XFF and use the peer (before the fix XFF was trusted, allowing a
+        // forged value to bypass key=ip rate limiting).
         let h = headers_with(&[("x-forwarded-for", "10.0.0.99")]);
         let peer: SocketAddr = "203.0.113.7:5000".parse().unwrap();
         assert_eq!(http_client_ip(&h, Some(peer), &[]), "203.0.113.7");
@@ -311,7 +327,7 @@ mod tests {
 
     #[test]
     fn http_client_ip_trusted_proxy_honors_forwarded_client() {
-        // 受信代理（10.0.0.0/8）转发的 XFF → 清洗出真实客户端。
+        // A trusted proxy (10.0.0.0/8) forwards XFF → cleansed to the real client.
         let h = headers_with(&[("x-forwarded-for", "203.0.113.55")]);
         let peer: SocketAddr = "10.0.0.1:5000".parse().unwrap();
         let trusted = vec!["10.0.0.0/8".parse().unwrap()];

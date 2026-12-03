@@ -1,10 +1,10 @@
-"""E9-A: declarative ensemble DAG authoring (declaration only).
+"""Declarative ensemble DAG authoring (declaration only).
 
 A `dag.py` next to a model's `config.yaml` can declare the DAG as Python
 objects and serialize it to the equivalent handwritten config the Rust
 orchestrator executes. Nothing here RUNS a DAG — execution stays in the Rust
 core (`src/ensemble.rs`), and DAG-level validation (graph refs, streaming
-rules, R1-R19) is the server's job at load time. This module checks
+rules) is the server's job at load time. This module checks
 structural/type-level well-formedness only (per-field rules mirrored from
 the Rust schema where statically decidable) — cross-field and graph rules
 stay with the server, and `lite-server analyze` surfaces load problems
@@ -24,10 +24,10 @@ from typing import Any
 
 import yaml
 
-#: InputDecl / StepOutputDecl declared types (R1/R6: mandatory field).
+#: InputDecl / StepOutputDecl declared types.
 _INPUT_TYPES = ("json", "binary")
 
-#: D42 (R23): headers the server sets per step — the assembly layer writes
+#: Headers the server sets per step — the assembly layer writes
 #: `content-type` and the telemetry layer injects the W3C propagation keys.
 #: A `forward_headers` entry naming one is a silent no-op (the server value
 #: wins), so it is rejected rather than shipped as dead config.
@@ -35,7 +35,7 @@ _SERVER_MANAGED_STEP_HEADERS = frozenset(
     {"content-type", "traceparent", "tracestate", "baggage"}
 )
 
-#: D42 (R23): headers describing the transport rather than the payload — the
+#: Headers describing the transport rather than the payload — the
 #: downstream body is a re-assembled payload, so forwarding these is a defect
 #: rather than a policy choice.
 _TRANSPORT_INVALID_FORWARD_HEADERS = frozenset(
@@ -51,9 +51,9 @@ _TRANSPORT_INVALID_FORWARD_HEADERS = frozenset(
     }
 )
 
-#: R23: the RFC 7230 token grammar — HTTP header names.
+#: The RFC 7230 token grammar — HTTP header names.
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
-#: E6 fault-tolerance modes (Rust OnErrorKind).
+#: Fault-tolerance modes (Rust OnErrorKind).
 _ON_ERROR_KINDS = (None, "fail", "skip")
 
 #: Step schema keys in their canonical (defaults-filled) form — used by
@@ -68,7 +68,7 @@ _STEP_DEFAULT_KEYS = (
     ("retries", None),
     ("outputs", None),
     ("when", None),
-    # D42/D43: filled on both canonical sides so a declaration that never
+    # Filled on both canonical sides so a declaration that never
     # mentions them compares equal to a YAML without them (the exact dict
     # equality would otherwise report false drift on every existing dag.py).
     # `forward_headers` defaults to `[]`, not `None`: the Rust field is a
@@ -84,7 +84,7 @@ _BLOCK_DEFAULT_KEYS = (
     ("inputs", None),
     ("outputs", None),
     ("dags", None),
-    # D41: filled with None on both canonical sides so a declaration that
+    # Filled with None on both canonical sides so a declaration that
     # never mentions the selector compares equal to a YAML without it.
     ("dag_selector", None),
 )
@@ -92,15 +92,15 @@ _BLOCK_DEFAULT_KEYS = (
 
 @dataclass(frozen=True)
 class InputDecl:
-    """MIMO (D8/D31): a named root input's declaration — the static type of
+    """MIMO: a named root input's declaration — the static type of
     `$inputs.NAME`. `type` is mandatory; the shape/datatype fields are
     hint-only (carried onto the Binary value, never enforced by the server)."""
 
     type: str
     required: bool = True
-    # json only (R2); a default makes the input never-absent.
+    # json only; a default makes the input never-absent.
     default: Any = None
-    # binary only (R2): expected MIME — documentation/hint, not enforced.
+    # binary only: expected MIME — documentation/hint, not enforced.
     content_type: str | None = None
     shape: list[int] | None = None
     datatype: str | None = None
@@ -151,7 +151,7 @@ class InputDecl:
 
 @dataclass(frozen=True)
 class StepOutput:
-    """MIMO (D10): a step's named output projection against its single worker
+    """MIMO: a step's named output projection against its single worker
     response. `type: binary` + no `path` = the whole response (non-JSON
     media_type); `type: binary` + `path` = a `$binary_b64` marker object at
     that JSON path; `type: json` = a `$.a.b`-style projection."""
@@ -182,28 +182,28 @@ class Step:
     name: str
     model: str
     inputs: dict[str, str] = field(default_factory=dict)
-    # E4: omitted or "latest" resolves at execution time (registry active).
+    # Omitted or "latest" resolves at execution time (registry active).
     version: str | None = None
-    # §4.1: tail streaming.
+    # Tail streaming.
     stream: bool = False
-    # E3: constant params merged into the assembled JSON payload.
+    # Constant params merged into the assembled JSON payload.
     params: dict[str, Any] = field(default_factory=dict)
-    # E5: per-step wall-clock cap (seconds); None = parent deadline only.
+    # Per-step wall-clock cap (seconds); None = parent deadline only.
     timeout_secs: float | None = None
-    # E6: fault tolerance — "fail" (default) or "skip".
+    # Fault tolerance — "fail" (default) or "skip".
     on_error: str | None = None
-    # E6: worker-inference retries (5xx/timeouts only). Default 0 = single attempt.
+    # Worker-inference retries (5xx/timeouts only). Default 0 = single attempt.
     retries: int | None = None
-    # MIMO (D10): step-level named outputs. None = the historical single output.
+    # MIMO: step-level named outputs. None = the historical single output.
     outputs: dict[str, StepOutput] | None = None
-    # E8-2: when condition — false skips the step at runtime.
+    # When condition — false skips the step at runtime.
     when: str | None = None
-    # D42 (R23): request-header forwarding allowlist — names lowercased (the
+    # Request-header forwarding allowlist — names lowercased (the
     # server normalizes at load, and this mirror stores the normalized form so
     # the serialized declaration cannot report drift on a case-only
     # difference). None / empty = nothing forwarded.
     forward_headers: list[str] | None = None
-    # D43 (R24): the step's outbound payload is the request root verbatim.
+    # The step's outbound payload is the request root verbatim.
     # Mutually exclusive with `inputs` / `params`.
     passthrough: bool = False
 
@@ -275,13 +275,13 @@ class Step:
                 if name in seen:
                     raise ValueError(f"duplicate forward_headers entry {raw!r} (R23)")
                 seen.add(name)
-            # R23: store the normalized names — the Rust loader lowercases at
+            # Store the normalized names — the Rust loader lowercases at
             # load and keeps the normalized form, so emitting the raw spelling
             # would report drift for a declaration the server executes
             # identically (`["X-Tenant-Id"]` vs `[x-tenant-id]`).
             normalized = [raw.strip().lower() for raw in self.forward_headers]
             object.__setattr__(self, "forward_headers", normalized)
-        # R24: passthrough is payload-free — inputs/params are the competing
+        # Passthrough is payload-free — inputs/params are the competing
         # payload source and cannot coexist with it.
         if self.passthrough:
             if self.inputs:
@@ -300,7 +300,7 @@ class Step:
             "name": self.name,
             "model": self.model,
         }
-        # D43 (R24): the server's `inputs` is optional ONLY for passthrough
+        # The server's `inputs` is optional ONLY for passthrough
         # steps — every other step must carry the key (an empty `{}` is the
         # legal "call the worker with an empty object" form).
         if not self.passthrough:
@@ -332,8 +332,8 @@ class Step:
 
 @dataclass(frozen=True)
 class DagSet:
-    """E8-1: a named DAG set — the same field surface as the single-set
-    form, validated independently by the server (R15)."""
+    """A named DAG set — the same field surface as the single-set
+    form, validated independently by the server."""
 
     steps: list[Step]
     output: str | None = None
@@ -367,22 +367,22 @@ class DagSet:
 class EnsembleDAG:
     """Declarative ensemble DAG — serializes to the `ensemble:` block of a
     model's config.yaml. Single-set form (`steps`) or named-sets form
-    (`dags`, E8-1) — mutually exclusive, matching the Rust schema."""
+    (`dags`) — mutually exclusive, matching the Rust schema."""
 
     steps: list[Step] = field(default_factory=list)
-    # E2: explicit DAG output (`$stepN` / `$stepN.field`). Omitted = steps.last().
+    # Explicit DAG output (`$stepN` / `$stepN.field`). Omitted = steps.last().
     output: str | None = None
-    # MIMO (D8/D9): request-level named inputs; None = the historical single
+    # MIMO: request-level named inputs; None = the historical single
     # anonymous input (`$request`, byte-identical legacy behavior).
     inputs: dict[str, InputDecl] | None = None
-    # E7: multi-sink outputs {alias: $ref} — mutually exclusive with `output`.
+    # Multi-sink outputs {alias: $ref} — mutually exclusive with `output`.
     outputs: dict[str, str] | None = None
-    # E8-1: named DAG sets selected via `x-lite-dag`.
+    # Named DAG sets selected via `x-lite-dag`.
     dags: dict[str, DagSet] | None = None
-    # D41: `$request.<path>` ref naming the request-body field whose string
+    # `$request.<path>` ref naming the request-body field whose string
     # value selects the DAG set when the `x-lite-dag` header is absent.
-    # Dags form only (R20); `$request.` prefix + non-empty segments (R21);
-    # forbidden when any set declares inputs (R22 — no anonymous root, R5).
+    # Dags form only; `$request.` prefix + non-empty segments;
+    # forbidden when any set declares inputs.
     dag_selector: str | None = None
 
     def __post_init__(self) -> None:
@@ -415,7 +415,7 @@ class EnsembleDAG:
                 )
             # `is not None`, not truthiness: the server deserializes
             # `inputs: {}` into Some(empty map), so an empty declaration
-            # is still a declaration (inputs_decl.is_some() → R22).
+            # is still a declaration (inputs_decl.is_some()).
             if any(s.inputs is not None for s in self.dags.values()):
                 raise ValueError(
                     "dag_selector requires anonymous-root sets — a set declares "
@@ -434,7 +434,7 @@ class EnsembleDAG:
 
     def _block_config(self) -> dict[str, Any]:
         if self.dags is not None:
-            # E8-1: the dags form carries no top-level steps/output/outputs/
+            # The dags form carries no top-level steps/output/outputs/
             # inputs — each set declares its own. Dropping them here would
             # silently emit a different model than the one declared (the
             # declared output is ignored and the server falls back to the last

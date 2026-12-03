@@ -315,7 +315,7 @@ class StaticAnalyzer:
             config = self._check_config(config_path, report)
         report.config = config
 
-        # --- dag.py declaration (E9-A) -------------------------------------------
+        # --- dag.py declaration -------------------------------------------
         # A dag.py declares the ensemble DAG via lite_server.ensemble; the
         # declaration is cross-checked against config.yaml (drift → LS112).
         # It is owned by _check_dag_decl alone — excluded from the generic
@@ -337,7 +337,7 @@ class StaticAnalyzer:
         if model_py.exists():
             self._analyze_sources(py_files, config, report)
         elif "ensemble" not in config:
-            # A2: the server scanner skips version dirs without model.py
+            # The server scanner skips version dirs without model.py
             # unless the config has an ensemble key.  A non-ensemble model
             # without model.py can never be served — surface as an error.
             report.findings.append(Finding(
@@ -414,7 +414,7 @@ class StaticAnalyzer:
     def _check_dag_decl(
         self, dag_py: Path, config: dict, report: AnalysisReport
     ) -> None:
-        """E9-A: cross-check a dag.py `EnsembleDAG` declaration against the
+        """Cross-check a dag.py `EnsembleDAG` declaration against the
         model's config.yaml — pure AST evaluation, the file is NEVER
         executed (module-level side effects must not fire). The server runs
         config.yaml, so a drifted declaration is a stale authoring surface,
@@ -550,13 +550,13 @@ class StaticAnalyzer:
         if not syntax_failed:
             report.checks_passed.append("model-py-syntax-ok")
 
-        # Post phase-1: report no dangerous calls if none found
+        # Report no dangerous calls if none found
         if not any(f.rule_id.startswith("LS3") for f in report.findings):
             report.checks_passed.append("no-dangerous-calls-detected")
 
         repo_modules = {p.stem for p in py_files}
 
-        # phase 2: classify every class
+        # Classify every class
         hits: list[tuple[str, str]] = []  # (class name, confidence)
         unresolved_candidates: list[str] = []
         for name in classes:
@@ -894,10 +894,11 @@ class StaticAnalyzer:
         """KServe V2 inference protocol interop checks (LS401-LS404).
 
         Optional interop target — all findings are info (LS404 is warning).
-        G18 对账(protocol-compat 批次 3):/v2/health/live 与 /v2/health/ready
-        自阶段 3 起是 server 内置路由(livez/readyz 的别名,见 routes.rs),
-        恒可用且与模型实现无关——kserve-v2-health 的 pass 是**事实**而非
-        预设(0.8.3 前该描述是预设性,路由并不存在)。
+        /v2/health/live and /v2/health/ready have been built-in server routes
+        (aliases of livez/readyz, see routes.rs) since early releases, always
+        available and independent of the model implementation — the
+        kserve-v2-health pass is a fact, not an assumption (before 0.8.3 this
+        description was assumed even though the routes did not exist).
         """
         methods = report.methods or _empty_method_groups()
         impl = set()
@@ -933,9 +934,9 @@ class StaticAnalyzer:
                 hint="add name and version to config.yaml for complete metadata",
             ))
 
-        # LS403 (info): V2 generate (streaming) endpoint。对账(protocol-compat
-        # 批次 4):/generate_stream 已随 streaming+sse 落地,未实现 generator
-        # 的模型在该端点走 pick_streaming_worker/fallback 路径(J4)。
+        # LS403 (info): V2 generate (streaming) endpoint. /generate_stream has
+        # shipped together with streaming+sse; models without a generator
+        # implementation take the pick_streaming_worker/fallback path here.
         stream_required = config.get("stream") is True
         ls103_emitted = any(f.rule_id == "LS103" for f in report.findings)
         if has_stream_predict and not ls103_emitted:
@@ -1157,7 +1158,7 @@ def _is_generator(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
-# ===== E9-A: dag.py declaration evaluation (pure AST, never executed) =====
+# ===== dag.py declaration evaluation (pure AST, never executed) =====
 
 
 class _UnevaluableDecl(Exception):

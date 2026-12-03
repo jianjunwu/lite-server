@@ -17,7 +17,7 @@ import { SPACE } from '../tokens';
 const pollMs = (query: { state: { status: string } }) => (query.state.status === 'error' ? 30_000 : 10_000);
 
 /** Instances browse layer — "which instances do I have, in what state?"
- * (plan §3.1). Card grid + create/edit/delete + empty-state CTA. */
+ * Card grid + create/edit/delete + empty-state CTA. */
 export function InstancesPage() {
   const { t } = useTranslation();
   const { message } = App.useApp();

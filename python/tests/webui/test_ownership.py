@@ -1,4 +1,4 @@
-"""Ownership layer (M2): version/upload-session ownership recorded at the
+"""Ownership layer: version/upload-session ownership recorded at the
 proxy, ownership-scoped authorization for overwrite/delete, x-lite-user
 identity forwarding."""
 
@@ -162,7 +162,7 @@ def test_force_on_unowned_version_is_admin_only(ctx):
     op1 = client_for(ctx, "op1", "Operator-pass-1")
     admin = client_for(ctx, "admin", "Admin-pass-1234")
     url = "/api/i/plain/v2/repository/models/m/versions/9/upload?load=false&force=true"
-    # No ownership record (pre-M2 version / drift): operator denied, admin ok.
+    # No ownership record (pre-ownership version / drift): operator denied, admin ok.
     assert op1.post(url, headers=CSRF, content=b"x").status_code == 403
     assert admin.post(url, headers=CSRF, content=b"x").status_code == 200
 

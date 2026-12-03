@@ -23,7 +23,7 @@ impl LogGuard {
 
 /// Normalize a CLI/config log level to the vocabulary tracing's EnvFilter accepts.
 ///
-/// B3: the benchmark harness and Python users spell the level `warning` (the
+/// The benchmark harness and Python users spell the level `warning` (the
 /// Python `logging` name); tracing only accepts `warn`, so an un-normalized
 /// `lite_server=warning` directive is dropped with an "error parsing level
 /// filter" line and the server's own WARN logs go silent. Map the alias; leave
@@ -38,7 +38,7 @@ fn normalize_log_level(level: &str) -> String {
 
 /// The audit target, pinned to `info` in every filter this module builds.
 ///
-/// The D27 control-plane trail rides its own target (`lite_server::audit`, see
+/// The control-plane audit trail rides its own target (`lite_server::audit`, see
 /// [`crate::audit`]) precisely so it can be filtered on its own — but nothing
 /// ever pinned it, so it was subject to whatever level won. `logging.level:
 /// warn`, or any `RUST_LOG` above info, silently dropped every control-plane
@@ -87,8 +87,9 @@ fn build_filter(level: &str, rust_log: Option<&str>) -> EnvFilter {
     }
 }
 
-// allow: 启动一次性初始化,参数即日志配置各字段(level/输出/轮转/OTel
-// layer),两调用点(lib/main)直读配置装配,无收编语义。
+// allow: one-shot startup initialization; the parameters are every logging
+// config field (level/output/rotation/OTel layer); both call sites (lib/main)
+// assemble directly from config, so this is not a catch-all helper.
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     level: &str,
@@ -98,11 +99,11 @@ pub fn init(
     max_size: usize,
     backup_count: usize,
     include_hostname: bool,
-    // P-TRACE: optional OTel layer (`telemetry.enabled` + feature). Attached in the
+    // Optional OTel layer (`telemetry.enabled` + feature). Attached in the
     // same `.init()` so tracing spans bridge to OTel spans when telemetry is on.
     otel_layer: Option<crate::telemetry::BoxedLayer>,
 ) -> LogGuard {
-    // B3: normalize the level alias before building the filter (see helper).
+    // Normalize the level alias before building the filter (see helper).
     let level = normalize_log_level(level);
 
     let filter = build_filter(
@@ -156,7 +157,7 @@ pub fn init(
         None
     };
 
-    // P-TRACE: the OTel layer is `Layer<Registry>` (a boxed trait object), so it
+    // The OTel layer is `Layer<Registry>` (a boxed trait object), so it
     // must ride INNERMOST — applied to the bare registry before the fmt layers
     // (which are `Layer<S>` for any subscriber and adapt on top). When telemetry
     // is off, a no-op `Identity` layer keeps the subscriber type uniform.
@@ -341,7 +342,7 @@ fn cleanup_old_logs(parent: &std::path::Path, file_name: &str, backup_count: usi
 /// initialized before the tokio runtime exists; the thread is detached and
 /// exits with the process.
 ///
-/// B12 (leak-gap-audit-0821): idempotent per (dir, file_name, interval) —
+/// Idempotent per (dir, file_name, interval) —
 /// logging::init is idempotent via try_init, but this side effect ran
 /// unconditionally, so every serve()/stop/serve() cycle leaked one immortal
 /// thread per file output. Returns true when THIS call spawned the thread.
@@ -486,7 +487,7 @@ impl Write for SizeRotatingAppender {
 mod tests {
     use super::*;
 
-    /// An audit record must survive a filter that excludes `info`, or the D27
+    /// An audit record must survive a filter that excludes `info`, or the control-plane
     /// control-plane trail silently vanishes whenever an operator sets
     /// `logging.level: warn` or a restrictive `RUST_LOG` — the case
     /// docs/observability.md explicitly promises will not happen ("no extra
@@ -652,7 +653,7 @@ mod tests {
     // Each test asserts CORRECT behaviour that the current code violates.
     // When the underlying defect is fixed, the test turns green.
 
-    /// B1: `max_size=0` causes every `write()` to trigger a rotation (because
+    /// `max_size=0` causes every `write()` to trigger a rotation (because
     /// `current_size + buf.len() > 0` is always true).  A zero-sized limit is
     /// a misconfiguration — it should be rejected at construction time.
     #[test]
@@ -671,7 +672,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// B2: `backup_count=0` combined with rotation renames the current log to
+    /// `backup_count=0` combined with rotation renames the current log to
     /// `<stem>.1.<ext>`, then the cleanup loop (starting at `backup_count+1`)
     /// immediately deletes it — all previous log content is lost.  Zero backups
     /// is a misconfiguration and should be rejected at construction time.
@@ -779,7 +780,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// B12 (leak-gap-audit-0821): the cleanup thread spawns at most once per
+    /// The cleanup thread spawns at most once per
     /// (dir, file_name, interval) — repeated logging::init calls across
     /// serve()/stop/serve() cycles must not accumulate immortal threads.
     #[test]

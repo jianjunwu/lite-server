@@ -95,7 +95,7 @@ class TestToMarkdown:
         assert "info" in md.lower()
 
     def test_tolerates_missing_sections(self):
-        # robustness (audit B4): partial dicts must not crash the renderer
+        # robustness: partial dicts must not crash the renderer
         md = ReportGenerator.to_markdown({"target": {"model_name": "x"}})
         assert "x" in md
         assert ReportGenerator.to_markdown({})
@@ -123,7 +123,7 @@ class TestSave:
         assert "LS111" in md_path.read_text()
 
     def test_model_name_with_slash_sanitized(self, tmp_path):
-        # audit B8: model names containing path separators must not create
+        # model names containing path separators must not create
         # subdirectories or escape the output dir
         report = _schema_v1_report()
         report["target"]["model_name"] = "org/evil"

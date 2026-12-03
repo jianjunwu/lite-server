@@ -18,11 +18,12 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-// ===== KServe V2 管理面(阶段 3,批次 3) =====
+// ===== KServe V2 admin surface =====
 
-/// G13/J1:model_type → KServe platform 映射。Ensemble → `ensemble`;
-/// LitAPI 无 KServe 标准枚举(`<project>_<format>`)对应 → 兜底 `custom`
-/// (J1 裁定:KServe 自身填空串,我们按规范填 = 超集,不学空串)。
+/// model_type → KServe platform mapping. Ensemble → `ensemble`; LitAPI has no
+/// corresponding KServe standard enum (`<project>_<format>`) → fall back to
+/// `custom` (KServe itself fills an empty string; we fill per spec, which is a
+/// superset — do not imitate the empty string).
 pub(crate) fn model_type_to_platform(model_type: &ModelType) -> &'static str {
     match model_type {
         ModelType::Ensemble => "ensemble",
@@ -30,7 +31,8 @@ pub(crate) fn model_type_to_platform(model_type: &ModelType) -> &'static str {
     }
 }
 
-/// D8:/v2 server metadata——能力发现(G11)。extensions 随能力落地增删。
+/// /v2 server metadata — capability discovery. extensions grow/shrink with the
+/// capabilities that ship.
 pub async fn v2_server_metadata_handler() -> Json<Value> {
     Json(json!({
         "name": "lite-server",
@@ -39,9 +41,9 @@ pub async fn v2_server_metadata_handler() -> Json<Value> {
     }))
 }
 
-/// D8 (G13/G16): spec-shaped `/v2/models/:m` model metadata —
+/// Spec-shaped `/v2/models/:m` model metadata —
 /// name/versions/platform/inputs/outputs are required; `state` is not a spec
-/// field (C2) and is not returned. inputs/outputs come from the tensor
+/// field and is not returned. inputs/outputs come from the tensor
 /// metadata the version's workers declared at handshake, selected with the
 /// same rule as platform (active version first, else the first listed
 /// version). Undeclared (ensemble / pre-handshake / worker advertised
@@ -66,7 +68,8 @@ pub async fn model_metadata_handler(
     Ok(model_metadata_impl(&state, &model_name).await?)
 }
 
-/// G16:versioned 模型元数据(规范路径含可选 versions 段)。
+/// Versioned model metadata (the spec path includes the optional versions
+/// segment).
 pub async fn model_metadata_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -77,7 +80,8 @@ pub async fn model_metadata_version_handler(
         Err(AppError::ModelNotFound(format!("{model_name}/{version}")))?;
     }
     let json = model_metadata_impl(&state, &model_name).await?;
-    // 请求的版本必须存在于 versions 列表(versioned 路径语义)
+    // The requested version must exist in the versions list (versioned path
+    // semantics)
     let versions = json["versions"].as_array().cloned().unwrap_or_default();
     if !versions.iter().any(|v| v == &json!(version)) {
         Err(AppError::ModelNotFound(format!("{model_name}/{version}")))?;
@@ -107,7 +111,7 @@ pub async fn list_models_handler(State(state): State<Arc<AppState>>) -> impl Int
 
 // ===== List Versions =====
 
-/// Multi-version overview (§4.5): per-version status / active / weight /
+/// Multi-version overview: per-version status / active / weight /
 /// worker counts / loaded_at.
 pub async fn list_versions_handler(
     State(state): State<Arc<AppState>>,
@@ -151,7 +155,7 @@ fn model_ready_json(state: &AppState, model_name: &str, version: &str) -> Json<V
     }))
 }
 
-/// Bare readiness = the active version (§4.4). Always 200: a readiness
+/// Bare readiness = the active version. Always 200: a readiness
 /// probe answers the boolean question even when nothing is active
 /// (`ready: false`), instead of conflating "not ready" with "not found".
 pub async fn model_ready_handler(
@@ -168,7 +172,7 @@ pub async fn model_ready_handler(
     })))
 }
 
-/// Versioned readiness = the explicit version (§4.4).
+/// Readiness for the explicitly requested version.
 pub async fn model_ready_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -216,7 +220,7 @@ fn model_health_json(
     })))
 }
 
-/// Bare model health = the version the router would serve (§4.3/§4.5).
+/// Bare model health = the version the router would serve.
 pub async fn model_health_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -227,7 +231,7 @@ pub async fn model_health_handler(
     model_health_json(&state, &model_name, &resolved_version).map_err(ApiError::from)
 }
 
-/// Versioned model health = the explicit version (§4.4).
+/// Versioned model health = the explicit version.
 pub async fn model_health_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -264,11 +268,12 @@ pub async fn repository_index_handler(State(state): State<Arc<AppState>>) -> imp
 
 // ===== Load Model =====
 
-/// G14 (批次 3):bare load aliases 到 active 版本——admin ops 不跟加权路由。
-/// 幂等(C10):active 存在即 200(KServe load 语义,重复调用不报错);无
-/// active → 明确错误。响应 KServe 形状 {"name","load":true}(J2)。
-/// 「上传后 bare load」流程(上传不 load 须先 versioned load/activate)写入
-/// 已知偏差文档(D8)。
+/// Bare load aliases to the active version — admin ops do not follow weighted
+/// routing. Idempotent: if an active version exists return 200 (KServe load
+/// semantics; repeated calls do not error); no active → explicit error. The
+/// response has the KServe shape {"name","load":true}. The "bare load after
+/// upload" flow (uploading without load requires a versioned load/activate
+/// first) is documented as a known deviation.
 pub async fn bare_load_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -281,8 +286,8 @@ pub async fn bare_load_model_handler(
     Ok(Json(json!({"name": model_name, "load": true})))
 }
 
-/// Load is versioned-only (§4.4): the old bare endpoint silently defaulted
-/// to version "1".
+/// Load is versioned-only: the old bare endpoint silently defaulted to
+/// version "1".
 pub async fn load_model_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -310,9 +315,9 @@ pub async fn load_model_handler(
 
 // ===== Unload Model =====
 
-/// Bare unload targets the **active** version (§4.4): admin ops never follow
-/// the weighted routing pick. 响应 KServe 形状 {"name","unload":true}(J2,
-/// v2_endpoints.py:196-215 实证;bare 消费者是 KServe SDK)。
+/// Bare unload targets the **active** version: admin ops never follow the
+/// weighted routing pick. The response has the KServe shape
+/// {"name","unload":true} (the bare consumer is the KServe SDK).
 pub async fn unload_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -336,7 +341,7 @@ pub async fn unload_model_handler(
     Ok(Json(json!({"name": model_name, "unload": true})))
 }
 
-/// Versioned unload targets the explicit version (§4.4).
+/// Versioned unload targets the explicit version.
 pub async fn unload_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -362,7 +367,7 @@ pub async fn unload_version_handler(
 
 // ===== Reload Model =====
 
-/// Bare reload targets the **active** version (§4.4).
+/// Bare reload targets the **active** version.
 pub async fn reload_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -389,7 +394,7 @@ pub async fn reload_model_handler(
     })))
 }
 
-/// Versioned reload targets the explicit version (§4.4).
+/// Versioned reload targets the explicit version.
 pub async fn reload_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -413,7 +418,7 @@ pub async fn reload_version_handler(
     })))
 }
 
-/// E3: query params for delete endpoints (?force=true overrides the
+/// Query params for delete endpoints (?force=true overrides the
 /// active-version protection).
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct DeleteQuery {
@@ -464,9 +469,9 @@ pub async fn repository_drift_handler(
     })))
 }
 
-// ===== Delete Versions (batch retire, E2) =====
+// ===== Delete Versions (batch retire) =====
 
-/// E2: request body for batch retire — `keep` (retain the N highest
+/// Request body for batch retire — `keep` (retain the N highest
 /// versions) or an explicit `versions` list.
 #[derive(Debug, serde::Deserialize)]
 pub struct DeleteVersionsRequest {
@@ -526,7 +531,7 @@ pub async fn delete_model_handler(
 
 // ===== Activate Version =====
 
-/// Request body for `PUT /v2/models/:m/routing` (§4.3): atomically sets all
+/// Request body for `PUT /v2/models/:m/routing`: atomically sets all
 /// traffic weights; versions not listed get weight 0.
 #[derive(Debug, serde::Deserialize)]
 pub struct SetRoutingRequest {
@@ -581,7 +586,7 @@ pub async fn activate_version_handler(
     })))
 }
 
-// ===== B2 regression guard: ensemble detection in scan_repository =====
+// ===== Regression guard: ensemble detection in scan_repository =====
 
 /// The use-case implementation moved to `engine::application::admin`; keep
 /// the crate-local names for the existing unit tests that drive it through a
@@ -628,7 +633,7 @@ mod scan_repository_ensemble_tests {
     include!("admin_extra_tests.rs");
     use super::*;
 
-    /// K2: root `.lma` entries in the repository index must report
+    /// Root `.lma` entries in the repository index must report
     /// version null — the version lives inside the package manifest, not
     /// the filename — instead of the hardcoded "1".
     #[tokio::test]
@@ -657,7 +662,7 @@ mod scan_repository_ensemble_tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// K1: `scan_repository` must skip dot-prefixed directories at the
+    /// `scan_repository` must skip dot-prefixed directories at the
     /// model level — staging dirs (`.tmp-upload-*`, `.artifacts`, VCS dirs)
     /// can never be models and must not leak into the repository index.
     #[tokio::test]
@@ -673,7 +678,7 @@ mod scan_repository_ensemble_tests {
             .await
             .unwrap();
 
-        // An artifacts dir (F10a target) with a fake model dir inside.
+        // An artifacts dir with a fake model dir inside.
         let artifacts = repo.join(".artifacts").join("fake").join("1");
         tokio::fs::create_dir_all(&artifacts).await.unwrap();
         tokio::fs::write(artifacts.join("model.py"), "def predict(x): return x")
@@ -706,9 +711,9 @@ mod scan_repository_ensemble_tests {
 
 #[cfg(test)]
 pub(super) mod audit_tests {
-    //! D27（对账 A2②）：HTTP admin 控制面 mutation 必须产出结构化审计记录
-    //! （action/model/version/request_id/client_ip/principal/key_fingerprint/
-    //! details 含前后值），与 gRPC Admin 同形状。
+    //! HTTP admin control-plane mutations must produce structured audit records
+    //! (action/model/version/request_id/client_ip/principal/key_fingerprint/
+    //! details including before/after values), shaped like the gRPC Admin ones.
     use super::*;
     use crate::access_control::AccessControl;
     use crate::callback::CallbackRunner;
@@ -724,8 +729,9 @@ pub(super) mod audit_tests {
         fields: Vec<(String, String)>,
     }
 
-    /// 捕获 lite_server::audit 目标事件的字段（G3 同款：scoped dispatch +
-    /// rebuild_interest_cache，防 callsite interest 缓存 NEVER 短路）。
+    /// Capture fields of events targeted at lite_server::audit (scoped dispatch
+    /// + rebuild_interest_cache, preventing the callsite interest cache from
+    /// short-circuiting to NEVER).
     struct AuditLayer(Arc<Mutex<Rec>>);
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AuditLayer {
@@ -824,7 +830,8 @@ pub(super) mod audit_tests {
         })
     }
 
-    /// 在 scoped dispatch 线程内跑 handler，返回捕获到的字段集。
+    /// Run the handler inside a scoped dispatch thread and return the captured
+    /// field set.
     pub(crate) fn run_captured<Fut: std::future::Future<Output = ()>>(
         f: impl FnOnce() -> Fut + Send + 'static,
     ) -> Vec<(String, String)> {
@@ -885,7 +892,8 @@ pub(super) mod audit_tests {
     fn activate_not_ready_emits_failure_audit() {
         let fields = run_captured(|| async {
             let state = test_state("audit_act");
-            // 版本 "2" 已注册但非 ready → activate 失败也须审计（gRPC parity）
+            // Version "2" is registered but not ready → a failed activate must
+            // still be audited (gRPC parity)
             let _ = activate_version_handler(
                 State(state),
                 Path(("audit_act".to_string(), "2".to_string())),
@@ -901,7 +909,7 @@ pub(super) mod audit_tests {
         );
     }
 
-    /// G1: delete must emit a `control_plane` audit record with
+    /// Delete must emit a `control_plane` audit record with
     /// action=delete and the model/version fields.
     #[test]
     fn delete_version_emits_structured_audit() {
@@ -925,7 +933,7 @@ pub(super) mod audit_tests {
         );
     }
 
-    /// E3: deleting the active version is refused (409) unless force.
+    /// Deleting the active version is refused (409) unless force.
     #[test]
     fn delete_active_version_without_force_is_conflict() {
         run_captured(|| async {
@@ -952,7 +960,7 @@ pub(super) mod audit_tests {
         });
     }
 
-    /// E3: with force the active version is deleted and the active pointer
+    /// With force the active version is deleted and the active pointer
     /// falls back to another ready version.
     #[test]
     fn delete_active_version_with_force_succeeds_and_falls_back() {
@@ -980,8 +988,8 @@ pub(super) mod audit_tests {
     }
 }
 
-/// E2: batch retire — keep=N semver-lenient sorting (unparseable versions
-/// count as lowest, per the plan).
+/// Batch retire — keep=N semver-lenient sorting (unparseable versions count
+/// as lowest).
 #[cfg(test)]
 mod delete_model_tests {
     use super::*;
@@ -1023,7 +1031,7 @@ mod delete_model_tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// E1: model-level delete must emit a `control_plane` audit record with
+    /// Model-level delete must emit a `control_plane` audit record with
     /// action=delete_model (version is None — whole model).
     #[test]
     fn delete_model_emits_structured_audit() {
@@ -1058,9 +1066,9 @@ mod delete_model_tests {
     }
 }
 
-/// O1: swap-backup residue (`.{name}.old-*`, H3/H4 swap semantics) is a
-/// resurrection vector — the H7 startup sweep restores target-missing
-/// backups, so a deleted model/version must take its backups with it.
+/// Swap-backup residue (`.{name}.old-*`) is a resurrection vector — the
+/// startup sweep restores target-missing backups, so a deleted model/version
+/// must take its backups with it.
 #[cfg(test)]
 mod delete_swap_backup_tests {
     use super::*;
@@ -1162,7 +1170,7 @@ mod delete_swap_backup_tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// F4: the artifact/swap-backup sweep targets paths OUTSIDE the
+    /// The artifact/swap-backup sweep targets paths OUTSIDE the
     /// version dir, so it must run even when the version-dir removal
     /// fails — a leftover root .lma would resurrect the version via
     /// auto-unpack on restart. A FILE at the version path makes
@@ -1209,11 +1217,11 @@ mod delete_swap_backup_tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// F4 ordering (version path): `delete_version_impl` sweeps the
+    /// Ordering (version path): `delete_version_impl` sweeps the
     /// resurrection vectors BEFORE removing the version dir, mirroring
     /// delete_model_core — a failed removal, a process death or a
     /// cancellation between the two awaits must not leave the root .lma or
-    /// the `.{v}.old-*` swap backup behind (auto-unpack / the H7 sweep would
+    /// the `.{v}.old-*` swap backup behind (auto-unpack / the startup sweep would
     /// put the deleted version back).
     #[tokio::test]
     async fn delete_version_sweeps_resurrection_vectors_before_dir_removal() {
@@ -1271,7 +1279,7 @@ mod delete_swap_backup_tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// F4: delete_model_core runs the artifact/swap-backup sweeps BEFORE
+    /// `delete_model_core` runs the artifact/swap-backup sweeps BEFORE
     /// the model-dir removal, so a failed removal cannot leave
     /// resurrection vectors behind.
     #[tokio::test]
@@ -1312,7 +1320,7 @@ mod delete_swap_backup_tests {
     }
 }
 
-/// E4: drift report — pure helper semantics + handler-level coverage.
+/// Drift report — pure helper semantics + handler-level coverage.
 #[cfg(test)]
 mod drift_tests {
     use super::*;
@@ -1494,7 +1502,7 @@ mod drift_tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// Audit R5 (E4 symlink traversal): `dir_size_bytes` decides recursion
+    /// Symlink traversal: `dir_size_bytes` decides recursion
     /// with `Path::is_dir`, which FOLLOWS symlinks. Two consequences:
     /// (a) a symlink cycle inside a version dir (e.g. a venv-style self
     /// link, not unusual in Python payload trees) makes the walk descend
@@ -1540,7 +1548,7 @@ mod drift_tests {
     }
 }
 
-/// H8: delete must rewrite the on-disk registry snapshot so a later
+/// Delete must rewrite the on-disk registry snapshot so a later
 /// re-upload of the same version cannot inherit stale strategy/pins.
 #[cfg(test)]
 mod delete_snapshot_tests {
@@ -1616,8 +1624,8 @@ mod delete_snapshot_tests {
     }
 }
 
-/// E2: batch retire — keep=N semver-lenient sorting (unparseable versions
-/// count as lowest, per the plan).
+/// Batch retire — keep=N semver-lenient sorting (unparseable versions count
+/// as lowest).
 #[cfg(test)]
 mod delete_versions_tests {
     use super::*;
@@ -1691,10 +1699,10 @@ mod delete_snapshot_failure_tests {
         ))
     }
 
-    /// Audit B3 (error-path assumption): H8 rewrites the registry snapshot
-    /// AFTER the version directory has been removed, and the rewrite's
-    /// failure propagates through `?` — a successful delete is reported as
-    /// a 500. The response then misrepresents reality (in an E2 batch the
+    /// Error-path assumption: the registry snapshot rewrite runs AFTER the
+    /// version directory has been removed, and the rewrite's failure
+    /// propagates through `?` — a successful delete is reported as a 500. The
+    /// response then misrepresents reality (in a batch delete the
     /// already-deleted version would even be listed under `failed`). The
     /// snapshot write is best-effort housekeeping; it must not mask the
     /// committed mutation.

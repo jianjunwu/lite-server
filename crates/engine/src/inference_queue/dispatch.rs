@@ -431,7 +431,8 @@ pub(super) async fn send_batch_with_retry(
     for item in &mut batch {
         item.queue_depth_guard.take();
     }
-    // P2-1 扩缩指标：提交 → 首次派发（含攒批等待）采样一次；重试不重复采样。
+    // Scaling metric: sample submission → first dispatch (including batching
+    // wait) once; retries do not sample again.
     if !all_warmup {
         for item in &batch {
             prometheus::observe_queue_wait(

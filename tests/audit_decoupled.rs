@@ -1,24 +1,24 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! Audit evidence tests — P9-1 DecoupledInfer 1:N (蓝图 §4.4).
+//! Evidence tests — DecoupledInfer 1:N.
 //!
-//! Each test FAILS on current code, demonstrating a confirmed defect found by
-//! the targeted audit. They exercise the shared ZMQ stream machinery that
+//! Each test FAILS on current code, demonstrating a confirmed defect. They
+//! exercise the shared ZMQ stream machinery that
 //! DecoupledInfer is built on (`build_stream_open(decoupled=true)` →
 //! `WorkerZmqClient::send_stream` → forward → `build_stream_cancel`).
 //!
 //! Defect summary:
-//! - B1 (resource): a stream cancelled via `build_stream_cancel` (the normal
+//! - Resource: a stream cancelled via `build_stream_cancel` (the normal
 //!   client-disconnect / idle-timeout / deadline path — the worker's cancel
 //!   semantics send NO terminal frame) never gets its `stream_routes` entry
 //!   removed from the ZMQ actor. The route (an mpsc::Sender plus up to 64
 //!   buffered chunks) leaks until the worker process restarts or unloads.
-//! - B2 (backpressure): a slow consumer lets the actor→forwarder mpsc(64)
+//! - Backpressure: a slow consumer lets the actor→forwarder mpsc(64)
 //!   overflow; the actor drops the route and every remaining worker frame —
 //!   including the terminal Done — is silently discarded. The receiver
 //!   observes a clean end-of-stream (None) with no terminal frame and no
-//!   error, and the close is recorded as 2xx (WorkerEof→2xx, D7 mapping).
+//! error, and the close is recorded as 2xx (WorkerEof→2xx, mapping).
 
 use lite_server::proto::liteserver as pb;
 use lite_server::streaming;
@@ -28,11 +28,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-// ---------------------------------------------------------------------------
-// Shared log capture (B1 evidence oracle: the actor's "Stream channel full or
+//
+// Shared log capture (evidence oracle: the actor's "Stream channel full or
 // closed" warn fires only when a route is still present for a dead receiver —
 // i.e. it PROVES the route survived the cancel).
-// ---------------------------------------------------------------------------
+//
 
 struct BufWriter(Arc<Mutex<Vec<u8>>>);
 impl std::io::Write for BufWriter {
@@ -67,9 +67,9 @@ fn captured(buf: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&buf.lock().unwrap()).into_owned()
 }
 
-// ---------------------------------------------------------------------------
+//
 // Fake worker helpers
-// ---------------------------------------------------------------------------
+//
 
 fn test_endpoint(tag: &str) -> String {
     #[cfg(unix)]
@@ -139,11 +139,11 @@ fn ping_req(uid: &str) -> pb::Request {
     }
 }
 
-// ---------------------------------------------------------------------------
-// B1: cancel does not reclaim the actor's stream route
-// ---------------------------------------------------------------------------
+//
+// Cancel does not reclaim the actor's stream route
+//
 
-/// P9-1 lifecycle: client disconnect / idle timeout / deadline all end the
+/// Lifecycle: client disconnect / idle timeout / deadline all end the
 /// decoupled forwarder with `build_stream_cancel` (send_raw, fire-and-forget),
 /// and the worker's cancel semantics deliberately send NO terminal frame back
 /// (python `_ResponseSender.cancel`: "No StreamDone is sent"). The ZMQ actor
@@ -186,7 +186,7 @@ async fn test_audit_resource_cancel_leaves_stream_route_orphaned() {
                         let _ = s.send(stream_chunk_resp(&sid_w, b"first").encode_to_vec(), 0);
                     }
                     Some(pb::stream_request::Action::Cancel(_)) => {
-                        // P9-1 cancel semantics: flag closed, send NOTHING back.
+                        // Cancel semantics: flag closed, send NOTHING back.
                     }
                     _ => {}
                 },
@@ -253,9 +253,9 @@ async fn test_audit_resource_cancel_leaves_stream_route_orphaned() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// B2: slow consumer → silent chunk loss + clean (non-terminal) stream end
-// ---------------------------------------------------------------------------
+//
+// Slow consumer → silent chunk loss + clean (non-terminal) stream end
+//
 
 /// Backpressure: the actor forwards worker frames into a per-stream mpsc(64)
 /// with try_send. When the consumer is slow (decoupled forwarder blocked on a

@@ -53,7 +53,7 @@ class TestConstruction:
 
 
 class TestPathWhitelist:
-    """P0 security: nothing outside repo_root is ever touched."""
+    """Security: nothing outside repo_root is ever touched."""
 
     def test_path_traversal_rejected(self, tmp_path):
         analyzer = StaticAnalyzer(tmp_path)
@@ -87,7 +87,7 @@ class TestPathWhitelist:
 
 
 class TestZeroExecution:
-    """P0 security: analysis never executes user code."""
+    """Security: analysis never executes user code."""
 
     def test_top_level_code_not_executed(self, tmp_path):
         marker = tmp_path / "EXECUTED_MARKER"
@@ -381,7 +381,7 @@ class TestReportContract:
 
 
 class TestDangerousCalls:
-    """P2 security: Bandit-style dangerous call detection (LS3xx)."""
+    """Security: Bandit-style dangerous call detection (LS3xx)."""
 
     def test_ls301_eval_detected(self, tmp_path):
         src = (
@@ -500,7 +500,7 @@ class TestDangerousCalls:
 
 
 class TestDeepMode:
-    """P2: optional subprocess import mode with timeout isolation."""
+    """Optional subprocess import mode with timeout isolation."""
 
     def test_deep_sets_executed_user_code_true(self, tmp_path):
         """AST can't resolve dynamic base → deep runs → executed_user_code=True."""
@@ -571,7 +571,7 @@ class TestDeepMode:
 
 
 class TestKserveV2Profile:
-    """P2: KServe V2 inference protocol interop checks (LS401-LS404)."""
+    """KServe V2 inference protocol interop checks (LS401-LS404)."""
 
     def test_profile_kserve_v2_fully_ready(self, tmp_path):
         """Model with all methods + config name → all kserve checks pass."""

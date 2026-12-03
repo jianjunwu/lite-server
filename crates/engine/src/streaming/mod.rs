@@ -123,7 +123,7 @@ pub fn build_stream_cancel_with(
     }
 }
 
-/// Why a bounded stream recv was terminated by P-DEADLINE (蓝图 §4.0.4 两段式).
+/// Why a bounded stream recv was terminated by a deadline or idle bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvElapsed {
     /// The overall per-request deadline fired.
@@ -201,13 +201,13 @@ where
 /// dropped.
 pub const TERMINAL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Receive the next worker stream chunk under a P-DEADLINE two-stage bound.
+/// Receive the next worker stream chunk under a two-stage bound.
 ///
 /// `deadline`: absolute overall deadline (None = no overall bound).
 /// `idle`: per-recv idle budget (None = no idle bound). When both are `None`
 /// this is a plain `recv()`.
 ///
-/// 方案 C: ALL streaming modes (regular stream/bidi/SSE/WS/custom-route +
+/// ALL streaming modes (regular stream/bidi/SSE/WS/custom-route +
 /// decoupled) keep chunk-idle reclaim ALWAYS on (decoupled parity) — a stuck
 /// stream is recovered instead of hanging unbounded, while long streams that
 /// keep producing chunks are unaffected. The OVERALL deadline activates only
@@ -305,7 +305,7 @@ impl Drop for StreamCancelGuard {
     }
 }
 
-/// G1/G3 地基: RAII per-slot in-flight stream count. Constructing increments
+/// RAII per-slot in-flight stream count. Constructing increments
 /// the slot's `stream_inflight`; dropping decrements — every exit shape
 /// (terminal frame, client disconnect, idle/deadline reclaim, panic unwind
 /// inside `catch_forward_panic`, worker EOF) releases the count with no
@@ -353,12 +353,12 @@ impl Drop for StreamInflightGuard {
     }
 }
 
-/// Run a streaming forward-task body with a uniform panic收口. The SSE /
+/// Run a streaming forward-task body with uniform panic handling. The SSE /
 /// gRPC-server-stream / h2-bidi forward tasks are DETACHED spawns — nobody
 /// joins their handle, so a panicking body would silently lose its terminal
 /// metric (`record_stream_terminal` never runs) and never cancel the worker
 /// stream (the generator runs to its natural end). The unwind itself
-/// releases the body's RAII locals (P10 permit, admission guard); `on_panic`
+/// releases the body's RAII locals (permit, admission guard); `on_panic`
 /// then records the Panic terminal and cancels the worker stream, mirroring
 /// the WS adapter's join-based panic arm. Normal completion never touches
 /// `on_panic`.
@@ -401,7 +401,7 @@ pub async fn observe_or_abort(mut task: tokio::task::JoinHandle<()>) -> bool {
 mod tests {
     use super::*;
 
-    // --- StreamInflightGuard (T7: 收口穷尽) ---
+    // --- StreamInflightGuard (exhaustive release) ---
 
     #[test]
     fn should_increment_on_construct_and_decrement_on_drop() {

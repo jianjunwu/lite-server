@@ -104,12 +104,15 @@ def _terminate_process_group(proc):
 
 @contextlib.contextmanager
 def _managed_popen(cmd, **kwargs):
-    """启动子进程并在退出时级联清理：先 kill 整个进程组，再 scrub 逃逸进程。
+    """Start a child process and cascade-clean on exit: first kill the whole
+    process group, then scrub escaped processes.
 
-    必须先 group-kill 再 scrub：group-kill 负责组内子进程（lite-server-core
-    二进制等）；scrub 才负责 LitServe 那些脱离进程组、被 launchd 收养（PPID=1）、
-    killpg 够不着的 multiprocessing worker。顺序反了会让 launcher 提前死掉、
-    poll() 非 None、跳过 group-kill，把真正的 server 子进程遗弃在端口上。
+    Group-kill must precede scrub: group-kill handles in-group children (such as
+    the lite-server-core binary); scrub handles the LitServe multiprocessing
+    workers that leave the process group, get reparented by launchd (PPID=1), and
+    are unreachable by killpg. Reversing the order lets the launcher die early,
+    makes poll() non-None, skips group-kill, and abandons the real server child
+    process on the port.
     """
     proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
     try:

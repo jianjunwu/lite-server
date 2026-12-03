@@ -1,7 +1,7 @@
-//! D27（蓝图 §4.2 P7-1）控制面结构化审计：gRPC Admin 与 HTTP admin 双侧共用。
-//! 每条 mutation 记录 action/model/version/request_id/client_ip/principal/
-//! key_fingerprint/details，target = `lite_server::audit`（独立 target，
-//! EnvFilter 需用下划线形式，见 cdad02e）。
+//! Structured control-plane audit shared by gRPC Admin and the HTTP admin surface.
+//! Each mutation records action/model/version/request_id/client_ip/principal/
+//! key_fingerprint/details under the `lite_server::audit` target (a dedicated
+//! target; EnvFilter needs the underscore form).
 
 use crate::access_control::{AccessControl, EndpointClass};
 use crate::callback::Protocol;
@@ -9,11 +9,13 @@ use crate::request_context::RequestContext;
 
 /// Emit one structured audit record for a control-plane mutation.
 ///
-/// - `cx`: T1 请求上下文（request_id/client_ip/mTLS principal）；直连单元
-///   测试等未过中间件的场景传 None，字段置空。
-/// - `ac`: 提供配置 key 的 SHA-256 指纹（`key_fingerprint` 字段）——归因
-///   「用了哪把 key」而不落密钥本体；非 key 模式（public/loopback）为 None。
-/// - `details`: 操作细节，含前后值（如 `previous_active=Some("1") -> 2`）。
+/// - `cx`: request context (request_id/client_ip/mTLS principal); pass None
+///   from direct unit tests that bypass middleware, leaving those fields empty.
+/// - `ac`: source of the SHA-256 fingerprint of the configured key
+///   (`key_fingerprint`) — attributes which key was used without storing the
+///   secret; None in non-key modes (public/loopback).
+/// - `details`: operation details, including before/after values (e.g.
+///   `previous_active=Some("1") -> 2`).
 pub fn control_plane(
     cx: Option<&RequestContext>,
     ac: &AccessControl,
@@ -51,8 +53,9 @@ mod tests {
     use crate::config::{AccessControlConfig, EndpointControl, ProtocolControl};
     use std::sync::{Arc, Mutex};
 
-    /// 捕获 lite_server::audit 目标事件的字段（G3 同款：scoped dispatch +
-    /// rebuild_interest_cache，防 callsite interest 缓存 NEVER 短路）。
+    /// Capture fields of lite_server::audit target events (scoped dispatch +
+    /// rebuild_interest_cache, so the callsite interest cache cannot
+    /// short-circuit to NEVER).
     #[derive(Default)]
     struct Rec {
         fields: Vec<(String, String)>,
@@ -148,7 +151,7 @@ mod tests {
             get("details").trim_matches('"'),
             "weights {\"1\": 70} -> {\"2\": 100}"
         );
-        // D27 key 指纹：key 模式必有值且非明文
+        // Key fingerprint: key mode always has a value, and it is not plaintext
         let fp = get("key_fingerprint");
         assert!(fp.contains("Some("), "key 模式必须有指纹: {fp}");
         assert!(!fp.contains("audit-secret"), "指纹不得含密钥明文: {fp}");
@@ -185,6 +188,7 @@ mod tests {
             Some("None"),
             "非 key 模式指纹必须为 None: {fields:?}"
         );
-        // cx=None 时 request_id/client_ip 置空不 panic（上面 join 未炸即证）
+        // With cx=None, request_id/client_ip stay empty without panicking (the
+        // join above not exploding proves it)
     }
 }

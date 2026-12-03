@@ -8,7 +8,7 @@
     }
     use super::*;
 
-    // ===== P7-2 resolve_admin_bind =====
+    // ===== resolve_admin_bind =====
 
     #[test]
     fn resolve_admin_bind_tcp_splits_host_port() {
@@ -30,7 +30,7 @@
         );
     }
 
-    // --- P1-2: HTTP/2 keepalive params ---
+    // --- HTTP/2 keepalive params ---
 
     #[test]
     fn test_http2_keepalive_params_none_by_default() {
@@ -74,7 +74,7 @@
         );
     }
 
-    // F-01 (audit, .claude/functional-defects-plan.md): interval/timeout 0 are
+    // An interval or timeout of 0 is
     // passed through to tonic/hyper as Duration::ZERO instead of being treated
     // as "off" (the project's 0=off convention). hyper's ping loop has no
     // zero-value guard: a zero interval pings on every poll of an active
@@ -105,29 +105,30 @@
     }
 
     // ===== request_id / client_ip extraction =====
-    // P-MW: the extract_* unit tests moved with the logic to
+    // The extract_* unit tests moved with the logic to
     // `grpc::interceptor` (metadata side: `RequestContext::from_grpc_metadata`;
     // post-decode fallback: `finalize_context`).
 
-    // ===== B2: gRPC streaming bypasses ejected workers =====
+    // ===== gRPC streaming bypasses ejected workers =====
 
-    /// B2 回归守卫: gRPC streaming endpoints (`stream_infer`, `bidi_stream`)
-    /// and `batch_infer` use `pick_worker_skip_ejected` for worker selection,
-    /// which skips ejected (outlier) workers — 与 HTTP SSE/WS
-    /// (`open_worker_stream`) 行为一致。
+    /// Regression guard: gRPC streaming endpoints (`stream_infer`,
+    /// `bidi_stream`) and `batch_infer` use `pick_worker_skip_ejected` for
+    /// worker selection, which skips ejected (outlier) workers — matching HTTP
+    /// SSE/WS (`open_worker_stream`) behavior.
     ///
     /// This test guards against regression by confirming that
     /// `pick_worker_skip_ejected` is used in production code.
     #[test]
     fn test_grpc_worker_selection_skips_ejected() {
-        // 模块拆分后直连 RPC 的生产代码分布在 rpc/*.rs——逐文件按 #[cfg(test)]
-        // 边界截断（避免计入测试自身的提及）再拼接检查。
+        // After the module split, direct-RPC production code lives in rpc/*.rs —
+        // truncate each file at the #[cfg(test)] boundary (so the tests' own
+        // mentions are excluded) and then concatenate for checking.
         let prod_source: String = [
             include_str!("rpc/batch.rs"),
             include_str!("rpc/stream.rs"),
             include_str!("rpc/decoupled.rs"),
             include_str!("rpc/bidi.rs"),
-            // Task F: stream/decoupled/bidi now delegate worker selection to
+            // Stream/decoupled/bidi now delegate worker selection to
             // `pick_streaming_worker`, which is where skip-ejected lives.
             include_str!("../../../../crates/engine/src/worker/routing.rs"),
         ]
@@ -147,9 +148,9 @@
             .filter(|l| l.contains("pick_worker_skip_ejected"))
             .collect();
 
-        // 生产代码必须调用 pick_worker_skip_ejected —— gRPC 三个直连 RPC
-        // (stream_infer / bidi_stream / batch_infer) 均需跳过被驱逐的 worker,
-        // 与 HTTP SSE/WS 一致。
+        // Production code must call pick_worker_skip_ejected — all three direct
+        // gRPC RPCs (stream_infer / bidi_stream / batch_infer) need to skip
+        // ejected workers, matching HTTP SSE/WS.
         assert!(
             !ejected_calls.is_empty(),
             "B2: gRPC streaming endpoints must skip ejected workers via \

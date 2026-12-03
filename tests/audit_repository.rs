@@ -1,10 +1,9 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! Audit tests for the model repository upload/download/delete surface
-//! (.claude/model-upload-and-retire-plan.md, batches 0-4 — commits 39fffba,
-//! f5c5afa, ebbe881, 33291a9, bc9b236, ef5993f). Each test reproduces one
-//! defect found in the audit; they FAIL against the current implementation.
+//! Tests for the model repository upload/download/delete surface. Each
+//! test reproduces one confirmed defect; they FAIL against the current
+//! implementation.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -124,13 +123,13 @@ fn multipart_body_multi(boundary: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
     body
 }
 
-/// R3 (plan C2 drift patch overreach): `finalize_upload` runs the F10a
-/// artifact retention for any staged `.lma`, then unconditionally deletes
-/// the same artifact again whenever the upload ALSO contains raw files
-/// (`if has_raw` — the plan scopes the drift patch to raw-file uploads,
-/// "raw 文件上传(非 .lma)…删除该版本旧原包;.lma 上传覆盖原包"). A mixed
+/// Drift-patch overreach: `finalize_upload` runs the artifact retention for any
+/// staged `.lma`, then unconditionally deletes the same artifact again whenever
+/// the upload ALSO contains raw files
+/// (`if has_raw` — the scoping covers raw-file uploads,
+/// "raw file uploads (non-.lma) … delete that version's old original package; .lma uploads overwrite the original package"). A mixed
 /// raw + .lma upload is accepted (200) but the just-retained original
-/// artifact is silently destroyed, so F10b downloads fall back to
+/// artifact is silently destroyed, so downloads fall back to
 /// repacking and the author signature is lost — the exact opposite of the
 /// ".lma upload overwrites/keeps the artifact" ruling.
 #[tokio::test]
@@ -177,7 +176,7 @@ async fn test_mixed_raw_and_lma_upload_keeps_retained_artifact() {
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
 
-/// R4 (version normalization skew): raw multipart fields are staged under
+/// Version normalization skew: raw multipart fields are staged under
 /// the RAW url version (`staging.join(&version)`), while a `.lma` in the
 /// same request is unpacked under the v-STRIPPED version and the response
 /// reports the stripped one. With a `v`-prefixed URL version a mixed
@@ -249,7 +248,7 @@ async fn test_mixed_upload_vprefixed_version_places_raw_in_reported_version() {
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
 
-/// R6 (F11b enforcement granularity): the HTTP upload cap is checked only
+/// Enforcement granularity: the HTTP upload cap is checked only
 /// AFTER each multipart field has been fully streamed to disk
 /// (`total_bytes > max` at the field boundary). A single field larger
 /// than `max_upload_bytes` is written to the staging dir in full before

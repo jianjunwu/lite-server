@@ -152,7 +152,7 @@ class TestBenchmarkLifecycle:
 
 
 class TestPortConflictStartup:
-    """Multi-platform audit (2026-08-02): a startup port conflict must fail
+    """A startup port conflict must fail
     fast with an error, not wedge the server forever.
 
     The Python CLI drops the tokio runtime when `run()` returns the bind

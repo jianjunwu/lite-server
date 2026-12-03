@@ -1,5 +1,5 @@
 """checkpoint: trial persistence round-trip, dedup, resume identity keys
-(plan §2.8/§2.10)."""
+."""
 
 import json
 

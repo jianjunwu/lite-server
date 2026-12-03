@@ -31,7 +31,7 @@
         assert_eq!(entry.name, "test_model");
         assert_eq!(entry.version.as_deref(), Some("1"));
 
-        // Regression guard (fixed in e5e45f4): the string-contains check
+        // Regression guard: the earlier string-contains check
         // would have matched the "ensemble:" comment and reported the type
         // as "ensemble"; structural detection reports "litapi".
         assert_eq!(
@@ -45,9 +45,9 @@
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// B2b regression guard: no model.py, only config.yaml with "ensemble:"
-    /// in a comment — structural detection must not treat this as an
-    /// ensemble model (the pre-e5e45f4 string-contains check did).
+    /// Regression guard: no model.py, only config.yaml with "ensemble:" in a
+    /// comment — structural detection must not treat this as an ensemble
+    /// model (the earlier string-contains check did).
     #[tokio::test]
     async fn test_scan_repository_ensemble_detection_pure_false_positive() {
         let repo = std::env::temp_dir().join(format!(
@@ -69,7 +69,7 @@
 
         let result = scan_repository(&repo).await;
 
-        // Regression guard (fixed in e5e45f4): the string-contains check
+        // Regression guard: the earlier string-contains check
         // matched the "# ensemble:" comment and discovered this directory as
         // an ensemble model even though it has no model.py and the ensemble
         // key is commented out. Structural detection must skip it.

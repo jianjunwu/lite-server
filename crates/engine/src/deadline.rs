@@ -1,4 +1,4 @@
-//! P-DEADLINE (蓝图 §4.0.10 / §4.4): per-request deadline resolution + helpers.
+//! Per-request deadline resolution + helpers.
 //!
 //! Unified timeout model so scattered timeouts stop acting independently. A
 //! client may bound a single request — HTTP `x-lite-timeout` (relative seconds,
@@ -7,7 +7,7 @@
 //! absolute UNIX-nanosecond timestamp (`RequestMeta.deadline_unix_ns`, additive)
 //! and used to bound unary / ensemble / streaming waits.
 //!
-//! Streaming two-stage bound (方案 C): the OVERALL deadline activates only when
+//! Streaming two-stage bound: the OVERALL deadline activates only when
 //! the client specified one (default config leaves long streams unbounded by
 //! overall deadline); the chunk-idle reclaim is ALWAYS on (decoupled parity,
 //! `decoupled_idle_timeout_secs`) so a stuck stream is recovered instead of
@@ -17,7 +17,6 @@ use http::HeaderMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// HTTP header carrying a client-specified relative timeout in seconds (float).
-/// Blueprint §4.0.10 names this header (P-DEADLINE 定名).
 pub const HTTP_TIMEOUT_HEADER: &str = "x-lite-timeout";
 
 /// The gRPC standard deadline metadata key.
@@ -43,13 +42,12 @@ impl ResolvedDeadline {
         client_specified: false,
     };
 
-    /// B1 (2026-08-28 audit, cluster A): the value written into a streaming
-    /// `StreamOpen.meta.deadline_unix_ns`. Only a CLIENT-specified deadline
-    /// reaches the worker — the `server.timeout` fallback must never
-    /// truncate a stream (the worker cuts at the meta value regardless of
-    /// its source, which silently overrode the 方案 C gateway gating). The
-    /// unary paths keep using `unix_ns` directly (fallback is the
-    /// established unary semantics).
+    /// The value written into a streaming `StreamOpen.meta.deadline_unix_ns`.
+    /// Only a CLIENT-specified deadline reaches the worker — the
+    /// `server.timeout` fallback must never truncate a stream (the worker cuts
+    /// at the meta value regardless of its source, which silently overrode the
+    /// gateway gating). The unary paths keep using `unix_ns` directly (the
+    /// fallback is the established unary semantics).
     pub fn stream_meta_unix_ns(&self) -> Option<i64> {
         if self.client_specified {
             self.unix_ns

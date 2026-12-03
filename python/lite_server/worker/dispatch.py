@@ -1,6 +1,6 @@
 """Single / batch / custom-route / file-change request dispatch.
 
-Split out of ``inference.py`` (0.7.7 debt-free phase 1) — pure move, no
+Split out of ``inference.py`` — pure move, no
 behavior change. Public import paths through ``inference.py`` are preserved
 via its bottom re-export block.
 """
@@ -54,7 +54,7 @@ async def _handle_route_call(
 
     Reuses ``Pipeline.run_route`` (before_decode_request → handler → after_encode_response, with
     on_error on failure). The handler result is encoded as a ``SingleResponse``
-    (routes and inference share the response shape — phase 2 unification).
+    (routes and inference share the response shape).
     ``ctx.server`` carries the worker-level ``ServerProxy`` (built at startup
     from ``--server-http``); ``None`` when the server did not pass one (e.g.
     unix-socket HTTP deployments or standalone runs).
@@ -80,7 +80,7 @@ async def _handle_route_call(
     # this is the only parser: a malformed body must be a client error, not a
     # 500. _parse_json_payload raises HTTPException(400) on bad JSON; a
     # declared non-JSON content type is delivered as raw bytes, mirroring
-    # Pipeline.run_single (D9), and a missing content type defaults to JSON.
+    # Pipeline.run_single, and a missing content type defaults to JSON.
     if rc.data and not _is_json_content_type(meta.headers.get("content-type", "application/json")):
         body = rc.data
     else:
@@ -241,7 +241,7 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
                     lit_api, uid, request.single.data, meta,
                     EmbeddingRequest, "embeddings",
                 )
-            # Health check: explicit probe marker (N5) → skip predict
+            # Health check: explicit probe marker → skip predict
             # pipeline. An empty body alone is NOT a probe signal — real
             # empty-body requests (e.g. gRPC Infer with no data) run the
             # pipeline and get the model's actual answer/error.
@@ -268,7 +268,7 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
     except HTTPException as e:
         log.warning("async request %s rejected: %s", uid, e.detail)
         # Merge response headers: ctx.response_headers (threaded onto the
-        # exception by run_single as _response_headers — see B6) first, then
+        # exception by run_single as _response_headers) first, then
         # the exception's own headers (e.g. Retry-After) win.
         hdrs = dict(getattr(e, "_response_headers", None) or {})
         if e.headers:
@@ -325,7 +325,7 @@ def _handle_file_changed(lit_api: LitAPI, uid: str, fc, log: logging.Logger) -> 
 
 def _make_batch_item_error(item_uid: str, err: Exception,
                            headers: dict[str, str] | None) -> BatchItemResponse:
-    """Failed batch item, unary parity (B3): carry the numeric HTTP status
+    """Failed batch item, unary parity: carry the numeric HTTP status
     code in BOTH the ``status_code`` field and ``Status.message`` — the Rust
     side restores it via ``msg.parse::<u16>()``, and a non-numeric message
     (the raw exception text) falls into the sanitized-500 branch. Body shape
@@ -364,10 +364,10 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
     """Batch request: per-item preprocess → batched predict → per-item postprocess.
 
     Each item carries its own status_code, media_type, and headers via
-    :class:`BatchItemResponse` fields — no batch-level header merging.
+    class:`BatchItemResponse` fields — no batch-level header merging.
     """
     error_map: dict[str, Exception] = {}
-    # item_uid → response headers to attach to a failed item (B6)
+    # item_uid → response headers to attach to a failed item
     err_headers_map: dict[str, dict[str, str] | None] = {}
     # (item_uid → (body_bytes, status_code, media_type, headers))
     final_map: dict[str, tuple[bytes, int, str, dict[str, str] | None]] = {}
@@ -377,8 +377,8 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
         sc, mt, clean = extract_response_meta(headers)
         final_map[item_uid] = (serialize_body(body), sc, mt, clean)
 
-    # Phase 1: per-item before_decode_request → decode → after_decode_request
-    # D9: missing Content-Type defaults to JSON via .get's default;
+    # per-item before_decode_request → decode → after_decode_request
+    # Missing Content-Type defaults to JSON via .get's default;
     # meta.headers is the read-only Headers class — no mutation.
     content_type = meta.headers.get("content-type", "application/json")
     for item in batch.items:
@@ -387,7 +387,7 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
             if _is_json_content_type(content_type):
                 ctx.request = _parse_json_payload(item.data)
             else:
-                ctx.request = item.data  # raw bytes (D9)
+                ctx.request = item.data  # raw bytes
             await pipe.preprocess(ctx)
         except Exception as e:
             log.warning("batch item %s preprocess failed: %s", item.uid, _format_exc_brief(e))
@@ -401,7 +401,7 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
             continue
         ctx_map[item.uid] = ctx
 
-    # Phase 2: batch → predict → unbatch (or per-item fallback)
+    # batch → predict → unbatch (or per-item fallback)
     if ctx_map and pipe.has_batch_methods:
         decoded_uids = list(ctx_map.keys())
         try:
@@ -431,7 +431,7 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
                 err_headers_map[u] = _merge_err_headers(ctx_map[u], result)
                 error_map[u] = result
 
-    # Phase 3: per-item after_predict → encode → after_encode_response
+    # per-item after_predict → encode → after_encode_response
     for item_uid, ctx in ctx_map.items():
         if item_uid in error_map:
             continue
@@ -448,7 +448,7 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
         body, headers = unwrap_response(value)
         _store_result(item_uid, body, headers)
 
-    # Phase 4: assemble BatchResponse — per-item fields, no batch headers
+    # assemble BatchResponse — per-item fields, no batch headers
     items = []
     for item in batch.items:
         item_uid = item.uid

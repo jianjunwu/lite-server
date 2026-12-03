@@ -1,7 +1,8 @@
-"""OpenAI 兼容 worker 翻译层 helper 测试(阶段 6,批次 5,J6/C19)。
+"""OpenAI-compatible worker translation-layer helper tests.
 
-parse_chat_request 请求解析 + build_chat_response/chunk/completions/
-embeddings 构造——纯函数,worker 侧翻译层(与 kserve.py 同族)。
+parse_chat_request request parsing + build_chat_response/chunk/completions/
+embeddings construction — pure functions in the worker-side translation layer
+(same family as kserve.py).
 """
 
 import numpy as np

@@ -160,7 +160,7 @@ class TestStreamOpenFallback:
 
     @pytest.mark.asyncio
     async def test_early_return_str_body_passes_through_verbatim(self):
-        """P3 parity: an early-return str body streams verbatim like
+        """Parity: an early-return str body streams verbatim like
         Pipeline.finalize — not JSON-quoted (_send_stream_early path)."""
         from lite_server.response import Response as LiteResponse
 
@@ -209,7 +209,7 @@ class TestStreamOpen:
 
     @pytest.mark.asyncio
     async def test_stream_str_and_bytes_chunks_pass_through_verbatim(self):
-        """P3 parity: str/bytes chunks stream verbatim like
+        """Parity: str/bytes chunks stream verbatim like
         Pipeline.finalize; JSON is only for structured data."""
         class RawStreamAPI(EchoAPI):
             def stream_predict(self, x):
@@ -653,7 +653,8 @@ class TestBidiStreaming:
         # ...and Done is still sent after the final chunk
         dones = [r for r in sock.sent if _is_done(r, "s-cl")]
         assert dones
-        # S3:成功发送的 final chunk 计入 tokens_generated(0 on_chunk 输出 + 1 final)。
+        # a successfully sent final chunk counts toward tokens_generated
+        # (0 on_chunk outputs + 1 final).
         assert dones[0].stream.done.metrics.tokens_generated == 1
 
     @pytest.mark.asyncio
@@ -811,7 +812,7 @@ class TestRunAsyncLoopStream:
         async def cancel_after_first_chunk():
             # Deliver the cancel only once the first chunk is on the wire —
             # deterministic: open has completed, consume task is registered.
-            # (str chunks are verbatim since P3, not JSON-quoted.)
+            # (str chunks are verbatim, not JSON-quoted.)
             while not any(
                 r.HasField("stream") and r.stream.HasField("chunk")
                 and r.stream.chunk.data == b'first'
@@ -900,7 +901,7 @@ class TestRunAsyncLoopStream:
 
 
 # ---------------------------------------------------------------------------
-# F2: Stream thread isolation — sync generator consumption stays off the loop
+# Stream thread isolation — sync generator consumption stays off the loop
 # ---------------------------------------------------------------------------
 
 
@@ -1055,7 +1056,7 @@ class TestStreamExecutorIsolation:
         with pytest.raises(asyncio.CancelledError):
             await consume_task
 
-        # PY-2: close is fire-and-forget on the lite-gen thread — wait for it
+        # Close is fire-and-forget on the lite-gen thread — wait for it
         # deterministically instead of assuming it landed before the task ended.
         assert await asyncio.to_thread(closed_ev.wait, 2), "generator.close() was never called"
         assert "lite-gen" in close_thread_name, (
@@ -1192,7 +1193,7 @@ class TestBidiCtxInjection:
 
 
 class TestStreamFallbackMeta:
-    """Predict-fallback stream open: meta invariant holds on all paths (§6.3)."""
+    """Predict-fallback stream open: meta invariant holds on all paths."""
 
     @pytest.mark.asyncio
     async def test_fallback_predict_without_meta_gets_empty_meta(self):
@@ -1338,11 +1339,11 @@ class TestBidiSessionLifecycle:
 
 
 # ---------------------------------------------------------------------------
-# Decoupled streaming (predict_decoupled — P9-1 DecoupledInfer)
+# Decoupled streaming (predict_decoupled / DecoupledInfer)
 # ---------------------------------------------------------------------------
 
 def _decoupled_req(stream_id: str, data: bytes = b"{}", meta=None) -> StreamRequest:
-    """A StreamOpen carrying the additive P9-1 `decoupled=true` flag."""
+    """A StreamOpen carrying the additive `decoupled=true` flag."""
     open_kw = {"data": data, "decoupled": True}
     if meta is not None:
         open_kw["meta"] = meta
@@ -1350,7 +1351,7 @@ def _decoupled_req(stream_id: str, data: bytes = b"{}", meta=None) -> StreamRequ
 
 
 class TestDecoupledStreaming:
-    """P9-1: predict_decoupled(data, sender) holds a push handle; the channel
+    """predict_decoupled(data, sender) holds a push handle; the channel
     stays open after the call returns and the model pushes N chunks, ending
     with sender.close(). Distinct from stream_predict (generator pull)."""
 
@@ -1585,7 +1586,7 @@ class TestDecoupledStreaming:
 
 
 # ---------------------------------------------------------------------------
-# P-DEADLINE — worker cooperative deadline check (蓝图 §4.0.10)
+# worker cooperative deadline check
 # ---------------------------------------------------------------------------
 
 
@@ -1784,7 +1785,7 @@ class TestOnErrorCustomResponseStreaming:
 
     @pytest.mark.asyncio
     async def test_s2_on_stream_close_reason_error_for_custom_response(self):
-        """S2: on_error custom Response → on_stream_close still receives
+        """on_error custom Response → on_stream_close still receives
         reason 'error' (not 'done') for correct observability."""
         from lite_server.response import Response as LiteResponse
 
@@ -1818,7 +1819,7 @@ class TestOnErrorCustomResponseStreaming:
 
     @pytest.mark.asyncio
     async def test_s3_stream_fallback_on_error_custom_response(self):
-        """S3: stream fallback (no stream_predict) + on_error returns Response
+        """Stream fallback (no stream_predict) + on_error returns Response
         → run_single returns normally with error_overridden=True,
         fallback sends chunk(is_final)+Done and close reason 'error'."""
         from lite_server.response import Response as LiteResponse
@@ -1855,14 +1856,14 @@ class TestOnErrorCustomResponseStreaming:
         assert json.loads(chunks[0].stream.chunk.data) == {"fallback_error": True}
         assert len(dones) == 1
         assert len(errors) == 0
-        # S2: close reason is "error", not "done"
+        # Close reason is "error", not "done"
         assert close_reasons == ["error"], (
             f"Expected ['error'], got {close_reasons}"
         )
 
     @pytest.mark.asyncio
     async def test_s1_stream_status_code_headers_not_propagated(self):
-        """S1: streaming path drops status_code/headers from on_error Response
+        """Streaming path drops status_code/headers from on_error Response
         (no per-chunk status/header channel in the stream protocol)."""
         from lite_server.response import Response as LiteResponse
 
@@ -1968,7 +1969,7 @@ class TestOnErrorCustomResponseStreaming:
 
 
 # ---------------------------------------------------------------------------
-# /audit fdbd1c9 evidence tests (must FAIL on the audited commit)
+# Evidence tests (must FAIL before the fix)
 # ---------------------------------------------------------------------------
 
 
@@ -1976,7 +1977,7 @@ class TestAuditBidiChunkContentType:
     """A bidi stream opened with a non-JSON Content-Type must deliver
     mid-stream chunks to on_chunk as raw bytes.
 
-    fdbd1c9 made the three stream-OPEN paths Content-Type aware but left
+    A prior change made the three stream-OPEN paths Content-Type aware but left
     ``_handle_stream_chunk_async`` hardcoded to ``_parse_json_payload`` —
     a raw-bytes chunk dies as a 400 stream error before reaching the model,
     so a bidi stream opened with application/octet-stream breaks on its
@@ -2079,13 +2080,14 @@ class TestBidiFramingContentType:
         assert received == [{"chunk": 1}]
 
 # ---------------------------------------------------------------------------
-# S3 (批次 2):tokens_generated 近似口径——per-stream chunk 计数
+# tokens_generated approximate basis — per-stream chunk count
 # ---------------------------------------------------------------------------
 
 
 class TestStreamTokensGenerated:
-    """S3:流式 Done.metrics 携带 tokens_generated(= chunk 数近似口径,
-    per-stream 计数,不进 _metric_values 共享通道);prefill/decode 不填(S3 收窄)。"""
+    """Streaming Done.metrics carries tokens_generated (= approximate chunk
+    count, counted per stream, not through the shared _metric_values channel);
+    prefill/decode are not filled."""
 
     @pytest.mark.asyncio
     async def test_done_metrics_carry_tokens_generated(self):
@@ -2107,11 +2109,12 @@ class TestStreamTokensGenerated:
 
     @pytest.mark.asyncio
     async def test_concurrent_streams_tokens_not_mixed(self):
-        """并发两流互不误归——per-stream 计数隔离,不走共享 _metric_values。"""
+        """Two concurrent streams do not misattribute — per-stream counting
+        stays isolated and does not use the shared _metric_values."""
 
         class StreamAPI(EchoAPI):
             def stream_predict(self, x):
-                # preprocess 后 x 已是 dict(JSON body)。
+                # after preprocess, x is already a dict (JSON body).
                 n = int(x["n"])
                 for i in range(n):
                     yield {"chunk": i}
@@ -2130,13 +2133,13 @@ class TestStreamTokensGenerated:
 
     @pytest.mark.asyncio
     async def test_zero_chunk_stream_tokens_zero(self):
-        """零 chunk 流(直接 Done)→ tokens_generated 为 0(或 metrics 缺省,
-        Rust 侧 >0 守卫自然不落盘)。"""
+        """Zero-chunk stream (direct Done) -> tokens_generated is 0 (or metrics
+        is absent; the Rust-side >0 guard naturally skips persisting it)."""
 
         class EmptyAPI(EchoAPI):
             def stream_predict(self, x):
                 return
-                yield  # 永不执行:0 chunk
+                yield  # never executed: 0 chunks
 
         sock = AsyncSocket()
         await inference._handle_stream_open_async(
@@ -2148,8 +2151,9 @@ class TestStreamTokensGenerated:
 
     @pytest.mark.asyncio
     async def test_unary_path_does_not_fill_tokens(self):
-        """unary 不填 tokens_generated(无 chunk 概念;精确计数依赖 tokenizer,
-        D3 后续项)。collect_metrics 默认参数不带 tokens。"""
+        """Unary does not fill tokens_generated (no chunk concept; exact
+        counting depends on the tokenizer, future work). collect_metrics
+        defaults to no tokens argument."""
         from lite_server.pipeline import collect_metrics
 
         m = collect_metrics(EchoAPI())
@@ -2157,8 +2161,9 @@ class TestStreamTokensGenerated:
 
     @pytest.mark.asyncio
     async def test_decoupled_sender_counts_chunks(self):
-        """decoupled 路径同样计数:DecoupledSender.send 每次 +1,
-        close() 的 Done 携带累计 chunk 数。"""
+        """The decoupled path counts the same way: DecoupledSender.send adds 1
+        each time, and the Done from close() carries the accumulated chunk
+        count."""
 
         class DecoupledAPI(EchoAPI):
             async def predict_decoupled(self, data, sender):
@@ -2177,9 +2182,10 @@ class TestStreamTokensGenerated:
 
     @pytest.mark.asyncio
     async def test_on_close_encode_failure_does_not_inflate_tokens_generated(self):
-        """S3 回归:bidi on_close 的 final chunk 编码失败被
-        _send_bidi_final_chunk 隔离(帧未实际发送)时,tokens_generated 不得
-        虚报该 chunk——只计实际发出的 chunk。"""
+        """Regression: when a bidi on_close final chunk fails to encode and is
+        isolated by _send_bidi_final_chunk (the frame is never actually sent),
+        tokens_generated must not over-report that chunk — it counts only
+        chunks actually emitted."""
         class H(BidiStreamHandler):
             def on_open(self, initial_data):
                 return None  # no open chunk
@@ -2220,12 +2226,12 @@ class TestStreamTokensGenerated:
 
 
 # ---------------------------------------------------------------------------
-# P1 evidence — project-resource-leak-sweep-0815.md (2026-08-15)
+# Evidence tests
 # ---------------------------------------------------------------------------
 
 
 class TestP1AsyncGeneratorLoopMonopoly:
-    """PY-1: an async generator without an internal `await` monopolizes the
+    """An async generator without an internal `await` monopolizes the
     event loop. `_consume_stream` (:824-845) does `async for` over the raw
     generator, and every awaited op in the loop body (`pipe.postprocess`,
     `socket.send`) completes synchronously for a plain model — so the loop
@@ -2238,7 +2244,7 @@ class TestP1AsyncGeneratorLoopMonopoly:
             async def stream_predict(self, x):
                 acc = 0
                 # Bounded CPU work per yield with NO await — this is the core of
-                # PY-1: the generator body never suspends, so `async for` in
+                # The generator body never suspends, so `async for` in
                 # `_consume_stream` never yields control to the event loop.
                 for i in range(15_000):
                     for _ in range(1_000):
@@ -2284,7 +2290,7 @@ class TestP1AsyncGeneratorLoopMonopoly:
 
 
 class TestP1SyncGeneratorCloseWedge:
-    """PY-2: with a sync generator whose next() blocks the single lite-gen
+    """With a sync generator whose next() blocks the single lite-gen
     thread, cancellation's `generator.close()` is dispatched to the SAME
     thread (streaming.py:846-853 → pipeline.py:959-983, max_workers=1) and
     queues behind the blocked next() — it never runs, the recv loop wedges,

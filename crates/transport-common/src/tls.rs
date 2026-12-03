@@ -29,8 +29,8 @@ use tokio_rustls::TlsAcceptor;
 
 /// Which protocol a TLS listener terminates; drives the ALPN advertisement.
 /// gRPC is HTTP/2-only; HTTP offers h2 with an http/1.1 fallback so probes and
-/// simple clients (Prometheus scrape, curl) keep working (蓝图: 开 TLS 后探活
-/// 与内部客户端走 https)。
+/// simple clients (Prometheus scrape, curl) keep working (with TLS enabled,
+/// health probes and internal clients go over https).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsProtocol {
     Http,
@@ -57,7 +57,7 @@ struct TlsState {
 pub struct TlsConfigStore {
     settings: TlsSettings,
     protocol: TlsProtocol,
-    /// K2: HTTP listener advertises only http/1.1 (ka <= 0). See
+    /// HTTP listener advertises only http/1.1 (ka <= 0). See
     /// load_with_h1_only.
     h1_only: bool,
     state: ArcSwap<TlsState>,
@@ -71,7 +71,7 @@ impl TlsConfigStore {
         Self::load_with_h1_only(settings, protocol, false)
     }
 
-    /// K2 (resource-leak-plan): `h1_only` restricts the HTTP ALPN
+    /// `h1_only` restricts the HTTP ALPN
     /// advertisement to http/1.1 — the only honest way to disable keep-alive
     /// on the TLS path, since `Connection: close` has no h2 equivalent and
     /// hyper-util's auto builder sniffs h2 regardless of http1_only(). The
@@ -158,8 +158,8 @@ fn read_pem_files(settings: &TlsSettings) -> Result<PemFiles, AppError> {
 }
 
 /// Warn (not fail) when the private key is group/world-readable — 0o600 is the
-/// recommendation (蓝图评审 1.8), but group-readable deployments (0o640 with a
-/// service group) are legitimate, so this stays a warning.
+/// recommendation, but group-readable deployments (0o640 with a service
+/// group) are legitimate, so this stays a warning.
 fn warn_if_key_world_readable(key_path: &str) {
     #[cfg(unix)]
     {
@@ -241,8 +241,7 @@ fn build_server_config(
                 ));
             }
             // mTLS: a client certificate is REQUIRED. webpki verifies chain +
-            // clientAuth EKU against these roots; CRL/OCSP is out of scope
-            // (蓝图评审 2.2).
+            // clientAuth EKU against these roots; CRL/OCSP is out of scope.
             let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
                 .build()
                 .map_err(|e| AppError::Config(format!("failed to build mTLS verifier: {}", e)))?;
@@ -260,17 +259,17 @@ fn build_server_config(
     })?;
     config.alpn_protocols = match protocol {
         TlsProtocol::Grpc => vec![b"h2".to_vec()],
-        // K2: h1_only (ka <= 0) drops the h2 offer entirely.
+        // h1_only (ka <= 0) drops the h2 offer entirely.
         TlsProtocol::Http if h1_only => vec![b"http/1.1".to_vec()],
         TlsProtocol::Http => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
     };
     Ok(config)
 }
 
-/// mTLS client principal (蓝图评审 2.2 → T1 `RequestContext.principal`):
-/// URI SAN (SPIFFE-style) first, then DNS SAN, then the subject DN; a cert
-/// that fails to parse falls back to its SHA-256 fingerprint. The certificate
-/// was already chain-verified by the TLS handshake — this is extraction only.
+/// mTLS client principal (`RequestContext.principal`): URI SAN (SPIFFE-style)
+/// first, then DNS SAN, then the subject DN; a cert that fails to parse falls
+/// back to its SHA-256 fingerprint. The certificate was already chain-verified
+/// by the TLS handshake — this is extraction only.
 pub fn principal_from_cert(der: &CertificateDer<'_>) -> String {
     use x509_parser::nom::AsBytes;
     if let Ok((_, cert)) = x509_parser::parse_x509_certificate(der.as_bytes()) {
@@ -309,13 +308,12 @@ fn sha256_fingerprint(der: &[u8]) -> String {
     s
 }
 
-/// Reload driver (P5-1, 蓝图 D28): fires on SIGHUP (unix) and on a fixed
-/// content-hash poll. The poll reads through symlinks, so k8s secret-volume
-/// rotations (atomic symlink swap) are covered without `notify`. Rotation
-/// applies to new connections only; established sessions are untouched.
-/// B13 (leak-gap-audit-0821): returns the task handle so the server's
-/// shutdown path can abort it — an uncoordinated reloader kept its SIGHUP
-/// handler armed through the drain window.
+/// Reload driver: fires on SIGHUP (unix) and on a fixed content-hash poll.
+/// The poll reads through symlinks, so k8s secret-volume rotations (atomic
+/// symlink swap) are covered without `notify`. Rotation applies to new
+/// connections only; established sessions are untouched. Returns the task
+/// handle so the server's shutdown path can abort it — an uncoordinated
+/// reloader kept its SIGHUP handler armed through the drain window.
 pub fn spawn_cert_reloader(
     stores: Vec<Arc<TlsConfigStore>>,
     poll_interval: Duration,
@@ -384,7 +382,7 @@ mod tests {
         }
     }
 
-    /// K2 (resource-leak-plan): h1_only must restrict the HTTP ALPN
+    /// h1_only must restrict the HTTP ALPN
     /// advertisement to http/1.1 (ka <= 0 on the TLS path); the default keeps
     /// the h2 + http/1.1 offer.
     #[test]

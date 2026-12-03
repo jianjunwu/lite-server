@@ -26,13 +26,14 @@ impl ShutdownState {
     }
 
     pub fn mark_start(&self) {
-        // 有意的 Mutex poison recovery:即使持锁线程 panic,也要继续记录关停时间,
-        // 不属于规范禁止的 unwrap 路径(不会 panic)
+        // Deliberate Mutex poison recovery: even if the lock-holding thread
+        // panics, we still record the shutdown time. This is not the forbidden
+        // unwrap path (it cannot panic).
         *self.start_time.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
     pub fn elapsed(&self) -> Option<Duration> {
-        // 同上:poison recovery,非 panic 路径
+        // Same as above: poison recovery, not a panic path.
         self.start_time
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -49,7 +50,7 @@ impl ShutdownState {
         prometheus::SHUTDOWN_PENDING_REQUESTS.dec();
     }
 
-    /// RN-8 (resource-leak-plan): RAII pending guard. A handler panic unwinds
+    /// RAII pending guard. A handler panic unwinds
     /// through the middleware (axum/hyper do not catch_unwind), so a manual
     /// inc/dec pair would leak the count and graceful shutdown would stall on
     /// the backstop timeout. The guard decrements on drop, panic or not.
@@ -65,7 +66,7 @@ impl ShutdownState {
     }
 }
 
-/// RN-8: see `ShutdownState::pending_guard`.
+/// See `ShutdownState::pending_guard`.
 pub struct PendingGuard {
     state: Arc<ShutdownState>,
 }

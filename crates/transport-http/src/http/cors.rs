@@ -1,18 +1,24 @@
-//! P-CORS 混合 CORS（全局 + per-model，自写中间件，蓝图 §4.3 P-CORS）。
+//! Mixed CORS (global + per-model) with a hand-written middleware.
 //!
-//! 不用 `tower-http::cors`：per-model 覆盖需运行时按 `:model_name` 取动态策略，
-//! CorsLayer 启动时静态挂全 Router 做不到。本中间件 `cors_middleware` 在请求
-//! 时解析 model，取生效策略（per-model 存在则用之，否则全局，皆无→直通）。
+//! Why not `tower-http::cors`: per-model overrides need a dynamic policy looked
+//! up at request time by `:model_name`, which a CorsLayer statically mounted on
+//! the whole Router at startup cannot do. This `cors_middleware` resolves the
+//! model per request and picks the effective policy (per-model if present,
+//! otherwise global; neither → pass through).
 //!
-//! **安全清单（评审 2.2，8 项）**：① Origin 精确匹配；② 禁反射（无 ACAO=请求
-//! Origin 的回声，仅命中配置的精确值或字面 `*`）；③ 禁 null；④ 禁后缀混淆
-//! （`attacker.com` 不命中 `example.com`）；⑤ credentials + `*` 拒绝；
-//! ⑥ `Vary: Origin` 始终；⑦ 预检校验 method/headers 全在清单；⑧ max_age ≤ 7200
-//! （Chrome 上限，配置值浏览器自钳）。WS 握手不经浏览器预检/ACAO 强制
-//! （评审 1.3），故 WS upgrade 处独立调同一 Origin 引擎校验。
+//! **Security checklist (8 items)**: (1) exact Origin match; (2) no reflection
+//! (no ACAO echoing the request Origin; only configured exact values or the
+//! literal `*` match); (3) reject null; (4) reject suffix confusion
+//! (`attacker.com` does not match `example.com`); (5) reject credentials + `*`;
+//! (6) always `Vary: Origin`; (7) preflight validates that method/headers are
+//! all on the list; (8) max_age ≤ 7200 (the Chrome cap; the browser clamps the
+//! configured value). WS handshakes are not subject to browser preflight/ACAO
+//! enforcement, so the WS upgrade path validates through the same Origin engine
+//! separately.
 //!
-//! **layer 顺序（D21）**：observability(外) → … → CORS → access_control → … →
-//! handler。CORS 在 access_control 外，故预检（OPTIONS）不触发鉴权。
+//! **Layer order**: observability (outer) → … → CORS → access_control → … →
+//! handler. CORS sits outside access_control, so preflight (OPTIONS) does not
+//! trigger auth.
 
 use crate::access_control::{
     access_log_target, classify_http_path, default_port, normalize_origin, split_host_port,
@@ -27,15 +33,17 @@ use axum::middleware::Next;
 use axum::response::Response;
 use std::sync::Arc;
 
-/// 命中后写入 `Access-Control-Allow-Origin` 的值：字面 `*`（通配）或精确 Origin。
+/// The value written to `Access-Control-Allow-Origin` on a match: the literal
+/// `*` (wildcard) or an exact Origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AcaoValue {
     Star,
     Origin(String),
 }
 
-/// 解析生效 ACAO 值：优先精确/子域匹配（回写规范化 Origin），其次字面 `*`。
-/// 不命中 → None（调用方据此不附 ACAO）。credentials 与 `*` 的冲突在调用方收口。
+/// Resolve the effective ACAO value: exact/subdomain match first (writes back
+/// the canonicalized Origin), then the literal `*`. No match → None (the caller
+/// then omits ACAO). The credentials-vs-`*` conflict is handled by the caller.
 fn resolve_acao(origin: &NormalizedOrigin, allow_origins: &[String]) -> Option<AcaoValue> {
     for entry in allow_origins {
         let entry = entry.trim();
@@ -52,9 +60,10 @@ fn resolve_acao(origin: &NormalizedOrigin, allow_origins: &[String]) -> Option<A
     None
 }
 
-/// 精确匹配（规范化后比较）或子域通配（`*.example.com` / `https://*.example.com`）。
+/// Exact match (after normalization) or subdomain wildcard (`*.example.com` /
+/// `https://*.example.com`).
 fn matches_specific(pattern: &str, origin: &NormalizedOrigin) -> bool {
-    // 子域通配：`[scheme://]*.suffix[:port]`
+    // Subdomain wildcard: `[scheme://]*.suffix[:port]`.
     if pattern.contains("*.") {
         if let Some(w) = parse_wildcard(pattern) {
             return w.matches(origin);
@@ -64,9 +73,10 @@ fn matches_specific(pattern: &str, origin: &NormalizedOrigin) -> bool {
 }
 
 struct WildcardOrigin {
-    /// `*` = 任意 scheme（裸 `*.host`）；否则精确 scheme。
+    /// `*` = any scheme (bare `*.host`); otherwise an exact scheme.
     scheme: String,
-    /// `.example.com`（保留前导点，host 必须以此结尾且更长）。
+    /// `.example.com` (keeps the leading dot; the host must end with it and be
+    /// longer).
     suffix: String,
     port: Option<u16>,
 }
@@ -78,7 +88,7 @@ fn parse_wildcard(pattern: &str) -> Option<WildcardOrigin> {
     };
     let (hostpat, port) = split_host_port(rest)?;
     let suffix = hostpat.strip_prefix("*.")?;
-    // suffix 不能为空、不能含另一个 `*`。
+    // suffix must be non-empty and contain no other `*`.
     if suffix.is_empty() || suffix.contains('*') {
         return None;
     }
@@ -97,14 +107,18 @@ impl WildcardOrigin {
         if !self.matches_port(o) {
             return false;
         }
-        // host 须以 suffix 结尾且更长相邻（apex `example.com` 不被 `*.example.com` 命中）。
+        // host must end with suffix and be strictly longer (apex `example.com` is
+        // not matched by `*.example.com`).
         o.host.ends_with(&self.suffix) && o.host.len() > self.suffix.len()
     }
 
-    /// 端口比较（与 `normalize_origin` 同一套归一约定）：条目写明端口时，它比对
-    /// Origin 的**有效**端口——Origin 显式带的端口，或（浏览器恒省略的）该 scheme
-    /// 默认端口，故 `https://*.example.com:443` 命中 `https://app.example.com`。
-    /// 条目没写端口时只有限定了 scheme 才约束（裸 `*.example.com` 对端口不表态）。
+    /// Port comparison (same normalization convention as `normalize_origin`): when
+    /// the entry specifies a port, it is compared against the Origin's **effective**
+    /// port — the port the Origin carries explicitly, or (which browsers always
+    /// omit) the scheme's default port, so `https://*.example.com:443` matches
+    /// `https://app.example.com`. When the entry has no port, only a
+    /// scheme-qualified entry constrains it (a bare `*.example.com` says nothing
+    /// about the port).
     fn matches_port(&self, o: &NormalizedOrigin) -> bool {
         let Some(pattern_port) = self.port else {
             return self.scheme == "*" || o.port.is_none();
@@ -116,7 +130,8 @@ impl WildcardOrigin {
     }
 }
 
-/// 生效策略：per-model（model 路径）> 全局。皆无 → None（直通）。
+/// Effective policy: per-model (model path) > global. Neither → None (pass
+/// through).
 fn effective_policy(state: &AppState, path: &str) -> Option<Arc<CorsPolicy>> {
     if let Some((model, version)) = access_log_target(path) {
         let per_model = match version {
@@ -130,16 +145,18 @@ fn effective_policy(state: &AppState, path: &str) -> Option<Arc<CorsPolicy>> {
     state.config.server.cors.clone().map(Arc::new)
 }
 
-/// 把 `Vary: <value>` 追加到响应头（CORS 多次 append vary 值）。
+/// Append `Vary: <value>` to the response headers (CORS appends several vary
+/// values).
 fn vary(headers: &mut HeaderMap, value: &str) {
     if let Ok(v) = HeaderValue::from_str(value) {
         headers.append(HeaderName::from_static("vary"), v);
     }
 }
 
-/// 写 ACAO +（按策略）ACAC。返回是否附了 ACAO（用于决定是否继续附其它头）。
+/// Write ACAO plus (per policy) ACAC. Returns whether ACAO was attached (used
+/// to decide whether to continue adding other headers).
 fn apply_acao(headers: &mut HeaderMap, acao: &AcaoValue, credentials: bool) -> bool {
-    // 评审 2.2 安全清单⑤：credentials + `*` 拒绝（不附 ACAO）。
+    // Security checklist (5): reject credentials + `*` (do not attach ACAO).
     if credentials && matches!(acao, AcaoValue::Star) {
         return false;
     }
@@ -161,41 +178,43 @@ fn apply_acao(headers: &mut HeaderMap, acao: &AcaoValue, credentials: bool) -> b
     true
 }
 
-/// 混合 CORS 中间件（蓝图 P-CORS）。挂在 observability 内、access_control 外。
+/// Mixed CORS middleware. Mounted inside observability and outside
+/// access_control.
 pub async fn cors_middleware(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    // 评审 2.2 / 低#16：admin 端点不面向浏览器，默认不附 ACAO。
+    // Admin endpoints are not browser-facing; by default do not attach ACAO.
     if classify_http_path(&path) == EndpointClass::Admin {
         return next.run(request).await;
     }
     let policy = match effective_policy(&state, &path) {
         Some(p) => p,
-        None => return next.run(request).await, // 无策略 → 直通
+        None => return next.run(request).await, // no policy → pass through
     };
 
     let origin = request
         .headers()
         .get("origin")
         .and_then(|v| v.to_str().ok());
-    // 蓝图 P-CORS ④：策略存在时 Vary: Origin 始终附加——无/非法 Origin 的
-    // 响应也可能被共享缓存再服务给带 Origin 的请求（缓存正确性）。
+    // Whenever a policy exists, Vary: Origin is always attached — responses to
+    // requests with no/invalid Origin may be re-served by a shared cache to
+    // requests that carry an Origin (cache correctness).
     let Some(origin_raw) = origin else {
         let mut response = next.run(request).await;
-        vary(response.headers_mut(), "origin"); // 同源/非浏览器 → 不附 CORS，仍附 Vary
+        vary(response.headers_mut(), "origin"); // same-origin/non-browser → no CORS, but still Vary
         return response;
     };
     let Some(norm) = normalize_origin(origin_raw) else {
         let mut response = next.run(request).await;
-        vary(response.headers_mut(), "origin"); // 非法/null Origin → 不附，仍附 Vary
+        vary(response.headers_mut(), "origin"); // invalid/null Origin → no CORS, but still Vary
         return response;
     };
     let acao = resolve_acao(&norm, &policy.allow_origins);
 
-    // 预检：OPTIONS + Access-Control-Request-Method。
+    // Preflight: OPTIONS + Access-Control-Request-Method.
     let is_preflight = request.method() == Method::OPTIONS
         && request
             .headers()
@@ -212,7 +231,8 @@ pub async fn cors_middleware(
         return preflight_response(&policy, acao.as_ref(), req_method, req_headers);
     }
 
-    // 实际请求：透传给下游，回程附 ACAO/ACAC/Vary/Expose。
+    // Actual request: pass through to downstream, attach
+    // ACAO/ACAC/Vary/Expose on the way back.
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     vary(headers, "origin");
@@ -282,13 +302,16 @@ fn preflight_response(
     builder.body(Body::empty()).unwrap()
 }
 
-/// P-CORS（评审 1.3）：WS 握手 Origin 校验。浏览器对 WS 不发预检/不强制 ACAO，
-/// CORS 中间件不保护 WS，故 upgrade 处独立调同一 Origin 引擎。
-/// 未配置 CORS（per-model + global 皆无）→ 放行（WS 仅靠 access_control 鉴权）。
-/// 配置了 CORS 但 Origin 不在白名单 → 拒绝（CSWSH 防护）。
+/// WS handshake Origin validation. Browsers send no preflight for WS and do not
+/// enforce ACAO, so the CORS middleware does not protect WS; the upgrade path
+/// validates through the same Origin engine separately.
+/// No CORS configured (neither per-model nor global) → allow (WS relies only on
+/// access_control auth).
+/// CORS configured but the Origin is not allowlisted → reject (CSWSH protection).
 ///
-/// `version` 为路径版本（版本路由 Some，裸路由 None）——与 CORS 中间件一致按
-/// path 解析，避免 upgrade 前做异步版本解析。
+/// `version` is the path version (Some for versioned routes, None for bare
+/// routes) — resolved by path like the CORS middleware, avoiding async version
+/// resolution before the upgrade.
 pub(crate) fn ws_origin_allowed(
     state: &AppState,
     model: &str,
@@ -300,13 +323,13 @@ pub(crate) fn ws_origin_allowed(
         .or_else(|| state.registry.active_cors_policy(model))
         .or_else(|| state.config.server.cors.clone().map(Arc::new));
     let Some(policy) = policy else {
-        return true; // 无 CORS 配置 → WS 靠 access_control
+        return true; // no CORS config → WS relies on access_control
     };
     let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
-        return true; // 无 Origin（非浏览器客户端）→ 放行
+        return true; // no Origin (non-browser client) → allow
     };
     let Some(norm) = normalize_origin(origin) else {
-        return false; // 配置了 CORS 但 Origin 非法/null → 拒绝
+        return false; // CORS configured but Origin is invalid/null → reject
     };
     resolve_acao(&norm, &policy.allow_origins).is_some()
 }
@@ -353,7 +376,7 @@ mod tests {
         assert!(normalize_origin("://example.com").is_none());
     }
 
-    // ===== resolve_acao：精确 / 通配 / 后缀混淆 =====
+    // ===== resolve_acao: exact / wildcard / suffix confusion =====
 
     #[test]
     fn exact_match_returns_origin() {
@@ -364,23 +387,18 @@ mod tests {
 
     #[test]
     fn attacker_suffix_does_not_match() {
-        // 安全清单④：后缀混淆——`https://evil.example.com` 不被 `evil-example.com` 命中，
-        // 也不应误匹配一个无关 origin。
+        // Security checklist (4): suffix confusion — `https://evil.example.com`
+        // is not matched by `evil-example.com`, nor should it accidentally
+        // match an unrelated origin.
         let o = norm("https://evil-example.com");
         assert_eq!(resolve_acao(&o, &["https://example.com".into()]), None);
     }
 
-    /// BUG: `normalize_origin` maps an explicit default port to `None`
-    /// (`https://a.example.com:443` → no port), and `normalize_strips_default_port`
-    /// pins that. But `parse_wildcard` keeps the port taken straight from the
-    /// pattern, so the wildcard `https://*.example.com:443` carries
-    /// `Some(443)` and `WildcardOrigin::matches` requires `self.port ==
-    /// o.port`.
-    ///
-    /// Browsers never send `:443` in `Origin`, so every subdomain under an
-    /// allowlist entry written with the explicit default port is rejected —
-    /// the documented exact-entry form works, so the same convention silently
-    /// breaks only for wildcards.
+    /// Explicit default ports are normalized on both sides: a wildcard pattern
+    /// `https://*.example.com:443` matches a browser Origin
+    /// `https://app.example.com` (which omits `:443`) because `matches_port`
+    /// falls back to the scheme's default port. A bare wildcard carries no port
+    /// and constrains only the scheme.
     #[test]
     fn subdomain_wildcard_with_explicit_default_port_matches() {
         let allow = &["https://*.example.com:443".into()];
@@ -402,9 +420,9 @@ mod tests {
         let allow = &["https://*.example.com".into()];
         assert!(resolve_acao(&norm("https://a.example.com"), allow).is_some());
         assert!(resolve_acao(&norm("https://a.b.example.com"), allow).is_some());
-        // apex 不命中（*.example.com 不含 example.com 本身）
+        // apex does not match (*.example.com does not include example.com itself)
         assert!(resolve_acao(&norm("https://example.com"), allow).is_none());
-        // 不同 host 后缀不命中
+        // different host suffix does not match
         assert!(resolve_acao(&norm("https://a.notexample.com"), allow).is_none());
     }
 
@@ -421,11 +439,11 @@ mod tests {
         assert_eq!(resolve_acao(&o, &["*".into()]), Some(AcaoValue::Star));
     }
 
-    // ===== apply_acao：credentials + * 拒绝 =====
+    // ===== apply_acao: credentials + * rejection =====
 
     #[test]
     fn credentials_with_star_rejected_no_acao() {
-        // 安全清单⑤：credentials=true + `*` → 不附 ACAO。
+        // Security checklist (5): credentials=true + `*` → do not attach ACAO.
         let mut h = HeaderMap::new();
         assert!(!apply_acao(&mut h, &AcaoValue::Star, true));
         assert!(h.get("access-control-allow-origin").is_none());
@@ -454,7 +472,7 @@ mod tests {
         assert_eq!(h.get("access-control-allow-credentials").unwrap(), "true");
     }
 
-    // ===== preflight_response：method/headers 全在清单才附头 =====
+    // ===== preflight_response: attach headers only when method/headers are all allowlisted =====
 
     #[test]
     fn preflight_attaches_headers_when_origin_allowed() {
@@ -481,7 +499,7 @@ mod tests {
         );
         assert_eq!(h.get("access-control-allow-credentials").unwrap(), "true");
         assert_eq!(h.get("access-control-max-age").unwrap(), "600");
-        // Vary 携带 origin / acrm / acrh
+        // Vary carries origin / acrm / acrh
         let vary = h
             .get_all("vary")
             .iter()
@@ -505,7 +523,8 @@ mod tests {
 
     #[test]
     fn preflight_no_acao_when_request_headers_not_allowed() {
-        // 蓝图 ⑥：ACRH 含清单外 header → 不附 CORS 头（method 命中也不够）。
+        // Security checklist (6): if ACRH contains a header outside the list, do
+        // not attach CORS headers (a method match alone is not enough).
         let policy = CorsPolicy {
             allow_origins: vec!["https://app.example.com".into()],
             allow_methods: vec!["POST".into()],
@@ -524,14 +543,16 @@ mod tests {
     }
 }
 
-/// §6.7 解析面 property 测试（proptest）：Origin 规范化 / 通配匹配 / ACAO 禁反射 /
-/// 预检 header 列表解析的安全不变式。
+/// Parser property tests (proptest): security invariants for Origin
+/// normalization, wildcard matching, ACAO non-reflection, and preflight header
+/// list parsing.
 #[cfg(test)]
 mod prop_tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// 任意 Origin-ish 串：形态良好的 URL、合法 Origin、全任意串混合。
+    /// Arbitrary Origin-ish string: well-formed URLs, valid Origins, and fully
+    /// arbitrary strings mixed in.
     fn arb_origin_string() -> impl Strategy<Value = String> {
         prop_oneof![
             3 => "[a-zA-Z0-9.+\\-]{0,8}://[a-zA-Z0-9.\\-]{0,15}(:[0-9]{1,5})?(/[a-z]*)?",
@@ -540,13 +561,15 @@ mod prop_tests {
         ]
     }
 
-    /// 结构良好的规范化 Origin（host 必含点，端口 2–4 位恒为合法 u16）。
+    /// Well-formed normalized Origin (host always contains a dot; a 2–4 digit
+    /// port is always a valid u16).
     fn arb_origin() -> impl Strategy<Value = NormalizedOrigin> {
         "(http|https)://[a-z]{1,8}(\\.[a-z]{1,8}){1,2}(:[0-9]{2,4})?"
             .prop_map(|s| normalize_origin(&s).unwrap())
     }
 
-    /// 清单条目：精确 Origin / 子域通配 / 字面 * / 垃圾混合。
+    /// Allowlist entries: exact Origin / subdomain wildcard / literal * / mixed
+    /// garbage.
     fn arb_allow_entry() -> impl Strategy<Value = String> {
         prop_oneof![
             3 => "(http|https)://[a-z]{1,6}(\\.[a-z]{1,6}){1,2}",
@@ -557,7 +580,8 @@ mod prop_tests {
     }
 
     proptest! {
-        /// 规范化绝不 panic 且幂等：canonical 再规范化得到同一结果。
+        /// Normalization never panics and is idempotent: normalizing the canonical
+        /// form again yields the same result.
         #[test]
         fn normalize_idempotent_and_never_panics(s in arb_origin_string()) {
             if let Some(n) = normalize_origin(&s) {
@@ -572,7 +596,8 @@ mod prop_tests {
             }
         }
 
-        /// 安全清单③：null Origin（任意大小写、带空白）一律拒绝。
+        /// Security checklist (3): a null Origin (any case, with whitespace) is
+        /// always rejected.
         #[test]
         fn null_origin_always_rejected(
             null_s in prop::sample::select(vec![
@@ -584,14 +609,16 @@ mod prop_tests {
             prop_assert!(normalize_origin(&padded).is_none());
         }
 
-        /// 无 "://" 的裸 host 串一律拒绝（不会与配置的 Origin 误相等）。
+        /// A bare host string without "://" is always rejected (it cannot
+        /// accidentally equal a configured Origin).
         #[test]
         fn bare_host_without_scheme_rejected(s in "[a-zA-Z0-9.\\-]{0,20}") {
             prop_assert!(normalize_origin(&s).is_none());
         }
 
-        /// 安全清单④：通配匹配 ⟺ host 以 `.{suffix}` 结尾且严格更长——
-        /// apex 永不命中，后缀混淆（`notexample.com`）永不命中。
+        /// Security checklist (4): wildcard match ⟺ host ends with `.{suffix}`
+        /// and is strictly longer — an apex never matches, and suffix confusion
+        /// (`notexample.com`) never matches.
         #[test]
         fn wildcard_match_iff_suffix(
             suffix in "[a-z]{2,6}\\.[a-z]{2,6}",
@@ -604,7 +631,8 @@ mod prop_tests {
             prop_assert_eq!(w.matches(&o), expected, "host={} suffix={}", host, suffix);
         }
 
-        /// wildcard 解析结构不变式：suffix 以 . 开头、内部无 *、非空。
+        /// Wildcard parse structural invariant: suffix starts with `.`, contains
+        /// no `*` internally, and is non-empty.
         #[test]
         fn wildcard_parse_invariants(s in arb_origin_string()) {
             if let Some(w) = parse_wildcard(&s) {
@@ -613,8 +641,9 @@ mod prop_tests {
             }
         }
 
-        /// 禁反射：ACAO 只能是字面 *（清单含 * 时）或请求 Origin 的 canonical
-        /// （且确有清单项命中）——绝不回写清单外的任意串。
+        /// No reflection: ACAO may only be the literal * (when the list contains
+        /// *) or the canonical form of the request Origin (and a list entry truly
+        /// matched) — never an arbitrary string outside the list.
         #[test]
         fn acao_only_star_or_matched_canonical(
             o in arb_origin(),
@@ -638,7 +667,8 @@ mod prop_tests {
             }
         }
 
-        /// 精确匹配 ⟺ 规范化相等（大小写/默认端口差异不影响语义相等）。
+        /// Exact match ⟺ normalized equality (case/default-port differences do
+        /// not affect semantic equality).
         #[test]
         fn exact_match_iff_normalized_equal(
             o in arb_origin(),
@@ -648,8 +678,9 @@ mod prop_tests {
             prop_assert_eq!(m, normalize_origin(&pat).is_some_and(|n| n == o));
         }
 
-        /// header 列表解析（§6.7）：method 与 Origin 均命中时，附 ACAO ⟺
-        /// ACRH 每个非空 header 都在清单内（大小写归一）或清单含 *。
+        /// Header list parsing: when both method and Origin match, ACAO is attached
+        /// ⟺ every non-empty header in ACRH is on the list (case-insensitive) or
+        /// the list contains *.
         #[test]
         fn preflight_acao_iff_all_request_headers_allowed(
             acrh in prop::option::of(
@@ -687,8 +718,8 @@ mod prop_tests {
 
 #[cfg(test)]
 mod gap_tests {
-    //! 对账 C（P-CORS 测试缺口）：WS Origin 校验 / admin 豁免 / @route 落全局 /
-    //! per-model 覆盖全局。
+    //! Coverage for CORS test gaps: WS Origin validation / admin exemption /
+    //! @route falling back to global / per-model overriding global.
     use super::*;
     use crate::callback::CallbackRunner;
     use crate::config::{Config, CorsPolicy, ModelConfig, ModelPolicies};
@@ -766,7 +797,7 @@ mod gap_tests {
         h
     }
 
-    // ===== WS 握手 Origin 校验（ws_origin_allowed）=====
+    // ===== WS handshake Origin validation (ws_origin_allowed) =====
 
     #[test]
     fn ws_origin_no_cors_config_allows() {
@@ -781,7 +812,8 @@ mod gap_tests {
 
     #[test]
     fn ws_origin_absent_origin_allows() {
-        // 非浏览器客户端无 Origin → 放行（WS 安全靠 access_control）。
+        // A non-browser client has no Origin → allow (WS security relies on
+        // access_control).
         let state = state_with(Some(policy(&["https://ok.example"])), None);
         assert!(ws_origin_allowed(&state, "m", Some("1"), &HeaderMap::new()));
     }
@@ -801,7 +833,7 @@ mod gap_tests {
             Some("1"),
             &headers_with_origin(Some("https://evil.example"))
         ));
-        // 非法/null Origin → 拒绝（CSWSH 防护）。
+        // Invalid/null Origin → reject (CSWSH protection).
         assert!(!ws_origin_allowed(
             &state,
             "m",
@@ -816,7 +848,8 @@ mod gap_tests {
             Some(policy(&["https://global.example"])),
             Some(policy(&["https://model.example"])),
         );
-        // per-model 胜出:model.example 放行,global.example 不再命中。
+        // The per-model policy wins: model.example is allowed, global.example no
+        // longer matches.
         assert!(ws_origin_allowed(
             &state,
             "m",
@@ -831,7 +864,7 @@ mod gap_tests {
         ));
     }
 
-    // ===== 中间件级:admin 豁免 / @route 落全局 / per-model 覆盖全局 =====
+    // ===== Middleware level: admin exemption / @route falling back to global / per-model overriding global =====
 
     async fn roundtrip(state: Arc<AppState>, path: &str, origin: &str) -> Response {
         let app = Router::new()
@@ -853,7 +886,8 @@ mod gap_tests {
     #[tokio::test]
     async fn admin_endpoints_get_no_acao() {
         let state = state_with(Some(policy(&["https://ok.example"])), None);
-        // /admin/* 归 Admin 类（classify_http_path）→ CORS 中间件跳过。
+        // /admin/* is classified as Admin (classify_http_path) → the CORS
+        // middleware skips it.
         let resp = roundtrip(state, "/admin/models", "https://ok.example").await;
         assert_eq!(
             resp.headers().get("access-control-allow-origin"),
@@ -865,7 +899,8 @@ mod gap_tests {
     #[tokio::test]
     async fn custom_route_falls_back_to_global_policy() {
         let state = state_with(Some(policy(&["https://ok.example"])), None);
-        // @route 自定义尾路径(/v2/models/m/<tail>):无 per-model 策略 → 全局生效。
+        // An @route custom tail path (/v2/models/m/<tail>): no per-model policy →
+        // the global one applies.
         let resp = roundtrip(state, "/v2/models/m/my-custom-route", "https://ok.example").await;
         assert_eq!(
             resp.headers().get("access-control-allow-origin"),
@@ -891,7 +926,8 @@ mod gap_tests {
             Some(&HeaderValue::from_static("https://model.example")),
             "per-model 策略须覆盖全局"
         );
-        // 全局 origin 在 per-model 策略生效时不命中。
+        // The global origin does not match while the per-model policy is in
+        // effect.
         let resp = roundtrip(
             state,
             "/v2/models/m/versions/1/infer",

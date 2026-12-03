@@ -17,18 +17,17 @@ pub use transport_common::tls::{principal_from_cert, TlsConfigStore, TlsProtocol
 #[derive(Clone)]
 pub struct RotatingTlsAcceptor {
     store: Arc<TlsConfigStore>,
-    /// RN-1: bound concurrent handshakes — the gRPC side (tls_incoming below)
-    /// has had this gate since P5-1; the HTTP side was missing it, leaving a
-    /// slow-loris opening (one spawned task + TCP connection per attempt,
-    /// unbounded).
+    /// Bound concurrent handshakes. The gRPC side (`tls_incoming` below) has
+    /// the same gate; the HTTP side lacked it, leaving a slow-loris opening
+    /// (one spawned task + TCP connection per attempt, unbounded).
     handshake_permits: Arc<Semaphore>,
-    /// D7: hard connection cap (0 = off). The counter is incremented at
-    /// accept and decremented by CountedTlsStream's Drop.
+    /// Hard connection cap (0 = off). The counter is incremented at accept
+    /// and decremented by CountedTlsStream's Drop.
     max_connections: usize,
     open_connections: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// RN-1: matches the gRPC-side gate in tls_incoming.
+/// Matches the gRPC-side gate in `tls_incoming`.
 const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 1024;
 
 impl RotatingTlsAcceptor {
@@ -36,8 +35,8 @@ impl RotatingTlsAcceptor {
         Self::with_handshake_limit(store, MAX_CONCURRENT_TLS_HANDSHAKES)
     }
 
-    /// RN-1 test hook: a custom limit so gate exhaustion is observable
-    /// without opening 1024 connections.
+    /// Test hook: a custom limit so gate exhaustion is observable without
+    /// opening 1024 connections.
     pub fn with_handshake_limit(store: Arc<TlsConfigStore>, limit: usize) -> Self {
         Self {
             store,
@@ -47,14 +46,14 @@ impl RotatingTlsAcceptor {
         }
     }
 
-    /// D7: install the hard connection cap (server.max_connections; 0 = off).
+    /// Install the hard connection cap (server.max_connections; 0 = off).
     pub fn with_connection_limit(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections;
         self
     }
 }
 
-/// L4: wraps the post-handshake TLS stream so the
+/// Wraps the post-handshake TLS stream so the
 /// `liteserver_http_connections{transport="tls"}` gauge is held for exactly
 /// the connection's lifetime (inc at accept, dec when hyper drops the stream
 /// at connection end). Pure delegation otherwise. Unpin: `TlsStream<TcpStream>`
@@ -62,7 +61,7 @@ impl RotatingTlsAcceptor {
 /// Drop impl).
 pub struct CountedTlsStream {
     inner: tokio_rustls::server::TlsStream<TcpStream>,
-    /// D7: the acceptor's open-connection counter (decremented on drop).
+    /// The acceptor's open-connection counter (decremented on drop).
     open_connections: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -81,11 +80,11 @@ impl CountedTlsStream {
 
 impl Unpin for CountedTlsStream {}
 
-/// D7 leak fix: compensates the accept-time `open_connections.fetch_add`
-/// unless disarmed. CountedTlsStream — the usual decrement owner — is only
-/// constructed after a successful handshake, so every failure branch
-/// (handshake permit refused / handshake error / handshake timeout) used to
-/// leak a permanent +1 and drift the D7 cap counter upward until
+/// Compensates the accept-time `open_connections.fetch_add` unless disarmed.
+/// CountedTlsStream — the usual decrement owner — is only constructed after a
+/// successful handshake, so every failure branch (handshake permit refused /
+/// handshake error / handshake timeout) used to leak a permanent +1 and drift
+/// the connection-cap counter upward until
 /// max_connections refused ALL TLS connections. The guard is created right
 /// after the increment, and disarmed only when CountedTlsStream takes over
 /// the decrement duty.
@@ -182,7 +181,7 @@ where
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         let acceptor = self.store.acceptor();
-        // D7: refuse over-cap connections at accept (no channel to answer on
+        // Refuse over-cap connections at accept (no channel to answer on
         // before the connection exists).
         if self.max_connections > 0
             && self
@@ -199,14 +198,14 @@ where
         }
         self.open_connections
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        // D7 leak fix: any early return from here on (permit refusal,
-        // handshake error/timeout, dropped future) must return the +1.
+        // Any early return from here on (permit refusal, handshake
+        // error/timeout, dropped future) must return the +1.
         let guard = ConnectionCountGuard::new(self.open_connections.clone());
         let open_connections = self.open_connections.clone();
-        // L5: OS-level keepalive on the accepted socket (plaintext path
-        // parity — serve_tcp does the same).
+        // OS-level keepalive on the accepted socket (plaintext path parity —
+        // serve_tcp does the same).
         crate::net::set_tcp_keepalive(&stream);
-        // RN-1: refuse over-limit handshakes immediately (try_acquire, never
+        // Refuse over-limit handshakes immediately (try_acquire, never
         // queue) — queueing would hold the TCP connection + task unbounded,
         // which is exactly the resource this gate protects.
         let permit = match self.handshake_permits.clone().try_acquire_owned() {
@@ -377,8 +376,8 @@ mod tests {
         (Arc::new(store), dir)
     }
 
-    /// RN-1 (resource-leak-plan): the HTTP TLS acceptor must bound concurrent
-    /// handshakes (slow-loris gate; the gRPC side has had one since P5-1).
+    /// The HTTP TLS acceptor must bound concurrent handshakes (slow-loris
+    /// gate; the gRPC side has the same guard).
     /// With the limit exhausted, a new accept must be refused IMMEDIATELY —
     /// queueing would hold the connection + task unbounded, the exact
     /// resource the gate protects.
@@ -426,10 +425,10 @@ mod tests {
         drop(c2);
     }
 
-    /// D7 leak fix: the open-connection counter is incremented at accept but
-    /// was only decremented by CountedTlsStream's Drop — which is constructed
-    /// solely on handshake success. Every refused/failed/timed-out handshake
-    /// leaked a permanent +1, drifting the D7 cap counter upward until
+    /// The open-connection counter is incremented at accept but is only
+    /// decremented by CountedTlsStream's Drop — which is constructed solely on
+    /// handshake success. Every refused/failed/timed-out handshake leaked a
+    /// permanent +1, drifting the connection-cap counter upward until
     /// max_connections refused ALL TLS connections. These three tests pin the
     /// compensating decrement on each failure branch.
     #[tokio::test]

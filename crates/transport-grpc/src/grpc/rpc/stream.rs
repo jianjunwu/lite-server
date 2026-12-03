@@ -1,4 +1,4 @@
-//! Stream infer RPC (P8-1): server-streaming inference over the ZMQ stream
+//! Stream infer RPC: server-streaming inference over the ZMQ stream
 //! mechanism, with sequence-affinity worker pick and a two-stage
 //! (overall/idle) deadline bound when the client specifies one.
 
@@ -57,8 +57,8 @@ impl GrpcService {
             return Err(err(Status::invalid_argument(e.to_string())));
         }
 
-        // version="" → canary pin (P5-2, 开关开) → weighted routing pick (§4.3),
-        // falling back to active. 优先级与 HTTP resolve_version 一致（蓝图 §4.4）。
+        // version="" resolves as: canary pin (when the switch is on) → weighted
+        // routing pick → active version, matching HTTP resolve_version order.
         let resolved_version = match version {
             Some(v) => v.to_string(),
             None => match canary_pin(
@@ -74,7 +74,7 @@ impl GrpcService {
                     .routing_pick(model_name)
                     .or_else(|| self.registry.get_active_version(model_name))
                     .ok_or_else(|| {
-                        // F-03: gate unknown-model probes (see
+                        // Gate unknown-model probes (see
                         // gate_unknown_model_grpc) — an unauthenticated probe
                         // must not learn that the model is missing.
                         err(gate_unknown_model_grpc(
@@ -89,7 +89,7 @@ impl GrpcService {
         self.registry.touch_last_used(model_name, &resolved_version);
         *version_label = resolved_version.clone();
 
-        // F-03: policy checks BEFORE the readiness check — an unauthenticated
+        // Policy checks BEFORE the readiness check — an unauthenticated
         // probe must get Unauthenticated whether the model is missing, not
         // ready, or fine (auth first, then rate limit). Unary `infer` parity.
         if let Some(mv) = self.registry.get(model_name, Some(&resolved_version)) {
@@ -132,12 +132,12 @@ impl GrpcService {
             .map_err(|e| err(app_error_to_grpc_status(&e)))?;
         }
 
-        // FD-1: gateway-side JSON validation (HTTP ApiBody/B1 parity) —
+        // Gateway-side JSON validation (HTTP ApiBody parity) —
         // malformed JSON under a JSON content-type is rejected before a
         // worker stream is opened; raw content-types pass through opaque.
         crate::grpc::payload::validate_json_payload(&req.headers, &req.data).map_err(err)?;
 
-        // P-DEADLINE (§4.0.10): resolve + carry to worker; the streaming two-
+        // Resolve + carry to worker; the streaming two-
         // stage bound below activates only when the CLIENT specified a deadline
         // (so the default config leaves streaming behavior unchanged).
         let deadline = crate::deadline::resolve_from_grpc(
@@ -146,7 +146,7 @@ impl GrpcService {
                 .and_then(|v| v.to_str().ok()),
             self.server_timeout.as_secs_f32(),
         );
-        // B1 (cluster A): only a client-specified deadline rides the stream
+        // Only a client-specified deadline rides the stream
         // meta — no server.timeout fallback truncation.
         let meta = worker_request_meta(
             "/predict",
@@ -157,10 +157,10 @@ impl GrpcService {
             deadline.stream_meta_unix_ns(),
             req.data.clone(),
         );
-        // P-DEADLINE (方案 C): overall deadline only when the CLIENT specified
-        // one; chunk-idle reclaim is ALWAYS on (decoupled parity) so a stuck
-        // stream is recovered instead of hanging unbounded. Long streams that
-        // keep producing chunks are unaffected. Captured before spawn.
+        // Overall deadline only when the CLIENT specified one; chunk-idle
+        // reclaim is ALWAYS on (decoupled parity) so a stuck stream is
+        // recovered instead of hanging unbounded. Long streams that keep
+        // producing chunks are unaffected. Captured before spawn.
         let mut stream_deadline = if deadline.client_specified {
             crate::deadline::to_instant(deadline.unix_ns)
         } else {
@@ -168,25 +168,25 @@ impl GrpcService {
         };
         let stream_idle = self.decoupled_idle_timeout;
 
-        // §4.1 endpoint adaptation: ensemble models have no workers — dispatch
+        // Endpoint adaptation: ensemble models have no workers — dispatch
         // through the DAG executor; the returned Stream plugs the SAME
         // variables the forward loop below consumes (zero changes past this
-        // point). Unary outcome here = the DAG has no streaming step (§4.4
-        // unsupported-combination row → InvalidArgument).
+        // point). Unary outcome here = the DAG has no streaming step
+        // (unsupported-combination row → InvalidArgument).
         let is_ensemble = self
             .registry
             .get(model_name, Some(&resolved_version))
             .map(|mv| mv.model_type == ModelType::Ensemble)
             .unwrap_or(false);
 
-        // P10 (D40): semaphore permit held for the forward task's lifetime.
+        // Semaphore permit held for the forward task's lifetime.
         let mut ensemble_permit = None;
-        // D18: chain handles + chain-tree abort held for the forward task's
+        // Chain handles + chain-tree abort held for the forward task's
         // cancellation (pipeline chains broadcast over every streaming step).
         let mut ensemble_chain: Option<Arc<std::sync::Mutex<Vec<crate::ensemble::StreamHandle>>>> =
             None;
         let mut ensemble_abort: Option<tokio::task::AbortHandle> = None;
-        // §4.1 指标行: streaming-step latency is recorded at stream close.
+        // Streaming-step latency is recorded at stream close.
         let mut ensemble_tail: Option<(String, String, String)> = None;
         let (stream_id, mut chunk_rx, cancel_client, inflight_guard) = if is_ensemble {
             let ensemble_input = crate::ensemble::ensemble_payload_from_bytes(
@@ -203,16 +203,16 @@ impl GrpcService {
                 deadline_unix_ns: deadline.unix_ns,
                 deadline_client_specified: deadline.client_specified,
                 decoupled: false,
-                // E8-1 (D38): the dag selector rides the gRPC metadata.
+                // The dag selector rides the gRPC metadata.
                 dag_selector: crate::grpc::ensemble_meta::dag_selector_from_grpc(&grpc_metadata)
                     .map_err(|e| {
                         crate::grpc::error::err(crate::grpc::error::app_error_to_grpc_status(&e))
                     })?,
-                // D42 (R23) / D43 (R24): forwarding context — the gRPC request
+                // Forwarding context — the gRPC request
                 // metadata and the element's data as received.
                 request_headers: crate::grpc::ensemble_meta::header_pool_from_grpc(&grpc_metadata),
                 request_body: Some(req.data.clone()),
-                // D43 (R24): None for a JSON content-type (HTTP parity), so a
+                // None for a JSON content-type (HTTP parity), so a
                 // passthrough step parses the root instead of treating it as
                 // opaque binary.
                 request_content_type: crate::grpc::payload::request_content_type(&req.headers),
@@ -229,7 +229,7 @@ impl GrpcService {
             .map_err(|e| err(app_error_to_grpc_status(&e)))?
             {
                 crate::ensemble::EnsembleOutcome::Stream(mut s) => {
-                    // D35 (E5): fold the tail step's timeout cap into the recv
+                    // Fold the tail step's timeout cap into the recv
                     // overall bound (min(client overall, step cap)).
                     stream_deadline =
                         crate::deadline::min_instant(stream_deadline, s.step_deadline);
@@ -263,7 +263,7 @@ impl GrpcService {
                 return Err(err(Status::unavailable("no workers available")));
             }
 
-            // Task F: shared streaming worker pick (B3 hints: x-lite-worker-id pin >
+            // Shared streaming worker pick (hints: x-lite-worker-id pin >
             // sequence_id stickiness > x-lite-affinity-key rendezvous >
             // skip-ejected/random). A bad pin → InvalidArgument.
             let outlier = self
@@ -288,19 +288,19 @@ impl GrpcService {
                     err(crate::grpc::with_retry_after(Status::unavailable(msg), 1))
                 }
             })?;
-            // G4: stream concurrency cap — rejected pre-open (ResourceExhausted).
+            // Stream concurrency cap — rejected pre-open (ResourceExhausted).
             let permit = self
                 .app_state
                 .inference_queue
                 .try_acquire_stream_permit(model_name, &resolved_version)
                 .map_err(|e| err(app_error_to_grpc_status(&e)))?;
-            // G1/G3: count the in-flight stream on its slot; the guard moves
+            // Count the in-flight stream on its slot; the guard moves
             // into the forward task below (see the guard's doc).
             let inflight_guard = outlier.map(|o| {
                 crate::streaming::StreamInflightGuard::new(o, worker_id).with_permit(permit)
             });
             let client = clients[worker_id].clone();
-            // P6 GetModelStats: one streaming inference dispatched to this worker.
+            // GetModelStats: one streaming inference dispatched to this worker.
             crate::metrics::prometheus::record_worker_inference(
                 model_name,
                 &resolved_version,
@@ -315,12 +315,12 @@ impl GrpcService {
                 .send_stream(open_req, stream_id.clone())
                 .await
                 .map_err(|e| {
-                    // D4: the transport error's Display carries the internal
+                    // The transport error's Display carries the internal
                     // ZMQ endpoint — log it, return the sanitized Status.
                     tracing::warn!(error = %e, "worker stream open failed");
                     err(app_error_to_grpc_status(&e))
                 })?;
-            // G3: count the stream toward the slot's max_requests budget.
+            // Count the stream toward the slot's max_requests budget.
             self.app_state.inference_queue.record_stream_served(
                 model_name,
                 &resolved_version,
@@ -329,11 +329,12 @@ impl GrpcService {
             span.record("worker_id", worker_id as i64);
             (stream_id, chunk_rx, client.clone(), inflight_guard)
         };
-        // G3:补记 stream_id,转发 spawn 在 span 内执行(单 span 覆盖全流)。
+        // Record stream_id; the forwarding spawn runs inside the span (one span
+        // covers the whole stream).
         span.record("stream_id", stream_id.as_str());
         span.record("attempt", 0u32);
 
-        // Task D: fire InferenceRequest once the worker stream opened (streaming
+        // Fire InferenceRequest once the worker stream opened (streaming
         // bypasses the queue, so open-success is the trigger) and arm the
         // response callback for the forwarder below. `self` is not captured by
         // the spawn, so the runner is cloned here and moved in (unary parity).
@@ -349,7 +350,7 @@ impl GrpcService {
         };
         crate::callback::fire_inference_request(&cb_runner, &req_ctx);
 
-        // RN-14: per-stream channel depth is operator-tunable (default 64).
+        // Per-stream channel depth is operator-tunable (default 64).
         let (tx, rx) = mpsc::channel(self.app_state.config.server.stream_channel_size.max(1));
 
         let stream_metrics = self.streaming_metrics;
@@ -365,8 +366,9 @@ impl GrpcService {
             );
         }
 
-        // Panic收口 (detached spawn 无人 join):catch_forward_panic 保证 panic
-        // 时仍记 Panic 终态指标 + 取消 worker 流(对齐 WS 适配器的 join 臂)。
+        // Panic handling (the detached spawn is never joined): catch_forward_panic
+        // ensures a panic still records the Panic terminal metric and cancels the
+        // worker stream (matching the WS adapter's join arm).
         let panic_model = metrics_model.clone();
         let panic_version = metrics_version.clone();
         let panic_chain = ensemble_chain.clone();
@@ -380,31 +382,33 @@ impl GrpcService {
         let grpc_registry = self.app_state.protocols.clone();
         tokio::spawn(async move {
             crate::streaming::catch_forward_panic("grpc", async move {
-            // G1/G3: per-slot in-flight stream count, held for the stream's
+            // Per-slot in-flight stream count, held for the stream's
             // lifetime; dropped when this forward task ends (any exit).
             let _inflight_guard = inflight_guard;
             let grpc_codec: &dyn ProtocolCodec = match grpc_registry.get(grpc_protocol) {
                 Some(codec) => codec,
                 None => &crate::protocol::native::NATIVE_CODEC,
             };
-            // P10 (D40): held for the forward task's lifetime — released on
-            // drop (terminal frame / idle / disconnect; D18 teardown path).
+            // Held for the forward task's lifetime — released on
+            // drop (terminal frame / idle / disconnect; teardown path).
             let _ensemble_permit = ensemble_permit;
-            // RN-13 (O2): the admission slot is held for the stream's
+            // The admission slot is held for the stream's
             // lifetime (the wrapper acquired it before open; early open
             // failures dropped it back).
             let _admission_guard = admission;
             let open_time = std::time::Instant::now();
             let mut first_chunk = true;
             let mut last_chunk_time = open_time;
-            // P2-1：流关闭时记一次整体 duration；中途 worker 错误按其状态族记。
+            // Record the overall duration once at close; mid-stream worker
+            // errors are recorded by their status family.
             let mut stream_family = "2xx";
-            // S1/S2:收口枚举——各 break 点只置 reason,尾部 record_stream_terminal
-            // 统一消费(family/cancelled 单一来源;Error 帧 family 按 grpc code 覆盖)。
+            // Terminal-reason enum: each break point only sets `reason`; the tail
+            // record_stream_terminal consumes it uniformly (a single source for
+            // family/cancelled; an Error frame's family is overridden by the gRPC code).
             let reason;
-            // S6:per-stream 输出字节(Σ chunk.data.len(),收口统一上报)。
+            // Per-stream output bytes (Σ chunk.data.len()), reported once at close.
             let mut output_bytes: u64 = 0;
-            // G5:per-stream chunk 数(close 日志字段,收口统一上报,非 metric)。
+            // Per-stream chunk count (a close-time log field, reported once at close, not a metric).
             let mut chunks: u64 = 0;
 
             loop {
@@ -413,7 +417,7 @@ impl GrpcService {
                 {
                     Ok(Some(c)) => c,
                     Ok(None) => {
-                        // G5: the worker died mid-stream — terminal: the tonic
+                        // The worker died mid-stream — terminal: the tonic
                         // stream ends with an Err item (Unavailable), so a
                         // killed worker is distinguishable from a clean EOF.
                         reason = crate::metrics::prometheus::StreamCloseReason::WorkerEof;
@@ -427,13 +431,13 @@ impl GrpcService {
                         break;
                     }
                     Err(elapsed) => {
-                        // P-DEADLINE (§4.0.4): overall deadline or chunk-idle fired.
+                        // Overall deadline or chunk-idle fired.
                         tracing::warn!(
                             ?elapsed, stream_id = %stream_id,
                             "stream closed: deadline/idle elapsed"
                         );
                         stream_family = "5xx";
-                        // D35 (§4.4): a mid-stream reclaim — deadline OR idle
+                        // A mid-stream reclaim — deadline OR idle
                         // — is terminal: the tonic stream must end with an
                         // Err item (the encode layer stops at the first Err;
                         // nothing may follow), so truncated output is
@@ -448,7 +452,7 @@ impl GrpcService {
                                 Status::deadline_exceeded("stream closed: idle timeout")
                             }
                         };
-                        // L1: bounded terminal send — see TERMINAL_SEND_TIMEOUT.
+                        // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.
                         let _ = tokio::time::timeout(
                             streaming::TERMINAL_SEND_TIMEOUT,
                             tx.send(Err(status)),
@@ -485,10 +489,10 @@ impl GrpcService {
                                 break;
                             }
                         };
-                        // L1 (resource-leak-plan): deadline + idle-bounded
+                        // Deadline + idle-bounded
                         // send — a stopped reader must not pin the stream
                         // past the armed deadline nor defeat the recv-side
-                        // idle reclaim (P0-2; see streaming::send_bounded).
+                        // idle reclaim (see streaming::send_bounded).
                         match streaming::send_bounded(stream_deadline, stream_idle, tx.send(Ok(grpc_chunk))).await {
                             streaming::SendOutcome::Sent(Ok(())) => {}
                             streaming::SendOutcome::Sent(Err(_)) => {
@@ -521,7 +525,7 @@ impl GrpcService {
                             Err(_) => err(Status::internal(e.message.clone())),
                         };
                         stream_family = grpc_code_to_status_family(grpc_err.code());
-                        // L1: bounded terminal send — see TERMINAL_SEND_TIMEOUT.
+                        // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.
                         let _ = tokio::time::timeout(
                             streaming::TERMINAL_SEND_TIMEOUT,
                             tx.send(Err(grpc_err)),
@@ -532,20 +536,21 @@ impl GrpcService {
                     }
                     Some(pb::stream_response::Payload::Done(done)) => {
                         reason = crate::metrics::prometheus::StreamCloseReason::Done;
-                        // Task A: record worker-reported metrics (HTTP parity).
+                        // Record worker-reported metrics (HTTP parity).
                         crate::metrics::prometheus::record_worker_metrics(
                             &metrics_model,
                             &metrics_version,
                             done.metrics.as_ref(),
                         );
-                        // Task D: terminal frame → InferenceResponse.
+                        // Terminal frame → InferenceResponse.
                         crate::callback::fire_inference_response(&cb_runner, &req_ctx, start);
                         break;
                     }
                     _ => {}
                 }
             }
-            // S1/S2/S4/S6 收口:无条件 record_request_end + 门控内 cancelled/errors/duration/bytes/close。
+            // Terminal close-out: record_request_end unconditionally, plus gated
+            // cancelled/errors/duration/bytes/close.
             crate::metrics::prometheus::record_stream_terminal(
                 &metrics_model,
                 &metrics_version,
@@ -558,21 +563,21 @@ impl GrpcService {
                 output_bytes,
                 chunks,
             );
-            // §4.1 指标行: the streaming step's latency, measured at stream close.
+            // Streaming-step latency, measured at stream close.
             if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
                 crate::metrics::prometheus::record_ensemble_step_latency(
                     &metrics_model,
                     &tail_step,
                     &tail_model,
                     &tail_version,
-                    0, // tail step of a top-level ensemble = depth 0 (nested ensembles cannot stream, D4)
+                    0, // tail step of a top-level ensemble = depth 0 (nested ensembles cannot stream)
                     start.elapsed().as_secs_f64(),
                 );
             }
             // Cleanup: send cancel to worker. `send_raw` (fire-and-forget) —
             // the worker signals the generator to stop and sends NO unary reply
             // to a Cancel, so `.send()` would await the full ZMQ_RESPONSE_TIMEOUT
-            // (300s). Aligned with bidi/decoupled/HTTP stream (P-FLOW §4.0.9).
+            // (300s). Aligned with bidi/decoupled/HTTP stream.
             if is_ensemble {
                 crate::ensemble::cancel_chain(
                     ensemble_chain.as_ref(),
@@ -586,7 +591,8 @@ impl GrpcService {
                 let _ = cancel_client.send_raw(cancel_req).await;
             }
             }, move || async move {
-                // Panic臂 (WS 同款):补记 Panic 终态 + 取消 worker 流。
+                // Panic arm (same as WS): record the Panic terminal and cancel
+                // the worker stream.
                 crate::metrics::prometheus::record_stream_terminal(
                     &panic_model,
                     &panic_version,

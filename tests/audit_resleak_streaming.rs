@@ -1,18 +1,18 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! /audit evidence tests for resource-leak-plan.md streaming-side defects.
+//! Evidence tests — streaming-side resource-leak defects.
 //! All six tests MUST FAIL on the current code (each asserts behaviour the
 //! implementation does not provide):
 //!
-//! | ID   | Defect                                                            | Evidence anchors                                            |
-//! |------|-------------------------------------------------------------------|-------------------------------------------------------------|
-//! | K3   | WS never emits server Ping keepalive frames                       | src/http/handlers/stream.rs:1737 ws_sink.send sends Text/Binary only, no keepalive ticker |
-//! | K4   | SSE never emits `: keepalive` comment frames                      | src/http/handlers/stream.rs:520-560,639 Event::default().data(...) only |
-//! | L1   | Stream send side has no deadline; a stopped reader pins the conn  | src/http/handlers/stream.rs:1737 bare ws_sink.send await; recv loop unpolled while send blocks |
-//! | RN-6 | decoupled_idle_timeout_secs=0 -> zero-traffic stream never reaped | src/deadline.rs:171-177 idle_budget returns None -> recv_chunk is a pure recv (stream.rs:510/1641) |
-//! | RN-13| Admission slot released when headers are produced; streaming bypasses max_inflight | src/http/mod.rs:250-283 _guard spans only next.run |
-//! | RN-14| 64-slot channel truncates bursts with a synthetic Error frame    | src/transport/zmq.rs:17,397,425 STREAM_CHANNEL_SIZE=64; zmq.rs:237-254 overflow -> truncate + Error + route removal |
+//! | Defect | Evidence anchors |
+//! |------|-------------------------------------------------------------------|
+//! | WS never emits server Ping keepalive frames | src/http/handlers/stream.rs:1737 ws_sink.send sends Text/Binary only, no keepalive ticker |
+//! | SSE never emits `: keepalive` comment frames | src/http/handlers/stream.rs:520-560,639 Event::default().data(...) only |
+//! | Stream send side has no deadline; a stopped reader pins the conn | src/http/handlers/stream.rs:1737 bare ws_sink.send await; recv loop unpolled while send blocks |
+//! | decoupled_idle_timeout_secs=0 -> zero-traffic stream never reaped | src/deadline.rs:171-177 idle_budget returns None -> recv_chunk is a pure recv (stream.rs:510/1641) |
+//! | Admission slot released when headers are produced; streaming bypasses max_inflight | src/http/mod.rs:250-283 _guard spans only next.run |
+//! | 64-slot channel truncates bursts with a synthetic Error frame | src/transport/zmq.rs:17,397,425 STREAM_CHANNEL_SIZE=64; zmq.rs:237-254 overflow -> truncate + Error + route removal |
 //!
 //! Real server subprocess + Python LitAPI fixtures (same harness shape as
 //! tests/audit_stream_endpoints.rs); port range 23100-23199.
@@ -26,10 +26,10 @@ use tokio::time::sleep;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-// ---------------------------------------------------------------------------
+//
 // Harness (same shape as tests/audit_stream_endpoints.rs; test targets do not
 // share code)
-// ---------------------------------------------------------------------------
+//
 
 fn project_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -383,14 +383,14 @@ async fn wait_gauge(base: &str, model: &str, protocol: &str, want: f64, timeout_
     panic!("gauge liteserver_streaming_connections[{model},{protocol}] never reached {want}");
 }
 
-// ---------------------------------------------------------------------------
-// K3: WS keepalive — the server must emit Ping frames on an idle stream.
-// Post-fix shape (2026-08-15): the defect is fixed by a keepalive ticker in
+//
+// WS keepalive — the server must emit Ping frames on an idle stream.
+// Post-fix shape: the defect is fixed by a keepalive ticker in
 // the writer loop (stream.rs) driven by `server.stream_keepalive_interval_secs`
 // (default 30s). This test boots with a 1s interval so the 5s window is a
 // meaningful assertion. Note the writer loop (and its ticker) starts only
 // after the client's first frame, so the test must send one.
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -438,7 +438,7 @@ async fn test_k3_ws_no_server_ping_keepalive() {
     );
 }
 
-/// K3 negative: stream_keepalive_interval_secs = 0 disables keepalive frames —
+/// Negative: stream_keepalive_interval_secs = 0 disables keepalive frames —
 /// no Ping may arrive on an idle stream.
 #[tokio::test]
 #[serial]
@@ -471,13 +471,13 @@ async fn test_k3_ws_keepalive_disabled_sends_no_ping() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// K4: SSE keepalive — the feed must emit `: keepalive` comment frames.
-// Post-fix shape (2026-08-15): the feed loop emits `: keepalive` comment
+//
+// SSE keepalive — the feed must emit `: keepalive` comment frames.
+// Post-fix shape: the feed loop emits `: keepalive` comment
 // frames on the `server.stream_keepalive_interval_secs` ticker (default 30s).
 // This test boots with a 1s interval so the 5s window is a meaningful
-// assertion. FAILS until phase 2a lands the SSE ticker.
-// ---------------------------------------------------------------------------
+// assertion. FAILS until the SSE ticker lands.
+//
 
 #[tokio::test]
 #[serial]
@@ -522,8 +522,8 @@ async fn test_k4_sse_no_keepalive_comment() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// L1: WS send-side deadline — with server.timeout=2.0 AND a client-armed
+//
+// WS send-side deadline — with server.timeout=2.0 AND a client-armed
 // `x-lite-timeout: 2` overall deadline, a client that stops reading must be
 // reaped. Current behaviour: ws_sink.send (stream.rs:1737) blocks on
 // backpressure and the recv loop is never polled again, so even an armed
@@ -532,7 +532,7 @@ async fn test_k4_sse_no_keepalive_comment() {
 // terminal). NOTE: a read-based probe would drain the TCP buffers and unblock
 // the server, so the assertion must observe the server side, not the socket.
 // FAIL.
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -596,15 +596,15 @@ async fn test_l1_ws_send_no_deadline_holds_connection() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// RN-6: decoupled_idle_timeout_secs=0 — a zero-traffic stream was never
+//
+// decoupled_idle_timeout_secs=0 — a zero-traffic stream was never
 // reclaimed after the client disconnects (idle_budget(0) → None, recv_chunk
-// became a pure recv, the forward task hung). Post-fix mechanism (plan §8
-// RN-6): no new reclaim path — the K4 keepalive ticker gives the feed loop a
+// became a pure recv, the forward task hung). Post-fix mechanism:
+// no new reclaim path — the keepalive ticker gives the feed loop a
 // periodic send, and a disconnected client makes that send fail. This test
 // therefore also sets stream_keepalive_interval_secs=1.0 so detection lands
 // inside the 5s window.
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -659,18 +659,18 @@ async fn test_rn6_idle_zero_never_reclaims_stalled_stream() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// RN-13: max_inflight admission — the slot must be held for the stream's
-// lifetime. Deterministic post-fix shape (2026-08-17), no timing bets.
+//
+// max_inflight admission — the slot must be held for the stream's
+// lifetime. Deterministic post-fix shape, no timing bets.
 // Phase 1 holds stream 1 OPEN and fires a concurrent contender — with
 // max_inflight=1 the contender must be rejected (503) while the slot is
 // legitimately held. Phase 2 drops stream 1 and polls for re-admission;
-// disconnect detection rides the K4 keepalive ticker (the boot sets its
-// interval to 1s, mirroring RN-6), so the reclaim lands well inside the 15s
+// disconnect detection rides the keepalive ticker (the boot sets its
+// interval to 1s), so the reclaim lands well inside the 15s
 // poll budget on every platform. The previous shape dropped each stream and
 // bet the server would NOT notice the disconnect within 500ms — CI runners
 // notice faster and the test failed with all-200.
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -727,16 +727,16 @@ async fn test_rn13_admission_slot_held_for_stream_lifetime() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// RN-13 (WS): same contract on the WS transport. The upgrade handler runs
+//
+// Same contract on the WS transport. The upgrade handler runs
 // BEFORE the on_upgrade future, so the guard must be taken before the 101
 // response is produced — a take inside the upgrade future deterministically
-// loses to the middleware's post-next.run reclaim (the 21908c0 regression).
+// loses to the middleware's post-next.run reclaim (an earlier regression).
 // Phase 1: one open WS stream + a concurrent upgrade → 503 (tungstenite
 // surfaces it as Error::Http). Phase 2: after the first stream disconnects,
 // a later upgrade is admitted (poll — the reclaim rides the reader's
 // disconnect detection, no fixed sleep).
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -796,8 +796,8 @@ async fn test_rn13_ws_admission_slot_held_for_stream_lifetime() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// RN-13 (h2 bidi, O1): same admission contract on the h2 /bidi transport.
+//
+// h2 bidi: same admission contract on the h2 /bidi transport.
 // The bidi handler never extracted AdmissionSlot, so bidi sessions bypassed
 // max_inflight entirely. Post-fix shape mirrors the SSE/WS variants: Phase 1
 // holds a bidi session OPEN (upstream body half-open after the Open frame;
@@ -805,7 +805,7 @@ async fn test_rn13_ws_admission_slot_held_for_stream_lifetime() {
 // contender must get 503; Phase 2 drops the session and polls for
 // re-admission (the reclaim rides the incoming EOF → worker Close →
 // WorkerEof path, with the 2s chunk-idle budget as backstop).
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -896,13 +896,13 @@ async fn test_rn13_h2_bidi_admission_slot_held_for_session_lifetime() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// RN-14: burst throughput. Post-fix shape (2026-08-15): the stream channel
+//
+// Burst throughput. Post-fix shape: the stream channel
 // depth is the `server.stream_channel_size` knob (default 64, behavior-
 // neutral; covers the ZMQ worker channel AND the SSE event channel). This
 // test boots with 1024 so a paced 500-chunk burst must arrive intact with no
 // synthetic truncation Error frame.
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]

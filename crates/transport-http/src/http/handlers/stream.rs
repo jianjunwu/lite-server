@@ -30,12 +30,12 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 
-/// Round2 A6: the stream-rejection reason label for an early exit. The
-/// ensemble executor no longer records a rejection itself — one request is
-/// counted once, at this adapter layer (which owns the request-level outcome)
-/// — so the informative `concurrency_limit` reason for a P10 streaming-DAG
-/// capacity rejection (`AppError::StreamingCapacityExceeded`) is derived here
-/// from the error; every other early exit is a generic `early_reject`.
+/// The stream-rejection reason label for an early exit. The ensemble executor
+/// no longer records a rejection itself — one request is counted once, at this
+/// adapter layer (which owns the request-level outcome) — so the informative
+/// `concurrency_limit` reason for a streaming-DAG capacity rejection
+/// (`AppError::StreamingCapacityExceeded`) is derived here from the error;
+/// every other early exit is a generic `early_reject`.
 pub(crate) fn reject_reason(e: &AppError) -> &'static str {
     match e {
         AppError::StreamingCapacityExceeded(_) => "concurrency_limit",
@@ -74,7 +74,7 @@ impl StreamSource {
 }
 
 /// Cancel path for a stream source. The direct variants delegate to the
-/// worker-stream port; the ensemble variant keeps the D18 chain broadcast.
+/// worker-stream port; the ensemble variant keeps the chain broadcast.
 #[derive(Clone)]
 enum StreamCancel {
     Direct(Arc<dyn WorkerStreamHandle>),
@@ -410,8 +410,9 @@ pub async fn sse_infer_handler(
     slot: crate::admission::AdmissionSlot,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
-    // P-CORS: CORS headers are attached by `cors_middleware` (no longer per-handler).
-    // D11 P2.1:错误按 T1 预筛协议渲染(SSE 客户端不发 IHCL → Legacy,byte-identical)。
+    // CORS headers are attached by `cors_middleware` (no longer per-handler).
+    // Errors are rendered using the protocol preselected for the request: an SSE
+    // client sends no IHCL, so it falls back to Legacy and stays byte-identical.
     let protocol = hint.unwrap_or_legacy();
     sse_infer_entry(&state, &model_name, None, headers, body, cx, slot, false)
         .await
@@ -483,11 +484,12 @@ pub async fn sse_decoupled_version_handler(
     .map_err(|error| ProtocolError { error, protocol })
 }
 
-/// SSE 帧风格(批次 4,D9):Legacy = /events 自有格式(`data: <chunk>` +
-/// `data: [DONE]`);Generate = Triton Generate extension(`data: <完整 JSON>`
-/// 逐 chunk,错误携带在事件内,结束即连接关闭——无 [DONE] 标记);Openai =
-/// openai-compact(批次 5):`data: <json>` 逐 chunk + `data: [DONE]`,错误帧
-/// 为对象形状 `{"error": {...}}`(OpenAI SSE 惯例,审计修复 B10)。
+/// SSE frame styles. Legacy = the /events native format (`data: <chunk>` +
+/// `data: [DONE]`); Generate = Triton Generate extension (`data: <full JSON>`
+/// per chunk, errors carried inside the event, connection closes at the end
+/// with no [DONE] marker); Openai = openai-compact: `data: <json>` per chunk +
+/// `data: [DONE]`, with error frames shaped as `{"error": {...}}` (the OpenAI
+/// SSE convention).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SseFrameStyle {
     Legacy,
@@ -496,9 +498,10 @@ enum SseFrameStyle {
     OpenaiCompletions,
 }
 
-/// generate_stream 入口(批次 4,D9):与 [`sse_infer_entry`] 同包裹(早期拒绝
-/// 计数),帧封装 = Generate 风格。非流式 worker 行为与 /events 完全一致
-/// (J4:同路径同管线,唯一差异是帧封装)。
+/// generate_stream entry: wraps the same machinery as [`sse_infer_entry`]
+/// (including early-rejection counting) but encodes frames in the Generate
+/// style. Non-streaming worker behavior is identical to /events — same path,
+/// same pipeline; the only difference is frame encoding.
 async fn generate_stream_entry(
     state: &Arc<AppState>,
     model_name: &str,
@@ -524,7 +527,7 @@ async fn generate_stream_entry(
     )
     .await;
     if let Err(e) = &result {
-        // A2 (leak-gap-audit-0821): raw labels only for a (model, version)
+        // Raw labels only for a (model, version)
         // that resolved to a registry entry — a never-registered pair records
         // under the constant label (its series would otherwise be permanent).
         let registered = state
@@ -542,8 +545,8 @@ async fn generate_stream_entry(
     result
 }
 
-/// D9:/generate_stream(SSE,每 `data:` 一个 JSON 响应)。随 `streaming+sse`
-/// 开关族挂载(J3,与 /events 同批)。
+/// /generate_stream (SSE, one JSON response per `data:`). Mounted alongside
+/// /events under the `streaming+sse` feature flags.
 pub async fn generate_stream_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -613,7 +616,7 @@ pub(crate) async fn openai_stream_entry(
     )
     .await;
     if let Err(e) = &result {
-        // A2 (leak-gap-audit-0821): raw labels only for a (model, version)
+        // Raw labels only for a (model, version)
         // that resolved to a registry entry — a never-registered pair records
         // under the constant label (its series would otherwise be permanent).
         let registered = state
@@ -634,7 +637,7 @@ pub(crate) async fn openai_stream_entry(
 /// Shared entry for SSE inference: validation, ready check, rate limiting,
 /// and stream setup. Returns a `Response` so the caller can uniformly wrap
 /// CORS around both the success stream-start and any early error.
-#[allow(clippy::too_many_arguments)] // RN-13 slot threading (same precedent as sse_infer_entry_impl)
+#[allow(clippy::too_many_arguments)] // Slot threading (same precedent as sse_infer_entry_impl)
 async fn sse_infer_entry(
     state: &Arc<AppState>,
     model_name: &str,
@@ -645,8 +648,10 @@ async fn sse_infer_entry(
     slot: crate::admission::AdmissionSlot,
     decoupled: bool,
 ) -> Result<Response, AppError> {
-    // S1(b)/D7:open 前的早期拒绝也计一次请求(对齐 gRPC wrapper 双点语义)。
-    // label:resolve 成功后用 resolved_version,失败用请求原值(可为空串)。
+    // Early rejections before open also count as one request (matching
+    // the gRPC wrapper's two-point semantics).
+    // label: use resolved_version after a successful resolve, otherwise the
+    // request's original value (which may be the empty string).
     let start = std::time::Instant::now();
     let mut label_version = version.clone().unwrap_or_default();
     let result = sse_infer_entry_impl(
@@ -663,7 +668,7 @@ async fn sse_infer_entry(
     )
     .await;
     if let Err(e) = &result {
-        // A2 (leak-gap-audit-0821): raw labels only for a (model, version)
+        // Raw labels only for a (model, version)
         // that resolved to a registry entry — a never-registered pair records
         // under the constant label (its series would otherwise be permanent).
         let registered = state
@@ -681,7 +686,8 @@ async fn sse_infer_entry(
     result
 }
 
-#[allow(clippy::too_many_arguments)] // 内部入口:状态/请求/上下文组合参数,struct 化收益低(同 watcher.rs 先例)
+#[allow(clippy::too_many_arguments)] // Internal entry: takes the state/request/context combination; struct-ifying
+                                     // it would add little (same precedent as watcher.rs).
 async fn sse_infer_entry_impl(
     state: &Arc<AppState>,
     model_name: &str,
@@ -698,9 +704,10 @@ async fn sse_infer_entry_impl(
     if let Some(ref v) = version {
         crate::validation::validate_version(v)?;
     }
-    // 阶段 2(D10):SSE 是文本通道,不能携带二进制输出——KServe 信封请求
-    // 带 binary_data_output flag → 400(双条件,防自有格式撞名);二进制
-    // 流式维持 WS/h2 bidi 自有协议。
+    // SSE is a text channel and cannot carry binary output: a KServe envelope
+    // request that sets the binary_data_output flag gets a 400 (both conditions
+    // checked so the native format cannot collide); binary streaming stays on
+    // the WS/h2 bidi protocols.
     if crate::http::kserve::request_binary_output_flag(&body) {
         return Err(AppError::Validation(
             "SSE streaming cannot return binary_data_output; binary streaming uses WS/h2 bidi"
@@ -710,12 +717,12 @@ async fn sse_infer_entry_impl(
     let (resolved_version, pinned) =
         match resolve_version(state, model_name, version, &headers).await {
             Ok(v) => v,
-            // F-03: gate unknown-model probes — a resolution failure must not be
+            // Gate unknown-model probes — a resolution failure must not be
             // distinguishable from "no credentials" (unary do_infer parity).
             Err(e) => return Err(super::auth_gate_for_unknown_model(state, &headers, e)),
         };
     *label_version = resolved_version.clone();
-    // F-03: policy checks BEFORE the readiness check — an unauthenticated
+    // Policy checks BEFORE the readiness check — an unauthenticated
     // probe must get 401 whether the model is missing, not ready, or fine
     // (auth first, then rate limit). Unary do_infer parity.
     // Auth + rate limit (rate limit shares the /predict bucket with unary infer).
@@ -768,7 +775,8 @@ async fn sse_infer_entry_impl(
     Ok(sse.into_response())
 }
 
-#[allow(clippy::too_many_arguments)] // 内部管线:状态/请求/上下文组合参数(同 sse_infer_entry_impl 先例)
+#[allow(clippy::too_many_arguments)] // Internal pipeline: state/request/context bundle parameters
+                                     // (same precedent as sse_infer_entry_impl).
 async fn sse_infer_impl(
     state: Arc<AppState>,
     model_name: String,
@@ -804,19 +812,18 @@ async fn sse_infer_impl(
         &cx.request_id,
     );
     crate::telemetry::link_parent(&span, &cx.trace_cx);
-    // P5-2: pin recorded after span creation (gRPC bidi pattern).
+    // The pin is recorded after span creation (gRPC bidi pattern).
     if let Some(p) = &pinned {
         span.record("pinned_version", p.as_str());
     }
 
     let deadline = crate::deadline::resolve_from_http(&headers, state.config.server.timeout);
     let body_bytes = body.bytes();
-    // D11: record the client body size with the content-type label.
+    // Record the client body size with the content-type label.
     prometheus::record_request_body_bytes(body.kind(), "/predict", body_bytes.len());
     // Record onto the inference span explicitly — `Span::current()` here is
     // the ambient (http.server) span since this span is only entered via
-    // in_scope below; recording on current() silently dropped the fields
-    // (0.8.3 audit B4).
+    // in_scope below; recording on current() would silently drop the fields.
     span.record("body_bytes", body_bytes.len() as i64);
     span.record("body_kind", body.kind());
 
@@ -853,8 +860,8 @@ async fn sse_infer_impl(
             (body_bytes.clone(), None)
         };
 
-    // B1 (cluster A): only a client-specified deadline rides the stream meta
-    // — the server.timeout fallback must not truncate streams worker-side.
+    // Only a client-specified deadline rides the stream meta — the
+    // server.timeout fallback must not truncate streams worker-side.
     let mut meta = span.in_scope(|| {
         build_request_meta(
             &headers,
@@ -873,7 +880,7 @@ async fn sse_infer_impl(
     let completion_stream = completion_request
         .as_ref()
         .map(|request| CompletionStreamState::new(request, &model_name));
-    // P-DEADLINE (方案 C): overall deadline only when the CLIENT specified one;
+    // Overall deadline only when the CLIENT specified one;
     // chunk-idle reclaim is ALWAYS on (decoupled parity) so a stuck stream is
     // recovered instead of hanging unbounded. Long streams keep flowing untouched.
     let mut stream_deadline = if deadline.client_specified {
@@ -882,36 +889,36 @@ async fn sse_infer_impl(
         None
     };
     let stream_idle = crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
-    // K4 (resource-leak-plan): SSE keepalive comment interval (None = off).
-    // Shares the D2 knob with the WS Ping ticker (stream-liveness, distinct
-    // from the h1 idle reaper keepalive_timeout).
+    // SSE keepalive comment interval (None = off). Shares the same knob with
+    // the WS Ping ticker (stream liveness, distinct from the h1 idle reaper
+    // keepalive_timeout).
     let sse_keepalive_interval =
         crate::deadline::idle_budget(state.config.server.stream_keepalive_interval_secs);
-    // §4.1 endpoint adaptation: ensemble models have no workers — dispatch
-    // through the DAG executor. The returned Stream plugs the SAME variables
-    // the forward loop below consumes (zero changes past this point); a Unary
-    // outcome here means the DAG has no streaming step (§4.4 "unsupported
-    // combination" row → 400). This call site sits before any 200/headers are
-    // emitted (M1: pre-layer failures still map to real HTTP status codes).
+    // Endpoint adaptation: ensemble models have no workers — dispatch through
+    // the DAG executor. The returned Stream plugs the SAME variables the forward
+    // loop below consumes (zero changes past this point); a Unary outcome here
+    // means the DAG has no streaming step (the "unsupported combination" row →
+    // 400). This call site sits before any 200/headers are emitted, so
+    // pre-layer failures still map to real HTTP status codes.
     let is_ensemble = stream_uc.is_ensemble(&model_name, &resolved_version);
-    // P10 (D40): the stream's semaphore permit must live as long as the
-    // forward task — it is captured by the spawn below and released when the
-    // task ends (terminal frame / idle / disconnect), the D18 teardown path.
+    // The stream's semaphore permit must live as long as the forward task — it
+    // is captured by the spawn below and released when the task ends (terminal
+    // frame / idle / disconnect), which is the teardown path.
     let mut ensemble_permit = None;
-    // §4.1 指标行: the streaming step's latency is recorded at stream close
+    // The streaming step's latency is recorded at stream close
     // (record_ensemble_step_latency); the tail labels ride the forward task.
     let mut ensemble_tail: Option<(String, String, String)> = None;
     let (stream_id, mut source, cancel, inflight_guard) = if is_ensemble {
         let ensemble_input = super::inference::ensemble_input_from_body(&body)?;
-        // E8-1 (D38): the dag selector rides the HTTP request header.
+        // The dag selector rides the HTTP request header.
         let opts = crate::ensemble::EnsembleExecOpts {
             client_ip: cx.client_ip.clone(),
             deadline_unix_ns: deadline.unix_ns,
             deadline_client_specified: deadline.client_specified,
             decoupled,
             dag_selector: crate::ensemble::dag_selector_from_http(&headers)?,
-            // D42 (R23) / D43 (R24): forwarding context — the HTTP request
-            // headers and the body exactly as received.
+            // Forwarding context — the HTTP request headers and the body
+            // exactly as received.
             request_headers: crate::ensemble::header_pool_from_http(&headers),
             request_body: Some(body.bytes()),
             request_content_type: body.content_type(),
@@ -927,8 +934,8 @@ async fn sse_infer_impl(
         .await?
         {
             crate::ensemble::EnsembleOutcome::Stream(mut s) => {
-                // D35 (E5): fold the tail step's timeout cap into the recv
-                // overall bound (min(client overall, step cap)).
+                // Fold the tail step's timeout cap into the recv overall bound
+                // (min(client overall, step cap)).
                 stream_deadline = crate::deadline::min_instant(stream_deadline, s.step_deadline);
                 ensemble_permit = s.permit.take();
                 ensemble_tail = Some((
@@ -1006,20 +1013,22 @@ async fn sse_infer_impl(
         );
     }
 
-    // RN-14: channel depth is operator-tunable (default 64). A consumer
+    // Channel depth is operator-tunable (default 64). A consumer
     // lagging by more than this truncates the stream at the ZMQ hop.
     let (event_tx, event_rx) = mpsc::channel(state.config.server.stream_channel_size.max(1));
 
-    // RN-13 (D9-A): take the admission guard BEFORE the response is
+    // Take the admission guard BEFORE the response is
     // produced. The middleware reclaims the transfer cell immediately after
     // next.run returns, so a take() inside the spawned forward task races
-    // that reclaim and loses it (the 21908c0 regression: the slot was
+    // that reclaim and loses it (a prior regression: the slot was
     // dropped when the headers were produced). None when the path did not
     // carry one — cap 0 / unit tests.
     let admission_guard = slot.take();
 
-    // Panic收口 (detached spawn 无人 join):catch_forward_panic 保证 panic 时
-    // 仍记 Panic 终态指标 + 取消 worker 流(对齐 WS 适配器的 join 臂)。
+    // Panic finalization (the detached spawn has no one to join):
+    // catch_forward_panic ensures that on panic we still record the Panic
+    // terminal metric and cancel the worker stream (matching the WS adapter's
+    // join arm).
     let panic_model = model_name.clone();
     let panic_version = resolved_version.clone();
     let panic_stream_id = stream_id.clone();
@@ -1029,13 +1038,13 @@ async fn sse_infer_impl(
     let panic_open_time = std::time::Instant::now();
     tokio::spawn(async move {
         streaming::catch_forward_panic("sse", async move {
-        // G1/G3: hold the per-slot in-flight count for the stream's whole
-        // lifetime; dropped when this task ends (any exit).
+        // Hold the per-slot in-flight count for the stream's whole lifetime;
+        // dropped when this task ends (any exit).
         let _inflight_guard = inflight_guard;
-        // P10 (D40): held for the forward task's lifetime — released on drop
-        // (terminal frame / idle / disconnect; same path as D18 teardown).
+        // Held for the forward task's lifetime — released on drop (terminal
+        // frame / idle / disconnect; same teardown path).
         let _ensemble_permit = ensemble_permit;
-        // RN-13 (D9-A): the admission slot is held for the stream's lifetime.
+        // The admission slot is held for the stream's lifetime.
         let _admission_guard = admission_guard;
         let mut chat_stream = chat_stream;
         let mut completion_stream = completion_stream;
@@ -1045,21 +1054,24 @@ async fn sse_infer_impl(
         let open_time = std::time::Instant::now();
         let mut first_chunk = true;
         let mut last_chunk_time = open_time;
-        // S1/S2:收口枚举——各 break 点只置 reason,尾部 record_stream_terminal
-        // 统一消费(family/cancelled 单一来源,exactly-once 由单一收口保证)。
+        // Terminal-reason enum: each break point only sets reason, and the tail
+        // consumes it via record_stream_terminal (family/cancelled have a single
+        // source; exactly-once is guaranteed by the single finalizer).
         let reason;
-        // S6:per-stream 输出字节(Σ chunk.data.len(),收口统一上报)。
+        // Per-stream output bytes (Σ chunk.data.len()), reported by the
+        // single finalizer.
         let mut output_bytes: u64 = 0;
-        // G5:per-stream chunk 数(close 日志字段,收口统一上报,非 metric)。
+        // Per-stream chunk count (a close-log field, reported by the single
+        // finalizer; not a metric).
         let mut chunks: u64 = 0;
         // A typed chat stream that already emitted an in-band error must not
         // append a synthesized finish chunk or `[DONE]`.
         let mut chat_failed = false;
-        // m7: ensemble text streams are validated as ONE logical UTF-8
+        // Ensemble text streams are validated as ONE logical UTF-8
         // sequence — a multi-byte codepoint split across chunk boundaries is
         // buffered here (≤3 bytes) instead of being misread as binary.
         let mut utf8_pending: Vec<u8> = Vec::new();
-        // K4: keepalive comment ticker. interval_at delays the first tick by
+        // Keepalive comment ticker. interval_at delays the first tick by
         // one interval (tokio::time::interval fires immediately otherwise).
         // None = off (the select arm pends).
         let mut ka_ticker = sse_keepalive_interval
@@ -1087,9 +1099,9 @@ async fn sse_infer_impl(
                         None => std::future::pending().await,
                     }
                 } => {
-                    // K4: SSE keepalive comment. The send is bounded by one
+                    // SSE keepalive comment. The send is bounded by one
                     // interval — a comment that cannot flush means the client
-                    // is gone. RN-6: this periodic send is also the idle=0
+                    // is gone. This periodic send is also the idle=0
                     // dead-peer detector (a disconnected client drops the
                     // response receiver, so the send errors out here).
                     let budget = sse_keepalive_interval.unwrap_or_default();
@@ -1105,13 +1117,13 @@ async fn sse_infer_impl(
             } {
                 Ok(Some(c)) => c,
                 Ok(None) => {
-                    // G5: the worker died mid-stream (recycle / health kill /
+                    // The worker died mid-stream (recycle / health kill /
                     // unload) — terminal for the client: an error frame +
                     // close (the status is already committed), so a killed
                     // worker is distinguishable from a normal [DONE] end.
                     reason = prometheus::StreamCloseReason::WorkerEof;
                     let event = sse_error_event(sse_protocol, None, "worker exited mid-stream");
-                    // Bounded, same as the D35 reclaim path: a stopped client
+                    // Bounded, same as the deadline/idle reclaim path: a stopped client
                     // must not hang the teardown.
                     let _ = tokio::time::timeout(
                         streaming::TERMINAL_SEND_TIMEOUT,
@@ -1122,13 +1134,13 @@ async fn sse_infer_impl(
                     break;
                 }
                 Err(elapsed) => {
-                    // P-DEADLINE (§4.0.4): overall deadline or chunk-idle fired.
+                    // Overall deadline or chunk-idle fired.
                     tracing::warn!(
                         ?elapsed, stream_id = %stream_id,
                         "sse stream closed: deadline/idle elapsed"
                     );
-                    // D35 (§4.4, F-11): a mid-stream reclaim — deadline OR
-                    // idle — is terminal for the client: an Error frame +
+                    // A mid-stream reclaim — deadline OR idle — is terminal for
+                    // the client: an Error frame +
                     // close (the status code is already committed), so
                     // truncated output is distinguishable from the worker's
                     // normal EOF.
@@ -1143,7 +1155,7 @@ async fn sse_infer_impl(
                         }
                     };
                     let event = sse_error_event(sse_protocol, None, msg);
-                    // L1: bounded — on this reclaim path the client may be
+                    // Bounded — on this reclaim path the client may be
                     // stopped, and an unbounded send into the full event
                     // channel would hang the reclaim itself. The bound lets a
                     // slow (still draining) client receive the terminal frame.
@@ -1217,9 +1229,9 @@ async fn sse_infer_impl(
                             }
                         }
                     } else if is_ensemble {
-                        // m7 (D20): ensemble streams on text endpoints must be
-                        // UTF-8 — a binary chunk that slipped past the static D7
-                        // 400 (model flag unset) closes with an Error frame +
+                        // Ensemble streams on text endpoints must be UTF-8 — a
+                        // binary chunk that slipped past the static 400 (model
+                        // flag unset) closes with an Error frame +
                         // type_mismatch (the stream is open; the status code is
                         // already committed). Validation is stream-level: a
                         // multi-byte codepoint split across chunk boundaries is
@@ -1244,9 +1256,9 @@ async fn sse_infer_impl(
                             }
                         }
                     } else {
-                        // F-10(b)/B16: incremental lossy decode (split
-                        // codepoints survive) + CR normalization (a bare \r
-                        // would panic axum's Event::data field assert).
+                        // Incremental lossy decode (split codepoints survive) +
+                        // CR normalization (a bare \r would panic axum's
+                        // Event::data field assert).
                         direct_chunk_utf8(&mut utf8_pending, &c.data).and_then(|data| {
                             render_sse_frame(
                                 sse_protocol,
@@ -1315,13 +1327,12 @@ async fn sse_infer_impl(
                 _ => None,
             };
             if let Some(event) = event {
-                // L1 (resource-leak-plan): bound the send by the overall
-                // stream deadline AND the chunk-idle budget (P0-2) — a
-                // stopped reader backpressures the bounded event channel;
-                // an unbounded send here would pin the connection + worker
-                // stream past the armed deadline and defeat the recv-side
-                // idle reclaim (this send is outside the select! polling
-                // recv_chunk). Both unarmed = unbounded send (D6 contract).
+                // Bound the send by the overall stream deadline AND the
+                // chunk-idle budget — a stopped reader backpressures the
+                // bounded event channel; an unbounded send here would pin the
+                // connection + worker stream past the armed deadline and defeat
+                // the recv-side idle reclaim (this send is outside the select!
+                // polling recv_chunk). Both unarmed = unbounded send.
                 match streaming::send_bounded(stream_deadline, stream_idle, event_tx.send(Ok(event))).await {
                     streaming::SendOutcome::Sent(Ok(())) => {}
                     streaming::SendOutcome::Sent(Err(_)) => {
@@ -1338,7 +1349,7 @@ async fn sse_infer_impl(
                     }
                 }
             }
-            // m7: the type-mismatch error event was already sent — close the
+            // The type-mismatch error event was already sent — close the
             // stream with the dedicated terminal reason.
             if type_mismatch {
                 reason = prometheus::StreamCloseReason::TypeMismatch;
@@ -1349,14 +1360,16 @@ async fn sse_infer_impl(
             // InferenceResponse callback fires exactly once even if a worker
             // sends Error followed by Done (the chunk path normally terminates
             // on Error, but the forwarder must not rely on that side effect).
-            // reason 在此统一置位——is_stream_terminal 对编译器是不透明谓词,
-            // 分支内赋值无法被流分析跨 if 识别(无初值声明的构造保证)。
+            // reason is set uniformly here — is_stream_terminal is an opaque
+            // predicate to the compiler, so flow analysis cannot propagate an
+            // assignment made inside a branch across the if (declaring it
+            // without an initializer guarantees definite assignment).
             if is_stream_terminal(&chunk) {
                 reason = match chunk.payload {
                     Some(pb::stream_response::Payload::Done(_)) => {
                         prometheus::StreamCloseReason::Done
                     }
-                    // B2 (cluster A): a worker-side deadline cut records
+                    // A worker-side deadline cut records
                     // reason=deadline, not worker_error.
                     Some(pb::stream_response::Payload::Error(ref e)) => {
                         error_frame_close_reason(&e.message)
@@ -1366,7 +1379,8 @@ async fn sse_infer_impl(
                 break;
             }
         }
-        // S1/S2/S4/S6 收口:无条件 record_request_end + 门控内 cancelled/errors/duration/bytes/close。
+        // Finalizer: unconditionally record_request_end, plus cancelled/errors/
+        // duration/bytes/close behind their gates.
         prometheus::record_stream_terminal(
             &model_name,
             &resolved_version,
@@ -1379,24 +1393,25 @@ async fn sse_infer_impl(
             output_bytes,
             chunks,
         );
-        // §4.1 指标行: the streaming step's latency, measured at stream close.
+        // The streaming step's latency, measured at stream close.
         if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
             prometheus::record_ensemble_step_latency(
                 &model_name,
                 &tail_step,
                 &tail_model,
                 &tail_version,
-                0, // tail step of a top-level ensemble = depth 0 (nested ensembles cannot stream, D4)
+                0, // tail step of a top-level ensemble = depth 0 (nested ensembles cannot stream)
                 open_time.elapsed().as_secs_f64(),
             );
         }
         // Ensure stream is cleaned up on worker side.
-        // D4: decoupled → targeted cancel (parity with WS/gRPC);
+        // Decoupled → targeted cancel (parity with WS/gRPC);
         // coupled → broadcast (existing behavior, unchanged). Ensemble
-        // streams (incl. pipeline chains) cancel via the D18 chain broadcast.
+        // streams (incl. pipeline chains) cancel via the chain broadcast.
         cancel.cancel(&stream_id, !decoupled).await;
         }, move || async move {
-            // Panic臂 (WS 1970 同款):补记 Panic 终态 + 取消 worker 流。
+            // Panic arm (same as WS 1970): additionally record the Panic
+            // terminal state and cancel the worker stream.
             prometheus::record_stream_terminal(
                 &panic_model,
                 &panic_version,
@@ -1436,7 +1451,7 @@ pub async fn ws_stream_handler(
         )
             .into_response();
     }
-    // P-CORS (评审 1.3): browsers send no preflight for WS, so the CORS
+    // Browsers send no preflight for WS, so the CORS
     // middleware can't stop cross-site WS hijacking — check Origin at upgrade.
     if !crate::http::cors::ws_origin_allowed(&state, &model_name, None, &headers) {
         return (
@@ -1445,10 +1460,10 @@ pub async fn ws_stream_handler(
         )
             .into_response();
     }
-    // RN-13 (D9-A): take the guard BEFORE the upgrade response is produced —
+    // Take the guard BEFORE the upgrade response is produced —
     // the on_upgrade future runs after the middleware's post-next.run
     // reclaim, so a take() inside handle_ws_stream deterministically loses
-    // the guard (the 21908c0 regression). Early rejects above leave the
+    // the guard (a prior regression). Early rejects above leave the
     // guard in the cell for the middleware to reclaim.
     let admission_guard = slot.take();
     ws.on_upgrade(move |socket| {
@@ -1494,7 +1509,7 @@ pub async fn ws_stream_version_handler(
         )
             .into_response();
     }
-    // RN-13 (D9-A): take the guard before the upgrade response (see
+    // Take the guard before the upgrade response (see
     // ws_stream_handler).
     let admission_guard = slot.take();
     ws.on_upgrade(move |socket| {
@@ -1535,7 +1550,7 @@ pub async fn ws_decoupled_handler(
         )
             .into_response();
     }
-    // RN-13 (D9-A): take the guard before the upgrade response (see
+    // Take the guard before the upgrade response (see
     // ws_stream_handler).
     let admission_guard = slot.take();
     ws.on_upgrade(move |socket| {
@@ -1581,7 +1596,7 @@ pub async fn ws_decoupled_version_handler(
         )
             .into_response();
     }
-    // RN-13 (D9-A): take the guard before the upgrade response (see
+    // Take the guard before the upgrade response (see
     // ws_stream_handler).
     let admission_guard = slot.take();
     ws.on_upgrade(move |socket| {
@@ -1598,9 +1613,9 @@ pub async fn ws_decoupled_version_handler(
     })
 }
 
-/// §4.4: WS error frame + close (the connection already upgraded — there is
-/// no HTTP status code; the error JSON is the client contract). Contractual
-/// close codes (D21): unsupported-combination/protocol 1003, over-limit 1009,
+/// WS error frame + close (the connection already upgraded — there is no
+/// HTTP status code; the error JSON is the client contract). Contractual
+/// close codes: unsupported-combination/protocol 1003, over-limit 1009,
 /// server-side 1011; the error JSON is `{error:{code,message}}`.
 async fn ws_send_error(sink: &mut futures::stream::SplitSink<WebSocket, Message>, e: &AppError) {
     let code: u16 = match e {
@@ -1611,7 +1626,7 @@ async fn ws_send_error(sink: &mut futures::stream::SplitSink<WebSocket, Message>
         | AppError::UnsupportedMediaType(_) => 1003,
         _ => 1011,
     };
-    // B9 (cluster B, §4.4): the close reason distinguishes deadline from
+    // The close reason distinguishes deadline from
     // idle — InferenceTimeout rides the literal "deadline" (its legacy
     // error_code "timeout" collapsed the two); IdleTimeout's error_code is
     // already "idle_timeout".
@@ -1630,8 +1645,8 @@ async fn ws_send_error(sink: &mut futures::stream::SplitSink<WebSocket, Message>
         .await;
 }
 
-/// §4.4 note ② (B3, cluster B): a pre-dispatch early reject must honor the
-/// same close contract as [`ws_send_error`] — an `{error:{code,message}}`
+/// A pre-dispatch early reject must honor the same close contract as
+/// [`ws_send_error`] — an `{error:{code,message}}`
 /// frame, then a coded Close — on the not-yet-split socket. Code attribution
 /// follows the early-reject semantics: client-class causes (unknown
 /// model/version, client silence, a Close/garbage first frame, auth /
@@ -1657,15 +1672,15 @@ async fn ws_early_reject(socket: &mut WebSocket, e: &AppError) {
         .await;
 }
 
-/// m7: validate an ensemble text stream as ONE logical UTF-8 sequence —
-/// chunk boundaries may split a multi-byte codepoint (byte-oriented chunking
-/// is legal, §1.4 chunk = opaque Bytes), so per-chunk validation would kill
+/// Validate an ensemble text stream as ONE logical UTF-8 sequence — chunk
+/// boundaries may split a multi-byte codepoint (byte-oriented chunking is
+/// legal; a chunk is opaque Bytes), so per-chunk validation would kill
 /// legitimate text streams. Only a genuine invalid sequence is binary
 /// evidence (type_mismatch). Incomplete tails are buffered in `pending`
 /// (≤3 bytes by construction) and prepended to the next chunk.
 /// Ok(Some(text)) = emit; Ok(None) = hold (nothing complete to emit);
 /// Err(()) = genuine binary.
-/// m2: emitted text is CR-normalized (`\r\n` → `\n`, bare `\r` → `\n`) like
+/// Emitted text is CR-normalized (`\r\n` → `\n`, bare `\r` → `\n`) like
 /// direct_chunk_utf8 — the forward task hands the string to `Event::data`,
 /// whose field() asserts no `\r` (axum-core sse.rs) and would PANIC.
 fn ensemble_chunk_utf8(pending: &mut Vec<u8>, chunk: &[u8]) -> Result<Option<String>, ()> {
@@ -1717,8 +1732,8 @@ fn ensemble_chunk_utf8(pending: &mut Vec<u8>, chunk: &[u8]) -> Result<Option<Str
     })
 }
 
-/// F-10(b)/B16 (audit 2026-08-14): direct-path (non-ensemble) chunk → SSE
-/// text. Two hazards in the old one-liner
+/// Direct-path (non-ensemble) chunk → SSE text. Two hazards in the naive
+/// one-liner
 /// (`String::from_utf8_lossy(&c.data)` straight into `Event::data`):
 ///
 /// - per-chunk lossy decode replaces each half of a multi-byte codepoint
@@ -1790,8 +1805,8 @@ fn is_stream_terminal(chunk: &pb::StreamResponse) -> bool {
     )
 }
 
-/// B2 (2026-08-28 audit, cluster A): classify a terminal Error frame's close
-/// reason by the worker's structured error_type — a worker-side cooperative
+/// Classify a terminal Error frame's close reason by the worker's structured
+/// error_type — a worker-side cooperative
 /// deadline cut must record `Deadline` (gateway-side recv_chunk parity), not
 /// a generic worker error. `worker_recycling` deliberately keeps the generic
 /// `Error` reason — the dedicated `recycle_stream_evicted_total` metric
@@ -1806,7 +1821,7 @@ fn error_frame_close_reason(message: &str) -> prometheus::StreamCloseReason {
     }
 }
 
-/// Detect a WS decoupled cancel-or-close control frame (D1):
+/// Detect a WS decoupled cancel-or-close control frame:
 /// `{"type":"cancel"}` or `{"type":"close"}` — aliases in decoupled mode.
 fn is_cancel_or_close_frame(text: &str) -> bool {
     serde_json::from_str::<Value>(text)
@@ -1819,7 +1834,7 @@ fn is_cancel_or_close_frame(text: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// B2 (E3): the first WS frame carries the request payload; frame type is
+/// The first WS frame carries the request payload; frame type is
 /// the sole dispatch signal. Text → JSON (RawValue-validated legacy path);
 /// Binary → opaque bytes (no validation). The browser WebSocket API cannot
 /// set custom headers on the upgrade request, so frame type is the only
@@ -1830,8 +1845,8 @@ enum FirstFrame {
 }
 
 impl FirstFrame {
-    /// D11 body_kind label derived from frame type (E4: Text → json,
-    /// Binary → raw), aligned with the unary/SSE D11 semantics.
+    /// body_kind label derived from frame type (Text → json, Binary → raw),
+    /// aligned with the unary/SSE semantics.
     fn body_kind(&self) -> &'static str {
         match self {
             FirstFrame::Json(_) => "json",
@@ -1840,8 +1855,8 @@ impl FirstFrame {
     }
 }
 
-/// B2 (E4): normalize the content-type written into meta.headers for a
-/// Binary first frame, so the Python side's D9 dispatch receives a
+/// Normalize the content-type written into meta.headers for a Binary first
+/// frame, so the Python side's dispatch receives a
 /// single-source-of-truth header:
 ///   missing CT  → inject application/octet-stream
 ///   non-JSON CT → keep as-is (payload metadata, usable by the model)
@@ -1881,7 +1896,7 @@ fn normalize_binary_first_frame_ct(headers: &mut HeaderMap, model_name: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // RN-13 slot threading (same precedent as sse_infer_entry_impl)
+#[allow(clippy::too_many_arguments)] // Slot threading (same precedent as sse_infer_entry_impl)
 async fn handle_ws_stream(
     state: Arc<AppState>,
     model_name: String,
@@ -1892,21 +1907,27 @@ async fn handle_ws_stream(
     admission_guard: Option<crate::admission::AdmissionGuard>,
     decoupled: bool,
 ) {
-    // S1(b)/D7:握手后早退也计一次请求(WS 已升级 101 无 HTTP status,family
-    // 按原因归类);ws_start 同时供 writer panic 臂的收口时长使用。
+    // A post-handshake early return also counts as one request (WS has already
+    // upgraded to 101 with no HTTP status, so the family is classified by
+    // reason); ws_start is also used for the finalizer duration in the writer
+    // panic arm.
     let ws_start = std::time::Instant::now();
-    // resolve_version 按值消费 version——先提取请求原值 label 供失败分支使用。
+    // resolve_version consumes version by value — extract the original request
+    // label first for the failure branch.
     let request_version_label = version.as_deref().unwrap_or("").to_string();
     let (resolved_version, pinned) =
         match resolve_version(&state, &model_name, version, &headers).await {
             Ok(v) => v,
             Err(e) => {
-                // F-03: gate unknown-model probes — a resolution failure must
+                // Gate unknown-model probes — a resolution failure must
                 // not be distinguishable from "no credentials" (do_infer parity).
                 let e = super::auth_gate_for_unknown_model(&state, &headers, e);
-                // model 解析失败 → 4xx;version 未解析用请求原值(可为空串)。
-                // A2: 未解析的 (model, version) 用常量 label——其 series 永不随
-                // unload 清除,原始 label 会被模型名枚举无限放大。
+                // model resolution failed → 4xx; an unresolved version uses the
+                // request's original value (may be the empty string). An
+                // unresolved (model, version) pair is recorded under the
+                // constant label — its series is never cleared on unload, and
+                // raw labels would be amplified without bound by model-name
+                // enumeration.
                 let (m, v) = prometheus::reject_labels(false, &model_name, &request_version_label);
                 prometheus::record_stream_rejected(
                     m,
@@ -1915,13 +1936,13 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                // §4.4 note ② (B3): error JSON + coded close, never a bare close.
+                // Error JSON + coded close, never a bare close.
                 ws_early_reject(&mut socket, &e).await;
                 return;
             }
         };
 
-    // F-03: policy checks BEFORE the readiness check — an unauthenticated
+    // Policy checks BEFORE the readiness check — an unauthenticated
     // probe must get 401 whether the model is missing, not ready, or fine
     // (auth first, then rate limit). Unary do_infer parity.
     // Rate limit (same logic as HTTP infer). client_ip comes from the
@@ -1932,7 +1953,7 @@ async fn handle_ws_stream(
         // Auth is checked before rate limiting (short-circuit), and each
         // failure reports its OWN reason — the handshake already upgraded to
         // 101 so there's no HTTP status to set; send an accurate error frame
-        // then close (§4.4 note ②, B3).
+        // then close (the ws_early_reject contract).
         let rejected = match enforce_auth(policies.auth.as_ref(), &headers) {
             Err(e) => Some(e),
             Ok(()) => enforce_rate_limit(
@@ -1945,7 +1966,7 @@ async fn handle_ws_stream(
             .err(),
         };
         if let Some(e) = rejected {
-            // 鉴权/限流 → 4xx。
+            // Auth/rate limit → 4xx.
             prometheus::record_stream_rejected(
                 &model_name,
                 &resolved_version,
@@ -1959,7 +1980,7 @@ async fn handle_ws_stream(
     }
 
     if !stream_uc.is_ready(&model_name, &resolved_version) {
-        // 未就绪 → 5xx。
+        // Not ready → 5xx.
         prometheus::record_stream_rejected(
             &model_name,
             &resolved_version,
@@ -2004,12 +2025,12 @@ async fn handle_ws_stream(
 
     // Wait for first message from client (the request payload). Bound:
     // server.timeout when configured; otherwise the decoupled idle budget
-    // (S5, h2 bidi FD-5 parity) — a client that upgrades but never sends is
+    // (same fallback as h2 bidi) — a client that upgrades but never sends is
     // reclaimed instead of pinning the handler indefinitely. Only with BOTH
     // disabled does the wait stay unbounded (explicit operator choice).
     //
-    // B2 (E3): Text → JSON (RawValue validation, legacy path); Binary →
-    // opaque bytes (skip validation). See FirstFrame / E4 normalization.
+    // Text → JSON (RawValue validation, legacy path); Binary → opaque bytes
+    // (skip validation). See FirstFrame and its CT normalization.
     let first_frame = {
         let first_frame_budget =
             crate::deadline::idle_budget(state.config.server.timeout).or_else(|| {
@@ -2019,7 +2040,7 @@ async fn handle_ws_stream(
             Some(budget) => match tokio::time::timeout(budget, socket.recv()).await {
                 Ok(r) => r,
                 Err(_) => {
-                    // 首帧超时 → 4xx(客户端沉默 = idle,B9)。
+                    // First-frame timeout → 4xx (client silence = idle).
                     prometheus::record_stream_rejected(
                         &model_name,
                         &resolved_version,
@@ -2043,7 +2064,7 @@ async fn handle_ws_stream(
             Some(Ok(Message::Text(text))) => FirstFrame::Json(text),
             Some(Ok(Message::Binary(bin))) => FirstFrame::Raw(bytes::Bytes::from(bin)),
             _ => {
-                // 首帧非法(Close/Err 帧)→ 4xx。
+                // Invalid first frame (Close/Err frame) → 4xx.
                 prometheus::record_stream_rejected(
                     &model_name,
                     &resolved_version,
@@ -2063,8 +2084,8 @@ async fn handle_ws_stream(
         }
     };
 
-    // D3 / B2: JSON validation only applies to Text first frames.
-    // Binary first frames skip validation entirely (E3, frame type wins).
+    // JSON validation only applies to Text first frames.
+    // Binary first frames skip validation entirely (frame type wins).
     match &first_frame {
         FirstFrame::Json(text) => {
             if let Err(e) = serde_json::from_slice::<&serde_json::value::RawValue>(text.as_bytes())
@@ -2082,12 +2103,12 @@ async fn handle_ws_stream(
             }
         }
         FirstFrame::Raw(_) => {
-            // No validation for Binary first frame (E3).
+            // No validation for Binary first frame.
         }
     }
 
     // The original upgrade-request headers flow into meta; client_ip /
-    // request_id come from the RequestContext (P-MW single fill).
+    // request_id come from the RequestContext (filled once).
     // Task B: inference span (parity with gRPC + SSE). Entered around
     // build_request_meta via in_scope so telemetry::inject picks up THIS span.
     let span = super::stream_span::inference_span(
@@ -2097,18 +2118,17 @@ async fn handle_ws_stream(
         &cx.request_id,
     );
     crate::telemetry::link_parent(&span, &cx.trace_cx);
-    // P5-2: pin recorded after span creation (resolve ran on the handler
+    // The pin is recorded after span creation (resolve ran on the handler
     // span; gRPC bidi pattern).
     if let Some(p) = &pinned {
         span.record("pinned_version", p.as_str());
     }
     let deadline = crate::deadline::resolve_from_http(&headers, state.config.server.timeout);
-    // B2 (E4): payload_bytes from frame type; body_kind from frame type
-    // (Text → json, Binary → raw). CT normalization for Binary frames writes
-    // the effective content-type into meta.headers so the Python side's D9
-    // dispatch receives a single-source-of-truth header. Cloned (not moved):
-    // the ensemble dispatch below aggregates the first frame into the DAG
-    // root input (D17).
+    // payload_bytes from frame type; body_kind from frame type (Text → json,
+    // Binary → raw). CT normalization for Binary frames writes the effective
+    // content-type into meta.headers so the Python side's dispatch receives a
+    // single-source-of-truth header. Cloned (not moved): the ensemble dispatch
+    // below aggregates the first frame into the DAG root input.
     let body_kind = first_frame.body_kind();
     let payload_bytes = match &first_frame {
         FirstFrame::Json(text) => {
@@ -2122,8 +2142,8 @@ async fn handle_ws_stream(
     };
     span.record("body_bytes", payload_bytes.len() as i64);
     span.record("body_kind", body_kind);
-    // B1 (cluster A): only a client-specified deadline rides the stream meta
-    // — the server.timeout fallback must not truncate streams worker-side.
+    // Only a client-specified deadline rides the stream meta — the
+    // server.timeout fallback must not truncate streams worker-side.
     let meta = span.in_scope(|| {
         build_request_meta(
             &headers,
@@ -2133,7 +2153,7 @@ async fn handle_ws_stream(
             deadline.stream_meta_unix_ns(),
         )
     });
-    // P-DEADLINE (方案 C): overall deadline only when the CLIENT specified one;
+    // Overall deadline only when the CLIENT specified one;
     // chunk-idle reclaim is ALWAYS on (decoupled parity) so a stuck stream is
     // recovered instead of hanging unbounded. Long streams keep flowing untouched.
     let mut stream_deadline = if deadline.client_specified {
@@ -2142,7 +2162,7 @@ async fn handle_ws_stream(
         None
     };
     let stream_idle = crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
-    // K3 (resource-leak-plan): server-initiated WS Ping keepalive interval
+    // Server-initiated WS Ping keepalive interval
     // (None = off). A periodic send gives stalled zero-traffic streams a
     // dead-peer check and keeps intermediaries from dropping silent streams.
     let ws_keepalive_interval =
@@ -2152,16 +2172,16 @@ async fn handle_ws_stream(
     // ensemble dispatch — aggregation reads the upstream half.
     let (mut ws_sink, mut ws_stream) = socket.split();
 
-    // §4.3 endpoint adaptation: ensemble models have no workers — the
-    // upstream is AGGREGATED into one root input (D17), the trigger is the
-    // app-level close frame (coupled; D33) or the single first frame
+    // Endpoint adaptation: ensemble models have no workers — the upstream is
+    // AGGREGATED into one root input, the trigger is the app-level close frame
+    // (coupled) or the single first frame
     // (decoupled), and the DAG's tail stream replaces the worker stream
     // below (same writer loop).
     let is_ensemble = stream_uc.is_ensemble(&model_name, &resolved_version);
 
-    // P10 (D40): semaphore permit held for the writer task's lifetime.
+    // Semaphore permit held for the writer task's lifetime.
     let mut ensemble_permit = None;
-    // §4.1 指标行: streaming-step latency is recorded at stream close.
+    // Streaming-step latency is recorded at stream close.
     let mut ensemble_tail: Option<(String, String, String)> = None;
     let (stream_id, mut source, cancel, inflight_guard) = if is_ensemble {
         let max_body = state
@@ -2173,8 +2193,8 @@ async fn handle_ws_stream(
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        // E8-1 (D38): the dag selector rides the WS upgrade headers —
-        // extracted once, shared by the D33 declared check and the opts.
+        // The dag selector rides the WS upgrade headers — extracted once,
+        // shared by the declared check and the opts.
         let dag_selector = match crate::ensemble::dag_selector_from_http(&headers) {
             Ok(s) => s,
             Err(e) => {
@@ -2189,7 +2209,7 @@ async fn handle_ws_stream(
                 return;
             }
         };
-        // D33: a declared-inputs ensemble's envelope is self-describing —
+        // A declared-inputs ensemble's envelope is self-describing —
         // one complete envelope frame executes immediately (no close frame
         // needed; later frames hit the existing multi-round rejection).
         let declared = match crate::ensemble::ensemble_declares_inputs(
@@ -2213,9 +2233,9 @@ async fn handle_ws_stream(
                 return;
             }
         };
-        // D43: the aggregated root rides alongside the value. The declared
-        // (envelope) arm has no as-received body — and R24 forbids
-        // `passthrough` inside a declared-inputs ensemble anyway.
+        // The aggregated root rides alongside the value. The declared
+        // (envelope) arm has no as-received body — and `passthrough` inside a
+        // declared-inputs ensemble is forbidden anyway.
         let value = if declared {
             match &first_frame {
                 FirstFrame::Json(text) => crate::ensemble::bidi_envelope_frame(
@@ -2248,7 +2268,7 @@ async fn handle_ws_stream(
                 return;
             }
             if !decoupled {
-                // D33: aggregate until the app-level close frame. The loop reuses
+                // Aggregate until the app-level close frame. The loop reuses
                 // the two-stage bound — chunk-idle ALWAYS on (reclaims an
                 // abandoned aggregating client), overall deadline since the FIRST
                 // frame (aggregation eats the DAG budget).
@@ -2259,13 +2279,13 @@ async fn handle_ws_stream(
                 } else {
                     None
                 };
-                // B4 (cluster B): the idle clock starts at the last DATA frame —
+                // The idle clock starts at the last DATA frame —
                 // Ping/Pong/Close control frames are transport liveness, not
                 // aggregation activity (h2 bidi.rs parity), so a keep-pinging
                 // client cannot pin the aggregation buffer past the idle budget.
                 let mut last_data_activity = std::time::Instant::now();
                 loop {
-                    // Two-stage bound (D17): chunk-idle ALWAYS on (reclaims an
+                    // Two-stage bound: chunk-idle ALWAYS on (reclaims an
                     // abandoned aggregating client), overall deadline since the
                     // first frame. The recv itself is timeout-wrapped — an idle
                     // check between blocking recvs would never fire. Per-recv
@@ -2289,7 +2309,7 @@ async fn handle_ws_stream(
                         // A cancel control frame mid-aggregation abandons the
                         // execution (the client gave up) — it must NOT be
                         // aggregated into the DAG input as a data frame.
-                        // S1(b): client-abandoned sessions still record once
+                        // Client-abandoned sessions still record once
                         // (client-class family), like every other early exit.
                         Ok(Some(Ok(Message::Text(t)))) if is_cancel_or_close_frame(&t) => {
                             prometheus::record_stream_rejected(
@@ -2334,8 +2354,8 @@ async fn handle_ws_stream(
                             last_data_activity = std::time::Instant::now();
                         }
                         // WS transport close / disconnect mid-aggregation →
-                        // abandon the execution (§4.4: connection gone, no
-                        // response object). S1(b): record once (client-class).
+                        // abandon the execution (connection gone, no response
+                        // object). Record once (client-class).
                         Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
                             prometheus::record_stream_rejected(
                                 &model_name,
@@ -2346,7 +2366,7 @@ async fn handle_ws_stream(
                             );
                             return;
                         }
-                        Ok(_) => {} // Ping/Pong ignored — NOT data activity (B4)
+                        Ok(_) => {} // Ping/Pong ignored — NOT data activity
                         // Idle/deadline fired with no close trigger.
                         Err(_) => {
                             prometheus::record_stream_rejected(
@@ -2359,10 +2379,10 @@ async fn handle_ws_stream(
                             let deadline_fired = agg_deadline
                                 .map(|d| d <= std::time::Instant::now())
                                 .unwrap_or(false);
-                            // §4.4: aggregation idle/deadline timeout closes
-                            // with 1011 + {error:{code,message}} — route through
-                            // ws_send_error like every other error path. B9:
-                            // idle constructs IdleTimeout so the close reason
+                            // Aggregation idle/deadline timeout closes with 1011
+                            // + {error:{code,message}} — route through
+                            // ws_send_error like every other error path. Idle
+                            // constructs IdleTimeout so the close reason
                             // (idle_timeout) is distinguishable from deadline.
                             let e = if deadline_fired {
                                 AppError::InferenceTimeout(
@@ -2405,11 +2425,11 @@ async fn handle_ws_stream(
             deadline_client_specified: deadline.client_specified,
             decoupled,
             dag_selector,
-            // D42 (R23) / D43 (R24): forwarding context — the WS handshake
-            // headers, and the aggregated root a `passthrough` step forwards.
+            // Forwarding context — the WS handshake headers, and the aggregated
+            // root a `passthrough` step forwards.
             request_headers: crate::ensemble::header_pool_from_http(&headers),
             request_body: root_body,
-            // D43: the aggregated root's own media type (the first frame's),
+            // The aggregated root's own media type (the first frame's),
             // NOT the WS handshake header — that one belongs to the upgrade.
             request_content_type: value.content_type(),
         };
@@ -2424,8 +2444,8 @@ async fn handle_ws_stream(
         .await
         {
             Ok(crate::ensemble::EnsembleOutcome::Stream(mut s)) => {
-                // D35 (E5): fold the tail step's timeout cap into the recv
-                // overall bound (min(client overall, step cap)).
+                // Fold the tail step's timeout cap into the recv overall bound
+                // (min(client overall, step cap)).
                 stream_deadline = crate::deadline::min_instant(stream_deadline, s.step_deadline);
                 ensemble_permit = s.permit.take();
                 ensemble_tail = Some((
@@ -2549,19 +2569,19 @@ async fn handle_ws_stream(
 
     // Reader task: C→S frames. Forwards binary chunks and close to worker
     // (non-ensemble); ensemble guards against multi-round frames after the
-    // aggregation trigger (§4.3). Exits silently on app-level close (writer
+    // aggregation trigger. Exits silently on app-level close (writer
     // keeps going); signals gone on hard disconnect.
     let reader = if is_ensemble {
-        // §4.3 multi-round guard: the aggregation trigger (close frame /
-        // decoupled first frame) already ran the DAG — any further DATA frame
-        // is a session-multi-round violation (WS has no half-close). The
-        // client's normal tail-off close frame is idempotently ignored (D33).
-        // D33: decoupled close/cancel keep their cancel-alias meaning (the
+        // Multi-round guard: the aggregation trigger (close frame / decoupled
+        // first frame) already ran the DAG — any further DATA frame is a
+        // session-multi-round violation (WS has no half-close). The client's
+        // normal tail-off close frame is idempotently ignored. Decoupled
+        // close/cancel keep their cancel-alias meaning (the
         // single-frame trigger is what makes them unambiguous) — cancel the
         // sub-model worker stream and stop the writer, exactly like the
         // non-ensemble decoupled path.
         let reader_stream_id = stream_id.clone();
-        // D18: decoupled cancel/close cancels the WHOLE chain (broadcast over
+        // Decoupled cancel/close cancels the WHOLE chain (broadcast over
         // every streaming step's worker + abort the chain task tree) — the
         // quick-access client/id alone target only the head, and a chain's
         // top-level stream_id is synthetic.
@@ -2611,7 +2631,7 @@ async fn handle_ws_stream(
         tokio::spawn(async move {
             while let Some(msg) = ws_stream.next().await {
                 match msg {
-                    // D1: decoupled stream accepts no data frames after the first.
+                    // Decoupled stream accepts no data frames after the first.
                     Ok(Message::Binary(_bin)) if decoupled => {
                         let _ = gone_tx_reader
                             .send(Some("decoupled stream accepts no data frames".to_string()));
@@ -2621,7 +2641,7 @@ async fn handle_ws_stream(
                     Ok(Message::Binary(bin)) => {
                         reader_handle.send_chunk(bytes::Bytes::from(bin)).await;
                     }
-                    // D1: decoupled cancel/close are aliases → cancel worker, signal gone.
+                    // Decoupled cancel/close are aliases → cancel worker, signal gone.
                     Ok(Message::Text(t)) if decoupled && is_cancel_or_close_frame(&t) => {
                         reader_handle.cancel().await;
                         let _ = gone_tx_reader.send(Some(String::new()));
@@ -2656,9 +2676,10 @@ async fn handle_ws_stream(
     let ws_protocol = ClientProtocol::Native;
     let ws_registry = Arc::clone(&state.protocols);
 
-    // S1(b)/S2:ws_start 同时供 writer 收口与 panic 臂使用(Ok/Err 互斥,
-    // exactly-once 由两条路径各收口一次保证)。writer 闭包(move)会带走
-    // model_name/resolved_version 的所有权——panic 臂需自己的副本。
+    // ws_start is shared by the writer finalizer and the panic arm (Ok/Err are
+    // mutually exclusive; exactly-once comes from each of the two paths
+    // finalizing once). The writer closure (move) takes ownership of
+    // model_name/resolved_version, so the panic arm needs its own copies.
     let stream_open_time = std::time::Instant::now();
     let panic_metrics_model = model_name.clone();
     let panic_metrics_version = resolved_version.clone();
@@ -2667,13 +2688,13 @@ async fn handle_ws_stream(
     // termination via gone_rx when the client disconnects. Closes ws_sink on
     // exit so the main task doesn't need to hold a reference.
     let send_task = tokio::spawn(async move {
-        // P10 (D40): held for the writer task's lifetime — released on drop
-        // (terminal frame / idle / disconnect; D18 teardown path).
+        // Held for the writer task's lifetime — released on drop (terminal
+        // frame / idle / disconnect; the teardown path).
         let _ensemble_permit = ensemble_permit;
-        // G1/G3: per-slot in-flight stream count, held for the stream's
-        // lifetime; dropped when this writer task ends (any exit).
+        // Per-slot in-flight stream count, held for the stream's lifetime;
+        // dropped when this writer task ends (any exit).
         let _inflight_guard = inflight_guard;
-        // RN-13 (D9-A): the admission slot is held for the stream's lifetime
+        // The admission slot is held for the stream's lifetime
         // (taken synchronously by the upgrade handler before the 101 was
         // produced; None when the path did not carry one — cap 0 / unit
         // tests). Early returns above dropped it, releasing the slot.
@@ -2687,14 +2708,17 @@ async fn handle_ws_stream(
         let open_time = stream_open_time;
         let mut first_chunk = true;
         let mut last_chunk_time = open_time;
-        // S1/S2:收口枚举——各 break 点只置 reason,尾部 record_stream_terminal
-        // 统一消费(family/cancelled 单一来源)。
+        // Terminal-reason enum: each break point only sets reason, and the tail
+        // consumes it via record_stream_terminal (family/cancelled have a
+        // single source).
         let reason;
-        // S6:per-stream 输出字节(Σ chunk.data.len(),收口统一上报)。
+        // Per-stream output bytes (Σ chunk.data.len()), reported by the
+        // single finalizer.
         let mut output_bytes: u64 = 0;
-        // G5:per-stream chunk 数(close 日志字段,收口统一上报,非 metric)。
+        // Per-stream chunk count (a close-log field, reported by the single
+        // finalizer; not a metric).
         let mut chunks: u64 = 0;
-        // K3: server-initiated Ping keepalive ticker. interval_at delays the
+        // Server-initiated Ping keepalive ticker. interval_at delays the
         // first tick by one interval (tokio::time::interval fires immediately
         // otherwise, which would Ping on stream open). None = off (arm pends).
         let mut ping_ticker = ws_keepalive_interval
@@ -2709,11 +2733,11 @@ async fn handle_ws_stream(
                         None => std::future::pending().await,
                     }
                 } => {
-                    // K3: Ping keepalive. The send is bounded by one interval —
+                    // Ping keepalive. The send is bounded by one interval —
                     // a Ping that cannot flush within its own interval means
                     // the peer is gone (or so backlogged it is indistinguishable
                     // from gone); tungstenite auto-answers inbound pings, and
-                    // D4 explicitly adds no pong-timeout reader.
+                    // no pong-timeout reader is added explicitly.
                     let budget = ws_keepalive_interval.unwrap_or_default();
                     match tokio::time::timeout(budget, ws_sink.send(Message::Ping(Vec::new()))).await {
                         Ok(Ok(())) => continue,
@@ -2725,8 +2749,8 @@ async fn handle_ws_stream(
                 }
                 _ = gone_rx.changed() => {
                     // Reader signalled: send error (if any) to client, then break.
-                    // gone=Some(msg) → protocol 违规;gone=Some("")/None → 客户端
-                    // 断开(cancel)。
+                    // gone=Some(msg) → protocol violation; gone=Some("")/None →
+                    // client disconnected (cancel).
                     let err_msg = match &*gone_rx.borrow() {
                         Some(msg) if !msg.is_empty() => Some(msg.clone()),
                         _ => None,
@@ -2738,7 +2762,7 @@ async fn handle_ws_stream(
                     };
                     drop(gone_rx.borrow());
                     if let Some(msg) = err_msg {
-                        // §4.4: a protocol violation (multi-round frames
+                        // A protocol violation (multi-round frames
                         // after the aggregation trigger / data on a
                         // decoupled stream) closes with 1003 +
                         // {error:{code,message}} — same contract as every
@@ -2752,11 +2776,11 @@ async fn handle_ws_stream(
             let chunk = match chunk {
                 Ok(Some(c)) => c,
                 Ok(None) => {
-                    // G5: the worker died mid-stream (recycle / health kill /
+                    // The worker died mid-stream (recycle / health kill /
                     // unload) — terminal: an error message + close, so a
                     // killed worker is distinguishable from {"done":true}.
                     reason = prometheus::StreamCloseReason::WorkerEof;
-                    // Bounded, same as the D35 reclaim path.
+                    // Bounded, same as the deadline/idle reclaim path.
                     let _ = tokio::time::timeout(
                         streaming::TERMINAL_SEND_TIMEOUT,
                         ws_sink.send(ws_error_frame(
@@ -2770,14 +2794,14 @@ async fn handle_ws_stream(
                     break;
                 }
                 Err(elapsed) => {
-                    // P-DEADLINE (§4.0.4): overall deadline or chunk-idle fired.
+                    // Overall deadline or chunk-idle fired.
                     tracing::warn!(
                         ?elapsed, stream_id = %stream_id_for_writer,
                         "websocket stream closed: deadline/idle elapsed"
                     );
-                    // D35 (§4.4, F-11): a mid-stream reclaim — deadline OR
-                    // idle — is terminal: an error message + close (§4.4:
-                    // 开流后失败 → Error 收口), so truncated output is
+                    // A mid-stream reclaim — deadline OR idle — is terminal:
+                    // an error message + close (a failure after the stream
+                    // opened maps to Error), so truncated output is
                     // distinguishable from the worker's normal EOF.
                     let msg = match elapsed {
                         StreamRecvElapsed::Deadline => {
@@ -2789,7 +2813,7 @@ async fn handle_ws_stream(
                             "stream closed: idle timeout"
                         }
                     };
-                    // L1: bounded — same rationale as the SSE reclaim path:
+                    // Bounded — same rationale as the SSE reclaim path:
                     // an unbounded send into a backlogged sink would hang the
                     // reclaim itself; the bound lets a slow client still get it.
                     let _ = tokio::time::timeout(
@@ -2848,13 +2872,12 @@ async fn handle_ws_stream(
                 }
                 _ => continue,
             };
-            // L1 (resource-leak-plan): bound the send by the overall stream
-            // deadline AND the chunk-idle budget (P0-2) — a stopped reader
-            // backpressures the socket and an unbounded send would pin the
-            // connection + worker stream + admission slot past the armed
-            // deadline and defeat the recv-side idle reclaim (this send is
-            // outside the select! polling recv_chunk). Both unarmed =
-            // unbounded send (D6 contract).
+            // Bound the send by the overall stream deadline AND the chunk-idle
+            // budget — a stopped reader backpressures the socket and an
+            // unbounded send would pin the connection + worker stream + admission
+            // slot past the armed deadline and defeat the recv-side idle reclaim
+            // (this send is outside the select! polling recv_chunk). Both
+            // unarmed = unbounded send.
             match streaming::send_bounded(stream_deadline, stream_idle, ws_sink.send(msg)).await {
                 streaming::SendOutcome::Sent(Ok(())) => {}
                 streaming::SendOutcome::Sent(Err(_)) => {
@@ -2870,13 +2893,15 @@ async fn handle_ws_stream(
                     break;
                 }
             }
-            // reason 统一在 terminal break 处置位(同 SSE 注释,无初值声明的构造保证)。
+            // reason is set uniformly at the terminal break site (same note as
+            // SSE: declaring it without an initializer guarantees definite
+            // assignment).
             if is_stream_terminal(&chunk) {
                 reason = match chunk.payload {
                     Some(pb::stream_response::Payload::Done(_)) => {
                         prometheus::StreamCloseReason::Done
                     }
-                    // B2 (cluster A): a worker-side deadline cut records
+                    // A worker-side deadline cut records
                     // reason=deadline, not worker_error.
                     Some(pb::stream_response::Payload::Error(ref e)) => {
                         error_frame_close_reason(&e.message)
@@ -2886,7 +2911,8 @@ async fn handle_ws_stream(
                 break;
             }
         }
-        // S1/S2/S4/S6 收口:无条件 record_request_end + 门控内 cancelled/errors/duration/bytes/close。
+        // Finalizer: unconditionally record_request_end, plus cancelled/errors/
+        // duration/bytes/close behind their gates.
         prometheus::record_stream_terminal(
             &model_name,
             &resolved_version,
@@ -2899,14 +2925,14 @@ async fn handle_ws_stream(
             output_bytes,
             chunks,
         );
-        // §4.1 指标行: the streaming step's latency, measured at stream close.
+        // The streaming step's latency, measured at stream close.
         if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
             prometheus::record_ensemble_step_latency(
                 &model_name,
                 &tail_step,
                 &tail_model,
                 &tail_version,
-                0, // tail step of a top-level ensemble = depth 0 (nested ensembles cannot stream, D4)
+                0, // tail step of a top-level ensemble = depth 0 (nested ensembles cannot stream)
                 open_time.elapsed().as_secs_f64(),
             );
         }
@@ -2921,8 +2947,9 @@ async fn handle_ws_stream(
     let completed_stream_id = match send_task.await {
         Ok(sid) => sid,
         Err(_) => {
-            // Writer panicked — still clean up the reader and worker. S1/S2:
-            // panic 由外层补记(Ok/Err 互斥,exactly-once 保持)。
+            // Writer panicked — still clean up the reader and worker. The
+            // panic is recorded by the outer layer (Ok/Err are mutually
+            // exclusive, preserving exactly-once).
             prometheus::record_stream_terminal(
                 &panic_metrics_model,
                 &panic_metrics_version,
@@ -2936,7 +2963,7 @@ async fn handle_ws_stream(
                 0,
             );
             drop(gone_tx);
-            // D18: chain teardown broadcasts over every streaming step's
+            // Chain teardown broadcasts over every streaming step's
             // worker (the top-level stream_id is synthetic for chains); a
             // direct stream cancels on its pinned worker.
             cancel.cancel(&stream_id, false).await;
@@ -2948,7 +2975,7 @@ async fn handle_ws_stream(
     drop(gone_tx);
 
     // Targeted cancel (replaces broadcast open_worker_stream_cancel).
-    // Ensemble streams (incl. pipeline chains) cancel via the D18 chain
+    // Ensemble streams (incl. pipeline chains) cancel via the chain
     // broadcast — a chain's top-level stream_id is synthetic and every
     // streaming step's worker holds a real sub-stream id in `chain`.
     cancel.cancel(&completed_stream_id, false).await;
@@ -3211,10 +3238,10 @@ mod tests {
         })
     }
 
-    /// PAIR worker: Open → Error frame THEN Done frame, then close. Reproduces
-    /// the forwarder not terminating after the terminal Error frame: a streaming
+    /// PAIR worker: Open → Error frame THEN Done frame, then close. Covers the
+    /// forwarder not terminating after the terminal Error frame: a streaming
     /// framework surfacing an exception and then closing the channel sends Done
-    /// after Error, which today fires InferenceResponse a second time.
+    /// after Error, which would fire InferenceResponse a second time.
     fn spawn_error_then_done_worker(endpoint: String) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let ctx = zmq::Context::new();
@@ -3361,12 +3388,12 @@ mod tests {
         );
     }
 
-    /// P5-2 regression: the honored pin must land on the INFERENCE span, which
-    /// is created after resolve_version ran (on the handler span) — the record
+    /// Regression: the honored pin must land on the INFERENCE span, which is
+    /// created after resolve_version ran (on the handler span) — the record
     /// therefore happens at span creation, not via Span::current() in the
     /// resolver. Captures span close lines via fmt + FmtSpan::CLOSE; the
     /// rebuild_interest_cache inside the scoped default defeats the
-    /// NEVER-cached callsite short-circuit (g5/G3 pattern, prometheus.rs).
+    /// NEVER-cached callsite short-circuit (the prometheus.rs pattern).
     #[test]
     fn sse_pinned_version_recorded_on_inference_span() {
         use tracing_subscriber::fmt::format::FmtSpan;
@@ -3504,12 +3531,12 @@ mod tests {
 
     #[tokio::test]
     async fn sse_callback_fires_once_when_error_then_done() {
-        // Audit (0.8.0-rc0): the forwarder breaks only on the Done frame
-        // (stream.rs:261-263), not on the terminal Error frame. A worker that
-        // sends Error then Done (a framework surfacing an exception and then
-        // closing the channel) fires InferenceResponse a SECOND time on the
-        // trailing Done, and lets a [DONE] event follow the error event.
-        // callback.rs documents Error as a terminal frame, so it must fire once.
+        // The forwarder must break on the terminal Error frame, not only on
+        // Done. A worker that sends Error then Done (a framework surfacing an
+        // exception and then closing the channel) would otherwise fire
+        // InferenceResponse a SECOND time on the trailing Done, and let a
+        // [DONE] event follow the error event. callback.rs documents Error as
+        // a terminal frame, so it must fire once.
         let model = "sse_err_done";
         let endpoint = ipc_endpoint(model);
         let _w = spawn_error_then_done_worker(endpoint.clone());
@@ -3715,7 +3742,7 @@ mod tests {
         );
     }
 
-    /// /audit fdbd1c9 (D11): the SSE inference span must carry body_bytes /
+    /// The SSE inference span must carry body_bytes /
     /// body_kind like the unary path (do_infer records them inside its
     /// instrumented block). sse_infer_impl records via
     /// `tracing::Span::current()` while the inference span is never entered —
@@ -3840,9 +3867,9 @@ mod tests {
         );
     }
 
-    /// Task E: a stalled SSE stream (worker sends one chunk, then hangs) with no
-    /// client deadline is reclaimed by the always-on chunk-idle (方案 C), not
-    /// left unbounded. The forwarder breaks on idle-elapsed without emitting
+    /// A stalled SSE stream (worker sends one chunk, then hangs) with no client
+    /// deadline is reclaimed by the always-on chunk-idle, not left unbounded.
+    /// The forwarder breaks on idle-elapsed without emitting
     /// `[DONE]`, so draining the body completes within ~idle (not 300s).
     fn make_state_with_idle_and_server_timeout(
         cb: Arc<CallbackRunner>,
@@ -4023,7 +4050,7 @@ mod tests {
         );
     }
 
-    // ===== WS bidi (§5.5): loopback WS server + PAIR recording worker =======
+    // ===== WS bidi: loopback WS server + PAIR recording worker ==============
 
     /// Loopback axum server exposing the WS stream routes (incl. versioned —
     /// used by the not-ready early-rejection test which needs an explicit
@@ -4108,7 +4135,7 @@ mod tests {
         (handle, rx)
     }
 
-    /// §5.5-1/2: Binary frames after the first frame reach the worker as
+    /// Binary frames after the first frame reach the worker as
     /// byte-identical ordered Chunks; an app-level {"type":"close"} reaches
     /// the worker as Close and the downstream terminal frame still arrives.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4179,7 +4206,7 @@ mod tests {
         );
     }
 
-    /// §5.5-4: an unknown Text control frame → client gets the protocol error
+    /// An unknown Text control frame → client gets the protocol error
     /// AND the worker receives Cancel (not just an idle-timeout cleanup).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_bidi_unknown_control_frame_errors_and_cancels_worker() {
@@ -4233,7 +4260,7 @@ mod tests {
         );
     }
 
-    /// §5.5-5: hard client disconnect → the gone signal terminates the writer
+    /// Hard client disconnect → the gone signal terminates the writer
     /// and the worker receives Cancel promptly (seconds), not via the 300s
     /// chunk-idle fallback.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4279,7 +4306,7 @@ mod tests {
         );
     }
 
-    /// S1(b) parity: an ensemble WS aggregation abandoned mid-way must still
+    /// An ensemble WS aggregation abandoned mid-way must still
     /// record exactly one stream_rejected — every other early exit in this
     /// handler (first-frame timeout, push failure, idle/deadline) does, and
     /// the h2 bidi aggregation abandons record via the wrapper. Covers both
@@ -4289,7 +4316,7 @@ mod tests {
         use futures::SinkExt;
 
         let model = "ws_ens_agg_abandon";
-        // Repo-backed ensemble plan WITHOUT declared inputs → the D17
+        // Repo-backed ensemble plan WITHOUT declared inputs → the aggregation
         // aggregation path (a declared-inputs plan would execute on the first
         // frame instead).
         let repo = std::env::temp_dir().join(format!("ws-ens-agg-{}", std::process::id()));
@@ -4390,7 +4417,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// §5.5-6: terminal Error fires InferenceResponse exactly once — an
+    /// Terminal Error fires InferenceResponse exactly once — an
     /// Error→Done worker (framework raises, then closes the channel) must
     /// not double-fire (SSE parity: Error is terminal).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4436,7 +4463,7 @@ mod tests {
         );
     }
 
-    /// §D1 audit (2026-08-07): `Error` is a terminal frame by contract
+    /// `Error` is a terminal frame by contract
     /// (callback.rs), same as `Done`. Regression guard: the WS writer loop
     /// breaks via this helper, so it must keep matching Error.
     #[test]
@@ -4454,7 +4481,7 @@ mod tests {
         );
     }
 
-    /// B2 (2026-08-28 audit, cluster A): a worker-side cooperative deadline
+    /// A worker-side cooperative deadline
     /// cut (error_type=deadline_exceeded) must record close reason=deadline —
     /// gateway-side recv_chunk parity — not worker_error. worker_recycling
     /// keeps the generic Error reason (recycle_stream_evicted_total covers it).
@@ -4480,7 +4507,7 @@ mod tests {
         );
     }
 
-    /// §D1 audit (2026-08-07): replicate the WS writer inner-loop logic with
+    /// Replicate the WS writer inner-loop logic with
     /// Error→Done chunks fed directly through an mpsc channel (bypassing the
     /// ZMQ route-removal backstop that would otherwise drop the trailing
     /// Done). The callback must fire exactly once, on the Error frame.
@@ -4558,7 +4585,7 @@ mod tests {
         );
     }
 
-    // ==== SSE decoupled (PR-1) test helpers ====
+    // ==== SSE decoupled test helpers ====
 
     /// PAIR worker: records (action, decoupled_flag_from_open); after Open,
     /// sends `respond_chunks` chunks then Done. `respond_chunks == 0` means
@@ -4757,7 +4784,7 @@ mod tests {
 
     // ==== SSE decoupled tests ====
 
-    /// PR-1 test 1: the decoupled path sets StreamOpen.decoupled = true.
+    /// The decoupled path sets StreamOpen.decoupled = true.
     #[tokio::test]
     async fn sse_decoupled_open_carries_decoupled_true() {
         let model = "sse_dc_open";
@@ -4793,7 +4820,7 @@ mod tests {
         drop(sse);
     }
 
-    /// PR-1 test 2: decoupled SSE forwards 2 chunks + [DONE]; CountingCallback
+    /// Decoupled SSE forwards 2 chunks + [DONE]; CountingCallback
     /// fires once per request/response with Protocol::Sse and elapsed_us.
     #[tokio::test]
     async fn sse_decoupled_chunks_done_and_callbacks() {
@@ -4872,7 +4899,7 @@ mod tests {
         );
     }
 
-    /// PR-1 test 3 (D4 contract): targeted cancel only reaches the pinned
+    /// Targeted cancel only reaches the pinned
     /// worker — the bystander receives no frames at all.
     #[tokio::test]
     async fn sse_decoupled_targeted_cancel_reaches_only_pinned_worker() {
@@ -4944,7 +4971,7 @@ mod tests {
         );
     }
 
-    /// PR-1 test 4: a stalled decoupled SSE stream (worker sends one chunk,
+    /// A stalled decoupled SSE stream (worker sends one chunk,
     /// then hangs) is reclaimed by the always-on chunk-idle, not left
     /// unbounded.
     #[tokio::test]
@@ -4989,7 +5016,7 @@ mod tests {
         );
     }
 
-    /// PR-1 test 5: when features.decoupled=false, the decoupled route is
+    /// When features.decoupled=false, the decoupled route is
     /// not mounted — POST returns 404.
     #[tokio::test]
     async fn decoupled_routes_unmounted_when_feature_off() {
@@ -5033,7 +5060,7 @@ mod tests {
         );
     }
 
-    // ==== WS decoupled (PR-2) test helpers ====
+    // ==== WS decoupled test helpers ====
 
     /// Loopback axum server exposing the WS decoupled-stream route.
     async fn spawn_ws_decoupled_server(state: Arc<AppState>) -> String {
@@ -5053,7 +5080,7 @@ mod tests {
 
     // ==== WS decoupled tests ====
 
-    /// PR-2 test 1: first frame opens a decoupled stream; worker pushes 2
+    /// First frame opens a decoupled stream; worker pushes 2
     /// chunks + Done → client receives Binary×2 + {"done":true}.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_decoupled_open_flag_and_chunks_reach_client() {
@@ -5106,7 +5133,7 @@ mod tests {
         assert_eq!(decoupled, Some(true), "StreamOpen.decoupled must be true");
     }
 
-    /// PR-2 test 2 (D1): `{"type":"cancel"}` → worker receives Cancel →
+    /// `{"type":"cancel"}` → worker receives Cancel →
     /// WS closes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_decoupled_cancel_frame_cancels_worker_and_closes() {
@@ -5156,7 +5183,7 @@ mod tests {
         assert!(got_cancel, "worker must receive Cancel after cancel frame");
     }
 
-    /// PR-2 test 3 (D1): `{"type":"close"}` is a cancel alias — worker
+    /// `{"type":"close"}` is a cancel alias — worker
     /// receives Cancel + WS closes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_decoupled_close_frame_is_cancel_alias() {
@@ -5206,7 +5233,7 @@ mod tests {
         );
     }
 
-    /// PR-2 test 4 (D1): Binary frame after the first payload frame →
+    /// Binary frame after the first payload frame →
     /// protocol error → client gets error → worker receives Cancel.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_decoupled_binary_frame_is_protocol_error() {
@@ -5269,7 +5296,7 @@ mod tests {
         );
     }
 
-    /// PR-2 test 5 (D1): hard client disconnect → gone signal →
+    /// Hard client disconnect → gone signal →
     /// worker receives Cancel promptly (not via idle timeout).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_decoupled_client_disconnect_cancels_worker_promptly() {
@@ -5315,7 +5342,7 @@ mod tests {
         );
     }
 
-    // === B2: first-frame dispatch unit tests (E3/E4) ===
+    // === first-frame dispatch unit tests ===
 
     fn ct_map(val: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -5365,9 +5392,9 @@ mod tests {
         );
     }
 
-    // ===== S1/S2/S8 (批次 1):HTTP 流式请求级计数 + 取消计数 + per-worker dispatch =====
+    // ===== HTTP streaming request-level counts + cancellation counts + per-worker dispatch =====
 
-    /// S1:SSE 正常完成(Done)→ REQUESTS_TOTAL{2xx} +1。
+    /// SSE normal completion (Done) → REQUESTS_TOTAL{2xx} +1.
     #[tokio::test]
     async fn sse_done_records_requests_total_2xx() {
         let model = "sse_req_done";
@@ -5401,7 +5428,7 @@ mod tests {
         );
     }
 
-    /// S1:SSE Error 帧 → REQUESTS_TOTAL{5xx} +1。
+    /// SSE Error frame → REQUESTS_TOTAL{5xx} +1.
     #[tokio::test]
     async fn sse_error_frame_records_requests_total_5xx() {
         let model = "sse_req_err";
@@ -5435,8 +5462,9 @@ mod tests {
         );
     }
 
-    /// S2/D1:客户端断开(event_rx 关闭 → event_tx.send Err)→ STREAM_CANCELLED_TOTAL +1,
-    /// REQUESTS_TOTAL 仍 2xx(服务器确实处理了,由独立 cancel counter 区分)。
+    /// Client disconnect (event_rx closes → event_tx.send returns Err) →
+    /// STREAM_CANCELLED_TOTAL +1, while REQUESTS_TOTAL stays 2xx (the server did
+    /// handle it; the separate cancel counter distinguishes this case).
     #[tokio::test]
     async fn sse_client_disconnect_records_cancelled_2xx() {
         let model = "sse_req_cancel";
@@ -5464,7 +5492,8 @@ mod tests {
         )
         .await
         .expect("sse must open");
-        // 立即 drop:forwarder 从 stall worker 收到 chunk 后 event_tx.send 失败。
+        // Drop immediately: after the forwarder receives a chunk from the
+        // stalled worker, event_tx.send fails.
         drop(sse);
         wait_for(|| canc.get() >= canc_before + 1.0, "cancelled").await;
         assert_eq!(
@@ -5474,9 +5503,11 @@ mod tests {
         );
     }
 
-    /// D7:SSE 早期拒绝(显式版本已解析但未就绪)→ REQUESTS_TOTAL{5xx} +1
-    /// (handler 层)。无版本请求对未 ready 模型在 resolve 阶段即 404(无 active
-    /// version)——5xx 语义对应"已解析未就绪",故走 version handler。
+    /// SSE early rejection (explicit version resolved but not ready) →
+    /// REQUESTS_TOTAL{5xx} +1 (at the handler layer). A versionless request
+    /// against a not-ready model already 404s during resolve (no active
+    /// version) — the 5xx semantics mean "resolved but not ready", so this
+    /// goes through the version handler.
     #[tokio::test]
     async fn sse_rejects_not_ready_records_5xx() {
         let model = "sse_early_5xx";
@@ -5491,7 +5522,7 @@ mod tests {
                 std::path::PathBuf::new(),
             )
             .unwrap();
-        // 未 mark_ready
+        // Not mark_ready'd
         let counter = prometheus::REQUESTS_TOTAL.with_label_values(&[model, "1", "5xx"]);
         let before = counter.get();
         let resp = sse_infer_version_handler(
@@ -5515,9 +5546,11 @@ mod tests {
         );
     }
 
-    /// D7:模型不存在 + 无版本(resolve_version 失败)→ 4xx。A2:未注册模型
-    /// 的拒绝记到常量 ~unknown~ label(其 series 永不随 unload 清除,原始
-    /// label 会被枚举攻击无限放大);常量 label 跨测试共享,断言至少 +1。
+    /// Missing model + no version (resolve_version fails) → 4xx. Rejections
+    /// for an unregistered model record under the constant ~unknown~ label (its
+    /// series is never cleared on unload, and raw labels would be amplified
+    /// without bound by an enumeration attack); the constant label is shared
+    /// across tests, so assert at least +1.
     #[tokio::test]
     async fn sse_rejects_missing_model_records_4xx() {
         let model = "sse_early_4xx";
@@ -5555,7 +5588,7 @@ mod tests {
         );
     }
 
-    /// D7:鉴权失败 → 4xx(handler 层)。
+    /// Auth failure → 4xx (at the handler layer).
     #[tokio::test]
     async fn sse_rejects_unauthorized_records_4xx() {
         let model = "sse_early_auth";
@@ -5570,7 +5603,8 @@ mod tests {
                 std::path::PathBuf::new(),
             )
             .unwrap();
-        // register 不携带 policies(独立字段)——用 set_policies 配置 auth。
+        // register does not carry policies (they are a separate field) — use
+        // set_policies to configure auth.
         state.registry.set_policies(
             model,
             "1",
@@ -5586,7 +5620,7 @@ mod tests {
         state.registry.activate_version(model, "1").unwrap();
         let counter = prometheus::REQUESTS_TOTAL.with_label_values(&[model, "1", "4xx"]);
         let before = counter.get();
-        // 无 x-api-key 头 → Unauthorized。
+        // No x-api-key header → Unauthorized.
         let resp = sse_infer_handler(
             State(state.clone()),
             Path(model.to_string()),
@@ -5608,7 +5642,7 @@ mod tests {
         );
     }
 
-    /// S8:SSE open 成功后 per-worker dispatch 计数 +1。
+    /// After an SSE open succeeds, the per-worker dispatch count is +1.
     #[tokio::test]
     async fn sse_open_records_worker_inference() {
         let model = "sse_wi";
@@ -5641,9 +5675,9 @@ mod tests {
         );
     }
 
-    // ===== S4/S5/S6 (批次 3):流错误计数 + stream_kind label + duration/bytes =====
+    // ===== Stream error counts + stream_kind label + duration/bytes =====
 
-    /// S4/S5:SSE Error 帧 → STREAM_ERRORS_TOTAL{stream_kind=sse, kind=worker_error} +1。
+    /// SSE Error frame → STREAM_ERRORS_TOTAL{stream_kind=sse, kind=worker_error} +1.
     #[tokio::test]
     async fn sse_error_frame_records_stream_error_kind() {
         let model = "sse_err_kind";
@@ -5677,7 +5711,7 @@ mod tests {
         drop(sse);
     }
 
-    /// S4:SSE idle 回收 → STREAM_ERRORS_TOTAL{kind=idle} +1。
+    /// SSE idle reclaim → STREAM_ERRORS_TOTAL{kind=idle} +1.
     #[tokio::test]
     async fn sse_idle_records_stream_error_idle() {
         let model = "sse_idle_kind";
@@ -5703,13 +5737,14 @@ mod tests {
         )
         .await
         .expect("sse must open");
-        // 不 drain:forwarder 收到 stall 后 idle(0.2s)回收 → kind=idle。
+        // Don't drain: after the forwarder sees a stall, idle reclaim (0.2s)
+        // fires → kind=idle.
         wait_for(|| errs.get() >= before + 1.0, "sse errors kind=idle").await;
         drop(sse);
     }
 
-    /// S6:SSE 正常完成 → STREAM_DURATION_SECONDS 有观测、bytes 累加
-    /// (spawn_done_worker 的 chunk 是 b"{}" = 2 字节)。
+    /// SSE normal completion → STREAM_DURATION_SECONDS gains an observation and
+    /// bytes accumulate (the spawn_done_worker chunk is b"{}" = 2 bytes).
     #[tokio::test]
     async fn sse_done_records_duration_and_output_bytes() {
         let model = "sse_s6";
@@ -5745,9 +5780,9 @@ mod tests {
         );
     }
 
-    // ===== S1/S2 (批次 1):WS 请求级计数 =====
+    // ===== WS request-level counts =====
 
-    /// S1:WS 正常完成 → REQUESTS_TOTAL{2xx} +1。
+    /// WS normal completion → REQUESTS_TOTAL{2xx} +1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_done_records_requests_total_2xx() {
         let model = "ws_req_done";
@@ -5772,12 +5807,13 @@ mod tests {
         ))
         .await
         .unwrap();
-        // 等 writer 处理 close → worker 回 Done → 收口记录 2xx。
+        // Wait for the writer to handle close → worker replies Done → the
+        // finalizer records 2xx.
         wait_for(|| counter.get() >= before + 1.0, "ws requests_total 2xx").await;
         let _ = ws.close(None).await;
     }
 
-    /// S1/D7:WS 未知控制帧(协议违规)→ REQUESTS_TOTAL{4xx} +1。
+    /// WS unknown control frame (protocol violation) → REQUESTS_TOTAL{4xx} +1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_unknown_control_frame_records_4xx() {
         let model = "ws_req_proto";
@@ -5789,8 +5825,9 @@ mod tests {
 
         let counter = prometheus::REQUESTS_TOTAL.with_label_values(&[model, "1", "4xx"]);
         let before = counter.get();
-        // S4:协议违规 → kind=protocol(stream_kind=ws)。before 在流开始前取
-        // (errors 与 4xx 同一次收口原子记录)。
+        // Protocol violation → kind=protocol (stream_kind=ws). Take before
+        // before the stream starts (errors and 4xx are recorded atomically by
+        // the same finalizer).
         let errs =
             prometheus::STREAM_ERRORS_TOTAL.with_label_values(&[model, "1", "ws", "protocol"]);
         let e_before = errs.get();
@@ -5816,7 +5853,7 @@ mod tests {
         let _ = ws.close(None).await;
     }
 
-    /// S2:WS 客户端硬断开(gone 信号)→ STREAM_CANCELLED_TOTAL +1。
+    /// WS client hard disconnect (gone signal) → STREAM_CANCELLED_TOTAL +1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_client_disconnect_records_cancelled() {
         let model = "ws_req_cancel";
@@ -5836,14 +5873,16 @@ mod tests {
         ))
         .await
         .unwrap();
-        // 直接断开:writer 的 gone_rx 收到 Some("") → break(cancel)。
+        // Disconnect directly: the writer's gone_rx receives Some("") →
+        // break(cancel).
         let _ = ws.close(None).await;
         wait_for(|| canc.get() >= before + 1.0, "ws cancelled").await;
     }
 
-    /// D7:WS 握手后未就绪早退(显式版本已解析)→ 5xx。无版本请求对未 ready
-    /// 模型在 resolve 阶段即失败(4xx)——5xx 语义对应"已解析未就绪",走
-    /// version 路由。
+    /// Post-handshake early return for not-ready (explicit version resolved) →
+    /// 5xx. A versionless request against a not-ready model already fails
+    /// during resolve (4xx) — the 5xx semantics mean "resolved but not ready",
+    /// so this goes through the version route.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ws_rejects_not_ready_records_5xx() {
         let model = "ws_early_5xx";
@@ -5858,7 +5897,7 @@ mod tests {
                 std::path::PathBuf::new(),
             )
             .unwrap();
-        // 未 mark_ready
+        // Not mark_ready'd
         let base = spawn_ws_server(state).await;
 
         let counter = prometheus::REQUESTS_TOTAL.with_label_values(&[model, "1", "5xx"]);
@@ -5866,7 +5905,8 @@ mod tests {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/{}/1/stream", base, model))
             .await
             .expect("WS connect failed");
-        // 服务器升级 101 后立即 close(未就绪早退)。
+        // The server closes immediately after upgrading to 101 (not-ready
+        // early return).
         let _ = ws
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 r#"{"input": 1}"#.to_string(),
@@ -5876,8 +5916,8 @@ mod tests {
         let _ = ws.close(None).await;
     }
 
-    /// S5: server.timeout<=0 must not leave the WS first-frame wait unbounded
-    /// (h2 bidi FD-5 parity): fall back to decoupled_idle_timeout_secs — a
+    /// server.timeout<=0 must not leave the WS first-frame wait unbounded (h2
+    /// bidi parity): fall back to decoupled_idle_timeout_secs — a
     /// client that upgrades but never sends a first frame is reclaimed within
     /// ~idle instead of pinning the handler forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5917,30 +5957,26 @@ mod tests {
         wait_for(|| counter.get() >= before + 1.0, "ws first-frame idle 4xx").await;
     }
 
-    /// M2 evidence (resource-leak sweep 2026-08-16): the ensemble text path
-    /// feeds `Event::data` with `ensemble_chunk_utf8` output verbatim
-    /// (stream.rs:639) — no CR normalization — while the direct path
-    /// normalizes `\r\n` -> `\n` and bare `\r` -> `\n` (stream.rs:1027-1029)
-    /// specifically because axum's SSE `field()` asserts no `\r` in a field
-    /// value (axum-core sse.rs:361-367) and PANICS on it. A model emitting
-    /// CR/LF text therefore panics the SSE forward task; the spawn handle is
-    /// dropped, so the panic path never cancels the worker nor records the
-    /// stream terminal (contrast the WS send_task.await Err arm, stream.rs:
-    /// 1929-1963).
+    /// The ensemble text path feeds `Event::data` with `ensemble_chunk_utf8`
+    /// output verbatim — no CR normalization — while the direct path normalizes
+    /// `\r\n` -> `\n` and bare `\r` -> `\n` specifically because axum's SSE
+    /// `field()` asserts no `\r` in a field value (axum-core sse.rs) and PANICS
+    /// on it. A model emitting CR/LF text would therefore panic the SSE forward
+    /// task; the spawn handle is dropped, so the panic path never cancels the
+    /// worker nor records the stream terminal (contrast the WS send_task.await
+    /// Err arm).
     ///
-    /// Fixed code normalizes CR in `ensemble_chunk_utf8`; current code does
-    /// not — this test FAILS (RED) until addressed.
+    /// `ensemble_chunk_utf8` must normalize CR like the direct path.
     #[test]
     fn m2_ensemble_chunk_utf8_normalizes_cr_like_direct_path() {
-        // Sanity: the direct path (already fixed) turns "a\r\nb\rc" into LF
-        // form with no CR bytes.
+        // Sanity: the direct path turns "a\r\nb\rc" into LF form with no CR
+        // bytes.
         let mut pending = Vec::new();
         let direct = direct_chunk_utf8(&mut pending, b"a\r\nb\rc");
         assert_eq!(direct.as_deref(), Some("a\nb\nc"));
 
-        // The ensemble path must do the same: it currently passes CR through,
-        // and the forward task hands that string to Event::data — which
-        // panics (axum-core sse.rs:361-367).
+        // The ensemble path must do the same: CR passed through would reach
+        // Event::data, which panics (axum-core sse.rs).
         let mut pending = Vec::new();
         let out = ensemble_chunk_utf8(&mut pending, b"a\r\nb\rc")
             .expect("text input must be text")

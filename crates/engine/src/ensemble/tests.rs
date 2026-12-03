@@ -2780,9 +2780,9 @@ fn d41_selector_forbids_empty_inputs_decl() {
     assert!(err.to_string().contains("(R22)"), "got: {err}");
 }
 
-// === E7 (batch 4④): multi-sink outputs ===
+// === Multi-sink outputs ===
 
-/// E7: `output` and `outputs` are mutually exclusive (二选一).
+/// `output` and `outputs` are mutually exclusive.
 #[test]
 fn e7_output_x_outputs_mutually_exclusive() {
     let yaml = "ensemble:\n  output: \"$a\"\n  outputs:\n    answer: \"$a\"\n  steps:\n    - name: a\n      model: m\n      version: \"1\"\n      inputs: {x: \"$request\"}\n";
@@ -4566,13 +4566,13 @@ fn spawn_request_id_recording_worker(
     })
 }
 
-/// /audit 举证(流式面,数据假设维度):D20 裁定管道链上每 chunk 子调用的
-/// request_id = `{parent}:{step}:{chunk_seq}`。但 consume_stream_consumer
-/// (exec.rs:1086)先拼出 `{parent}:{step}:{seq}`,再传入
-/// execute_stream_step,后者(exec.rs:1640)又拼一次 `:{step}` ——
-/// worker 实际看到 `{parent}:{step}:{seq}:{step}`,与 D20 契约及非链路径
-/// 的 `{parent}:{step}` 格式均不一致,trace/日志按文档格式关联不上链上
-/// 子调用。
+/// Audit evidence (streaming surface, data-dimension): the contract says each
+/// chained chunk sub-call's request_id is `{parent}:{step}:{chunk_seq}`, but
+/// consume_stream_consumer (exec.rs:1086) builds `{parent}:{step}:{seq}` first,
+/// then execute_stream_step (exec.rs:1640) appends `:{step}` again — the worker
+/// actually sees `{parent}:{step}:{seq}:{step}`, which matches neither the
+/// contract nor the non-chain path's `{parent}:{step}` format, so traces and
+/// logs cannot associate chained sub-calls by the documented shape.
 #[tokio::test]
 async fn test_audit_data_chain_chunk_request_id_double_suffixes_step_name() {
     let state = chain_consumer_state();

@@ -30,7 +30,7 @@ pub struct LiteServer {
     worker_manager: Arc<WorkerManager>,
     inference_queue: Arc<InferenceQueue>,
     callback_runner: Arc<CallbackRunner>,
-    /// M5: CLI overrides captured at startup, forwarded to the HTTP/gRPC
+    /// CLI overrides captured at startup, forwarded to the HTTP/gRPC
     /// AppState for `/v2/server/config` source labels.
     cli_overrides: crate::config::CliOverrides,
 }
@@ -45,7 +45,7 @@ impl LiteServer {
     pub fn new(config: Config) -> Self {
         let repo_path = PathBuf::from(&config.model_repository.path);
         let registry = Arc::new(ModelRegistry::new());
-        // P8-1: one shared sequence→worker affinity map for the queue path and
+        // One shared sequence→worker affinity map for the queue path and
         // the streaming direct path (the latter reaches it via
         // `inference_queue.sequence_registry()`). Built from server config.
         let sequence_registry = Arc::new(crate::sequence::SequenceRegistry::new(
@@ -66,10 +66,10 @@ impl LiteServer {
             r.set_dispatch_timeout(crate::deadline::idle_budget(config.callbacks.timeout_secs));
             r
         });
-        // P0 (D6): install the ensemble plan cache on the production path;
-        // lifecycle unload/reload invalidates it (D23 single collection point).
+        // Install the ensemble plan cache on the production path; lifecycle
+        // unload/reload invalidates it from a single collection point.
         let ensemble_plans = Arc::new(crate::ensemble::EnsemblePlanCache::new());
-        // P10 (D40): global streaming-DAG semaphore; 0 = unlimited (no cap).
+        // Global streaming-DAG semaphore; 0 = unlimited (no cap).
         let streaming_capacity = (config.server.max_concurrent_streaming_dags > 0).then(|| {
             Arc::new(crate::ensemble::StreamingCapacityState::new(
                 config.server.max_concurrent_streaming_dags,
@@ -104,7 +104,7 @@ impl LiteServer {
         }
     }
 
-    /// M5: record the CLI overrides so `/v2/server/config` can label the
+    /// Record the CLI overrides so `/v2/server/config` can label the
     /// fields they forced as "cli".
     pub fn with_cli_overrides(mut self, overrides: crate::config::CliOverrides) -> Self {
         self.cli_overrides = overrides;
@@ -138,16 +138,18 @@ impl LiteServer {
         if let Err(e) = prometheus::register_metrics() {
             error!("Failed to register metrics: {}", e);
         }
-        // P2-1 扩展（D32）：GIE/EPP 语义 gauge，命名经 metrics.metric_namespace
-        // 可配置；非法 namespace 启动快速失败。
+        // GIE/EPP semantic gauges, named via the
+        // configurable metrics.metric_namespace; an invalid namespace fails
+        // startup fast.
         prometheus::register_gie_metrics(&self.config.metrics.metric_namespace)
             .map_err(|e| AppError::Config(format!("invalid metrics.metric_namespace: {}", e)))?;
 
-        // P3-1：共享 RateLimiter 构造上移（HTTP/gRPC 同一实例 + 60s cleanup）。
+        // Shared RateLimiter construction: same instance for HTTP/gRPC plus a
+        // 60s cleanup.
         let rate_limiter = std::sync::Arc::new(crate::rate_limit::RateLimiter::new(
             self.config.rate_limit.max_buckets,
         ));
-        // B13: handles kept for the shutdown abort list below — these
+        // Handles kept for the shutdown abort list below — these
         // maintenance loops must not outlive the drain window.
         let rate_limit_sweep_handle = {
             let limiter = rate_limiter.clone();
@@ -163,7 +165,7 @@ impl LiteServer {
             })
         };
 
-        // P8-1: reap expired / over-cap sequence→worker affinity entries every
+        // Reap expired / over-cap sequence→worker affinity entries every
         // 60s so unauthenticated sequence hints cannot grow the map unbounded.
         let sequence_sweep_handle = {
             let seq_reg = self.inference_queue.sequence_registry().clone();
@@ -182,7 +184,7 @@ impl LiteServer {
             })
         };
 
-        // F5: hourly reaper for abandoned upload/unpack staging dirs — the
+        // Hourly reaper for abandoned upload/unpack staging dirs — the
         // startup sweep (below) runs once, but sessions abandoned mid-run
         // would otherwise linger until the next restart. Same 24h gate and
         // session.json liveness double-gate as the startup sweep.
@@ -212,7 +214,7 @@ impl LiteServer {
         // worker restarts
         self.worker_manager.start_respawn_listener().await;
 
-        // H7: sweep crash leftovers (staging dirs, swap backups, stale pack
+        // Sweep crash leftovers (staging dirs, swap backups, stale pack
         // temp dirs, dead-pid sockets) before the initial model load — a
         // restored swap backup must be visible to the scanner.
         let (cleaned, restored) = tmp_cleanup::startup_tmp_cleanup(
@@ -282,7 +284,7 @@ impl LiteServer {
             })
             .await;
 
-        // P2: Check if any loaded model has hot_reload enabled
+        // Check if any loaded model has hot_reload enabled
         let has_hot_reload = Arc::new(AtomicBool::new(self.registry_has_hot_reload_models()));
         if has_hot_reload.load(Ordering::Relaxed) {
             info!("Hot reload: enabled models detected, starting file watcher");
@@ -293,25 +295,25 @@ impl LiteServer {
             info!("Hot reload: no models with hot_reload enabled — watcher active for lifecycle events only");
         }
 
-        // Single source of truth for the repo root spelling (B1): the watcher,
+        // Single source of truth for the repo root spelling: the watcher,
         // the reconcile task and the scanner all key on this, and it must agree
         // with what `AppState` / `WorkerManager` hold.
         let repo_path = crate::config::resolve_repo_path(&self.config.model_repository.path);
 
         // Create shared shutdown state for pending request tracking
         let shutdown_state = Arc::new(ShutdownState::new());
-        // C3 (P4-2): shared draining flag — set true at the start of graceful
+        // Shared draining flag — set true at the start of graceful
         // shutdown so /livez, /readyz fail and new HTTP inference is rejected
         // (503) while in-flight work drains. gRPC health fail-fast is driven
         // separately via WorkerManager::mark_draining.
         let draining = Arc::new(AtomicBool::new(false));
 
-        // P5-1: build rotating TLS stores before binding anything — invalid
+        // Build rotating TLS stores before binding anything — invalid
         // PEM / key mismatch / empty CA bundle fail startup here (fail fast).
         // Structural checks (pairing, UDS exclusivity) already ran in
         // Config::validate; tls_settings() is None unless cert+key are set.
         let http_tls = match self.config.server.tls_settings() {
-            // K2: ka <= 0 disables keep-alive — on the TLS path that means
+            // ka <= 0 disables keep-alive — on the TLS path that means
             // dropping the h2 ALPN offer (h2 has no Connection: close).
             Some(s) => Some(Arc::new(crate::tls::TlsConfigStore::load_with_h1_only(
                 &s,
@@ -355,7 +357,7 @@ impl LiteServer {
 
         // metrics always needs a TCP host (UDS not supported); when HTTP uses a
         // Unix socket, fall back to loopback. gRPC resolves its own bind target
-        // from grpc.host / server.host (P4-1, may itself be a `unix:/path`).
+        // from grpc.host / server.host (may itself be a `unix:/path`).
         let tcp_host = if crate::config::unix_socket_path(&self.config.server.host).is_some() {
             "127.0.0.1".to_string()
         } else {
@@ -394,7 +396,7 @@ impl LiteServer {
             None
         };
 
-        // Start gRPC server if enabled (P4-2: graceful-shutdown channel mirrors
+        // Start gRPC server if enabled (the graceful-shutdown channel mirrors
         // HTTP's; sent in parallel during drain).
         let (grpc_shutdown_tx, grpc_shutdown_rx) = tokio::sync::oneshot::channel();
         let mut grpc_handle = if self.config.grpc.enabled {
@@ -422,8 +424,9 @@ impl LiteServer {
             None
         };
 
-        // P5-1 证书热轮换（蓝图 D28）：SIGHUP 立即触发 + 10s 内容轮询兜底
-        // （覆盖 k8s secret symlink 交换）；任何一侧启用 TLS 才启动。
+        // Certificate hot rotation: SIGHUP triggers
+        // immediately + 10s content polling as a fallback (covers k8s secret
+        // symlink swaps); start only when either side enables TLS.
         let cert_reloader_handle = crate::tls::spawn_cert_reloader(
             [http_tls.clone(), grpc_tls.clone()]
                 .into_iter()
@@ -436,7 +439,7 @@ impl LiteServer {
         // No-op when features.timeline is off: the task returns immediately and the
         // abort below is safe on a completed handle. The /metrics/timeline routes
         // are also unmounted (routes.rs), so sampling would serve no one.
-        // Round2 B6: apply the configured windows to the singleton (it is
+        // Apply the configured windows to the singleton (it is
         // created lazily, possibly before config load).
         crate::metrics::aggregator::TIMELINE.configure(
             self.config.metrics.timeline_max_points,
@@ -444,7 +447,7 @@ impl LiteServer {
             self.config.metrics.p99_window_max_samples,
             self.config.metrics.p99_window_max_age_secs,
         );
-        // M4: gate the accelerator record path on the feature toggle (route
+        // Gate the accelerator record path on the feature toggle (route
         // mounting is gated in routes.rs).
         crate::metrics::accelerator::set_enabled(self.config.features.accelerator_metrics);
         let timeline_enabled = self.config.features.timeline;
@@ -458,7 +461,7 @@ impl LiteServer {
             loop {
                 tick.tick().await;
                 let models = registry_for_timeline.list_loaded_keys();
-                // M2/L1: one tick-level gather/refresh/CPU window shared by
+                // One tick-level gather/refresh/CPU window shared by
                 // all loaded keys, instead of per-key repetition.
                 crate::metrics::aggregator::TIMELINE
                     .sample_tick(&models)
@@ -466,7 +469,7 @@ impl LiteServer {
             }
         });
 
-        // P2: Start hot reload watcher. In auto mode events are always
+        // Start the hot reload watcher. In auto mode events are always
         // forwarded — directory-level events feed the reconcile task even
         // when no loaded model has hot_reload enabled.
         let auto_mode = self.config.orchestration.control_mode == "auto";
@@ -546,7 +549,7 @@ impl LiteServer {
 
         // Wait for any server to exit or shutdown signal.
         //
-        // B1: a startup error (e.g. a port-bind conflict) must NOT `return Err`
+        // A startup error (e.g. a port-bind conflict) must NOT `return Err`
         // directly — that skips the graceful teardown below and leaves the ZMQ
         // worker actors (spawn_blocking loops that exit only when their command
         // channel closes) live. On the Python CLI path the tokio Runtime then
@@ -606,7 +609,7 @@ impl LiteServer {
 
         info!("{} received, starting graceful shutdown", shutdown_reason);
 
-        // B4 (leak-gap-audit-0821): a second signal during teardown
+        // A second signal during teardown
         // force-quits. The first signal future has already resolved (tokio's
         // registry swallows repeats into a resolved future — a wedged
         // teardown would otherwise leave SIGKILL as the only way out, e.g.
@@ -642,7 +645,7 @@ impl LiteServer {
         // Mark shutdown start for pending request tracking
         shutdown_state.mark_start();
 
-        // C3 (P4-2): fail health fast so the LB stops sending new traffic before
+        // Fail health fast so the LB stops sending new traffic before
         // the drain window — /livez, /readyz return 503 (HTTP draining flag) and
         // the gRPC overall Health service goes NOT_SERVING (mark_draining pushes
         // immediately rather than waiting for the next coordinator tick).
@@ -666,7 +669,7 @@ impl LiteServer {
 
         // Notify HTTP and gRPC servers to start graceful shutdown (drain in
         // parallel). gRPC serve_with_shutdown stops accepting new streams and
-        // sends GOAWAY; HTTP stops accepting new connections. C3 (P4-2): the
+        // sends GOAWAY; HTTP stops accepting new connections. The
         // draining flag set above also fails readyz/livez + gRPC health so the
         // LB stops sending new traffic during the drain window.
         let _ = http_shutdown_tx.send(());
@@ -733,7 +736,7 @@ impl LiteServer {
                 }
             }
         };
-        // B1: only drain on a graceful shutdown. On a startup error the failing
+        // Only drain on a graceful shutdown. On a startup error the failing
         // server handle already completed and re-polling its JoinHandle panics
         // ("JoinHandle polled after completion"); there is also nothing in-flight
         // to drain since the server never served. Dropping the drain futures on
@@ -785,10 +788,10 @@ impl LiteServer {
             h.abort();
         }
 
-        // P-TRACE: flush OTel traces/metrics before reaping workers. The 0.30
+        // Flush OTel traces/metrics before reaping workers. The 0.30
         // BatchSpanProcessor/PeriodicReader run on dedicated threads; force_flush +
         // shutdown run on a blocking thread with a timeout cap so a slow collector
-        // cannot stall the graceful-shutdown window (蓝图 §4.3 force_flush 带超时;
+        // cannot stall the graceful-shutdown window (force_flush with a timeout;
         // avoids the Drop-timeout deadlock in opentelemetry-rust #2715).
         crate::telemetry::shutdown().await;
 
@@ -804,7 +807,7 @@ impl LiteServer {
 
         self.worker_manager.shutdown().await;
 
-        // B1: surface a captured startup error now that the teardown above has
+        // Surface a captured startup error now that the teardown above has
         // released the worker/ZMQ resources (so the Runtime can drop cleanly on
         // the Python CLI path instead of dead-locking on live ZMQ actors).
         if let Some(e) = startup_error {

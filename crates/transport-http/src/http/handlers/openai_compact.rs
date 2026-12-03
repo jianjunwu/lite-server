@@ -99,8 +99,8 @@ fn parse_route(body: &RequestBody) -> Result<OpenAiRoute, AppError> {
         .and_then(|m| m.as_str())
         .map(String::from)
         .ok_or_else(|| AppError::InvalidRequestBody("missing required field: model".to_string()))?;
-    // F-33: a present-but-non-boolean `stream` is a client error (400), not
-    // a silent downgrade to unary.
+    // A present-but-non-boolean `stream` is a client error (400), not a
+    // silent downgrade to unary.
     let stream = match v.get("stream") {
         None => false,
         Some(Value::Bool(b)) => *b,
@@ -511,7 +511,7 @@ mod audit_tests {
             .with_state(state)
     }
 
-    /// F-33: a non-boolean `stream` field must be rejected 400 — previously
+    /// A non-boolean `stream` field must be rejected 400 — previously
     /// `as_bool().unwrap_or(false)` silently downgraded it to a unary call.
     #[test]
     fn parse_route_rejects_non_boolean_stream() {
@@ -652,7 +652,7 @@ mod audit_tests {
         );
     }
 
-    /// PAIR worker:Open → Error("boom") + Done。
+    /// PAIR worker: Open → Error("boom") + Done.
     fn spawn_error_worker(endpoint: String) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let ctx = zmq::Context::new();

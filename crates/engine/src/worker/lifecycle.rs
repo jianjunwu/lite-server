@@ -1151,12 +1151,12 @@ impl WorkerManager {
         Ok(())
     }
 
-    /// P-WARM (§4.3): drive each warmup sample's dummy inferences through the
-    /// inference queue to warm the engine (CUDA graph capture / torch.compile /
-    /// allocator pools) before the version becomes `Ready`. Each sample is the
-    /// raw `/predict` request body read from `<model_dir>/<input_ref>`, sent
+    /// Drive each warmup sample's dummy inferences through the inference queue
+    /// to warm the engine (CUDA graph capture / torch.compile / allocator
+    /// pools) before the version becomes `Ready`. Each sample is the raw
+    /// `/predict` request body read from `<model_dir>/<input_ref>`, sent
     /// verbatim — multiple samples cover production input shapes/batches
-    /// (Triton ModelWarmup 范式, M7). G1: units are pinned per worker via the
+    /// (the Triton ModelWarmup pattern). Units are pinned per worker via the
     /// existing `x-lite-worker-id` direct pin so EVERY worker process is warmed
     /// (see [`build_warmup_plan`]); under serial submission least-loaded would
     /// otherwise land every unit on worker 0. Returns `Err(reason)` on any

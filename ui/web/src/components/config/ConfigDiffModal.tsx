@@ -9,7 +9,7 @@ import { SPACE } from '../../tokens';
 import { useNeutrals } from '../../context/ThemeModeContext';
 
 /**
- * M2 save confirmation (plan §4.3): line diff of the on-disk tree vs the
+ * save confirmation: line diff of the on-disk tree vs the
  * merged result, plus the apply-mode choice. Dumb component — submission
  * and result branches live in ConfigEditor.
  */

@@ -925,7 +925,7 @@ class TestCBLoopRemove:
 
 
 class TestHealthProbeMarker:
-    """N5: health probes are identified by an explicit ``x-lite-probe``
+    """Health probes are identified by an explicit ``x-lite-probe``
     marker, not inferred from an empty body — an empty-body real request
     (e.g. gRPC Infer with no data) must run the pipeline instead of being
     short-circuited into a fabricated 200."""
@@ -1103,7 +1103,7 @@ class TestMetaFromProto:
         assert meta.request_id == ""
 
     def test_reads_deadline_when_present(self):
-        """P-DEADLINE: deadline_unix_ns is carried from the proto when set."""
+        """deadline_unix_ns is carried from the proto when set."""
         from lite_server.proto import RequestMeta as ProtoMeta
 
         meta_pb = ProtoMeta(
@@ -1114,7 +1114,7 @@ class TestMetaFromProto:
         assert meta.deadline_unix_ns == 1_700_000_000_000_000_000
 
     def test_deadline_none_when_absent(self):
-        """P-DEADLINE: an unset deadline deserializes to None (unbounded)."""
+        """An unset deadline deserializes to None (unbounded)."""
         from lite_server.proto import RequestMeta as ProtoMeta
 
         meta_pb = ProtoMeta(route="/predict", headers={}, client_ip="", request_id="r", timestamp_ns=0)
@@ -1317,7 +1317,7 @@ class TestAsyncLoop:
 
         socket = AsyncMockSocket()
         req = Request(uid="health-1", single=SingleRequest(data=b""))
-        # N5: probes are identified by the explicit marker, not the empty body.
+        # Probes are identified by the explicit marker, not the empty body.
         req.meta.headers["x-lite-probe"] = "health-check"
         socket.inject(req.SerializeToString())
         drive_loop(AsyncModel(), socket)
@@ -1415,7 +1415,7 @@ class TestAsyncLoop:
         assert "boom" in body["error"]["message"]
 
     def test_async_http_exception_carries_response_headers(self):
-        """A6: HTTPException headers (e.g. Retry-After) reach the unary error
+        """HTTPException headers (e.g. Retry-After) reach the unary error
         response instead of being silently dropped."""
         from lite_server.exceptions import HTTPException
 
@@ -1437,7 +1437,7 @@ class TestAsyncLoop:
         assert resp.single.headers["Retry-After"] == "5"
 
     def test_unary_error_carries_ctx_response_headers(self):
-        """B6: ctx.response_headers set by a callback reach the unary error
+        """Ctx.response_headers set by a callback reach the unary error
         response via the run_single _response_headers channel."""
         from lite_server.exceptions import HTTPException
 
@@ -1527,7 +1527,7 @@ class TestAsyncLoop:
         assert resp.single.headers["X-Exc-Type"] == "ValueError"
 
     def test_unary_invalid_json_returns_400_and_drives_on_error(self):
-        """P3: invalid JSON on the unary path yields a 400 (not 500) and
+        """Invalid JSON on the unary path yields a 400 (not 500) and
         drives on_error instead of escaping before the pipeline try."""
         from lite_server.exceptions import HTTPException
 
@@ -1715,7 +1715,7 @@ class TestAsyncLoop:
         assert "stream broke" in resp.stream.error.message
 
     def test_stream_predict_open_failure_drives_on_error(self):
-        """B5: stream_predict failing at open drives on_error; the stream
+        """stream_predict failing at open drives on_error; the stream
         error frame is still sent unchanged."""
         from lite_server.exceptions import HTTPException
 
@@ -1745,7 +1745,7 @@ class TestAsyncLoop:
         assert "stream rejected" in resp.stream.error.message
 
     def test_stream_open_invalid_json_drives_on_error(self):
-        """P3: invalid JSON at stream open drives on_error and sends a stream
+        """Invalid JSON at stream open drives on_error and sends a stream
         error frame instead of escaping."""
         from lite_server.exceptions import HTTPException
 
@@ -1901,7 +1901,7 @@ class TestAsyncLoop:
         assert json.loads(resp.batch.items[0].data) == {"result": 2}
         assert resp.batch.items[0].status.code == "Ok"
         assert resp.batch.items[1].status.code == "Error"
-        # B3: failed items carry the numeric status code in Status.message
+        # Failed items carry the numeric status code in Status.message
         # (unary parity); the exception text lives in the structured body.
         assert resp.batch.items[1].status.message == "500"
         assert resp.batch.items[1].status_code == 500
@@ -1913,8 +1913,7 @@ class TestAsyncLoop:
 
 
 class TestTaskTracking:
-    """run_async_loop reaps completed handler tasks via their done callback
-    (audit 2026-08-10 #6) — not by scanning the whole pending map on every
+    """run_async_loop reaps completed handler tasks via their done callback — not by scanning the whole pending map on every
     received message (O(in-flight) per message, and a completed task used to
     linger until the NEXT message arrived)."""
 
@@ -2251,12 +2250,12 @@ class TestBatchPredict:
         assert len(resp.batch.items) == 2
         for item in resp.batch.items:
             assert item.status.code == "Error"
-            # B3: numeric code in Status.message; exception text in the body.
+            # Numeric code in Status.message; exception text in the body.
             assert item.status.message == "500"
             assert "batch predict boom" in json.loads(item.data)["error"]["message"]
 
     def test_whole_batch_predict_failure_drives_on_error_per_item(self):
-        """A5: when batched predict fails, every item's on_error must fire."""
+        """When batched predict fails, every item's on_error must fire."""
         seen = []
 
         class ErrCB(Callback):
@@ -2291,7 +2290,7 @@ class TestBatchPredict:
             assert item.status.code == "Error"
 
     def test_per_item_predict_failure_drives_on_error_only_for_failed(self):
-        """A5: in the per-item fallback, a single failed item drives on_error
+        """In the per-item fallback, a single failed item drives on_error
         exactly once; successful items are unaffected."""
         seen = []
 
@@ -2323,7 +2322,7 @@ class TestBatchPredict:
         assert codes == {"i1": "Ok", "i2": "Error"}
 
     def test_batch_error_item_carries_response_headers(self):
-        """B6: ctx.response_headers set by a callback reach the failed item."""
+        """Ctx.response_headers set by a callback reach the failed item."""
         class HeaderCB(Callback):
             def before_decode_request(self, ctx):
                 ctx.response_headers["x-batch"] = "1"
@@ -2354,7 +2353,7 @@ class TestBatchPredict:
         assert item.headers["x-batch"] == "1"
 
     def test_batch_invalid_json_item_drives_on_error(self):
-        """P3: invalid JSON in a batch item drives on_error and yields an
+        """Invalid JSON in a batch item drives on_error and yields an
         error item instead of crashing the batch."""
         from lite_server.exceptions import HTTPException
 
@@ -2383,7 +2382,7 @@ class TestBatchPredict:
         assert isinstance(seen[0], HTTPException)
 
     def test_batch_str_and_bytes_bodies_pass_through_verbatim(self):
-        """P3 parity: batch items serialize like Pipeline.finalize — str/bytes
+        """Parity: batch items serialize like Pipeline.finalize — str/bytes
         bodies go out verbatim; JSON quoting is only for structured data."""
         class RawModel(LitAPI):
             def predict(self, x):
@@ -2466,7 +2465,7 @@ class TestBatchPredict:
             assert json.loads(item.data)["result"] == i + 2
 
     def test_batch_per_item_status_code_and_headers(self):
-        """F10: each batch item must carry its own status_code, media_type,
+        """Each batch item must carry its own status_code, media_type,
         and headers.  BatchResponse.headers must be empty (no cross-item
         leakage, no _sc/_mt internal keys)."""
         from lite_server.response import Response as LiteResponse
@@ -2523,8 +2522,8 @@ class TestBatchPredict:
         assert json.loads(i1.data) == {"error": "bad"}
         assert dict(i1.headers) == {"X-Item": "1"}
 
-        # Item 2 (uid=i2): text/html media type — str body verbatim (P3
-        # parity with Pipeline.finalize; was JSON-quoted before 0.7.8)
+        # Item 2 (uid=i2): text/html media type — str body verbatim
+        # (parity with Pipeline.finalize; was JSON-quoted before 0.7.8)
         i2 = resp.batch.items[1]
         assert i2.uid == "i2"
         assert i2.status_code == 0  # not set → default
@@ -2852,7 +2851,7 @@ class TestCBLoop:
         assert "cb rejected" in body["error"]["message"]
 
     def test_cb_error_carries_response_headers(self):
-        """B6: ctx.response_headers set on the CB path reach the error response."""
+        """Ctx.response_headers set on the CB path reach the error response."""
         from lite_server.exceptions import BadRequestError
 
         class HeaderCB(Callback):
@@ -2887,7 +2886,7 @@ class TestCBLoop:
         assert response.single.headers["x-cb"] == "yes"
 
     def test_cb_has_finished_failure_does_not_kill_step_thread(self):
-        """B8: has_finished raising must not escape and kill the step thread —
+        """has_finished raising must not escape and kill the step thread —
         the offending sequence gets an error response (and on_error) instead of
         hanging every subsequent CB request."""
         seen = []
@@ -2928,7 +2927,7 @@ class TestCBLoop:
         assert isinstance(seen[0], RuntimeError)
 
     def test_cb_add_invalid_json_returns_400_and_drives_on_error(self):
-        """P3: invalid JSON on a CB add yields a 400 error frame and drives
+        """Invalid JSON on a CB add yields a 400 error frame and drives
         on_error instead of crashing the add handler."""
         from lite_server.exceptions import HTTPException
 
@@ -3438,7 +3437,7 @@ class TestBidiStreamingAsyncLoop:
         assert resp.stream.error.message == "bidi stream not found"
 
     def test_bidi_on_chunk_failure_drives_on_error(self):
-        """B5: a failing bidi on_chunk drives on_error; error frame still sent."""
+        """A failing bidi on_chunk drives on_error; error frame still sent."""
         seen = []
 
         class ErrCB(Callback):
@@ -3484,7 +3483,7 @@ class TestBidiStreamingAsyncLoop:
         assert any("chunk boom" in msg for msg in messages)
 
     def test_bidi_encode_failure_drives_on_error(self):
-        """B5: a failing encode (postprocess) on a bidi chunk drives on_error."""
+        """A failing encode (postprocess) on a bidi chunk drives on_error."""
         seen = []
 
         class ErrCB(Callback):
@@ -3534,7 +3533,7 @@ class TestBidiStreamingAsyncLoop:
         assert any("encode" in msg for msg in messages)
 
     def test_bidi_chunk_invalid_json_drives_on_error(self):
-        """P3: invalid JSON in a bidi chunk drives on_error and replies with a
+        """Invalid JSON in a bidi chunk drives on_error and replies with a
         stream error frame (one-for-one chunk ack preserved)."""
         from lite_server.exceptions import HTTPException
 
@@ -3923,7 +3922,7 @@ class TestAsyncLoopNonStreaming:
                 return {"output": x["required_field"]}
 
         socket = AsyncMockSocket()
-        # N5: probes are identified by the explicit marker, not the empty body.
+        # Probes are identified by the explicit marker, not the empty body.
         probe = Request(uid="ahc1", single=SingleRequest(data=b""))
         probe.meta.headers["x-lite-probe"] = "health-check"
         socket.inject(probe.SerializeToString())
@@ -4034,7 +4033,7 @@ class TestLevelPrefixFormatter:
 
 
 class TestSetupLogging:
-    """B4: setup_logging must reuse an existing root/worker handler (no
+    """setup_logging must reuse an existing root/worker handler (no
     NameError when one is already present) and detach the lite_server logger
     from root so builtin-callback logs don't print twice."""
 
@@ -4061,7 +4060,7 @@ class TestSetupLogging:
 
 
 class TestUnaryDeadline:
-    """P-DEADLINE: an expired unary request must not reach the model."""
+    """An expired unary request must not reach the model."""
 
     def _drive(self, deadline_ns):
         calls = []
@@ -4182,7 +4181,7 @@ class TestFileChangedDispatch:
 
 
 class TestParentWatchpoint:
-    """R4: workers must self-terminate when their parent (the server) dies, even
+    """Workers must self-terminate when their parent (the server) dies, even
     in production (no LITESERVER_DIE_WITH_PARENT). Covers the two branches of
     ``_start_parent_watchpoint``."""
 

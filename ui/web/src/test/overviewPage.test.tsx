@@ -189,7 +189,7 @@ describe('OverviewPage scale group and instance cards', () => {
         </QueryClientProvider>
       </MemoryRouter>,
     );
-    // L0 anatomy: name, server version, count row — no model rows.
+    // Anatomy: name, server version, count row — no model rows.
     expect(await screen.findByText('Prod')).toBeTruthy();
     expect(await screen.findByText('0.8.12')).toBeTruthy();
     expect(await screen.findByText('1 models · 1 versions · 1 workers')).toBeTruthy();

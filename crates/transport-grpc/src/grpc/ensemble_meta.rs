@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::error::AppError;
 
-/// D38: extract and validate the `x-lite-dag` metadata selector (same key as
+/// Extract and validate the `x-lite-dag` metadata selector (same key as
 /// the HTTP channel, matching the deadline-metadata precedent).
 pub fn dag_selector_from_grpc(
     metadata: &tonic::metadata::MetadataMap,
@@ -24,7 +24,7 @@ pub fn dag_selector_from_grpc(
     }
 }
 
-/// D42 (R23): build the forwarding pool from gRPC request metadata. Keys are
+/// Build the forwarding pool from gRPC request metadata. Keys are
 /// lowercased explicitly — unlike `HeaderName`, `MetadataMap` does not
 /// normalize case on its own.
 pub fn header_pool_from_grpc(

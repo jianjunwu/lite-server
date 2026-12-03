@@ -30,8 +30,8 @@ pub trait HealthReporter: Send + Sync {
 pub(super) struct GrpcHealthState {
     reporter: Arc<dyn HealthReporter>,
     known_models: std::collections::HashSet<String>,
-    /// C3 (P4-2): once true, the overall "" service is forced NOT_SERVING so the
-    /// gRPC LB health check摘流 during graceful shutdown.
+    /// Once true, the overall "" service is forced NOT_SERVING so the
+    /// gRPC LB health check drains during graceful shutdown.
     draining: bool,
 }
 
@@ -73,8 +73,8 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
     } else {
         ServingState::NotServing
     };
-    // C3 (P4-2): once draining, force the overall "" service to NOT_SERVING so
-    // the gRPC LB health check摘流; per-model statuses still reflect reality.
+    // Once draining, force the overall "" service to NOT_SERVING so the
+    // gRPC LB health check drains; per-model statuses still reflect reality.
     let overall = if state.draining {
         ServingState::NotServing
     } else {
@@ -370,8 +370,8 @@ impl WorkerManager {
         });
     }
 
-    /// C3 (P4-2): mark the server as draining — subsequent gRPC Health syncs
-    /// report the overall "" service as NOT_SERVING (gRPC LB摘流), and an
+    /// Mark the server as draining — subsequent gRPC Health syncs
+    /// report the overall "" service as NOT_SERVING (the gRPC LB drains), and an
     /// immediate sync pushes it right away rather than waiting for the next
     /// coordinator tick. No-op before the reporter is installed.
     ///

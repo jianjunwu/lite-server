@@ -1,10 +1,10 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! P5-1 TLS/mTLS end-to-end (蓝图 §4.3): real `lite-server-core` binary, real
+//! TLS/mTLS end-to-end: real `lite-server-core` binary, real
 //! rustls handshakes, rcgen-generated PKI. Covers: HTTP one-way TLS /health +
 //! infer, HTTP mTLS accept/reject, gRPC TLS Infer + Health, gRPC mTLS reject,
-//! SIGHUP-driven hot rotation, and the single-rustls-version guard (评审 2.4).
+//! SIGHUP-driven hot rotation, and the single-rustls-version guard.
 
 use serde_json::{json, Value};
 use serial_test::serial;
@@ -13,9 +13,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::time::sleep;
 
-// ---------------------------------------------------------------------------
+//
 // Server process helpers (same discipline as integration_test.rs)
-// ---------------------------------------------------------------------------
+//
 
 fn project_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -136,9 +136,9 @@ fn established_tcp(pid: u32) -> usize {
     }
 }
 
-// ---------------------------------------------------------------------------
+//
 // Model repo: single doubling model (test_model/1)
-// ---------------------------------------------------------------------------
+//
 
 const MODEL: &str = "test_model";
 
@@ -179,9 +179,9 @@ fn test_model_repo() -> &'static std::path::PathBuf {
     REPO.get_or_init(create_test_model_repo)
 }
 
-// ---------------------------------------------------------------------------
+//
 // rcgen PKI helpers
-// ---------------------------------------------------------------------------
+//
 
 struct TestPki {
     ca_cert: rcgen::Certificate,
@@ -249,9 +249,9 @@ fn tls_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-// ---------------------------------------------------------------------------
+//
 // HTTPS client helpers (reqwest + native-tls against the rustls server)
-// ---------------------------------------------------------------------------
+//
 
 fn https_client(ca_pem: &str, identity_pem: Option<&str>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
@@ -325,9 +325,9 @@ async fn assert_https_infer(client: &reqwest::Client, base: &str) {
     assert_eq!(body["output"], 42, "21 * 2 = 42: {:?}", body);
 }
 
-// ---------------------------------------------------------------------------
+//
 // gRPC TLS channel helpers
-// ---------------------------------------------------------------------------
+//
 
 fn grpc_tls_config(
     pki: &TestPki,
@@ -389,12 +389,13 @@ async fn assert_grpc_infer_and_health(channel: tonic::transport::Channel) {
     );
 }
 
-// ---------------------------------------------------------------------------
+//
 // Tests
-// ---------------------------------------------------------------------------
+//
 
-/// 蓝图测试项: HTTP 单向 TLS /health+infer 正常; gRPC TLS Infer 正常
-/// (含 grpc.health.v1)。一个服务器实例同时覆盖双侧, 并验证明文不再可用。
+/// HTTP one-way TLS: /health + infer succeed; gRPC TLS Infer succeeds
+/// (including grpc.health.v1). One server instance covers both sides, and
+/// verifies that plaintext is no longer available.
 #[tokio::test]
 #[serial]
 async fn test_tls_one_way_http_and_grpc() {
@@ -449,8 +450,9 @@ async fn test_tls_one_way_http_and_grpc() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 蓝图测试项: HTTP mTLS 带合法证书正常 / 无证书拒绝; gRPC mTLS 无客户端
-/// 证书握手拒绝, 带证书 Infer 正常。
+/// HTTP mTLS: succeeds with a valid certificate / rejected without one; gRPC
+/// mTLS rejects the handshake without a client certificate and Infer succeeds
+/// with one.
 #[tokio::test]
 #[serial]
 async fn test_mtls_http_and_grpc() {
@@ -530,8 +532,8 @@ async fn test_mtls_http_and_grpc() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 蓝图 D28: SIGHUP 触发热轮换——只信新 CA 的客户端在轮换前握手失败、
-/// SIGHUP 后成功, 全程无重启。
+/// SIGHUP triggers hot rotation — a client that trusts only the new CA fails
+/// the handshake before rotation and succeeds after SIGHUP, with no restart.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -613,8 +615,8 @@ async fn test_tls_cert_rotation_via_sighup() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 评审 2.4 守护: 依赖树中 rustls 必须只有单一版本(多版本会让 mTLS 的
-/// rustls::ServerConfig 类型在 tonic/axum-server 路径间分裂)。
+/// Guard: exactly one rustls version may exist in the dependency tree (multiple
+/// versions split the mTLS rustls::ServerConfig type between the tonic/axum-server paths).
 #[test]
 fn test_rustls_single_version_in_tree() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
@@ -645,7 +647,7 @@ fn test_rustls_single_version_in_tree() {
     );
 }
 
-/// Regression (2026-08-16): the TLS serve path must complete graceful shutdown
+/// Regression: the TLS serve path must complete graceful shutdown
 /// promptly when idle. Observed: with 0 open connections and 0 pending
 /// requests, `handle.graceful_shutdown(None)` never returns — `serve().await`
 /// sits until the outer `server.graceful_timeout` force-abort backstop (default

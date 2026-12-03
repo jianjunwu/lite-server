@@ -57,8 +57,8 @@ benchmark = [
     "websockets>=13",
     "h2>=4.1",
     "tokenizers>=0.20",
-    # profile(方案决策点 1/7):psutil 自 dev 移入(非全新供应链),ruamel.yaml
-    # 新增——config.yaml round-trip 保真重写 + 进程级 RSS/CPU 采样。
+    # profile: psutil moved from dev (no new supply chain); ruamel.yaml added
+    # — config.yaml round-trip-faithful rewrite + process-level RSS/CPU sampling.
     "psutil>=5.9",
     "ruamel.yaml>=0.18",
 ]

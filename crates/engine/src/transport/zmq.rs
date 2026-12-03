@@ -386,15 +386,20 @@ impl WorkerZmqClient {
                                                     }
                                                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                                         overflowed = true;
-                                                        // B2(审计 P9-1):背压截断必须对 client 可见——
-                                                        // channel 满意味着后续数据帧(含终态 Done)被丢弃,
-                                                        // 若安静移除路由,consumer 观察到干净 EOF 误当正常
-                                                        // 完成。补一个合成 Error 终态帧:克隆 sender +
-                                                        // spawn 异步投递(不阻塞 actor 主循环),随后移除
-                                                        // 路由。RN-4:投递有界(OVERFLOW_DELIVERY_TIMEOUT)——
-                                                        // 窗口内恢复的 consumer 仍收到截断帧;卡死的
-                                                        // consumer 不再把投递任务永久挂在 send 上
-                                                        // (无界任务泄漏)。
+                                                        // Backpressure truncation must be visible to
+                                                        // the client — a full channel drops later data
+                                                        // frames (including the terminal Done); silently
+                                                        // removing the route would let the consumer see
+                                                        // a clean EOF and mistake it for normal
+                                                        // completion. Deliver a synthetic Error terminal
+                                                        // frame instead: clone the sender and spawn the
+                                                        // async delivery (without blocking the actor's
+                                                        // main loop), then remove the route. Delivery is
+                                                        // bounded (OVERFLOW_DELIVERY_TIMEOUT), so a
+                                                        // consumer that recovers within the window still
+                                                        // receives the truncation frame, while a stuck
+                                                        // consumer no longer pins the delivery task on
+                                                        // send forever (an unbounded task leak).
                                                         warn!("Stream channel full for {} — delivering truncation error", sid);
                                                         let sid_t = sid.clone();
                                                         let tx2 = tx.clone();
@@ -815,10 +820,11 @@ fn drain_commands(
                 }
             }
             Ok(ZmqCommand::Raw { request }) => {
-                // B1(审计 P9-1):cancel 控制消息到达即回收流路由——worker 对
-                // cancel 语义上不回任何终态帧(python _ResponseSender.cancel:
-                // "No StreamDone is sent"),不在此回收则该流的路由
-                // (mpsc::Sender+至多 64 条缓冲 chunk)泄漏到 worker 重启。
+                // A cancel control message reclaims the stream route on
+                // arrival — the worker sends no terminal frame for a cancel
+                // (Python _ResponseSender.cancel: "No StreamDone is sent"), so
+                // without reclaiming here the route (mpsc::Sender + up to 64
+                // buffered chunks) leaks until the worker restarts.
                 if let Some(pb::request::Payload::Stream(ref st)) = request.payload {
                     if matches!(st.action, Some(pb::stream_request::Action::Cancel(_))) {
                         stream_routes.remove(&st.stream_id);

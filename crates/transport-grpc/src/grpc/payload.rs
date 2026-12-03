@@ -1,5 +1,5 @@
-//! FD-1 (audit 2026-08-06): gRPC payload content-type dispatch + gateway-side
-//! JSON validation — parity with HTTP ApiBody (D3) and h2 bidi B1. The proto
+//! gRPC payload content-type dispatch + gateway-side
+//! JSON validation — parity with HTTP ApiBody and h2 bidi. The proto
 //! `headers` map is the same map the worker reads via `RequestMeta.headers`
 //! (Python `_payload_content_type`, worker/streaming.py:48), so the gateway
 //! and the worker share one dispatch rule.
@@ -28,7 +28,7 @@ pub(crate) fn header_value<'a>(
         .map(|(_, v)| v.as_str())
 }
 
-/// D43 (R24): the media type the request root carries, for a `passthrough`
+/// The media type the request root carries, for a `passthrough`
 /// step to re-state alongside the verbatim bytes — `None` for a JSON (or
 /// absent) content-type, mirroring HTTP's `RequestBody::content_type`.
 /// Both transports must agree that a JSON payload is never opaque binary.
@@ -45,7 +45,7 @@ pub(crate) fn request_content_type(headers: &HashMap<String, String>) -> Option<
 /// when it MUST be treated as opaque bytes.
 pub(crate) fn grpc_payload_is_json(headers: &HashMap<String, String>) -> bool {
     let Some(ct) = header_value(headers, "content-type") else {
-        return true; // missing → JSON default (D2 parity)
+        return true; // missing → JSON default (parity)
     };
     let base = ct.split(';').next().unwrap_or("").trim().to_lowercase();
     if base == BIDI_FRAMING_CONTENT_TYPE {
@@ -54,7 +54,7 @@ pub(crate) fn grpc_payload_is_json(headers: &HashMap<String, String>) -> bool {
     is_json_content_type_str(ct)
 }
 
-/// `&str` variant of http::handlers::is_json_content_type (D1/D9 — Rust is
+/// `&str` variant of http::handlers::is_json_content_type (Rust is
 /// the authoritative dispatcher): `application/json` and `application/*+json`,
 /// case-insensitive, parameters ignored; parse failure → false (raw).
 fn is_json_content_type_str(value: &str) -> bool {
@@ -65,7 +65,7 @@ fn is_json_content_type_str(value: &str) -> bool {
         && (mime.subtype() == mime::JSON || mime.suffix().is_some_and(|s| s == mime::JSON))
 }
 
-/// FD-2: D11-style `body_kind` telemetry label ("json" | "raw") from the same
+/// `body_kind` telemetry label ("json" | "raw") from the same
 /// dispatch as [`grpc_payload_is_json`].
 pub(crate) fn body_kind_label(headers: &HashMap<String, String>) -> &'static str {
     if grpc_payload_is_json(headers) {
@@ -75,9 +75,9 @@ pub(crate) fn body_kind_label(headers: &HashMap<String, String>) -> &'static str
     }
 }
 
-/// FD-1: validate a JSON-dispatched payload at the gateway so malformed JSON
+/// Validate a JSON-dispatched payload at the gateway so malformed JSON
 /// is rejected with InvalidArgument before a worker stream is opened (HTTP
-/// returns 400 in ApiBody/B1). Empty payloads skip validation (Python
+/// returns 400 in ApiBody). Empty payloads skip validation (Python
 /// `_parse_request_json(b"")` → {}). The returned Status is unwrapped — call
 /// sites wrap it with `err()` like their neighbors.
 pub(crate) fn validate_json_payload(
@@ -128,7 +128,7 @@ mod tests {
         );
     }
 
-    /// Dispatch truth table — mirrors the Python `_payload_content_type` /
+    /// Dispatch truth table — mirrors the Python `_payload_content_type`
     /// `_is_json_content_type` contract (and the HTTP bidi 7-state matrix).
     #[test]
     fn payload_is_json_matrix() {
@@ -157,7 +157,7 @@ mod tests {
             "application/octet-stream"
         )])));
         assert!(!grpc_payload_is_json(&h(&[("content-type", "image/png")])));
-        // text subtypes are NOT json (D1); garbage → raw
+        // text subtypes are NOT json; garbage → raw
         assert!(!grpc_payload_is_json(&h(&[("content-type", "text/json")])));
         assert!(!grpc_payload_is_json(&h(&[(
             "content-type",

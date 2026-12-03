@@ -28,11 +28,11 @@ pub(super) async fn auto_unpack_lma_files(
         Err(_) => return,
     };
 
-    // L5: (path, mtime) of every .lma currently on disk — `seen` is pruned
+    // (path, mtime) of every .lma currently on disk — `seen` is pruned
     // against this at the end of the scan so deleted/replaced artifacts do
     // not accumulate entries forever.
     let mut on_disk: HashSet<(PathBuf, std::time::SystemTime)> = HashSet::new();
-    // L2: a mid-iteration read_dir error must not prune `seen` against a
+    // A mid-iteration read_dir error must not prune `seen` against a
     // partial `on_disk` — unvisited artifacts would be dropped and re-unpacked
     // on the next scan. Only a complete scan may prune.
     let mut scan_complete = false;
@@ -62,7 +62,7 @@ pub(super) async fn auto_unpack_lma_files(
             continue;
         }
 
-        // H6: skip re-unpacking when the extracted VERSION dir exists and is
+        // Skip re-unpacking when the extracted VERSION dir exists and is
         // at least as new as the artifact — a restart must not clobber an
         // up-to-date tree (extractall overwrites in place), and it skips
         // pointless unpack work on every boot. A replaced artifact has a
@@ -87,7 +87,7 @@ pub(super) async fn auto_unpack_lma_files(
             }
         }
 
-        // H4: unpack into a staging dir, then move each extracted model
+        // Unpack into a staging dir, then move each extracted model
         // directory into the repo with swap semantics — a failed or hung
         // unpack can never leave a half-written model dir that
         // scan_repo_models would collect.
@@ -112,7 +112,7 @@ pub(super) async fn auto_unpack_lma_files(
 
         let output = match child {
             Ok(mut child) => {
-                // H1 parity with the upload path (files.rs wait_child_bounded):
+                // Parity with the upload path (files.rs wait_child_bounded):
                 // a hung unpack is KILLED AND REAPED — a bare timeout would
                 // drop the Child without killing it, orphaning a process that
                 // keeps extracting into the staging dir this arm deletes.
@@ -199,15 +199,15 @@ pub(super) async fn auto_unpack_lma_files(
         let _ = tokio::fs::remove_dir_all(&staging).await;
     }
 
-    // L5: drop entries for artifacts no longer on disk at their recorded
+    // Drop entries for artifacts no longer on disk at their recorded
     // mtime (deleted, or replaced — the new mtime was inserted above).
-    // L2: only after a cleanly completed iteration (see above).
+    // Only after a cleanly completed iteration (see above).
     if scan_complete {
         seen.retain(|e| on_disk.contains(e));
     }
 }
 
-/// H6: model name and version from the packer naming convention
+/// Model name and version from the packer naming convention
 /// `{name}_v{version}.lma`. Non-conforming names return None (C3:
 /// convention holes accepted — the check is skipped, the artifact is still
 /// unpacked).
@@ -224,7 +224,7 @@ fn model_version_from_artifact(file_name: Option<&std::ffi::OsStr>) -> Option<(S
     Some((stem[..idx].to_string(), version.to_string()))
 }
 
-/// H4: move each extracted directory from the staging dir into the repo
+/// Move each extracted directory from the staging dir into the repo
 /// root with swap semantics — an existing dir is renamed aside
 /// (dot-prefixed, invisible to scan_repo_models), the new one is renamed
 /// in, and the aside copy is removed. A failed move rolls the old tree
@@ -284,7 +284,8 @@ pub(super) async fn scan_repo_models(repo_path: &Path) -> Vec<RepoModel> {
         if !model_dir.is_dir() {
             continue;
         }
-        // 无文件名的目录条目不可作为模型目录,跳过(read_dir 返回的路径实际必有文件名)
+        // A directory entry without a file name cannot be a model directory;
+        // skip it (read_dir paths always carry a file name in practice)
         let Some(model_name) = model_dir
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -411,7 +412,7 @@ mod tests {
     /// drops the `.output()` future — and with it the Child — WITHOUT
     /// killing it (no kill_on_drop, no child.kill(); contrast the upload
     /// path's wait_child_bounded in http/handlers/files.rs, which kills and
-    /// reaps on timeout — H1). The orphaned `python -m lite_server unpack`
+    /// reaps on timeout). The orphaned `python -m lite_server unpack`
     /// keeps extracting into the staging dir while the timeout arm deletes
     /// that dir underneath it, then runs on indefinitely. A timed-out
     /// unpack must kill + reap its child, like the upload path does.
@@ -549,7 +550,7 @@ mod tests {
         );
     }
 
-    // ===== B1 regression guard: ensemble detection in scan_repo_models =====
+    // ===== Regression guard: ensemble detection in scan_repo_models =====
 
     /// Regression guard (fixed in e5e45f4): `scan_repo_models` used to detect
     /// ensemble models via `content.contains("ensemble:")`, which matched
@@ -732,7 +733,7 @@ max_batch_size: 4
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== H6/H4: artifact naming + staging cleanup =====
+    // ===== Artifact naming + staging cleanup =====
 
     #[test]
     fn test_model_version_from_artifact_packer_convention() {
@@ -757,7 +758,7 @@ max_batch_size: 4
         assert_eq!(model_version_from_artifact(None), None);
     }
 
-    /// H4: a corrupt artifact must leave no staging residue and no model
+    /// A corrupt artifact must leave no staging residue and no model
     /// directories behind (the unpack fails inside the staging dir).
     #[tokio::test]
     async fn test_auto_unpack_corrupt_artifact_leaves_no_staging() {
@@ -785,11 +786,10 @@ max_batch_size: 4
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Audit R1 (H6 precondition skipped): the freshness check compares the
-    /// artifact mtime against the MODEL dir mtime — it never verifies that
-    /// the artifact's VERSION dir exists (the plan's H6 precondition is
-    /// "版本目录已存在": the skip is only valid when the extracted version
-    /// is already on disk). An artifact for a version that is NOT on disk
+    /// The freshness check compares the artifact mtime against the MODEL dir
+    /// mtime — it never verifies that the artifact's VERSION dir exists. The
+    /// skip is only valid when the extracted version is already on disk. An
+    /// artifact for a version that is NOT on disk
     /// is skipped whenever the model dir happens to be newer (e.g. another
     /// version was uploaded after the artifact was placed), so the version
     /// silently never materializes — on every boot, since the seen-set
@@ -931,7 +931,7 @@ with zipfile.ZipFile(out, "w") as zf:
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// L5 (leak-gap-audit-0820): `seen` must be pruned against the artifacts
+    /// `seen` must be pruned against the artifacts
     /// currently on disk after each scan. A replaced artifact (same path,
     /// new mtime) must not leave its old (path, mtime) entry behind —
     /// otherwise control_mode="auto" + high-churn artifact replacement grows

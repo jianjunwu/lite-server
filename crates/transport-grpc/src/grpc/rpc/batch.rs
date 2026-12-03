@@ -1,6 +1,6 @@
 //! Batch infer RPC: direct worker dispatch (not via the queue — batching is
 //! already explicit in the request), with the response wait bounded by the
-//! resolved deadline (B2 audit fix).
+//! resolved deadline.
 
 use super::worker_request_meta;
 use crate::error::AppError;
@@ -19,14 +19,14 @@ use std::time::Instant;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-/// RN-3 (resource-leak-plan): max concurrent element tasks in a batch
+/// Max concurrent element tasks in a batch
 /// ensemble execution. Element count is client-controlled and unbounded;
 /// each in-flight task holds its payload plus a full DAG execution, so the
 /// spawn window caps memory/worker fan-out. Order is preserved by index
 /// slots, so the window is invisible to clients.
 const BATCH_ENSEMBLE_MAX_CONCURRENT: usize = 64;
 
-/// D30 (batch 3): element payload classification — the unary rules
+/// Element payload classification — the unary rules
 /// (`grpc_payload_is_json`: JSON content-type, or missing = JSON default)
 /// applied to a single batch element. JSON → parsed Json; anything else →
 /// opaque Binary bytes with the request's content-type.
@@ -34,7 +34,7 @@ fn d30_element_payload(
     data: &bytes::Bytes,
     headers: &HashMap<String, String>,
 ) -> Result<crate::ensemble::EnsembleValue, String> {
-    // MIMO (D32): the LSBE-1 container splits into the envelope (declared-
+    // MIMO: the LSBE-1 container splits into the envelope (declared-
     // inputs ensembles); transport de-framing only.
     if data.starts_with(b"LSB1") {
         let (head, tail) = crate::ensemble::split_envelope(data).map_err(|e| e.to_string())?;
@@ -62,7 +62,7 @@ fn d30_element_payload(
     }
 }
 
-/// D30: element-level error — the mapped §4.4 unary-row HTTP status rides
+/// Element-level error — the mapped unary-row HTTP status rides
 /// the status message (numeric-in-message convention, worker parity: 4xx
 /// passthrough / 5xx 500 / queue 503 / deadline 504 / load 503 / validation
 /// 400, via `AppError::http_status`).
@@ -74,17 +74,17 @@ fn d30_element_error(e: &AppError) -> pb::InferResponse {
             message: format!("{} {}", e.http_status().as_u16(), e),
         }),
         metrics: None,
-        // D44/D46: this path's own status rides Status.message (above); no
+        // This path's own status rides Status.message (above); no
         // worker metadata is attached.
         headers: HashMap::new(),
         status_code: 0,
     }
 }
 
-/// D30: success element — Json serialized back to bytes; Binary passed
+/// Success element — Json serialized back to bytes; Binary passed
 /// through verbatim (InferResponse carries no per-item content-type field).
 ///
-/// D44/D46: the element's worker response metadata rides the same
+/// The element's worker response metadata rides the same
 /// `InferResponse` fields the DIRECT batch path fills. Per ELEMENT — which is
 /// exactly why the channel is a message field and not response metadata: the
 /// latter is per-RPC and could never express one batch carrying two different
@@ -97,10 +97,10 @@ fn d30_element_ok(
         crate::ensemble::EnsembleValue::Json(v) => {
             bytes::Bytes::from(serde_json::to_vec(&v).unwrap_or_default())
         }
-        // P2 (batch 6): raw-resident output → original bytes.
+        // Raw-resident output → original bytes.
         crate::ensemble::EnsembleValue::RawJson(raw) => raw.bytes.clone(),
         crate::ensemble::EnsembleValue::Binary(data, _ct, ..) => data,
-        // E7 (D32): multi-sink element responses ride the LSBE-1 container
+        // Multi-sink element responses ride the LSBE-1 container
         // (InferResponse has no headers map).
         crate::ensemble::EnsembleValue::Envelope { head, tail } => {
             crate::ensemble::encode_lsbe1(&head, &tail)
@@ -151,8 +151,8 @@ impl GrpcService {
             return Err(err(Status::invalid_argument(e.to_string())));
         }
 
-        // version="" → canary pin (P5-2, 开关开) → weighted routing pick (§4.3),
-        // falling back to active. 优先级与 HTTP resolve_version 一致（蓝图 §4.4）。
+        // version="" resolves as: canary pin (when the switch is on) → weighted
+        // routing pick → active version, matching HTTP resolve_version order.
         let resolved_version = match version {
             Some(v) => v.to_string(),
             None => match canary_pin(
@@ -168,7 +168,7 @@ impl GrpcService {
                     .routing_pick(model_name)
                     .or_else(|| self.registry.get_active_version(model_name))
                     .ok_or_else(|| {
-                        // F-03: gate unknown-model probes (see
+                        // Gate unknown-model probes (see
                         // gate_unknown_model_grpc) — unary `infer` parity.
                         err(gate_unknown_model_grpc(
                             &self.registry,
@@ -182,7 +182,7 @@ impl GrpcService {
         self.registry.touch_last_used(model_name, &resolved_version);
         *version_label = resolved_version.clone();
 
-        // F-03: policy checks BEFORE the readiness check — an unauthenticated
+        // Policy checks BEFORE the readiness check — an unauthenticated
         // probe must get Unauthenticated whether the model is missing, not
         // ready, or fine (auth first, then rate limit). Unary `infer` parity.
         let mv = self.registry.get(model_name, Some(&resolved_version));
@@ -236,9 +236,9 @@ impl GrpcService {
         };
         crate::callback::fire_inference_request(&self.callback_runner, &req_ctx);
 
-        // P-DEADLINE (§4.0.10): carried to the worker so it can stop; the batch
+        // Carried to the worker so it can stop; the batch
         // response wait below is also bounded server-side by this deadline.
-        // Moved before the D30 ensemble branch — elements share the same bound.
+        // Moved before the ensemble branch — elements share the same bound.
         let deadline = crate::deadline::resolve_from_grpc(
             grpc_metadata
                 .get(crate::deadline::GRPC_TIMEOUT_HEADER)
@@ -246,10 +246,10 @@ impl GrpcService {
             self.server_timeout.as_secs_f32(),
         );
 
-        // D30 (batch 3): batch × ensemble — element-wise DAG execution reusing
+        // Batch × ensemble — element-wise DAG execution reusing
         // execute_ensemble (batch = the unary shell). Elements run in parallel,
         // response order preserved; element errors ride the element's status
-        // (§4.4 unary rows, B3 direct propagation) and never fail the whole
+        // (unary rows, direct propagation) and never fail the whole
         // batch. A streaming DAG is an unsupported combination → whole-RPC
         // InvalidArgument.
         if mv
@@ -257,7 +257,7 @@ impl GrpcService {
             .map(|m| m.model_type == ModelType::Ensemble)
             .unwrap_or(false)
         {
-            // E8-1 (D38): extract + D22-validate the selector here —
+            // Extract and validate the selector here —
             // grpc_metadata is in scope at the caller.
             let dag_selector =
                 crate::grpc::ensemble_meta::dag_selector_from_grpc(&grpc_metadata)
@@ -273,7 +273,7 @@ impl GrpcService {
                     &req_ctx,
                     Instant::now(),
                     dag_selector,
-                    // D42 (R23): the header pool is built here — grpc_metadata
+                    // The header pool is built here — grpc_metadata
                     // lives at the caller, and all elements share one pool.
                     crate::grpc::ensemble_meta::header_pool_from_grpc(&grpc_metadata),
                 )
@@ -326,7 +326,7 @@ impl GrpcService {
             None => crate::worker::pick_worker_random(clients.len()),
         };
         let client = &clients[worker_id];
-        // P6 GetModelStats: count one inference per batch item on this worker.
+        // GetModelStats: count one inference per batch item on this worker.
         crate::metrics::prometheus::record_worker_inference(
             model_name,
             &resolved_version,
@@ -334,7 +334,7 @@ impl GrpcService {
             batch_item_count,
         );
 
-        // B2 audit fix: bound the batch response wait by the resolved deadline,
+        // Bound the batch response wait by the resolved deadline,
         // mirroring unary infer_impl (grpc/mod.rs:307-323). Previously this was a
         // bare `client.send(...).await`, so a slow/hung worker made the server
         // wait up to ~ZMQ_RESPONSE_TIMEOUT regardless of server.timeout/grpc-timeout.
@@ -343,7 +343,7 @@ impl GrpcService {
             Some(t) => match tokio::time::timeout(t, client.send(internal_req)).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
-                    // D4: the transport error's Display carries internal
+                    // The transport error's Display carries internal
                     // detail (the ZMQ endpoint) — keep it server-side only and
                     // let the sanitizing mapper build the client Status.
                     tracing::warn!(error = %e, "batch worker send failed");
@@ -363,7 +363,7 @@ impl GrpcService {
             })?,
         };
 
-        // Task A: record worker-reported metrics. The top-level Response.metrics
+        // Record worker-reported metrics. The top-level Response.metrics
         // (proto field 40) is the only metrics carrier for batch —
         // BatchItemResponse has no per-item metrics field, so per-item
         // InferResponse.metrics stays None (record the response-level metrics
@@ -383,7 +383,7 @@ impl GrpcService {
                         data: item.data,
                         status: item.status,
                         metrics: None,
-                        // D44/D46: per-ELEMENT worker metadata. The direct
+                        // Per-ELEMENT worker metadata. The direct
                         // batch path used to drop these (it injected only the
                         // deprecated, never-populated batch-level map); the
                         // ensemble path already fills them, so both agree now.
@@ -400,11 +400,11 @@ impl GrpcService {
         }
     }
 
-    /// D30 (batch 3): ensemble branch of batch_infer_impl — load the plan
+    /// Ensemble branch of batch_infer_impl — load the plan
     /// once, reject streaming DAGs (no element-level streaming), then run
     /// every element through `execute_ensemble` in parallel and return the
-    /// ordered per-element responses. Element-level failures map per §4.4
-    /// unary rows (B3 direct propagation) into the element's status; only a
+    /// ordered per-element responses. Element-level failures map per
+    /// unary rows (direct propagation) into the element's status; only a
     /// plan-level failure (broken config) fails the whole RPC.
     // Every spawned element task writes its own slot; a missing slot would mean
     // a JoinSet invariant broke, not a recoverable input error.
@@ -419,12 +419,12 @@ impl GrpcService {
         deadline: &crate::deadline::ResolvedDeadline,
         req_ctx: &crate::callback::InferenceContext,
         start: Instant,
-        // E8-1 (D38): extracted + D22-validated at the caller (grpc_metadata
+        // Extracted and validated at the caller (grpc_metadata
         // lives there).
         dag_selector: Option<String>,
-        // D42 (R23): the shared request-header pool, also built at the caller.
+        // The shared request-header pool, also built at the caller.
         // The per-element `request_body` is filled inside the loop (each
-        // element's own bytes are its request root, D43).
+        // element's own bytes are its request root).
         request_headers: Arc<HashMap<String, String>>,
     ) -> Result<Response<pb::BatchInferResponse>, Status> {
         let plan = crate::ensemble::get_ensemble_plan(
@@ -434,11 +434,11 @@ impl GrpcService {
         )
         .await
         .map_err(|e| err(crate::grpc::error::app_error_to_grpc_status(&e)))?;
-        // D30: streaming DAGs are unsupported in batch. The dags form's
+        // Streaming DAGs are unsupported in batch. The dags form's
         // container plan carries EMPTY steps — the check must consult the
-        // set the request will run: the header-selected set (D38), the
-        // UNION of all sets when a body-field selector selects per element
-        // (D41), or the default set otherwise.
+        // set the request will run: the header-selected set, the
+        // UNION of all sets when a body-field selector selects per element,
+        // or the default set otherwise.
         let has_streaming = match &plan.dag_sets {
             None => plan.steps[plan.output_step].stream || !plan.chains.is_empty(),
             Some(sets) => match (&dag_selector, &plan.dag_selector) {
@@ -474,7 +474,7 @@ impl GrpcService {
             request_body: None,
             request_content_type: None,
         };
-        // D15: ONE request-scope version snapshot shared by every element —
+        // ONE request-scope version snapshot shared by every element —
         // a batch is one logical request, so elements resolve sub-model
         // versions consistently.
         let snapshot = Arc::new(crate::ensemble::VersionSnapshot::default());
@@ -483,7 +483,7 @@ impl GrpcService {
         let mut set: tokio::task::JoinSet<(usize, pb::InferResponse)> = tokio::task::JoinSet::new();
         let mut items: Vec<Option<pb::InferResponse>> = vec![None; item_count];
         for (i, item) in req.items.into_iter().enumerate() {
-            // RN-3 (resource-leak-plan): bound concurrent element tasks — an
+            // Bound concurrent element tasks — an
             // N-element batch must not create N concurrent DAG executions
             // (each holding its payload; N is unbounded by the client). The
             // window drains one completed task before spawning past the cap;
@@ -493,7 +493,7 @@ impl GrpcService {
                     break;
                 };
                 let (j, resp) = joined.map_err(|e| {
-                    // D4: a JoinError's Display (panic payload) must not reach
+                    // A JoinError's Display (panic payload) must not reach
                     // the client — log it, return a generic Status.
                     tracing::error!(error = %e, "batch element task join failed");
                     err(Status::internal("batch element task join error"))
@@ -515,12 +515,12 @@ impl GrpcService {
             let version = resolved_version.clone();
             let request_id_elem = format!("{}:{}", request_id, i);
             let mut opts = opts.clone();
-            // D43 (R24): this element's own bytes are its request root — the
-            // D41 body selector already made one batch able to route elements
+            // This element's own bytes are its request root — the
+            // body selector already made one batch able to route elements
             // to different sets, so a passthrough element follows the same
             // per-element rule.
             opts.request_body = Some(item.clone());
-            // D43 (R24): None for a JSON content-type (HTTP parity) — a
+            // None for a JSON content-type (HTTP parity) — a
             // passthrough element must not be treated as opaque binary.
             opts.request_content_type = crate::grpc::payload::request_content_type(&req.headers);
             let snapshot = Arc::clone(&snapshot);
@@ -553,7 +553,7 @@ impl GrpcService {
         // Drain the remaining in-flight element tasks.
         while let Some(joined) = set.join_next().await {
             let (i, resp) = joined.map_err(|e| {
-                // D4: a JoinError's Display (panic payload) must not reach the
+                // A JoinError's Display (panic payload) must not reach the
                 // client — log it, return a generic Status.
                 tracing::error!(error = %e, "batch element task join failed");
                 err(Status::internal("batch element task join error"))
@@ -574,7 +574,7 @@ impl GrpcService {
 mod tests {
     use super::*;
 
-    /// D30: JSON content-type (and the missing-ct default) parses elements
+    /// JSON content-type (and the missing-ct default) parses elements
     /// as Json; any other content-type treats them as opaque Binary.
     #[test]
     fn d30_element_payload_classification() {
@@ -610,7 +610,7 @@ mod tests {
         assert!(res.is_err(), "invalid JSON element must error");
     }
 
-    /// D30: element errors carry the mapped §4.4 unary-row HTTP status in
+    /// Element errors carry the mapped unary-row HTTP status in
     /// the status message (numeric-in-message, worker parity).
     #[test]
     fn d30_element_error_maps_http_status() {
@@ -635,7 +635,7 @@ mod tests {
         );
     }
 
-    /// D30: success elements — Json serialized back to bytes, Binary passed
+    /// Success elements — Json serialized back to bytes, Binary passed
     /// through verbatim (InferResponse carries no per-item content-type).
     #[test]
     fn d30_element_ok_shapes() {
@@ -659,7 +659,7 @@ mod tests {
         assert_eq!(resp.data.as_ref(), b"raw");
     }
 
-    /// D44/D46: one batch can carry DIFFERENT metadata per element — the
+    /// One batch can carry DIFFERENT metadata per element — the
     /// property response metadata (per-RPC) could not express, and the reason
     /// the channel is a message field.
     #[test]

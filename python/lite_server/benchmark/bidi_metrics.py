@@ -1,4 +1,4 @@
-"""Bidi session metrics computation — pure functions (批次 2, plan §4.4).
+"""Bidi session metrics computation — pure functions.
 
 Aggregates per-session ``BidiSessionRecord`` timings into
 ``BidiSessionMetrics``.  Mirrors ``stream_metrics.py``'s layering: the

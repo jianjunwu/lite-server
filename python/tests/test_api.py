@@ -399,12 +399,12 @@ class TestUnwrapResponse:
 
 
 # ---------------------------------------------------------------------------
-# F1: Metrics race condition — _metric_values cross-thread safety
+# Metrics race condition — _metric_values cross-thread safety
 # ---------------------------------------------------------------------------
 
 
 class TestMetricsRaceCondition:
-    """F1: ``_metric_values`` list is mutated by ``report_metric`` (potentially
+    """``_metric_values`` list is mutated by ``report_metric`` (potentially
     on the executor thread in mixed mode) and read/reset by ``collect_metrics``
     (on the loop thread) without synchronization.  A ``report_metric`` that
     lands between iteration-end and reset is silently lost."""

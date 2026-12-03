@@ -1,25 +1,25 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
-//! /audit 举证测试——流式场景 server.timeout 回退泄漏(deadline.rs 方案 C
-//! 契约 vs 实现)。
+//! Evidence tests — streaming server.timeout fallback leak (deadline.rs
+//! contract vs. implementation).
 //!
-//! 契约(deadline.rs:10-14 模块文档 + stream.rs:464-470 注释):流式的
-//! OVERALL deadline 仅在客户端显式指定(x-lite-timeout / grpc-timeout)时
-//! 激活,「默认配置下长流不受 overall deadline 约束」「long streams keep
-//! flowing untouched」。但所有流式端点把 `deadline.unix_ns` —— 含
-//! `server.timeout`(默认 30s)的回退值,client_specified=false —— 无条件
-//! 写入 `StreamOpen.meta.deadline_unix_ns`(stream.rs:462→inference.rs:758、
-//! rpc/stream.rs:118、rpc/bidi.rs:197、rpc/decoupled.rs:135、
-//! handlers/bidi.rs:398、custom_routes.rs:217-227),而 worker 在每两个
-//! chunk 之间协作式检查该字段并截断流(python worker/streaming.py
-//! `_deadline_passed`,898/917 行)。结果:运维只要设置了 server.timeout
-//! (文档默认 30s,docs/configuration.md:19),所有超过该值的长流都会被
-//! worker 侧静默截断,与 gateway 的策略意图直接矛盾。
+//! Contract (deadline.rs:10-14 module docs + stream.rs:464-470 comments): for streaming,
+//! the OVERALL deadline is activated only when the client explicitly specifies one
+//! (x-lite-timeout / grpc-timeout) — "long streams are not bound by the overall deadline
+//! under the default configuration" / "long streams keep flowing untouched". But every
+//! streaming endpoint unconditionally writes `deadline.unix_ns` — including the fallback
+//! value from `server.timeout` (default 30s), with client_specified=false — into
+//! `StreamOpen.meta.deadline_unix_ns` (stream.rs:462→inference.rs:758,
+//! rpc/stream.rs:118, rpc/bidi.rs:197, rpc/decoupled.rs:135,
+//! handlers/bidi.rs:398, custom_routes.rs:217-227), while the worker cooperatively checks
+//! that field between every two chunks and truncates the stream (python worker/streaming.py
+//! `_deadline_passed`, lines 898/917). Result: as soon as ops sets server.timeout
+//! (documented default 30s, docs/configuration.md:19), every long stream exceeding that value
+//! is silently truncated on the worker side, directly contradicting the gateway's policy intent.
 //!
-//! 真 server 子进程 + 模型夹具(与 tests/audit_ensemble_stream.rs 同构);
-//! 端口段 23300-23399(开工核对:在用段 180xx-183xx / 18992 / 19000 /
-//! 19600 / 19700 / 23100-23199,本段无冲突)。
+//! Real server subprocess + model fixtures (same shape as tests/audit_ensemble_stream.rs);
+//! port block 23300-23399.
 
 use serde_json::{json, Value};
 use serial_test::serial;
@@ -30,9 +30,9 @@ use tokio::time::sleep;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-// ---------------------------------------------------------------------------
-// Harness(与 tests/audit_ensemble_stream.rs 同构;test target 间不共享代码)
-// ---------------------------------------------------------------------------
+//
+// Harness (same shape as tests/audit_ensemble_stream.rs; test targets do not share code)
+//
 
 fn project_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -45,7 +45,7 @@ fn lite_server_bin() -> std::path::PathBuf {
         .join("lite-server-core")
 }
 
-/// 端口段 23300-23399。
+/// Port block 23300-23399.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(23300);
@@ -181,9 +181,9 @@ async fn wait_model_ready(base: &str, model: &str, timeout_secs: u64) -> bool {
     false
 }
 
-// ---------------------------------------------------------------------------
+//
 // Fixture: non-ensemble streaming model, 0.5s per chunk, one chunk per word.
-// ---------------------------------------------------------------------------
+//
 
 fn write_slowgen(repo: &std::path::Path) {
     let dir = repo.join("slowgen").join("1");
@@ -236,16 +236,17 @@ fn write_server_yaml(repo: &std::path::Path, http_port: u16, extra: &str) -> std
     path
 }
 
-// ---------------------------------------------------------------------------
-// 举证:server.timeout 回退值经 StreamOpen.meta 下传,worker 侧截断长流,
-// 而 gateway 侧(方案 C)刻意不为非客户端指定的 deadline 布防 overall 上限。
-// ---------------------------------------------------------------------------
+//
+// Evidence: the server.timeout fallback value is propagated via StreamOpen.meta and the
+// worker truncates long streams, while the gateway deliberately does not arm an overall
+// bound for a deadline the client did not specify.
+//
 
-/// 数据/范围假设维度:server.timeout = 2s,6 个 chunk × 0.5s ≈ 3s 的流,
-/// 客户端未指定 x-lite-timeout。契约:流不受 overall deadline 约束
-/// (client_specified=false),应收齐 6 个 chunk 正常结束。当前:worker 在
-/// 2s 处按 meta.deadline_unix_ns 截断,客户端在第 ~4 个 chunk 后收到
-/// error 帧,流被静默截断。
+/// Data/range-assumption dimension: server.timeout = 2s, a stream of 6 chunks × 0.5s ≈ 3s,
+/// with the client not specifying x-lite-timeout. Contract: the stream is not bound by the
+/// overall deadline (client_specified=false) and should collect all 6 chunks and end normally.
+/// Current behavior: the worker truncates at 2s based on meta.deadline_unix_ns, and the client
+/// receives an error frame after roughly the 4th chunk, silently truncating the stream.
 #[tokio::test]
 #[serial]
 async fn test_audit_data_server_timeout_fallback_truncates_long_stream() {
@@ -272,8 +273,8 @@ async fn test_audit_data_server_timeout_fallback_truncates_long_stream() {
         "slowgen must load"
     );
 
-    // No x-lite-timeout header: the client specified NO deadline, so per
-    // 方案 C the stream must not be overall-deadline-bounded at all.
+    // No x-lite-timeout header: the client specified NO deadline, so the stream
+    // must not be overall-deadline-bounded at all.
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{}/v2/models/slowgen/events", base))
@@ -298,9 +299,9 @@ async fn test_audit_data_server_timeout_fallback_truncates_long_stream() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 防过矫 guard + ensemble 流式 tail e2e(B1 修复的两侧边界)
-// ---------------------------------------------------------------------------
+//
+// Anti-overcorrection guard + ensemble streaming tail e2e (both boundaries of the fix)
+//
 
 fn write_ensemble(repo: &std::path::Path, name: &str, yaml: &str) {
     let dir = repo.join(name).join("1");
@@ -354,9 +355,10 @@ async fn read_sse_body(base: &str, model: &str, extra_headers: &[(&str, &str)]) 
     resp.text().await.expect("SSE body read failed")
 }
 
-/// 防过矫 guard:修复「fallback 不下传」后,客户端显式 deadline 必须仍然
-/// 生效——x-lite-timeout: 1 时 ~1s 处被截断(error 帧含 deadline),证明
-/// client_specified 的值依旧经 meta 下传并被 worker/gateway 执行。
+/// Anti-overcorrection guard: after fixing "fallback is not propagated", an explicitly
+/// client-specified deadline must still take effect — with x-lite-timeout: 1 the stream is
+/// truncated at ~1s (error frame contains the deadline), proving the client_specified value
+/// is still propagated via meta and enforced by the worker/gateway.
 #[tokio::test]
 #[serial]
 async fn test_audit_guard_client_timeout_still_truncates_stream() {
@@ -402,9 +404,10 @@ async fn test_audit_guard_client_timeout_still_truncates_stream() {
     );
 }
 
-/// ensemble 流式 tail 同场景 e2e:server.timeout=2s、客户端未指定 deadline,
-/// 经 ensemble 预层(保留 fallback,unary 语义)+ 流式 tail(client 门控)
-/// 的 DAG,6 个 chunk 必须全部到达——tail 的 step meta 不带 fallback 值。
+/// Ensemble streaming tail in the same scenario end-to-end: server.timeout=2s, client does
+/// not specify a deadline, through a DAG with an ensemble pre-layer (keeps the fallback, unary
+/// semantics) + a streaming tail (client-gated); all 6 chunks must arrive — the tail's step
+/// meta does not carry the fallback value.
 #[tokio::test]
 #[serial]
 async fn test_audit_data_ensemble_tail_stream_not_truncated_by_fallback() {
@@ -450,9 +453,9 @@ async fn test_audit_data_ensemble_tail_stream_not_truncated_by_fallback() {
     );
 }
 
-/// ensemble 侧的防过矫 guard:客户端显式 x-lite-timeout: 1 经
-/// EnsembleExecOpts.deadline_client_specified 门控后仍须成为流式 step 的
-/// E5 基值,~1s 截断。
+/// Anti-overcorrection guard on the ensemble side: an explicit client x-lite-timeout: 1,
+/// after gating via EnsembleExecOpts.deadline_client_specified, must still become the streaming
+/// step's base value, truncating at ~1s.
 #[tokio::test]
 #[serial]
 async fn test_audit_guard_ensemble_tail_client_timeout_still_truncates() {

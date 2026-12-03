@@ -52,8 +52,8 @@ impl From<notify::EventKind> for WatchEventKind {
 ///   inside an existing unloaded version dir are ordinary dev churn
 ///   (debug log). A version dir that disappeared is unloaded directly in
 ///   every mode — the files are gone, the worker cannot serve.
-// allow: watcher 循环单点调用的事件处理,参数为事件批/registry/tunables/
-// 触发器等异构运行时部件。
+// allow: the watcher loop's single event-handling call; the parameters are the
+// heterogeneous runtime parts (event batch/registry/tunables/triggers).
 #[allow(clippy::too_many_arguments, clippy::expect_used)]
 pub(super) async fn process_watch_events(
     events: Vec<(PathBuf, WatchEventKind)>,
@@ -141,13 +141,13 @@ pub(super) async fn process_watch_events(
         }
     }
 
-    // L4: prune cooldown entries whose version is no longer loaded. Unload
+    // Prune cooldown entries whose version is no longer loaded. Unload
     // happens via entries the watcher does not own (Admin API, reconcile
     // task, dir-gone below), so the map's owner drops stale keys on every
     // event batch — otherwise it grows monotonically with version churn.
     last_reload.retain(|(m, v), _| registry.get(m, Some(v)).is_some());
 
-    // H3: a config.yaml event whose on-disk content matches a recent config
+    // A config.yaml event whose on-disk content matches a recent config
     // PATCH write is the echo of the PATCH's own atomic rename (or its
     // rollback). The reload decision belongs to the PATCH mode — write_only
     // promised NO reload and apply_reload already ran one — so the watcher
@@ -197,7 +197,7 @@ pub(super) async fn process_watch_events(
             }
         }
 
-        // P0: Check if hot_reload is enabled for this model version.
+        // Check if hot_reload is enabled for this model version.
         // Classification guarantees the version is loaded; a concurrent
         // unload between classification and here is impossible on this task.
         if let Some(mv) = registry.get(&name, Some(&version)) {
@@ -209,7 +209,7 @@ pub(super) async fn process_watch_events(
                 continue;
             }
 
-            // P1: Check hot_reload_patterns - if configured, only reload when matching files change
+            // If hot_reload_patterns is configured, only reload when matching files change
             if !mv.config.hot_reload_patterns.is_empty() {
                 let empty: Vec<PathBuf> = Vec::new();
                 let files = trigger_files.get(&key).unwrap_or(&empty);
@@ -227,7 +227,7 @@ pub(super) async fn process_watch_events(
             }
 
             last_reload.insert(key.clone(), Instant::now());
-            // P3: give live workers a chance to refresh in-process via their
+            // Give live workers a chance to refresh in-process via their
             // on_file_changed hook; fall back to a full worker restart
             // unless every worker of the version reports handled.
             let changed: Vec<String> = trigger_files
@@ -241,7 +241,7 @@ pub(super) async fn process_watch_events(
             // Batch 0: a config.yaml change bypasses the FILE_CHANGED hook —
             // max_batch_size & co. are __init__ constructor parameters that an
             // in-process refresh cannot change; a hook claiming handled would
-            // silently swallow the change (§0.1). config.yaml goes straight to
+            // silently swallow the change. config.yaml goes straight to
             // reload_model (which re-reads disk, validate-then-swap).
             let config_changed = changed.iter().any(|f| {
                 std::path::Path::new(f).file_name().and_then(|n| n.to_str()) == Some("config.yaml")
@@ -315,7 +315,7 @@ pub(super) async fn process_watch_events(
                 }
             }
 
-            // P2: Re-check hot_reload flag after potential unloads
+            // Re-check the hot_reload flag after potential unloads
             if had_unloads {
                 let any_hot_reload = registry
                     .list_loaded()
@@ -391,7 +391,7 @@ pub(super) async fn start_file_watcher(
             Some(res) = notify_rx.recv() => {
                 match res {
                     Ok(event) => {
-                        // P2: Skip collecting events if no hot_reload models
+                        // Skip collecting events if no hot_reload models
                         // (auto mode always forwards — lifecycle events feed
                         // the reconcile task). Manual mode must still forward
                         // while any model is loaded: a removed version dir is

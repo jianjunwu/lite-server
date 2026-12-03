@@ -19,7 +19,7 @@ import { ConfigDiffModal } from './ConfigDiffModal';
 import { buildPatch } from './configDraft';
 
 /**
- * M2 edit state machine (plan §4.3): read → edit (polling paused upstream)
+ * edit state machine: read → edit (polling paused upstream)
  * → diff confirm → PATCH → result branch. Viewers get the read view with a
  * read-only badge instead of the edit entry.
  */

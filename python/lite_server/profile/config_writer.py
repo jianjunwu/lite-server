@@ -1,4 +1,4 @@
-"""Atomic config.yaml rewrite and backup/restore (plan §2.6.1/§2.6.2).
+"""Atomic config.yaml rewrite and backup/restore.
 
 Write: ruamel.yaml round-trip preserves comments/key order/quote style; the
 dump is re-parsed with pyyaml (core dependency) with swept-key assertions and
@@ -128,7 +128,7 @@ def _diff_keys(parsed: dict, expected: dict) -> str:
     )
 
 
-# ---- backup & restore (§2.6.1) ------------------------------------------------
+# ---- backup & restore ------------------------------------------------
 
 
 def backup_path_for(config_path: Path) -> Path:

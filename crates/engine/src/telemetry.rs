@@ -1,31 +1,38 @@
-//! P-TRACE (蓝图 §4.3): 全量 OpenTelemetry——分布式追踪。
+//! Full OpenTelemetry distributed tracing.
 //!
-//! **Rust-only (D8)**：trace 到 Rust 边界止。traceparent/tracestate/baggage 经
-//! 既有 `RequestMeta.headers` map 透传到 Python worker（worker 读 header 关联
-//! trace_id，但不创 span）；proto 零改动。
+//! **Rust-only**: tracing stops at the Rust boundary. traceparent/tracestate/
+//! baggage pass through the existing `RequestMeta.headers` map to the Python
+//! worker (the worker reads headers to correlate trace_id but creates no span);
+//! proto is unchanged.
 //!
-//! **两级 opt-in**：① cargo `telemetry` feature（编译期门控 SDK/exporter/layer，
-//! §6.7）；② 运行时 `telemetry.enabled`（默认 false，零开销）。两级都关时，
-//! [`extract`]/[`inject`] 走全局默认 no-op propagator（空 Context / 不写 header），
-//! 行为与无 OTel 逐字节一致。
+//! **Two-level opt-in**: (1) the cargo `telemetry` feature gates the
+//! SDK/exporter/layer at compile time; (2) runtime `telemetry.enabled` (default
+//! false, zero cost). With both off, [`extract`]/[`inject`] use the global no-op
+//! propagator (empty Context / no headers written), byte-for-byte identical to
+//! running without OTel.
 //!
-//! **D21 单一提取不变式**：HTTP [`extract`]（observability 最外）/ gRPC
-//! `extract_grpc`（interceptor）各一次提取 OTel parent context；HTTP 侧 stash
-//! 入 `OtelParentContext` extension 供 `context_middleware` 读 `trace_cx`，禁止二次 extract。
+//! **Single-extraction invariant**: HTTP [`extract`] (outermost observability) /
+//! gRPC `extract_grpc` (interceptor) each extract the OTel parent context once;
+//! HTTP stashes it in the `OtelParentContext` extension for
+//! `context_middleware` to read `trace_cx`; no second extraction.
 //!
-//! **入站 baggage 清洗（§4.0.7 评审 2.2）**：入站 baggage 不受信——extract 出口
-//! 按 `telemetry.baggage_allowlist`（默认空 = 全拒，拓扑②默认不透传）+ 条目数/
-//! 单条目字节上限清洗，未过白名单的 baggage 不进 Context、不会注入 worker。
+//! **Inbound baggage scrubbing**: inbound baggage is untrusted — the extract
+//! exit applies `telemetry.baggage_allowlist` (default empty = deny all; the
+//! default topology does not forward baggage) plus per-entry byte and total
+//! entry limits; baggage outside the allowlist never enters the Context and is
+//! never injected into the worker.
 //!
-//! **Rust→worker 注入**：[`inject`] 在每个 `RequestMeta` 构建点把当前 span 的
-//! trace context 写入 `headers` map（worker 以 server/step span 为 parent）。
+//! **Rust→worker injection**: [`inject`] writes the current span's trace context
+//! into the `headers` map at every `RequestMeta` construction point (the worker
+//! parents on the server/step span).
 //!
-//! **ensemble 防断裂**：`ensemble::execute_step` 建 child span + [`inject`] 子 step
-//! headers（蓝图 §4.3 P-TRACE「ensemble 接线」）。
+//! **Ensemble continuity**: `ensemble::execute_step` creates a child span and
+//! [`inject`]s the sub-step headers so the trace does not break.
 //!
-//! **停机 flush**：[`shutdown`] 在 server 优雅停机窗口（HTTP/gRPC drain 后）显式调，
-//! `force_flush`+`shutdown` 包 `spawn_blocking` + 超时上限——规避 BSP+Tokio Drop
-//! 死锁（opentelemetry-rust #2715），并防拖住停机。
+//! **Shutdown flush**: [`shutdown`] runs explicitly in the graceful-shutdown
+//! window (after HTTP/gRPC drain), wrapping `force_flush`+`shutdown` in
+//! `spawn_blocking` with a timeout — avoiding the BSP+Tokio Drop deadlock
+//! (opentelemetry-rust #2715) and never stalling shutdown.
 
 pub mod genai_attrs;
 
@@ -79,7 +86,7 @@ impl<'a, 'b, F: Fn(&str) -> Option<&'a str>> opentelemetry::propagation::Extract
 }
 
 /// Carrier adapter over a `RequestMeta.headers` map (Rust→worker injection).
-/// 仅 feature 开启的 `inject` 使用（无 feature 时 inject 为 no-op）。
+/// Used only by the feature-gated `inject` (no-op when the feature is off).
 #[cfg(feature = "telemetry")]
 struct HeadersInjector<'a>(&'a mut HashMap<String, String>);
 
@@ -90,9 +97,9 @@ impl<'a> opentelemetry::propagation::Injector for HeadersInjector<'a> {
     }
 }
 
-/// Extract the inbound OTel parent context from HTTP headers (D21 single-source).
+/// Extract the inbound OTel parent context from HTTP headers.
 /// Returns an empty `Context` when no propagator is configured (telemetry off).
-/// Inbound baggage is scrubbed per the installed `BaggagePolicy` (§4.0.7).
+/// Inbound baggage is scrubbed per the installed `BaggagePolicy`.
 pub fn extract(headers: &http::HeaderMap) -> Context {
     let cx =
         opentelemetry::global::get_text_map_propagator(|p| p.extract(&HeaderExtractor(headers)));
@@ -101,7 +108,7 @@ pub fn extract(headers: &http::HeaderMap) -> Context {
 
 /// Extract the inbound OTel parent context through a caller-provided header
 /// lookup. Transport adapters pass their native metadata map.
-/// Inbound baggage is scrubbed per the installed `BaggagePolicy` (§4.0.7).
+/// Inbound baggage is scrubbed per the installed `BaggagePolicy`.
 pub fn extract_with<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Context {
     let cx = opentelemetry::global::get_text_map_propagator(|p| {
         let extractor = ClosureExtractor(&get);
@@ -111,25 +118,26 @@ pub fn extract_with<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Context {
 }
 
 // ===========================================================================
-// 入站 baggage 清洗（蓝图 §4.0.7 评审 2.2）：入站 baggage 不受信——key 白名单
-// + 单条目字节上限 + 总条目数上限。默认全拒（拓扑②默认不透传 baggage 到
-// worker）；策略由 `otel::init`（feature 开 且 enabled=true）按 `telemetry
-// .baggage_*` 安装，与 propagator 同生命周期。
+// Inbound baggage scrubbing: inbound baggage is untrusted — key allowlist +
+// per-entry byte limit + total entry limit. Deny-all by default (the default
+// topology does not forward baggage to the worker); the policy is installed by
+// `otel::init` (feature on and enabled=true) from `telemetry.baggage_*`, with
+// the same lifetime as the propagator.
 // ===========================================================================
 
-/// 入站 baggage 清洗策略（见上）。
+/// Inbound baggage scrubbing policy (see above).
 #[derive(Debug, Clone)]
 struct BaggagePolicy {
-    /// key 白名单（精确匹配）；空 = 全拒。
+    /// Key allowlist (exact match); empty = deny all.
     allowlist: Vec<String>,
-    /// 最大保留条目数（白名单命中后按序截断）。
+    /// Maximum entries kept (allowlist hits are truncated in order).
     max_entries: usize,
-    /// 单条目（key+value）字节上限，超限条目丢弃。
+    /// Per-entry (key+value) byte limit; oversize entries are dropped.
     max_entry_bytes: usize,
 }
 
 impl Default for BaggagePolicy {
-    /// 未安装策略时的兜底：全拒（deny-all）。
+    /// Fallback when no policy is installed: deny-all.
     fn default() -> Self {
         Self {
             allowlist: Vec::new(),
@@ -141,13 +149,16 @@ impl Default for BaggagePolicy {
 
 static BAGGAGE_POLICY: once_cell::sync::OnceCell<BaggagePolicy> = once_cell::sync::OnceCell::new();
 
-/// 当前策略引用：init 已安装用安装的，否则默认全拒（feature 关/单测直调）。
+/// Current policy reference: the installed one when init ran, otherwise
+/// deny-all (feature off / direct unit tests).
 fn baggage_policy() -> &'static BaggagePolicy {
     BAGGAGE_POLICY.get_or_init(BaggagePolicy::default)
 }
 
-/// 按策略清洗 Context 内 baggage（纯函数，无 SDK propagator 也可单测）。
-/// 只保留白名单条目，按序截断条目数、丢弃超限条目；空 baggage 快速返回。
+/// Scrub baggage inside a Context according to the policy (pure function, unit-
+/// testable without an SDK propagator). Keeps only allowlisted entries,
+/// truncates the count in order, drops oversize entries; empty baggage returns
+/// fast.
 fn scrub_baggage_with(cx: Context, policy: &BaggagePolicy) -> Context {
     use opentelemetry::baggage::BaggageExt;
     let bag = cx.baggage();
@@ -171,14 +182,16 @@ fn scrub_baggage_with(cx: Context, policy: &BaggagePolicy) -> Context {
 }
 
 /// Inject the **current** trace context into `RequestMeta.headers` so the Python
-/// worker can correlate (it reads `traceparent`, creates no span — D8). Overwrites
+/// worker can correlate (it reads `traceparent`, creates no span). Overwrites
 /// any client-supplied propagation headers with the active server/step span, giving
 /// the worker the correct parent. No-op when telemetry is off (no propagator).
 ///
-/// 对账修复（e2e 举证）：优先取**当前 tracing span** 的 OTel context——生产
-/// 路径中 instrumented inference span 的 context；仅在其无效时回退线程 attach
-/// 的 `Context::current()`（单元测试/特殊场景）。原实现只用后者，而生产从不
-/// attach → 注入静默空转（HTTP 仅因原始 header 透传而"碰巧正确"）。
+/// Reconciliation fix (e2e evidence): prefer the **current tracing span's**
+/// OTel context — the instrumented inference span in production; only when it
+/// is invalid fall back to the thread-attached `Context::current()` (unit
+/// tests/special cases). The old implementation used only the latter, while
+/// production never attaches → injection silently did nothing (HTTP only
+/// "happened to be right" because the raw headers passed through).
 #[cfg(not(feature = "telemetry"))]
 pub fn inject(_headers: &mut HashMap<String, String>) {}
 
@@ -197,7 +210,7 @@ pub fn inject(headers: &mut HashMap<String, String>) {
     });
 }
 
-/// C4 (OTel metrics SDK): record a request-duration observation on the OTel
+/// OTel metrics SDK: record a request-duration observation on the OTel
 /// histogram (status-family attribute). Recorded within the request's span path
 /// so that — once the SDK populates exemplar reservoirs — the data point carries a
 /// trace_id (metrics→trace jump). Overlay on the prometheus pipeline; no-op when
@@ -230,9 +243,10 @@ pub fn link_parent(span: &tracing::Span, parent: &Context) {
     use opentelemetry::trace::TraceContextExt;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
     span.set_parent(parent.clone());
-    // 对账 A5（蓝图 §4.3「日志关联」）：OTel layer 活跃时把 trace_id/span_id
-    // 落成 span 字段——纯文本 fmt 日志在 span 作用域内自动带出。未启用/未
-    // 采样时 span_context 非法，跳过（字段保持 Empty）。
+    // When the OTel layer is active, record trace_id/span_id as span fields so
+    // plain-text fmt logs within the span scope pick them up automatically. When
+    // tracing is off or the span is unsampled, span_context is invalid, so skip
+    // (fields stay Empty).
     let cx = span.context();
     let otel_span = cx.span();
     let sc = otel_span.span_context();
@@ -286,7 +300,7 @@ mod otel {
         Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
     > = std::sync::RwLock::new(None);
 
-    /// OTLP auth metadata (评审低#17) built once from `telemetry.otlp_headers`.
+    /// OTLP auth metadata built once from `telemetry.otlp_headers`.
     fn build_metadata(cfg: &TelemetryConfig) -> tonic::metadata::MetadataMap {
         let mut metadata = tonic::metadata::MetadataMap::new();
         for (k, v) in &cfg.otlp_headers {
@@ -314,12 +328,14 @@ mod otel {
         builder.build()
     }
 
-    /// 按端点类别独立采样（蓝图 §4.3 评审 2.2）：health/admin 探活高频 span 用
-    /// `health_admin_sample_ratio`（默认 0，防探活刷 collector 配额），其余端点
-    /// 用 `sample_ratio`。依据 span 创建时的 `endpoint.class` 属性分流（HTTP
-    /// `http.server` span 按路径 stamp；无属性 → 默认比率——gRPC handler span
-    /// 全为 inference 类，不 stamp）。根判定委托 `TraceIdRatioBased`；外层
-    /// `ParentBased` 保持父采样位语义。
+    /// Independent sampling per endpoint class: high-frequency health/admin
+    /// probe spans use `health_admin_sample_ratio` (default 0, preventing probes
+    /// from burning the collector quota), other endpoints use `sample_ratio`.
+    /// Routing is by the `endpoint.class` attribute set at span creation (HTTP
+    /// `http.server` spans stamp it by path; no attribute → default ratio — gRPC
+    /// handler spans are all inference-class and do not stamp). Root decisions
+    /// delegate to `TraceIdRatioBased`; the outer `ParentBased` preserves the
+    /// parent sampling bit.
     #[derive(Debug, Clone)]
     pub(super) struct PerClassSampler {
         pub(super) default_ratio: f64,
@@ -356,10 +372,11 @@ mod otel {
         }
     }
 
-    /// 对账 A5（蓝图 §4.3 评审 2.2「dropped-spans 计数 + 导出失败计数桥接
-    /// /metrics」）：装饰 OTLP exporter——成功按 batch 大小计 exported、失败
-    /// 计 failures。BSP 队列满丢弃不可直接观测，以 ended−exported 差值逼近。
-    /// 泛型化 inner 以便测试注入 fake。
+    /// Decorates the OTLP exporter to bridge dropped-span and export-failure
+    /// counts to /metrics: a success counts `exported` by batch size, a failure
+    /// counts failures. Dropped spans from a full BSP queue are not directly
+    /// observable, so `ended − exported` approximates them. The inner exporter
+    /// is generic so tests can inject a fake.
     #[derive(Debug)]
     pub struct CountingExporter<E> {
         pub inner: E,
@@ -394,7 +411,8 @@ mod otel {
         }
     }
 
-    /// 配对的 processor 装饰：on_end 计 spans_ended（进入导出管线的总量）。
+    /// Paired processor decorator: on_end counts spans_ended (total entering
+    /// the export pipeline).
     #[derive(Debug)]
     pub struct CountingProcessor<P> {
         pub inner: P,
@@ -466,9 +484,10 @@ mod otel {
             .with_batch_config(batch_config)
             .build();
 
-        // ParentBased(root=PerClassSampler)：honour 入站采样位；根 span 按
-        // endpoint.class 分流——health/admin 用 health_admin_sample_ratio
-        // （默认 0，防探活刷 collector 配额，评审 2.2），其余用 sample_ratio。
+        // ParentBased(root=PerClassSampler): honour the inbound sampling bit;
+        // root spans route by endpoint.class — health/admin use
+        // health_admin_sample_ratio (default 0, so probes do not burn the
+        // collector quota), everything else uses sample_ratio.
         let sampler = Sampler::ParentBased(Box::new(PerClassSampler {
             default_ratio: cfg.sample_ratio,
             health_admin_ratio: cfg.health_admin_sample_ratio,
@@ -484,7 +503,7 @@ mod otel {
         let tracer = provider.tracer("lite-server");
         *TRACER_PROVIDER.write().unwrap_or_else(|e| e.into_inner()) = Some(provider);
 
-        // ---- global propagator: W3C tracecontext + baggage (D21 single-source) ----
+        // ---- global propagator: W3C tracecontext + baggage ----
         use opentelemetry::propagation::TextMapCompositePropagator;
         use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
         let propagator = TextMapCompositePropagator::new(vec![
@@ -493,8 +512,9 @@ mod otel {
         ]);
         opentelemetry::global::set_text_map_propagator(propagator);
 
-        // 入站 baggage 清洗策略与 propagator 同生命周期安装（§4.0.7 评审 2.2）。
-        // set 失败（已初始化）不影响——策略幂等，单测进程内可能已 pin 默认值。
+        // Install the inbound baggage scrubbing policy with the propagator's
+        // lifetime. A failed set (already initialized) is harmless — the policy
+        // is idempotent and a test process may have pinned the default already.
         let _ = super::BAGGAGE_POLICY.set(super::BaggagePolicy {
             allowlist: cfg.baggage_allowlist.clone(),
             max_entries: cfg.baggage_max_entries,
@@ -503,12 +523,12 @@ mod otel {
 
         let layer = tracing_opentelemetry::layer().with_tracer(tracer);
 
-        // ---- C4: OTel metrics SDK (overlay) — exemplar-ready plumbing ----
+        // ---- OTel metrics SDK (overlay) — exemplar-ready plumbing ----
         // OTLP/gRPC MetricExporter → PeriodicReader (own thread) → MeterProvider.
         // The request-duration histogram is recorded within the active span (see
         // [`super::record_request_duration`]), which is the exemplar capture point.
         // NOTE: opentelemetry_sdk 0.30.0 stubs exemplar reservoirs (`exemplars: vec![]`);
-        // real exemplar emission needs an SDK upgrade (tracked follow-up, 蓝图 C4).
+        // real exemplar emission needs an SDK upgrade (tracked follow-up).
         if cfg.metrics_enabled {
             match opentelemetry_otlp::MetricExporter::builder()
                 .with_tonic()
@@ -549,8 +569,8 @@ mod otel {
         // force_flush + shutdown on a blocking thread, capped by a timeout. The
         // provider is held in a static; clone (Arc-backed) so the closure is 'static.
         // spawn_blocking avoids occupying a runtime worker while the BSP drains, and
-        // the timeout bounds the graceful-shutdown window (蓝图 §4.3 force_flush 带超时).
-        // B3: take the provider OUT — the slot must be empty so a later
+        // the timeout bounds the graceful-shutdown window.
+        // Take the provider OUT — the slot must be empty so a later
         // re-init installs a fresh one (OnceCell semantics kept the corpse).
         let tracer_provider = TRACER_PROVIDER
             .write()
@@ -569,7 +589,7 @@ mod otel {
             });
             let _ = tokio::time::timeout(Duration::from_secs(5), stop).await;
         }
-        // C4: flush + shut down the OTel metrics provider (own-thread reader).
+        // Flush + shut down the OTel metrics provider (own-thread reader).
         let meter_provider = METER_PROVIDER
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -587,8 +607,9 @@ mod otel {
 #[cfg(feature = "telemetry")]
 pub use otel::{init, shutdown};
 
-/// G2 (批次 4):OTel 流式镜像记录——no-op 安全(无 SDK / telemetry 关闭时
-/// 全局 meter 是 no-op,调用零开销)。与 record_request_duration 同模式。
+/// OTel streaming mirror recording — no-op safe (without an SDK or with
+/// telemetry off, the global meter is a no-op, so calls cost nothing). Same
+/// pattern as record_request_duration.
 static STREAM_TTFT: once_cell::sync::OnceCell<opentelemetry::metrics::Histogram<f64>> =
     once_cell::sync::OnceCell::new();
 static STREAM_TBT: once_cell::sync::OnceCell<opentelemetry::metrics::Histogram<f64>> =
@@ -620,7 +641,7 @@ pub fn record_stream_tbt(protocol: &str, seconds: f64) {
     histogram.record(seconds, &[KeyValue::new("protocol", protocol.to_string())]);
 }
 
-/// stream_kind 是 S5 的 6 值封闭枚举(与 Prometheus 侧一致)。
+/// stream_kind is the closed 6-value enum for streams (matching the Prometheus side).
 pub fn record_stream_duration(stream_kind: &str, seconds: f64) {
     use opentelemetry::KeyValue;
     let histogram = STREAM_DURATION.get_or_init(|| {
@@ -649,10 +670,10 @@ pub fn record_stream_chunks(protocol: &str, count: u64) {
 mod tests {
     use super::*;
 
-    // ===== G2 (批次 4):OTel 流式镜像 no-op 安全 =====
+    // ===== OTel streaming mirror no-op safety =====
 
-    /// 无 SDK / telemetry 关闭时全局 meter 是 no-op——四个镜像记录调用
-    /// 不 panic、不产生副作用,零开销。
+    /// Without an SDK or with telemetry off, the global meter is a no-op — the
+    /// four mirror recording calls neither panic nor cause side effects.
     #[test]
     fn record_stream_metrics_noop_safe() {
         record_stream_ttft("sse", 0.05);
@@ -672,7 +693,7 @@ mod tests {
         assert_eq!(headers.get("x-keep"), Some(&"v".to_string()));
     }
 
-    // ===== 入站 baggage 清洗（§4.0.7 评审 2.2，scrub_baggage_with 纯函数）=====
+    // ===== Inbound baggage scrubbing (scrub_baggage_with pure function) =====
 
     fn cx_with_baggage(items: &[(&str, &str)]) -> Context {
         use opentelemetry::baggage::{Baggage, BaggageExt};
@@ -690,7 +711,8 @@ mod tests {
 
     #[test]
     fn scrub_default_policy_denies_all() {
-        // 默认策略（空白名单）全拒——拓扑②默认不透传。
+        // The default policy (empty allowlist) denies all — the default
+        // topology does not forward.
         let cx = cx_with_baggage(&[("tenant", "acme"), ("user_id", "u1")]);
         assert!(baggage_keys(&scrub_baggage_with(cx, &BaggagePolicy::default())).is_empty());
     }
@@ -727,7 +749,7 @@ mod tests {
         assert_eq!(baggage_keys(&scrub_baggage_with(cx, &policy)), ["b"]);
     }
 
-    // ===== PerClassSampler：health/admin 独立采样（蓝图 §4.3 评审 2.2）=====
+    // ===== PerClassSampler: independent health/admin sampling =====
 
     #[cfg(feature = "telemetry")]
     fn sample_decision(
@@ -750,7 +772,8 @@ mod tests {
     #[cfg(feature = "telemetry")]
     #[test]
     fn health_admin_spans_use_independent_ratio() {
-        // default=1.0（全采）+ health_admin=0.0 → health/admin 全丢、其余全采。
+        // default=1.0 (sample all) + health_admin=0.0 → drop health/admin,
+        // sample the rest.
         let sampler = super::otel::PerClassSampler {
             default_ratio: 1.0,
             health_admin_ratio: 0.0,
@@ -768,14 +791,14 @@ mod tests {
             sample_decision(&sampler, &class("inference")),
             RecordAndSample
         );
-        // 无 endpoint.class 属性 → 默认比率。
+        // No endpoint.class attribute → default ratio.
         assert_eq!(sample_decision(&sampler, &[]), RecordAndSample);
     }
 
     #[cfg(feature = "telemetry")]
     #[test]
     fn health_admin_ratio_is_independent_of_default_ratio() {
-        // 反向：default=0.0 + health_admin=1.0 → health 采、inference 丢。
+        // Reverse: default=0.0 + health_admin=1.0 → sample health, drop inference.
         let sampler = super::otel::PerClassSampler {
             default_ratio: 0.0,
             health_admin_ratio: 1.0,
@@ -896,8 +919,9 @@ mod tests {
         );
     }
 
-    /// 蓝图 §4.0.7 评审 2.2：入站 baggage 不受信——经 BaggagePropagator 提取后
-    /// 必须过白名单清洗；默认策略（空白名单）全拒，任何条目不得进入 Context。
+    /// Inbound baggage is untrusted — after BaggagePropagator extraction it
+    /// must pass the allowlist scrub; the default policy (empty allowlist)
+    /// denies all, so no entry may enter the Context.
     #[cfg(feature = "telemetry")]
     #[test]
     fn inbound_baggage_is_not_allowlisted() {
@@ -925,7 +949,7 @@ mod tests {
         );
     }
 
-    /// W3C 铁律 (蓝图 §4.3): an invalid traceparent (all-zero trace id / bad hex)
+    /// W3C rule: an invalid traceparent (all-zero trace id / bad hex)
     /// MUST be discarded — the request restarts its own trace rather than joining
     /// a bogus one.
     #[cfg(feature = "telemetry")]
@@ -957,8 +981,8 @@ mod tests {
 
 #[cfg(all(test, feature = "telemetry"))]
 mod otel_health_tests {
-    //! 对账 A5：导出健康计数（CountingExporter/CountingProcessor）+ span
-    //! trace_id/span_id 字段（日志关联）。
+    //! Export health counting (CountingExporter/CountingProcessor) + span
+    //! trace_id/span_id fields (log correlation).
     use super::otel::{CountingExporter, CountingProcessor};
     use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
     use opentelemetry_sdk::trace::{SpanData, SpanExporter, SpanProcessor};
@@ -1059,8 +1083,8 @@ mod otel_health_tests {
         );
     }
 
-    /// link_parent 在 OTel layer 活跃时把 trace_id/span_id record 到 span
-    /// 字段上（fmt 日志据此自动带出）。
+    /// link_parent records trace_id/span_id on span fields when the OTel layer
+    /// is active (fmt logs pick them up automatically).
     #[test]
     fn link_parent_records_trace_ids_when_layer_active() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -1145,7 +1169,8 @@ mod otel_health_tests {
         );
     }
 
-    /// 无 OTel layer 时 link_parent 不 record（字段保持 Empty，不 panic）。
+    /// Without an OTel layer, link_parent records nothing (fields stay Empty,
+    /// no panic).
     #[test]
     fn link_parent_without_layer_is_noop() {
         let span = tracing::info_span!(
@@ -1154,12 +1179,14 @@ mod otel_health_tests {
             span_id = tracing::field::Empty,
         );
         super::link_parent(&span, &opentelemetry::Context::new());
-        // 无断言——不 panic 即通过（invalid span_context 跳过 record）。
+        // No assertion — passing means no panic (invalid span_context skips
+        // recording).
     }
 }
 
-/// §6.7 解析面 property 测试（proptest）：入站 baggage 清洗的安全不变式——
-/// 白名单外零泄漏、条数/字节上限、值不篡改、幂等。不依赖 SDK（纯函数）。
+/// Parser property tests (proptest): safety invariants of inbound baggage
+/// scrubbing — zero leakage outside the allowlist, entry/byte limits, values
+/// never altered, idempotence. SDK-independent (pure function).
 #[cfg(test)]
 mod prop_tests {
     use super::*;
@@ -1167,7 +1194,8 @@ mod prop_tests {
     use proptest::prelude::*;
     use std::collections::HashMap as StdMap;
 
-    /// 低基数 key（碰撞频繁，白名单命中/未命中都覆盖）+ 少量任意串。
+    /// Low-cardinality keys (frequent collisions, covering allowlist hits and
+    /// misses) + a few arbitrary strings.
     fn arb_key() -> impl Strategy<Value = String> {
         prop_oneof![
             4 => "[a-c]{1,4}",
@@ -1195,8 +1223,10 @@ mod prop_tests {
     }
 
     proptest! {
-        /// 清洗不变式全集：保留 key ⊆ 白名单；条数 ≤ max_entries；单条 ≤ max_entry_bytes；
-        /// 保留值 = 该 key 最终输入值（不篡改）；保留条数 = min(符合条件条数, max_entries)。
+        /// Full scrubbing invariant set: kept keys ⊆ allowlist; count ≤
+        /// max_entries; per-entry ≤ max_entry_bytes; kept value = that key's
+        /// final input value (unmodified); kept count = min(eligible count,
+        /// max_entries).
         #[test]
         fn scrub_invariants(
             entries in arb_entries(),
@@ -1205,7 +1235,8 @@ mod prop_tests {
             max_entries in 0usize..8,
             max_entry_bytes in 0usize..48,
         ) {
-            // 白名单 = 输入 key 的策略驱动子集 + 额外 key（覆盖命中与未命中）
+            // Allowlist = a policy-driven subset of input keys + extra keys
+            // (covering hits and misses)
             let mut allowlist: Vec<String> = entries
                 .iter()
                 .zip(&allow_flags)
@@ -1215,8 +1246,9 @@ mod prop_tests {
             allowlist.extend(extra_allow);
             let policy =
                 BaggagePolicy { allowlist: allowlist.clone(), max_entries, max_entry_bytes };
-            // Baggage 自身会拒收非法 key（如空 key）——以实际进入 Baggage 的内容为
-            // 输入基准，不变式刻画"清洗输出 vs 清洗输入"。
+            // Baggage itself rejects invalid keys (e.g. empty keys), so use what
+            // actually entered Baggage as the input baseline; the invariants
+            // describe "scrub output vs scrub input".
             let cx = cx_of(&entries);
             let input = map_of(&cx);
             let kept = map_of(&scrub_baggage_with(cx, &policy));
@@ -1233,7 +1265,8 @@ mod prop_tests {
             prop_assert_eq!(kept.len(), eligible.min(max_entries));
         }
 
-        /// 幂等：清洗输出再清洗内容不变（保留条目天然全过策略）。
+        /// Idempotence: scrubbing the output again changes nothing (kept
+        /// entries pass the policy by construction).
         #[test]
         fn scrub_idempotent(
             entries in arb_entries(),
@@ -1250,7 +1283,8 @@ mod prop_tests {
             prop_assert_eq!(map_of(&once), map_of(&twice));
         }
 
-        /// 默认策略（空白名单）对任意输入全拒——拓扑②默认不透传。
+        /// The default policy (empty allowlist) denies every input — the
+        /// default topology does not forward.
         #[test]
         fn default_policy_denies_everything(entries in arb_entries()) {
             prop_assert!(

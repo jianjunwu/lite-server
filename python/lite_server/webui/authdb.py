@@ -95,7 +95,7 @@ MIGRATIONS: list[str] = [
         attempts INTEGER NOT NULL DEFAULT 0
     )
     """,
-    # v6: ownership records (M2) — who created a model version and who owns
+    # v6: ownership records — who created a model version and who owns
     # an in-flight chunked-upload session, per proxied instance. The first
     # committer owns a version; force-overwrite does not transfer ownership.
     # Versions with no record (pre-v6, direct writes) fall to the admin-only

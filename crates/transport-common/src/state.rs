@@ -24,36 +24,40 @@ pub struct AppState {
     pub registry: Arc<ModelRegistry>,
     pub worker_manager: Arc<WorkerManager>,
     pub inference_queue: Arc<InferenceQueue>,
-    /// Narrow dependency handle for inference/ensemble execution (H3).
+    /// Narrow dependency handle for inference/ensemble execution.
     /// Consumers clone the `Arc` instead of importing the HTTP state type.
     pub(crate) inference: Arc<InferenceDeps>,
     pub config: Config,
-    /// M5: CLI overrides captured at startup. Drives `/v2/server/config`
+    /// CLI overrides captured at startup. Drives `/v2/server/config`
     /// source labels ("cli"); empty when constructed by tests or the embedded
     /// (non-CLI) entry point. Injected post-`new` like `shutdown_state`.
     pub cli_overrides: engine::config::CliOverrides,
     pub repo_path: PathBuf,
     pub alert_engine: Arc<AlertEngine>,
     pub shutdown_state: Arc<ShutdownState>,
-    /// C3 (P4-2): set true at the start of graceful shutdown so /livez, /readyz
-    /// fail (LB摘流) and new inference is rejected with 503 while in-flight work
-    /// drains. Defaults false; overridden by start_http_server.
+    /// Set true at the start of graceful shutdown so /livez and /readyz fail
+    /// (the load balancer drains traffic) and new inference is rejected with
+    /// 503 while in-flight work drains. Defaults false; overridden by
+    /// start_http_server.
     pub draining: Arc<AtomicBool>,
     pub callback_runner: Arc<CallbackRunner>,
     pub has_hot_reload: Arc<AtomicBool>,
     pub rate_limiter: Arc<RateLimiter>,
-    /// P-FLOW (§4.0.9): global in-flight admission cap for inference
+    /// Global in-flight admission cap for inference
     /// requests. Health/admin traffic is exempt (enforced by the HTTP
     /// middleware / gRPC handler which classify the endpoint).
     pub admission: AdmissionCounter,
-    /// D27 审计的 key 指纹来源。默认全 Unconfigured（admin fail-closed），
-    /// 启动路径以解析后的实例覆盖（http/mod.rs）——直构 AppState 的单测
-    /// 无需注入也能用（指纹字段为 None）。
+    /// Source of the key fingerprint used by the audit trail. Defaults to all
+    /// Unconfigured (admin fail-closed); the startup path overrides it with the
+    /// resolved instance (http/mod.rs). Unit tests that construct AppState
+    /// directly can use it without injection (the fingerprint field is None).
     pub access_control: Arc<engine::access_control::AccessControl>,
-    /// openai-compact(/v1) 专属鉴权门。默认 None（不启用，/v1 现状公开）；
-    /// 启动路径经 OpenaiAuthGate::build 解析后覆盖（http/mod.rs）——单测
-    /// 直构 AppState 后自行注入。只被 /v1 路由 handler 入口的
-    /// check_openai_gate 消费，其他路由不读。
+    /// Authentication gate dedicated to openai-compact (v1). Defaults to None
+    /// (disabled; /v1 is currently public). The startup path overrides it after
+    /// OpenaiAuthGate::build resolves it (http/mod.rs); unit tests that
+    /// construct AppState directly inject it themselves. It is consumed only by
+    /// check_openai_gate at the /v1 route handler entry point; other routes do
+    /// not read it.
     pub openai_auth: Option<Arc<engine::access_control::OpenaiAuthGate>>,
     /// The single client-protocol registry. Codecs are registered here by the
     /// composition root; handlers resolve detection, decoding, encoding, and
@@ -65,8 +69,9 @@ pub struct AppState {
 }
 
 impl AppState {
-    // allow: 构造器参数与字段一一对应(共享状态组装),收参数对象等于再定义
-    // 一个同形 struct,无消歧收益。
+    // allow: constructor parameters map one-to-one to fields (shared-state
+    // assembly); taking a parameter object would just redefine an identically
+    // shaped struct with no clarity benefit.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         registry: Arc<ModelRegistry>,
@@ -79,7 +84,7 @@ impl AppState {
         rate_limiter: Arc<RateLimiter>,
     ) -> Self {
         // Canonicalized here, at the boundary where this path becomes an
-        // identity: the H3 config-write suppression ledger keys on
+        // identity: the config-write suppression ledger keys on
         // `repo_path.join(model).join(version).join("config.yaml")` while the
         // watcher looks the entry back up under ITS canonicalized root. Taking
         // the configured path verbatim (a relative `./model_repo` by default)
@@ -87,7 +92,7 @@ impl AppState {
         // `config::resolve_repo_path`.
         let repo_path = engine::config::resolve_repo_path(repo_path);
         let admission = AdmissionCounter::new(config.server.max_inflight);
-        // Round2 B5: thresholds from config.alerts (defaults = legacy hardcoded).
+        // Thresholds from config.alerts (defaults = legacy hardcoded).
         let alert_thresholds = AlertThresholds {
             queue_depth_warning: config.alerts.queue_depth_warning,
             queue_depth_critical: config.alerts.queue_depth_critical,

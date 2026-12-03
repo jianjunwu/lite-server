@@ -225,7 +225,7 @@ class TestBidiChunkSerialization:
         assert parsed.open.initial_data == b"audio_header"
 
     def test_bidi_open_carries_headers(self):
-        # Task C: BidiOpen.headers carries B3 hints / canary / auth carriers
+        # BidiOpen.headers carries envelope hints / canary / auth carriers
         # (parity with StreamInferRequest.headers). Round-trips via BidiChunk.
         chunk = BidiChunk(
             stream_id="bidi-1",

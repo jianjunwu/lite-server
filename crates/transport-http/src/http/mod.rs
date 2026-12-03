@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 async fn disable_keepalive_middleware(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
-    // F-04: never rewrite the Connection header on a 101 upgrade — replacing
+    // Never rewrite the Connection header on a 101 upgrade — replacing
     // `Connection: Upgrade` with `close` breaks the WS handshake (RFC 6455
     // §4.2.2 requires the Upgrade token in the 101 response).
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
@@ -47,7 +47,7 @@ async fn disable_keepalive_middleware(request: Request, next: Next) -> Response 
     response
 }
 
-/// L2 (resource-leak-plan): request-body idle timeout (slowloris-body guard).
+/// Request-body idle timeout (slowloris-body guard).
 /// tower-http's TimeoutBody is an IDLE timeout — the timer resets on every
 /// body frame, so large uploads are unaffected while bytes flow; a stalled
 /// body surfaces TimeoutError to the extractor (4xx-class response). h2
@@ -69,7 +69,7 @@ async fn request_body_timeout_middleware(
 pub use crate::request_context::RequestId;
 
 /// Fallback for unmatched routes. A `/v2/models/<model>/<tail>` path that no
-/// exact route matched is dispatched as a custom `@route` (phase 2); everything
+/// exact route matched is dispatched as a custom `@route`; everything
 /// else returns the standardized 404. (A catch-all `/{*tail}` route is rejected
 /// by matchit because `:model_name` already has deeper registered children, so
 /// custom-route dispatch rides the fallback instead.)
@@ -77,7 +77,7 @@ pub(crate) async fn route_fallback(
     State(state): State<Arc<AppState>>,
     request: Request,
 ) -> Response {
-    // F-17: render errors in the request's protocol — a KServe V2 dataplane
+    // Render errors in the request's protocol — a KServe V2 dataplane
     // URL (/v2/...) must get the flat `{"error": "<message>"}` body, not the
     // nested Legacy shape Triton clients don't parse.
     let protocol = if request.uri().path().starts_with("/v2/") {
@@ -102,7 +102,7 @@ pub(crate) async fn route_fallback(
         .await
         .map(|q| q.0)
         .unwrap_or_default();
-    // RN-13 (D9-A): the admission transfer cell — a streaming custom route
+    // The admission transfer cell — a streaming custom route
     // moves the guard into its response body so the slot is held for the
     // stream's lifetime.
     let admission_slot = parts
@@ -111,7 +111,7 @@ pub(crate) async fn route_fallback(
         .cloned()
         .unwrap_or_default();
     let method = parts.method.clone();
-    // P-MW: read the RequestContext filled by context_middleware (the
+    // Read the RequestContext filled by context_middleware (the
     // from_http_parts fallback only fires when the middleware is absent).
     let cx = parts
         .extensions
@@ -126,7 +126,7 @@ pub(crate) async fn route_fallback(
         });
     let headers = parts.headers.clone();
 
-    // F-06: match the custom route BEFORE reading the body — an unmatched
+    // Match the custom route BEFORE reading the body — an unmatched
     // tail is a 404 (and a wrong method a 405) regardless of body size, and
     // an oversized body must not be read for a request that will be rejected.
     let resolved = match crate::http::handlers::resolve_custom_route(
@@ -145,7 +145,7 @@ pub(crate) async fn route_fallback(
 
     let body = match axum::body::to_bytes(body, ROUTE_BODY_LIMIT).await {
         Ok(b) => b,
-        // F-06: an over-limit body is 413, not a generic 500.
+        // An over-limit body is 413, not a generic 500.
         Err(e) => return fallback_err(map_route_body_error(e)),
     };
 
@@ -167,7 +167,7 @@ pub(crate) async fn route_fallback(
     }
 }
 
-/// F-06: map a `to_bytes` failure on the custom-route body read — an
+/// Map a `to_bytes` failure on the custom-route body read — an
 /// over-limit body (`LengthLimitError` in the source chain) is
 /// `PayloadTooLarge` (413); anything else stays a 500.
 fn map_route_body_error(e: axum::Error) -> AppError {
@@ -189,7 +189,7 @@ fn map_route_body_error(e: axum::Error) -> AppError {
 const ROUTE_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
 /// Fallback for unmatched methods on matched routes — standardized 405 body.
-/// F-17: protocol-aware like route_fallback (KServe flat body on /v2/ paths).
+/// Protocol-aware like route_fallback (KServe flat body on /v2/ paths).
 pub(crate) async fn method_not_allowed_fallback(uri: axum::http::Uri) -> ProtocolError {
     let protocol = if uri.path().starts_with("/v2/") {
         crate::protocol::ApiProtocol::Kserve
@@ -223,9 +223,9 @@ async fn observability_middleware(mut request: Request, next: Next) -> Response 
         .extensions_mut()
         .insert(RequestId(request_id.clone()));
 
-    // P-TRACE (蓝图 §4.2/§4.3): single-source OTel parent extraction (D21). The
-    // extracted context is stashed for `context_middleware` → `trace_cx`, and links
-    // the http.server span to the inbound trace so the request becomes a child.
+    // Single-source OTel parent extraction. The extracted context is stashed for
+    // `context_middleware` → `trace_cx`, and links the http.server span to the
+    // inbound trace so the request becomes a child.
     let parent = crate::telemetry::extract(request.headers());
     request
         .extensions_mut()
@@ -233,8 +233,9 @@ async fn observability_middleware(mut request: Request, next: Next) -> Response 
 
     // http.server span (http.method/route/status). The handler's `inference` span
     // nests under it (ambient); worker RequestMeta injection uses the active span.
-    // `endpoint.class` 在创建时 stamp——B4 分类采样器（health/admin 独立比率）
-    // 只能看到 span 创建时的属性，后 record 的不可见。
+    // `endpoint.class` is stamped at creation — the classified sampler (separate
+    // ratios for health/admin) only sees attributes present when the span is
+    // created; later-recorded ones are invisible.
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let protocol = if path.starts_with("/v1/") {
@@ -277,30 +278,30 @@ async fn observability_middleware(mut request: Request, next: Next) -> Response 
     response
 }
 
-/// P4-2: in-flight accounting for the graceful-shutdown `pending` count — inc on
+/// In-flight accounting for the graceful-shutdown `pending` count — inc on
 /// entry, dec when the response is produced. Placed outermost so it spans the
 /// full request. For SSE/WebSocket the response is produced when headers are
 /// sent, so an active long-lived stream stops counting; the actual stream drain
 /// is handled by axum's graceful shutdown + the graceful_timeout backstop, this
-/// counter is observability only (it was a no-op for HTTP before P4-2).
+/// counter is observability only.
 async fn inflight_middleware(
     state: State<Arc<crate::server::ShutdownState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    // RN-8: RAII — a handler panic must still decrement (see pending_guard).
+    // RAII — a handler panic must still decrement (see pending_guard).
     let _guard = state.pending_guard();
     next.run(request).await
 }
 
-/// P-FLOW (§4.0.9): global in-flight admission for *inference* requests.
+/// Global in-flight admission for *inference* requests.
 /// Placed inside observability (so the 503 carries x-request-id). Only the
 /// [`AdmissionPriority::Inference`](crate::admission::AdmissionPriority) tier
 /// is counted against the cap; the System tier (health probes, admin control
 /// plane) bypasses it so probes stay reachable under load. When
 /// `max_inflight` is 0 (unlimited, the default) this is a pass-through.
 ///
-/// RN-13 (D9-A): the guard is parked in an `AdmissionSlot` cell — a clone
+/// The guard is parked in an `AdmissionSlot` cell — a clone
 /// rides the request extensions, one stays in this scope. Streaming handlers
 /// take the guard into their feed/writer task so the slot is held for the
 /// stream's lifetime; for unary nobody takes it and the guard drops here,
@@ -313,7 +314,7 @@ async fn admission_middleware(
     if admission.cap() == 0 {
         return next.run(request).await;
     }
-    // B4: CORS preflight (OPTIONS) is unauthenticated and must never consume an
+    // CORS preflight (OPTIONS) is unauthenticated and must never consume an
     // inference admission slot. Without this, a flood of preflights could
     // saturate max_inflight and 503 real inference; and a 503'd preflight
     // carries no CORS headers, which also blocks the browser's real request.
@@ -347,7 +348,7 @@ async fn admission_middleware(
             return resp;
         }
     };
-    // RN-13 (D9-A): the guard rides in an `AdmissionSlot` cell so streaming
+    // The guard rides in an `AdmissionSlot` cell so streaming
     // handlers can take it into their feed/writer task (stream-lifetime hold).
     // The middleware keeps its own reference to the cell and reclaims the
     // guard after `next.run` — unary handlers never take it out (their
@@ -355,7 +356,7 @@ async fn admission_middleware(
     // reclaiming here is what holds the slot until the response is produced.
     // Streaming handlers MUST take() synchronously, before their response is
     // produced: a take() inside a spawned/upgrade task runs after this
-    // reclaim and loses the guard (the 21908c0 SSE/WS regression). `take()`
+    // reclaim and loses the guard (a prior SSE/WS regression). `take()`
     // is idempotent, so the guard drops exactly once either way.
     let slot = crate::admission::AdmissionSlot::with_guard(guard);
     request.extensions_mut().insert(slot.clone());
@@ -364,7 +365,7 @@ async fn admission_middleware(
     response
 }
 
-/// C3 (P4-2): once draining, reject new non-probe requests with 503 so
+/// Once draining, reject new non-probe requests with 503 so
 /// keep-alive clients (and LBs that miss readyz) add no new work during the
 /// drain window. Health probes (/livez, /readyz, /startupz, /health and the
 /// /v2/health/* aliases) bypass the
@@ -391,10 +392,10 @@ async fn draining_gate(state: State<Arc<AtomicBool>>, request: Request, next: Ne
     next.run(request).await
 }
 
-/// P7-1 (蓝图 §4.2): endpoint-class access control. Coarse gate inside
-/// observability (so a 401 still carries x-request-id) and outside the handler.
+/// Endpoint-class access control. Coarse gate inside observability (so a 401
+/// still carries x-request-id) and outside the handler.
 /// loopback is taken from the transport peer (ConnectInfo), NEVER from XFF
-/// (client-forgable; aligned with P-XFF); UDS / missing ConnectInfo → loopback.
+/// (client-forgable); UDS / missing ConnectInfo → loopback.
 /// Stacks in front of the per-model `policies.auth` gate, which still runs in
 /// the handler.
 async fn access_control_middleware(
@@ -438,7 +439,7 @@ async fn access_control_middleware(
     next.run(request).await
 }
 
-/// A1: CSRF guard for the Admin class.
+/// CSRF guard for the Admin class.
 ///
 /// An unconfigured admin endpoint is admitted because the transport peer is
 /// loopback, but a loopback ADDRESS is not a loopback CALLER: any page the
@@ -502,7 +503,7 @@ fn admin_request_is_cross_site(
     }
 }
 
-/// Compression predicate (P1-4): never compress SSE responses — buffering
+/// Compression predicate: never compress SSE responses — buffering
 /// would break per-event flush semantics.
 #[derive(Clone, Copy)]
 struct NotEventStream;
@@ -527,7 +528,7 @@ impl tower_http::compression::predicate::Predicate for NotEventStream {
 use tokio::net::UnixListener;
 
 /// Options for [`start_http_server`] — named fields instead of an
-/// 11-positional-arg list (1.96 too_many_arguments batch; gRPC side mirrors
+/// 11-positional-arg list (1.96 `too_many_arguments`; the gRPC side mirrors
 /// this with `GrpcServerOptions`).
 pub struct HttpServerOptions {
     pub config: Config,
@@ -540,7 +541,7 @@ pub struct HttpServerOptions {
     pub has_hot_reload: Arc<AtomicBool>,
     pub rate_limiter: Arc<crate::rate_limit::RateLimiter>,
     pub tls: Option<Arc<crate::tls::TlsConfigStore>>,
-    /// M5: CLI overrides captured at startup (server config source labels).
+    /// CLI overrides captured at startup (server config source labels).
     pub cli_overrides: crate::config::CliOverrides,
 }
 
@@ -562,7 +563,8 @@ pub async fn start_http_server(
         cli_overrides,
     } = options;
     let repo_path = PathBuf::from(&config.model_repository.path);
-    // P3-1：RateLimiter 构造上移到 server/mod.rs（HTTP/gRPC 共享 + 60s cleanup）。
+    // RateLimiter construction moved up to server/mod.rs (shared by HTTP/gRPC +
+    // 60s cleanup).
     let mut state = AppState::new(
         registry,
         worker_manager,
@@ -578,32 +580,34 @@ pub async fn start_http_server(
     state.cli_overrides = cli_overrides;
     let state_admission = state.admission.clone();
 
-    // P7-1: resolve endpoint-class access control (value_env/value_file read
-    // here so a missing source fails fast at startup). Shared shape with gRPC.
+    // Resolve endpoint-class access control (value_env/value_file read here so
+    // a missing source fails fast at startup). Shared shape with gRPC.
     let mut ac = crate::access_control::AccessControl::build(&config.access_control)?;
     ac.set_trusted_origins(&config.server.trusted_origins)?;
     let access_control = std::sync::Arc::new(ac);
-    // D27: admin handlers 的审计 key 指纹经 AppState 消费（Arc 包装前注入）。
+    // The audit key fingerprint for admin handlers is consumed through AppState
+    // (injected before the Arc wrap).
     state.access_control = access_control.clone();
 
-    // openai-compact(/v1) 专属鉴权门:与 access_control 同模式,启动期解析
-    // (value_env/value_file 缺源 fail-fast);None = 不启用(/v1 维持公开)。
-    // 只被 /v1 路由 handler 入口的 check_openai_gate 消费。
+    // openai-compact (/v1) dedicated auth gate: same pattern as access_control,
+    // resolved at startup (missing value_env/value_file → fail-fast); None = not
+    // enabled (/v1 stays public). Consumed only by check_openai_gate at the /v1
+    // route handler entry.
     state.openai_auth =
         crate::access_control::OpenaiAuthGate::build(config.openai_compact.auth.as_ref())?
             .map(std::sync::Arc::new);
 
-    // P-XFF: parse trusted-proxy CIDRs once (fail-fast on a bad entry). Empty
+    // Parse trusted-proxy CIDRs once (fail-fast on a bad entry). Empty
     // → fail-safe (direct peer used, client proxy headers ignored).
     let trusted = std::sync::Arc::new(config.server.trusted_networks()?);
 
-    // P-CORS / WS Origin check read global cors + per-model policy off the
-    // shared AppState; wrap once so the CORS middleware (mounted below) and
-    // create_routes share one Arc.
+    // The CORS / WS Origin check reads the global cors + per-model policy off
+    // the shared AppState; wrap once so the CORS middleware (mounted below)
+    // and create_routes share one Arc.
     let shared = std::sync::Arc::new(state);
     let app = create_routes(shared.clone());
 
-    // P-FLOW (§4.0.9): per-request body cap (default 64 MiB). Oversized
+    // Per-request body cap (default 64 MiB). Oversized
     // bodies → 413. DefaultBodyLimit::max is infallible for non-zero values.
     let app = app.layer(axum::extract::DefaultBodyLimit::max(
         config
@@ -626,8 +630,8 @@ pub async fn start_http_server(
         app
     };
 
-    // L2 (resource-leak-plan): request-body idle timeout — see
-    // request_body_timeout_middleware. Default 0 = off (behavior unchanged).
+    // Request-body idle timeout — see request_body_timeout_middleware. A
+    // default of 0 disables it (behavior unchanged).
     let app = if config.server.request_body_timeout_secs > 0.0 {
         app.layer(axum::middleware::from_fn_with_state(
             std::time::Duration::from_secs_f32(config.server.request_body_timeout_secs),
@@ -652,7 +656,7 @@ pub async fn start_http_server(
         app
     };
 
-    // Response compression (P1-4, inside observability so processing-time
+    // Response compression (inside observability so processing-time
     // reflects handling, not the wire): gzip textual responses when the
     // client accepts it. SSE is excluded — buffering would break per-event
     // flush; WS upgrades carry no body and are unaffected.
@@ -664,17 +668,17 @@ pub async fn start_http_server(
         app
     };
 
-    // Context middleware (P-MW, 蓝图 §4.0.2): immediately inside
-    // observability, ahead of every RequestContext consumer (D21) — fills
-    // RequestContext once from the observability RequestId stash + headers
-    // + ConnectInfo; rate-limit / callbacks / RequestMeta all read it.
-    // P-XFF: carries trusted_proxies so client-IP cleansing is fail-safe.
+    // Context middleware: immediately inside observability, ahead of every
+    // RequestContext consumer — fills RequestContext once from the observability
+    // RequestId stash + headers + ConnectInfo; rate-limit / callbacks /
+    // RequestMeta all read it. It carries trusted_proxies so client-IP cleansing
+    // is fail-safe.
     let app = app.layer(axum::middleware::from_fn_with_state(
         trusted.clone(),
         crate::http::context::context_middleware,
     ));
 
-    // P7-1: endpoint-class access control — inside observability (401 carries
+    // Endpoint-class access control — inside observability (401 carries
     // x-request-id) and inside draining_gate (drain rejects before auth); does
     // not need RequestContext (uses the transport peer for loopback).
     let app = app.layer(axum::middleware::from_fn_with_state(
@@ -682,16 +686,16 @@ pub async fn start_http_server(
         access_control_middleware,
     ));
 
-    // C3 (P4-2): draining gate — inside observability (so 503s carry a
-    // request-id) but outside context/compression so new work is rejected
-    // before any handler runs. Respects D21: it neither consumes RequestContext
-    // nor touches compression/observability semantics.
+    // Draining gate — inside observability (so 503s carry a request-id) but
+    // outside context/compression so new work is rejected before any handler
+    // runs. It neither consumes RequestContext nor touches
+    // compression/observability semantics.
     let app = app.layer(axum::middleware::from_fn_with_state(
         draining.clone(),
         draining_gate,
     ));
 
-    // P-FLOW (§4.0.9): inference-only global admission cap. Inside
+    // Inference-only global admission cap. Inside
     // observability (503 carries x-request-id); health/admin exempt via
     // classify_http_path. No-op when `max_inflight` is 0.
     let app = app.layer(axum::middleware::from_fn_with_state(
@@ -699,13 +703,14 @@ pub async fn start_http_server(
         admission_middleware,
     ));
 
-    // P-CORS (蓝图 §4.3): hybrid CORS middleware — per-model > global policy,
-    // exact Origin match, preflight short-circuit. Mounted OUTSIDE access_control
-    // (preflight must not trigger auth; D21) and inside observability (204
-    // carries x-request-id). Admin endpoints are skipped (not browser-facing).
-    // 对账修复：移至 admission/draining **外侧**——§4.0.4 不变式「CORS 在错误
-    // 响应上也附 ACAO」要求 503 短路响应也过 CORS，否则浏览器读不到错误体。
-    // preflight 204 在 CORS 内短路，不再占用 admission 槽位。
+    // Hybrid CORS middleware — per-model > global policy, exact Origin match,
+    // preflight short-circuit. Mounted OUTSIDE access_control (preflight must
+    // not trigger auth) and inside observability (204 carries x-request-id).
+    // Admin endpoints are skipped (not browser-facing).
+    // It sits OUTSIDE admission/draining: CORS must attach ACAO even on error
+    // responses, so 503 short-circuit responses also pass through CORS —
+    // otherwise browsers cannot read the error body. The preflight 204 short-
+    // circuits inside CORS and never occupies an admission slot.
     let app = app.layer(axum::middleware::from_fn_with_state(
         shared.clone(),
         crate::http::cors::cors_middleware,
@@ -716,7 +721,7 @@ pub async fn start_http_server(
     // fallbacks).
     let app = app.layer(axum::middleware::from_fn(observability_middleware));
 
-    // P4-2: in-flight accounting — outermost so it spans the whole request,
+    // In-flight accounting — outermost so it spans the whole request,
     // including observability overhead and draining-gate 503s.
     let app = app.layer(axum::middleware::from_fn_with_state(
         shutdown_state.clone(),
@@ -732,7 +737,7 @@ pub async fn start_http_server(
                 use std::os::unix::fs::PermissionsExt;
                 let metadata = std::fs::metadata(path).map_err(AppError::Io)?;
                 let mut permissions = metadata.permissions();
-                // B5: configurable via `server.socket_mode` (default 0o666). The
+                // Configurable via `server.socket_mode` (default 0o666). The
                 // HTTP UDS serves admin too — tighten to 0o600 on multi-tenant hosts.
                 permissions.set_mode(config.server.socket_mode);
                 std::fs::set_permissions(path, permissions).map_err(AppError::Io)?;
@@ -752,7 +757,7 @@ pub async fn start_http_server(
             .map_err(|e| AppError::Config(format!("invalid address: {}", e)))?;
 
         if let Some(tls_store) = tls {
-            // P5-1: TLS/mTLS termination. axum-server drives the accept loop
+            // TLS/mTLS termination. axum-server drives the accept loop
             // (per-connection handshake concurrency); RotatingTlsAcceptor
             // snapshots the current rustls config per connection so the cert
             // reloader's swap applies to the NEXT handshake. Graceful shutdown
@@ -775,7 +780,7 @@ pub async fn start_http_server(
             });
             let mut server = axum_server::Server::from_tcp(std_listener);
             {
-                // K1/K2/K6: same shared builder wiring as serve_tcp/serve_unix
+                // Same shared builder wiring as serve_tcp/serve_unix
                 // (axum-server's default builder is exactly
                 // Builder::new(TokioExecutor::new()) — the replace is a no-op
                 // swap).
@@ -840,10 +845,9 @@ async fn serve_unix(
                 let io = TokioIo::new(stream);
                 let hyper_service = TowerToHyperService::new(app);
                 if server_config.keepalive_timeout <= 0.0 {
-                    // K2: h1-only — see serve_tcp for why the auto builder's
+                    // h1-only — see serve_tcp for why the auto builder's
                     // http1_only() cannot be used here, and why keep_alive
-                    // stays on (F-04: 101 upgrades must not get
-                    // connection: close).
+                    // stays on (101 upgrades must not get connection: close).
                     let mut b = hyper::server::conn::http1::Builder::new();
                     b.timer(hyper_util::rt::TokioTimer::new());
                     let conn = b.serve_connection(io, hyper_service).with_upgrades();
@@ -851,7 +855,7 @@ async fn serve_unix(
                         tracing::debug!("Connection error: {}", e);
                     }
                 } else {
-                    // K1/K6: shared builder wiring (idle reaper / h2 keepalive).
+                    // Shared builder wiring (idle reaper / h2 keepalive).
                     let builder =
                         configure_conn_builder(Builder::new(TokioExecutor::new()), &server_config);
                     let conn = builder.serve_connection_with_upgrades(io, hyper_service);
@@ -866,16 +870,16 @@ async fn serve_unix(
     .await
 }
 
-/// K1/K6: shared hyper auto-builder wiring for all three serve paths
+/// Shared hyper auto-builder wiring for all three serve paths
 /// (serve_tcp / serve_unix / axum-server's http_builder). Only called when
-/// keepalive_timeout > 0 — for ka <= 0 see serve_h1_only (K2).
+/// keepalive_timeout > 0 — for ka <= 0 see serve_h1_only.
 ///
-/// - K1: arm the h1 idle reaper — hyper applies header_read_timeout to every
+/// - Arm the h1 idle reaper — hyper applies header_read_timeout to every
 ///   request-head read, including the idle wait for the next request on a
 ///   keep-alive connection (hyper 1.10 h1/conn.rs poll_read_head), so an idle
 ///   connection is closed once the window elapses. Requires an explicit
 ///   timer; the auto builder has none by default.
-/// - K6: optional h2 keepalive PING (dead-peer detection only — hyper h2 has
+/// - Optional h2 keepalive PING (dead-peer detection only — hyper h2 has
 ///   no idle reaper).
 fn configure_conn_builder(
     mut builder: hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>,
@@ -903,7 +907,7 @@ fn configure_conn_builder(
     builder
 }
 
-/// K1: plaintext TCP accept loop. `axum::serve` exposes no hyper builder
+/// Plaintext TCP accept loop. `axum::serve` exposes no hyper builder
 /// surface, so the keepalive_timeout idle reaper (timer + h1
 /// header_read_timeout) requires a custom loop. Mirrors axum 0.7.9's own
 /// serve.rs per-connection pattern:
@@ -915,13 +919,13 @@ fn configure_conn_builder(
 ///   graceful_timeout + task-abort backstop in server/mod.rs still bounds the
 ///   drain).
 /// - transient accept errors (fd exhaustion etc.) retry after 50ms, same
-///   classifier as the UDS loop (F-07).
+///   classifier as the UDS loop.
 async fn serve_tcp(
     listener: tokio::net::TcpListener,
     app: Router,
     server_config: crate::config::ServerConfig,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
-    // L1 test/observability seam: mirrors `connections.len()` — the number of
+    // Test/observability seam: mirrors `connections.len()` — the number of
     // connection tasks still retained in the JoinSet (in-flight + completed
     // but not yet reaped). `None` = no-op. Lets a test assert that completed
     // connection tasks are reaped instead of accumulating for the server's
@@ -936,7 +940,7 @@ async fn serve_tcp(
 
     let mut make_service = app.into_make_service_with_connect_info::<SocketAddr>();
     let mut connections = tokio::task::JoinSet::new();
-    // D7: hard connection cap (0 = off). The counter is decremented when the
+    // Hard connection cap (0 = off). The counter is decremented when the
     // connection task ends.
     let max_connections = server_config.max_connections;
     let open_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -952,7 +956,7 @@ async fn serve_tcp(
                     }
                     Err(e) => return Err(AppError::Io(e)),
                 };
-                // D7: over-cap connections are closed at accept — there is no
+                // Over-cap connections are closed at accept — there is no
                 // channel to answer on before the connection exists.
                 if max_connections > 0
                     && open_connections.load(std::sync::atomic::Ordering::Acquire) >= max_connections
@@ -966,7 +970,7 @@ async fn serve_tcp(
                 }
                 open_connections.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 let open_connections = Arc::clone(&open_connections);
-                // L5: OS-level keepalive on the accepted socket.
+                // OS-level keepalive on the accepted socket.
                 crate::net::set_tcp_keepalive(&stream);
                 poll_fn(|cx| {
                     tower_service::Service::<SocketAddr>::poll_ready(&mut make_service, cx)
@@ -985,19 +989,19 @@ async fn serve_tcp(
                 let hyper_service = TowerToHyperService::new(tower_service);
                 let server_config = server_config.clone();
                 connections.spawn(async move {
-                    // L4: connection-level gauge, held for the task's
-                    // lifetime (K1's idle reaper closes the connection → the
-                    // task ends → the gauge decrements).
+                    // Connection-level gauge, held for the task's lifetime
+                    // (the idle reaper closes the connection → the task ends →
+                    // the gauge decrements).
                     crate::metrics::prometheus::record_http_connection_open("tcp");
                     let io = TokioIo::new(stream);
                     if server_config.keepalive_timeout <= 0.0 {
-                        // K2: h1-only — hyper-util's auto builder ignores
+                        // h1-only — hyper-util's auto builder ignores
                         // http1_only() on the with_upgrades path (0.1.20
                         // always starts with the h2 preface sniff), so the
                         // honest h1-only implementation is hyper's own http1
                         // builder. NOTE: no keep_alive(false) here — hyper
                         // would then stamp `connection: close` onto 101
-                        // upgrade responses too (F-04 regression); the
+                        // upgrade responses too (a prior regression); the
                         // disable_keepalive_middleware header (which guards
                         // 101) is what closes the connection, and hyper's h1
                         // encoder honors it.
@@ -1017,16 +1021,16 @@ async fn serve_tcp(
                             tracing::debug!("Connection error: {}", e);
                         }
                     }
-                    // D7: release the connection slot FIRST — observers that
-                    // poll the L4 gauge for "connection gone" must never see
+                    // Release the connection slot FIRST — observers that poll
+                    // the connection gauge for "connection gone" must never see
                     // the gauge drop while the cap counter still holds.
                     open_connections.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     crate::metrics::prometheus::record_http_connection_close("tcp");
                 });
-                // L1: reap completed connection tasks so their JoinHandles
+                // Reap completed connection tasks so their JoinHandles
                 // don't accumulate in the JoinSet until shutdown.
                 while connections.try_join_next().is_some() {}
-                // L1: expose the retained connection-task count (in-flight
+                // Expose the retained connection-task count (in-flight
                 // only, after the reap above) to a test / operator.
                 if let Some(c) = &connection_tasks {
                     c.store(connections.len(), std::sync::atomic::Ordering::Relaxed);
@@ -1045,7 +1049,7 @@ async fn serve_tcp(
     Ok(())
 }
 
-/// F-07: classify an accept() error — transient resource errors (fd
+/// Classify an accept() error — transient resource errors (fd
 /// exhaustion EMFILE/ENFILE, interrupted call EINTR, aborted handshake
 /// ECONNABORTED) must be retried, not fatal: fd exhaustion hits exactly
 /// when the service is busiest, and axum-server / tonic already tolerate
@@ -1060,7 +1064,7 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
     )
 }
 
-/// F-07: the UDS accept loop, generic over the accept source and the
+/// The UDS accept loop, generic over the accept source and the
 /// connection handler so tests can inject error sequences without a
 /// failpoint. Transient accept errors sleep 50ms and retry (axum-server
 /// parity); fatal errors end the loop.
@@ -1089,7 +1093,7 @@ where
                 match result {
                     Ok(stream) => {
                         connections.spawn(handle_conn(stream));
-                        // L1 parity with serve_tcp: reap completed connection
+                        // Parity with serve_tcp: reap completed connection
                         // tasks so their JoinHandles don't accumulate.
                         while connections.try_join_next().is_some() {}
                     }
@@ -1116,11 +1120,13 @@ where
 #[cfg(test)]
 mod tests;
 
-/// /audit 回归锁（P-MW 面，蓝图 §4.0.2/§4.0.4 顺序不变式）：生产栈挂载顺序
-/// （外→内）为 cors → admission → draining_gate（见上方装配），故
-/// admission/draining 的 503 短路响应**经过 cors_middleware**——§4.0.4
-/// 要求「CORS 在错误响应上也附 ACAO（浏览器需要）」，浏览器在过载/排水的
-/// 503 上能读到状态与 Retry-After；preflight 204 在 CORS 内短路，不占
-/// admission 槽位。以下测试按生产同序复刻最小栈，验证该不变式。
+/// Regression lock (middleware ordering invariant): the production stack
+/// is mounted, outside → inside, as cors → admission → draining_gate (see the
+/// assembly above), so admission/draining 503 short-circuit responses **pass
+/// through cors_middleware** — CORS must attach ACAO on error responses too
+/// (browsers need it), letting the browser read the status and Retry-After on an
+/// overload/draining 503; the preflight 204 short-circuits inside CORS and never
+/// occupies an admission slot. The tests below replicate the minimal stack in
+/// production order to verify this invariant.
 #[cfg(test)]
 mod audit_mw_order_tests;

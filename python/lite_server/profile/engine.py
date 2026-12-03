@@ -1,12 +1,11 @@
-"""ProfileEngine: the config-search main loop (plan §2.6).
+"""ProfileEngine: the config-search main loop.
 
 Per config point (nested-grid outer layer):
   0. Precondition: in-flight requests drained (benchmark's bounded drain +
      the exclusivity guard)
   1. Atomically write the new config.yaml (surgical replacement of swept
      keys only; tmp + os.replace)
-  2. Admin ReloadModel — the server re-reads the on-disk config (batch-0
-     validate-then-swap); a bad config is refused before unload, old workers
+  2. Admin ReloadModel — the server re-reads the on-disk config (validate-then-swap); a bad config is refused before unload, old workers
      keep serving
   3. Poll Ready (/v2/models/:m/versions/:v/ready + ACTIVE_WORKERS == expected)
   4. applied-config indirect check → warmup → inner concurrency sweep (zero
@@ -141,7 +140,7 @@ class ProfileEngine:
                 else:
                     ok = True  # baseline: current config, zero reloads
                 if not ok:
-                    # §2.6.3: failed trials stay in the checkpoint (visible, auditable)
+                    # Failed trials stay in the checkpoint (visible, auditable)
                     reason = self._last_point_failure or "config point apply failed"
                     for c in self.grid.concurrency:
                         result.trials.append(
@@ -159,7 +158,7 @@ class ProfileEngine:
                 records = await self._sweep_concurrency(point)
                 result.trials.extend(records)
                 if records and all(r.status != "ok" for r in records):
-                    # §2.6.3: benchmark failures count toward the breaker too —
+                    # Benchmark failures count toward the breaker too —
                     # a deterministically broken measure (bad payload file,
                     # inference broken after reload) must not churn through
                     # the whole grid. A point only counts when EVERY level
@@ -188,7 +187,7 @@ class ProfileEngine:
             self._restore_signal_handlers()
         return result
 
-    # ---- §2.6 sequence -------------------------------------------------------
+    # ---- sequence -------------------------------------------------------
 
     def _points_with_baseline(self) -> list[ConfigPoint]:
         baseline = ConfigPoint(values={})
@@ -197,7 +196,7 @@ class ProfileEngine:
 
     def _points_to_run(self) -> list[ConfigPoint]:
         """Resume: drop config points whose (point, concurrency) trials are
-        already recorded in the checkpoint (§2.10)."""
+        already recorded in the checkpoint."""
         if not self.resume_done:
             return self._points_with_baseline()
         import json as _json
@@ -237,7 +236,7 @@ class ProfileEngine:
         return True
 
     async def _wait_ready(self, expected_workers: int | None = None) -> bool:
-        """Poll version ready + ACTIVE_WORKERS == expected (§2.7 indirect check)."""
+        """Poll version ready + ACTIVE_WORKERS == expected."""
         expected_workers = expected_workers if expected_workers is not None \
             else self.preflight.expected_workers
         deadline = asyncio.get_running_loop().time() + self.reload_timeout
@@ -274,7 +273,7 @@ class ProfileEngine:
                            else self.preflight.expected_workers)
 
     def _expected_workers_for(self, point: ConfigPoint) -> int:
-        """ACTIVE_WORKERS expectation for a config point (§2.7): the point's
+        """ACTIVE_WORKERS expectation for a config point: the point's
         own workers_per_device × devices — sweeping workers_per_device is the
         whole point, the readiness gate must follow it."""
         if self.preflight.continuous_batching:
@@ -343,7 +342,7 @@ class ProfileEngine:
 
         Fail-closed: without the .profile.backup anchor the original bytes
         are unknown — silently skipping the restore would reload onto a
-        swept config and leave the user's repo modified (plan §2.6: "the
+        swept config and leave the user's repo modified ("the
         user's repo is never left on a modified config")."""
         if not has_stale_backup(self.config_path):
             raise ProfileFailure(
@@ -410,7 +409,7 @@ class ProfileEngine:
 
     def dry_run_report(self, estimate: EstimateInputs | None = None) -> dict[str, Any]:
         """Preflight conclusions + effective nested grid + estimated wall clock
-        (plan §2.9 --dry-run)."""
+."""
         estimate = estimate or EstimateInputs()
         points = self._points_with_baseline()
         n_points = len(points)

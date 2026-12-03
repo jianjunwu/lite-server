@@ -4,19 +4,20 @@ fn k(model: &str, version: &str) -> (String, String) {
     (model.to_string(), version.to_string())
 }
 
-/// G6 (批次 4):timeline sample 后 entry.active_streams 反映 STREAMING_CONNECTIONS
-/// gauge 跨 protocol 求和(不硬编码 protocol 值)。
+/// After a timeline sample, entry.active_streams reflects the
+/// STREAMING_CONNECTIONS gauge summed across protocols (no hardcoded values).
 #[tokio::test]
 async fn sample_records_active_streams() {
     use crate::metrics::prometheus;
-    // read_active_streams 走 REGISTRY.gather——先注册(AlreadyReg 忽略)。
+    // read_active_streams goes through REGISTRY.gather — register first
+    // (AlreadyReg is ignored).
     let _ = prometheus::register_metrics();
     let agg = TimelineAggregator::new();
-    // 3 个 protocol 各 1 个连接。
+    // One connection per protocol, three protocols.
     prometheus::record_stream_open("asm", "1", "sse", "test-s", false);
     prometheus::record_stream_open("asm", "1", "websocket", "test-w", false);
     prometheus::record_stream_open("asm", "1", "http2", "test-h", false);
-    // 第一次 sample 不受节流限制。
+    // The first sample is not throttled.
     agg.sample("asm", "1").await;
     let entries = agg.get_timeline("asm", "1").await;
     assert_eq!(entries.len(), 1);
@@ -720,4 +721,23 @@ async fn test_first_sample_after_traffic_baselines_stream_bytes() {
         "first sample must baseline the counter (got {})",
         entries[0].stream_bytes_per_s
     );
+}
+
+/// The pipeline-chain histograms must be registered, not merely observed —
+/// unregistered collectors never reach /metrics.
+#[test]
+fn ensemble_pipeline_metrics_are_registered() {
+    use crate::metrics::prometheus::{register_metrics, REGISTRY};
+    let _ = register_metrics();
+    let names: Vec<String> = REGISTRY
+        .gather()
+        .iter()
+        .map(|mf| mf.get_name().to_string())
+        .collect();
+    for name in [
+        "ensemble_pipeline_channel_saturation_seconds",
+        "ensemble_pipeline_chain_depth",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name} must be registered");
+    }
 }

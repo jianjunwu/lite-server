@@ -1,8 +1,7 @@
-"""Tests for bidi (bidirectional streaming) benchmark — 批次 2.
+"""Tests for bidi (bidirectional streaming) benchmark.
 
-Phases: datatypes → bidi_metrics → bidi_session orchestrator →
-run_bidi engine adapter → ws_bidi_target → CLI.
-Design: streaming-benchmark-plan.md §4 + §4.8 修正案.
+Phases: datatypes -> bidi_metrics -> bidi_session orchestrator ->
+run_bidi engine adapter -> ws_bidi_target -> CLI.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ from lite_server.benchmark.benchmark import (
 )
 
 
-# ── Phase 1: Datatypes ──────────────────────────────────────────────────────
+# ── Datatypes ──────────────────────────────────────────────────────
 
 class TestBidiSessionRecord:
     def test_defaults(self):
@@ -81,7 +80,7 @@ class TestBidiSessionMetrics:
         assert d["stream"] is None  # stream key untouched
 
 
-# ── Phase 2: compute_bidi_metrics ───────────────────────────────────────────
+# ── compute_bidi_metrics ───────────────────────────────────────────
 
 class TestComputeBidiMetrics:
     def _record(self, **kw) -> BidiSessionRecord:
@@ -172,7 +171,7 @@ class TestComputeBidiMetrics:
         assert m.sessions_per_sec is None
 
 
-# ── Phase 3: bidi_session orchestrator ──────────────────────────────────────
+# ── bidi_session orchestrator ──────────────────────────────────────
 
 class _FakeIO:
     """Scripted BidiIO: each send enqueues its queued response frames."""
@@ -384,7 +383,7 @@ class TestBidiSession:
             )
 
 
-# ── Phase 4: engine run_bidi adapter ────────────────────────────────────────
+# ── engine run_bidi adapter ────────────────────────────────────────
 
 class TestRunBidi:
     @staticmethod
@@ -474,7 +473,7 @@ class TestRunBidi:
 
     @pytest.mark.asyncio
     async def test_min_sessions_overrides_sample_warning(self):
-        """min_samples=30 replaces max(300, 10×concurrency) for bidi (§4.5)."""
+        """min_samples=30 replaces max(300, 10×concurrency) for bidi."""
         engine = BenchmarkEngine()
 
         async def session_runner(script):
@@ -510,7 +509,7 @@ class TestRunBidi:
 
     @pytest.mark.asyncio
     async def test_session_duration_is_e2e_latency(self):
-        """Adapter latency = session e2e (§4.8 D1): result percentiles ≈ durations."""
+        """Adapter latency = session e2e: result percentiles ≈ durations."""
         engine = BenchmarkEngine()
 
         async def session_runner(script):
@@ -527,7 +526,7 @@ class TestRunBidi:
         assert result.p50 >= 9.0  # ~10ms sleep per session
 
 
-# ── Phase 5: ws_bidi_target ─────────────────────────────────────────────────
+# ── ws_bidi_target ─────────────────────────────────────────────────
 
 class TestWsBidiTarget:
     """WS bidi transport: frame mapping onto the bidi IO contract."""
@@ -650,7 +649,7 @@ class TestWsBidiTarget:
             await session(["open", "c1"])
 
 
-# ── Phase 6: CLI ─────────────────────────────────────────────────────────────
+# ── CLI ─────────────────────────────────────────────────────────────
 
 class TestBidiCLI:
     @staticmethod
@@ -864,7 +863,7 @@ class TestBidiCLI:
             assert level["bidi"]["sessions"] == 2
 
 
-    # ── CLI: gRPC bidi wiring (批次 3) ───────────────────────────────────
+    # ── CLI: gRPC bidi wiring ────────────────────────────────────────────
 
     @staticmethod
     def _fake_grpc_bidi_env():
@@ -966,7 +965,7 @@ class TestBidiCLI:
         assert data["bidi"]["transport"] == "grpc"
 
 
-    # ── CLI: h2 bidi wiring + h2 validation (批次 3) ─────────────────────
+    # ── CLI: h2 bidi wiring + h2 validation ─────────────────────────────
 
     def test_bidi_h2_transport_runs(self, monkeypatch, capsys):
         """--bidi --transport h2 → h2 /bidi endpoint over paired h2 stack."""
@@ -998,7 +997,7 @@ class TestBidiCLI:
         assert rc == 2
 
 
-# ── Phase 7: grpc_bidi_target (批次 3 Part A) ───────────────────────────────
+# ── grpc_bidi_target ────────────────────────────────────────────────────────
 
 class TestGrpcBidiTarget:
     """gRPC BidiStream transport: BidiChunk mapping onto the bidi IO contract."""
@@ -1167,7 +1166,7 @@ class TestGrpcBidiTarget:
 
 
 
-# ── Phase 8: classified error propagation (批次 3 修正) ─────────────────────
+# ── classified error propagation ────────────────────────────────────────────
 
 class TestBidiErrorClassification:
     """IO-level RequestError must keep its kind through the orchestrator;
@@ -1293,7 +1292,7 @@ class TestBidiErrorClassification:
             await session(["open"])
 
 
-# ── Phase 9: h2_bidi_target (批次 3 Part A) ──────────────────────────────────
+# ── h2_bidi_target ──────────────────────────────────────────────────────────
 
 class TestLpmCodec:
     """LPM frame codec: 1B flag(0) + 4B BE length + payload."""

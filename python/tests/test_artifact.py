@@ -613,7 +613,7 @@ class TestArtifactCache:
 
 
 class TestUnpackAndValidatePathSafety:
-    """Audit: manifest-controlled ``rel_path`` must never escape the target dir."""
+    """Manifest-controlled ``rel_path`` must never escape the target dir."""
 
     def test_rel_path_with_dotdot_does_not_escape_target_dir(self, tmp_path):
         content = b"pwned"
@@ -642,7 +642,7 @@ class TestUnpackAndValidatePathSafety:
 
 
 class TestArtifactCacheAudit:
-    """Audit: cache re-extraction must not serve stale files from a previous artifact."""
+    """Cache re-extraction must not serve stale files from a previous artifact."""
 
     def test_reextract_into_same_dir_does_not_mix_stale_files(self, tmp_path):
         """A re-packed artifact at the same path re-extracts in place; the

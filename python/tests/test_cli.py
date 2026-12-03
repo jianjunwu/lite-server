@@ -807,7 +807,7 @@ class TestServeArgs:
         assert called_with["host"] == "127.0.0.1"
         assert called_with["metrics_port"] == 9090
         assert called_with["health_check_interval"] == 20.0
-        # Worker resilience (§3) must be forwarded.
+        # Worker resilience must be forwarded.
         assert called_with["max_retries"] == 2
         assert called_with["startup_timeout"] == 90.0
         assert called_with["ejection_error_threshold"] == 5
