@@ -1,0 +1,27 @@
+error: unused `ServerConfigBuilder` that must be used
+ --> tests/ui/server_config_builder_must_be_used.rs:6:5
+  |
+6 |     lite_server::config::ServerConfig::builder().http_port(9000);
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+note: the lint level is defined here
+ --> tests/ui/server_config_builder_must_be_used.rs:1:9
+  |
+1 | #![deny(unused_must_use)]
+  |         ^^^^^^^^^^^^^^^
+help: use `let _ = ...` to ignore the resulting value
+  |
+6 |     let _ = lite_server::config::ServerConfig::builder().http_port(9000);
+  |     +++++++
+
+error: unused return value of `ServerConfigBuilder::http_port` that must be used
+ --> tests/ui/server_config_builder_must_be_used.rs:6:5
+  |
+6 |     lite_server::config::ServerConfig::builder().http_port(9000);
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: builder setters consume and return the builder; dropping it discards the configured value
+help: use `let _ = ...` to ignore the resulting value
+  |
+6 |     let _ = lite_server::config::ServerConfig::builder().http_port(9000);
+  |     +++++++

@@ -27,6 +27,12 @@ macro_rules! config_bail {
     };
 }
 
+mod builder;
+mod tls;
+
+pub use builder::ServerConfigBuilder;
+pub use tls::TlsSettings;
+
 /// Default global cap on concurrent inference requests. High enough that
 /// normal traffic never sees it, low enough that a runaway client cannot grow
 /// in-flight work (and its memory) without bound.
@@ -211,7 +217,7 @@ impl Default for ServerTunables {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     pub http_port: u16,
@@ -486,29 +492,7 @@ impl Default for GrpcConfig {
     }
 }
 
-/// Resolved TLS file group for one side (HTTP or gRPC). Produced by
-/// `tls_settings()` only when cert+key are both set (pair consistency is
-/// enforced by `Config::validate`, which runs before this is consulted).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TlsSettings {
-    pub cert_path: String,
-    pub key_path: String,
-    pub mtls_ca_path: Option<String>,
-    /// "1.2" (default) or "1.3" — validated values only.
-    pub min_version: String,
-}
-
 impl ServerConfig {
-    /// TLS is enabled iff cert+key are both set.
-    pub fn tls_settings(&self) -> Option<TlsSettings> {
-        tls_settings_from(
-            self.tls_cert_path.as_deref(),
-            self.tls_key_path.as_deref(),
-            self.mtls_ca_path.as_deref(),
-            self.tls_min_version.as_deref(),
-        )
-    }
-
     /// Parse `trusted_proxies` into CIDR networks, fail-fast on any
     /// unparseable entry (names the offending value in the error). Empty →
     /// empty vec (fail-safe: client proxy headers ignored, peer used).
@@ -529,73 +513,6 @@ impl ServerConfig {
             })
             .collect()
     }
-}
-
-impl GrpcConfig {
-    /// TLS is enabled iff cert+key are both set.
-    pub fn tls_settings(&self) -> Option<TlsSettings> {
-        tls_settings_from(
-            self.tls_cert_path.as_deref(),
-            self.tls_key_path.as_deref(),
-            self.mtls_ca_path.as_deref(),
-            self.tls_min_version.as_deref(),
-        )
-    }
-}
-
-fn tls_settings_from(
-    cert: Option<&str>,
-    key: Option<&str>,
-    ca: Option<&str>,
-    min_version: Option<&str>,
-) -> Option<TlsSettings> {
-    match (cert, key) {
-        (Some(c), Some(k)) => Some(TlsSettings {
-            cert_path: c.to_string(),
-            key_path: k.to_string(),
-            mtls_ca_path: ca.map(String::from),
-            min_version: min_version.unwrap_or("1.2").to_string(),
-        }),
-        _ => None,
-    }
-}
-
-/// Shared per-side TLS structural checks. `side` is "server" or "grpc"
-/// for error messages that name the exact YAML path.
-fn validate_tls_side(
-    side: &str,
-    cert: Option<&str>,
-    key: Option<&str>,
-    ca: Option<&str>,
-    min_version: Option<&str>,
-    is_uds: bool,
-) -> ConfigResult<()> {
-    match (cert, key) {
-        (Some(_), None) => config_bail!(
-            "{side}.tls_cert_path is set but {side}.tls_key_path is not — TLS requires both"
-        ),
-        (None, Some(_)) => config_bail!(
-            "{side}.tls_key_path is set but {side}.tls_cert_path is not — TLS requires both"
-        ),
-        _ => {}
-    }
-    let tls_enabled = cert.is_some() && key.is_some();
-    if ca.is_some() && !tls_enabled {
-        config_bail!(
-            "{side}.mtls_ca_path requires {side}.tls_cert_path and {side}.tls_key_path (mTLS without a server certificate is meaningless)"
-        );
-    }
-    if tls_enabled && is_uds {
-        config_bail!(
-            "{side} TLS is mutually exclusive with a UDS bind — a Unix socket is already peer-credentialed; remove the unix: host or the TLS settings"
-        );
-    }
-    if let Some(v) = min_version {
-        if v != "1.2" && v != "1.3" {
-            config_bail!("{side}.tls_min_version must be \"1.2\" or \"1.3\", got \"{v}\"");
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -945,7 +862,7 @@ fn default_rl_key() -> String {
     "route".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CorsPolicy {
     pub allow_origins: Vec<String>,
@@ -2154,7 +2071,7 @@ impl Config {
     /// TLS is mutually exclusive with a UDS bind; `tls_min_version` is
     /// "1.2" or "1.3" only. File contents are checked later at TLS store load.
     fn validate_tls(&self) -> ConfigResult<()> {
-        validate_tls_side(
+        tls::validate_tls_side(
             "server",
             self.server.tls_cert_path.as_deref(),
             self.server.tls_key_path.as_deref(),
@@ -2167,7 +2084,7 @@ impl Config {
             &self.server.host,
         ))
         .is_some();
-        validate_tls_side(
+        tls::validate_tls_side(
             "grpc",
             self.grpc.tls_cert_path.as_deref(),
             self.grpc.tls_key_path.as_deref(),

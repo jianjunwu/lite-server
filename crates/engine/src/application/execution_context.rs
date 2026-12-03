@@ -18,6 +18,67 @@ pub struct ExecutionContextParts {
     pub stream_id: Option<StreamId>,
 }
 
+impl ExecutionContextParts {
+    /// Start a builder at the attempt-start defaults: no deadline, attempt 0,
+    /// no worker, no stream.
+    pub fn builder() -> ExecutionContextPartsBuilder {
+        ExecutionContextPartsBuilder {
+            parts: ExecutionContextParts {
+                deadline_unix_ns: None,
+                deadline_client_specified: false,
+                attempt: 0,
+                worker_id: None,
+                stream_id: None,
+            },
+        }
+    }
+}
+
+/// Builder for [`ExecutionContextParts`]. `build` is infallible: every field
+/// is either optional or carries a meaningful attempt-start default.
+#[derive(Debug)]
+#[must_use]
+pub struct ExecutionContextPartsBuilder {
+    parts: ExecutionContextParts,
+}
+
+impl ExecutionContextPartsBuilder {
+    /// Set the request deadline (unix nanoseconds) and whether the client
+    /// specified it (vs. derived from the server timeout).
+    #[must_use = "builder setters consume and return the builder; dropping it discards the configured value"]
+    pub fn deadline(mut self, unix_ns: Option<i64>, client_specified: bool) -> Self {
+        self.parts.deadline_unix_ns = unix_ns;
+        self.parts.deadline_client_specified = client_specified;
+        self
+    }
+
+    /// Set the zero-based retry attempt.
+    #[must_use = "builder setters consume and return the builder; dropping it discards the configured value"]
+    pub fn attempt(mut self, attempt: u32) -> Self {
+        self.parts.attempt = attempt;
+        self
+    }
+
+    /// Pin the attempt to a worker.
+    #[must_use = "builder setters consume and return the builder; dropping it discards the configured value"]
+    pub fn worker(mut self, worker_id: WorkerId) -> Self {
+        self.parts.worker_id = Some(worker_id);
+        self
+    }
+
+    /// Attach the stream identity for streaming attempts.
+    #[must_use = "builder setters consume and return the builder; dropping it discards the configured value"]
+    pub fn stream(mut self, stream_id: StreamId) -> Self {
+        self.parts.stream_id = Some(stream_id);
+        self
+    }
+
+    /// Produce the parts.
+    pub fn build(self) -> ExecutionContextParts {
+        self.parts
+    }
+}
+
 /// One attempt (or one open stream) of a resolved request.
 #[derive(Debug)]
 pub struct ExecutionContext {
@@ -119,5 +180,43 @@ mod tests {
         assert_eq!(next.deadline_unix_ns(), exec.deadline_unix_ns());
         exec.cancellation().cancel();
         assert!(next.cancellation().is_cancelled());
+    }
+
+    #[test]
+    fn builder_defaults_match_a_fresh_attempt() {
+        let built = ExecutionContextParts::builder().build();
+        assert_eq!(built.deadline_unix_ns, None);
+        assert!(!built.deadline_client_specified);
+        assert_eq!(built.attempt, 0);
+        assert_eq!(built.worker_id, None);
+        assert_eq!(built.stream_id, None);
+    }
+
+    #[test]
+    fn builder_matches_the_equivalent_literal() {
+        let built = ExecutionContextParts::builder()
+            .deadline(Some(42), true)
+            .attempt(2)
+            .worker(WorkerId::new(3))
+            .stream(StreamId::try_new("s-1").unwrap())
+            .build();
+        let literal = parts();
+        let literal = ExecutionContextParts {
+            attempt: 2,
+            ..literal
+        };
+
+        assert_eq!(built.deadline_unix_ns, literal.deadline_unix_ns);
+        assert_eq!(
+            built.deadline_client_specified,
+            literal.deadline_client_specified
+        );
+        assert_eq!(built.attempt, literal.attempt);
+        assert_eq!(built.worker_id, literal.worker_id);
+        assert_eq!(built.stream_id, literal.stream_id);
+
+        let exec = ExecutionContext::new(built);
+        assert_eq!(exec.attempt(), 2);
+        assert_eq!(exec.next_attempt().attempt(), 3);
     }
 }

@@ -1,0 +1,11 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/request_id_tuple_construction_is_sealed.rs:4:13
+  |
+4 |     let _ = lite_server::ids::RequestId(String::from("rid"));
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> crates/ids/src/request.rs
+  |
+  | pub struct RequestId(String);
+  |                      ^^^^^^ private field

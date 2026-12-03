@@ -72,6 +72,80 @@ impl ResolvedRequest {
     }
 }
 
+/// Builder for [`ResolvedRequestParts`].
+///
+/// The mandatory identity and payload fields are constructor arguments (the
+/// typed IDs already carry their validation, so `build` is infallible); the
+/// scheduling fields `ensemble`, `capabilities`, and `hints` default and are
+/// set through the methods below.
+#[derive(Debug)]
+#[must_use]
+pub struct ResolvedRequestPartsBuilder {
+    parts: ResolvedRequestParts,
+}
+
+impl ResolvedRequestParts {
+    /// Start a builder from the mandatory identity and payload fields.
+    // The constructor mirrors the mandatory field set of the parts struct;
+    // grouping them into a parameter object would just rename the struct.
+    #[allow(clippy::too_many_arguments)]
+    pub fn builder(
+        request_id: RequestId,
+        client_ip: String,
+        protocol: ClientProtocol,
+        model: ModelId,
+        version: VersionId,
+        route: RouteId,
+        config: ModelConfig,
+        envelope: InferEnvelope,
+    ) -> ResolvedRequestPartsBuilder {
+        ResolvedRequestPartsBuilder {
+            parts: ResolvedRequestParts {
+                request_id,
+                client_ip,
+                protocol,
+                model,
+                version,
+                route,
+                ensemble: false,
+                config,
+                capabilities: CapabilitySet::default(),
+                hints: RequestHints::default(),
+                envelope,
+            },
+        }
+    }
+}
+
+impl ResolvedRequestPartsBuilder {
+    /// Mark the resolved version as an ensemble (no workers of its own).
+    #[must_use = "builder setters consume and return the builder; dropping it discards the configured value"]
+    pub fn ensemble(mut self, ensemble: bool) -> Self {
+        self.parts.ensemble = ensemble;
+        self
+    }
+
+    /// Set the capabilities advertised by the version's workers.
+    #[must_use = "builder setters consume and return the builder; dropping it discards the configured value"]
+    pub fn capabilities(mut self, capabilities: CapabilitySet) -> Self {
+        self.parts.capabilities = capabilities;
+        self
+    }
+
+    /// Attach the unauthenticated scheduling hints sent by the client.
+    #[must_use = "builder setters consume and return the builder; dropping it discards the configured value"]
+    pub fn hints(mut self, hints: RequestHints) -> Self {
+        self.parts.hints = hints;
+        self
+    }
+
+    /// Produce the parts. Infallible: every field is either a validated type
+    /// or carries a default.
+    pub fn build(self) -> ResolvedRequestParts {
+        self.parts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +188,66 @@ mod tests {
         assert_eq!(resolved.protocol, ClientProtocol::Native);
         assert!(resolved.capabilities.unary);
         assert_eq!(resolved.envelope.meta.model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn builder_defaults_match_the_literal_defaults() {
+        let envelope = InferEnvelope::new(
+            EnvelopeMeta::default(),
+            EnvelopePayload::Native(NativeEnvelope {
+                payload: Bytes::from_static(b"{}"),
+                content_type: None,
+            }),
+        );
+        let built = ResolvedRequestParts::builder(
+            RequestId::try_new("rid").unwrap(),
+            "10.0.0.1".to_string(),
+            ClientProtocol::Native,
+            ModelId::try_new("m").unwrap(),
+            VersionId::try_new("1").unwrap(),
+            RouteId::try_new("/predict").unwrap(),
+            ModelConfig::default(),
+            envelope,
+        )
+        .build();
+
+        assert!(!built.ensemble);
+        assert_eq!(built.capabilities, CapabilitySet::default());
+        assert_eq!(built.hints, RequestHints::default());
+        assert_eq!(built.client_ip, "10.0.0.1");
+        assert_eq!(built.model.as_str(), "m");
+    }
+
+    #[test]
+    fn builder_setters_override_the_defaults() {
+        let envelope = InferEnvelope::new(
+            EnvelopeMeta::default(),
+            EnvelopePayload::Native(NativeEnvelope {
+                payload: Bytes::from_static(b"{}"),
+                content_type: None,
+            }),
+        );
+        let hints = RequestHints {
+            priority: Some(7),
+            ..RequestHints::default()
+        };
+        let built = ResolvedRequestParts::builder(
+            RequestId::try_new("rid").unwrap(),
+            "10.0.0.1".to_string(),
+            ClientProtocol::Native,
+            ModelId::try_new("m").unwrap(),
+            VersionId::try_new("1").unwrap(),
+            RouteId::try_new("/predict").unwrap(),
+            ModelConfig::default(),
+            envelope,
+        )
+        .ensemble(true)
+        .capabilities(CapabilitySet::all())
+        .hints(hints)
+        .build();
+
+        assert!(built.ensemble);
+        assert!(built.capabilities.unary);
+        assert_eq!(built.hints.priority, Some(7));
     }
 }

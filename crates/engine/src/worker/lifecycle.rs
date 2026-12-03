@@ -265,7 +265,7 @@ impl WorkerManager {
                 python_module_dir: Self::find_python_module_path(),
                 interpreter: self.python_interpreter(),
             }),
-        };
+        }?;
 
         let mut child = self.launcher.command(&spec)
             .stdout(Stdio::piped())

@@ -131,3 +131,31 @@ fn split_moved_paths_still_resolve() {
     #[allow(unused_imports)]
     use lite_server::python as _python_compat;
 }
+
+/// `ServerConfig` keeps its public fields and `Default`, and the additive
+/// builder is the checked construction path on the published surface.
+#[test]
+fn server_config_builder_is_reachable_and_checked() {
+    let built = lite_server::config::ServerConfig::builder()
+        .http_port(9100)
+        .build()
+        .unwrap();
+    assert_eq!(built.http_port, 9100);
+
+    let default_build = lite_server::config::ServerConfig::builder()
+        .build()
+        .unwrap();
+    assert_eq!(default_build, lite_server::config::ServerConfig::default());
+
+    // The builder validates: a lone TLS cert is rejected, matching
+    // `Config::validate`.
+    assert!(lite_server::config::ServerConfig::builder()
+        .tls_cert_path(Some("cert.pem".to_string()))
+        .build()
+        .is_err());
+
+    // The named builder type is reachable for callers that store it.
+    let builder: lite_server::config::ServerConfigBuilder =
+        lite_server::config::ServerConfigBuilder::from_config(built);
+    assert_eq!(builder.build().unwrap().http_port, 9100);
+}

@@ -27,6 +27,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M14 | 0.9.0 | Rust public API: typed IDs (`SequenceId` has a private field and `new`/`as_u64`; `RequestId`, `ModelId`, `VersionId`, `StreamId`, and `RouteId` have private fields with `try_new`/`as_str`; `WorkerId` has a private `u32` field with `new`/`as_u32`; request context, execution context, and resolved-request fields are typed); no `From<String>`, no public tuple fields; no HTTP/gRPC wire change |
 | M15 | 0.9.0 | Rust public API: `CanonicalError` fields are private (construct with `new` + builder, read with accessors); `ApiProtocol`, `ErrorKind`, and `WorkerStatus` are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
 | M16 | 0.9.0 | Rust public API: the engine's internal ports (`WorkerTransport`, `MetricsSink`, `ModelRepository`, `WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`) are sealed — only the engine crate may implement them; `HealthReporter` stays open (its implementation lives in transport-grpc); `Backend`/`ChatBackend` stay open to model authors; no HTTP/gRPC wire change |
+| M17 | 0.9.0 | Rust public API (additive): `ServerConfig::builder()`/`ServerConfigBuilder` with a validating `build()`; the crate-private `WorkerLaunchSpec` and the request-part structs (`ResolvedRequestParts`, `ExecutionContextParts`) gain checked builders; public fields and `Default` still work; `ServerConfig`/`CorsPolicy` gain `PartialEq`; no HTTP/gRPC wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -591,3 +592,36 @@ the engine trait.
 HTTP/gRPC wire and the worker protocol are unchanged.
 
 
+
+## M17 — `ServerConfigBuilder` and checked construction for launch/request parts (0.9.0)
+
+**What changed:** additive builders and checked constructors. Nothing was
+privatized:
+
+- `lite_server::config::ServerConfig` keeps its public fields and `Default`
+  and gains `ServerConfig::builder()` plus
+  `ServerConfigBuilder::from_config`. Setters cover every public field, and
+  `build()` runs the same server-side structural checks as
+  `Config::validate` — TLS cert/key pairing, mTLS prerequisites, TLS vs.
+  `unix:` host exclusivity, `tls_min_version` values, and trusted-proxy CIDR
+  parsing — without reading TLS files.
+- The engine-internal `WorkerLaunchSpec` gains a crate-private builder whose
+  checked `build()` rejects an empty program or an empty argv with a
+  structured `LaunchSpecError` instead of a late spawn failure.
+- `ResolvedRequestParts` and `ExecutionContextParts`
+  (`lite_server::application`) gain builders: the mandatory identity and
+  payload fields are constructor arguments, the scheduling fields
+  (`ensemble`, `capabilities`, `hints`, deadline, attempt, worker, stream)
+  default, and `build()` is infallible because the typed IDs already carry
+  their validation.
+- `ServerConfig` and `CorsPolicy` now implement `PartialEq`.
+
+**Who is affected:** no one — the change is additive. Existing struct
+literals and `ServerConfig::default()` keep working unchanged.
+
+**Migrate:** nothing required. New code may opt into
+`ServerConfig::builder()...build()` to fail fast on invalid TLS or CIDR
+combinations at construction time.
+
+**Wire impact:** none — the HTTP/gRPC wire and the worker protocol are
+unchanged.

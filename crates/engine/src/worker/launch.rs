@@ -6,12 +6,14 @@
 //! `BackendKind` and the Rust manifest factory alongside the Python one.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::process::Command;
 
 use crate::domain::BackendKind;
+use crate::error::AppError;
 
 /// Everything needed to start one worker process.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,6 +53,98 @@ impl WorkerLaunchSpec {
         }
         cmd.kill_on_drop(true);
         cmd
+    }
+
+    /// Start a builder from the two fields every launch needs.
+    pub(crate) fn builder(
+        program: impl Into<OsString>,
+        args: Vec<OsString>,
+    ) -> WorkerLaunchSpecBuilder {
+        WorkerLaunchSpecBuilder {
+            program: program.into(),
+            args,
+            env: Vec::new(),
+            cwd: None,
+            startup_timeout: Duration::ZERO,
+        }
+    }
+}
+
+/// Structured rejection from [`WorkerLaunchSpecBuilder::build`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LaunchSpecError {
+    /// The program path is empty; there is nothing to spawn.
+    EmptyProgram,
+    /// The argv is empty; every supported backend expects at least one flag.
+    EmptyArgs,
+}
+
+impl fmt::Display for LaunchSpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyProgram => write!(f, "worker launch spec has an empty program"),
+            Self::EmptyArgs => write!(f, "worker launch spec has an empty argv"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchSpecError {}
+
+/// Checked builder for [`WorkerLaunchSpec`].
+///
+/// `program` and `args` are constructor arguments because a spec without them
+/// is meaningless; `env`, `cwd`, and `startup_timeout` default to empty, none,
+/// and zero (every production factory sets all three explicitly).
+#[derive(Clone, Debug)]
+#[must_use]
+pub(crate) struct WorkerLaunchSpecBuilder {
+    program: OsString,
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+    cwd: Option<PathBuf>,
+    startup_timeout: Duration,
+}
+
+impl WorkerLaunchSpecBuilder {
+    /// Replace the environment overrides applied on top of the inherited one.
+    pub(crate) fn env(mut self, env: Vec<(OsString, OsString)>) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Set the working directory the worker starts in.
+    pub(crate) fn cwd(mut self, cwd: PathBuf) -> Self {
+        self.cwd = Some(cwd);
+        self
+    }
+
+    /// Set how long the owner waits for the worker handshake.
+    pub(crate) fn startup_timeout(mut self, startup_timeout: Duration) -> Self {
+        self.startup_timeout = startup_timeout;
+        self
+    }
+
+    /// Validate and produce the spec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaunchSpecError::EmptyProgram`] when the program path is
+    /// empty and [`LaunchSpecError::EmptyArgs`] when the argv is empty; both
+    /// would otherwise surface as a confusing spawn failure.
+    pub(crate) fn build(self) -> Result<WorkerLaunchSpec, LaunchSpecError> {
+        if self.program.is_empty() {
+            return Err(LaunchSpecError::EmptyProgram);
+        }
+        if self.args.is_empty() {
+            return Err(LaunchSpecError::EmptyArgs);
+        }
+        Ok(WorkerLaunchSpec {
+            program: self.program,
+            args: self.args,
+            env: self.env,
+            cwd: self.cwd,
+            startup_timeout: self.startup_timeout,
+        })
     }
 }
 
@@ -99,17 +193,18 @@ pub(crate) struct PythonWorkerParams<'a> {
 /// it is reproduced byte-for-byte so the unification is behavior-preserving.
 /// `PYTHONPATH` is read with `var_os`, so a non-UTF8 inherited value is
 /// preserved instead of silently dropped.
-pub(crate) fn python_launch_spec(params: &PythonWorkerParams<'_>) -> WorkerLaunchSpec {
-    WorkerLaunchSpec {
-        program: params.interpreter.to_os_string(),
-        args: python_worker_args(params),
-        env: pythonpath_env(
+pub(crate) fn python_launch_spec(
+    params: &PythonWorkerParams<'_>,
+) -> Result<WorkerLaunchSpec, AppError> {
+    WorkerLaunchSpec::builder(params.interpreter, python_worker_args(params))
+        .env(pythonpath_env(
             params.python_module_dir.as_deref(),
             std::env::var_os("PYTHONPATH").as_deref(),
-        ),
-        cwd: Some(params.model_dir.to_path_buf()),
-        startup_timeout: Duration::from_secs_f32(params.startup_timeout),
-    }
+        ))
+        .cwd(params.model_dir.to_path_buf())
+        .startup_timeout(Duration::from_secs_f32(params.startup_timeout))
+        .build()
+        .map_err(|error| AppError::Config(format!("invalid python worker launch spec: {error}")))
 }
 
 /// Inputs of the Rust backend factory.
@@ -136,14 +231,17 @@ pub(crate) struct RustWorkerParams<'a> {
 /// The argv contract is implemented by `lite-server-worker`; the executable is
 /// user-built and lives inside the version directory. The manifest is passed
 /// through for the worker's own configuration loading.
-pub(crate) fn rust_launch_spec(params: &RustWorkerParams<'_>) -> WorkerLaunchSpec {
-    WorkerLaunchSpec {
-        program: params.model_dir.join(params.executable).into_os_string(),
-        args: rust_worker_args(params),
-        env: Vec::new(),
-        cwd: Some(params.model_dir.to_path_buf()),
-        startup_timeout: Duration::from_secs_f32(params.startup_timeout),
-    }
+pub(crate) fn rust_launch_spec(
+    params: &RustWorkerParams<'_>,
+) -> Result<WorkerLaunchSpec, AppError> {
+    WorkerLaunchSpec::builder(
+        params.model_dir.join(params.executable),
+        rust_worker_args(params),
+    )
+    .cwd(params.model_dir.to_path_buf())
+    .startup_timeout(Duration::from_secs_f32(params.startup_timeout))
+    .build()
+    .map_err(|error| AppError::Config(format!("invalid rust worker launch spec: {error}")))
 }
 
 fn rust_worker_args(params: &RustWorkerParams<'_>) -> Vec<OsString> {
@@ -338,7 +436,7 @@ mod tests {
     #[test]
     fn spec_carries_cwd_and_startup_timeout() {
         let model_dir = PathBuf::from("models").join("echo");
-        let spec = python_launch_spec(&base_params(&model_dir));
+        let spec = python_launch_spec(&base_params(&model_dir)).unwrap();
 
         assert_eq!(spec.cwd.as_deref(), Some(model_dir.as_path()));
         assert_eq!(spec.startup_timeout, Duration::from_secs_f32(30.0));
@@ -367,7 +465,7 @@ mod tests {
         let mut params = rust_params(&model_dir);
         params.continuous_batching = true;
         params.server_http = Some("http://127.0.0.1:8000");
-        let spec = rust_launch_spec(&params);
+        let spec = rust_launch_spec(&params).unwrap();
 
         assert_eq!(
             spec.program,
@@ -408,18 +506,64 @@ mod tests {
     }
 
     fn launcher_spec() -> WorkerLaunchSpec {
-        WorkerLaunchSpec {
-            program: OsString::from("/bin/echo"),
-            args: vec![OsString::from("hello")],
-            env: vec![(OsString::from("A"), OsString::from("1"))],
-            cwd: None,
-            startup_timeout: Duration::from_secs(1),
-        }
+        WorkerLaunchSpec::builder(OsString::from("/bin/echo"), vec![OsString::from("hello")])
+            .env(vec![(OsString::from("A"), OsString::from("1"))])
+            .startup_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap()
     }
 
     #[test]
     fn process_launcher_uses_the_spec_program() {
         let cmd = ProcessLauncher.command(&launcher_spec());
         assert_eq!(cmd.as_std().get_program(), OsStr::new("/bin/echo"));
+    }
+
+    #[test]
+    fn builder_rejects_an_empty_program() {
+        let err = WorkerLaunchSpec::builder(OsString::new(), vec![OsString::from("-m")])
+            .build()
+            .unwrap_err();
+        assert_eq!(err, LaunchSpecError::EmptyProgram);
+    }
+
+    #[test]
+    fn builder_rejects_empty_args() {
+        let err = WorkerLaunchSpec::builder(OsString::from("/bin/echo"), Vec::new())
+            .build()
+            .unwrap_err();
+        assert_eq!(err, LaunchSpecError::EmptyArgs);
+    }
+
+    #[test]
+    fn builder_matches_the_equivalent_struct_literal() {
+        let model_dir = PathBuf::from("models").join("echo");
+        let built = WorkerLaunchSpec::builder(
+            OsString::from("python3"),
+            vec![
+                OsString::from("-m"),
+                OsString::from("lite_server.worker.inference"),
+            ],
+        )
+        .env(vec![(
+            OsString::from("PYTHONPATH"),
+            OsString::from("/opt/lite"),
+        )])
+        .cwd(model_dir.clone())
+        .startup_timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+        let literal = WorkerLaunchSpec {
+            program: OsString::from("python3"),
+            args: vec![
+                OsString::from("-m"),
+                OsString::from("lite_server.worker.inference"),
+            ],
+            env: vec![(OsString::from("PYTHONPATH"), OsString::from("/opt/lite"))],
+            cwd: Some(model_dir),
+            startup_timeout: Duration::from_secs(30),
+        };
+        assert_eq!(built, literal);
     }
 }

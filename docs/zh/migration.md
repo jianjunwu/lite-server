@@ -25,6 +25,7 @@
 | M14 | 0.9.0 | Rust 公共 API：类型化 ID（`SequenceId` 字段私有化，改用 `new`/`as_u64`；`RequestId`、`ModelId`、`VersionId`、`StreamId`、`RouteId` 字段私有化并提供 `try_new`/`as_str`；`WorkerId` 私有 `u32` 字段，提供 `new`/`as_u32`；request context、execution context 与 resolved request 字段变为类型化）；不提供 `From<String>`，不暴露公开元组字段；HTTP/gRPC wire 不变 |
 | M15 | 0.9.0 | Rust 公共 API：`CanonicalError` 字段私有化（用 `new` + builder 构造，用访问器读取）；`ApiProtocol`、`ErrorKind`、`WorkerStatus` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
 | M16 | 0.9.0 | Rust 公共 API：引擎内部端口（`WorkerTransport`、`MetricsSink`、`ModelRepository`、`WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`）已密封——只有引擎 crate 能实现它们；`HealthReporter` 保持开放（其实现位于 transport-grpc）；`Backend`/`ChatBackend` 对模型作者保持开放；HTTP/gRPC wire 不变 |
+| M17 | 0.9.0 | Rust 公共 API（增量）：新增 `ServerConfig::builder()`/`ServerConfigBuilder`，`build()` 带校验；crate 内部的 `WorkerLaunchSpec` 与请求部件结构（`ResolvedRequestParts`、`ExecutionContextParts`）新增受检 builder；公共字段与 `Default` 照常可用；`ServerConfig`/`CorsPolicy` 新增 `PartialEq`；HTTP/gRPC wire 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -505,3 +506,32 @@ repository、直连 stream 适配器）不受影响。
 **Wire 影响：** 无——这只是 Rust API 可见性变更；HTTP/gRPC wire 与
 worker 协议均不变。
 
+
+## M17 — `ServerConfigBuilder` 与启动/请求部件的受检构造（0.9.0）
+
+**变更内容：** 增量的 builder 与受检构造函数，没有任何字段被私有化：
+
+- `lite_server::config::ServerConfig` 保留公共字段与 `Default`，新增
+  `ServerConfig::builder()` 与 `ServerConfigBuilder::from_config`。
+  setter 覆盖全部公共字段；`build()` 执行与 `Config::validate` 相同的
+  server 侧结构校验——TLS cert/key 成对、mTLS 前置条件、TLS 与
+  `unix:` host 互斥、`tls_min_version` 取值、trusted-proxy CIDR 解析——
+  但不读取 TLS 文件。
+- 引擎内部的 `WorkerLaunchSpec` 新增 crate 私有 builder，受检的
+  `build()` 以结构化的 `LaunchSpecError` 拒绝空 program 或空 argv，
+  而不是留到 spawn 时才失败。
+- `ResolvedRequestParts` 与 `ExecutionContextParts`
+  （`lite_server::application`）新增 builder：必填的身份与载荷字段是
+  构造参数，调度字段（`ensemble`、`capabilities`、`hints`、deadline、
+  attempt、worker、stream）有默认值；由于类型化 ID 本身已带校验，
+  `build()` 不会失败。
+- `ServerConfig` 与 `CorsPolicy` 新增 `PartialEq` 实现。
+
+**影响范围：** 无——本次变更为纯增量。既有结构体字面量与
+`ServerConfig::default()` 照常工作。
+
+**迁移：** 无需操作。新代码可选用
+`ServerConfig::builder()...build()`，在构造时即对非法的 TLS/CIDR
+组合快速失败。
+
+**Wire 影响：** 无——HTTP/gRPC wire 与 worker 协议均不变。

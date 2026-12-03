@@ -446,20 +446,17 @@ async fn do_infer(
         // and rate-limit decisions. Everything downstream reads this value; no
         // stage patches it.
         let resolved = crate::application::resolved_request::ResolvedRequest::resolve(
-            crate::application::resolved_request::ResolvedRequestParts {
-                request_id: request_id.clone(),
-                client_ip: cx.client_ip.clone(),
-                protocol: client_protocol(protocol),
+            crate::application::resolved_request::ResolvedRequestParts::builder(
+                request_id.clone(),
+                cx.client_ip.clone(),
+                client_protocol(protocol),
                 // Ingress already validated; parse once here so T2 carries the
                 // typed identity and every downstream API sees a checked value.
-                model: crate::validation::model_id(&model_name)?,
-                version: crate::validation::version_id(&resolved_version)?,
-                route: crate::validation::route_id(&route)?,
-                ensemble: mv.model_type == ModelType::Ensemble,
-                config: mv.config,
-                capabilities: mv.capabilities.unwrap_or_default(),
-                hints: crate::request_context::RequestHints::from_http(&headers),
-                envelope: build_infer_envelope(
+                crate::validation::model_id(&model_name)?,
+                crate::validation::version_id(&resolved_version)?,
+                crate::validation::route_id(&route)?,
+                mv.config,
+                build_infer_envelope(
                     &state.protocols,
                     protocol,
                     &body,
@@ -470,19 +467,19 @@ async fn do_infer(
                     &model_name,
                     &resolved_version,
                 ),
-            },
+            )
+            .ensemble(mv.model_type == ModelType::Ensemble)
+            .capabilities(mv.capabilities.unwrap_or_default())
+            .hints(crate::request_context::RequestHints::from_http(&headers))
+            .build(),
         );
 
         // This is one dispatch attempt. The cancellation token is the only
         // shared mutable handle; everything else is captured at attempt start.
         let exec = crate::application::execution_context::ExecutionContext::new(
-            crate::application::execution_context::ExecutionContextParts {
-                deadline_unix_ns: deadline.unix_ns,
-                deadline_client_specified: deadline.client_specified,
-                attempt: 0,
-                worker_id: None,
-                stream_id: None,
-            },
+            crate::application::execution_context::ExecutionContextParts::builder()
+                .deadline(deadline.unix_ns, deadline.client_specified)
+                .build(),
         );
 
         // First-class OpenAI chat: the backend advertised `openai.chat` and the

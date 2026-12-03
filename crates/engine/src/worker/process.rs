@@ -1073,7 +1073,7 @@ impl WorkerManager {
                 python_module_dir: Self::find_python_module_path(),
                 interpreter: self.python_interpreter(),
             }),
-        };
+        }?;
 
         let mut child = self
             .launcher
@@ -1537,13 +1537,13 @@ mod tests {
     /// Command built through the launch spec, so the process-group and
     /// kill_on_drop guards below exercise the production `to_command`.
     fn test_command(script: &str) -> Command {
-        WorkerLaunchSpec {
-            program: OsString::from(crate::worker::interpreter::resolve_python_interpreter()),
-            args: vec![OsString::from("-c"), OsString::from(script)],
-            env: Vec::new(),
-            cwd: None,
-            startup_timeout: Duration::from_secs(1),
-        }
+        WorkerLaunchSpec::builder(
+            crate::worker::interpreter::resolve_python_interpreter(),
+            vec![OsString::from("-c"), OsString::from(script)],
+        )
+        .startup_timeout(Duration::from_secs(1))
+        .build()
+        .expect("test launch spec is valid")
         .to_command()
     }
 
