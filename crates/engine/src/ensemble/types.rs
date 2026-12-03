@@ -112,13 +112,18 @@ impl RawJsonValue {
     }
 
     /// Parse once (racing parses discard the loser — equivalent values).
+    ///
+    /// # Errors
+    ///
+    /// Returns the `serde_json` error when `bytes` is not valid JSON; the
+    /// cache stays unpopulated, so a later call retries the parse.
     pub fn parse(&self) -> Result<&Arc<Value>, serde_json::Error> {
         if let Some(v) = self.parsed.get() {
             return Ok(v);
         }
         let v = Arc::new(serde_json::from_slice(&self.bytes)?);
-        let _ = self.parsed.set(v);
-        Ok(self.parsed.get().unwrap())
+        // A racing parse may have won the slot; either value is equivalent.
+        Ok(self.parsed.get_or_init(|| v))
     }
 }
 

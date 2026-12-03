@@ -513,6 +513,11 @@ impl WorkerZmqClient {
             .map(AppError::Transport)
     }
 
+    /// Send one unary request, bounded by the `ZMQ_RESPONSE_TIMEOUT` backstop.
+    ///
+    /// # Errors
+    ///
+    /// Any error from [`Self::send_with_timeout`].
     pub async fn send(&self, request: pb::Request) -> Result<pb::Response, AppError> {
         self.send_with_timeout(request, ZMQ_RESPONSE_TIMEOUT).await
     }
@@ -524,6 +529,12 @@ impl WorkerZmqClient {
     ///
     /// Dropping the future leaves a pending response slot that the actor's
     /// periodic sweep reaps; the worker-side call itself is not cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Transport`] when the actor failed to construct,
+    /// the command queue is closed/full, or the response channel dies, and
+    /// [`AppError::InferenceTimeout`] when `timeout` elapses.
     pub async fn send_with_timeout(
         &self,
         request: pb::Request,
@@ -551,6 +562,11 @@ impl WorkerZmqClient {
     /// Dropping the returned receiver makes the actor reap the stream route on
     /// its next sweep; the worker keeps generating until the route dies or a
     /// cancel frame is sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Transport`] when the actor failed to construct
+    /// or the command queue is closed/full.
     pub async fn send_stream(
         &self,
         request: pb::Request,
@@ -575,6 +591,11 @@ impl WorkerZmqClient {
     /// a plain result comes back on the oneshot (one `SingleResponse`), a
     /// `StreamingResponse` result comes back as stream frames on the channel.
     /// Exactly one of the two produces output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Transport`] when the actor failed to construct
+    /// or the command queue is closed/full.
     pub async fn send_route_or_stream(
         &self,
         request: pb::Request,
@@ -604,6 +625,11 @@ impl WorkerZmqClient {
     /// For bidirectional stream chunks/closes — their responses arrive as
     /// `StreamResponse`s on the stream's registered channel, so there is no
     /// unary reply to wait for.  See `ZmqCommand::Raw`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Transport`] when the actor failed to construct
+    /// or the command queue is closed/full.
     pub async fn send_raw(&self, request: pb::Request) -> Result<(), AppError> {
         if let Some(e) = self.fatal_err() {
             return Err(e);

@@ -45,6 +45,13 @@ impl BidiAggregator {
     /// type / content-type header). The first frame fixes the kind; any
     /// later frame of the other kind → 400. Cap enforcement happens
     /// here so the aggregation can never exceed `max_request_body_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::PayloadTooLarge`] when the accumulated frames
+    /// exceed `max_bytes`, [`AppError::InvalidRequestBody`] when a JSON
+    /// frame fails to parse or a frame's kind differs from the first
+    /// frame's kind.
     pub fn push(
         &mut self,
         data: bytes::Bytes,
@@ -108,6 +115,12 @@ impl BidiAggregator {
     /// as-received body, so "verbatim" is defined against this synthesized
     /// root: the Binary arm hands back the buffer it already concatenated
     /// (refcount clone), the Json arm serializes the value it just built.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`Self::finish`], or
+    /// [`AppError::Internal`] when re-serializing the aggregated JSON value
+    /// fails.
     pub fn finish_with_root_bytes(self) -> Result<(EnsembleValue, bytes::Bytes), AppError> {
         let value = self.finish()?;
         let bytes = match &value {
@@ -128,16 +141,18 @@ impl BidiAggregator {
     /// Trigger time: produce the aggregated root input. Single Json
     /// frame → the value itself (not wrapped); multiple → `[f0, f1, ...]`;
     /// Binary → concatenated bytes with the first frame's content-type.
+    ///
+    /// # Errors
+    ///
+    /// Infallible as written — the `Result` keeps room for aggregation-time
+    /// validation without a signature change.
     pub fn finish(self) -> Result<EnsembleValue, AppError> {
         match self.state {
             BidiAggState::Empty => Ok(EnsembleValue::Json(json!({}))),
-            BidiAggState::Json { items } => {
-                if items.len() == 1 {
-                    Ok(EnsembleValue::Json(items.into_iter().next().unwrap()))
-                } else {
-                    Ok(EnsembleValue::Json(Value::Array(items)))
-                }
-            }
+            BidiAggState::Json { items } => match <[Value; 1]>::try_from(items) {
+                Ok([single]) => Ok(EnsembleValue::Json(single)),
+                Err(items) => Ok(EnsembleValue::Json(Value::Array(items))),
+            },
             BidiAggState::Binary {
                 parts,
                 content_type,

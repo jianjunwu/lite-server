@@ -60,6 +60,13 @@ impl AdminUseCase {
     /// gate. CLI model-default overrides apply, same as the initial load
     /// and hot reload. Auto-activates when no active version exists
     /// (idempotency lives in the adapters' bare-load alias).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Config`] when the version's `config.yaml` fails
+    /// to parse or validate, any error from the worker-manager load, and
+    /// [`AppError::VersionNotFound`] if the auto-activation target
+    /// disappears before activation.
     pub async fn load_model(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -115,6 +122,11 @@ impl AdminUseCase {
 
     /// Unload an explicit version. Not-loaded targets surface as
     /// `ModelNotFound` ("{} version {} not loaded").
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the version is not loaded,
+    /// and any error from the worker-manager unload.
     pub async fn unload_model(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -158,6 +170,11 @@ impl AdminUseCase {
 
     /// Reload an explicit version. Not-loaded targets surface as
     /// `ModelNotFound` ("{} version {} not loaded").
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the version is not loaded,
+    /// and any error from the worker-manager reload.
     pub async fn reload_model(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -194,6 +211,12 @@ impl AdminUseCase {
     /// internal re-activations (auto-recycle reload) never clobber a
     /// canary. A not-ready target audits the failure and errors
     /// `ModelNotReady` (failure is audited too).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no loaded
+    /// versions, [`AppError::VersionNotFound`] when the target version is
+    /// not loaded, and [`AppError::ModelNotReady`] when it is not serving.
     pub async fn activate_version(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -255,6 +278,12 @@ impl AdminUseCase {
 
     /// Atomically set all traffic weights; versions not listed get weight
     /// 0. Captures the before/after distribution for the audit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no loaded
+    /// versions and [`AppError::Validation`] when a named version is not
+    /// loaded.
     pub fn set_routing(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -293,6 +322,13 @@ impl AdminUseCase {
     /// (canary_version, canary_percent) into a weights map. The stable side
     /// is the currently active version (must exist and differ from the
     /// canary).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CanaryWeightsError::VersionNotFound`] when the canary is
+    /// not loaded, [`CanaryWeightsError::NoActiveVersion`] when the model
+    /// has no active version, and [`CanaryWeightsError::SameAsActive`]
+    /// when the canary IS the active version.
     pub fn resolve_canary_weights(
         &self,
         model_name: &str,

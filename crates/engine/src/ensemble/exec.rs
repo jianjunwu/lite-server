@@ -49,6 +49,11 @@ impl VersionSnapshot {
     /// unresolved resolution per model wins. Resolution source = registry
     /// active ONLY (no canary pin / weighted routing at the step level;
     /// those precedences belong to the outer request's own version).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the step omits the version
+    /// and the registry has no active version for the model.
     pub fn resolve(
         &self,
         registry: &crate::registry::ModelRegistry,
@@ -57,7 +62,9 @@ impl VersionSnapshot {
         if let Some(v) = step.version.as_deref() {
             return Ok(v.to_string());
         }
-        let mut snapshot = self.resolved.lock().unwrap();
+        // Poison recovery: the map holds only completed (model → version)
+        // inserts, so a panicking writer cannot leave a torn entry.
+        let mut snapshot = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = snapshot.get(&step.model) {
             return Ok(v.clone());
         }
@@ -358,6 +365,11 @@ impl StreamingCapacityState {
     /// Acquire one streaming-DAG slot. Immediate rejection on exhaustion —
     /// no queueing (queueing turns an unbounded-stream memory problem into a
     /// latency one, and the pre-layers already waited in the queue once).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::StreamingCapacityExceeded`] when the concurrency
+    /// limit is already reached.
     pub fn try_acquire(&self) -> Result<StreamingPermit, AppError> {
         self.try_acquire_many(1)
     }
@@ -365,6 +377,11 @@ impl StreamingCapacityState {
     /// Acquire `n` slots — pipeline chains weight by their streaming-step
     /// count (terminal step = 1, a k-chain = k; the residency derivation
     /// M = N × D_stream scales linearly with the chain length).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::StreamingCapacityExceeded`] when fewer than `n`
+    /// slots remain.
     pub fn try_acquire_many(&self, n: usize) -> Result<StreamingPermit, AppError> {
         match self.semaphore.clone().try_acquire_many_owned(n as u32) {
             Ok(permit) => {
@@ -388,6 +405,14 @@ impl StreamingCapacityState {
     }
 }
 
+/// Execute an ensemble DAG end to end.
+///
+/// # Errors
+///
+/// Returns [`AppError`] for plan load/validation failures, DAG-set
+/// selection mismatches, nesting-depth or recursion violations, streaming
+/// capacity exhaustion, and any step's inference or payload-mapping
+/// failure.
 pub async fn execute_ensemble(
     state: Arc<InferenceDeps>,
     model_name: &str,
@@ -419,6 +444,12 @@ pub async fn execute_ensemble(
 /// parent and child resolving the same model share one version) and a
 /// branch-local ancestors chain (recursion detection checks only THIS
 /// branch's path — concurrent siblings never share it).
+///
+/// # Errors
+///
+/// Same conditions as [`execute_ensemble`], plus
+/// [`AppError::InvalidRequestBody`] when `depth` already sits at the
+/// nesting limit.
 #[allow(clippy::too_many_arguments)] // execution plumbing: state+ids+snapshot ride together by design
 pub async fn execute_ensemble_inner(
     state: Arc<InferenceDeps>,

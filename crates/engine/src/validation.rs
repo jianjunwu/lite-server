@@ -15,6 +15,11 @@ pub fn is_valid_request_id(s: &str) -> bool {
 /// Allowed: alphanumeric, underscore, hyphen. Length: 1-64. The message stays
 /// byte-identical to [`validate_identifier`], which is implemented through this
 /// helper.
+///
+/// # Errors
+///
+/// Returns [`AppError::Validation`] when the name is empty, longer than 64
+/// characters, or contains characters outside `[a-zA-Z0-9_-]`.
 pub fn model_id(value: &str) -> Result<ModelId, AppError> {
     ModelId::try_new(value).map_err(identifier_error)
 }
@@ -24,6 +29,12 @@ pub fn model_id(value: &str) -> Result<ModelId, AppError> {
 /// Like [`model_id`] but also allows dots (for semantic versioning like
 /// `1.0.0`). Rejects `..` and leading/trailing dots to prevent path traversal.
 /// The messages stay byte-identical to [`validate_version`].
+///
+/// # Errors
+///
+/// Returns [`AppError::Validation`] when the version is empty, longer than
+/// 64 characters, contains characters outside `[a-zA-Z0-9_.-]`, or carries
+/// `..` / leading / trailing dots.
 pub fn version_id(value: &str) -> Result<VersionId, AppError> {
     VersionId::try_new(value).map_err(|error| version_error(value, error))
 }
@@ -32,6 +43,11 @@ pub fn version_id(value: &str) -> Result<VersionId, AppError> {
 ///
 /// Routes are literals or matched custom-route tails chosen by the server, so a
 /// validation failure is an internal invariant break, not a client error.
+///
+/// # Errors
+///
+/// Returns [`AppError::Internal`] when the value fails `RouteId`
+/// validation (empty, over-long, or invalid characters).
 pub fn route_id(value: &str) -> Result<RouteId, AppError> {
     RouteId::try_new(value)
         .map_err(|error| AppError::Internal(format!("invalid inference route: {error}")))
@@ -75,12 +91,22 @@ fn version_error(value: &str, error: IdError) -> AppError {
 
 /// Validate that a model name contains only safe characters.
 /// Allowed: alphanumeric, underscore, hyphen. Length: 1-64.
+///
+/// # Errors
+///
+/// Returns [`AppError::Validation`] under the same conditions as
+/// [`model_id`].
 pub fn validate_identifier(s: &str) -> Result<(), AppError> {
     model_id(s).map(|_| ())
 }
 
 /// Validate a version string. Like validate_identifier but also allows dots
 /// (for semantic versioning like 1.0.0). Rejects ".." to prevent path traversal.
+///
+/// # Errors
+///
+/// Returns [`AppError::Validation`] under the same conditions as
+/// [`version_id`].
 pub fn validate_version(s: &str) -> Result<(), AppError> {
     version_id(s).map(|_| ())
 }
@@ -88,6 +114,12 @@ pub fn validate_version(s: &str) -> Result<(), AppError> {
 /// Resolve a model directory under the repository root and ensure it does not
 /// escape the repository via path traversal. Returns the canonicalized path
 /// if it exists, or the original joined path if it does not.
+///
+/// # Errors
+///
+/// Returns [`AppError::ModelNotFound`] when the joined path contains a
+/// parent-dir component or canonicalizes outside the repository root, and
+/// [`AppError::Io`] when canonicalization itself fails.
 pub fn resolve_model_dir(
     repo_path: &std::path::Path,
     model_name: &str,

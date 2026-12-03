@@ -71,6 +71,14 @@ pub fn encode_frame(chunk: &pb::BidiChunk) -> Bytes {
 ///
 /// On error the caller should close the stream — there is no recovery
 /// mechanism for frame-level errors.
+///
+/// # Errors
+///
+/// Returns [`LpmError::BadFlag`] for a non-zero flag byte,
+/// [`LpmError::TooLarge`] when the declared length exceeds
+/// `MAX_LPM_FRAME`, [`LpmError::EmptyPayload`] for a zero-length payload,
+/// or [`LpmError::Decode`] when the payload is not a valid `BidiChunk`
+/// protobuf message.
 pub fn try_decode_frame(buf: &mut BytesMut) -> Result<Option<pb::BidiChunk>, LpmError> {
     // Need at least the 5-byte header.
     if buf.len() < HEADER_SIZE {

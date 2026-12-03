@@ -182,6 +182,12 @@ fn redaction_placeholder_path(patch: &Value, path: &str) -> Option<String> {
 
 /// Shared core for the HTTP handler and the gRPC GetModelConfig RPC.
 impl AdminUseCase {
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when neither the directory nor a
+    /// loaded version exists, [`AppError::Config`] when the on-disk
+    /// `config.yaml` is unparseable, and [`AppError::Io`] /
+    /// [`AppError::Serialization`] on read or YAML→JSON conversion failures.
     pub async fn model_version_config_json(
         &self,
         model_name: &str,
@@ -264,6 +270,10 @@ fn attribute_sources(
 /// renders has an exact `sources` entry; a redacted secret never equals the
 /// default tree's null/empty placeholder, so configured secrets read "file".
 impl AdminUseCase {
+    /// # Errors
+    ///
+    /// Returns [`AppError::Internal`] when serializing the effective or the
+    /// default config tree fails.
     pub fn server_config_json(&self) -> Result<Value, AppError> {
         let mut config = serde_json::to_value(&self.config)
             .map_err(|e| AppError::Internal(format!("config serialize: {e}")))?;
@@ -393,6 +403,11 @@ fn known_model_config_keys() -> std::collections::BTreeSet<String> {
 /// temp name carries a per-process counter so concurrent writers never
 /// share one inode, and the new file inherits the replaced file's
 /// permissions (config.yaml may hold secrets — a PATCH must not widen them).
+///
+/// # Errors
+///
+/// Returns the underlying `std::io::Error` when creating, writing,
+/// syncing, or renaming the temp file fails.
 pub async fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = path
         .file_name()
@@ -508,6 +523,15 @@ pub enum PrepareOutcome {
 /// Shared prepare phase for the PATCH: read the file tree, check the etag
 /// precondition, merge the patch, serialize and validate the result.
 impl AdminUseCase {
+    /// # Errors
+    ///
+    /// Returns [`ConfigPatchError::App`] wrapping
+    /// [`AppError::ModelNotFound`] for an unknown model/version or
+    /// [`AppError::Io`] on read failure, [`ConfigPatchError::Invalid`] when
+    /// the patch is not an object, echoes a redaction placeholder, the
+    /// existing file is unparseable, or the merged config fails validation
+    /// (non-dry-run), and [`ConfigPatchError::Conflict`] when `if_match`
+    /// does not match the current etag.
     pub async fn prepare_config_patch(
         &self,
         model_name: &str,
@@ -656,6 +680,12 @@ impl AdminUseCase {
 /// Persist a prepared patch: back up the current file, then atomically swap.
 /// Holds the per-path lock across the etag re-check and the rename so two
 /// patches validated against the same etag cannot both land (lost update).
+///
+/// # Errors
+///
+/// Returns [`ConfigPatchError::Conflict`] when the etag changed since
+/// prepare, and [`ConfigPatchError::App`] wrapping [`AppError::Io`] when
+/// the backup write or the atomic rename fails.
 pub async fn write_prepared(prepared: &PreparedPatch) -> Result<(), ConfigPatchError> {
     let lock = config_write_lock(&prepared.path);
     let _guard = lock.lock().await;
@@ -692,6 +722,12 @@ pub async fn write_prepared(prepared: &PreparedPatch) -> Result<(), ConfigPatchE
 
 /// Fold the reload outcome into the PATCH response. The write already
 /// happened; a failed reload rolls the file back to its pre-write bytes.
+///
+/// # Errors
+///
+/// Returns [`ConfigPatchError::ReloadFailed`] when the reload errored —
+/// after a best-effort rollback and service restore — carrying whether the
+/// file was rolled back and the previous config restored.
 pub async fn finish_apply_reload(
     worker_manager: &crate::worker::WorkerManager,
     prepared: PreparedPatch,
@@ -761,6 +797,10 @@ pub async fn finish_apply_reload(
 /// The response carries status/etag/warnings only — never the patch content,
 /// so patched secrets are not echoed back.
 impl AdminUseCase {
+    /// # Errors
+    ///
+    /// Any error from [`Self::prepare_config_patch`],
+    /// [`write_prepared`], or [`finish_apply_reload`].
     pub async fn model_version_config_patch(
         &self,
         model_name: &str,

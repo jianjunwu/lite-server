@@ -520,6 +520,14 @@ impl WorkerManager {
         true
     }
 
+    /// # Errors
+    ///
+    /// Returns [`AppError::Config`] for invalid tunables or `config.yaml`
+    /// content, [`AppError::ModelNotFound`] when the version directory is
+    /// missing, [`AppError::VersionAlreadyLoaded`] on a duplicate
+    /// registration, and spawn/handshake/warmup failures (for example
+    /// [`AppError::Internal`], [`AppError::Io`], [`AppError::Backend`],
+    /// [`AppError::WorkerCrashed`], [`AppError::InferenceTimeout`]).
     pub async fn load_model(
         &self,
         model_name: &str,
@@ -1710,6 +1718,10 @@ impl WorkerManager {
         }
     }
 
+    /// # Errors
+    ///
+    /// Infallible as written — the teardown path absorbs per-worker
+    /// failures; `Ok(false)` reports that nothing was loaded.
     pub async fn unload_model(
         &self,
         model_name: &str,
@@ -1928,6 +1940,11 @@ impl WorkerManager {
     /// to be deleted — a delete must never leave live workers pointing at
     /// a deleted directory. Idempotent: an already-removed version is a
     /// no-op (registry.remove returns Ok for unknown models).
+    ///
+    /// # Errors
+    ///
+    /// Infallible as written — kill/cleanup failures are logged, not
+    /// propagated.
     pub async fn force_unload_version(
         &self,
         model_name: &str,
@@ -2022,6 +2039,13 @@ impl WorkerManager {
         Ok(())
     }
 
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the version directory is
+    /// gone, [`AppError::Config`] when the re-read `config.yaml` fails
+    /// validation, and any [`Self::load_model`] error when the post-unload
+    /// load fails (after a best-effort restore with the previous config).
+    /// `Ok(false)` means nothing was loaded to reload.
     pub async fn reload_model(
         &self,
         model_name: &str,
@@ -2036,6 +2060,11 @@ impl WorkerManager {
     /// config.yaml from disk at startup), so the caller rolls the file back
     /// first and then re-reloads through [`Self::reload_model`] (recovering)
     /// to converge Rust- and Python-side state on the previous config.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::reload_model`], but a post-unload load
+    /// failure is returned directly — no internal restore.
     pub async fn reload_model_without_recovery(
         &self,
         model_name: &str,

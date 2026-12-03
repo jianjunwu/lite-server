@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 /// This trait is sealed: only the engine crate may implement it.
 pub trait ModelRepository: crate::sealed::Sealed + Send + Sync {
     /// Version directories under an artifact root, in repository order.
+    ///
+    /// # Errors
+    ///
+    /// The default implementation is infallible — an unreadable root
+    /// yields an empty list. Implementors returning I/O errors document
+    /// them here.
     fn discover_versions(&self, artifact: &Path) -> std::io::Result<Vec<String>> {
         let mut versions = Vec::new();
         let Ok(entries) = std::fs::read_dir(artifact) else {

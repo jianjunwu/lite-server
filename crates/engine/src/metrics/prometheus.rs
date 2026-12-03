@@ -529,6 +529,13 @@ struct ModelMetricIds {
     histograms: Vec<usize>,
 }
 
+/// Register every built-in metric with the global registry.
+///
+/// # Errors
+///
+/// Returns [`prometheus::Error::AlreadyReg`] when a metric was already
+/// registered (e.g. a second server boot in the same process); concurrent
+/// callers are serialized so the failure is all-or-nothing per caller.
 pub fn register_metrics() -> Result<(), prometheus::Error> {
     // Serialize concurrent callers (tests + server startup): an AlreadyReg
     // early-return via `?` must never let a caller observe a half-registered
@@ -647,6 +654,12 @@ pub(crate) fn is_valid_metric_namespace(ns: &str) -> bool {
 /// `{namespace}:kv_cache_utilization` (NaN). Called once at server startup;
 /// re-registering the same namespace is idempotent. An invalid namespace
 /// returns an error so startup config fails fast.
+///
+/// # Errors
+///
+/// Returns [`prometheus::Error::Msg`] when `namespace` is not a valid
+/// Prometheus name segment, or a registration error when the gauge
+/// descriptors collide with an already-registered metric.
 pub fn register_gie_metrics(namespace: &str) -> Result<(), prometheus::Error> {
     if !is_valid_metric_namespace(namespace) {
         return Err(prometheus::Error::Msg(format!(
@@ -679,6 +692,13 @@ pub fn register_gie_metrics(namespace: &str) -> Result<(), prometheus::Error> {
     Ok(())
 }
 
+/// Encode the gathered registry in the Prometheus text exposition format.
+///
+/// # Panics
+///
+/// Panics if the text encoder fails to write into the `String` buffer —
+/// an invariant of the Prometheus text format writer (valid UTF-8 metric
+/// names only), not reachable with the metrics registered here.
 pub fn gather_metrics() -> String {
     refresh_process_metrics();
     let encoder = TextEncoder::new();
@@ -1822,6 +1842,12 @@ pub fn observe_batch_size(model: &str, version: &str, size: usize) {
 
 /// Record metrics reported by a Python worker, tagged by the serving
 /// (model, version) of the response.
+///
+/// # Panics
+///
+/// Panics if lazily constructing one of the statically named custom
+/// `GaugeVec`s fails — unreachable with the constant, valid metric names
+/// used here.
 pub fn record_worker_metrics(
     model: &str,
     version: &str,
@@ -1922,6 +1948,12 @@ fn custom_family_name(name: &str, metric_type: &str) -> Option<String> {
 /// (model, version) is recorded as a live reference of every declared
 /// family; the family object is deregistered when its last referencing
 /// version unloads (remove_version_metrics).
+///
+/// # Panics
+///
+/// Panics if constructing a metric object fails after its name passed
+/// [`is_valid_metric_name`] — an invariant of `prometheus::Opts`, not
+/// reachable here.
 pub fn register_custom_metrics(model: &str, version: &str, specs: &[(&str, &str)]) {
     // Canonical lock order (gauges → counters → histograms → index → refs →
     // model_ids); deregister_unreferenced_custom_families takes the same set

@@ -292,6 +292,11 @@ fn validate_when_refs(
 /// Strict type equality (no coercion — `1 == '1'` is false); contains/in
 /// only on strings+arrays; an absent input compares as null (`!= null` is
 /// the absence check).
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidRequestBody`] when the target input holds a
+/// binary value or its `$.a.b` path cannot be projected.
 pub fn eval_when(
     expr: &WhenExpr,
     opts: &EnsembleExecOpts,
@@ -359,6 +364,11 @@ pub(crate) fn when_passes(
 /// Single-form plans reject any selector (it can only name nothing).
 /// Returns an Arc clone (refcount only) so the selected plan threads into
 /// the execution engine without a per-request deep clone.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidRequestBody`] when a selector is given for a
+/// plan without `dags`, or names no declared set.
 pub fn select_dag_set(
     plan: &std::sync::Arc<EnsemblePlan>,
     selector: Option<&str>,
@@ -387,6 +397,11 @@ pub fn select_dag_set(
 /// Extract and validate the dag selector from the HTTP
 /// transport metadata channel (request / SSE / WS-upgrade / h2 stream
 /// headers — one key name, one client mental model).
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidRequestBody`] when the `x-lite-dag` header is
+/// not valid ASCII or fails [`validate_dag_selector`].
 pub fn dag_selector_from_http(headers: &http::HeaderMap) -> Result<Option<String>, AppError> {
     match headers.get("x-lite-dag") {
         None => Ok(None),
@@ -403,6 +418,11 @@ pub fn dag_selector_from_http(headers: &http::HeaderMap) -> Result<Option<String
 /// Selector value validation — non-empty, ≤64 chars,
 /// `[A-Za-z0-9_-]` only. The endpoints call this at EXTRACTION (transport
 /// metadata channel) so a malformed value 400s before execution.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidRequestBody`] when the value violates the
+/// length or character-set rules.
 pub fn validate_dag_selector(value: &str) -> Result<String, AppError> {
     if value.is_empty()
         || value.len() > 64
@@ -444,6 +464,12 @@ fn parse_dag_selector_ref(raw: &str) -> Result<Vec<String>, AppError> {
 /// root is also a 400: the WS/h2/gRPC-bidi aggregators build exactly this
 /// shape from a multi-frame JSON upload, and a named set field is
 /// unreachable there — defaulting would silently misroute the request.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidRequestBody`] when a RawJson root fails to
+/// parse, the root is a JSON array, or the addressed field is neither a
+/// string nor null.
 pub fn resolve_dag_selector_from_value(
     payload: &EnsembleValue,
     path: &[String],
@@ -597,6 +623,11 @@ pub(crate) fn build_response(
 /// length ‖ JSON head ‖ binary tail. The gRPC unary multi-sink response
 /// form (InferResponse has no headers map — the container is
 /// self-describing); round-trips through [`split_envelope`].
+///
+/// # Panics
+///
+/// Panics if serializing the head `Value` fails. A `serde_json::Value` is
+/// always JSON-serializable, so this cannot fire in practice.
 pub fn encode_lsbe1(head: &Value, tail: &[u8]) -> Bytes {
     let head_bytes = serde_json::to_vec(head).expect("Value serialization is infallible");
     let mut blob = Vec::with_capacity(12 + head_bytes.len() + tail.len());
@@ -654,6 +685,12 @@ pub enum InputMode {
 /// streaming/MIMO validation stacks on top of it (no parse logic double
 /// write). The caller owns the file read — the cache re-parses only on
 /// miss/eviction.
+///
+/// # Errors
+///
+/// Returns [`AppError::Config`] when the YAML fails to parse or the config
+/// fails validation (unknown step references, cycles, bad selector refs,
+/// conflicting single-set/dags fields, invalid output declarations).
 pub fn parse_ensemble_plan(
     content: &str,
     config_path: &std::path::Path,

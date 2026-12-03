@@ -56,6 +56,13 @@ impl InferUseCase {
     /// version. The pin arrives already extracted from the transport headers;
     /// resolution itself is transport-neutral. The only side effect is the
     /// coarse LRU touch, a no-op for unknown versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] when the `x-lite-version` pin is
+    /// not a valid version string, and [`AppError::ModelNotFound`] when the
+    /// pinned version is not loaded or the model has no active version to
+    /// fall back to.
     pub fn resolve_version(
         &self,
         model_name: &str,
@@ -165,6 +172,15 @@ impl InferUseCase {
     /// wait. An item still queued when its waiter disappears or the token
     /// fires is skipped before dispatch; an already-dispatched worker call
     /// runs to completion and its response is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] for an invalid resolved version,
+    /// [`AppError::ModelNotFound`] when the version left the registry,
+    /// [`AppError::ModelNotReady`] when no live worker can take the
+    /// request, [`AppError::QueueFull`] on admission overflow,
+    /// [`AppError::InferenceTimeout`] when the deadline fires, and
+    /// [`AppError::BadGateway`] when the worker transport fails.
     pub async fn execute(
         &self,
         t1: &RequestContext,
@@ -186,6 +202,10 @@ impl InferUseCase {
     /// # Cancel Safety
     ///
     /// Same contract as [`Self::execute`].
+    ///
+    /// # Errors
+    ///
+    /// Identical to [`Self::execute`].
     pub async fn execute_operation(
         &self,
         t1: &RequestContext,

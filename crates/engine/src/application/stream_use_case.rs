@@ -45,11 +45,19 @@ impl StreamUseCase {
     }
 
     /// Open one direct worker stream.
+    ///
+    /// # Errors
+    ///
+    /// Any error from [`WorkerStreamPort::open`] — see its contract.
     pub async fn open(&self, request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError> {
         self.port.open(request).await
     }
 
     /// Open one bidirectional worker stream (h2 bidi).
+    ///
+    /// # Errors
+    ///
+    /// Any error from [`WorkerStreamPort::open_bidi`] — see its contract.
     pub async fn open_bidi(&self, request: BidiStreamOpen) -> Result<OpenedWorkerStream, AppError> {
         self.port.open_bidi(request).await
     }

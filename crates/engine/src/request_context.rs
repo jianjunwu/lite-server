@@ -47,6 +47,11 @@ pub use ids::RequestId;
 /// Transport adapters use this as the fallback when no valid client-supplied
 /// request ID is present, so the generated value goes through the same
 /// validation as inbound ones.
+///
+/// # Panics
+///
+/// Panics if a UUID v4 string fails `RequestId` validation — unreachable:
+/// it is non-empty ASCII and far shorter than the 512-byte limit.
 #[must_use]
 pub fn fresh_request_id() -> RequestId {
     #[allow(clippy::expect_used)]

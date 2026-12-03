@@ -8,6 +8,11 @@ use tracing::warn;
 ///
 /// Stream ids are opaque to clients; the prefix only aids diagnosis, and the
 /// documented formats (`http-bidi-<uuid>`, `grpc-stream-<uuid>`, ...) are kept.
+///
+/// # Panics
+///
+/// Panics if the prefixed UUID fails `StreamId` validation — unreachable
+/// for the constant ASCII prefixes used by the transports.
 #[must_use]
 pub fn generated_stream_id(prefix: &str) -> ids::StreamId {
     #[allow(clippy::expect_used)]
@@ -236,6 +241,12 @@ pub const TERMINAL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// Returns `Ok(None)` when the worker closed the stream, `Ok(Some(chunk))`
 /// for the next chunk, or `Err(RecvElapsed)` when a bound fired (caller logs
 /// + breaks to end the stream, triggering the existing cancel/close cleanup).
+///
+/// # Errors
+///
+/// Returns [`RecvElapsed::Deadline`] when the overall deadline has already
+/// passed or fires while waiting, and [`RecvElapsed::Idle`] when the idle
+/// bound fires first.
 pub async fn recv_chunk(
     rx: &mut tokio::sync::mpsc::Receiver<pb::StreamResponse>,
     deadline: Option<std::time::Instant>,

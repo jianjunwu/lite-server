@@ -107,10 +107,24 @@ pub struct OpenedWorkerStream {
 /// This trait is sealed: only the engine crate may implement it.
 #[async_trait::async_trait]
 pub trait WorkerStreamPort: crate::sealed::Sealed + Send + Sync {
+    /// Open one direct worker stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] for an invalid model/version name,
+    /// [`AppError::ModelNotFound`] when the version is not loaded,
+    /// [`AppError::ModelNotReady`] when no worker can accept the stream,
+    /// [`AppError::WorkerRecycling`] while the target is draining, and
+    /// [`AppError::WorkerCrashed`] / transport errors when the open frame
+    /// cannot be delivered.
     async fn open(&self, request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError>;
 
     /// Open one bidirectional worker stream. Selection, permits, and guard
     /// semantics are identical to [`Self::open`]; only the open frame
     /// (`StreamOpen.bidi = true`) and the stream-id ownership differ.
+    ///
+    /// # Errors
+    ///
+    /// Identical to [`Self::open`].
     async fn open_bidi(&self, request: BidiStreamOpen) -> Result<OpenedWorkerStream, AppError>;
 }

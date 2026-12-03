@@ -122,6 +122,13 @@ pub enum PickError {
 /// `meta.headers` is the same map forwarded to the worker, so the hints match
 /// what the client sent (call sites must invoke this before `meta` moves into
 /// the stream-open request).
+///
+/// # Errors
+///
+/// Returns [`PickError::InvalidPin`] for an out-of-range or ejected direct
+/// pin, [`PickError::NoLiveWorkers`] when every worker process has exited,
+/// and [`PickError::WorkerRecycling`] when the pinned slot is mid
+/// rolling-recycle.
 pub fn pick_streaming_worker(
     meta: &pb::RequestMeta,
     num_workers: usize,

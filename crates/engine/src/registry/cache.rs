@@ -108,6 +108,11 @@ fn build_snapshot(registry: &ModelRegistry) -> RegistrySnapshot {
 /// Snapshot the registry to `<repo>/.lite-server-registry.json` atomically
 /// (write `.tmp` then rename, both in the repo dir). Errors are returned so the
 /// caller can warn and continue — a snapshot failure must never block shutdown.
+///
+/// # Errors
+///
+/// Returns [`AppError::Internal`] when serializing the snapshot or writing
+/// / renaming the file fails.
 pub async fn save(registry: &ModelRegistry, repo_path: &Path) -> Result<(), AppError> {
     let snapshot = build_snapshot(registry);
     let json = serde_json::to_string_pretty(&snapshot)

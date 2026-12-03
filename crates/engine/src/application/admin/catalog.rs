@@ -118,6 +118,11 @@ impl RepositoryEntryKind {
 impl AdminUseCase {
     /// Spec-shaped model metadata. Errors `ModelNotFound`
     /// when the model has no loaded versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when no version of the model is
+    /// loaded.
     pub fn model_metadata(&self, model_name: &str) -> Result<ModelMetadata, AppError> {
         let versions = self.registry.list_versions(model_name);
         if versions.is_empty() {
@@ -175,6 +180,11 @@ impl AdminUseCase {
 
     /// Multi-version overview. Errors `ModelNotFound` when the
     /// model has no loaded versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when no version of the model is
+    /// loaded.
     pub fn version_summaries(&self, model_name: &str) -> Result<ModelVersionList, AppError> {
         let versions = self.registry.list_versions(model_name);
         if versions.is_empty() {
@@ -249,6 +259,10 @@ impl AdminUseCase {
     /// fact is reported regardless of outlier state. Without an outlier
     /// state (no active queue) ejection/death carry no evidence and stay
     /// false. Errors `ModelNotFound` for an unloaded version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the version is not loaded.
     pub fn version_worker_health(
         &self,
         model_name: &str,
@@ -283,6 +297,11 @@ impl AdminUseCase {
     /// Per-version worker ejection facts for the stats surface. `version`
     /// selects one loaded version (erroring `VersionNotFound` when absent);
     /// `None` targets every loaded version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::VersionNotFound`] when the named version is not
+    /// loaded.
     pub fn model_worker_ejections(
         &self,
         model_name: &str,

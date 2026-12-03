@@ -94,6 +94,12 @@ pub fn spawn_ensemble_warm(
 /// Cached plan lookup with single-flight + mtime re-check; falls
 /// back to a direct load when no cache is installed (tests construct
 /// WorkerManager without one).
+///
+/// # Errors
+///
+/// Returns [`AppError::ModelNotFound`] when the version directory escapes
+/// the repository, [`AppError::Config`] when the config cannot be read or
+/// parsed, and any validation error from the plan pipeline.
 pub async fn get_ensemble_plan(
     state: &InferenceDeps,
     model_name: &str,
@@ -274,6 +280,11 @@ impl EnsemblePlanCache {
     /// parse; a failed load is NOT cached (next call re-parses — a fixed
     /// config heals without reload). Ready entries within `stat_interval`
     /// are returned without touching the filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever the `load` closure returns (plan read/parse/
+    /// validation errors); failures are never cached.
     pub async fn get_or_load<F, Fut>(
         &self,
         key: PlanKey,

@@ -206,6 +206,12 @@ pub struct AccessControl {
 impl AccessControl {
     /// Resolve a config into a runtime policy: reads `value_env` / `value_file`
     /// eagerly so a missing env var or unreadable file fails fast at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Config`] when a `key` control has an empty header
+    /// name, no secret source, or a secret source that cannot be resolved
+    /// (missing env var, unreadable file).
     pub fn build(cfg: &AccessControlConfig) -> Result<Self, AppError> {
         let health = resolve_one(cfg.health.0.as_ref())?;
         Ok(Self {
@@ -272,6 +278,11 @@ impl AccessControl {
 
     /// Install the `server.trusted_origins` allowlist (startup only, so a
     /// malformed entry fails fast instead of silently never matching).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] when an entry cannot be normalized
+    /// as an origin (scheme://host[:port]).
     pub fn set_trusted_origins(&mut self, origins: &[String]) -> Result<(), AppError> {
         let mut parsed = Vec::with_capacity(origins.len());
         for raw in origins {
@@ -449,6 +460,12 @@ pub struct OpenaiAuthGate {
 impl OpenaiAuthGate {
     /// Resolve the /v1 gate from config. `None`/`Public` → no gate (explicitly
     /// open); `Key` → fail-fast resolution of the secret source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Config`] when `key` mode has an empty header
+    /// name or its secret source cannot be resolved (missing env var,
+    /// unreadable file).
     pub fn build(ctrl: Option<&EndpointControl>) -> Result<Option<Self>, AppError> {
         match ctrl {
             None | Some(EndpointControl::Public) => Ok(None),

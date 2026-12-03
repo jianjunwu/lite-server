@@ -81,6 +81,11 @@ impl RequestCapability {
 ///
 /// `advertised` is the version-level capability set folded from the worker
 /// handshakes, so the gate and the handshake cannot disagree.
+///
+/// # Errors
+///
+/// Returns [`AppError::NotImplemented`] when the backend does not advertise
+/// the capability the request requires.
 pub fn ensure_capability(
     model_name: &str,
     version: &str,
@@ -146,6 +151,12 @@ pub fn chat_request_requirements(
 /// Load-time matrix: reject model configurations the advertised backend
 /// cannot honor, so an operator sees the mismatch at load instead of on the
 /// first request.
+///
+/// # Errors
+///
+/// Returns [`AppError::Config`] when the config enables a feature
+/// (streaming, and the other gated capabilities) the backend does not
+/// advertise.
 pub fn validate_load_capabilities(
     model_name: &str,
     version: &str,

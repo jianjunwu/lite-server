@@ -438,6 +438,13 @@ impl InferenceQueue {
 
     /// Submit a single request to the queue (non-blocking).
     /// Returns QueueError::Full immediately if the queue is at capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueueError::NotFound`] when the version has no queue,
+    /// [`QueueError::Full`] at capacity, [`QueueError::InvalidWorker`] when
+    /// a direct-mode worker pin names no live worker, and
+    /// [`QueueError::NoLiveWorkers`] when every worker has exited.
     pub fn try_submit(
         &self,
         model_name: &str,
@@ -613,6 +620,11 @@ impl InferenceQueue {
     /// ResourceExhausted, retryable) when the cap is reached; `Ok(None)`
     /// for an unregistered version (the open fails downstream anyway) and
     /// `Ok(Some(_))` otherwise, including limit 0 (unlimited).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::StreamingCapacityExceeded`] when the version's
+    /// `max_concurrent_streams` cap is already reached.
     pub fn try_acquire_stream_permit(
         &self,
         model_name: &str,

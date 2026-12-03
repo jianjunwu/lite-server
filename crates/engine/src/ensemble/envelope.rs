@@ -32,6 +32,13 @@ pub enum RootInputs {
 ///    cumulatively (`parameters.binary_data_size`), `$binary_b64` marker data
 ///    decodes in-place (secondary path), defaults fill, absent optionals
 ///    list.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidRequestBody`] for any envelope malformation:
+/// reserved `$inputs` namespace on a legacy payload, container form on an
+/// undeclared ensemble, a non-object head, missing/unknown/mistyped
+/// inputs, or a binary slice that overruns the tail.
 pub fn parse_root_inputs(
     payload: EnsembleValue,
     decl: Option<&IndexMap<String, InputDecl>>,
@@ -254,6 +261,12 @@ pub(crate) fn decode_binary_marker(v: &Value) -> Result<(Bytes, String), AppErro
 /// tail. Bare JSON never containerizes (its first byte `{` is naturally
 /// distinguishable — no heuristics). Returns the parsed head and the tail;
 /// any malformation is a 400.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidRequestBody`] when the magic, the length
+/// prefix, or the head JSON is malformed, or the head length overruns the
+/// frame.
 pub fn split_envelope(blob: &[u8]) -> Result<(serde_json::Value, Option<Bytes>), AppError> {
     let malformed = || {
         AppError::InvalidRequestBody(
@@ -270,8 +283,8 @@ pub fn split_envelope(blob: &[u8]) -> Result<(serde_json::Value, Option<Bytes>),
     }
     // try_into: on 32-bit targets a head length above usize::MAX is
     // malformed, not a truncated slice.
-    let head_len = usize::try_from(u64::from_le_bytes(blob[4..12].try_into().unwrap()))
-        .map_err(|_| malformed())?;
+    let head_len_bytes: [u8; 8] = blob[4..12].try_into().map_err(|_| malformed())?;
+    let head_len = usize::try_from(u64::from_le_bytes(head_len_bytes)).map_err(|_| malformed())?;
     let head_end = 12usize.checked_add(head_len).ok_or_else(malformed)?;
     if head_end > blob.len() {
         return Err(AppError::InvalidRequestBody(
@@ -295,6 +308,11 @@ pub fn split_envelope(blob: &[u8]) -> Result<(serde_json::Value, Option<Bytes>),
 /// container splits into Envelope; anything else is the legacy Binary
 /// passthrough (parse_root_inputs rejects it with 400 when the ensemble
 /// declares inputs).
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidRequestBody`] when the payload carries the
+/// LSBE-1 magic but the container is malformed (see [`split_envelope`]).
 pub fn ensemble_payload_from_bytes(
     data: &Bytes,
     content_type: Option<String>,
@@ -327,6 +345,11 @@ pub fn ensemble_payload_from_bytes(
 /// ensemble's envelope is self-describing, so the bidi upstream triggers on
 /// the FIRST frame (no end signal); undeclared ensembles keep the legacy
 /// multi-frame aggregation.
+///
+/// # Errors
+///
+/// Returns any error from loading the ensemble plan (parse/validation) or
+/// from [`select_dag_set`] when the selector names no declared set.
 pub async fn ensemble_declares_inputs(
     state: &Arc<InferenceDeps>,
     model_name: &str,
@@ -344,6 +367,11 @@ pub async fn ensemble_declares_inputs(
 /// form (WS text frame / json content-type) carries the bare JSON envelope;
 /// the binary form carries the LSBE-1 container. Transport-agnostic: the
 /// three bidi endpoints pass their frame kind as `is_json` + bytes.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidRequestBody`] when a JSON frame is not valid
+/// JSON, or (binary frames) when the LSBE-1 container is malformed.
 pub fn bidi_envelope_frame(
     frame: &Bytes,
     is_json: bool,

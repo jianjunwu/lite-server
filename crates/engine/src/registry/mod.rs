@@ -278,6 +278,11 @@ impl ModelRegistry {
             .map(|v| v.version.to_string())
     }
 
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] when the model or version name is
+    /// invalid, and [`AppError::VersionAlreadyLoaded`] when the version is
+    /// already registered (callers must unload first).
     pub fn register(
         &self,
         model_name: &str,
@@ -327,6 +332,11 @@ impl ModelRegistry {
     /// Atomically replace the model's traffic weights. Versions not
     /// listed in the map get weight 0. Unknown versions are rejected before
     /// anything is mutated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
+    /// [`AppError::Validation`] when a named version is not loaded.
     pub fn set_weights(
         &self,
         model_name: &str,
@@ -381,6 +391,10 @@ impl ModelRegistry {
         None // unreachable: roll < total guarantees a hit
     }
 
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
+    /// [`AppError::VersionNotFound`] when the version is not loaded.
     pub fn set_status(
         &self,
         model_name: &str,
@@ -403,6 +417,11 @@ impl ModelRegistry {
     /// arrival only. `Ready`→`Ready` (e.g. worker respawn) preserves the
     /// original load timestamp. Clears any prior `last_failure` — a
     /// successful (re)load resolves the failure reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
+    /// [`AppError::VersionNotFound`] when the version is not loaded.
     pub fn mark_ready(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         let mut entry = self
             .models
@@ -424,6 +443,11 @@ impl ModelRegistry {
     /// dummy warmup inference is in progress. NOT serving — readiness/routing
     /// exclude this state. Idempotent re-entry preserves `loaded_at` (it is
     /// stamped at `Ready`, not here).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
+    /// [`AppError::VersionNotFound`] when the version is not loaded.
     pub fn mark_warming_up(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         let mut entry = self
             .models
@@ -440,6 +464,11 @@ impl ModelRegistry {
     /// Transition a version to `Failed` with a human-readable reason
     /// (KServe ModelStatus `lastFailure`). Used for load failures and warmup
     /// failures; the reason is surfaced to `/health` and metrics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
+    /// [`AppError::VersionNotFound`] when the version is not loaded.
     pub fn mark_failed(
         &self,
         model_name: &str,
@@ -459,6 +488,10 @@ impl ModelRegistry {
         Ok(())
     }
 
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
+    /// [`AppError::VersionNotFound`] when the version is not loaded.
     pub fn set_workers(
         &self,
         model_name: &str,
@@ -479,6 +512,11 @@ impl ModelRegistry {
 
     /// Replace a specific worker in the registry by worker_id.
     /// If the worker_id doesn't exist, appends the new info.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
+    /// [`AppError::VersionNotFound`] when the version is not loaded.
     pub fn replace_worker(
         &self,
         model_name: &str,
@@ -531,6 +569,11 @@ impl ModelRegistry {
         }
     }
 
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
+    /// [`AppError::VersionNotFound`] when the version is not loaded. A
+    /// not-`Ready` target is `Ok(false)`, not an error.
     pub fn activate_version(&self, model_name: &str, version: &str) -> Result<bool, AppError> {
         let entry = self
             .models
@@ -566,6 +609,10 @@ impl ModelRegistry {
         self.active_versions.remove(model_name);
     }
 
+    /// # Errors
+    ///
+    /// Infallible as written — removing an unknown model or version is a
+    /// no-op; the `Result` keeps the historical signature.
     pub fn remove(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         // The dependency set dies with the version, whether or not the entry
         // survives (a model may still have other versions loaded).
@@ -720,6 +767,9 @@ impl ModelRegistry {
         mv.cors.clone()
     }
 
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] when the model name is invalid.
     pub fn set_strategy(
         &self,
         model_name: &str,

@@ -175,6 +175,12 @@ pub fn declared_unpacked_bytes(manifest: &Value) -> Option<u64> {
 /// passes what it cannot measure is no cap (max_upload_bytes defaults to
 /// None and the upload routes disable the body limit, so when an operator
 /// configures it, this is the only real bound).
+///
+/// # Errors
+///
+/// Returns [`AppError::PayloadTooLarge`] when the declared unpacked size
+/// exceeds `max`, and [`AppError::Validation`] when the manifest is
+/// unreadable, unparseable, or declares no usable size (fail-closed).
 pub async fn enforce_unpacked_size_cap(
     manifest_path: &std::path::Path,
     max: u64,
@@ -205,6 +211,15 @@ impl AdminUseCase {
     /// original artifact, patch the drift the raw files introduce
     /// and auto-load. `url_version: None` = model-level (exactly one
     /// .lma, version read from the manifest); `Some(v)` = versioned endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidRequestBody`] for a malformed staging
+    /// combination or version mismatch, [`AppError::Validation`] for a
+    /// missing/invalid manifest or name, [`AppError::PayloadTooLarge`] from
+    /// the unpacked-size cap, [`AppError::Conflict`] when the version
+    /// exists and `force` is false, [`AppError::Internal`] from the unpack
+    /// subprocess, and [`AppError::Io`] on commit/retain failures.
     pub async fn finalize_upload(
         &self,
         model_name: &str,
@@ -414,6 +429,10 @@ impl AdminUseCase {
 
 /// Free-function form of [`AdminUseCase::finalize_upload`] for adapters that
 /// build the use case inline at the call site.
+///
+/// # Errors
+///
+/// Identical to [`AdminUseCase::finalize_upload`].
 pub async fn finalize_upload(
     deps: &AdminUseCase,
     model_name: &str,
@@ -432,6 +451,11 @@ pub async fn finalize_upload(
 /// by resolve_download_source), then rename over the final name. A partial
 /// copy (ENOSPC, cancellation) can therefore never become the served
 /// artifact; the temp file is removed best-effort on any failure.
+///
+/// # Errors
+///
+/// Returns the underlying `std::io::Error` when creating the directory,
+/// copying, or renaming fails.
 pub async fn retain_artifact(
     src: &std::path::Path,
     artifacts_dir: &std::path::Path,
@@ -460,6 +484,12 @@ fn file_op_sem() -> &'static tokio::sync::Semaphore {
     FILE_OP_SEM.get_or_init(|| tokio::sync::Semaphore::new(4))
 }
 
+/// Acquire one file-operation permit, waiting at most `timeout`.
+///
+/// # Errors
+///
+/// Returns [`AppError::Internal`] when the semaphore is closed or no
+/// permit frees up within `timeout`.
 pub async fn acquire_file_op_permit(
     timeout: std::time::Duration,
 ) -> Result<tokio::sync::SemaphorePermit<'static>, AppError> {
@@ -526,6 +556,11 @@ pub(super) async fn wait_child_bounded(
 /// so a hung unpack is killed instead of holding the upload forever.
 /// `expect_version: None` skips the version check (model-level upload
 /// reads the version from the manifest afterwards instead).
+///
+/// # Errors
+///
+/// Returns [`AppError::Internal`] when the subprocess cannot be spawned,
+/// its wait fails, or it exceeds `timeout` (killed and reaped).
 pub async fn run_unpack(
     interpreter: &str,
     tmp_file: &std::path::Path,
@@ -591,6 +626,11 @@ async fn swap_dir_into(src: &std::path::Path, dst: &std::path::Path) -> Result<(
 /// Move all staged content into the model directory: directories become
 /// version dirs (swap semantics), files (manifest.json, requirements.txt)
 /// overwrite their model-root counterparts.
+///
+/// # Errors
+///
+/// Returns [`AppError::Io`] when creating the model root, reading the
+/// staging directory, or any rename/remove fails.
 pub async fn commit_staging(
     repo_path: &std::path::Path,
     model_name: &str,

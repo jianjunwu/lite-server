@@ -48,6 +48,17 @@ pub struct DownloadSource {
 }
 
 impl AdminUseCase {
+    /// Resolve what a download request serves: a validated single file, the
+    /// original artifact, or a freshly packed `.lma` of the version
+    /// directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the version directory or
+    /// named file does not exist, [`AppError::Validation`] for a bad
+    /// `file` name or a traversal attempt, [`AppError::Io`] /
+    /// [`AppError::Internal`] on metadata or hashing failures, and any
+    /// pack-subprocess error from [`run_pack`].
     pub async fn resolve_download_source(
         &self,
         model_name: &str,
@@ -265,6 +276,11 @@ async fn content_hash(path: &std::path::Path) -> Result<String, AppError> {
 
 /// Run the Python pack CLI bounded by `timeout` (the download
 /// counterpart of run_unpack).
+///
+/// # Errors
+///
+/// Returns [`AppError::Internal`] when the subprocess cannot be spawned,
+/// its wait fails, or it exceeds `timeout` (killed and reaped).
 pub async fn run_pack(
     interpreter: &str,
     model_dir: &std::path::Path,
@@ -303,6 +319,12 @@ pub struct FileEntryInfo {
 
 impl AdminUseCase {
     /// Shared list-files core — validated directory listing of one version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] for an invalid model/version name,
+    /// [`AppError::ModelNotFound`] when the version directory does not
+    /// exist, and [`AppError::Io`] on read-dir or metadata failures.
     pub async fn list_files(
         &self,
         model_name: &str,

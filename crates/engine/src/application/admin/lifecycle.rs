@@ -67,6 +67,13 @@ async fn remove_swap_backups(parent: &std::path::Path, name: &str) -> Vec<String
 /// loaded, removes the version directory, cleans the linked artifacts
 /// and emits the control-plane audit. Returns the audit detail string.
 impl AdminUseCase {
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] for an invalid model/version name,
+    /// [`AppError::Conflict`] when the version is active and `force` is
+    /// false, any error from force-terminating workers after a failed
+    /// graceful unload, and [`AppError::Io`] when the directory removal
+    /// fails.
     pub async fn delete_version(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -332,6 +339,10 @@ pub struct DriftDiskEntry {
 /// hints to support the decision. `model_filter: None` = whole repository
 /// (HTTP); `Some(name)` = a single model (gRPC optional field).
 impl AdminUseCase {
+    /// # Errors
+    ///
+    /// Infallible as written — disk probes are best-effort; the `Result`
+    /// keeps parity with the other admin cores.
     pub async fn repository_drift(
         &self,
         model_filter: Option<&str>,
@@ -457,6 +468,12 @@ async fn disk_versions(repo_path: &std::path::Path, model_name: &str) -> Vec<Str
 // sibling delete cores — same shape, one more semantic param (keep/versions).
 #[allow(clippy::too_many_arguments)]
 impl AdminUseCase {
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] when `keep` is 0, the body carries
+    /// neither or both selectors, or a listed version is invalid, and
+    /// [`AppError::Internal`] when every targeted version failed to delete
+    /// (the message summarizes the per-version failures).
     pub async fn delete_versions(
         &self,
         access_control: &crate::access_control::AccessControl,
@@ -571,6 +588,13 @@ fn artifact_belongs_to(fname: &str, model_name: &str) -> bool {
 /// Shared whole-model delete core (HTTP handler + gRPC DeleteModel
 /// RPC). Returns the audit detail string.
 impl AdminUseCase {
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] for an invalid model name,
+    /// [`AppError::Conflict`] when a version is active and `force` is
+    /// false, any error from force-terminating workers after a failed
+    /// graceful unload, and [`AppError::Io`] when the directory removal
+    /// fails.
     pub async fn delete_model(
         &self,
         access_control: &crate::access_control::AccessControl,
