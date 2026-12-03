@@ -185,13 +185,18 @@ impl GrpcService {
             &resolved_version,
         )
         .map_err(|e| match e {
-            crate::worker::PickError::InvalidPin(msg) => err(Status::invalid_argument(msg)),
-            crate::worker::PickError::NoLiveWorkers(msg) => {
+            crate::worker::PickError::InvalidPin { detail: msg } => {
+                err(Status::invalid_argument(msg))
+            }
+            crate::worker::PickError::NoLiveWorkers { detail: msg } => {
                 err(crate::grpc::with_retry_after(Status::unavailable(msg), 1))
             }
-            crate::worker::PickError::WorkerRecycling(msg) => {
+            crate::worker::PickError::WorkerRecycling { detail: msg } => {
                 err(crate::grpc::with_retry_after(Status::unavailable(msg), 1))
             }
+            // PickError is #[non_exhaustive]; a future variant fails closed
+            // as Internal until this mapping learns it.
+            _ => err(Status::internal("worker pick failed")),
         })?;
         // Stream concurrency cap — rejected pre-open (ResourceExhausted).
         let permit = self

@@ -141,7 +141,7 @@ fn test_register_duplicate_version_rejected() {
         .register("m1", "1", test_config(), ModelType::LitAPI, tmp_dir())
         .unwrap_err();
     assert!(
-        matches!(err, AppError::VersionAlreadyLoaded(ref m, ref v) if m == "m1" && v == "1"),
+        matches!(err, AppError::VersionAlreadyLoaded { ref model, ref version } if model.as_str() == "m1" && version.as_str() == "1"),
         "duplicate register must be rejected, got {err:?}"
     );
 

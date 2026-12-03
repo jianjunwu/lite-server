@@ -291,10 +291,7 @@ impl AdminUseCase {
         let targets: Vec<String> = match version {
             Some(v) => {
                 if self.registry.get(model_name, Some(v)).is_none() {
-                    return Err(AppError::VersionNotFound(
-                        model_name.to_string(),
-                        v.to_string(),
-                    ));
+                    return Err(AppError::version_not_found(model_name, v));
                 }
                 vec![v.to_string()]
             }
@@ -637,7 +634,7 @@ mod tests {
         let uc = use_case(registry);
         assert!(matches!(
             uc.model_worker_ejections("m", Some("9")),
-            Err(AppError::VersionNotFound(_, _))
+            Err(AppError::VersionNotFound { .. })
         ));
         let all = uc.model_worker_ejections("m", None).unwrap();
         assert_eq!(all.len(), 1);

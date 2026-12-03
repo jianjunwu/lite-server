@@ -242,6 +242,10 @@
       "engine::config"
     ],
     [
+      "engine::error",
+      "ids"
+    ],
+    [
       "engine::inference_queue",
       "engine::config"
     ],

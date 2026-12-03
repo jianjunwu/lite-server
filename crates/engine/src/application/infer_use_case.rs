@@ -250,10 +250,10 @@ impl InferUseCase {
                     }
                     // In direct mode, an unknown/ejected worker id is a client
                     // error, not a queue outage.
-                    QueueError::InvalidWorker(message) => AppError::Validation(message),
+                    QueueError::InvalidWorker { detail } => AppError::Validation(detail),
                     // Crash-death gate: every worker process exited → fail
                     // fast with 503 instead of hanging to the request timeout.
-                    QueueError::NoLiveWorkers(message) => AppError::ModelNotReady(message),
+                    QueueError::NoLiveWorkers { detail } => AppError::ModelNotReady(detail),
                     _ => AppError::ModelNotReady(format!(
                         "Queue not available for {} {}",
                         t2.model, t2.version

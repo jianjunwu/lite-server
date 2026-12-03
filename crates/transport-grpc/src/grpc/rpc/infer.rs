@@ -364,13 +364,13 @@ impl GrpcService {
                     1,
                 )));
             }
-            Err(crate::inference_queue::QueueError::InvalidWorker(msg)) => {
+            Err(crate::inference_queue::QueueError::InvalidWorker { detail: msg }) => {
                 // Direct mode: an x-lite-worker-id that is missing or already
                 // ejected → InvalidArgument (matching HTTP 400; client errors
                 // must not surface as 5xx).
                 return Err(err(Status::invalid_argument(msg)));
             }
-            Err(crate::inference_queue::QueueError::NoLiveWorkers(msg)) => {
+            Err(crate::inference_queue::QueueError::NoLiveWorkers { detail: msg }) => {
                 // Crash-death gate: every worker process has exited →
                 // Unavailable (matching HTTP 503 fail-fast).
                 return Err(err(with_retry_after(Status::unavailable(msg), 1)));

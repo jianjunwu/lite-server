@@ -299,10 +299,7 @@ impl ModelRegistry {
         // Refuse to silently overwrite: the old version's workers/queues would
         // be orphaned. Callers must unload first.
         if entry.versions.contains_key(version) {
-            return Err(AppError::VersionAlreadyLoaded(
-                model_name.to_string(),
-                version.to_string(),
-            ));
+            return Err(AppError::version_already_loaded(model_name, version));
         }
 
         let backend = config.backend;
@@ -394,9 +391,10 @@ impl ModelRegistry {
             .models
             .get_mut(model_name)
             .ok_or_else(|| AppError::ModelNotFound(model_name.to_string()))?;
-        let mv = entry.versions.get_mut(version).ok_or_else(|| {
-            AppError::VersionNotFound(model_name.to_string(), version.to_string())
-        })?;
+        let mv = entry
+            .versions
+            .get_mut(version)
+            .ok_or_else(|| AppError::version_not_found(model_name, version))?;
         mv.status = status;
         Ok(())
     }
@@ -410,9 +408,10 @@ impl ModelRegistry {
             .models
             .get_mut(model_name)
             .ok_or_else(|| AppError::ModelNotFound(model_name.to_string()))?;
-        let mv = entry.versions.get_mut(version).ok_or_else(|| {
-            AppError::VersionNotFound(model_name.to_string(), version.to_string())
-        })?;
+        let mv = entry
+            .versions
+            .get_mut(version)
+            .ok_or_else(|| AppError::version_not_found(model_name, version))?;
         mv.status = VersionStatus::Ready;
         mv.last_failure = None;
         if mv.loaded_at.is_none() {
@@ -430,9 +429,10 @@ impl ModelRegistry {
             .models
             .get_mut(model_name)
             .ok_or_else(|| AppError::ModelNotFound(model_name.to_string()))?;
-        let mv = entry.versions.get_mut(version).ok_or_else(|| {
-            AppError::VersionNotFound(model_name.to_string(), version.to_string())
-        })?;
+        let mv = entry
+            .versions
+            .get_mut(version)
+            .ok_or_else(|| AppError::version_not_found(model_name, version))?;
         mv.status = VersionStatus::WarmingUp;
         Ok(())
     }
@@ -450,9 +450,10 @@ impl ModelRegistry {
             .models
             .get_mut(model_name)
             .ok_or_else(|| AppError::ModelNotFound(model_name.to_string()))?;
-        let mv = entry.versions.get_mut(version).ok_or_else(|| {
-            AppError::VersionNotFound(model_name.to_string(), version.to_string())
-        })?;
+        let mv = entry
+            .versions
+            .get_mut(version)
+            .ok_or_else(|| AppError::version_not_found(model_name, version))?;
         mv.status = VersionStatus::Failed;
         mv.last_failure = Some(reason.into());
         Ok(())
@@ -468,9 +469,10 @@ impl ModelRegistry {
             .models
             .get_mut(model_name)
             .ok_or_else(|| AppError::ModelNotFound(model_name.to_string()))?;
-        let mv = entry.versions.get_mut(version).ok_or_else(|| {
-            AppError::VersionNotFound(model_name.to_string(), version.to_string())
-        })?;
+        let mv = entry
+            .versions
+            .get_mut(version)
+            .ok_or_else(|| AppError::version_not_found(model_name, version))?;
         mv.workers = workers;
         Ok(())
     }
@@ -488,9 +490,10 @@ impl ModelRegistry {
             .models
             .get_mut(model_name)
             .ok_or_else(|| AppError::ModelNotFound(model_name.to_string()))?;
-        let mv = entry.versions.get_mut(version).ok_or_else(|| {
-            AppError::VersionNotFound(model_name.to_string(), version.to_string())
-        })?;
+        let mv = entry
+            .versions
+            .get_mut(version)
+            .ok_or_else(|| AppError::version_not_found(model_name, version))?;
         if let Some(existing) = mv
             .workers
             .iter_mut()
@@ -533,9 +536,10 @@ impl ModelRegistry {
             .models
             .get(model_name)
             .ok_or_else(|| AppError::ModelNotFound(model_name.to_string()))?;
-        let mv = entry.versions.get(version).ok_or_else(|| {
-            AppError::VersionNotFound(model_name.to_string(), version.to_string())
-        })?;
+        let mv = entry
+            .versions
+            .get(version)
+            .ok_or_else(|| AppError::version_not_found(model_name, version))?;
 
         if mv.status != VersionStatus::Ready {
             return Ok(false);

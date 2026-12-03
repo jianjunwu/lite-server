@@ -497,10 +497,9 @@ impl Admin for GrpcAdminService {
                 .admin()
                 .resolve_canary_weights(&model_name, canary_version, canary_percent)
                 .map_err(|e| match e {
-                    CanaryWeightsError::VersionNotFound => to_status(AppError::VersionNotFound(
-                        model_name.clone(),
-                        canary_version.to_string(),
-                    )),
+                    CanaryWeightsError::VersionNotFound => {
+                        to_status(AppError::version_not_found(&model_name, canary_version))
+                    }
                     CanaryWeightsError::NoActiveVersion => {
                         super::err(Status::failed_precondition(format!(
                             "SetRouting: model `{}` has no active version to use as the stable side of the canary split",
@@ -510,6 +509,9 @@ impl Admin for GrpcAdminService {
                     CanaryWeightsError::SameAsActive => super::err(Status::invalid_argument(
                         "SetRouting: `canary_version` must differ from the active version",
                     )),
+                    // CanaryWeightsError is #[non_exhaustive]; a future
+                    // variant fails closed as Internal until mapped.
+                    _ => super::err(Status::internal("canary weights resolution failed")),
                 })?
         };
 
@@ -1046,29 +1048,31 @@ impl Admin for GrpcAdminService {
         };
         // Shared core with the HTTP handler — same merge/validate/write/
         // reload-rollback semantics.
-        let out =
-            self.app_state
-                .admin()
-                .model_version_config_patch(&r.model_name, &r.version, &preq)
-                .await
-                .map_err(|e| {
-                    match e {
+        let out = self
+            .app_state
+            .admin()
+            .model_version_config_patch(&r.model_name, &r.version, &preq)
+            .await
+            .map_err(|e| {
+                match e {
             ConfigPatchError::App(e) => to_status(e),
             ConfigPatchError::Conflict { .. } => Status::failed_precondition(
                 "config.yaml changed since the provided etag; re-read and retry, or set force",
             ),
             ConfigPatchError::Invalid { message, .. } => Status::invalid_argument(message),
-            ConfigPatchError::ReloadFailed {
-                message,
-                rolled_back,
-                ..
-            } => Status::internal(if rolled_back {
-                format!("reload failed: {message}; config.yaml rolled back to the previous content")
-            } else {
-                format!("reload failed: {message}")
-            }),
+            ConfigPatchError::ReloadFailed { message, rolled_back, .. } => {
+                let note = if rolled_back {
+                    "; config.yaml rolled back to the previous content"
+                } else {
+                    ""
+                };
+                Status::internal(format!("reload failed: {message}{note}"))
+            }
+            // ConfigPatchError is #[non_exhaustive]; a future variant fails
+            // closed as Internal until this mapping learns it.
+            _ => Status::internal("config patch failed"),
         }
-                })?;
+            })?;
         self.audit(
             &cx,
             "config_update",

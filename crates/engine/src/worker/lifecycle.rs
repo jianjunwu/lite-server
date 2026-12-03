@@ -327,7 +327,7 @@ impl WorkerManager {
                 "worker {} for {} v{}: {}",
                 worker_id, model_name, version, e
             )),
-            HandshakeParseError::Json(_) => AppError::Internal(e.to_string()),
+            HandshakeParseError::Json { .. } => AppError::Internal(e.to_string()),
         })?;
         if startup.is_legacy() {
             warn!(
@@ -630,10 +630,7 @@ impl WorkerManager {
         // never evict a healthy version. Same error `registry.register`
         // would return, but raised before `enforce_max_loaded_versions`.
         if self.registry.get(model_name, Some(version)).is_some() {
-            return Err(AppError::VersionAlreadyLoaded(
-                model_name.to_string(),
-                version.to_string(),
-            ));
+            return Err(AppError::version_already_loaded(model_name, version));
         }
 
         // Evict LRU non-active versions if the model is at its
@@ -2397,7 +2394,7 @@ class TestAPI(LitAPI):
         let retry = wm.load_model(tag, "1", &ModelConfig::default()).await;
         if let Err(e) = &retry {
             assert!(
-                !matches!(e, AppError::VersionAlreadyLoaded(..)),
+                !matches!(e, AppError::VersionAlreadyLoaded { .. }),
                 "a retry after a failed ensemble load must not report VersionAlreadyLoaded"
             );
         }
@@ -3600,7 +3597,7 @@ class TestAPI(LitAPI):
             .await
             .unwrap_err();
         assert!(
-            matches!(err, AppError::VersionAlreadyLoaded(ref m, ref v) if m == "m" && v == "1"),
+            matches!(err, AppError::VersionAlreadyLoaded { ref model, ref version } if model.as_str() == "m" && version.as_str() == "1"),
             "duplicate load must reject, got {err:?}"
         );
         assert!(

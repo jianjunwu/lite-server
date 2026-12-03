@@ -33,6 +33,11 @@ impl ErrorKind {
 }
 
 /// Error returned by every `Backend` method.
+///
+/// Deliberate exception to the thiserror convention used by the other public
+/// error types: `BackendError` is a `Clone`/`PartialEq`/`Eq` value type with
+/// private fields and no underlying source error, so a manual `Display` impl
+/// keeps it a plain comparable data carrier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendError {
     kind: ErrorKind,

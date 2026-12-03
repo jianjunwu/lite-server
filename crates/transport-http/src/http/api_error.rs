@@ -267,11 +267,11 @@ mod tests {
             "model_not_ready"
         );
         assert_eq!(
-            AppError::VersionNotFound("a".into(), "b".into()).error_code(),
+            AppError::version_not_found("a", "b").error_code(),
             "version_not_found"
         );
         assert_eq!(
-            AppError::VersionAlreadyLoaded("a".into(), "b".into()).error_code(),
+            AppError::version_already_loaded("a", "b").error_code(),
             "version_already_loaded"
         );
         assert_eq!(
@@ -412,7 +412,7 @@ mod tests {
     #[tokio::test]
     async fn test_version_already_loaded_response() {
         use axum::response::IntoResponse;
-        let err = AppError::VersionAlreadyLoaded("m1".into(), "1".into());
+        let err = AppError::version_already_loaded("m1", "1");
         let response = ApiError::from(err).into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body_bytes = axum::body::to_bytes(response.into_body(), 1024)

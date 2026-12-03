@@ -17,12 +17,20 @@ pub struct WorkerArgs {
     pub config: WorkerConfig,
 }
 
+/// Why the launch argv could not be parsed.
+///
+/// `#[non_exhaustive]`: new failure classes may be added, so downstream
+/// `match`es need a wildcard arm.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ArgsError {
-    #[error("{0}")]
-    Invalid(String),
-    #[error("missing required argument --{0}")]
-    Missing(&'static str),
+    /// The argv violates the launch contract; the payload is the
+    /// operator-facing message (including usage on unknown flags).
+    #[error("{message}")]
+    Invalid { message: String },
+    /// A required flag was not supplied.
+    #[error("missing required argument --{flag}")]
+    Missing { flag: &'static str },
 }
 
 impl WorkerArgs {
@@ -48,7 +56,9 @@ impl WorkerArgs {
         while let Some(arg) = args.next() {
             let arg = arg
                 .to_str()
-                .ok_or_else(|| ArgsError::Invalid("argument is not valid UTF-8".to_string()))?
+                .ok_or_else(|| ArgsError::Invalid {
+                    message: "argument is not valid UTF-8".to_string(),
+                })?
                 .to_string();
             let (flag, inline) = match arg.split_once('=') {
                 Some((flag, value)) => (flag.to_string(), Some(value.to_string())),
@@ -58,7 +68,9 @@ impl WorkerArgs {
                 inline
                     .clone()
                     .or_else(|| args.next().and_then(|value| value.into_string().ok()))
-                    .ok_or_else(|| ArgsError::Invalid(format!("{flag} requires a value")))
+                    .ok_or_else(|| ArgsError::Invalid {
+                        message: format!("{flag} requires a value"),
+                    })
             };
             match flag.as_str() {
                 "--model-name" => model = Some(value("--model-name")?),
@@ -70,32 +82,30 @@ impl WorkerArgs {
                 "--device" => device = value("--device")?,
                 "--worker-id" => {
                     let raw = value("--worker-id")?;
-                    worker_id =
-                        Some(raw.parse::<u32>().map_err(|_| {
-                            ArgsError::Invalid(format!("invalid --worker-id {raw:?}"))
-                        })?);
+                    worker_id = Some(raw.parse::<u32>().map_err(|_| ArgsError::Invalid {
+                        message: format!("invalid --worker-id {raw:?}"),
+                    })?);
                 }
                 "--endpoint" => endpoint = Some(value("--endpoint")?),
                 "--log-level" => log_level = value("--log-level")?,
                 "--server-http" => server_http = Some(value("--server-http")?),
                 "--continuous-batching" => continuous_batching = true,
                 "--help" | "-h" => {
-                    return Err(ArgsError::Invalid(usage()));
+                    return Err(ArgsError::Invalid { message: usage() });
                 }
                 other => {
-                    return Err(ArgsError::Invalid(format!(
-                        "unknown argument {other:?}\n{}",
-                        usage()
-                    )))
+                    return Err(ArgsError::Invalid {
+                        message: format!("unknown argument {other:?}\n{}", usage()),
+                    })
                 }
             }
         }
 
         Ok(Self {
-            endpoint: endpoint.ok_or(ArgsError::Missing("endpoint"))?,
-            worker_id: worker_id.ok_or(ArgsError::Missing("worker-id"))?,
+            endpoint: endpoint.ok_or(ArgsError::Missing { flag: "endpoint" })?,
+            worker_id: worker_id.ok_or(ArgsError::Missing { flag: "worker-id" })?,
             config: WorkerConfig {
-                model: model.ok_or(ArgsError::Missing("model-name"))?,
+                model: model.ok_or(ArgsError::Missing { flag: "model-name" })?,
                 version,
                 device,
                 config_path,
@@ -175,7 +185,7 @@ mod tests {
     #[test]
     fn missing_required_arguments_fail() {
         let err = WorkerArgs::parse(args(&["--model-name", "m"])).unwrap_err();
-        assert!(err.to_string().contains("endpoint"), "{err}");
+        assert_eq!(err.to_string(), "missing required argument --endpoint");
     }
 
     #[test]

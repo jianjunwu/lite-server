@@ -231,12 +231,19 @@ impl CanonicalError {
 ///
 /// Lives here rather than in a codec crate so the engine can convert it into
 /// its application error without depending on a concrete codec.
-#[derive(Debug)]
+/// `#[non_exhaustive]`: new failure classes may be added, so downstream
+/// `match`es need a wildcard arm.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CodecError {
-    /// The request or worker output violates the protocol shape.
+    /// The request or worker output violates the protocol shape. The payload
+    /// is the opaque client-visible message; kept as a tuple variant because
+    /// the engine's `From<CodecError>` bridge destructures it positionally.
+    #[error("{0}")]
     Invalid(String),
     /// JSON serialization failed while building the response head.
-    Serialization(serde_json::Error),
+    #[error("{0}")]
+    Serialization(#[from] serde_json::Error),
 }
 
 impl CodecError {
@@ -246,13 +253,23 @@ impl CodecError {
     }
 }
 
-impl std::fmt::Display for CodecError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Invalid(message) => f.write_str(message),
-            Self::Serialization(error) => write!(f, "{error}"),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_displays_the_message_verbatim() {
+        let err = CodecError::invalid("bad tensor shape");
+        assert_eq!(err.to_string(), "bad tensor shape");
+        assert!(std::error::Error::source(&err).is_none());
+    }
+
+    #[test]
+    fn serialization_displays_and_exposes_the_serde_cause() {
+        let cause = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let expected = cause.to_string();
+        let err = CodecError::from(cause);
+        assert_eq!(err.to_string(), expected);
+        assert!(std::error::Error::source(&err).is_some());
     }
 }
-
-impl std::error::Error for CodecError {}

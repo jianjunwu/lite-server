@@ -1,10 +1,25 @@
 use client_protocol::{CanonicalError, ErrorStatus, RetryClass};
 use http::StatusCode;
+use ids::{ModelId, VersionId};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io;
 
+/// The application error type shared by the HTTP and gRPC adapters.
+///
+/// `#[non_exhaustive]`: downstream `match`es need a wildcard arm so new
+/// variants can be added without a breaking change.
+///
+/// Documented exception: most variants carry an opaque, sanitized detail
+/// `String` (e.g. `ModelNotFound`, `ModelNotReady`, `WorkerRecycling`)
+/// rather than typed fields. Their payloads are arbitrary human-readable
+/// context ("m/1", "m has no active version", "upload session not found"),
+/// not identifiers, so they cannot be narrowed to `ModelId`/`VersionId`
+/// without changing the wire text. Only variants whose payload is exactly a
+/// validated model/version pair (`VersionNotFound`,
+/// `VersionAlreadyLoaded`) carry typed IDs.
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum AppError {
     #[error("model not found: {0}")]
     ModelNotFound(String),
@@ -12,11 +27,11 @@ pub enum AppError {
     #[error("model not ready: {0}")]
     ModelNotReady(String),
 
-    #[error("model version not found: {0}/{1}")]
-    VersionNotFound(String, String),
+    #[error("model version not found: {model}/{version}")]
+    VersionNotFound { model: ModelId, version: VersionId },
 
-    #[error("model version already loaded: {0}/{1}")]
-    VersionAlreadyLoaded(String, String),
+    #[error("model version already loaded: {model}/{version}")]
+    VersionAlreadyLoaded { model: ModelId, version: VersionId },
 
     #[error("inference timeout: {0}")]
     InferenceTimeout(String),
@@ -181,6 +196,28 @@ struct ErrorMapping<'a> {
 }
 
 impl AppError {
+    /// Build [`AppError::VersionNotFound`] from raw name/version strings.
+    ///
+    /// Both strings passed ingress validation before any registry lookup, so
+    /// typed construction cannot fail here; a failure is an internal
+    /// invariant break and collapses to `Internal` rather than panicking on
+    /// a request path.
+    pub fn version_not_found(model: &str, version: &str) -> Self {
+        match (ModelId::try_new(model), VersionId::try_new(version)) {
+            (Ok(model), Ok(version)) => AppError::VersionNotFound { model, version },
+            _ => AppError::Internal(format!("version not found: {model}/{version}")),
+        }
+    }
+
+    /// Build [`AppError::VersionAlreadyLoaded`] from raw name/version
+    /// strings. Same validation invariant as [`AppError::version_not_found`].
+    pub fn version_already_loaded(model: &str, version: &str) -> Self {
+        match (ModelId::try_new(model), VersionId::try_new(version)) {
+            (Ok(model), Ok(version)) => AppError::VersionAlreadyLoaded { model, version },
+            _ => AppError::Internal(format!("version already loaded: {model}/{version}")),
+        }
+    }
+
     fn mapping(&self) -> ErrorMapping<'_> {
         match self {
             AppError::ModelError(d) => {
@@ -207,14 +244,14 @@ impl AppError {
                 message: "model not ready",
                 retry: RetryClass::RetryAfter(1),
             },
-            AppError::VersionNotFound(_, _) => ErrorMapping {
+            AppError::VersionNotFound { .. } => ErrorMapping {
                 status: StatusCode::NOT_FOUND,
                 code: "version_not_found",
                 error_type: "not_found_error",
                 message: "model version not found",
                 retry: RetryClass::NotRetryable,
             },
-            AppError::VersionAlreadyLoaded(_, _) => ErrorMapping {
+            AppError::VersionAlreadyLoaded { .. } => ErrorMapping {
                 status: StatusCode::CONFLICT,
                 code: "version_already_loaded",
                 error_type: "conflict_error",
@@ -606,6 +643,9 @@ impl From<client_protocol::CodecError> for AppError {
         match err {
             client_protocol::CodecError::Invalid(message) => AppError::InvalidRequestBody(message),
             client_protocol::CodecError::Serialization(error) => AppError::Serialization(error),
+            // CodecError is #[non_exhaustive]; a future variant fails closed
+            // as Internal until this mapping learns it.
+            other => AppError::Internal(other.to_string()),
         }
     }
 }
@@ -694,7 +734,7 @@ mod tests {
             "model not ready"
         );
         assert_eq!(
-            AppError::VersionNotFound("a".to_string(), "b".to_string()).pub_error_message(),
+            AppError::version_not_found("a", "b").pub_error_message(),
             "model version not found"
         );
         assert_eq!(
@@ -744,8 +784,8 @@ mod tests {
             model_error(400),
             AppError::ModelNotFound("m".into()),
             AppError::ModelNotReady("m".into()),
-            AppError::VersionNotFound("m".into(), "1".into()),
-            AppError::VersionAlreadyLoaded("m".into(), "1".into()),
+            AppError::version_not_found("m", "1"),
+            AppError::version_already_loaded("m", "1"),
             AppError::InferenceTimeout("m".into()),
             AppError::IdleTimeout("m".into()),
             AppError::QueueFull("m".into()),
@@ -788,8 +828,8 @@ mod tests {
             AppError::ModelError(_) => RetryClass::NotRetryable,
             AppError::ModelNotFound(_) => RetryClass::NotRetryable,
             AppError::ModelNotReady(_) => RetryClass::RetryAfter(1),
-            AppError::VersionNotFound(_, _) => RetryClass::NotRetryable,
-            AppError::VersionAlreadyLoaded(_, _) => RetryClass::NotRetryable,
+            AppError::VersionNotFound { .. } => RetryClass::NotRetryable,
+            AppError::VersionAlreadyLoaded { .. } => RetryClass::NotRetryable,
             // Deadlines are transient: a later retry can land on a healthy worker.
             AppError::InferenceTimeout(_) => RetryClass::Retryable,
             AppError::IdleTimeout(_) => RetryClass::Retryable,
@@ -876,5 +916,54 @@ mod tests {
                 "{e:?}"
             );
         }
+    }
+
+    // --- structured Version* variants ---
+
+    /// The typed fields carry the validated IDs and the Display text stays
+    /// byte-identical to the pre-typing tuple form (`model/version`).
+    #[test]
+    fn version_variants_carry_typed_ids_and_legacy_display() {
+        let err = AppError::version_not_found("m1", "1.0");
+        assert_eq!(err.to_string(), "model version not found: m1/1.0");
+        match &err {
+            AppError::VersionNotFound { model, version } => {
+                assert_eq!(model.as_str(), "m1");
+                assert_eq!(version.as_str(), "1.0");
+            }
+            other => panic!("expected VersionNotFound, got {other:?}"),
+        }
+
+        let err = AppError::version_already_loaded("m1", "1.0");
+        assert_eq!(err.to_string(), "model version already loaded: m1/1.0");
+        match &err {
+            AppError::VersionAlreadyLoaded { model, version } => {
+                assert_eq!(model.as_str(), "m1");
+                assert_eq!(version.as_str(), "1.0");
+            }
+            other => panic!("expected VersionAlreadyLoaded, got {other:?}"),
+        }
+    }
+
+    /// The typed variants are leaf errors: no underlying cause.
+    #[test]
+    fn version_variants_have_no_source() {
+        use std::error::Error;
+        assert!(AppError::version_not_found("m", "1").source().is_none());
+        assert!(AppError::version_already_loaded("m", "1")
+            .source()
+            .is_none());
+    }
+
+    /// Io and Serialization keep their underlying cause reachable through
+    /// `std::error::Error::source`.
+    #[test]
+    fn io_and_serialization_expose_their_source() {
+        use std::error::Error;
+        let io = AppError::Io(std::io::Error::other("disk gone"));
+        assert_eq!(io.source().unwrap().to_string(), "disk gone");
+        let ser =
+            AppError::Serialization(serde_json::from_str::<serde_json::Value>("x").unwrap_err());
+        assert!(ser.source().is_some());
     }
 }

@@ -1155,7 +1155,7 @@ impl WorkerManager {
                     "worker {} for {} v{}: {}",
                     worker_id, model_name, version, e
                 )),
-                HandshakeParseError::Json(_) => AppError::Internal(e.to_string()),
+                HandshakeParseError::Json { .. } => AppError::Internal(e.to_string()),
             })
             .inspect_err(|_| {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);

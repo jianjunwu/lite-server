@@ -23,30 +23,28 @@ pub const MAX_LPM_FRAME: u32 = 16 * 1024 * 1024; // 16 MiB
 /// Size of the LPM frame header: 1 byte flag + 4 bytes length (BE).
 const HEADER_SIZE: usize = 5;
 
-#[derive(Debug, PartialEq, Eq)]
+/// LPM frame codec failures.
+///
+/// `#[non_exhaustive]`: downstream `match`es need a wildcard arm so new
+/// variants can be added without a breaking change.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum LpmError {
     /// Flag byte is non-zero (compression reserved, not yet supported).
+    #[error("LPM frame flag byte is non-zero")]
     BadFlag,
     /// Declared payload length exceeds `MAX_LPM_FRAME`.
+    #[error("LPM frame exceeds max size")]
     TooLarge,
     /// Header or payload data is truncated (need more bytes).
+    #[error("LPM frame data truncated")]
     Truncated,
     /// Payload is zero-length (invalid — every frame must carry a message).
+    #[error("LPM frame payload is empty")]
     EmptyPayload,
     /// Payload failed to decode as a valid `BidiChunk`.
-    Decode(prost::DecodeError),
-}
-
-impl std::fmt::Display for LpmError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LpmError::BadFlag => write!(f, "LPM frame flag byte is non-zero"),
-            LpmError::TooLarge => write!(f, "LPM frame exceeds max size"),
-            LpmError::Truncated => write!(f, "LPM frame data truncated"),
-            LpmError::EmptyPayload => write!(f, "LPM frame payload is empty"),
-            LpmError::Decode(e) => write!(f, "LPM frame decode error: {e}"),
-        }
-    }
+    #[error("LPM frame decode error: {0}")]
+    Decode(#[source] prost::DecodeError),
 }
 
 /// Encode a `BidiChunk` into an LPM frame (`Bytes`).
@@ -252,5 +250,40 @@ mod tests {
         buf.put_slice(b"xyz"); // not valid protobuf
         let err = try_decode_frame(&mut buf).unwrap_err();
         assert!(matches!(err, LpmError::Decode(_)));
+    }
+
+    /// The Display text feeds the client-facing bidi error detail
+    /// (`lpm_error_to_app`) — pin every variant byte-for-byte.
+    #[test]
+    fn lpm_error_display_text_is_stable() {
+        assert_eq!(
+            LpmError::BadFlag.to_string(),
+            "LPM frame flag byte is non-zero"
+        );
+        assert_eq!(LpmError::TooLarge.to_string(), "LPM frame exceeds max size");
+        assert_eq!(LpmError::Truncated.to_string(), "LPM frame data truncated");
+        assert_eq!(
+            LpmError::EmptyPayload.to_string(),
+            "LPM frame payload is empty"
+        );
+        let decode = LpmError::Decode(pb::BidiChunk::decode(&b"\xff"[..]).unwrap_err());
+        assert!(decode.to_string().starts_with("LPM frame decode error: "));
+    }
+
+    /// Only `Decode` wraps an underlying cause; the framing rejections are
+    /// leaf errors.
+    #[test]
+    fn lpm_error_source_only_on_decode() {
+        use std::error::Error;
+        for err in [
+            LpmError::BadFlag,
+            LpmError::TooLarge,
+            LpmError::Truncated,
+            LpmError::EmptyPayload,
+        ] {
+            assert!(err.source().is_none(), "{err:?}");
+        }
+        let decode = LpmError::Decode(pb::BidiChunk::decode(&b"\xff"[..]).unwrap_err());
+        assert!(decode.source().is_some());
     }
 }

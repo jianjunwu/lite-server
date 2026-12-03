@@ -375,3 +375,50 @@ async fn queue_dispatches_through_the_worker_transport_port() {
         "the fake transport must receive exactly one dispatch"
     );
 }
+
+// --- QueueError display/source contract ---
+
+/// The Display text is part of the adapter contract (gRPC Status messages
+/// and log details render from it) — pin every variant byte-for-byte.
+#[test]
+fn queue_error_display_text_is_stable() {
+    assert_eq!(QueueError::Closed.to_string(), "queue closed");
+    assert_eq!(
+        QueueError::NotFound.to_string(),
+        "queue not found for model"
+    );
+    assert_eq!(QueueError::Full.to_string(), "queue full");
+    assert_eq!(
+        QueueError::InvalidWorker {
+            detail: "pin 3 out of range".to_string()
+        }
+        .to_string(),
+        "invalid direct worker pin: pin 3 out of range"
+    );
+    assert_eq!(
+        QueueError::NoLiveWorkers {
+            detail: "all workers for m 1 have exited".to_string()
+        }
+        .to_string(),
+        "all workers for m 1 have exited"
+    );
+}
+
+/// QueueError is a leaf error: no variant carries an underlying cause.
+#[test]
+fn queue_error_has_no_source() {
+    use std::error::Error;
+    for err in [
+        QueueError::Closed,
+        QueueError::NotFound,
+        QueueError::Full,
+        QueueError::InvalidWorker {
+            detail: "d".to_string(),
+        },
+        QueueError::NoLiveWorkers {
+            detail: "d".to_string(),
+        },
+    ] {
+        assert!(err.source().is_none(), "{err:?}");
+    }
+}

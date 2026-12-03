@@ -50,12 +50,12 @@ async fn test_protocol_openai_renderer_byte_identical() {
             r#"{"error":{"code":"model_not_found","message":"model not found","param":null,"type":"not_found_error"}}"#,
         ),
         (
-            AppError::VersionNotFound("a".to_string(), "b".to_string()),
+            AppError::version_not_found("a", "b"),
             StatusCode::NOT_FOUND,
             r#"{"error":{"code":"version_not_found","message":"model version not found","param":null,"type":"not_found_error"}}"#,
         ),
         (
-            AppError::VersionAlreadyLoaded("a".to_string(), "b".to_string()),
+            AppError::version_already_loaded("a", "b"),
             StatusCode::CONFLICT,
             r#"{"error":{"code":"version_already_loaded","message":"model version already loaded","param":null,"type":"conflict_error"}}"#,
         ),

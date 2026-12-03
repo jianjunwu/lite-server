@@ -34,13 +34,20 @@ pub struct ActivateOutcome {
 /// Canary-split resolution failures (gRPC SetRouting sugar). The adapter
 /// maps each variant to its exact wire status — they are not `AppError`s
 /// because the gRPC surface reports them with hand-written messages.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// `#[non_exhaustive]`: downstream `match`es need a wildcard arm so new
+/// variants can be added without a breaking change.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum CanaryWeightsError {
     /// The canary version is not loaded.
+    #[error("canary version is not loaded")]
     VersionNotFound,
     /// No active version to use as the stable side of the split.
+    #[error("model has no active version to use as the stable side of the canary split")]
     NoActiveVersion,
     /// The canary version IS the active version.
+    #[error("canary version must differ from the active version")]
     SameAsActive,
 }
 
@@ -459,5 +466,32 @@ mod tests {
             .collect();
         assert_eq!(weights.get("2"), Some(&100));
         assert_eq!(weights.get("1"), Some(&0));
+    }
+
+    /// The adapters render their own wire messages from the variants, so
+    /// these strings only reach logs — pin them anyway so a rewording is a
+    /// deliberate diff.
+    #[test]
+    fn canary_weights_error_display_and_source() {
+        use std::error::Error;
+        assert_eq!(
+            CanaryWeightsError::VersionNotFound.to_string(),
+            "canary version is not loaded"
+        );
+        assert_eq!(
+            CanaryWeightsError::NoActiveVersion.to_string(),
+            "model has no active version to use as the stable side of the canary split"
+        );
+        assert_eq!(
+            CanaryWeightsError::SameAsActive.to_string(),
+            "canary version must differ from the active version"
+        );
+        for err in [
+            CanaryWeightsError::VersionNotFound,
+            CanaryWeightsError::NoActiveVersion,
+            CanaryWeightsError::SameAsActive,
+        ] {
+            assert!(err.source().is_none(), "{err:?}");
+        }
     }
 }

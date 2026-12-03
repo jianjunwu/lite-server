@@ -93,11 +93,7 @@ pub async fn model_version_config_patch_handler(
             })),
         )
             .into_response()),
-        Err(ConfigPatchError::ReloadFailed {
-            message,
-            rolled_back,
-            restored,
-        }) => Ok((
+        Err(ConfigPatchError::ReloadFailed { message, rolled_back, restored }) => Ok((
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": {
@@ -115,6 +111,9 @@ pub async fn model_version_config_patch_handler(
             })),
         )
             .into_response()),
+        // ConfigPatchError is #[non_exhaustive]; a future variant fails
+        // closed as a sanitized 500 until this mapping learns it.
+        Err(e) => Err(AppError::Internal(e.to_string()).into()),
     }
 }
 

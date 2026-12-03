@@ -146,9 +146,9 @@ async fn prepare_stream(
         resolved_version,
     )
     .map_err(|e| match e {
-        PickError::InvalidPin(msg) => AppError::Validation(msg),
-        PickError::NoLiveWorkers(msg) => AppError::ModelNotReady(msg),
-        PickError::WorkerRecycling(msg) => AppError::WorkerRecycling(msg),
+        PickError::InvalidPin { detail: msg } => AppError::Validation(msg),
+        PickError::NoLiveWorkers { detail: msg } => AppError::ModelNotReady(msg),
+        PickError::WorkerRecycling { detail: msg } => AppError::WorkerRecycling(msg),
     })?;
 
     // Stream concurrency cap — rejected pre-open (429 / ResourceExhausted).

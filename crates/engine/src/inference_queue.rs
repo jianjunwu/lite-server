@@ -131,33 +131,30 @@ impl Drop for InflightGuard {
 }
 
 /// Error types for queue operations.
-#[derive(Debug)]
+///
+/// `#[non_exhaustive]`: downstream `match`es need a wildcard arm so new
+/// variants can be added without a breaking change.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum QueueError {
+    #[error("queue closed")]
     Closed,
+    #[error("queue not found for model")]
     NotFound,
+    #[error("queue full")]
     Full,
     /// Direct-mode: `x-lite-worker-id` named a worker that does not exist or
     /// is currently ejected. Rejected at submit so a bad pin fails fast with a
     /// clear error (HTTP 400 / gRPC InvalidArgument) instead of silently
     /// rerouting deep in the collector.
-    InvalidWorker(String),
+    #[error("invalid direct worker pin: {detail}")]
+    InvalidWorker { detail: String },
     /// Every worker process of the version has exited (crash monitor
     /// observed; no live peer can ever reply). Rejected at submit so the
     /// request fails fast (HTTP 503 / gRPC Unavailable) instead of hanging
     /// until request_timeout on a dead PAIR socket.
-    NoLiveWorkers(String),
-}
-
-impl std::fmt::Display for QueueError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            QueueError::Closed => write!(f, "queue closed"),
-            QueueError::NotFound => write!(f, "queue not found for model"),
-            QueueError::Full => write!(f, "queue full"),
-            QueueError::InvalidWorker(msg) => write!(f, "invalid direct worker pin: {msg}"),
-            QueueError::NoLiveWorkers(msg) => write!(f, "{msg}"),
-        }
-    }
+    #[error("{detail}")]
+    NoLiveWorkers { detail: String },
 }
 
 // ===== Outlier Detection (inspired by Envoy) =====
@@ -457,18 +454,22 @@ impl InferenceQueue {
             // counting, so a rejection consumes no capacity or metrics.
             if let Some(w) = direct_pin(&item) {
                 if w >= entry.worker_count {
-                    return Err(QueueError::InvalidWorker(format!(
-                        "x-lite-worker-id {w} out of range for {model_name} {version} (workers: {})",
-                        entry.worker_count
-                    )));
+                    return Err(QueueError::InvalidWorker {
+                        detail: format!(
+                            "x-lite-worker-id {w} out of range for {model_name} {version} (workers: {})",
+                            entry.worker_count
+                        ),
+                    });
                 }
                 if entry.outlier.is_ejected(w)
                     || entry.outlier.is_dead(w)
                     || entry.outlier.is_recycling(w)
                 {
-                    return Err(QueueError::InvalidWorker(format!(
-                        "x-lite-worker-id {w} is ejected, dead or recycling for {model_name} {version}"
-                    )));
+                    return Err(QueueError::InvalidWorker {
+                        detail: format!(
+                            "x-lite-worker-id {w} is ejected, dead or recycling for {model_name} {version}"
+                        ),
+                    });
                 }
             }
             // Crash-death gate: with every worker process dead, a submission
@@ -476,9 +477,9 @@ impl InferenceQueue {
             // socket — reject BEFORE counting so the rejection consumes no
             // capacity (same rule as the pin check above).
             if entry.outlier.all_dead() {
-                return Err(QueueError::NoLiveWorkers(format!(
-                    "all workers for {model_name} {version} have exited"
-                )));
+                return Err(QueueError::NoLiveWorkers {
+                    detail: format!("all workers for {model_name} {version} have exited"),
+                });
             }
             (entry.tx.clone(), entry.inflight_requests.clone())
         };
@@ -986,7 +987,7 @@ mod tests {
         let item = hint_item("p", meta_with_headers(&[("x-lite-worker-id", "5")]));
         let err = queue.try_submit("m", "1", item).unwrap_err();
         assert!(
-            matches!(err, QueueError::InvalidWorker(_)),
+            matches!(err, QueueError::InvalidWorker { .. }),
             "pin 到不存在的 worker → InvalidWorker，got {err:?}"
         );
         // A rejection consumes no queue capacity/count — a subsequent valid
@@ -1006,7 +1007,7 @@ mod tests {
         let item = hint_item("p", meta_with_headers(&[("x-lite-worker-id", "1")]));
         let err = queue.try_submit("m", "1", item).unwrap_err();
         assert!(
-            matches!(err, QueueError::InvalidWorker(_)),
+            matches!(err, QueueError::InvalidWorker { .. }),
             "pin 已剔除 worker → InvalidWorker"
         );
 
@@ -4199,7 +4200,7 @@ mod tests {
         let item = hint_item("p", meta_with_headers(&[("x-lite-worker-id", "1")]));
         let err = queue.try_submit("m", "1", item).unwrap_err();
         assert!(
-            matches!(err, QueueError::InvalidWorker(_)),
+            matches!(err, QueueError::InvalidWorker { .. }),
             "pin to a dead worker -> InvalidWorker, got {err:?}"
         );
         // Pinning the live worker still passes.
@@ -4215,7 +4216,7 @@ mod tests {
         let item = hint_item("p", meta_with_headers(&[]));
         let err = queue.try_submit("m", "1", item).unwrap_err();
         assert!(
-            matches!(err, QueueError::NoLiveWorkers(_)),
+            matches!(err, QueueError::NoLiveWorkers { .. }),
             "all workers dead -> NoLiveWorkers fail-fast, got {err:?}"
         );
     }

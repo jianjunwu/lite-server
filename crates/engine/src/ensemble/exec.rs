@@ -1,6 +1,5 @@
 use crate::application::InferenceDeps;
-use crate::error::AppError;
-use crate::registry::types::ModelType;
+use crate::{error::AppError, registry::types::ModelType, worker::PickError};
 use futures::stream::{FuturesUnordered, StreamExt};
 use liteserver_proto::liteserver as pb;
 use std::collections::{HashMap, HashSet};
@@ -1230,9 +1229,9 @@ async fn tail_stream_preflight(
         &resolved_version,
     )
     .map_err(|e| match e {
-        crate::worker::PickError::InvalidPin(msg) => AppError::Validation(msg),
-        crate::worker::PickError::NoLiveWorkers(msg) => AppError::WorkerCrashed(msg),
-        crate::worker::PickError::WorkerRecycling(msg) => AppError::WorkerRecycling(msg),
+        PickError::InvalidPin { detail: msg } => AppError::Validation(msg),
+        PickError::NoLiveWorkers { detail: msg } => AppError::WorkerCrashed(msg),
+        PickError::WorkerRecycling { detail: msg } => AppError::WorkerRecycling(msg),
     })?;
     if worker_id >= clients.len() {
         return Err(AppError::WorkerCrashed("invalid worker index".to_string()));
@@ -2178,9 +2177,9 @@ async fn execute_stream_step(
                 &resolved_version,
             )
             .map_err(|e| match e {
-                crate::worker::PickError::InvalidPin(msg) => AppError::Validation(msg),
-                crate::worker::PickError::NoLiveWorkers(msg) => AppError::WorkerCrashed(msg),
-                crate::worker::PickError::WorkerRecycling(msg) => AppError::WorkerRecycling(msg),
+                PickError::InvalidPin { detail: msg } => AppError::Validation(msg),
+                PickError::NoLiveWorkers { detail: msg } => AppError::WorkerCrashed(msg),
+                PickError::WorkerRecycling { detail: msg } => AppError::WorkerRecycling(msg),
             })?;
             if worker_id >= clients.len() {
                 return Err(AppError::WorkerCrashed("invalid worker index".to_string()));
@@ -2508,9 +2507,9 @@ async fn repick_streaming_worker(
         resolved_version,
     )
     .map_err(|e| match e {
-        crate::worker::PickError::InvalidPin(msg) => AppError::Validation(msg),
-        crate::worker::PickError::NoLiveWorkers(msg) => AppError::WorkerCrashed(msg),
-        crate::worker::PickError::WorkerRecycling(msg) => AppError::WorkerRecycling(msg),
+        PickError::InvalidPin { detail: msg } => AppError::Validation(msg),
+        PickError::NoLiveWorkers { detail: msg } => AppError::WorkerCrashed(msg),
+        PickError::WorkerRecycling { detail: msg } => AppError::WorkerRecycling(msg),
     })?;
     if worker_id >= clients.len() {
         return Err(AppError::WorkerCrashed("invalid worker index".to_string()));

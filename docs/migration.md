@@ -28,6 +28,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M15 | 0.9.0 | Rust public API: `CanonicalError` fields are private (construct with `new` + builder, read with accessors); `ApiProtocol`, `ErrorKind`, and `WorkerStatus` are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
 | M16 | 0.9.0 | Rust public API: the engine's internal ports (`WorkerTransport`, `MetricsSink`, `ModelRepository`, `WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`) are sealed — only the engine crate may implement them; `HealthReporter` stays open (its implementation lives in transport-grpc); `Backend`/`ChatBackend` stay open to model authors; no HTTP/gRPC wire change |
 | M17 | 0.9.0 | Rust public API (additive): `ServerConfig::builder()`/`ServerConfigBuilder` with a validating `build()`; the crate-private `WorkerLaunchSpec` and the request-part structs (`ResolvedRequestParts`, `ExecutionContextParts`) gain checked builders; public fields and `Default` still work; `ServerConfig`/`CorsPolicy` gain `PartialEq`; no HTTP/gRPC wire change |
+| M18 | 0.9.0 | Rust public API: `AppError::VersionNotFound`/`VersionAlreadyLoaded` are struct variants with typed `{ model: ModelId, version: VersionId }` fields; the public `AppError`, `QueueError`, `PickError`, `LpmError`, `ConfigPatchError`, `CanaryWeightsError`, `CodecError`, `HandshakeParseError`, and `ArgsError` enums are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -625,3 +626,74 @@ combinations at construction time.
 
 **Wire impact:** none — the HTTP/gRPC wire and the worker protocol are
 unchanged.
+
+## M18 — Structured `VersionNotFound`/`VersionAlreadyLoaded`; public error enums are non-exhaustive (0.9.0)
+
+**What changed:** two related Rust API changes in the engine's error types.
+
+`AppError::VersionNotFound` and `AppError::VersionAlreadyLoaded`
+(`lite_server::error::AppError`) changed from tuple variants
+(`(String, String)`) to struct variants with typed fields
+`{ model: ModelId, version: VersionId }`. The `Display` text
+(`model version not found: m/1`, `model version already loaded: m/1`), the
+HTTP status/code, and the gRPC mapping are unchanged. Code that constructed
+the variants from raw strings can use the new infallible-in-practice helpers
+`AppError::version_not_found(model, version)` and
+`AppError::version_already_loaded(model, version)`.
+
+The public error enums `AppError` (`lite_server::error`), `QueueError`
+(`lite_server::inference_queue`), `PickError` (`lite_server::worker`),
+`LpmError` (`lite_server::streaming::lpm`), `ConfigPatchError`
+(`lite_server::application::admin`), `CanaryWeightsError`
+(`lite_server::application::admin`), `CodecError` (client-protocol),
+`HandshakeParseError` (`lite_server::worker::protocol`), and `ArgsError`
+(worker-runtime) are now `#[non_exhaustive]`: a `match` over any of them
+outside the defining crate needs a wildcard `_` arm. All nine are concrete
+`thiserror` errors implementing `std::error::Error`;
+`LpmError::Decode` exposes the underlying `prost::DecodeError` and
+`ConfigPatchError::App` the wrapped `AppError` through
+`std::error::Error::source`, and `QueueError::InvalidWorker` /
+`NoLiveWorkers` and the `PickError` variants carry a named `detail: String`
+field instead of a positional one. `CodecError::Serialization` and
+`HandshakeParseError::Json` expose their `serde_json::Error` causes, and
+`ArgsError` uses named `message` / `flag` fields.
+
+Documented exceptions: `AppError::ModelNotFound`, `ModelNotReady`,
+`WorkerRecycling`, and the other message-carrying variants keep their
+opaque, sanitized `String` payload. Their contents are arbitrary
+human-readable context ("m/1", "m has no active version", "upload session
+not found"), not identifiers, so they are deliberately NOT narrowed to
+`ModelId`/`VersionId` — only variants whose payload is exactly a validated
+model/version pair carry typed IDs. `CodecError::Invalid(String)` likewise
+stays a tuple carrying the opaque client message because the engine's
+`From<CodecError>` bridge destructures it positionally. `BackendError`
+(worker-sdk) keeps its hand-written `Display`: it is a
+`Clone`/`PartialEq`/`Eq` value type with private fields and no underlying
+source.
+
+**Who is affected:** Rust code that constructed or pattern-matched
+`AppError::VersionNotFound`/`VersionAlreadyLoaded` positionally, or that
+exhaustively matched any of the nine enums outside the defining crate.
+
+**Migrate:**
+
+```rust
+// old
+AppError::VersionNotFound("m".to_string(), "1".to_string())
+match err { AppError::VersionNotFound(m, v) => ... }
+
+// new
+AppError::version_not_found("m", "1")
+match err {
+    AppError::VersionNotFound { model, version } => ...,
+    _ => ...,
+}
+```
+
+Add `_ => ...` to any `match` on `AppError`, `QueueError`, `PickError`,
+`LpmError`, `ConfigPatchError`, `CanaryWeightsError`, `CodecError`,
+`HandshakeParseError`, or `ArgsError` in downstream crates.
+
+**Wire impact:** none — every `Display` string, HTTP status/error code,
+retry classification, and gRPC status mapping is byte-identical; the change
+is Rust API shape only.

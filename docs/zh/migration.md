@@ -26,6 +26,7 @@
 | M15 | 0.9.0 | Rust 公共 API：`CanonicalError` 字段私有化（用 `new` + builder 构造，用访问器读取）；`ApiProtocol`、`ErrorKind`、`WorkerStatus` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
 | M16 | 0.9.0 | Rust 公共 API：引擎内部端口（`WorkerTransport`、`MetricsSink`、`ModelRepository`、`WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`）已密封——只有引擎 crate 能实现它们；`HealthReporter` 保持开放（其实现位于 transport-grpc）；`Backend`/`ChatBackend` 对模型作者保持开放；HTTP/gRPC wire 不变 |
 | M17 | 0.9.0 | Rust 公共 API（增量）：新增 `ServerConfig::builder()`/`ServerConfigBuilder`，`build()` 带校验；crate 内部的 `WorkerLaunchSpec` 与请求部件结构（`ResolvedRequestParts`、`ExecutionContextParts`）新增受检 builder；公共字段与 `Default` 照常可用；`ServerConfig`/`CorsPolicy` 新增 `PartialEq`；HTTP/gRPC wire 不变 |
+| M18 | 0.9.0 | Rust 公共 API：`AppError::VersionNotFound`/`VersionAlreadyLoaded` 改为携带 `{ model: ModelId, version: VersionId }` 类型化字段的结构体变体；`AppError`、`QueueError`、`PickError`、`LpmError`、`ConfigPatchError`、`CanaryWeightsError`、`CodecError`、`HandshakeParseError`、`ArgsError` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -535,3 +536,68 @@ worker 协议均不变。
 组合快速失败。
 
 **Wire 影响：** 无——HTTP/gRPC wire 与 worker 协议均不变。
+
+## M18 — `VersionNotFound`/`VersionAlreadyLoaded` 结构化；公开错误枚举非穷尽（0.9.0）
+
+**变更内容：** 引擎错误类型的两项相关 Rust API 变更。
+
+`AppError::VersionNotFound` 与 `AppError::VersionAlreadyLoaded`
+（`lite_server::error::AppError`）由元组变体（`(String, String)`）改为携带
+类型化字段 `{ model: ModelId, version: VersionId }` 的结构体变体。
+`Display` 文本（`model version not found: m/1`、
+`model version already loaded: m/1`）、HTTP 状态码/错误码与 gRPC 映射均不变。
+原先以裸字符串构造这两个变体的代码可改用新的辅助函数
+`AppError::version_not_found(model, version)` 与
+`AppError::version_already_loaded(model, version)`（在实践中不会失败）。
+
+公开错误枚举 `AppError`（`lite_server::error`）、`QueueError`
+（`lite_server::inference_queue`）、`PickError`（`lite_server::worker`）、
+`LpmError`（`lite_server::streaming::lpm`）、`ConfigPatchError`
+（`lite_server::application::admin`）、`CanaryWeightsError`
+（`lite_server::application::admin`）、`CodecError`（client-protocol）、
+`HandshakeParseError`（`lite_server::worker::protocol`）与 `ArgsError`
+（worker-runtime）现已标记 `#[non_exhaustive]`：在定义 crate 之外对其中
+任何一个 `match` 都需要通配 `_` 分支。九个枚举都是具体的 `thiserror`
+错误并实现 `std::error::Error`；`LpmError::Decode` 通过
+`std::error::Error::source` 暴露底层的 `prost::DecodeError`，
+`ConfigPatchError::App` 暴露被包装的 `AppError`；
+`QueueError::InvalidWorker`/`NoLiveWorkers` 与 `PickError` 各变体携带命名
+字段 `detail: String`，取代原位置字段。`CodecError::Serialization` 与
+`HandshakeParseError::Json` 暴露 `serde_json::Error` 原因，`ArgsError`
+使用命名的 `message` / `flag` 字段。
+
+记录在案的例外：`AppError::ModelNotFound`、`ModelNotReady`、
+`WorkerRecycling` 及其他携带消息的变体保留其不透明、已消毒的 `String`
+载荷。其内容是任意的人类可读上下文（"m/1"、"m has no active version"、
+"upload session not found"），并非标识符，因此刻意不收窄为
+`ModelId`/`VersionId`——只有载荷恰为一对经校验的 model/version 的变体才
+携带类型化 ID。`CodecError::Invalid(String)` 同样保留元组形式，承载不透明
+客户端消息，因为引擎的 `From<CodecError>` 桥按位置解构它。`BackendError`
+（worker-sdk）保留手写 `Display`：它是带私有字段、无底层 source 的
+`Clone`/`PartialEq`/`Eq` 值类型。
+
+**受影响方：** 以位置方式构造或匹配
+`AppError::VersionNotFound`/`VersionAlreadyLoaded` 的 Rust 代码，或在定义
+crate 之外穷尽匹配上述九个枚举的代码。
+
+**迁移：**
+
+```rust
+// 旧
+AppError::VersionNotFound("m".to_string(), "1".to_string())
+match err { AppError::VersionNotFound(m, v) => ... }
+
+// 新
+AppError::version_not_found("m", "1")
+match err {
+    AppError::VersionNotFound { model, version } => ...,
+    _ => ...,
+}
+```
+
+为下游 crate 中任何对 `AppError`、`QueueError`、`PickError`、`LpmError`、
+`ConfigPatchError`、`CanaryWeightsError`、`CodecError`、`HandshakeParseError`
+或 `ArgsError` 的 `match` 添加 `_ => ...` 分支。
+
+**Wire 影响：** 无——所有 `Display` 字符串、HTTP 状态码/错误码、重试分类
+与 gRPC 状态映射逐字节不变；本变更仅涉及 Rust API 形态。

@@ -324,13 +324,20 @@ pub struct ConfigPatchRequest {
 
 /// PATCH failures that carry machine-readable extras the plain AppError
 /// envelope cannot express (current_etag / rolled_back / warnings).
-#[derive(Debug)]
+///
+/// `#[non_exhaustive]`: downstream `match`es need a wildcard arm so new
+/// variants can be added without a breaking change.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConfigPatchError {
     /// Plain errors (not found, io, …) mapped by the usual machinery.
-    App(AppError),
+    #[error("{0}")]
+    App(#[source] AppError),
     /// etag precondition failed; carries the file's current etag.
+    #[error("config.yaml changed since the provided etag")]
     Conflict { current_etag: Option<String> },
     /// The merged config is unusable; nothing was written.
+    #[error("{message}")]
     Invalid {
         message: String,
         warnings: Vec<String>,
@@ -340,6 +347,7 @@ pub enum ConfigPatchError {
     /// `restored` reports whether the version was brought back up with the
     /// previous config — a false here means the model
     /// is NOT serving and needs manual intervention.
+    #[error("reload failed: {message}")]
     ReloadFailed {
         message: String,
         rolled_back: bool,
@@ -780,5 +788,49 @@ impl AdminUseCase {
             .reload_model_without_recovery(model_name, Some(version))
             .await;
         finish_apply_reload(&self.worker_manager, *prepared, reload).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Display text is the log/audit rendering of each failure — pin it.
+    /// The adapters render their own wire messages from the structured
+    /// fields, so these strings never reach the wire directly.
+    #[test]
+    fn config_patch_error_display_and_source() {
+        use std::error::Error;
+
+        let app = ConfigPatchError::App(AppError::ModelNotFound("m".to_string()));
+        assert_eq!(app.to_string(), "model not found: m");
+        assert_eq!(
+            app.source().map(|s| s.to_string()),
+            Some("model not found: m".to_string())
+        );
+
+        let conflict = ConfigPatchError::Conflict {
+            current_etag: Some("abc".to_string()),
+        };
+        assert_eq!(
+            conflict.to_string(),
+            "config.yaml changed since the provided etag"
+        );
+        assert!(conflict.source().is_none());
+
+        let invalid = ConfigPatchError::Invalid {
+            message: "bad key".to_string(),
+            warnings: vec![],
+        };
+        assert_eq!(invalid.to_string(), "bad key");
+        assert!(invalid.source().is_none());
+
+        let reload = ConfigPatchError::ReloadFailed {
+            message: "boom".to_string(),
+            rolled_back: true,
+            restored: false,
+        };
+        assert_eq!(reload.to_string(), "reload failed: boom");
+        assert!(reload.source().is_none());
     }
 }

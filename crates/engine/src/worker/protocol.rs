@@ -194,19 +194,19 @@ impl WorkerHandshake {
     /// [`HandshakeParseError::Json`] when the line is not a handshake.
     pub fn parse(line: &str) -> Result<Self, HandshakeParseError> {
         let probe: HandshakeVersionProbe =
-            serde_json::from_str(line).map_err(|e| HandshakeParseError::Json(e.to_string()))?;
+            serde_json::from_str(line).map_err(|e| HandshakeParseError::Json { source: e })?;
         match probe.protocol_version {
             Some(version) if version != WORKER_PROTOCOL_VERSION_V1 => {
                 if !supports_worker_protocol_version(version) {
                     return Err(HandshakeParseError::UnsupportedVersion(version));
                 }
                 let v2: WorkerHandshakeV2 = serde_json::from_str(line)
-                    .map_err(|e| HandshakeParseError::Json(e.to_string()))?;
+                    .map_err(|e| HandshakeParseError::Json { source: e })?;
                 Ok(Self::from_v2(v2))
             }
             _ => {
                 let v1: WorkerStartup = serde_json::from_str(line)
-                    .map_err(|e| HandshakeParseError::Json(e.to_string()))?;
+                    .map_err(|e| HandshakeParseError::Json { source: e })?;
                 Ok(Self::from_legacy(v1))
             }
         }
@@ -247,28 +247,28 @@ impl WorkerHandshake {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why a handshake line could not be parsed.
+///
+/// `#[non_exhaustive]`: new failure classes may be added, so downstream
+/// `match`es need a wildcard arm.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum HandshakeParseError {
     /// The worker declared a protocol version outside the supported range.
+    #[error(
+        "unsupported worker protocol version {0} \
+         (core supports {min}..={max})",
+        min = MIN_SUPPORTED_WORKER_PROTOCOL_VERSION,
+        max = MAX_SUPPORTED_WORKER_PROTOCOL_VERSION,
+    )]
     UnsupportedVersion(u32),
     /// The line is not a handshake the core can parse.
-    Json(String),
+    #[error("worker handshake JSON parse error: {source}")]
+    Json {
+        #[source]
+        source: serde_json::Error,
+    },
 }
-
-impl std::fmt::Display for HandshakeParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnsupportedVersion(version) => write!(
-                f,
-                "unsupported worker protocol version {version} \
-                 (core supports {MIN_SUPPORTED_WORKER_PROTOCOL_VERSION}..={MAX_SUPPORTED_WORKER_PROTOCOL_VERSION})"
-            ),
-            Self::Json(message) => write!(f, "worker handshake JSON parse error: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for HandshakeParseError {}
 
 /// Minimal probe used to select the handshake schema before full parsing.
 #[derive(Deserialize)]
@@ -636,20 +636,30 @@ mod tests {
         let line =
             r#"{"protocol_version": 3, "backend_kind": "rust", "status": "ready", "worker_id": 0}"#;
         let err = WorkerHandshake::parse(line).unwrap_err();
-        assert_eq!(err, HandshakeParseError::UnsupportedVersion(3));
-        assert!(err.to_string().contains("supports 1..=2"));
+        assert!(matches!(err, HandshakeParseError::UnsupportedVersion(3)));
+        assert_eq!(
+            err.to_string(),
+            "unsupported worker protocol version 3 (core supports 1..=2)"
+        );
     }
 
     #[test]
     fn malformed_handshake_is_a_parse_error() {
-        assert!(matches!(
-            WorkerHandshake::parse("not json"),
-            Err(HandshakeParseError::Json(_))
-        ));
+        let err = WorkerHandshake::parse("not json").unwrap_err();
+        assert!(matches!(err, HandshakeParseError::Json { .. }));
+        assert!(
+            err.to_string()
+                .starts_with("worker handshake JSON parse error: "),
+            "{err}"
+        );
+        assert!(
+            std::error::Error::source(&err).is_some(),
+            "the serde_json cause must be exposed as the error source"
+        );
         let line = r#"{"protocol_version": 2, "backend_kind": "python", "status": "ready", "worker_id": 0, "capabilities": {"vision": true}}"#;
         assert!(matches!(
             WorkerHandshake::parse(line),
-            Err(HandshakeParseError::Json(_))
+            Err(HandshakeParseError::Json { .. })
         ));
     }
 }

@@ -86,19 +86,26 @@ pub fn pick_worker_skip_ejected(num_workers: usize, outlier: &OutlierState) -> u
 /// named a worker that does not exist or is ejected. The call site maps this to
 /// HTTP 400 (`AppError::Validation`) / gRPC `InvalidArgument` — parity with the
 /// queue's `QueueError::InvalidWorker`.
-#[derive(Debug, Clone)]
+///
+/// `#[non_exhaustive]`: downstream `match`es need a wildcard arm so new
+/// variants can be added without a breaking change.
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum PickError {
     /// Bad client pin (`x-lite-worker-id`) — callers map to 400 /
     /// InvalidArgument (client error, not retryable as-is).
-    InvalidPin(String),
+    #[error("invalid direct worker pin: {detail}")]
+    InvalidPin { detail: String },
     /// Every worker process has exited — callers map to 503 / Unavailable
     /// (server-side, retryable after operator intervention).
-    NoLiveWorkers(String),
+    #[error("{detail}")]
+    NoLiveWorkers { detail: String },
     /// A direct pin named a slot mid rolling-recycle — callers map to 503 +
     /// Retry-After / Unavailable (transient server state, NOT a client error:
     /// the pin becomes valid again once the recycle completes, so unlike
     /// [`PickError::InvalidPin`] the same request may be retried as-is).
-    WorkerRecycling(String),
+    #[error("{detail}")]
+    WorkerRecycling { detail: String },
 }
 
 /// Streaming worker selection (task F): one shared pick replacing the four
@@ -127,9 +134,9 @@ pub fn pick_streaming_worker(
     //    succeed — fail fast instead of routing to a silent PAIR socket.
     if let Some(o) = outlier {
         if o.all_dead() {
-            return Err(PickError::NoLiveWorkers(format!(
-                "all workers for {model} {version} have exited"
-            )));
+            return Err(PickError::NoLiveWorkers {
+                detail: format!("all workers for {model} {version} have exited"),
+            });
         }
     }
 
@@ -144,19 +151,21 @@ pub fn pick_streaming_worker(
             .map(|o| o.is_ejected(w) || o.is_dead(w))
             .unwrap_or(false);
         if w >= num_workers {
-            return Err(PickError::InvalidPin(format!(
-                "x-lite-worker-id {w} out of range (workers: {num_workers}) for {model} {version}"
-            )));
+            return Err(PickError::InvalidPin {
+                detail: format!(
+                    "x-lite-worker-id {w} out of range (workers: {num_workers}) for {model} {version}"
+                ),
+            });
         }
         if ejected {
-            return Err(PickError::InvalidPin(format!(
-                "x-lite-worker-id {w} is ejected or dead for {model} {version}"
-            )));
+            return Err(PickError::InvalidPin {
+                detail: format!("x-lite-worker-id {w} is ejected or dead for {model} {version}"),
+            });
         }
         if outlier.map(|o| o.is_recycling(w)).unwrap_or(false) {
-            return Err(PickError::WorkerRecycling(format!(
-                "x-lite-worker-id {w} is rolling-recycling for {model} {version}"
-            )));
+            return Err(PickError::WorkerRecycling {
+                detail: format!("x-lite-worker-id {w} is rolling-recycling for {model} {version}"),
+            });
         }
         return Ok(w);
     }
@@ -252,7 +261,7 @@ mod tests {
         let err = pick_streaming_worker(&meta, 2, Some(&outlier), &seq, "m", "1")
             .expect_err("all workers dead must fail the pick");
         match err {
-            PickError::NoLiveWorkers(msg) => assert!(
+            PickError::NoLiveWorkers { detail: msg } => assert!(
                 msg.contains("exited"),
                 "the pick error must name the cause: {msg}"
             ),
@@ -271,7 +280,9 @@ mod tests {
         let err = pick_streaming_worker(&meta, 2, Some(&outlier), &seq, "m", "1")
             .expect_err("pinning a dead worker must fail the pick");
         match err {
-            PickError::InvalidPin(msg) => assert!(msg.contains("x-lite-worker-id"), "got: {msg}"),
+            PickError::InvalidPin { detail: msg } => {
+                assert!(msg.contains("x-lite-worker-id"), "got: {msg}")
+            }
             other => panic!("expected InvalidPin, got {other:?}"),
         }
     }
@@ -414,7 +425,7 @@ mod tests {
         let meta = hint_meta(&[("x-lite-worker-id", "5")], None);
         let err = pick_streaming_worker(&meta, 2, Some(&outlier), &reg, "m", "1").unwrap_err();
         match err {
-            PickError::InvalidPin(msg) => assert!(
+            PickError::InvalidPin { detail: msg } => assert!(
                 msg.contains("out of range"),
                 "expected out-of-range error, got: {msg}"
             ),
@@ -430,7 +441,7 @@ mod tests {
         let meta = hint_meta(&[("x-lite-worker-id", "1")], None);
         let err = pick_streaming_worker(&meta, 2, Some(&outlier), &reg, "m", "1").unwrap_err();
         match err {
-            PickError::InvalidPin(msg) => assert!(
+            PickError::InvalidPin { detail: msg } => assert!(
                 msg.contains("ejected"),
                 "expected ejected error, got: {msg}"
             ),
@@ -545,7 +556,7 @@ mod tests {
         let meta = hint_meta(&[("x-lite-worker-id", "1")], None);
         let err = pick_streaming_worker(&meta, 2, Some(&outlier), &reg, "m", "1").unwrap_err();
         match err {
-            PickError::WorkerRecycling(msg) => assert!(
+            PickError::WorkerRecycling { detail: msg } => assert!(
                 msg.contains("x-lite-worker-id"),
                 "the error must name the rejected pin: {msg}"
             ),
@@ -581,6 +592,52 @@ mod tests {
         for _ in 0..100 {
             let w = pick_streaming_worker(&meta, 2, Some(&outlier), &reg, "m", "1").unwrap();
             assert_eq!(w, 1, "fallback pick must avoid the recycling worker");
+        }
+    }
+
+    /// The Display text feeds gRPC Status messages and log details — pin
+    /// every variant byte-for-byte.
+    #[test]
+    fn pick_error_display_text_is_stable() {
+        assert_eq!(
+            PickError::InvalidPin {
+                detail: "pin 3 out of range".to_string()
+            }
+            .to_string(),
+            "invalid direct worker pin: pin 3 out of range"
+        );
+        assert_eq!(
+            PickError::NoLiveWorkers {
+                detail: "all workers for m 1 have exited".to_string()
+            }
+            .to_string(),
+            "all workers for m 1 have exited"
+        );
+        assert_eq!(
+            PickError::WorkerRecycling {
+                detail: "pin 0 is rolling-recycling".to_string()
+            }
+            .to_string(),
+            "pin 0 is rolling-recycling"
+        );
+    }
+
+    /// PickError is a leaf error: no variant carries an underlying cause.
+    #[test]
+    fn pick_error_has_no_source() {
+        use std::error::Error;
+        for err in [
+            PickError::InvalidPin {
+                detail: "d".to_string(),
+            },
+            PickError::NoLiveWorkers {
+                detail: "d".to_string(),
+            },
+            PickError::WorkerRecycling {
+                detail: "d".to_string(),
+            },
+        ] {
+            assert!(err.source().is_none(), "{err:?}");
         }
     }
 }
