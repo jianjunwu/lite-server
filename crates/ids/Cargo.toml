@@ -7,5 +7,9 @@ rust-version.workspace = true
 description = "Shared scalar boundary vocabulary (typed IDs, RetryClass) for the lite-server core and worker boundaries"
 publish = false
 
+[dev-dependencies]
+# ID validation property tests; same version pin as the other workspace crates.
+proptest = "1"
+
 [lints]
 workspace = true

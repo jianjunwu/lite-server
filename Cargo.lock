@@ -1538,6 +1538,9 @@ dependencies = [
 [[package]]
 name = "ids"
 version = "0.9.0-rc0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "indexmap"
