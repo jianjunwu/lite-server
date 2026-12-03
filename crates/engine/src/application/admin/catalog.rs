@@ -603,7 +603,7 @@ mod tests {
                 "1",
                 vec![
                     crate::registry::types::WorkerInfo {
-                        worker_id: 0,
+                        worker_id: 0.into(),
                         device: "cpu:0".to_string(),
                         endpoint: "ipc:///tmp/w0.sock".to_string(),
                         pid: Some(1000),
@@ -611,7 +611,7 @@ mod tests {
                         capacity: None,
                     },
                     crate::registry::types::WorkerInfo {
-                        worker_id: 1,
+                        worker_id: 1.into(),
                         device: "cpu:0".to_string(),
                         endpoint: "ipc:///tmp/w1.sock".to_string(),
                         pid: Some(1001),

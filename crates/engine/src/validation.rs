@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use ids::{IdError, ModelId, VersionId};
+use ids::{IdError, ModelId, RouteId, VersionId};
 
 const MAX_IDENTIFIER_LEN: usize = 64;
 
@@ -26,6 +26,15 @@ pub fn model_id(value: &str) -> Result<ModelId, AppError> {
 /// The messages stay byte-identical to [`validate_version`].
 pub fn version_id(value: &str) -> Result<VersionId, AppError> {
     VersionId::try_new(value).map_err(|error| version_error(value, error))
+}
+
+/// Parse a server-selected inference route into its typed form.
+///
+/// Routes are literals or matched custom-route tails chosen by the server, so a
+/// validation failure is an internal invariant break, not a client error.
+pub fn route_id(value: &str) -> Result<RouteId, AppError> {
+    RouteId::try_new(value)
+        .map_err(|error| AppError::Internal(format!("invalid inference route: {error}")))
 }
 
 fn identifier_error(error: IdError) -> AppError {

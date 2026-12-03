@@ -17,6 +17,7 @@ use crate::registry::ModelRegistry;
 use crate::streaming::{self, StreamInflightGuard};
 use crate::transport::zmq::WorkerZmqClient;
 use crate::worker::{pick_streaming_worker, PickError, WorkerManager};
+use ids::StreamId;
 use liteserver_proto::liteserver as pb;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,7 +47,7 @@ impl WorkerStreamPort for DirectWorkerStreamPort {
     async fn open(&self, request: WorkerStreamOpen) -> Result<OpenedWorkerStream, AppError> {
         let prepared =
             prepare_stream(&self.deps, &request.model, &request.version, &request.meta).await?;
-        let stream_id = format!("stream-{}", uuid::Uuid::new_v4());
+        let stream_id = streaming::generated_stream_id("stream");
         let open_req = streaming::build_stream_open(
             stream_id.clone(),
             request.payload,
@@ -176,7 +177,7 @@ async fn finish_open(
     deps: &StreamDeps,
     prepared: PreparedStream,
     open_req: pb::Request,
-    stream_id: String,
+    stream_id: StreamId,
     model: String,
     version: String,
 ) -> Result<OpenedWorkerStream, AppError> {
@@ -208,7 +209,7 @@ async fn finish_open(
 }
 
 struct DirectStreamSession {
-    stream_id: String,
+    stream_id: StreamId,
     chunk_rx: mpsc::Receiver<pb::StreamResponse>,
     /// Released when the session drops (end of the forward task).
     _inflight_guard: Option<StreamInflightGuard>,
@@ -217,7 +218,7 @@ struct DirectStreamSession {
 
 #[async_trait::async_trait]
 impl WorkerStreamSession for DirectStreamSession {
-    fn stream_id(&self) -> &str {
+    fn stream_id(&self) -> &StreamId {
         &self.stream_id
     }
 
@@ -240,7 +241,7 @@ impl WorkerStreamSession for DirectStreamSession {
 }
 
 struct DirectStreamHandle {
-    stream_id: String,
+    stream_id: StreamId,
     client: Arc<WorkerZmqClient>,
     model: String,
     version: String,
@@ -249,7 +250,7 @@ struct DirectStreamHandle {
 
 #[async_trait::async_trait]
 impl WorkerStreamHandle for DirectStreamHandle {
-    fn stream_id(&self) -> &str {
+    fn stream_id(&self) -> &StreamId {
         &self.stream_id
     }
 
@@ -336,7 +337,7 @@ mod tests {
                 model,
                 "1",
                 vec![WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,
@@ -406,12 +407,12 @@ mod tests {
                 version: "1".to_string(),
                 payload: Bytes::from_static(b"{}"),
                 meta: test_meta(),
-                stream_id: "http-bidi-test-id".to_string(),
+                stream_id: StreamId::try_new("http-bidi-test-id").unwrap(),
             })
             .await
             .expect("bidi open");
 
-        assert_eq!(opened.session.stream_id(), "http-bidi-test-id");
+        assert_eq!(opened.session.stream_id().as_str(), "http-bidi-test-id");
         assert_eq!(opened.worker_id, 0);
         let st = seen
             .recv_timeout(std::time::Duration::from_secs(3))
@@ -443,11 +444,11 @@ mod tests {
             .await
             .expect("stream open");
 
-        assert!(opened.session.stream_id().starts_with("stream-"));
+        assert!(opened.session.stream_id().as_str().starts_with("stream-"));
         let st = seen
             .recv_timeout(std::time::Duration::from_secs(3))
             .expect("worker must receive the open frame");
-        assert_eq!(st.stream_id, opened.session.stream_id());
+        assert_eq!(st.stream_id, opened.session.stream_id().as_str());
         let Some(pb::stream_request::Action::Open(open)) = st.action else {
             panic!("expected StreamOpen, got {st:?}");
         };

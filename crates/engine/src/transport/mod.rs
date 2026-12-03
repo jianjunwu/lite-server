@@ -43,7 +43,7 @@ pub trait WorkerTransport: Send + Sync {
     async fn send_stream(
         &self,
         request: pb::Request,
-        stream_id: String,
+        stream_id: ids::StreamId,
     ) -> Result<mpsc::Receiver<pb::StreamResponse>, AppError>;
 
     /// Fail every in-flight request immediately (the worker process is gone).

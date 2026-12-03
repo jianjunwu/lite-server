@@ -1763,7 +1763,7 @@ mod model_health_tests {
 
     fn worker(id: u32, status: WorkerStatus) -> WorkerInfo {
         WorkerInfo {
-            worker_id: id,
+            worker_id: id.into(),
             device: "cpu:0".to_string(),
             endpoint: format!("ipc:///tmp/w{}.sock", id),
             pid: Some(1000 + id),

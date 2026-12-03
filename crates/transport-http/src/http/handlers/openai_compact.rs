@@ -480,7 +480,7 @@ mod audit_tests {
                 model,
                 "1",
                 vec![WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,

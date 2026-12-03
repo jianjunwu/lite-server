@@ -9,7 +9,7 @@ use crate::application::ir::{ClientProtocol, InferEnvelope};
 use crate::config::ModelConfig;
 use crate::domain::{CapabilitySet, RequestHints};
 use crate::request_context::RequestId;
-use ids::{ModelId, VersionId};
+use ids::{ModelId, RouteId, VersionId};
 
 /// A fully resolved inference request (T2).
 #[derive(Debug, Clone)]
@@ -23,7 +23,7 @@ pub struct ResolvedRequest {
     pub model: ModelId,
     pub version: VersionId,
     /// Logical route the request maps to (`/predict`, a custom route tail, ...).
-    pub route: String,
+    pub route: RouteId,
     /// True for an ensemble version: it has no workers of its own and its
     /// steps are gated when they execute.
     pub ensemble: bool,
@@ -45,7 +45,7 @@ pub struct ResolvedRequestParts {
     pub protocol: ClientProtocol,
     pub model: ModelId,
     pub version: VersionId,
-    pub route: String,
+    pub route: RouteId,
     pub ensemble: bool,
     pub config: ModelConfig,
     pub capabilities: CapabilitySet,
@@ -85,7 +85,7 @@ mod tests {
             protocol: ClientProtocol::Native,
             model: ModelId::try_new("m").unwrap(),
             version: VersionId::try_new("1").unwrap(),
-            route: "/predict".to_string(),
+            route: RouteId::try_new("/predict").unwrap(),
             ensemble: false,
             config: ModelConfig::default(),
             capabilities: CapabilitySet::all(),

@@ -20,7 +20,7 @@ pub struct RequestHints {
     pub affinity_key: Option<String>,
     /// Direct mode: the caller names a specific worker id. Validated at
     /// submit; unknown or ejected workers are rejected.
-    pub direct_worker_id: Option<u32>,
+    pub direct_worker_id: Option<ids::WorkerId>,
 }
 
 impl RequestHints {

@@ -380,7 +380,7 @@ pub(crate) fn crash_exit_handler_with_grace(
             let current_pid = registry.get(&model_name, Some(&version)).and_then(|mv| {
                 mv.workers
                     .iter()
-                    .find(|w| w.worker_id == worker_id)
+                    .find(|w| w.worker_id.as_u32() == worker_id)
                     .and_then(|w| w.pid)
             });
             if current_pid != Some(pid) {
@@ -458,7 +458,7 @@ pub(super) fn slot_occupied_by(
     registry.get(model_name, Some(version)).and_then(|mv| {
         mv.workers
             .iter()
-            .find(|w| w.worker_id == worker_id)
+            .find(|w| w.worker_id.as_u32() == worker_id)
             .and_then(|w| w.pid)
     }) == pid
 }
@@ -858,11 +858,11 @@ impl WorkerManager {
             .map(|mv| {
                 mv.workers
                     .iter()
-                    .filter(|w| w.worker_id != worker_id)
+                    .filter(|w| w.worker_id.as_u32() != worker_id)
                     .filter(|w| {
                         outlier
                             .as_deref()
-                            .map(|o| o.is_usable(w.worker_id as usize))
+                            .map(|o| o.is_usable(w.worker_id.as_u32() as usize))
                             .unwrap_or(true)
                     })
                     .count()
@@ -1348,7 +1348,7 @@ impl WorkerManager {
 
         // Update registry worker info
         let new_info = WorkerInfo {
-            worker_id,
+            worker_id: worker_id.into(),
             device,
             endpoint: endpoint.clone(),
             pid,
@@ -1897,7 +1897,7 @@ mod tests {
                 "test_model",
                 "1",
                 vec![crate::registry::types::WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: Some(12345),
@@ -2350,7 +2350,7 @@ mod tests {
         registry.mark_ready("mtoctou", "1").unwrap();
         // Two slots: worker 0 is being respawned, worker 1 is the warm sibling.
         let worker = |id: u32| crate::registry::types::WorkerInfo {
-            worker_id: id,
+            worker_id: id.into(),
             device: "cpu:0".to_string(),
             endpoint: format!("ipc://toctou-{id}"),
             pid: Some(1),
@@ -2698,7 +2698,7 @@ mod tests {
                 "m",
                 "1",
                 vec![crate::registry::types::WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: Some(2222),
@@ -2754,7 +2754,7 @@ mod tests {
                 "m",
                 "1",
                 vec![crate::registry::types::WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: Some(2222),

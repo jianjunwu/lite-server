@@ -84,7 +84,7 @@ pub fn build_request_meta_resolved(
     let headers = &t2.envelope.meta.headers;
     let sequence_id = sequence_id_from_headers(headers);
     build_request_meta(RequestMetaInput {
-        route: &t2.route,
+        route: t2.route.as_str(),
         headers,
         client_ip: &t1.client_ip,
         request_id: t1.request_id.as_str(),
@@ -128,7 +128,7 @@ mod tests {
             protocol: ClientProtocol::Native,
             model: ids::ModelId::try_new("m").unwrap(),
             version: ids::VersionId::try_new("1").unwrap(),
-            route: "/predict".to_string(),
+            route: ids::RouteId::try_new("/predict").unwrap(),
             ensemble: false,
             config: ModelConfig::default(),
             capabilities: CapabilitySet::all(),

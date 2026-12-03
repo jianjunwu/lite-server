@@ -932,7 +932,7 @@ impl WorkerManager {
                 );
 
                 let info = WorkerInfo {
-                    worker_id: worker_id as u32,
+                    worker_id: (worker_id as u32).into(),
                     device,
                     endpoint: endpoint.clone(),
                     pid,
@@ -1601,14 +1601,14 @@ impl WorkerManager {
         let client = self
             .warmup_worker_client(model_name, version, unit.worker_pin)
             .await?;
-        let stream_id = format!("warmup-stream-{}", uuid::Uuid::new_v4());
+        let stream_id = crate::streaming::generated_stream_id("warmup-stream");
         let timestamp_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
         let meta = liteserver_proto::liteserver::RequestMeta {
             route: "/predict".to_string(),
-            request_id: stream_id.clone(),
+            request_id: stream_id.to_string(),
             client_ip: "127.0.0.1".to_string(),
             timestamp_ns,
             headers: sample.headers.clone(),
@@ -1625,7 +1625,7 @@ impl WorkerManager {
         let completion = sample.completion.unwrap_or_default();
         // Cancel the worker-side stream on every non-terminal exit (see the
         // guard's doc). Terminal frames and a closed channel disarm.
-        let mut guard = StreamCancelGuard::armed(client, stream_id);
+        let mut guard = StreamCancelGuard::armed(client, stream_id.to_string());
         let wait = async {
             match completion {
                 crate::config::WarmupStreamCompletion::FirstChunk => {
@@ -2692,7 +2692,7 @@ class TestAPI(LitAPI):
                 "m",
                 "1",
                 vec![crate::registry::types::WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,
@@ -3446,8 +3446,8 @@ class TestAPI(LitAPI):
             .expect("version registered")
             .workers;
         assert_eq!(workers.len(), 2);
-        assert_eq!(workers[0].worker_id, 0, "slot 0 must be worker 0");
-        assert_eq!(workers[1].worker_id, 1, "slot 1 must be worker 1");
+        assert_eq!(workers[0].worker_id.as_u32(), 0, "slot 0 must be worker 0");
+        assert_eq!(workers[1].worker_id.as_u32(), 1, "slot 1 must be worker 1");
         assert_eq!(
             wm.get_zmq_clients("order", "1").await.map(|c| c.len()),
             Some(2),

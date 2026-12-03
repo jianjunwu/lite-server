@@ -210,7 +210,10 @@ async fn test_audit_resource_cancel_leaves_stream_route_orphaned() {
 
     // 1. Open the decoupled stream; the route is registered on send success.
     let mut chunk_rx = client
-        .send_stream(open_req(&sid), sid.clone())
+        .send_stream(
+            open_req(&sid),
+            lite_server::ids::StreamId::try_new(sid.clone()).unwrap(),
+        )
         .await
         .expect("open stream");
     // Route live: the worker's first chunk arrives.
@@ -323,7 +326,10 @@ async fn test_audit_backpressure_slow_consumer_silent_chunk_loss() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let mut chunk_rx = client
-        .send_stream(open_req(&sid), sid.clone())
+        .send_stream(
+            open_req(&sid),
+            lite_server::ids::StreamId::try_new(sid.clone()).unwrap(),
+        )
         .await
         .expect("open stream");
 

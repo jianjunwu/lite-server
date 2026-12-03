@@ -203,7 +203,7 @@ fn reconcile_version_status(
         Some(o) => mv
             .workers
             .iter()
-            .filter(|w| o.is_usable(w.worker_id as usize))
+            .filter(|w| o.is_usable(w.worker_id.as_u32() as usize))
             .count(),
         None => total,
     };
@@ -427,7 +427,7 @@ mod tests {
             "1",
             (0..workers)
                 .map(|i| WorkerInfo {
-                    worker_id: i,
+                    worker_id: i.into(),
                     device: "cpu:0".to_string(),
                     endpoint: format!("ipc:///tmp/reconcile-test-{}.sock", i),
                     pid: None,

@@ -24,7 +24,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::Instrument;
-use uuid::Uuid;
 
 impl GrpcService {
     pub(crate) async fn bidi_stream_impl(
@@ -206,7 +205,7 @@ impl GrpcService {
                             }
                         }
 
-                        let sid = format!("grpc-bidi-{}", Uuid::new_v4());
+                        let sid = crate::streaming::generated_stream_id("grpc-bidi");
                         (
                             model_name,
                             resolved_version,
@@ -534,7 +533,12 @@ impl GrpcService {
         // Count the stream toward the slot's max_requests budget.
         self.app_state.inference_queue.record_stream_served(&model_name, &resolved_version, worker_id);
         span.record("worker_id", worker_id as i64);
-        (stream_id, chunk_rx, client.clone(), inflight_guard)
+        (
+            stream_id.to_string(),
+            chunk_rx,
+            client.clone(),
+            inflight_guard,
+        )
         };
 
         // Fire InferenceRequest once the worker stream opened and arm

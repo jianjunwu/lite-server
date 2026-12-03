@@ -423,6 +423,10 @@
     ],
     [
       "engine::worker",
+      "ids"
+    ],
+    [
+      "engine::worker",
       "liteserver_proto"
     ],
     [
@@ -435,6 +439,14 @@
     ],
     [
       "ids::request",
+      "ids::error"
+    ],
+    [
+      "ids::route",
+      "ids::error"
+    ],
+    [
+      "ids::stream",
       "ids::error"
     ],
     [

@@ -22,7 +22,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::Instrument;
-use uuid::Uuid;
 
 impl GrpcService {
     pub(crate) async fn decoupled_infer_impl(
@@ -154,7 +153,7 @@ impl GrpcService {
             deadline.stream_meta_unix_ns(),
             req.data.clone(),
         );
-        let stream_id = format!("grpc-decoupled-{}", Uuid::new_v4());
+        let stream_id = crate::streaming::generated_stream_id("grpc-decoupled");
         // Record stream_id; the forwarding spawn runs inside the span (one span
         // covers the whole stream).
         span.record("stream_id", stream_id.as_str());
@@ -597,7 +596,7 @@ mod tests {
                 model,
                 "1",
                 vec![WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,
@@ -735,7 +734,7 @@ mod tests {
                 model,
                 "1",
                 vec![WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,

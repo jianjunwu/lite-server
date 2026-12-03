@@ -325,7 +325,7 @@ impl WorkerTransport for FakeTransport {
     async fn send_stream(
         &self,
         _request: pb::Request,
-        _stream_id: String,
+        _stream_id: ids::StreamId,
     ) -> Result<mpsc::Receiver<pb::StreamResponse>, AppError> {
         unreachable!("the queue only opens streams through the streaming port")
     }

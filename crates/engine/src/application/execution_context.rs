@@ -5,6 +5,7 @@
 //! handle — queue state, worker selection, and deadline are values captured
 //! when the attempt starts.
 
+use ids::{StreamId, WorkerId};
 use tokio_util::sync::CancellationToken;
 
 /// Inputs captured when a dispatch attempt starts.
@@ -13,8 +14,8 @@ pub struct ExecutionContextParts {
     pub deadline_unix_ns: Option<i64>,
     pub deadline_client_specified: bool,
     pub attempt: u32,
-    pub worker_id: Option<u32>,
-    pub stream_id: Option<String>,
+    pub worker_id: Option<WorkerId>,
+    pub stream_id: Option<StreamId>,
 }
 
 /// One attempt (or one open stream) of a resolved request.
@@ -24,8 +25,8 @@ pub struct ExecutionContext {
     deadline_client_specified: bool,
     cancellation: CancellationToken,
     attempt: u32,
-    worker_id: Option<u32>,
-    stream_id: Option<String>,
+    worker_id: Option<WorkerId>,
+    stream_id: Option<StreamId>,
 }
 
 impl ExecutionContext {
@@ -63,13 +64,13 @@ impl ExecutionContext {
     }
 
     #[must_use]
-    pub fn worker_id(&self) -> Option<u32> {
+    pub fn worker_id(&self) -> Option<WorkerId> {
         self.worker_id
     }
 
     #[must_use]
-    pub fn stream_id(&self) -> Option<&str> {
-        self.stream_id.as_deref()
+    pub fn stream_id(&self) -> Option<&StreamId> {
+        self.stream_id.as_ref()
     }
 
     /// Derive the next attempt's context, carrying deadline and identity.
@@ -95,8 +96,8 @@ mod tests {
             deadline_unix_ns: Some(42),
             deadline_client_specified: true,
             attempt: 0,
-            worker_id: Some(3),
-            stream_id: Some("s-1".to_string()),
+            worker_id: Some(WorkerId::new(3)),
+            stream_id: Some(StreamId::try_new("s-1").unwrap()),
         }
     }
 
@@ -106,8 +107,8 @@ mod tests {
         assert_eq!(exec.deadline_unix_ns(), Some(42));
         assert!(exec.deadline_client_specified());
         assert_eq!(exec.attempt(), 0);
-        assert_eq!(exec.worker_id(), Some(3));
-        assert_eq!(exec.stream_id(), Some("s-1"));
+        assert_eq!(exec.worker_id(), Some(WorkerId::new(3)));
+        assert_eq!(exec.stream_id().map(StreamId::as_str), Some("s-1"));
     }
 
     #[test]

@@ -347,7 +347,7 @@ async fn h2_bidi_entry_impl(
         deadline.stream_meta_unix_ns(),
     );
 
-    let stream_id = format!("http-bidi-{}", uuid::Uuid::new_v4());
+    let stream_id = crate::streaming::generated_stream_id("http-bidi");
 
     // Endpoint adaptation: ensemble models have no workers — the upstream is
     // AGGREGATED into one root input, the trigger is half-close (body EOF),
@@ -1251,7 +1251,7 @@ mod tests {
                 model,
                 "1",
                 vec![WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,

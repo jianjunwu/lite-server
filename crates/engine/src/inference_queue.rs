@@ -2728,7 +2728,7 @@ mod tests {
         // A silent worker holds the stream open; the route registers on send.
         spawn_silent_worker(drain_test_endpoint("budget-streamto-0"));
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let sid = "s-evict".to_string();
+        let sid = ids::StreamId::try_new("s-evict").unwrap();
         let open =
             crate::streaming::build_stream_open(sid.clone(), bytes::Bytes::new(), None, false);
         let mut chunk_rx = dispatch.zmq_clients[0]
@@ -2821,7 +2821,7 @@ mod tests {
             }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let sid = "s-grace".to_string();
+        let sid = ids::StreamId::try_new("s-grace").unwrap();
         let open =
             crate::streaming::build_stream_open(sid.clone(), bytes::Bytes::new(), None, false);
         let mut chunk_rx = dispatch.zmq_clients[0]
@@ -2875,7 +2875,7 @@ mod tests {
         );
         spawn_silent_worker(drain_test_endpoint("budget-streamignore-0"));
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let sid = "s-ignore".to_string();
+        let sid = ids::StreamId::try_new("s-ignore").unwrap();
         let open =
             crate::streaming::build_stream_open(sid.clone(), bytes::Bytes::new(), None, false);
         let mut chunk_rx = dispatch.zmq_clients[0]

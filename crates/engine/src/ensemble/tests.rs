@@ -4099,7 +4099,7 @@ async fn chain_consumer_dead_sub_model_fails_fast_with_error_frame() {
             "ghost",
             "1",
             vec![crate::registry::types::WorkerInfo {
-                worker_id: 0,
+                worker_id: 0.into(),
                 device: "cpu:0".to_string(),
                 endpoint: String::new(),
                 pid: None,
@@ -4191,7 +4191,7 @@ async fn register_streaming_model(
             model,
             "1",
             vec![crate::registry::types::WorkerInfo {
-                worker_id: 0,
+                worker_id: 0.into(),
                 device: "cpu:0".to_string(),
                 endpoint: String::new(),
                 pid: None,

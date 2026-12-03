@@ -22,7 +22,7 @@
 | M11 | 0.9.0 | ensemble 配置 schema 拒绝未知字段（0.9.0 新字段在旧版服务端加载即失败——0.9.0→0.8.5 回滚须同步回滚 config）；旧 config 收到 `$inputs` 保留键 → 400；流式 DAG 语义（见下文 M11） |
 | M12 | 0.9.0 | `lite_server.helpers.openai` 已弃用；改用类型化 `ChatAPI` / `CompletionAPI` / `EmbeddingAPI`（见下文 M12） |
 | M13 | 0.9.0 | `server.max_inflight` 默认改为 4096（原 0 = 不限）；已过期 deadline 在模型调度前返回 504；worker 握手 v1 仍接受但告警（0.10 起强制 v2） |
-| M14 | 0.9.0 | Rust 公共 API：类型化 ID（`SequenceId` 字段私有化，改用 `new`/`as_u64`；`RequestId`、`ModelId`、`VersionId` 字段私有化并提供 `try_new`/`as_str`，`RequestContext.request_id` 变为类型化）；不提供 `From<String>`，不暴露公开元组字段；HTTP/gRPC wire 不变 |
+| M14 | 0.9.0 | Rust 公共 API：类型化 ID（`SequenceId` 字段私有化，改用 `new`/`as_u64`；`RequestId`、`ModelId`、`VersionId`、`StreamId`、`RouteId` 字段私有化并提供 `try_new`/`as_str`；`WorkerId` 私有 `u32` 字段，提供 `new`/`as_u32`；request context、execution context 与 resolved request 字段变为类型化）；不提供 `From<String>`，不暴露公开元组字段；HTTP/gRPC wire 不变 |
 | M15 | 0.9.0 | Rust 公共 API：`CanonicalError` 字段私有化（用 `new` + builder 构造，用访问器读取）；`ApiProtocol` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
@@ -382,19 +382,36 @@ request 的对应字段均为类型化 `RequestId`；HTTP 与 gRPC 入口会校�
 `.`，但拒绝 `..` 以及开头或结尾的 `.`（1-64 字节）。engine 的 resolved
 request 字段与 registry 条目在边界处携带这些类型化值。
 
-wire 不变：入口的 HTTP/gRPC 字段、protobuf 消息、codec IR、内部
-registry/queue map key 与文件系统路径仍为 `String`。通过校验的入参在入口处
-解析为类型化形式并在内部传递。
+`WorkerId`、`StreamId` 与 `RouteId` 在 0.9.0 中遵循同一规则：
+不提供 `From<String>`，不暴露公开元组字段。`WorkerId`
+（`lite_server::ids::WorkerId`）私有 `u32` 字段，提供 `const new(value: u32)` /
+`as_u32()` 以及 `From<u32>` / `From<WorkerId> for u32` 转换。`StreamId` 与
+`RouteId` 私有 `String` 字段；使用 `try_new(value)` 构造，沿用非空、仅 ASCII、
+不含控制字符的规则，并额外限制长度：`StreamId` 至多 128 字节，`RouteId`
+至多 512 字节。route 可以 `/` 开头也可以不以 `/` 开头，不强制前导斜杠。
+读取使用 `as_str()`、`Display`、`AsRef<str>` 或 `Deref<Target = str>`，
+拥有值可用 `From<StreamId> for String` / `From<RouteId> for String` 转换。
 
-0.9.0 中后续 ID newtype（worker/stream/route）遵循同一规则：
-不提供 `From<String>`，不暴露公开元组字段。
+这些类型出现在公共 engine 表面：`ExecutionContext` 的 `worker_id` /
+`stream_id`、`RequestHints.direct_worker_id`、`ResolvedRequest.route`、
+`WorkerInfo.worker_id`，以及 `WorkerTransport::send_stream` 与 stream port
+的身份字段。`x-lite-worker-id` 仍按原始 `u32` 解析；非法或越界的 pin 保持
+缺省。服务端生成的 stream ID 维持原有 `<prefix>-<uuid>` 形态。
+
+wire 不变：入口的 HTTP/gRPC 字段、protobuf 消息（worker id 仍为 `u32`，
+stream/route id 仍为 `String`）、codec IR、内部 registry/queue map key、
+文件系统路径、核心握手模型以及内部 worker-process/IPC 比较均保持原始形态。
+通过校验的入参在入口处或生成处解析为类型化形式并在内部传递。
 
 **影响范围：** 构造过 `SequenceId(...)` / `RequestId(...)` 或读取 `.0` 的
-Rust worker 作者与嵌入方。
+Rust worker 作者与嵌入方，以及把原始 `u32` / `String` 赋给上述类型化
+engine 字段的代码。
 
 **迁移：** 将 `SequenceId(n)` 替换为 `SequenceId::new(n)`，`id.0` 替换为
 `id.as_u64()`；将 `RequestId(s)` 替换为 `RequestId::try_new(s)?`，`id.0`
-或字符串比较替换为 `id.as_str()` 或 `Display`。
+或字符串比较替换为 `id.as_str()` 或 `Display`。原先传原始 worker 下标处
+使用 `WorkerId::new(n)` / `as_u32()`；原先给类型化字段赋校验字符串处使用
+`StreamId::try_new(s)?` / `RouteId::try_new(s)?`，读取用 `as_str()`。
 
 核心侧解析后的握手（`engine::worker::protocol::WorkerHandshake`）的
 `status` 现为 `WorkerHandshakeStatus`，不再是原始 `String`，包含 `Ready`、

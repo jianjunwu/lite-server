@@ -11,6 +11,7 @@
 
 use crate::error::AppError;
 use bytes::Bytes;
+use ids::StreamId;
 use liteserver_proto::liteserver as pb;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ pub struct BidiStreamOpen {
     pub version: String,
     pub payload: Bytes,
     pub meta: pb::RequestMeta,
-    pub stream_id: String,
+    pub stream_id: StreamId,
 }
 
 /// Why a receive call stopped waiting instead of yielding a frame.
@@ -52,7 +53,7 @@ pub enum StreamRecvElapsed {
 /// guard, so the forward task must own it for the stream's lifetime.
 #[async_trait::async_trait]
 pub trait WorkerStreamSession: Send {
-    fn stream_id(&self) -> &str;
+    fn stream_id(&self) -> &StreamId;
 
     /// Receive the next worker frame.
     ///
@@ -70,7 +71,7 @@ pub trait WorkerStreamSession: Send {
 /// Cancellation handle for one opened stream.
 #[async_trait::async_trait]
 pub trait WorkerStreamHandle: Send + Sync {
-    fn stream_id(&self) -> &str;
+    fn stream_id(&self) -> &StreamId;
 
     /// Forward one client chunk to the worker (WS bidirectional input).
     async fn send_chunk(&self, data: Bytes);

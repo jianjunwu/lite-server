@@ -953,7 +953,7 @@ fn test_set_workers() {
         .unwrap();
 
     let workers = vec![WorkerInfo {
-        worker_id: 0,
+        worker_id: 0.into(),
         device: "cpu:0".to_string(),
         endpoint: "ipc:///tmp/w0.sock".to_string(),
         pid: Some(1234),

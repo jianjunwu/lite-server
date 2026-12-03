@@ -205,7 +205,9 @@ impl RequestHints {
         Self {
             priority: header_str(headers, "x-lite-priority").and_then(|s| s.parse().ok()),
             affinity_key: header_str(headers, "x-lite-affinity-key").map(|s| s.to_string()),
-            direct_worker_id: header_str(headers, "x-lite-worker-id").and_then(|s| s.parse().ok()),
+            direct_worker_id: header_str(headers, "x-lite-worker-id")
+                .and_then(|s| s.parse().ok())
+                .map(ids::WorkerId::new),
         }
     }
 
@@ -217,7 +219,9 @@ impl RequestHints {
             affinity_key: get("x-lite-affinity-key")
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string()),
-            direct_worker_id: get("x-lite-worker-id").and_then(|s| s.parse().ok()),
+            direct_worker_id: get("x-lite-worker-id")
+                .and_then(|s| s.parse().ok())
+                .map(ids::WorkerId::new),
         }
     }
 }
@@ -245,7 +249,7 @@ mod tests {
         let hints = RequestHints::from_http(&h);
         assert_eq!(hints.priority, Some(5));
         assert_eq!(hints.affinity_key.as_deref(), Some("sess-42"));
-        assert_eq!(hints.direct_worker_id, Some(3));
+        assert_eq!(hints.direct_worker_id, Some(ids::WorkerId::new(3)));
         assert!(!hints.is_empty());
     }
 
@@ -268,13 +272,28 @@ mod tests {
     }
 
     #[test]
+    fn request_hints_worker_pin_accepts_u32_and_drops_garbage() {
+        let valid = RequestHints::from_http(&headers_with(&[("x-lite-worker-id", "0")]));
+        assert_eq!(valid.direct_worker_id, Some(ids::WorkerId::new(0)));
+        let max = RequestHints::from_http(&headers_with(&[("x-lite-worker-id", "4294967295")]));
+        assert_eq!(max.direct_worker_id, Some(ids::WorkerId::new(u32::MAX)));
+        for raw in ["-1", "abc", "4294967296", ""] {
+            let hints = RequestHints::from_http(&headers_with(&[("x-lite-worker-id", raw)]));
+            assert_eq!(
+                hints.direct_worker_id, None,
+                "malformed/out-of-range pin {raw:?} must stay absent"
+            );
+        }
+    }
+
+    #[test]
     fn request_hints_parse_from_grpc_map() {
         let mut m = std::collections::HashMap::new();
         m.insert("x-lite-priority".to_string(), "2".to_string());
         m.insert("x-lite-worker-id".to_string(), "1".to_string());
         let hints = RequestHints::from_grpc(&m);
         assert_eq!(hints.priority, Some(2));
-        assert_eq!(hints.direct_worker_id, Some(1));
+        assert_eq!(hints.direct_worker_id, Some(ids::WorkerId::new(1)));
     }
 
     fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {

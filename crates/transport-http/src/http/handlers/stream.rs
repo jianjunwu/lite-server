@@ -3121,7 +3121,7 @@ mod tests {
                 model,
                 "1",
                 vec![WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,
@@ -3941,7 +3941,7 @@ mod tests {
                 model,
                 "1",
                 vec![WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,
@@ -4724,7 +4724,7 @@ mod tests {
                 "1",
                 vec![
                     WorkerInfo {
-                        worker_id: 0,
+                        worker_id: 0.into(),
                         device: "cpu:0".to_string(),
                         endpoint: String::new(),
                         pid: None,
@@ -4732,7 +4732,7 @@ mod tests {
                         capacity: None,
                     },
                     WorkerInfo {
-                        worker_id: 1,
+                        worker_id: 1.into(),
                         device: "cpu:1".to_string(),
                         endpoint: String::new(),
                         pid: None,

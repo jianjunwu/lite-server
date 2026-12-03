@@ -4,6 +4,17 @@ use liteserver_proto::liteserver as pb;
 use std::time::Duration;
 use tracing::warn;
 
+/// Generate a process-unique worker stream id in the `<prefix>-<uuid>` shape.
+///
+/// Stream ids are opaque to clients; the prefix only aids diagnosis, and the
+/// documented formats (`http-bidi-<uuid>`, `grpc-stream-<uuid>`, ...) are kept.
+#[must_use]
+pub fn generated_stream_id(prefix: &str) -> ids::StreamId {
+    #[allow(clippy::expect_used)]
+    ids::StreamId::try_new(format!("{prefix}-{}", uuid::Uuid::new_v4()))
+        .expect("invariant: a prefixed UUID is non-empty ASCII without control characters")
+}
+
 /// Build a protobuf StreamRequest::Open.
 ///
 /// `decoupled`: when true, sets the additive `StreamOpen.decoupled`
@@ -11,11 +22,12 @@ use tracing::warn;
 /// returns (model-controlled lifetime). False/None preserves the existing
 /// stream_predict semantics on the wire.
 pub fn build_stream_open(
-    stream_id: String,
+    stream_id: impl Into<String>,
     data: bytes::Bytes,
     meta: Option<pb::RequestMeta>,
     decoupled: bool,
 ) -> pb::Request {
+    let stream_id = stream_id.into();
     pb::Request {
         uid: format!("stream-open-{}", stream_id),
         meta: meta.clone(),
@@ -38,10 +50,11 @@ pub fn build_stream_open(
 /// data and close ends the session. Python workers ignore the flag (they select
 /// bidi by method override).
 pub fn build_bidi_open(
-    stream_id: String,
+    stream_id: impl Into<String>,
     data: bytes::Bytes,
     meta: Option<pb::RequestMeta>,
 ) -> pb::Request {
+    let stream_id = stream_id.into();
     pb::Request {
         uid: format!("stream-open-{}", stream_id),
         meta: meta.clone(),
@@ -58,7 +71,8 @@ pub fn build_bidi_open(
 }
 
 /// Build a protobuf StreamRequest::Chunk.
-pub fn build_stream_chunk(stream_id: String, data: bytes::Bytes) -> pb::Request {
+pub fn build_stream_chunk(stream_id: impl Into<String>, data: bytes::Bytes) -> pb::Request {
+    let stream_id = stream_id.into();
     pb::Request {
         uid: format!("stream-chunk-{}", stream_id),
         meta: None,
@@ -70,7 +84,8 @@ pub fn build_stream_chunk(stream_id: String, data: bytes::Bytes) -> pb::Request 
 }
 
 /// Build a protobuf StreamRequest::Close.
-pub fn build_stream_close(stream_id: String) -> pb::Request {
+pub fn build_stream_close(stream_id: impl Into<String>) -> pb::Request {
+    let stream_id = stream_id.into();
     pb::Request {
         uid: format!("stream-close-{}", stream_id),
         meta: None,
@@ -96,7 +111,7 @@ pub fn build_stop_request() -> pb::Request {
 }
 
 /// Build a protobuf StreamRequest::Cancel.
-pub fn build_stream_cancel(stream_id: String) -> pb::Request {
+pub fn build_stream_cancel(stream_id: impl Into<String>) -> pb::Request {
     build_stream_cancel_with(stream_id, None, 0)
 }
 
@@ -106,10 +121,11 @@ pub fn build_stream_cancel(stream_id: String) -> pb::Request {
 /// client then sees a normal Done; the hard cancel fires on expiry.
 /// `grace_ms == 0` and no reason = the legacy immediate cancel.
 pub fn build_stream_cancel_with(
-    stream_id: String,
+    stream_id: impl Into<String>,
     reason: Option<&str>,
     grace_ms: u32,
 ) -> pb::Request {
+    let stream_id = stream_id.into();
     pb::Request {
         uid: format!("stream-cancel-{}", stream_id),
         meta: None,

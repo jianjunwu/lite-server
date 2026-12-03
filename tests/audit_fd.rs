@@ -257,7 +257,7 @@ mod fd_b {
                 "m",
                 "1",
                 vec![WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu".to_string(),
                     endpoint: endpoint.clone(),
                     pid: None,

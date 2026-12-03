@@ -491,7 +491,11 @@ impl ModelRegistry {
         let mv = entry.versions.get_mut(version).ok_or_else(|| {
             AppError::VersionNotFound(model_name.to_string(), version.to_string())
         })?;
-        if let Some(existing) = mv.workers.iter_mut().find(|w| w.worker_id == worker_id) {
+        if let Some(existing) = mv
+            .workers
+            .iter_mut()
+            .find(|w| w.worker_id.as_u32() == worker_id)
+        {
             *existing = info;
         } else {
             mv.workers.push(info);
@@ -514,7 +518,11 @@ impl ModelRegistry {
         let Some(mv) = entry.versions.get_mut(version) else {
             return;
         };
-        if let Some(w) = mv.workers.iter_mut().find(|w| w.worker_id == worker_id) {
+        if let Some(w) = mv
+            .workers
+            .iter_mut()
+            .find(|w| w.worker_id.as_u32() == worker_id)
+        {
             w.status = WorkerStatus::Stopped;
             w.pid = None;
         }

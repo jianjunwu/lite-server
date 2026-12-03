@@ -22,7 +22,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::Instrument;
-use uuid::Uuid;
 
 impl GrpcService {
     pub(crate) async fn stream_infer_impl(
@@ -252,7 +251,7 @@ impl GrpcService {
                 }
             }
         } else {
-            let stream_id = format!("grpc-stream-{}", Uuid::new_v4());
+            let stream_id = crate::streaming::generated_stream_id("grpc-stream");
             let clients = self
                 .worker_manager
                 .get_zmq_clients(model_name, &resolved_version)
@@ -327,7 +326,12 @@ impl GrpcService {
                 worker_id,
             );
             span.record("worker_id", worker_id as i64);
-            (stream_id, chunk_rx, client.clone(), inflight_guard)
+            (
+                stream_id.to_string(),
+                chunk_rx,
+                client.clone(),
+                inflight_guard,
+            )
         };
         // Record stream_id; the forwarding spawn runs inside the span (one span
         // covers the whole stream).

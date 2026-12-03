@@ -1,4 +1,4 @@
-use ids::{ModelId, VersionId};
+use ids::{ModelId, VersionId, WorkerId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use std::time::SystemTime;
 /// teaching the dependency-free `ids` crate about serde. The wire/snapshot
 /// representation stays a plain JSON string.
 mod id_serde {
-    use super::{ModelId, VersionId};
+    use super::{ModelId, VersionId, WorkerId};
     use serde::de::Error as _;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -42,6 +42,23 @@ mod id_serde {
         ) -> Result<VersionId, D::Error> {
             let raw = String::deserialize(deserializer)?;
             VersionId::try_new(raw).map_err(D::Error::custom)
+        }
+    }
+
+    pub mod worker {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &WorkerId,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.serialize_u32(value.as_u32())
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<WorkerId, D::Error> {
+            u32::deserialize(deserializer).map(WorkerId::new)
         }
     }
 }
@@ -207,7 +224,8 @@ pub struct ModelVersion {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerInfo {
-    pub worker_id: u32,
+    #[serde(with = "id_serde::worker")]
+    pub worker_id: WorkerId,
     pub device: String,
     pub endpoint: String,
     pub pid: Option<u32>,

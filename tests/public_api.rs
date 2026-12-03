@@ -46,6 +46,19 @@ fn public_paths_and_constructors_are_stable() {
     assert_eq!(version.as_str(), "1.0.0");
     assert!(lite_server::ids::ModelId::try_new("bad/name").is_err());
     assert!(lite_server::ids::VersionId::try_new("..").is_err());
+
+    // Worker/stream/route identities: the worker slot wraps a `u32` without
+    // validation, and the string forms are checked constructors with the same
+    // private-field shape as the model/version IDs.
+    let worker = lite_server::ids::WorkerId::new(3);
+    assert_eq!(worker.as_u32(), 3);
+    assert_eq!(lite_server::ids::WorkerId::from(3_u32), worker);
+    let stream = lite_server::ids::StreamId::try_new("stream-1").unwrap();
+    assert_eq!(stream.as_str(), "stream-1");
+    assert!(lite_server::ids::StreamId::try_new("").is_err());
+    let route = lite_server::ids::RouteId::try_new("/predict").unwrap();
+    assert_eq!(route.as_str(), "/predict");
+    assert!(lite_server::ids::RouteId::try_new("bad\nroute").is_err());
 }
 
 /// Paths that moved into workspace crates during the 0.9.0 split but must

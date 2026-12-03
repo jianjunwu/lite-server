@@ -554,7 +554,7 @@ impl WorkerZmqClient {
     pub async fn send_stream(
         &self,
         request: pb::Request,
-        stream_id: String,
+        stream_id: ids::StreamId,
     ) -> Result<mpsc::Receiver<pb::StreamResponse>, AppError> {
         if let Some(e) = self.fatal_err() {
             return Err(e);
@@ -563,7 +563,7 @@ impl WorkerZmqClient {
         let cmd = ZmqCommand::Stream {
             request,
             chunk_tx,
-            stream_id,
+            stream_id: stream_id.into(),
         };
 
         self.enqueue(cmd).await?;
@@ -734,7 +734,7 @@ impl crate::transport::WorkerTransport for WorkerZmqClient {
     async fn send_stream(
         &self,
         request: pb::Request,
-        stream_id: String,
+        stream_id: ids::StreamId,
     ) -> Result<mpsc::Receiver<pb::StreamResponse>, AppError> {
         WorkerZmqClient::send_stream(self, request, stream_id).await
     }

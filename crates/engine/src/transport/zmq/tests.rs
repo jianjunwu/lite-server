@@ -299,7 +299,7 @@ async fn stream_send_failure_delivers_error_frame_not_clean_eof() {
         })),
     };
     let mut chunk_rx = client
-        .send_stream(open_req, "sid-1".to_string())
+        .send_stream(open_req, ids::StreamId::try_new("sid-1").unwrap())
         .await
         .expect("send_stream");
 
@@ -388,7 +388,7 @@ async fn fail_all_releases_pending_and_stream_routes_fast() {
         })),
     };
     let mut chunk_rx = client
-        .send_stream(open_req, "inflight-stream".to_string())
+        .send_stream(open_req, ids::StreamId::try_new("inflight-stream").unwrap())
         .await
         .expect("send_stream");
 
@@ -511,7 +511,7 @@ async fn shutdown_must_deliver_terminal_error_to_inflight_streams() {
         })),
     };
     let mut chunk_rx = client
-        .send_stream(open_req, "shutdown-stream".to_string())
+        .send_stream(open_req, ids::StreamId::try_new("shutdown-stream").unwrap())
         .await
         .expect("send_stream");
 
@@ -837,7 +837,7 @@ async fn overflow_truncation_frame_survives_slow_consumer() {
         })),
     };
     let mut chunk_rx = client
-        .send_stream(open_req, sid)
+        .send_stream(open_req, ids::StreamId::try_new(sid).unwrap())
         .await
         .expect("send_stream");
 
@@ -950,7 +950,7 @@ async fn send_raw_is_fire_and_forget_for_bidi_chunks() {
         })),
     };
     let mut chunk_rx = client
-        .send_stream(open_req, sid.clone())
+        .send_stream(open_req, ids::StreamId::try_new(sid.clone()).unwrap())
         .await
         .expect("open stream");
 

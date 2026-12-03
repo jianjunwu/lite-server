@@ -2230,7 +2230,7 @@ async fn execute_stream_step(
         .try_acquire_stream_permit(&step.model, &resolved_version)?;
     let (chunk_rx, stream_id, cancel_client, wrapper_abort, inflight_guard) = if step.retries == 0 {
         let client = &clients[worker_id];
-        let stream_id = format!("stream-{}", Uuid::new_v4());
+        let stream_id = crate::streaming::generated_stream_id("stream");
         let open_req = crate::streaming::build_stream_open(
             stream_id.clone(),
             payload_bytes.clone(),
@@ -2248,7 +2248,7 @@ async fn execute_stream_step(
             .get_outlier_state(&step.model, &resolved_version)
             .await
             .map(|o| crate::streaming::StreamInflightGuard::new(o, worker_id).with_permit(permit));
-        (chunk_rx, stream_id, Arc::clone(client), None, guard)
+        (chunk_rx, stream_id.into(), client.clone(), None, guard)
     } else {
         open_stream_with_retry(
             state,
@@ -2357,7 +2357,7 @@ async fn open_stream_with_retry(
         let peek_bound = crate::deadline::remaining(step_deadline).or_else(|| {
             crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs)
         });
-        let stream_id = format!("stream-{}", Uuid::new_v4());
+        let stream_id = crate::streaming::generated_stream_id("stream");
         let client = &clients[worker_id];
         let open_req = crate::streaming::build_stream_open(
             stream_id.clone(),
@@ -2407,7 +2407,7 @@ async fn open_stream_with_retry(
                     // receiver to the adapter (its recv_chunk bounds rule).
                     if attempt < retries && retry_sleep_budget(step_deadline, backoff).is_some() {
                         let _ = client
-                            .send_raw(crate::streaming::build_stream_cancel(stream_id))
+                            .send_raw(crate::streaming::build_stream_cancel(stream_id.clone()))
                             .await;
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(Duration::from_millis(500));
@@ -2419,7 +2419,7 @@ async fn open_stream_with_retry(
                     }
                     return Ok((
                         rx,
-                        stream_id,
+                        stream_id.to_string(),
                         Arc::clone(client),
                         None,
                         attempt_guard.map(|g| g.with_permit(permit.take())),
@@ -2438,7 +2438,7 @@ async fn open_stream_with_retry(
             // First-frame Error / pre-frame close (worker died) — retryable.
             if retry_sleep_budget(step_deadline, backoff).is_some() {
                 let _ = client
-                    .send_raw(crate::streaming::build_stream_cancel(stream_id))
+                    .send_raw(crate::streaming::build_stream_cancel(stream_id.clone()))
                     .await;
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_millis(500));
@@ -2470,7 +2470,7 @@ async fn open_stream_with_retry(
         });
         return Ok((
             out_rx,
-            stream_id,
+            stream_id.to_string(),
             Arc::clone(client),
             Some(task.abort_handle()),
             None,
@@ -2575,7 +2575,7 @@ mod audit_0822_tests {
                 model,
                 "1",
                 vec![crate::registry::types::WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,
@@ -2832,7 +2832,7 @@ mod audit_0822_tests {
                 model,
                 "1",
                 vec![crate::registry::types::WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,
@@ -3105,7 +3105,7 @@ mod audit_d42_d43_streaming_tests {
                 model,
                 "1",
                 vec![crate::registry::types::WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu:0".to_string(),
                     endpoint: String::new(),
                     pid: None,

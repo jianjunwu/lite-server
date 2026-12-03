@@ -454,7 +454,7 @@ async fn do_infer(
                 // typed identity and every downstream API sees a checked value.
                 model: crate::validation::model_id(&model_name)?,
                 version: crate::validation::version_id(&resolved_version)?,
-                route: route.clone(),
+                route: crate::validation::route_id(&route)?,
                 ensemble: mv.model_type == ModelType::Ensemble,
                 config: mv.config,
                 capabilities: mv.capabilities.unwrap_or_default(),
@@ -626,7 +626,7 @@ async fn do_infer(
         let req_ctx = crate::callback::InferenceContext {
             model_name: resolved.model.to_string(),
             version: resolved.version.to_string(),
-            route: resolved.route.clone(),
+            route: resolved.route.to_string(),
             protocol: crate::callback::Protocol::Http,
             request_id: resolved.request_id.to_string(),
             client_ip: cx.client_ip.clone(),
