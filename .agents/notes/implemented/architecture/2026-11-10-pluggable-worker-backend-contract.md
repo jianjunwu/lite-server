@@ -1,6 +1,6 @@
 # Agent Note: Pluggable worker backend contract
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -28,7 +28,7 @@ supports. The cost is not the second runtime; it is the missing contract
 between the core, the worker runtime, and the client-protocol layer (see
 [protocol codec IR](2026-11-10-protocol-adapter-ir.md)).
 
-## Proposal
+## Decision
 
 ### Scope
 
@@ -234,7 +234,7 @@ also need its own generated code and conformance tests.
 become runtime 500s, clients cannot discover support, and the protocol layer
 cannot validate combinations at load time.
 
-## Acceptance criteria
+## Verification
 
 - The Python worker path is unchanged for model authors: existing Rust and
   Python tests pass, model code and config need no edits, and the bundled Python
@@ -268,7 +268,7 @@ cannot validate combinations at load time.
 - Documentation covers backend authoring, packaging, and the restart-only
   source-hot-reload limitation.
 
-## Risks
+## Consequences
 
 - **Scope and schedule.** Full method/functionality parity inside 0.9.0 is a
   material scope increase. Mitigation: the [work
@@ -307,3 +307,16 @@ cannot validate combinations at load time.
   surface. Mitigation: add crates instead of moving types, keep
   `lite_server::...` re-exports, and deprecate before removal. The full hexagon
   split is deferred to a deprecation-bearing release.
+
+## Implementation notes
+
+- **The rejected `Arc<dyn WorkerTransport>` migration landed anyway, in
+  0.9.0.** The alternative above deferred the queue refactor to the external
+  backend slice; in the event the queue was routed through
+  `Arc<dyn WorkerTransport>` during 0.9.0 (2623d28) once the H14 queue
+  decomposition had isolated the dispatch paths the rejection worried about.
+- **`AppError::Python` was renamed to `AppError::Backend`** (341782f), not to
+  a separate `BackendError` type; `BackendError` names the worker-sdk error
+  struct. The wire error shape is unchanged.
+- **ONNX and external backends remain post-0.9**, as scoped; the contract and
+  the `WorkerTransport` seam they need are in place.

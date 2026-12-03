@@ -1,6 +1,6 @@
 # Agent Note: Layered request context and explicit extension seams
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -52,7 +52,7 @@ the client-protocol codec registry ([protocol codec
 IR](2026-11-10-protocol-adapter-ir.md)) define the two new axes; this note
 defines the structure they plug into.
 
-## Proposal
+## Decision
 
 ### Goal and non-goals
 
@@ -384,7 +384,7 @@ the backend boundary.
 **Micro-crates per module.** Rejected: compile orchestration and API churn
 without architectural benefit. Crates are grouped by capability.
 
-## Acceptance criteria
+## Verification
 
 - The dependency gate passes: domain/application do not depend on
   `axum`/`tonic`/`zmq`; `client-protocol` does not depend on
@@ -416,7 +416,7 @@ without architectural benefit. Crates are grouped by capability.
   deferred to 0.10 and allowlisted by the gate, not left as an undocumented
   unused trait.
 
-## Risks
+## Consequences
 
 - **Refactor churn and merge conflicts.** The request path is under active
   feature work. Mitigation: land A as small behavior-preserving slices, keep
@@ -452,3 +452,24 @@ without architectural benefit. Crates are grouped by capability.
 - **Ownership ambiguity.** Without a written layer table, reviewers disagree.
   Mitigation: the note's table is the authority; update it in the same change
   that moves a responsibility.
+
+## Implementation notes
+
+- **The three convergence decisions shipped in their strict form.** Handler
+  thinness fully converged: production HTTP and gRPC handlers contain zero
+  direct `ModelRegistry`/`InferenceQueue`/`WorkerManager` accesses — every
+  entry point routes through a use case (68f5307, d6e543e, 3f2baba, 73b6591,
+  804e2f8). Exactly one meta builder exists: ensemble `build_step_meta`
+  converged into `build_request_meta` (c761f65). `RouteSpec` mounting is real:
+  data-plane routes are declared by codecs and mounted through a transport
+  handler table (d92c340), not a no-op `protocol::mount`.
+- **`WorkerTransport` landed early.** Planned here as deferred to 0.10, the
+  object-safe seam shipped in 0.9.0: the queue now consumes
+  `Arc<dyn WorkerTransport>` (2623d28), so the allowlisted
+  `InferenceQueue -> WorkerZmqClient` exception no longer exists.
+- **`AppError::Python` became `AppError::Backend`, not `BackendError`.** The
+  rename shipped as a backend-neutral variant (341782f); `BackendError` is the
+  worker-sdk error type, a different surface. Error rendering split as
+  designed: codecs own `CanonicalError -> ProtocolErrorResponse`
+  (`encode_error` in `client-protocol`), transport adapters own the wire write
+  (`render` in `transport-http`, gRPC status mapping in `transport-grpc`).

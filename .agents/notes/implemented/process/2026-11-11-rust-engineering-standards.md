@@ -1,6 +1,6 @@
 # Agent Note: Rust engineering standards for runtime robustness
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -43,7 +43,7 @@ seams](../architecture/2026-11-10-layered-request-context-and-seams.md), the
 the [phased workspace extraction](2026-11-11-phased-workspace-extraction.md),
 and the [implementation order](2026-11-10-0-9-0-implementation-order.md).
 
-## Proposal
+## Decision
 
 ### Principles
 
@@ -270,7 +270,7 @@ port contract.
 the God-object coupling this refactor is removing. Use the `MetricsSink` port
 and wire the exporter at composition.
 
-## Acceptance criteria
+## Verification
 
 - E1-E3 are green before 0.9.0: cancellation audit checklist complete, every
   spawned task owned, channels/queues bounded, boundary timeouts and load
@@ -288,7 +288,7 @@ and wire the exporter at composition.
 - `python tools/verify_agent_notes.py` passes and the implementation order,
   work breakdown, and this note agree.
 
-## Risks
+## Consequences
 
 - **Scope creep.** E1-E9 can absorb the release. Mitigation: only E1-E3 gate
   0.9.0; everything else is staged.
@@ -311,3 +311,17 @@ and wire the exporter at composition.
 - **Lint friction.** `unwrap_used`/`expect_used` deny is noisy at first.
   Mitigation: allow test/example/const contexts with a reason, and burn down
   production sites before enabling the deny globally.
+
+## Implementation notes
+
+- **E1-E3 gated 0.9.0 as planned**; the cancellation audit and its fixes are
+  recorded in [the cancellation audit
+  note](2026-12-02-cancellation-audit.md).
+- **E8's semver gate needed a custom checker.** cargo-semver-checks cannot
+  follow the facade's cross-crate re-exports
+  (obi1kenobi/cargo-semver-checks#638), so the gate runs on merged workspace
+  rustdoc JSON via `tools/semver_facade_rustdoc.py` instead of stock
+  `cargo-semver-checks` (0d0fc2b); the rationale lives in [the semver facade
+  note](2026-12-03-semver-gate-merged-rustdoc-facade.md).
+- **E4-E7 remain scheduled for 0.9.x and E9 for 0.10**, as staged above; no E
+  slice was dropped.

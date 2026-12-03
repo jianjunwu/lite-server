@@ -1,6 +1,6 @@
 # Agent Note: Protocol adapter IR and registry
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -27,7 +27,7 @@ There is no canonical request/response object, so every new combination
 re-implements framing and error semantics, and there is no single place to
 enforce capability or conformance.
 
-## Proposal
+## Decision
 
 ### IR
 
@@ -185,7 +185,7 @@ them.
 ecosystem compatibility, but it is a second transport over the same IR.
 Stabilize the IR and the conformance kit first.
 
-## Acceptance criteria
+## Verification
 
 - Native and KServe behavior is byte-identical; the existing snapshots and
   Triton/KServe tests pass unchanged.
@@ -208,7 +208,7 @@ Stabilize the IR and the conformance kit first.
   contracts, and capability advertisement.
 - No regression in the native hot-path benchmark.
 
-## Risks
+## Consequences
 
 - **Over-abstraction.** A trait with too many mandatory methods becomes harder
   than the handlers. Keep the required surface small and let adapters opt into
@@ -233,3 +233,20 @@ Stabilize the IR and the conformance kit first.
 - **Migration cost.** Moving existing KServe/OpenAI code is a behavior-preserving
   refactor with a large test surface. Land it in reviewable slices behind the
   existing tests.
+
+## Implementation notes
+
+- **`CodecRegistry` placement moved from `app` to `transport-common`.** The
+  proposal gave registration to the composition root; shipped, the registry
+  type lives in `client-protocol` (`ir.rs`) and is built and held by
+  `transport-common` (`state.rs`, `Arc<CodecRegistry>` in the shared state) —
+  an accepted placement, since both transports consume it and `app` stays a
+  thin composition root.
+- **Route mounting is real, not a no-op.** `protocol::mount` was replaced by
+  codec-declared `RouteSpec`s mounted through a transport handler table
+  (d92c340); core health/admin routes stay in `create_routes` as planned.
+- **The IR lives in `client-protocol`; the application layer is a module, not
+  a crate.** The Verification bullet below names `lite-server-application`;
+  shipped, the IR sits in the leaf `client-protocol` crate and the use cases
+  live in `engine`'s `application` module (`crates/engine/src/application/`),
+  which depends downward on `client-protocol`. The layering rule is unchanged.

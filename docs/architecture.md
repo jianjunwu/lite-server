@@ -733,4 +733,4 @@ outlive the debt. Regenerate the graph with
 `python tools/check_architecture.py --update-graph`.
 
 The target layer table and the rationale for each rule are in
-`.agents/notes/proposed/architecture/2026-11-10-layered-request-context-and-seams.md`.
+`.agents/notes/implemented/architecture/2026-11-10-layered-request-context-and-seams.md`.

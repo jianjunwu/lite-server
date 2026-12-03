@@ -614,4 +614,4 @@ application（模块落地后）不得依赖 `axum`/`tonic`/`zmq` 或
 `python tools/check_architecture.py --update-graph` 重新生成模块图。
 
 目标分层表与每条规则的理由见
-`.agents/notes/proposed/architecture/2026-11-10-layered-request-context-and-seams.md`。
+`.agents/notes/implemented/architecture/2026-11-10-layered-request-context-and-seams.md`。

@@ -1,6 +1,6 @@
 # Agent Note: OpenAI protocol as a first-class server surface
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -21,7 +21,7 @@ contract](../architecture/2026-11-10-pluggable-worker-backend-contract.md), and
 Today every model that wants OpenAI compatibility must re-implement validation,
 streaming shapes, usage, and error conventions in its own worker.
 
-## Proposal
+## Decision
 
 ### Ownership split
 
@@ -163,7 +163,7 @@ makes the migration opt-in and testable.
 model may accept both a legacy raw body and a chat request. The backend declares
 the capability; the server does not infer it.
 
-## Acceptance criteria
+## Verification
 
 - `openai-python` conformance tests pass for unary chat, streaming chat, tool
   calls (unary and streamed), `response_format` json_schema/json_object
@@ -184,7 +184,7 @@ the capability; the server does not infer it.
 - Documentation covers the request/response mapping, capability declaration,
   backend implementation, and unsupported fields.
 
-## Risks
+## Consequences
 
 - **Scope balloon.** Tools, structured outputs, logprobs, and `n>1` are each
   non-trivial. The note caps v1; new features require an explicit update.

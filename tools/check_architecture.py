@@ -5,7 +5,7 @@ The gate parses Rust ``use`` statements and inline ``crate::`` paths from the
 core ``src/`` tree and every ``crates/*/src`` workspace member, builds the
 module and crate graph, and checks forbidden edges against a path-precise
 allowlist. The architectural target and rationale live in
-``.agents/notes/proposed/architecture/2026-11-10-layered-request-context-and-seams.md``.
+``.agents/notes/implemented/architecture/2026-11-10-layered-request-context-and-seams.md``.
 
 Two rule families cover the physical layout:
 

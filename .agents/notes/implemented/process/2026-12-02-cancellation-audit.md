@@ -1,6 +1,6 @@
 # Agent Note: Cancellation audit and task ownership (E1)
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -45,7 +45,7 @@ excluded):
 | (b) detached-safe | 30 | `engine/callback.rs:337,369` (permit-bounded, panic-contained dispatch), `worker/process.rs:500,618,782,1253,1271,1441` + `worker/lifecycle.rs:380,400` (child monitor, respawn listener with shutdown select, EOF pumps, budgeted re-warm), `transport-http handlers/stream.rs:1030` + `handlers/bidi.rs:787` (panic-contained forward tasks with deadline/idle/cancel), `transport-grpc rpc/{stream,decoupled,bidi}.rs` forward tasks, `transport-grpc tls.rs:38,69` (stop-select accept loop, timeout-bounded handshakes), `src/server/runtime.rs:255,615` (oneshot forwarder, second-signal force-quit) |
 | (c) problematic | 2 | `worker-runtime dispatch/bidi.rs:91` drain parked on `recv` (fixed); `worker-runtime runtime/mod.rs` cb step loop without shutdown (fixed) |
 
-## Proposal
+## Decision
 
 Fix the two class-(c) sites and tighten ownership of the genuinely detached
 one-shots; document the rest.
@@ -106,7 +106,7 @@ so both class-(c) sites were fixed in the same pass.
 wakes on cancellation/EOF or is timeout-bounded; force-aborting would cut
 in-flight sends and cleanup short without a measured failure mode.
 
-## Acceptance criteria
+## Verification
 
 - `fake_core_bidi_close_with_held_sender_completes`,
   `fake_core_bidi_cancel_with_held_sender_reaps_session`, and
@@ -117,10 +117,20 @@ in-flight sends and cleanup short without a measured failure mode.
   spawn sites elsewhere must name their owner or shutdown signal in a
   comment.
 
-## Risks
+## Consequences
 
 - Aborting the cb step loop at stop is a behavior change only during process
   shutdown; in-flight steps were already abandoned at runtime drop.
 - `spawn_observed` wraps futures in `catch_unwind`; bodies that relied on
   panicking the whole process would change — none do (bodies are fs cleanup,
   bounded sends, and already-contained callback dispatch).
+
+## Implementation notes
+
+All four items shipped as proposed: the bidi drain wakes on cancel and the
+cb step loop is owned (ff982ba, f6223c0), detached engine one-shots go
+through `task_scope::spawn_observed` (2b4d84a), and `# Cancel Safety` rustdoc
+marks the select sites. The regression tests named in the Verification
+section fail without the fixes and pass with them. The known remaining gap
+(the bidi Cancel frame racing session registration) is unchanged and still
+tracked as follow-up work, not fixed in 0.9.0.

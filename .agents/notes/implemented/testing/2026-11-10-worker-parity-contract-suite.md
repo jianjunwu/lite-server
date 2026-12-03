@@ -17,7 +17,7 @@ requirement. There was no shared contract suite:
 
 Without a single machine-checked matrix and a layered contract suite, "parity"
 becomes a review opinion. The [Rust worker SDK trait
-surface](../../proposed/architecture/2026-11-10-rust-worker-sdk-trait-surface.md)
+surface](../../implemented/architecture/2026-11-10-rust-worker-sdk-trait-surface.md)
 defines what must be tested; this note defines how it is proven.
 
 ## Decision

@@ -68,7 +68,7 @@ jobs:
 
   # 0.9.0 分层门禁：禁止的依赖边 + 签入模块图的新鲜度。纯 Python（不装 Rust
   # 工具链），新反向依赖尽早失败；规则与理由见
-  # .agents/notes/proposed/architecture/2026-11-10-layered-request-context-and-seams.md。
+  # .agents/notes/implemented/architecture/2026-11-10-layered-request-context-and-seams.md。
   architecture:
     name: architecture layers + module graph
     runs-on: ubuntu-latest

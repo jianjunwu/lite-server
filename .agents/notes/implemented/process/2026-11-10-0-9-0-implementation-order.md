@@ -1,6 +1,6 @@
 # Agent Note: 0.9.0 implementation order
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -42,7 +42,7 @@ There is no authoritative sequencing across the four tracks. Starting O before
 the IR/capability contracts, or H8 use-case extraction before T2/T3 contexts,
 would create rework and merge conflicts.
 
-## Proposal
+## Decision
 
 ### Ordering principles
 
@@ -344,7 +344,7 @@ is ambiguous next to `worker-protocol`, and `backend-*` repeats the worker-side
 collide in consumers (the sysroot `::core` path and the external `http` crate).
 Use `engine`, `transport-http`, and `transport-grpc`.
 
-## Acceptance criteria
+## Verification
 
 - This note is the authoritative sequencing; the work breakdown remains the
   slice catalogue and file-conflict list.
@@ -379,7 +379,7 @@ Use `engine`, `transport-http`, and `transport-grpc`.
   transport crates.
 - `python tools/verify_agent_notes.py` passes.
 
-## Risks
+## Consequences
 
 - **Spike findings change the trait.** The W7 spike may reveal associated-type
   or async-`Send` problems. Mitigation: update the [trait
@@ -436,3 +436,13 @@ Use `engine`, `transport-http`, and `transport-grpc`.
 - **Spec drift.** The actual order may change under review or feature pressure.
   Mitigation: update this note in the same PR that changes the order; do not
   leave the work breakdown and this note disagreeing.
+
+## Implementation notes
+
+The phase order held, with two pieces landing earlier than this sequence
+planned: the queue's `Arc<dyn WorkerTransport>` migration (2623d28) and most
+of the H14 `InferenceQueue` decomposition (26f5731, 06e57d7, fb0bc3c,
+3e37b5b, c097ef2, 59fb058) shipped inside 0.9.0; only the
+`WorkerManager`/ZMQ-actor split remains for 0.10. The full list of divergences
+is recorded in [the work
+breakdown](2026-11-10-0-9-0-work-breakdown.md).

@@ -1,6 +1,6 @@
 # Agent Note: Phased workspace extraction and file-size ratchet
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -54,7 +54,7 @@ for the codec axis, and the [Rust engineering standards](2026-11-11-rust-enginee
 for runtime robustness. This note owns the physical sequencing and the
 file-size gate.
 
-## Proposal
+## Decision
 
 ### Wave placement
 
@@ -277,7 +277,7 @@ Move the IR, `ProtocolCodec`, `CanonicalError`, and `CodecRegistry` into the
 leaf `client-protocol` crate, and update the architecture note in the same
 change.
 
-## Acceptance criteria
+## Verification
 
 - The new note, the [implementation order](2026-11-10-0-9-0-implementation-order.md),
   and the [work breakdown](2026-11-10-0-9-0-work-breakdown.md) agree;
@@ -300,7 +300,7 @@ change.
 - Phase 7 extracts `engine` only after H9-H11; transport extraction may slip to
   0.9.x without blocking 0.9.0. H14 remains post-0.9.
 
-## Risks
+## Consequences
 
 - **Extraction competes with release hardening.** Mitigation: Phase 6.5 is
   limited to worker and codec crates; `engine`/transport extraction can slip to

@@ -76,7 +76,7 @@ over `engine::telemetry::extract_with`, and the facade regained the (empty)
 
 - The gate went from 727 false `*_missing` failures to a short list of real
   diffs. What remains is intentional 0.9.0 churn, accepted per the work
-  breakdown (`.agents/notes/proposed/process/2026-11-10-0-9-0-work-breakdown.md`)
+  breakdown (`.agents/notes/implemented/process/2026-11-10-0-9-0-work-breakdown.md`)
   and expected to pass once the version reads 0.9.0 (0.x minor bump allows
   breaking changes): the deleted legacy worker v1 JSON structs and
   `WorkerManager::pending` (0cd45a7), `http::handlers::mount` and the

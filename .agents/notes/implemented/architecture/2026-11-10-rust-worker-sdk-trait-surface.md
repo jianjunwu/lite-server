@@ -1,6 +1,6 @@
 # Agent Note: Rust worker SDK trait surface
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -26,7 +26,7 @@ sessions, and a single capability declaration. The hard parts are:
   dynamically dispatched;
 - a capability declaration that cannot silently lie.
 
-## Proposal
+## Decision
 
 ### Crate placement
 
@@ -475,7 +475,7 @@ parity decision; the mapping table is the contract.
 Rejected: Rust cannot reliably detect which provided methods were overridden;
 the macro would be brittle and the capability truth would still need tests.
 
-## Acceptance criteria
+## Verification
 
 - `Backend` compiles on the pinned toolchain with default methods and an
   `echo` backend implementing the core pipeline.
@@ -498,7 +498,7 @@ the macro would be brittle and the capability truth would still need tests.
 - Documentation includes a reference backend, a reference callback, a reference
   route, and the mapping table.
 
-## Risks
+## Consequences
 
 - **Trait size and ergonomics.** A full-surface trait is large. Mitigation:
   grouped default methods, a reference backend, and examples; split a group into

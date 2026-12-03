@@ -1,6 +1,6 @@
 //! Boundary IR and the client-protocol codec contract.
 //!
-//! See `.agents/notes/proposed/architecture/2026-11-10-protocol-adapter-ir.md`.
+//! See `.agents/notes/implemented/architecture/2026-11-10-protocol-adapter-ir.md`.
 //! The IR, codec contract, and registry live in the leaf `client-protocol`
 //! crate; this module is the physical home the note describes.
 //! The IR is a typed view over the bytes the transport received: Native and

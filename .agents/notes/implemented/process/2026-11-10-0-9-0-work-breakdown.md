@@ -1,6 +1,6 @@
 # Agent Note: 0.9.0 work breakdown
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -41,7 +41,7 @@ parity** with the Python worker in
 0.9.0, with `on_file_changed` source reload as the documented restart-only
 exception.
 
-## Proposal
+## Decision
 
 ### Slice rules
 
@@ -281,7 +281,7 @@ larger schedule and test-matrix cost is accepted and reflected in W13-W21;
 Notes are the durable record; a plan that disappears from the checkout cannot
 guide future agents.
 
-## Acceptance criteria
+## Verification
 
 - Every 0.9.0 change maps to an H/W/P/O/E slice; no work is left as "misc".
 - Every slice records its dependencies and behavior class; a slice with no
@@ -310,7 +310,7 @@ guide future agents.
   corresponding slice and test.
 - `python tools/verify_agent_notes.py` passes.
 
-## Risks
+## Consequences
 
 - **Estimate drift.** The sizes are relative, not commitments. Mitigation:
   split any slice that exceeds roughly a week; keep the dependency graph
@@ -364,3 +364,24 @@ guide future agents.
 - **Compatibility-window debt.** The v1 handshake and config-warn windows can
   become permanent. Mitigation: W4 records the 0.10 removal; H11c records the
   1.0 strictness change.
+
+## Implementation notes
+
+Where 0.9.0 as shipped diverged from this breakdown:
+
+- **`WorkerTransport` landed early.** The accepted decision deferred it to
+  0.10; it shipped in 0.9.0 — the queue consumes `Arc<dyn WorkerTransport>`
+  (2623d28).
+- **H14 partially landed early.** `InferenceQueue` was decomposed in 0.9.0:
+  priority channel (26f5731), outlier detection (06e57d7), worker picking
+  (fb0bc3c), health checking (3e37b5b), dispatch helpers (c097ef2), and the
+  batch dispatch pipeline (59fb058). The `WorkerManager`/ZMQ-actor split
+  remains for 0.10 as planned.
+- **W12's semver gate is not stock cargo-semver-checks.** The checker cannot
+  follow the facade's cross-crate re-exports
+  (obi1kenobi/cargo-semver-checks#638), so the gate merges workspace rustdoc
+  JSON before checking (`tools/semver_facade_rustdoc.py`); see [the semver
+  facade note](2026-12-03-semver-gate-merged-rustdoc-facade.md).
+- **The E track and post-0.9 scope held.** E1-E3 gated 0.9.0; E4-E7 remain for
+  0.9.x; E9 stays 0.10; the ONNX reference backend and the external backend
+  stay post-0.9.
