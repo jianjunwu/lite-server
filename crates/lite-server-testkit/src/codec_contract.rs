@@ -30,6 +30,10 @@ pub struct ContractReport {
 
 impl ContractReport {
     /// Panic with every violation when the contract failed.
+    ///
+    /// # Panics
+    /// Panics when the report contains at least one contract violation in
+    /// `failures`; the panic message lists every violation.
     pub fn assert_ok(&self) {
         if !self.failures.is_empty() {
             panic!(

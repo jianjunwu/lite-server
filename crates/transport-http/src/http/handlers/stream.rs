@@ -401,6 +401,11 @@ fn first_class_completion_request(
 
 // ===== SSE Streaming =====
 
+/// # Errors
+/// Returns `ProtocolError` wrapping the stream-entry failure (invalid model
+/// name or body, unknown/not-ready model, admission or policy rejection,
+/// worker-stream open failure) tagged with the preselected protocol for
+/// rendering.
 pub async fn sse_infer_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -419,6 +424,9 @@ pub async fn sse_infer_handler(
         .map_err(|error| ProtocolError { error, protocol })
 }
 
+/// # Errors
+/// Same conditions as [`sse_infer_handler`], plus an invalid explicit
+/// version.
 pub async fn sse_infer_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -445,6 +453,9 @@ pub async fn sse_infer_version_handler(
 
 // ===== SSE Decoupled =====
 
+/// # Errors
+/// Same conditions as [`sse_infer_handler`]; the model must additionally
+/// support decoupled streaming.
 pub async fn sse_decoupled_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -460,6 +471,9 @@ pub async fn sse_decoupled_handler(
         .map_err(|error| ProtocolError { error, protocol })
 }
 
+/// # Errors
+/// Same conditions as [`sse_decoupled_handler`], plus an invalid explicit
+/// version.
 pub async fn sse_decoupled_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -547,6 +561,10 @@ async fn generate_stream_entry(
 
 /// /generate_stream (SSE, one JSON response per `data:`). Mounted alongside
 /// /events under the `streaming+sse` feature flags.
+///
+/// # Errors
+/// Same conditions as [`sse_infer_handler`], rendered in the Generate frame
+/// style.
 pub async fn generate_stream_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -562,6 +580,9 @@ pub async fn generate_stream_handler(
         .map_err(|error| ProtocolError { error, protocol })
 }
 
+/// # Errors
+/// Same conditions as [`generate_stream_handler`], plus an invalid explicit
+/// version.
 pub async fn generate_stream_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,

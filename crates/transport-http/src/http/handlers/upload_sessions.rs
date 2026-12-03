@@ -206,6 +206,14 @@ fn complete_locks() -> &'static dashmap::DashMap<std::path::PathBuf, Arc<tokio::
 // ===== Handlers =====
 
 /// POST .../upload-sessions — declare the file set, get a session id.
+///
+/// # Errors
+/// Returns `AppError::Validation` for an invalid model name/version, an
+/// empty or oversized file list, or an invalid file name;
+/// `AppError::InvalidRequestBody` when more than one `.lma` is declared;
+/// `AppError::PayloadTooLarge` when the declared total exceeds the upload
+/// cap; `AppError::Conflict` when too many active sessions exist for the
+/// version; or `AppError::Io` on staging failures.
 pub async fn create_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -298,6 +306,11 @@ pub async fn create_upload_session(
 }
 
 /// GET .../upload-sessions/{sid} — received bitmap for client resume.
+///
+/// # Errors
+/// Returns `AppError::Validation` for an invalid model name/version, or
+/// `AppError::ModelNotFound` when the session id is unknown or belongs to a
+/// different model/version.
 pub async fn get_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version, sid)): Path<(String, String, String)>,
@@ -341,6 +354,13 @@ pub async fn get_upload_session(
 /// same-index retries last-writer-wins (each retry renames its own complete
 /// temp over the previous final name), instead of two writers interleaving
 /// bytes in one inode.
+///
+/// # Errors
+/// Returns `AppError::Validation` for an invalid model name/version or an
+/// out-of-range file/chunk index, `AppError::ModelNotFound` for an unknown
+/// session, `AppError::InvalidRequestBody` when the chunk length does not
+/// match the declared size, `AppError::PayloadTooLarge` when the body
+/// exceeds the chunk size, or `AppError::Io` on filesystem failures.
 pub async fn put_session_chunk(
     State(state): State<Arc<AppState>>,
     Path((model_name, version, sid, file_index, chunk_index)): Path<(
@@ -482,6 +502,13 @@ pub async fn put_session_chunk(
 /// POST .../upload-sessions/{sid}/complete — concatenate, verify, finalize.
 /// Idempotent outcome: a retried complete re-runs the whole tail; chunk
 /// files are only removed after a successful commit.
+///
+/// # Errors
+/// Returns `AppError::Validation` for an invalid model name/version,
+/// `AppError::ModelNotFound` for an unknown session,
+/// `AppError::Conflict` when the session is already completing or chunks are
+/// missing, `AppError::InvalidRequestBody` on a chunk-length or sha256
+/// mismatch, or the finalize error from the shared upload tail.
 pub async fn complete_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version, sid)): Path<(String, String, String)>,
@@ -743,6 +770,12 @@ async fn assemble_file(
 }
 
 /// DELETE .../upload-sessions/{sid} — abort and clean the staging dir.
+///
+/// # Errors
+/// Returns `AppError::Validation` for an invalid model name/version,
+/// `AppError::ModelNotFound` for an unknown session, or `AppError::Io` when
+/// the staging dir cannot be removed (an already-removed session is a
+/// successful delete, not an error).
 pub async fn delete_upload_session(
     State(state): State<Arc<AppState>>,
     Path((model_name, version, sid)): Path<(String, String, String)>,

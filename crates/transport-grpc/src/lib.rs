@@ -34,7 +34,15 @@ pub mod protocol {
 pub mod proto {
     pub mod liteserver {
         pub use liteserver_proto::liteserver::*;
-        include!(concat!(env!("OUT_DIR"), "/liteserver.rs"));
+        // Generated tonic stubs: every RPC client method returns
+        // `Result<_, Status>`; the per-method error contract is tonic's
+        // (transport or server-status failure), so the missing-docs lint is
+        // allowed on the generated code rather than documented by hand.
+        #[allow(clippy::missing_errors_doc)]
+        mod generated {
+            include!(concat!(env!("OUT_DIR"), "/liteserver.rs"));
+        }
+        pub use generated::*;
     }
 
     pub const FILE_DESCRIPTOR_SET: &[u8] =

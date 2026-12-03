@@ -542,6 +542,11 @@ pub struct HttpServerOptions {
     pub cli_overrides: crate::config::CliOverrides,
 }
 
+/// # Errors
+/// Returns `AppError` when access-control, CORS origins, the openai-compact
+/// auth gate, or trusted-proxy CIDRs fail to build from the configuration,
+/// when the listener cannot bind the configured address, or when the serve
+/// loop fails.
 pub async fn start_http_server(
     options: HttpServerOptions,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,

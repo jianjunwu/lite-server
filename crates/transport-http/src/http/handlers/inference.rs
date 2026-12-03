@@ -151,6 +151,11 @@ pub(crate) fn ensemble_input_from_body(
     }
 }
 
+/// # Errors
+/// Returns `ProtocolError` wrapping the inference failure (invalid model
+/// name or body, unknown/not-ready model, admission or policy rejection,
+/// worker/ensemble execution error) tagged with the negotiated protocol for
+/// rendering.
 pub async fn infer_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -173,6 +178,8 @@ pub async fn infer_handler(
     .await
 }
 
+/// # Errors
+/// Same conditions as [`infer_handler`], plus an invalid explicit version.
 pub async fn infer_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -201,6 +208,9 @@ pub async fn infer_version_handler(
 /// opt-in and no feature gate (unary is the infer alias). The request side
 /// reuses `ApiBody`, including Triton binary: the server only de-frames and
 /// forwards, while worker semantics stay in the worker.
+///
+/// # Errors
+/// Same conditions as [`infer_handler`].
 pub async fn generate_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -222,6 +232,9 @@ pub async fn generate_handler(
     .await
 }
 
+/// # Errors
+/// Same conditions as [`generate_handler`], plus an invalid explicit
+/// version.
 pub async fn generate_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -247,6 +260,12 @@ pub async fn generate_version_handler(
 /// select the semantic protocol; errors cross the
 /// [`ProtocolError`] boundary for rendering. The
 /// `binary_data_output` response conversion runs after that boundary.
+///
+/// # Errors
+/// Returns `ProtocolError` wrapping the `AppError` from any stage:
+/// identifier validation, codec decode, model/version resolution, policy
+/// enforcement, queue admission, or worker/ensemble execution. The wrapped
+/// protocol tag drives error rendering.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_infer(
     state: Arc<AppState>,

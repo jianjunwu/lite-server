@@ -27,6 +27,10 @@ impl ScriptedOpenAiBackend {
     }
 
     /// The fixture's expected `chat.completion` response.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` when the fixture's expected body does not
+    /// deserialize into a [`ChatResponse`].
     pub fn expected_chat(&self) -> Result<ChatResponse, serde_json::Error> {
         let mut body = self.fixture.expect["body"].clone();
         body["id"] = Value::String("chatcmpl-fixture".to_string());
@@ -35,6 +39,10 @@ impl ScriptedOpenAiBackend {
     }
 
     /// The fixture's expected `text_completion` response.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` when the fixture's expected body does not
+    /// deserialize into a [`CompletionResponse`].
     pub fn expected_completion(&self) -> Result<CompletionResponse, serde_json::Error> {
         let mut body = self.fixture.expect["body"].clone();
         body["id"] = Value::String("cmpl-fixture".to_string());
@@ -43,11 +51,19 @@ impl ScriptedOpenAiBackend {
     }
 
     /// The fixture's expected embedding list.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` when the fixture's expected body does not
+    /// deserialize into an [`EmbeddingResponse`].
     pub fn expected_embeddings(&self) -> Result<EmbeddingResponse, serde_json::Error> {
         serde_json::from_value(self.fixture.expect["body"].clone())
     }
 
     /// The fixture's streamed chunks, in frame order.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` when any expected frame does not
+    /// deserialize into a [`ChatChunk`].
     pub fn expected_chunks(&self) -> Result<Vec<ChatChunk>, serde_json::Error> {
         let mut chunks = Vec::new();
         for frame in self.fixture.expect["frames"]

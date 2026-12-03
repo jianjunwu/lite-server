@@ -31,6 +31,14 @@ pub struct UploadQuery {
     pub force: Option<bool>,
 }
 
+/// # Errors
+/// Returns `AppError::Validation` for an invalid model name/version or
+/// malformed multipart (missing filename, invalid `.lma` name),
+/// `AppError::InvalidRequestBody` when the upload carries more than one
+/// `.lma`, `AppError::PayloadTooLarge` when the cumulative upload cap is
+/// exceeded, `AppError::Conflict` when the target version exists and
+/// `force` is not set, or `AppError::Io` on staging/commit filesystem
+/// failures.
 pub async fn upload_model_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -186,6 +194,11 @@ pub async fn upload_model_handler(
 /// Model-level upload — accepts exactly one `.lma` artifact; the
 /// version comes from the package manifest (the URL carries no version).
 /// Reuses the staging/swap/auto-load pipeline of the versioned endpoint.
+///
+/// # Errors
+/// Same conditions as [`upload_model_handler`], plus
+/// `AppError::InvalidRequestBody` when a non-`.lma` field is uploaded to
+/// this model-level endpoint.
 pub async fn upload_model_package_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -382,6 +395,11 @@ impl<R: tokio::io::AsyncRead> futures::Stream for LmaDownloadBody<R> {
     }
 }
 
+/// # Errors
+/// Returns `AppError::Validation` for an invalid model name/version,
+/// `AppError::ModelNotFound` when the version or requested file does not
+/// exist, `AppError::RangeNotSatisfiable` when the `Range` header is
+/// unsatisfiable, or `AppError::Io` when the artifact cannot be read.
 pub async fn download_model_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -516,6 +534,10 @@ pub struct ModelDownloadQuery {
     pub version: Option<String>,
 }
 
+/// # Errors
+/// Same conditions as [`download_model_handler`], plus
+/// `AppError::ModelNotFound` when neither `?version=` nor an active version
+/// exists.
 pub async fn download_model_package_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -550,6 +572,10 @@ pub async fn download_model_package_handler(
 
 // ===== List Files =====
 
+/// # Errors
+/// Returns the admin use-case error: `AppError::Validation` for an invalid
+/// model name/version, `AppError::ModelNotFound` when the version directory
+/// does not exist, or `AppError::Io` when the directory cannot be listed.
 pub async fn list_files_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,

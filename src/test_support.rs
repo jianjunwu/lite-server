@@ -11,6 +11,9 @@ use std::sync::Arc;
 // validate_identifier
 // ---------------------------------------------------------------------------
 
+/// # Errors
+/// Raises `ValueError` when the identifier is empty, longer than 64
+/// characters, or contains characters outside `[a-zA-Z0-9_-]`.
 #[pyfunction]
 pub fn validate_identifier(s: &str) -> PyResult<()> {
     validation::validate_identifier(s)

@@ -121,6 +121,11 @@ pub fn service_interceptor(
 /// runs once before every RPC call and never touches the message stream).
 /// XFF: trusted is empty (fail-safe) — the production stack uses
 /// `service_interceptor` to inject the real trusted set.
+///
+/// # Errors
+/// Infallible in practice: context extraction never rejects a request (an
+/// invalid or missing request ID is replaced with a fresh UUID), so the
+/// returned `Status` is always `Ok`.
 pub fn context_interceptor(mut request: Request<()>) -> Result<Request<()>, Status> {
     let mut cx = from_grpc_metadata(request.metadata(), request.remote_addr(), &[]);
     // TLS connections carry the mTLS client certificate via tonic's

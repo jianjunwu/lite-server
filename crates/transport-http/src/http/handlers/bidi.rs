@@ -129,6 +129,10 @@ impl BidiCancel {
     }
 }
 
+/// # Errors
+/// Returns `ProtocolError` wrapping the entry error (model/version
+/// resolution, admission, or bidi-open failure) tagged with the negotiated
+/// protocol for rendering.
 pub async fn h2_bidi_handler(
     state: State<Arc<AppState>>,
     path: Path<String>,
@@ -145,6 +149,8 @@ pub async fn h2_bidi_handler(
         .map_err(|error| ProtocolError { error, protocol })
 }
 
+/// # Errors
+/// Same conditions as [`h2_bidi_handler`].
 pub async fn h2_bidi_version_handler(
     state: State<Arc<AppState>>,
     path: Path<(String, String)>,

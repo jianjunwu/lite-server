@@ -16,6 +16,10 @@ use axum::response::Json;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// `AppError::ModelNotFound` when the version is not registered, or
+/// `AppError::Config` when the on-disk config.yaml cannot be parsed.
 pub async fn model_version_config_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -32,6 +36,9 @@ pub async fn model_version_config_handler(
 
 // ===== Server (instance) config read =====
 
+/// # Errors
+/// Returns `AppError::Internal` when the effective server config cannot be
+/// serialized to a JSON tree.
 pub async fn server_config_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, ApiError> {
@@ -40,6 +47,11 @@ pub async fn server_config_handler(
 
 // ===== PATCH (write) =====
 
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// or `AppError::ModelNotFound` when the version is not registered; etag
+/// conflicts, invalid patches, and reload failures are rendered as 4xx
+/// responses in the `Ok` arm, not as errors.
 pub async fn model_version_config_patch_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -126,6 +138,9 @@ use crate::application::admin::{
     REDACTED, REDACTED_SUBTREES, SERVER_REDACTED_SUBTREES,
 };
 
+/// # Errors
+/// Returns `AppError::ModelNotFound` when the version is not registered, or
+/// `AppError::Config` when the on-disk config.yaml cannot be parsed.
 pub async fn model_version_config_json(
     state: &AppState,
     model_name: &str,
@@ -137,10 +152,19 @@ pub async fn model_version_config_json(
         .await
 }
 
+/// # Errors
+/// Returns `AppError::Internal` when the effective server config cannot be
+/// serialized to a JSON tree.
 pub fn server_config_json(state: &AppState) -> Result<Value, AppError> {
     state.admin().server_config_json()
 }
 
+/// # Errors
+/// Returns [`ConfigPatchError::App`] (`ModelNotFound`/`Validation`/`Config`)
+/// for identifier and lookup failures, [`ConfigPatchError::Conflict`] on a
+/// stale `if_match` etag, [`ConfigPatchError::Invalid`] when the merged
+/// config fails validation, and [`ConfigPatchError::ReloadFailed`] when the
+/// apply_reload mode cannot bring the version back up.
 pub async fn model_version_config_patch(
     state: &AppState,
     model_name: &str,

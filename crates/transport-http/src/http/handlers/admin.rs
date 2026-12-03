@@ -61,6 +61,9 @@ async fn model_metadata_impl(state: &AppState, model_name: &str) -> Result<Json<
     })))
 }
 
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid, or
+/// `AppError::ModelNotFound` when the model is not registered.
 pub async fn model_metadata_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -70,6 +73,11 @@ pub async fn model_metadata_handler(
 
 /// Versioned model metadata (the spec path includes the optional versions
 /// segment).
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// or `AppError::ModelNotFound` when the model or the requested version is
+/// not registered.
 pub async fn model_metadata_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -113,6 +121,10 @@ pub async fn list_models_handler(State(state): State<Arc<AppState>>) -> impl Int
 
 /// Multi-version overview: per-version status / active / weight /
 /// worker counts / loaded_at.
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid, or
+/// `AppError::ModelNotFound` when the model is not registered.
 pub async fn list_versions_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -158,6 +170,9 @@ fn model_ready_json(state: &AppState, model_name: &str, version: &str) -> Json<V
 /// Bare readiness = the active version. Always 200: a readiness
 /// probe answers the boolean question even when nothing is active
 /// (`ready: false`), instead of conflating "not ready" with "not found".
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid.
 pub async fn model_ready_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -173,6 +188,9 @@ pub async fn model_ready_handler(
 }
 
 /// Readiness for the explicitly requested version.
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid.
 pub async fn model_ready_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -221,6 +239,11 @@ fn model_health_json(
 }
 
 /// Bare model health = the version the router would serve.
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid,
+/// `AppError::ModelNotFound` when the model has no servable version, or the
+/// version-resolution error when the routing headers select no version.
 pub async fn model_health_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -232,6 +255,10 @@ pub async fn model_health_handler(
 }
 
 /// Versioned model health = the explicit version.
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// or `AppError::ModelNotFound` when the version is not registered.
 pub async fn model_health_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -274,6 +301,10 @@ pub async fn repository_index_handler(State(state): State<Arc<AppState>>) -> imp
 /// response has the KServe shape {"name","load":true}. The "bare load after
 /// upload" flow (uploading without load requires a versioned load/activate
 /// first) is documented as a known deviation.
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid, or
+/// `AppError::ModelNotFound` when the model has no active version.
 pub async fn bare_load_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -288,6 +319,11 @@ pub async fn bare_load_model_handler(
 
 /// Load is versioned-only: the old bare endpoint silently defaulted to
 /// version "1".
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// or the load error from the admin use case (unknown version, invalid
+/// on-disk config, worker spawn failure).
 pub async fn load_model_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -318,6 +354,11 @@ pub async fn load_model_handler(
 /// Bare unload targets the **active** version: admin ops never follow the
 /// weighted routing pick. The response has the KServe shape
 /// {"name","unload":true} (the bare consumer is the KServe SDK).
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid,
+/// `AppError::ModelNotFound` when the model has no active version, or the
+/// unload error from the admin use case.
 pub async fn unload_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -342,6 +383,11 @@ pub async fn unload_model_handler(
 }
 
 /// Versioned unload targets the explicit version.
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// or the unload error from the admin use case (unknown version, worker
+/// teardown failure).
 pub async fn unload_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -368,6 +414,11 @@ pub async fn unload_version_handler(
 // ===== Reload Model =====
 
 /// Bare reload targets the **active** version.
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid,
+/// `AppError::ModelNotFound` when the model has no active version, or the
+/// reload error from the admin use case.
 pub async fn reload_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -395,6 +446,11 @@ pub async fn reload_model_handler(
 }
 
 /// Versioned reload targets the explicit version.
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// or the reload error from the admin use case (unknown version, reload
+/// failure).
 pub async fn reload_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -425,6 +481,11 @@ pub struct DeleteQuery {
     pub force: Option<bool>,
 }
 
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// `AppError::Conflict` when deleting the active version without
+/// `force=true`, or the deletion error from the admin use case (unknown
+/// version, filesystem removal failure).
 pub async fn delete_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
@@ -448,6 +509,9 @@ pub async fn delete_version_handler(
     })))
 }
 
+/// # Errors
+/// Returns the admin use-case error when the repository scan or the
+/// configured-versions computation fails.
 pub async fn repository_drift_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, ApiError> {
@@ -479,6 +543,11 @@ pub struct DeleteVersionsRequest {
     pub versions: Option<Vec<String>>,
 }
 
+/// # Errors
+/// Returns `AppError::Validation` when the request body selects neither
+/// `keep` nor `versions` (or both), when a listed version is invalid, or the
+/// batch-retire error from the admin use case; per-version deletion failures
+/// are reported in the `failed` list, not as a request error.
 pub async fn delete_versions_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -507,6 +576,10 @@ pub async fn delete_versions_handler(
     })))
 }
 
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid,
+/// `AppError::Conflict` when the model has an active version and
+/// `force=true` is not set, or the deletion error from the admin use case.
 pub async fn delete_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -538,6 +611,10 @@ pub struct SetRoutingRequest {
     pub weights: HashMap<String, u32>,
 }
 
+/// # Errors
+/// Returns `AppError::Validation` when the model name or any listed version
+/// is invalid, or the routing error from the admin use case (unknown
+/// version, weight-sum violation).
 pub async fn set_routing_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -561,6 +638,10 @@ pub async fn set_routing_handler(
     })))
 }
 
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// or the activation error from the admin use case (unknown or not-ready
+/// version).
 pub async fn activate_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,

@@ -34,6 +34,9 @@ pub enum FixtureError {
 }
 
 impl Fixture {
+    /// # Errors
+    /// Returns [`FixtureError::Io`] when the file cannot be read, or
+    /// [`FixtureError::Json`] when its contents are not a valid fixture.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, FixtureError> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|source| FixtureError::Io {
@@ -90,11 +93,17 @@ pub fn strip_normalized(mut value: Value, fields: &[String]) -> Value {
     value
 }
 
+/// # Errors
+/// Same conditions as [`Fixture::load`].
 pub fn load_fixture(path: impl AsRef<Path>) -> Result<Fixture, FixtureError> {
     Fixture::load(path)
 }
 
 /// Load every `*.json` fixture in `directory`, sorted by id.
+///
+/// # Errors
+/// Returns [`FixtureError::Io`] when the directory cannot be listed, or
+/// [`FixtureError::Io`]/[`FixtureError::Json`] from loading any fixture file.
 pub fn load_dir(directory: impl AsRef<Path>) -> Result<Vec<Fixture>, FixtureError> {
     let directory = directory.as_ref();
     let mut fixtures = Vec::new();

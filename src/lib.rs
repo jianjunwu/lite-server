@@ -116,6 +116,11 @@ pub struct ServerOptions {
 /// `AppError::Config`, runtime failures keep the `Server error: ...` message
 /// the Python CLI surfaces. `anyhow`/boxed errors are a CLI-boundary choice,
 /// not part of this library signature.
+///
+/// # Errors
+/// Returns `AppError::Config` when the merged configuration is invalid,
+/// `AppError::Io` when a listener cannot bind, and the startup/serve errors
+/// of the HTTP, gRPC, and metrics servers (see [`server::LiteServer::run`]).
 pub fn run_server(
     opts: ServerOptions,
     shutdown_rx: Option<oneshot::Receiver<()>>,

@@ -129,6 +129,18 @@ impl LiteServer {
     // The force-quit signal watcher installs Unix signal handlers at startup;
     // a failure there is unrecoverable and must abort the process. The one FFI
     // call reads the parent pid for the opt-in die-with-parent watchdog.
+    ///
+    /// # Errors
+    /// Returns `AppError::Config` for an invalid configuration (metrics
+    /// namespace, TLS, access control), `AppError::Io` when a listener
+    /// cannot bind, and the startup/serve errors of the HTTP, gRPC, and
+    /// metrics servers.
+    ///
+    /// # Panics
+    /// Panics when a shutdown signal handler (Ctrl+C, and SIGTERM on unix)
+    /// cannot be installed — at startup or in the second-signal force-quit
+    /// watcher. The server could not be stopped gracefully in that state, so
+    /// aborting is the deliberate fail-safe.
     #[allow(clippy::expect_used, unsafe_code)]
     pub async fn run(
         &self,

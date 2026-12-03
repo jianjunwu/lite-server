@@ -39,6 +39,15 @@ pub struct ResolvedCustomRoute {
 /// route matching — mirroring the inference path (auth first, then rate limit;
 /// unknown-model gating applies to version resolution failures). Custom routes
 /// must not be a way around a model's declared policies.
+///
+/// # Errors
+/// Returns `AppError::Validation` for an invalid model name/version,
+/// `AppError::ModelNotFound`/`ModelNotReady` when the version cannot serve,
+/// `AppError::Unauthorized` when the model's auth policy rejects the
+/// request, `AppError::RateLimited` when its rate limit is exceeded,
+/// `AppError::RouteNotFound`/`MethodNotAllowed` when no declared route
+/// matches the tail, or `AppError::CapabilityNotSupported` when the model
+/// lacks the custom-routes capability.
 pub async fn resolve_custom_route(
     state: &std::sync::Arc<AppState>,
     model_name: &str,
@@ -128,6 +137,11 @@ pub async fn resolve_custom_route(
 /// read. Dispatches over ZMQ (bypassing the batch InferenceQueue — route
 /// calls are not aggregatable). System leaves (`infer`/`events`/`stream`/...)
 /// are exact-registered and matched by axum, so they never reach the fallback.
+///
+/// # Errors
+/// Returns `AppError::ModelNotFound` when no worker is available for the
+/// resolved version, or the worker round-trip error (transport failure,
+/// worker-side error status) from the dispatch.
 // The arguments are one HTTP request's shape (method/query/headers/body/
 // context) at a single call site; grouping them would only rename the fields.
 #[allow(clippy::too_many_arguments)]

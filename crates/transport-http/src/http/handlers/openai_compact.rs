@@ -180,6 +180,11 @@ fn openai_protocol_error(error: AppError) -> ProtocolError {
 /// malformed requests fail with the OpenAI error envelope. Authentication runs
 /// first so an unauthenticated probe cannot use validation errors to learn
 /// that a model exists. Every other model keeps the unchanged legacy path.
+///
+/// # Errors
+/// Returns `ProtocolError` (OpenAI envelope) when the compact gate rejects
+/// the request, the body is not valid JSON or fails chat validation, model
+/// authentication fails, or the downstream infer/stream execution fails.
 pub async fn chat_completions_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -230,6 +235,10 @@ pub async fn chat_completions_handler(
 }
 
 /// `/v1/completions` entry point.
+///
+/// # Errors
+/// Same conditions as [`chat_completions_handler`], with completion request
+/// validation in place of chat validation.
 pub async fn completions_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -280,6 +289,11 @@ pub async fn completions_handler(
 }
 
 /// `/v1/embeddings` entry point.
+///
+/// # Errors
+/// Same conditions as [`chat_completions_handler`], plus
+/// `AppError::InvalidRequestBody` when a streaming embeddings request is
+/// made (embeddings are unary-only).
 pub async fn embeddings_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -359,6 +373,10 @@ async fn forward_legacy(
 }
 
 /// `/v1/models` returns the loaded model list in the OpenAI list shape.
+///
+/// # Errors
+/// Returns `ProtocolError` when the compact-endpoint gate rejects the
+/// request (feature disabled or gate auth failure).
 pub async fn v1_models_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -388,6 +406,11 @@ pub async fn v1_models_handler(
 
 /// One model object; a missing model returns the OpenAI 404 shape through the
 /// protocol layer.
+///
+/// # Errors
+/// Returns `ProtocolError` when the compact-endpoint gate rejects the
+/// request, when the model name is invalid, or `AppError::ModelNotFound`
+/// when no loaded model matches.
 pub async fn v1_model_retrieve_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

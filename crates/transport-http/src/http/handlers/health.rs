@@ -176,6 +176,8 @@ fn timeline_headers() -> [(HeaderName, String); 2] {
     ]
 }
 
+/// # Errors
+/// Returns `AppError::InvalidQueryParam` when `step` is zero.
 pub async fn timeline_handler(
     Query(query): Query<TimelineQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -209,6 +211,11 @@ async fn timeline_json(model_name: &str, version: &str, step: usize) -> impl Int
 
 /// Bare timeline = the active version (the old default was the literal
 /// string "1" regardless of what is actually active).
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid,
+/// `AppError::InvalidQueryParam` when `step` is zero, or
+/// `AppError::ModelNotFound` when the model has no active version.
 pub async fn timeline_model_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
@@ -224,6 +231,10 @@ pub async fn timeline_model_handler(
 }
 
 /// Versioned timeline = the explicit version.
+///
+/// # Errors
+/// Returns `AppError::Validation` when the model name or version is invalid,
+/// or `AppError::InvalidQueryParam` when `step` is zero.
 pub async fn timeline_model_version_handler(
     Path((model_name, version)): Path<(String, String)>,
     Query(query): Query<TimelineQuery>,
@@ -255,6 +266,9 @@ pub async fn accelerator_handler() -> impl IntoResponse {
 
 // ===== Version Compare =====
 
+/// # Errors
+/// Returns `AppError::Validation` when the model name is invalid, or
+/// `AppError::ModelNotFound` when the model has no timeline data.
 pub async fn compare_versions_handler(
     Path(model_name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {

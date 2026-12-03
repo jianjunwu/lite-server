@@ -7,6 +7,10 @@ use crate::error::AppError;
 
 /// Extract and validate the `x-lite-dag` metadata selector (same key as
 /// the HTTP channel, matching the deadline-metadata precedent).
+///
+/// # Errors
+/// Returns `AppError::InvalidRequestBody` when the metadata value is not
+/// valid ASCII or fails DAG selector validation.
 pub fn dag_selector_from_grpc(
     metadata: &tonic::metadata::MetadataMap,
 ) -> Result<Option<String>, AppError> {

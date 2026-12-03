@@ -680,6 +680,12 @@ pub struct GrpcServerOptions {
 }
 
 /// Start the gRPC server.
+///
+/// # Errors
+/// Returns `AppError` when access-control or trusted-proxy configuration
+/// fails to build, when the listener cannot bind the configured address, or
+/// when the tonic serve loop fails; the error is returned only after the
+/// shutdown signal has been observed or startup failed.
 pub async fn start_grpc_server(
     options: GrpcServerOptions,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,

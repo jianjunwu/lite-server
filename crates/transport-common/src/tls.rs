@@ -67,6 +67,12 @@ impl TlsConfigStore {
     /// Load and fully validate the PEM files at startup (fail fast): unreadable
     /// files, empty/invalid PEM, a key that does not match the certificate, or
     /// an mTLS CA bundle with no usable certificate are all startup errors.
+    ///
+    /// # Errors
+    /// Returns `AppError::Config` when a PEM file cannot be read or parsed,
+    /// the certificate file has no certificates, the key file has no private
+    /// key, the key does not match the leaf certificate, or an mTLS CA bundle
+    /// is missing or yields no usable root.
     pub fn load(settings: &TlsSettings, protocol: TlsProtocol) -> Result<Self, AppError> {
         Self::load_with_h1_only(settings, protocol, false)
     }
@@ -76,6 +82,9 @@ impl TlsConfigStore {
     /// on the TLS path, since `Connection: close` has no h2 equivalent and
     /// hyper-util's auto builder sniffs h2 regardless of http1_only(). The
     /// flag is stored so cert rotation rebuilds keep the restriction.
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::load`].
     pub fn load_with_h1_only(
         settings: &TlsSettings,
         protocol: TlsProtocol,
@@ -106,6 +115,10 @@ impl TlsConfigStore {
     /// content changed. Returns whether a rotation happened. On any error the
     /// previous configuration keeps serving (rotation is retried by the next
     /// poll/SIGHUP).
+    ///
+    /// # Errors
+    /// Returns `AppError::Config` under the same conditions as
+    /// [`Self::load`]; the previously loaded configuration stays active.
     pub fn reload(&self) -> Result<bool, AppError> {
         let pem = read_pem_files(&self.settings)?;
         let hash = pem.content_hash();
