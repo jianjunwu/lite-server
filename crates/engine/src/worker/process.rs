@@ -1041,7 +1041,6 @@ impl WorkerManager {
         // silently ran with the server's CWD before they were unified).
         ensure_supported_backend(model_config.backend, model_name, version)
             .map_err(|error| AppError::Config(error.to_string()))?;
-        let python_module_dir = Self::find_python_module_path();
         let spec = match model_config.backend {
             crate::domain::BackendKind::Rust => rust_launch_spec(&RustWorkerParams {
                 model_name,
@@ -1071,7 +1070,8 @@ impl WorkerManager {
                 continuous_batching: model_config.continuous_batching,
                 server_http: self.server_http.as_deref(),
                 startup_timeout: model_config.startup_timeout,
-                python_module_dir: python_module_dir.as_deref(),
+                python_module_dir: Self::find_python_module_path(),
+                interpreter: self.python_interpreter(),
             }),
         };
 
@@ -2286,10 +2286,6 @@ mod tests {
     /// The failure paths must re-derive the state from the facts at failure
     /// time.
     #[cfg(unix)]
-    // The LITESERVER_PYTHON env window is process-global: this test and
-    // `server::scanner`'s orphan test must not overlap (each would clear the
-    // other's override), so both take the same named serial lock.
-    #[serial_test::serial(python_shim)]
     #[tokio::test]
     async fn respawn_failure_status_recovers_from_stale_sibling_cache() {
         use std::os::unix::fs::PermissionsExt;
@@ -2309,9 +2305,8 @@ mod tests {
         std::fs::write(model_dir.join("config.yaml"), "max_batch_size: 1\n").unwrap();
 
         // Shim "python": hangs on this test's unique repo (a replacement that
-        // never becomes ready); anything else passes through to the real
-        // interpreter so concurrent tests that also resolve LITESERVER_PYTHON
-        // during the env window are unaffected.
+        // never becomes ready). It is injected through the manager, so no
+        // other test can observe it; the passthrough is a harmless fallback.
         let shim = repo.join("shim-python.sh");
         let pidfile = repo.join("shim.pid");
         std::fs::write(
@@ -2328,13 +2323,16 @@ mod tests {
         let registry = std::sync::Arc::new(crate::registry::ModelRegistry::new());
         let queue = std::sync::Arc::new(crate::inference_queue::InferenceQueue::new());
         let cb = std::sync::Arc::new(crate::callback::CallbackRunner::new());
-        let wm = std::sync::Arc::new(WorkerManager::new(
-            registry.clone(),
-            repo.clone(),
-            queue,
-            "warn".to_string(),
-            cb,
-        ));
+        let wm = std::sync::Arc::new(
+            WorkerManager::new(
+                registry.clone(),
+                repo.clone(),
+                queue,
+                "warn".to_string(),
+                cb,
+            )
+            .with_python_interpreter(&shim),
+        );
 
         let model_config = crate::config::ModelConfig {
             startup_timeout: 3.0,
@@ -2367,7 +2365,6 @@ mod tests {
         wm.insert_outlier_for_test("mtoctou", "1", outlier.clone())
             .await;
 
-        std::env::set_var("LITESERVER_PYTHON", &shim);
         let respawn = tokio::spawn({
             let wm = wm.clone();
             async move {
@@ -2385,7 +2382,6 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        std::env::remove_var("LITESERVER_PYTHON");
         assert!(
             pidfile.is_file(),
             "shim must have started (spawn window open)"
@@ -2456,7 +2452,6 @@ mod tests {
     /// "worker startup timeout" — no way to tell "still importing" from
     /// "blocked on an external dependency" without reproducing it by hand.
     #[cfg(unix)]
-    #[serial_test::serial(python_shim)]
     #[tokio::test]
     async fn startup_timeout_surfaces_replacement_stderr() {
         let (repo, model_dir, shim) = respawn_shim_fixture(
@@ -2468,13 +2463,16 @@ mod tests {
         let registry = std::sync::Arc::new(crate::registry::ModelRegistry::new());
         let queue = std::sync::Arc::new(crate::inference_queue::InferenceQueue::new());
         let cb = std::sync::Arc::new(crate::callback::CallbackRunner::new());
-        let wm = std::sync::Arc::new(WorkerManager::new(
-            registry.clone(),
-            repo.clone(),
-            queue,
-            "warn".to_string(),
-            cb,
-        ));
+        let wm = std::sync::Arc::new(
+            WorkerManager::new(
+                registry.clone(),
+                repo.clone(),
+                queue,
+                "warn".to_string(),
+                cb,
+            )
+            .with_python_interpreter(&shim),
+        );
         let model_config = crate::config::ModelConfig {
             startup_timeout: 3.0,
             ..Default::default()
@@ -2484,12 +2482,10 @@ mod tests {
             .unwrap();
         registry.mark_ready("mstderr", "1").unwrap();
 
-        std::env::set_var("LITESERVER_PYTHON", &shim);
         let err = wm
             .respawn_worker("mstderr", "1", 0, "health_check", false)
             .await
             .expect_err("a replacement that never signals ready must fail");
-        std::env::remove_var("LITESERVER_PYTHON");
 
         let msg = err.to_string();
         assert!(
@@ -2510,7 +2506,6 @@ mod tests {
     /// environmental hiccup would strand the slot until an operator reloads
     /// the model.
     #[cfg(unix)]
-    #[serial_test::serial(python_shim)]
     #[tokio::test]
     async fn failed_respawn_is_retried_up_to_the_budget() {
         let unique = format!(
@@ -2531,13 +2526,16 @@ mod tests {
         let registry = std::sync::Arc::new(crate::registry::ModelRegistry::new());
         let queue = std::sync::Arc::new(crate::inference_queue::InferenceQueue::new());
         let cb = std::sync::Arc::new(crate::callback::CallbackRunner::new());
-        let wm = std::sync::Arc::new(WorkerManager::new(
-            registry.clone(),
-            repo.clone(),
-            queue,
-            "warn".to_string(),
-            cb,
-        ));
+        let wm = std::sync::Arc::new(
+            WorkerManager::new(
+                registry.clone(),
+                repo.clone(),
+                queue,
+                "warn".to_string(),
+                cb,
+            )
+            .with_python_interpreter(&shim),
+        );
         wm.start_respawn_listener().await;
         registry
             .register(
@@ -2554,7 +2552,6 @@ mod tests {
             .unwrap();
         registry.mark_ready(&model, "1").unwrap();
 
-        std::env::set_var("LITESERVER_PYTHON", &shim);
         wm.respawn_tx
             .send(crate::inference_queue::RespawnSignal {
                 model_name: model.clone(),
@@ -2573,7 +2570,6 @@ mod tests {
         while metric.get() < expected && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        std::env::remove_var("LITESERVER_PYTHON");
         assert_eq!(
             metric.get(),
             expected,

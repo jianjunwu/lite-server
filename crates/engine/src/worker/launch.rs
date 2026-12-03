@@ -84,7 +84,13 @@ pub(crate) struct PythonWorkerParams<'a> {
     pub continuous_batching: bool,
     pub server_http: Option<&'a str>,
     pub startup_timeout: f32,
-    pub python_module_dir: Option<&'a str>,
+    /// Owned so callers can compute the module path inline without a separate
+    /// binding (the file-size ratchet counts every non-comment line).
+    pub python_module_dir: Option<String>,
+    /// Interpreter resolved once by the owner (server config or test). Passing
+    /// it explicitly keeps worker tests independent of process-global
+    /// `LITESERVER_PYTHON` mutations.
+    pub interpreter: &'a std::ffi::OsStr,
 }
 
 /// Build the Python worker launch spec.
@@ -95,10 +101,10 @@ pub(crate) struct PythonWorkerParams<'a> {
 /// preserved instead of silently dropped.
 pub(crate) fn python_launch_spec(params: &PythonWorkerParams<'_>) -> WorkerLaunchSpec {
     WorkerLaunchSpec {
-        program: OsString::from(super::interpreter::resolve_python_interpreter()),
+        program: params.interpreter.to_os_string(),
         args: python_worker_args(params),
         env: pythonpath_env(
-            params.python_module_dir,
+            params.python_module_dir.as_deref(),
             std::env::var_os("PYTHONPATH").as_deref(),
         ),
         cwd: Some(params.model_dir.to_path_buf()),
@@ -251,6 +257,7 @@ mod tests {
             server_http: None,
             startup_timeout: 30.0,
             python_module_dir: None,
+            interpreter: std::ffi::OsStr::new("python3"),
         }
     }
 

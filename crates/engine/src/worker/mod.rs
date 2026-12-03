@@ -60,6 +60,10 @@ pub struct WorkerManager {
     respawn_retries: std::sync::Mutex<HashMap<(String, String, u32), u32>>,
     // Log level passed to Python workers
     log_level: String,
+    // Interpreter used to spawn Python workers. Resolved once at construction
+    // and overridable so tests never mutate the process-global
+    // `LITESERVER_PYTHON` while other tests are spawning workers.
+    python_interpreter: std::ffi::OsString,
     // Process launcher port (tests substitute a recording implementation).
     launcher: Arc<dyn WorkerLauncher>,
     // Callback runner for lifecycle events
@@ -158,6 +162,7 @@ impl WorkerManager {
             respawn_rx: tokio::sync::Mutex::new(Some(respawn_rx)),
             respawn_retries: std::sync::Mutex::new(HashMap::new()),
             log_level,
+            python_interpreter: crate::worker::interpreter::resolve_python_interpreter().into(),
             launcher: Arc::new(ProcessLauncher),
             callback_runner,
             status_coordinators: Arc::new(RwLock::new(HashMap::new())),
@@ -235,6 +240,22 @@ impl WorkerManager {
     /// Accessor for the streaming-DAG semaphore (None = unlimited).
     pub fn streaming_capacity(&self) -> Option<Arc<crate::ensemble::StreamingCapacityState>> {
         self.streaming_capacity.clone()
+    }
+
+    /// Override the Python interpreter used to spawn workers.
+    ///
+    /// Production leaves the default (resolved from `LITESERVER_PYTHON`/PATH at
+    /// construction). Tests inject a shim here instead of mutating the
+    /// process-global environment, so concurrent tests never observe each
+    /// other's interpreter.
+    pub fn with_python_interpreter(mut self, interpreter: impl Into<std::ffi::OsString>) -> Self {
+        self.python_interpreter = interpreter.into();
+        self
+    }
+
+    /// The interpreter used for Python worker launches.
+    pub(crate) fn python_interpreter(&self) -> &std::ffi::OsStr {
+        &self.python_interpreter
     }
 
     /// Set the loopback HTTP base URL workers receive as --server-http

@@ -233,7 +233,6 @@ impl WorkerManager {
         }
 
         ensure_supported_backend(model_config.backend, model_name, version)?;
-        let python_module_dir = Self::find_python_module_path();
         let spec = match model_config.backend {
             crate::domain::BackendKind::Rust => rust_launch_spec(&RustWorkerParams {
                 model_name,
@@ -263,7 +262,8 @@ impl WorkerManager {
                 continuous_batching: model_config.continuous_batching,
                 server_http: self.server_http.as_deref(),
                 startup_timeout: model_config.startup_timeout,
-                python_module_dir: python_module_dir.as_deref(),
+                python_module_dir: Self::find_python_module_path(),
+                interpreter: self.python_interpreter(),
             }),
         };
 

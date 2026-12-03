@@ -23,6 +23,24 @@ pub(super) async fn auto_unpack_lma_files(
     seen: &mut HashSet<(PathBuf, std::time::SystemTime)>,
     unpack_timeout: Duration,
 ) {
+    let python = crate::worker::interpreter::resolve_python_interpreter();
+    auto_unpack_lma_files_with(
+        repo_path,
+        seen,
+        unpack_timeout,
+        std::ffi::OsStr::new(&python),
+    )
+    .await;
+}
+
+/// Interpreter-explicit variant used by tests that inject a shim without
+/// mutating the process-global `LITESERVER_PYTHON`.
+pub(super) async fn auto_unpack_lma_files_with(
+    repo_path: &Path,
+    seen: &mut HashSet<(PathBuf, std::time::SystemTime)>,
+    unpack_timeout: Duration,
+    python: &std::ffi::OsStr,
+) {
     let mut entries = match tokio::fs::read_dir(repo_path).await {
         Ok(e) => e,
         Err(_) => return,
@@ -92,23 +110,22 @@ pub(super) async fn auto_unpack_lma_files(
         // unpack can never leave a half-written model dir that
         // scan_repo_models would collect.
         let staging = repo_path.join(format!(".tmp-unpack-{}", uuid::Uuid::new_v4()));
-        let child =
-            tokio::process::Command::new(crate::worker::interpreter::resolve_python_interpreter())
-                .args([
-                    "-m",
-                    "lite_server",
-                    "unpack",
-                    path.to_str().unwrap_or(""),
-                    "--to",
-                    staging.to_str().unwrap_or(""),
-                ])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                // kill_on_drop: a dropped Child (e.g. future cancellation) must
-                // not orphan the python subprocess; the timeout path below
-                // still kills + reaps explicitly.
-                .kill_on_drop(true)
-                .spawn();
+        let child = tokio::process::Command::new(python)
+            .args([
+                "-m",
+                "lite_server",
+                "unpack",
+                path.to_str().unwrap_or(""),
+                "--to",
+                staging.to_str().unwrap_or(""),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // kill_on_drop: a dropped Child (e.g. future cancellation) must
+            // not orphan the python subprocess; the timeout path below
+            // still kills + reaps explicitly.
+            .kill_on_drop(true)
+            .spawn();
 
         let output = match child {
             Ok(mut child) => {
@@ -417,17 +434,10 @@ mod tests {
     /// that dir underneath it, then runs on indefinitely. A timed-out
     /// unpack must kill + reap its child, like the upload path does.
     #[cfg(unix)]
-    // LITESERVER_PYTHON is process-global: this test and the worker-process
-    // respawn-TOCTOU test both open an env window, so they share a named
-    // serial lock to keep the windows disjoint.
-    #[serial_test::serial(python_shim)]
     #[tokio::test]
     async fn unpack_timeout_must_not_orphan_the_child_process() {
-        // Unique per run: LITESERVER_PYTHON is process-global, so parallel
-        // tests resolving the interpreter land on THIS shim while the env
-        // window is open (the passthrough keeps them correct). A shared
-        // path would let one run's start-of-test delete break another
-        // run's in-flight exec.
+        // Unique per run so parallel test binaries never share the artifact
+        // or shim path.
         let repo = std::env::temp_dir().join(format!(
             "lite-server-unpack-orphan-{}-{}",
             std::process::id(),
@@ -441,11 +451,10 @@ mod tests {
         std::fs::write(repo.join("ghost_v1.lma"), b"not-a-real-archive").unwrap();
 
         // Shim "python": hangs (a stuck unpack) ONLY for commands touching
-        // this test's unique repo dir; anything else passes through to the
-        // real interpreter, so concurrent tests that also resolve
-        // LITESERVER_PYTHON are unaffected by the env window. The unpack
-        // timeout below is 3s (not ~300ms) because a first exec of the shim
-        // can take several hundred ms under macOS exec-authorization.
+        // this test's unique repo dir. It is passed explicitly to
+        // `auto_unpack_lma_files_with`, so no other test observes it. The
+        // unpack timeout below is 3s (not ~300ms) because a first exec of the
+        // shim can take several hundred ms under macOS exec-authorization.
         let shim = repo.join("shim-python.sh");
         let pidfile = repo.join("shim.pid");
         std::fs::write(
@@ -460,15 +469,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        std::env::set_var("LITESERVER_PYTHON", &shim);
-        assert_eq!(
-            crate::worker::interpreter::resolve_python_interpreter(),
-            shim.to_string_lossy(),
-            "the env override must reach the resolver"
-        );
         let mut seen = HashSet::new();
-        auto_unpack_lma_files(&repo, &mut seen, Duration::from_secs(3)).await;
-        std::env::remove_var("LITESERVER_PYTHON");
+        auto_unpack_lma_files_with(&repo, &mut seen, Duration::from_secs(3), shim.as_os_str())
+            .await;
         assert_eq!(seen.len(), 1, "the artifact must have been processed");
 
         // Poll for the pidfile: the shim hangs until the timeout arm kills
@@ -491,12 +494,7 @@ mod tests {
             // Cleanup the demonstrated orphan regardless of the verdict.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        // Do NOT delete the shim dir: a parallel test that resolved
-        // LITESERVER_PYTHON during the env window may not have exec'd yet —
-        // deleting the file turns its (correct, passthrough) spawn into
-        // "No such file or directory" (the test_default_startup_is_serial
-        // flake). The unique path leaves no cross-run state behind; the OS
-        // reaps the temp dir.
+        let _ = std::fs::remove_dir_all(&repo);
         assert!(
             !alive,
             "unpack shim pid {pid} survived the timeout: the dropped Child is never killed \
