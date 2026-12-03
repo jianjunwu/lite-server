@@ -5,6 +5,8 @@ expression: "contract.join(\"\\n\")"
 ensemble_autoload_wait_seconds []
 ensemble_bidi_aggregate_bytes []
 ensemble_bidi_aggregate_seconds []
+ensemble_pipeline_chain_depth []
+ensemble_pipeline_channel_saturation_seconds []
 ensemble_streaming_active []
 liteserver_draining []
 liteserver_info [version]
