@@ -5,7 +5,7 @@ error[E0004]: non-exhaustive patterns: `_` not covered
   |           ^^^^^ pattern `_` not covered
   |
 note: `ConfigError` defined here
- --> src/config.rs
+ --> crates/engine/src/config/error.rs
   |
   | pub enum ConfigError {
   | ^^^^^^^^^^^^^^^^^^^^
