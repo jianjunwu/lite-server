@@ -33,8 +33,8 @@ pick up the work without re-auditing.
 Implementation work, if ever approved, would be a separate L-sized proposal
 for a `tritonclient.grpc` compatibility layer; it is explicitly **not** part of
 0.9.0. The E4/E5 re-scope is recorded in
-[the typed-boundary note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
-and [the error-contract note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md).
+[the typed-boundary note](../../implemented/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+and [the error-contract note](../../implemented/process/2026-12-03-error-and-rustdoc-contracts.md).
 
 ## Reference baseline
 

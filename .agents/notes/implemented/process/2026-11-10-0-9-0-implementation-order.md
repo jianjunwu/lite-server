@@ -42,9 +42,9 @@ decisions that changed the critical path:
 contracts) moved into the 0.9.0 gate, so the gate is E1-E5; E6/E7 remain
 0.9.x, E8 stays folded into H13a, and E9/H14 are 0.10. Designs: [the
 typed-boundary
-note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+note](../../implemented/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
 and [the error-contract
-note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md).
+note](../../implemented/process/2026-12-03-error-and-rustdoc-contracts.md).
 
 There is no authoritative sequencing across the four tracks. Starting O before
 the IR/capability contracts, or H8 use-case extraction before T2/T3 contexts,
@@ -473,8 +473,8 @@ breakdown](2026-11-10-0-9-0-work-breakdown.md).
 - **2026-12-03 re-scope.** E4 (typed boundaries) and E5 (error/rustdoc
   contracts) moved from 0.9.x into Phase 7/0.9.0; E6/E7 remain 0.9.x, E8 stays
   folded into H13a, and E9/H14 are 0.10. Designs: [the typed-boundary
-  note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+  note](../../implemented/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
   and [the error-contract
-  note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md); the
+  note](../../implemented/process/2026-12-03-error-and-rustdoc-contracts.md); the
   read-only Triton gap assessment is [the parity
   report](../../proposed/feature/2026-12-03-triton-parity-gap-assessment.md).

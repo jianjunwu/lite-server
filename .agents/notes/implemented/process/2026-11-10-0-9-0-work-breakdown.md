@@ -43,9 +43,9 @@ exception.
 
 **Update (2026-12-03):** the E-track gate is now E1-E5. E4 and E5 moved from
 0.9.x into the 0.9.0 release gate; their designs are [the typed-boundary
-note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+note](../../implemented/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
 and [the error-contract
-note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md).
+note](../../implemented/process/2026-12-03-error-and-rustdoc-contracts.md).
 
 ## Decision
 
@@ -408,8 +408,8 @@ Where 0.9.0 as shipped diverged from this breakdown:
 - **2026-12-03 re-scope.** E4 (typed boundaries) and E5 (error/rustdoc
   contracts) moved from 0.9.x into the 0.9.0 gate; E6/E7 stay 0.9.x, E8 stays
   folded into H13a, and E9/H14 are 0.10. The designs are [the typed-boundary
-  note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+  note](../../implemented/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
   and [the error-contract
-  note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md); the
+  note](../../implemented/process/2026-12-03-error-and-rustdoc-contracts.md); the
   read-only Triton gap assessment is [the parity
   report](../../proposed/feature/2026-12-03-triton-parity-gap-assessment.md).

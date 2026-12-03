@@ -79,9 +79,9 @@ H13a; E9 stays in 0.10 unless a benchmark shows a regression.
 
 **Update (2026-12-03):** the 0.9.0 gate was re-scoped to E1-E5. E4/E5 are now
 release-blocking; their concrete designs live in [the typed-boundary
-note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+note](../../implemented/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
 and [the error-contract
-note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md). E6/E7
+note](../../implemented/process/2026-12-03-error-and-rustdoc-contracts.md). E6/E7
 remain 0.9.x, E8 stays folded into H13a, and E9/H14 move to 0.10.
 
 ### E1 — cancellation safety and structured task ownership
@@ -338,9 +338,9 @@ and wire the exporter at composition.
 - **2026-12-03 re-scope.** E4 (typed boundaries) and E5 (error/rustdoc
   contracts) moved from 0.9.x into the 0.9.0 release gate. Their concrete
   designs are [the typed-boundary
-  note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+  note](../../implemented/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
   and [the error-contract
-  note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md); the
+  note](../../implemented/process/2026-12-03-error-and-rustdoc-contracts.md); the
   read-only Triton gap assessment is [the parity
   report](../../proposed/feature/2026-12-03-triton-parity-gap-assessment.md).
   E6/E7 stay 0.9.x, E8 remains folded into H13a, and E9/H14 are 0.10.
