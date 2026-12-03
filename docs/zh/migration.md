@@ -30,6 +30,7 @@
 | M19 | 0.9.0 | Rust 公共 API：`run_server` 返回 `Result<(), AppError>`，不再返回装箱的 `dyn Error`；`anyhow` 仅保留在 CLI/二进制边界，不再是 engine 库依赖；HTTP/gRPC wire 不变 |
 | M20 | 0.9.0 | Rust 公共 API：`RetryClass` 移至无依赖的 `ids` crate，并在原路径 `client_protocol::RetryClass` 原样再导出；`BackendError` 新增 `retry_class()`，`retryable()` 保留为兼容 shim；ensemble 步骤重试策略命名为 `ensemble_step_retry_class`；重试行为与 HTTP/gRPC wire 均不变 |
 | M21 | 0.9.0 | Rust 公共 API：访问器更名去掉 `get_` 前缀（`InferenceQueue::get_outlier_state` → `outlier_state`，`ModelRegistry::get_active_version` → `active_version`，`ModelRegistry::get_strategy` → `strategy`；`WorkerManager::get_outlier_state` 同步更名为 `outlier_state`）；常用类型在 `engine` crate 根部再导出，`AppError` 在 `lite_server` 根部再导出；`Headers::get`/`get_all` 为对齐 `http::HeaderMap` 保留原名；HTTP/gRPC wire 不变 |
+| M22 | 0.9.0 | Rust API 文档：所有公开可失败项均有 `# Errors`，公开 panic 路径均有 `# Panics`；工作区全面拒绝 `clippy::missing_errors_doc`/`missing_panics_doc`，仅生成的 tonic stub 豁免 lint；运行时行为与 wire 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -712,3 +713,21 @@ let outlier = queue.outlier_state("m", "1");
 
 **Wire 影响：** 无——仅方法名与再导出路径变化；运行时行为、worker 协议
 与所有 HTTP/gRPC 响应均不变。
+
+## M22 — Rustdoc 错误与 panic 契约强制执行（0.9.0）
+
+**变更内容：** 所有公开可失败项均以 `# Errors` 记录具体错误变体/条件，
+公开 panic 路径以 `# Panics` 记录确切不变量。engine 中 4 处可避免的
+panic 已改为全函数操作或 poison 恢复；有意的 panic（信号处理器安装、断言
+辅助、不可失败的序列化）保留并记录。`[workspace.lints.clippy]` 拒绝
+`clippy::missing_errors_doc` 与 `clippy::missing_panics_doc`，CI 会阻止
+回退。唯一 lint 豁免是生成的 tonic stub 模块，其方法沿用 tonic 的
+`Status` 契约。
+
+**影响人群：** Rust 使用方现在可在 rustdoc 中看到具体的错误与 panic
+契约。API 签名与运行时行为均未变化。
+
+**迁移方式：** 无需改动。新增公开 API 必须记录错误与 panic 条件才能通过
+clippy。
+
+**Wire 影响：** 无——仅文档与 lint 策略变化。

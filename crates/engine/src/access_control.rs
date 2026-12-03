@@ -282,7 +282,7 @@ impl AccessControl {
     /// # Errors
     ///
     /// Returns [`AppError::Validation`] when an entry cannot be normalized
-    /// as an origin (scheme://host[:port]).
+    /// as an origin (`scheme://host[:port]`).
     pub fn set_trusted_origins(&mut self, origins: &[String]) -> Result<(), AppError> {
         let mut parsed = Vec::with_capacity(origins.len());
         for raw in origins {

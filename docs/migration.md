@@ -32,6 +32,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M19 | 0.9.0 | Rust public API: `run_server` returns `Result<(), AppError>` instead of a boxed `dyn Error`; `anyhow` stays at the CLI/binary boundary and is no longer a dependency of the engine library; no HTTP/gRPC wire change |
 | M20 | 0.9.0 | Rust public API: `RetryClass` moved to the dependency-free `ids` crate and is re-exported unchanged at `client_protocol::RetryClass`; `BackendError` gains `retry_class()` with `retryable()` kept as a shim; the ensemble step retry policy is named `ensemble_step_retry_class`; no retry behavior or HTTP/gRPC wire change |
 | M21 | 0.9.0 | Rust public API: accessor renames drop the `get_` prefix (`InferenceQueue::get_outlier_state` → `outlier_state`, `ModelRegistry::get_active_version` → `active_version`, `ModelRegistry::get_strategy` → `strategy`; `WorkerManager::get_outlier_state` → `outlier_state` likewise); common types are re-exported at the `engine` crate root and `AppError` at the `lite_server` root; `Headers::get`/`get_all` keep their names to mirror `http::HeaderMap`; no HTTP/gRPC wire change |
+| M22 | 0.9.0 | Rust API documentation: every public fallible item documents `# Errors`, public panic paths document `# Panics`, and `clippy::missing_errors_doc`/`missing_panics_doc` are denied workspace-wide; generated tonic stubs are the only lint exception; no runtime or wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -821,3 +822,23 @@ let outlier = queue.outlier_state("m", "1");
 
 **Wire impact:** none — method names and re-export paths only; runtime
 behavior, the worker protocol, and every HTTP/gRPC response are unchanged.
+
+## M22 — Rustdoc error and panic contracts are enforced (0.9.0)
+
+**What changed:** every public fallible item now documents `# Errors` with
+its concrete failure variants/conditions, and public panic paths document
+`# Panics` with their exact invariants. Four avoidable engine panics were
+replaced with total operations or poison recovery; intentional panics
+(signal-handler installation, assertion helpers, infallible serializers)
+remain documented. `clippy::missing_errors_doc` and
+`clippy::missing_panics_doc` are denied in `[workspace.lints.clippy]`, so CI
+rejects regressions. The only lint exception is the generated tonic stub
+module, whose methods inherit tonic's `Status` contract.
+
+**Who is affected:** Rust consumers now see the concrete failure and panic
+contracts in rustdoc. No API signature or runtime behavior changed.
+
+**Migrate:** nothing required. New public APIs must document their error and
+panic conditions to pass clippy.
+
+**Wire impact:** none — documentation and lint policy only.

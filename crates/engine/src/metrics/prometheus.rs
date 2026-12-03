@@ -1952,7 +1952,7 @@ fn custom_family_name(name: &str, metric_type: &str) -> Option<String> {
 /// # Panics
 ///
 /// Panics if constructing a metric object fails after its name passed
-/// [`is_valid_metric_name`] — an invariant of `prometheus::Opts`, not
+/// `is_valid_metric_name` — an invariant of `prometheus::Opts`, not
 /// reachable here.
 pub fn register_custom_metrics(model: &str, version: &str, specs: &[(&str, &str)]) {
     // Canonical lock order (gauges → counters → histograms → index → refs →

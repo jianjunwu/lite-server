@@ -105,6 +105,9 @@ unimplemented = "deny"
 # sites carry a local `#[allow]` with the reason.
 unwrap_used = "deny"
 expect_used = "deny"
+# Public error/panic behavior is part of the API contract, not optional prose.
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
 
 [package]
 name = "lite-server"
