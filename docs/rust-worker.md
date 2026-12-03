@@ -1,5 +1,7 @@
 # Rust Worker Backends
 
+[中文版](zh/rust-worker.md)
+
 lite-server runs one process per model version. The process speaks the same
 protobuf/ZMQ wire as the Python worker, so the core does not care which
 language implements inference. A Rust backend implements the `Backend` trait

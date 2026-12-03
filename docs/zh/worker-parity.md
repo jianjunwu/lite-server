@@ -1,0 +1,35 @@
+# Worker 能力对照矩阵
+
+[English](../worker-parity.md)
+
+> 本文件是 [docs/worker-parity.md](../worker-parity.md) 的人工维护中文
+> 翻译。英文原版由 `python tools/check_worker_parity.py --write` 从
+> `tests/parity/worker-parity.toml` 生成；矩阵内容以 TOML 为唯一事实来源，
+> 本翻译不随生成器更新，可能滞后。
+
+| 能力 | Python | Rust | 开关（Flag） | 测试层级 | 例外 |
+|---|---|---|---|---|---|
+| `accelerator_metrics` | LitAPI.get_accelerator_metrics | Backend::accelerator_metrics | `ACCELERATOR_METRICS` | C0, C1, C3, C4 | - |
+| `batch` | LitAPI.batch / predict_batch / unbatch | Backend::batch / predict_batch / unbatch | `BATCH` | C0, C1, C2, C3, C4 | - |
+| `bidi` | BidiStreamHandler.on_open / on_chunk / on_close | Backend::bidi | `BIDI` | C1, C2, C3, C4 | - |
+| `callbacks` | LitAPI 数据/生命周期回调 | 通过 Callback 的 Backend 回调 | `CALLBACKS` | C0, C1, C2, C3, C4 | - |
+| `continuous_batching` | LitAPI.prefill / step / has_finished | Backend::prefill / step / has_finished | `CONTINUOUS_BATCHING` | C1, C2, C3, C4 | - |
+| `custom_metrics` | LitAPI.metrics / 自定义指标声明 | MetricsHandle 自定义指标 | `CUSTOM_METRICS` | C0, C1, C3, C4 | - |
+| `custom_routes` | @route 处理器 + ctx.server | Backend::routes / handle_route + ServerProxy | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
+| `decoupled` | LitAPI.predict_decoupled + DecoupledSender | Backend::predict_decoupled + DecoupledSender | `DECOUPLED` | C1, C2, C3, C4 | - |
+| `error_status` | HTTPException status/code/headers 映射 | BackendError status/code/headers 映射 | `NONE` | C0, C1, C2, C3, C4 | - |
+| `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3, C4 | file_changed_source_reload |
+| `lifecycle` | LitAPI.setup / teardown / warmup | Backend::setup / teardown / warmup | `NONE` | C0, C1, C3, C4 | - |
+| `openai_chat` | ChatAPI.chat | ChatBackend::chat | `OPENAI.CHAT` | C0, C1, C2, C3, C4 | - |
+| `openai_completions` | CompletionAPI.completion / completion_stream | ChatBackend::completion / completion_stream | `OPENAI.COMPLETIONS` | C0, C1, C2, C3, C4 | - |
+| `openai_embeddings` | EmbeddingAPI.embeddings | ChatBackend::embeddings | `OPENAI.EMBEDDINGS` | C0, C1, C2, C3, C4 | - |
+| `openai_logprobs` | ChatAPI logprobs 透传 | ChatBackend logprobs 透传 | `OPENAI.LOGPROBS` | C0, C1, C3, C4 | - |
+| `openai_stream` | ChatAPI.chat_stream | ChatBackend::chat_stream | `OPENAI.STREAM` | C0, C1, C2, C3, C4 | - |
+| `openai_structured_outputs` | ChatAPI response_format 强制校验 | ChatBackend response_format 强制校验 | `OPENAI.STRUCTURED_OUTPUTS` | C0, C1, C3, C4 | - |
+| `openai_tools` | ChatAPI tool_call 解析 | ChatBackend tool_call 解析 | `OPENAI.TOOLS` | C0, C1, C3, C4 | - |
+| `protocol_kserve` | KServe V2 数据面 | 内核 KServe codec | `PROTOCOLS.KSERVE` | C0, C3 | - |
+| `protocol_native` | 原生 /v2 HTTP 接口 | 内核 native codec | `PROTOCOLS.NATIVE` | C0, C3 | - |
+| `protocol_openai` | /v1 OpenAI 接口 | 内核 OpenAI codec | `PROTOCOLS.OPENAI` | C0, C3 | - |
+| `sequence_tracing` | ctx.meta sequence_id / traceparent | RequestMeta sequence_id / traceparent | `NONE` | C0, C1, C3, C4 | - |
+| `stream` | LitAPI.stream_predict | Backend::stream | `STREAM` | C0, C1, C2, C3, C4 | - |
+| `unary` | LitAPI.decode_request / predict / encode_response | Backend::decode_request / predict / encode_response | `UNARY` | C0, C1, C2, C3, C4 | - |

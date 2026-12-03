@@ -23,6 +23,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M10 | 0.8.3 | WebSocket Binary first frame is now raw bytes (was: lossy UTF-8 decoded as JSON) — send JSON as a Text frame |
 | M11 | 0.9.0 | Ensemble config schema denies unknown fields (new 0.9.0 fields fail to load on older servers — rolling back 0.9.0→0.8.5 requires rolling back the config too); `$inputs` is a reserved request key on legacy configs; streaming-DAG semantics (see M11 below) |
 | M12 | 0.9.0 | `lite_server.helpers.openai` is deprecated; implement the typed `ChatAPI` / `CompletionAPI` / `EmbeddingAPI` surface (see M12 below) |
+| M13 | 0.9.0 | `server.max_inflight` defaults to 4096 (was 0 = unlimited); an already-expired deadline fails with 504 BEFORE model dispatch; worker handshake v1 accepted with a deprecation warning (v2 required in 0.10) |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -361,5 +362,64 @@ not implement the typed API keeps the legacy path: the server advertises
 `openai.chat` only when the model actually overrides one of the methods.
 
 See `examples/28_openai_typed` for a minimal model.
+
+## M13 — In-flight cap default, pre-dispatch deadline, worker handshake v1 deprecation (0.9.0)
+
+Three behavior changes ship together in 0.9.0:
+
+**(a) `server.max_inflight` default is now 4096 (was 0 = unlimited).**
+
+**What changed:** the global in-flight admission cap (P-FLOW) previously
+defaulted to `0` (unlimited). It now defaults to `4096`, so a server that
+never set the key rejects inference requests beyond 4096 concurrent with
+`503` / gRPC `Unavailable` + `Retry-After`. Health/admin endpoints are exempt.
+
+**Who is affected:** deployments that relied on unbounded concurrency and
+regularly exceed 4096 in-flight inference requests. Most deployments never
+come close and need no action.
+
+**Migrate (restore the old behavior):**
+
+```yaml
+server:
+  max_inflight: 0        # 0 = unlimited, the pre-0.9.0 default
+```
+
+**(b) Unary and batch dispatch now enforce the worker deadline before model
+dispatch.**
+
+**What changed:** when a request's resolved deadline
+(`x-lite-timeout` / `grpc-timeout` / `server.timeout` fallback) has already
+expired by the time the request reaches dispatch, the server returns
+`504 Gateway Timeout` / gRPC `DEADLINE_EXCEEDED` **before** invoking the
+model. Previously an already-expired request could still run the model and
+only fail afterwards. The Rust worker runtime reports the same condition as
+the typed `deadline_exceeded` backend error ("request deadline elapsed before
+dispatch"), which the core maps to the same 504 / `DEADLINE_EXCEEDED`.
+
+**Who is affected:** clients that sent tight deadlines and relied on the
+model still running (e.g. for a side effect) despite the expired budget.
+That was never a contract; treat the 504 as "budget exhausted" per the
+P-DEADLINE semantics note above. No configuration restores the old behavior.
+
+**(c) Worker protocol v1 handshake is deprecated.**
+
+**What changed:** the core still accepts the legacy v1 worker handshake
+(no `protocol_version` / capabilities declaration) for this one release, but
+logs a `warn` at worker startup:
+
+```
+worker uses the legacy v1 handshake without capabilities; upgrade the worker
+to protocol v2 (v1 support is removed in 0.10)
+```
+
+**Who is affected:** custom or pinned worker binaries/images that predate the
+v2 handshake. The bundled Python worker and the Rust worker runtime already
+speak v2 — stock deployments are unaffected.
+
+**Migrate:** rebuild/repin custom workers against a 0.9.0 SDK
+(`lite-server-worker` for Rust, `miraserver` for Python) so the handshake
+declares `protocol_version: 2` with capabilities. **0.10 will reject v1
+workers at startup**, so migrate before upgrading.
 
 

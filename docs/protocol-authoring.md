@@ -1,11 +1,13 @@
 # Protocol Authoring Guide
 
+[中文版](zh/protocol-authoring.md)
+
 This guide is for adding a client protocol (a new wire family) to
 lite-server. The protocol layer is transport-free: a codec decodes bytes into
 the boundary IR, encodes the IR back to a neutral response, and the HTTP,
 WebSocket, h2, or gRPC adapter renders the result. See
 `crates/client-protocol/src/ir.rs` for the contract types; the core's
-`src/application/ir.rs` re-exports them for existing paths.
+`engine::application::ir` re-exports them for existing paths.
 
 ## 1. Choose the ownership boundary
 
@@ -47,8 +49,9 @@ Create a `crates/codec-<name>` crate (the built-ins are `codec-native`,
 - `routes()` — only when the registry mounts the paths; otherwise mount the
   transport handler in `create_routes` and return an empty list.
 
-Register the codec in `protocol::codec_registry()` (the core composition root
-in `src/protocol/mod.rs`) in precedence order.
+Register the codec in `transport_common::codec_registry()` (defined in
+`crates/transport-common/src/state.rs`, re-exported as
+`protocol::codec_registry()`) in precedence order.
 
 ## 4. Wire the transport adapter
 
