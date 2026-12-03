@@ -203,6 +203,7 @@ workspace crates and owns process wiring (`app/`, `server/`, `preflight`,
 | Crate | Role |
 |-------|------|
 | `engine` | Application core: use cases (infer / stream / admin), domain types, model registry, inference queue, metrics, worker supervision, config, errors |
+| `ids` | Shared typed identifiers; dependency-free leaf used by engine and worker crates |
 | `client-protocol` | Boundary IR (`InferEnvelope` / `InferOutput`) and the `ProtocolCodec` contract; a transport-free leaf crate |
 | `codec-native` / `codec-kserve` / `codec-openai` | Client-protocol codecs: native `/v2`, KServe V2, OpenAI `/v1` |
 | `transport-common` | Shared adapter state (`AppState`), admission tiers, rate limiting, shutdown tracking |
@@ -242,6 +243,8 @@ outbound ports (traits in engine) ◄── implemented by adapters wired
   transport-free; it depends on port traits, not adapters.
 - Ports are defined next to their consumer in `engine`; adapters live in the
   composition root and the transport crates.
+- Shared typed identifiers live in the dependency-free `ids` leaf so the
+  engine and worker axes can use the same types without an inverted edge.
 
 ### Layered Request Context
 

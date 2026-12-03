@@ -212,6 +212,14 @@ sender.close()  ──►  DecoupledResponse{is_final=true}（终结帧）
 | Proto | `proto.rs` + `proto/` | Protobuf 定义及生成代码 |
 | 服务器 | `server.rs` | 主服务器生命周期、优雅关闭、文件监听 |
 
+### Rust 工作区（`crates/`）
+
+0.9.0 起 Rust 内核拆分为 Cargo workspace，完整 crate 表见英文版。本版本新增：
+
+| Crate | 职责 |
+|-------|------|
+| `ids` | 共享类型化标识符；`engine` 与各 worker crate 共用的无依赖叶子 |
+
 ### Python 包（`python/lite_server/`）
 
 | 组件 | 文件 | 职责 |

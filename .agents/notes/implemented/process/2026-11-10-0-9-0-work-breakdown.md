@@ -41,6 +41,12 @@ parity** with the Python worker in
 0.9.0, with `on_file_changed` source reload as the documented restart-only
 exception.
 
+**Update (2026-12-03):** the E-track gate is now E1-E5. E4 and E5 moved from
+0.9.x into the 0.9.0 release gate; their designs are [the typed-boundary
+note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+and [the error-contract
+note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md).
+
 ## Decision
 
 ### Slice rules
@@ -62,7 +68,8 @@ exception.
    rather than letting it absorb review and merge-conflict risk.
 7. Robustness slices E1-E3 are release-blocking for 0.9.0; E4-E7 complete in
    0.9.x; E8-E9 are 0.10. They stay behavior-preserving unless marked
-   additive.
+   additive. **Update (2026-12-03):** E4/E5 are also release-blocking; E6/E7
+   complete in 0.9.x; E8 is folded and E9/H14 are 0.10.
 
 ### H — Layered context and hexagon
 
@@ -165,6 +172,9 @@ exception.
 E1-E3 are 0.9.0 gates; E4-E7 complete in 0.9.x; E8 is folded into H13a; E9
 stays in 0.10 unless a benchmark shows a regression.
 
+**Update (2026-12-03):** E1-E5 are the 0.9.0 gates (E4/E5 moved up); E6/E7
+complete in 0.9.x; E8 stays folded into H13a; E9 and H14 are 0.10.
+
 ### Cross-proposal dependency graph
 
 ```
@@ -197,8 +207,11 @@ H13a -> E8; E9 after H13d (0.10)
 | 4 — protocols and parity | O3-O11, W18, W20/W21, P10/P11, H8b/c | OpenAI typed path on Python and Rust, full parity gate, SSE/WS use cases, conformance |
 | 4.5 — workspace extraction (Phase 6.5) | H13a, H13b, H13c, H16 | Worker and codec crates compile with an acyclic graph; public imports unchanged; ratchet baseline recorded |
 | 5 — hardening | H9-H12, H13d, H15, E1-E3, E5-E7 (partial), W11/W12, O12/O13 | Ports, errors, config, `engine` and transport crates, cancellation/overload/panic baseline, docs, benchmarks, public API |
-| 0.9.x — engineering standards | E4-E7 | Typed boundaries, error/docs contracts, test tiers, and observability complete |
+| 0.9.x — engineering standards | E6/E7 | Test tiers and observability complete |
 | post-0.9.0 | H14, ONNX reference backend, external backend, `WorkerTransport`, E9 | Deferred by design; H14 is core-internal decomposition; E9 is measured performance work |
+
+**Update (2026-12-03):** wave 5 ("hardening") now also includes E4/E5, which
+left the 0.9.x row; the 0.9.x row is E6/E7, and E9/H14 remain post-0.9.0.
 
 ### File-conflict serialization
 
@@ -212,6 +225,10 @@ These files must not be edited by two live PRs at once:
 - `src/config.rs`: W1, H11, E2.
 - `src/request_context.rs`: H4, E1.
 - `src/transport/mod.rs`: post-0.9 only (`WorkerTransport` deferral).
+- E4/E5 hot files: `crates/engine/src/config.rs`,
+  `crates/engine/src/request_context.rs`, `crates/engine/src/error.rs`,
+  `crates/engine/src/registry/types.rs`, `crates/worker-sdk/src/error.rs`,
+  `tests/public_api.rs`, `tests/compile_fail.rs`.
 
 The wave-4.5 extraction slices (H13a-c/H16) are mechanical and must not touch
 these files before wave 4 exits. If one needs a listed file, land the remaining
@@ -302,7 +319,8 @@ guide future agents.
   queues/channels bounded, boundary timeouts and load shedding in place, panic
   lints enforced, and panic containment at transport/worker/PyO3 boundaries.
 - E4-E7 complete in 0.9.x; E8 is folded into H13a; E9 is 0.10. No E slice is
-  silently dropped.
+  silently dropped. **Update (2026-12-03):** E4/E5 are 0.9.0 gates, E6/E7 are
+  0.9.x, E8 is folded, and E9/H14 are 0.10.
 - H14, the ONNX reference backend, the external backend, and `WorkerTransport`
   are post-0.9.0; physical crate extraction is not H14-only.
 - Each PR carries its tests, and the compatibility decisions (config warn,
@@ -350,6 +368,8 @@ guide future agents.
   the whole file.
 - **Engineering-standards scope creep.** E1-E9 can absorb the release.
   Mitigation: only E1-E3 gate 0.9.0; E4-E7 are 0.9.x; E8-E9 are 0.10.
+  **Update (2026-12-03):** E1-E5 gate 0.9.0; E6/E7 are 0.9.x; E8 is folded
+  and E9/H14 are 0.10.
 - **Tool flakiness and CI cost.** nextest, fuzz, and mutants can be slow or
   noisy. Mitigation: nextest profiles, fuzz corpus caching, mutants in-diff on
   PRs and full nightly.
@@ -385,3 +405,11 @@ Where 0.9.0 as shipped diverged from this breakdown:
 - **The E track and post-0.9 scope held.** E1-E3 gated 0.9.0; E4-E7 remain for
   0.9.x; E9 stays 0.10; the ONNX reference backend and the external backend
   stay post-0.9.
+- **2026-12-03 re-scope.** E4 (typed boundaries) and E5 (error/rustdoc
+  contracts) moved from 0.9.x into the 0.9.0 gate; E6/E7 stay 0.9.x, E8 stays
+  folded into H13a, and E9/H14 are 0.10. The designs are [the typed-boundary
+  note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+  and [the error-contract
+  note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md); the
+  read-only Triton gap assessment is [the parity
+  report](../../proposed/feature/2026-12-03-triton-parity-gap-assessment.md).

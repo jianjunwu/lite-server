@@ -77,6 +77,13 @@ and the [implementation order](2026-11-10-0-9-0-implementation-order.md).
 E1-E3 are release-blocking for 0.9.0. E4-E7 complete in 0.9.x. E8 folds into
 H13a; E9 stays in 0.10 unless a benchmark shows a regression.
 
+**Update (2026-12-03):** the 0.9.0 gate was re-scoped to E1-E5. E4/E5 are now
+release-blocking; their concrete designs live in [the typed-boundary
+note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+and [the error-contract
+note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md). E6/E7
+remain 0.9.x, E8 stays folded into H13a, and E9/H14 move to 0.10.
+
 ### E1 — cancellation safety and structured task ownership
 
 - Audit every `select!` and `timeout` in `src/http/handlers/stream.rs`,
@@ -223,10 +230,10 @@ H13a; E9 stays in 0.10 unless a benchmark shows a regression.
 
 - **Phase 6 tail (zero-conflict prep).** Add the lint baseline, CI tools
   (nextest/insta/fuzz/mutants), and snapshot harness. No hot-file edits.
-- **Phase 7 (0.9.0 gate).** E1-E3, plus the low-risk parts of E5-E7.
-- **0.9.x.** Complete E4-E7.
-- **0.10.** E8 (if not already covered by H13a), E9, and adaptive concurrency
-  only after fixed limits and measurements.
+- **Phase 7 (0.9.0 gate).** E1-E5.
+- **0.9.x.** Complete E6/E7.
+- **0.10.** E8 (if not already covered by H13a), E9, H14, and adaptive
+  concurrency only after fixed limits and measurements.
 
 ### Non-goals
 
@@ -279,6 +286,8 @@ and wire the exporter at composition.
 - No behavior change: W20, C0-C4, byte snapshots, and existing e2e tests stay
   green after E1-E3.
 - E4-E7 are tracked for 0.9.x; E8-E9 for 0.10. No E slice is silently dropped.
+  **Update (2026-12-03):** E4/E5 gate 0.9.0, E6/E7 are 0.9.x, E8 is folded
+  into H13a, and E9/H14 are 0.10.
 - E6 adds nextest, insta, fuzz targets, mutation in-diff, and trybuild;
   doctests run separately; snapshots never auto-update in CI.
 - E7 adds span fields, traceparent propagation, collector-based export with
@@ -291,7 +300,8 @@ and wire the exporter at composition.
 ## Consequences
 
 - **Scope creep.** E1-E9 can absorb the release. Mitigation: only E1-E3 gate
-  0.9.0; everything else is staged.
+  0.9.0; everything else is staged. **Update (2026-12-03):** E4/E5 also gate
+  0.9.0; E6/E7 are 0.9.x; E8 stays folded; E9/H14 are 0.10.
 - **Cancellation audit churn.** Many `select!` sites change mechanically.
   Mitigation: separate behavior-preserving commits, testkit fakes, and a
   checklist rather than a rewrite.
@@ -325,3 +335,12 @@ and wire the exporter at composition.
   note](2026-12-03-semver-gate-merged-rustdoc-facade.md).
 - **E4-E7 remain scheduled for 0.9.x and E9 for 0.10**, as staged above; no E
   slice was dropped.
+- **2026-12-03 re-scope.** E4 (typed boundaries) and E5 (error/rustdoc
+  contracts) moved from 0.9.x into the 0.9.0 release gate. Their concrete
+  designs are [the typed-boundary
+  note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+  and [the error-contract
+  note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md); the
+  read-only Triton gap assessment is [the parity
+  report](../../proposed/feature/2026-12-03-triton-parity-gap-assessment.md).
+  E6/E7 stay 0.9.x, E8 remains folded into H13a, and E9/H14 are 0.10.

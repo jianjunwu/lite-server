@@ -38,6 +38,14 @@ decisions that changed the critical path:
    See the [Rust engineering standards](2026-11-11-rust-engineering-standards.md)
    note.
 
+**Update (2026-12-03):** E4 (typed boundaries) and E5 (error/rustdoc
+contracts) moved into the 0.9.0 gate, so the gate is E1-E5; E6/E7 remain
+0.9.x, E8 stays folded into H13a, and E9/H14 are 0.10. Designs: [the
+typed-boundary
+note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+and [the error-contract
+note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md).
+
 There is no authoritative sequencing across the four tracks. Starting O before
 the IR/capability contracts, or H8 use-case extraction before T2/T3 contexts,
 would create rework and merge conflicts.
@@ -164,6 +172,8 @@ would create rework and merge conflicts.
   policy and lint baseline.
 - E5-E7 low-risk parts: rustdoc contracts, snapshot harness, and tracing
   fields. E4-E7 complete in 0.9.x.
+  **Update (2026-12-03):** Phase 7 carries E1-E5; E4/E5 are full gate work,
+  not the earlier "low-risk parts". E6/E7 remain 0.9.x.
 - W11/W12: scaffold, docs, public API/semver gate.
 - O12/O13: auth/rate-limit/cancel consistency, helper deprecation + M12.
 - Exit: W20 is the release gate; public crate API source-compatible; crate
@@ -184,11 +194,14 @@ would create rework and merge conflicts.
 | **P** | — | P1+P2 | P3-P6 | P7-P9 | P10/P11 | — | — |
 | **H** | H1 | H2/H3 | H4-H7a; H7b-d/H8a | H8a | H8b/c | H13a-c/H16 | H9-H12/H13d/H15 |
 | **O** | — | — | — | O1/O2 | O3-O11 | — | O12/O13 |
-| **E** | — | — | — | — | E0 prep | — | E1-E3; E5-E7 partial |
+| **E** | — | — | — | — | E0 prep | — | E1-E5 |
 
 E4-E7 complete in 0.9.x; E8-E9 stay in 0.10. E1-E2 touch the same stream,
 gRPC, queue, and worker files as the feature tracks and follow the file
 serialization rules below.
+
+**Update (2026-12-03):** the Phase 7 E row is E1-E5 (E4/E5 moved up from
+0.9.x); E6/E7 remain 0.9.x; E8 is folded into H13a and E9/H14 are 0.10.
 
 ### File serialization
 
@@ -202,6 +215,10 @@ The work breakdown's list remains authoritative:
 - `src/config.rs`: W1, H11, E2.
 - `src/request_context.rs`: H4, E1.
 - `src/transport/mod.rs`: post-0.9 only (`WorkerTransport` deferral).
+- E4/E5 hot files: `crates/engine/src/config.rs`,
+  `crates/engine/src/request_context.rs`, `crates/engine/src/error.rs`,
+  `crates/engine/src/registry/types.rs`, `crates/worker-sdk/src/error.rs`,
+  `tests/public_api.rs`, `tests/compile_fail.rs`.
 
 If a phase needs two of these files, land the smaller change first and keep the
 second PR rebased; do not run both tracks on the same file concurrently.
@@ -261,7 +278,9 @@ The order encodes the accepted decisions:
   remains core-internal decomposition.
 - E1-E3 (cancellation, overload, panic/lints) gate 0.9.0; E4-E7 complete in
   0.9.x; E8-E9 stay in 0.10. Robustness work is behavior-preserving and
-  measured, not a rewrite.
+  measured, not a rewrite. **Update (2026-12-03):** E4 (typed boundaries) and
+  E5 (error/rustdoc contracts) also gate 0.9.0; E6/E7 are 0.9.x; E8 is folded
+  into H13a and E9/H14 are 0.10.
 - The E track uses nextest/insta/fuzz/mutants as CI signals; mutation testing
   runs in-diff on PRs and full only nightly, never as a per-commit gate.
 - Internal crates use short, role-based names: `client-protocol`, `codec-*`,
@@ -369,6 +388,8 @@ Use `engine`, `transport-http`, and `transport-grpc`.
 - E4-E7 are tracked for 0.9.x and E8-E9 for 0.10; no E slice is silently
   dropped. E6/E7 add nextest, snapshots, fuzz, mutation, trybuild, span
   fields, traceparent propagation, and metric-cardinality checks.
+  **Update (2026-12-03):** E4/E5 now gate 0.9.0; E6/E7 are 0.9.x; E8 is
+  folded into H13a and E9/H14 are 0.10.
 - The file-size gate fails a new file above 1000 non-comment lines, a baseline
   increase, and an expired baseline entry.
 - W20 is green before 0.9.0: full parity matrix, C0-C4, no unregistered skips,
@@ -420,6 +441,8 @@ Use `engine`, `transport-http`, and `transport-grpc`.
   extract `engine` while the concrete queue and worker types still move.
 - **Engineering-standards scope creep.** E1-E9 can absorb the release.
   Mitigation: only E1-E3 gate 0.9.0; E4-E7 are 0.9.x; E8-E9 are 0.10.
+  **Update (2026-12-03):** E1-E5 gate 0.9.0; E6/E7 are 0.9.x; E8 is folded
+  and E9/H14 are 0.10.
 - **Cancellation audit churn.** Many `select!` sites change mechanically.
   Mitigation: behavior-preserving commits, testkit fakes, and a checklist
   rather than a rewrite.
@@ -446,3 +469,12 @@ of the H14 `InferenceQueue` decomposition (26f5731, 06e57d7, fb0bc3c,
 `WorkerManager`/ZMQ-actor split remains for 0.10. The full list of divergences
 is recorded in [the work
 breakdown](2026-11-10-0-9-0-work-breakdown.md).
+
+- **2026-12-03 re-scope.** E4 (typed boundaries) and E5 (error/rustdoc
+  contracts) moved from 0.9.x into Phase 7/0.9.0; E6/E7 remain 0.9.x, E8 stays
+  folded into H13a, and E9/H14 are 0.10. Designs: [the typed-boundary
+  note](../../proposed/architecture/2026-12-03-typed-boundary-ids-and-sealed-ports.md)
+  and [the error-contract
+  note](../../proposed/process/2026-12-03-error-and-rustdoc-contracts.md); the
+  read-only Triton gap assessment is [the parity
+  report](../../proposed/feature/2026-12-03-triton-parity-gap-assessment.md).
