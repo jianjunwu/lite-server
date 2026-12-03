@@ -38,3 +38,54 @@ fn public_paths_and_constructors_are_stable() {
     // The protobuf data plane is part of the public surface.
     let _request = lite_server::proto::liteserver::Request::default();
 }
+
+/// Paths that moved into workspace crates during the 0.9.0 split but must
+/// keep resolving through the facade with the same types. Each line is a
+/// compile-time assertion against facade drift.
+#[test]
+fn split_moved_paths_still_resolve() {
+    // Config warm-up and endpoint-control enums.
+    let _mode = lite_server::config::WarmupSampleMode::default();
+    let _scope = lite_server::config::WarmupScope::default();
+    let _completion: Option<lite_server::config::WarmupStreamCompletion> = None;
+    let _control = lite_server::config::EndpointControl::Public;
+
+    // Streaming receive bound.
+    let _elapsed = lite_server::streaming::RecvElapsed::Deadline;
+
+    // Error taxonomy: the protocol-aware boundary lives in the HTTP adapter
+    // but stays importable at its historical path.
+    fn _assert_protocol_error(_: lite_server::error::ProtocolError) {}
+
+    // Ensemble gRPC metadata adapters.
+    let _selector = lite_server::ensemble::dag_selector_from_grpc;
+    let _pool = lite_server::ensemble::header_pool_from_grpc;
+    let _value: Option<lite_server::ensemble::EnsembleValue> = None;
+    let _input: Option<lite_server::ensemble::InputMode> = None;
+
+    // Registry worker status.
+    let _status = lite_server::registry::types::WorkerStatus::Ready;
+
+    // Admin config-patch surface at both historical paths.
+    let _patch_mode = lite_server::http::handlers::ConfigPatchMode::DryRun;
+    let _patch_mode_deep = lite_server::http::handlers::config::ConfigPatchMode::DryRun;
+    fn _assert_patch_types(
+        _: lite_server::http::handlers::ConfigPatchRequest,
+        _: lite_server::http::handlers::ConfigPatchError,
+    ) {
+    }
+    let _read = lite_server::http::handlers::server_config_json;
+    let _read_deep = lite_server::http::handlers::config::model_version_config_json;
+    let _write = lite_server::http::handlers::config::model_version_config_patch;
+
+    // Telemetry gRPC extraction entry point.
+    let _extract = lite_server::telemetry::extract_grpc;
+
+    // HTTP request-context middleware.
+    let _mw = lite_server::request_context::context_middleware;
+
+    // The pre-split `python` module path still exists (its helper moved to
+    // `engine::worker::interpreter`).
+    #[allow(unused_imports)]
+    use lite_server::python as _python_compat;
+}

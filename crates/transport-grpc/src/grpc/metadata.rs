@@ -8,6 +8,14 @@ use std::time::{Duration, Instant};
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Response, Status};
 
+/// Extract the inbound OTel parent context from gRPC metadata (D21 single
+/// extraction invariant). This is the pre-split `telemetry::extract_grpc`
+/// entry point; the engine owns the propagator/baggage logic and takes a
+/// header-lookup closure so it stays transport-free.
+pub fn extract_grpc(metadata: &MetadataMap) -> crate::telemetry::Context {
+    crate::telemetry::extract_with(|key| metadata.get(key).and_then(|v| v.to_str().ok()))
+}
+
 /// P2-3：从入站 metadata 取 request_id（span 字段用；与 interceptor 同源）。
 /// 提取入站 `x-client-request-id`（空→空串）。**套用与 interceptor 相同的
 /// `is_valid_request_id` 校验**（P-MW 审计修复：非法值——超长/非 ASCII——

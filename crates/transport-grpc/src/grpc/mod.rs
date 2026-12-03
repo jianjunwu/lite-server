@@ -17,10 +17,10 @@ pub mod interceptor;
 
 mod auth;
 mod canary;
-mod ensemble_meta;
+pub mod ensemble_meta;
 mod error;
 mod health_sink;
-mod metadata;
+pub mod metadata;
 mod panic_guard;
 mod payload;
 mod protocol_adapter;

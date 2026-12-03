@@ -30,7 +30,9 @@
 pub mod genai_attrs;
 
 use crate::config::TelemetryConfig;
-use opentelemetry::Context;
+// Re-exported so transport adapters can name `extract_*` return types without
+// a direct opentelemetry dependency.
+pub use opentelemetry::Context;
 use std::collections::HashMap;
 
 /// A boxed `tracing` subscriber layer keyed to `Registry`, so `logging::init` can

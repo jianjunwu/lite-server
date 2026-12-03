@@ -7,12 +7,9 @@
 //! etag over the file content supports optimistic concurrency for the M2
 //! PATCH.
 
-#[cfg(test)]
-pub(crate) use crate::application::admin::ConfigPatchMode;
-pub(crate) use crate::application::admin::{ConfigPatchError, ConfigPatchRequest};
+pub use crate::application::admin::{ConfigPatchError, ConfigPatchMode, ConfigPatchRequest};
 #[cfg(test)]
 use crate::config::content_etag;
-#[cfg(test)]
 use crate::error::AppError;
 use crate::http::api_error::ApiError;
 use crate::http::state::AppState;
@@ -132,8 +129,7 @@ use crate::application::admin::{
     REDACTED, REDACTED_SUBTREES, SERVER_REDACTED_SUBTREES,
 };
 
-#[cfg(test)]
-pub(crate) async fn model_version_config_json(
+pub async fn model_version_config_json(
     state: &AppState,
     model_name: &str,
     version: &str,
@@ -144,13 +140,11 @@ pub(crate) async fn model_version_config_json(
         .await
 }
 
-#[cfg(test)]
-pub(crate) fn server_config_json(state: &AppState) -> Result<Value, AppError> {
+pub fn server_config_json(state: &AppState) -> Result<Value, AppError> {
     state.admin().server_config_json()
 }
 
-#[cfg(test)]
-pub(crate) async fn model_version_config_patch(
+pub async fn model_version_config_patch(
     state: &AppState,
     model_name: &str,
     version: &str,

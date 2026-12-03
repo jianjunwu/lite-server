@@ -12,8 +12,18 @@ pub use engine::client_ip;
 pub use engine::config;
 pub use engine::deadline;
 pub use engine::domain;
-pub use engine::ensemble;
-pub use engine::error;
+/// Ensemble orchestration plus the gRPC metadata adapters that lived here
+/// before the workspace split.
+pub mod ensemble {
+    pub use engine::ensemble::*;
+    pub use transport_grpc::grpc::ensemble_meta::{dag_selector_from_grpc, header_pool_from_grpc};
+}
+/// Application errors plus the protocol-aware boundary type that moved to the
+/// HTTP adapter in the workspace split.
+pub mod error {
+    pub use engine::error::*;
+    pub use transport_http::http::api_error::ProtocolError;
+}
 pub use engine::inference_queue;
 pub use engine::metrics;
 pub use transport_grpc::grpc;
@@ -21,15 +31,28 @@ pub use transport_http::http;
 pub mod logging;
 pub use engine::net;
 pub mod preflight;
+/// Python interpreter resolution moved to `engine::worker::interpreter`; the
+/// module remains so pre-split `lite_server::python` imports keep compiling.
+pub mod python {}
 pub use engine::registry;
-pub use engine::request_context;
+/// Request-context types plus the HTTP middleware that moved to the HTTP
+/// adapter in the workspace split.
+pub mod request_context {
+    pub use engine::request_context::*;
+    pub use transport_http::http::context::context_middleware;
+}
 pub use engine::sequence;
 pub use transport_common::rate_limit;
 pub use transport_grpc::proto;
 pub use transport_http::protocol;
 pub mod server;
 pub use engine::streaming;
-pub use engine::telemetry;
+/// Telemetry helpers plus the gRPC metadata extraction entry point that moved
+/// to the gRPC adapter in the workspace split.
+pub mod telemetry {
+    pub use engine::telemetry::*;
+    pub use transport_grpc::grpc::metadata::extract_grpc;
+}
 #[cfg(feature = "python")]
 pub mod test_support;
 pub use engine::transport;

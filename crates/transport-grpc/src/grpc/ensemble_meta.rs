@@ -7,7 +7,7 @@ use crate::error::AppError;
 
 /// D38: extract and validate the `x-lite-dag` metadata selector (same key as
 /// the HTTP channel, matching the deadline-metadata precedent).
-pub(crate) fn dag_selector_from_grpc(
+pub fn dag_selector_from_grpc(
     metadata: &tonic::metadata::MetadataMap,
 ) -> Result<Option<String>, AppError> {
     match metadata.get("x-lite-dag") {
@@ -27,7 +27,7 @@ pub(crate) fn dag_selector_from_grpc(
 /// D42 (R23): build the forwarding pool from gRPC request metadata. Keys are
 /// lowercased explicitly — unlike `HeaderName`, `MetadataMap` does not
 /// normalize case on its own.
-pub(crate) fn header_pool_from_grpc(
+pub fn header_pool_from_grpc(
     metadata: &tonic::metadata::MetadataMap,
 ) -> Arc<HashMap<String, String>> {
     let mut pool = HashMap::with_capacity(metadata.len());
