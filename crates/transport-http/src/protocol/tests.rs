@@ -363,7 +363,7 @@ fn test_canonical_error_values_preserved() {
 
 // ===== test_protocol_openai_renderer_log_levels_c7 (gate) =====
 
-use lite_server_testkit::test_tracing::event_counts;
+use testkit::test_tracing::event_counts;
 
 /// 4xx (including 429) log at info; 5xx log at error; model errors log at
 /// info. Matches the existing LevelCounter assertions in error.rs (behavior

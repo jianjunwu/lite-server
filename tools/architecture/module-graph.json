@@ -510,38 +510,6 @@
       "transport_http"
     ],
     [
-      "lite_server_testkit::codec_contract",
-      "client_protocol"
-    ],
-    [
-      "lite_server_testkit::codec_contract",
-      "lite_server_testkit::fixture"
-    ],
-    [
-      "lite_server_testkit::codec_contract",
-      "lite_server_testkit::scripted"
-    ],
-    [
-      "lite_server_testkit::scripted",
-      "lite_server_testkit::fixture"
-    ],
-    [
-      "lite_server_testkit::scripted",
-      "lite_server_worker"
-    ],
-    [
-      "lite_server_testkit::scripted",
-      "worker_protocol"
-    ],
-    [
-      "lite_server_testkit::worker",
-      "lite_server_worker"
-    ],
-    [
-      "lite_server_testkit::worker",
-      "worker_protocol"
-    ],
-    [
       "lite_server_worker",
       "worker_backend"
     ],
@@ -664,6 +632,38 @@
     [
       "test_support",
       "validation"
+    ],
+    [
+      "testkit::codec_contract",
+      "client_protocol"
+    ],
+    [
+      "testkit::codec_contract",
+      "testkit::fixture"
+    ],
+    [
+      "testkit::codec_contract",
+      "testkit::scripted"
+    ],
+    [
+      "testkit::scripted",
+      "lite_server_worker"
+    ],
+    [
+      "testkit::scripted",
+      "testkit::fixture"
+    ],
+    [
+      "testkit::scripted",
+      "worker_protocol"
+    ],
+    [
+      "testkit::worker",
+      "lite_server_worker"
+    ],
+    [
+      "testkit::worker",
+      "worker_protocol"
     ],
     [
       "tls",

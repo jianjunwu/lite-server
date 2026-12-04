@@ -1,14 +1,14 @@
 //! Standalone codec contract suite.
 //!
 //! Runs the shared parity fixtures through the production codec registry. The
-//! harness lives in `lite-server-testkit`, so codec crates and this suite use
+//! harness lives in the `testkit` crate, so codec crates and this suite use
 //! the same checks; a fixture that no codec claims fails instead of being
 //! silently skipped.
 
 use std::path::Path;
 
 use client_protocol::CodecRegistry;
-use lite_server_testkit::{load_dir, run_codec_contract};
+use testkit::{load_dir, run_codec_contract};
 
 fn registry() -> CodecRegistry {
     let mut registry = CodecRegistry::new();

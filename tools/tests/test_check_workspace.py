@@ -38,6 +38,21 @@ license.workspace = true
 rust-version.workspace = true
 """
 
+FACADE_WORKSPACE = WORKSPACE.replace(
+    'members = ["crates/internal"]',
+    'members = ["crates/internal", "facades/lite-server-worker"]',
+)
+
+MISPLACED_FACADE_WORKSPACE = WORKSPACE.replace(
+    'members = ["crates/internal"]',
+    'members = ["crates/internal", "crates/lite-server-worker"]',
+)
+
+FACADES_INTERNAL_WORKSPACE = WORKSPACE.replace(
+    'members = ["crates/internal"]',
+    'members = ["crates/internal", "facades/internal-helper"]',
+)
+
 
 def member(
     *,
@@ -112,6 +127,36 @@ class WorkspaceGateTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertTrue(any("pyproject" in error for error in self.errors()))
+
+    def add_member(self, workspace: str, relative: str, manifest: str):
+        (self.root / "Cargo.toml").write_text(workspace, encoding="utf-8")
+        member_dir = self.root / relative
+        member_dir.mkdir(parents=True)
+        (member_dir / "Cargo.toml").write_text(manifest, encoding="utf-8")
+
+    def test_public_facade_valid_under_facades(self):
+        self.add_member(
+            FACADE_WORKSPACE,
+            "facades/lite-server-worker",
+            member(name="lite-server-worker", publish=None),
+        )
+        self.assertEqual(self.errors(), [])
+
+    def test_public_facade_rejected_under_crates(self):
+        self.add_member(
+            MISPLACED_FACADE_WORKSPACE,
+            "crates/lite-server-worker",
+            member(name="lite-server-worker", publish=None),
+        )
+        self.assertTrue(any("facades/" in error for error in self.errors()))
+
+    def test_internal_crate_rejected_under_facades(self):
+        self.add_member(
+            FACADES_INTERNAL_WORKSPACE,
+            "facades/internal-helper",
+            member(name="internal-helper"),
+        )
+        self.assertTrue(any("crates/" in error for error in self.errors()))
 
 
 if __name__ == "__main__":

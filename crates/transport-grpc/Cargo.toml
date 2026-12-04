@@ -46,7 +46,7 @@ tonic-build = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 axum = { version = "0.7", features = ["ws", "multipart"] }
 tokio = { workspace = true, features = ["test-util"] }
-lite-server-testkit = { workspace = true }
+testkit = { workspace = true }
 rcgen = "0.13"
 serial_test = "3"
 zmq = { workspace = true }

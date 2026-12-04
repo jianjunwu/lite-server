@@ -2,11 +2,13 @@
 """Validate the Cargo workspace metadata contract.
 
 The workspace keeps one version, edition, license, and MSRV, one resolver, and
-one dependency-version table. Internal crates are not publishable; only the
-public facades keep their ``lite-server-*`` names.
+one dependency-version table. Internal crates are not publishable and live as
+immediate children of ``crates/``; only the public facades keep their
+``lite-server-*`` names, with the root ``lite-server`` package at the
+repository root and every other facade an immediate child of ``facades/``.
 
 The layering rules live in ``tools/check_architecture.py``; this gate only
-owns manifest structure and version alignment.
+owns manifest structure, placement, and version alignment.
 
 Usage:
     python tools/check_workspace.py [--root PATH]
@@ -38,6 +40,13 @@ PUBLIC_FACADES = frozenset(
 # `core` shadows the sysroot crate and `http` shadows the external HTTP crate in
 # consumers; both names are forbidden.
 FORBIDDEN_NAMES = frozenset({"core", "http"})
+
+# Placement contract: internal crates are immediate children of `crates/`,
+# public facades (other than the root package) immediate children of
+# `facades/`. Anything deeper or in another container hides a crate from the
+# layering and file-size gates, which scan those two roots.
+INTERNAL_CONTAINER = "crates"
+FACADE_CONTAINER = "facades"
 
 INHERITED_FIELDS = ("version", "edition", "license", "rust-version")
 
@@ -146,6 +155,25 @@ def validate(root: Path) -> list[str]:
             errors.append(
                 f"{path}: internal crate {name!r} must set `publish = false`"
             )
+
+        # The root package lives in the workspace manifest itself; every other
+        # member is placed by its container directory.
+        if path != manifest_path:
+            try:
+                parts = path.parent.relative_to(root).parts
+            except ValueError:
+                parts = ()
+            if name in PUBLIC_FACADES:
+                if len(parts) != 2 or parts[0] != FACADE_CONTAINER:
+                    errors.append(
+                        f"{path}: public facade {name!r} must be an immediate "
+                        f"child of {FACADE_CONTAINER}/"
+                    )
+            elif len(parts) != 2 or parts[0] != INTERNAL_CONTAINER:
+                errors.append(
+                    f"{path}: internal crate {name!r} must be an immediate "
+                    f"child of {INTERNAL_CONTAINER}/"
+                )
 
     return errors
 

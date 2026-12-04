@@ -1,5 +1,5 @@
 [package]
-name = "lite-server-testkit"
+name = "testkit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

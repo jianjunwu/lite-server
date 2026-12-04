@@ -4348,7 +4348,7 @@ mod tests {
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::registry().with(CaptureLayer(captured.clone())),
         );
-        lite_server_testkit::test_tracing::ensure_always_on_subscriber();
+        testkit::test_tracing::ensure_always_on_subscriber();
         tracing::dispatcher::with_default(&dispatch, || {
             // Determinism: in a parallel suite another test may have already
             // cached this callsite's interest as NEVER (after which the macro

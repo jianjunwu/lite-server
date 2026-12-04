@@ -246,7 +246,7 @@ fn dispatch_records_worker_and_attempt_on_the_request_span() {
         tracing::Dispatch::new(tracing_subscriber::registry().with(RecLayer(records.clone())));
     // Keep the callsite interest from resolving to NEVER under the
     // process-global subscriber (test_tracing's anti-poisoning pattern).
-    lite_server_testkit::test_tracing::ensure_always_on_subscriber();
+    testkit::test_tracing::ensure_always_on_subscriber();
     let _anchor = tracing::Dispatch::new(
         tracing_subscriber::registry().with(RecLayer(Arc::new(Mutex::new(Records::default())))),
     );

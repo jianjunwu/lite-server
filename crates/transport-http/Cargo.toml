@@ -58,7 +58,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-lite-server-testkit = { workspace = true }
+testkit = { workspace = true }
 rcgen = "0.13"
 uuid = { version = "1.10", features = ["v4"] }
 proptest = "1"

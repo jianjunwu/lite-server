@@ -89,7 +89,7 @@ default = []
 telemetry = ["dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry", "dep:tonic"]
 
 [dev-dependencies]
-lite-server-testkit = { workspace = true }
+testkit = { workspace = true }
 insta = { workspace = true }
 tokio-test = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-manual-roots", "stream"] }

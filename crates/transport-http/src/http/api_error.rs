@@ -486,7 +486,7 @@ mod tests {
 
     // ===== Client errors (incl. 429) log at info, server errors at error =====
 
-    use lite_server_testkit::test_tracing::event_counts;
+    use testkit::test_tracing::event_counts;
 
     #[tokio::test]
     async fn test_client_errors_log_at_info_not_error() {

@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/ids",
-    "crates/lite-server-worker-protocol",
+    "facades/lite-server-worker-protocol",
     "crates/worker-protocol",
     "crates/worker-sdk",
     "crates/worker-backend",
@@ -12,8 +12,8 @@ members = [
     "crates/codec-native",
     "crates/codec-kserve",
     "crates/codec-openai",
-    "crates/lite-server-worker",
-    "crates/lite-server-testkit",
+    "facades/lite-server-worker",
+    "crates/testkit",
     "crates/transport-common",
     "crates/transport-http",
     "crates/transport-grpc",
@@ -24,7 +24,7 @@ members = [
 default-members = [
     ".",
     "crates/ids",
-    "crates/lite-server-worker-protocol",
+    "facades/lite-server-worker-protocol",
     "crates/worker-protocol",
     "crates/worker-sdk",
     "crates/worker-backend",
@@ -35,8 +35,8 @@ default-members = [
     "crates/codec-native",
     "crates/codec-kserve",
     "crates/codec-openai",
-    "crates/lite-server-worker",
-    "crates/lite-server-testkit",
+    "facades/lite-server-worker",
+    "crates/testkit",
     "crates/transport-common",
     "crates/transport-http",
     "crates/transport-grpc",
@@ -55,9 +55,9 @@ rust-version = "1.95"
 # Features stay at the use site so each crate pulls only what it needs.
 [workspace.dependencies]
 ids = { path = "crates/ids", version = "0.9.0-rc0" }
-lite-server-worker-protocol = { path = "crates/lite-server-worker-protocol", version = "0.9.0-rc0" }
-lite-server-worker = { path = "crates/lite-server-worker", version = "0.9.0-rc0" }
-lite-server-testkit = { path = "crates/lite-server-testkit" }
+lite-server-worker-protocol = { path = "facades/lite-server-worker-protocol", version = "0.9.0-rc0" }
+lite-server-worker = { path = "facades/lite-server-worker", version = "0.9.0-rc0" }
+testkit = { path = "crates/testkit" }
 worker-protocol = { path = "crates/worker-protocol", version = "0.9.0-rc0" }
 worker-sdk = { path = "crates/worker-sdk", version = "0.9.0-rc0" }
 worker-backend = { path = "crates/worker-backend", version = "0.9.0-rc0" }
@@ -302,7 +302,7 @@ python = ["dep:pyo3"]
 telemetry = ["engine/telemetry"]
 
 [dev-dependencies]
-lite-server-testkit = { workspace = true }
+testkit = { workspace = true }
 # trybuild cases assert the `ErrorKind` non-exhaustive contract from a
 # downstream crate; the root crate itself does not depend on the worker axis.
 worker-sdk = { workspace = true }

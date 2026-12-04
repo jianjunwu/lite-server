@@ -87,7 +87,7 @@ fn generate_project(dir: &Path) -> PathBuf {
 fn point_worker_crate_at_repo(project: &Path) {
     let manifest = project.join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest).unwrap();
-    let worker_crate = project_root().join("crates").join("lite-server-worker");
+    let worker_crate = project_root().join("facades").join("lite-server-worker");
     let mut rewritten = String::with_capacity(text.len());
     let mut replaced = false;
     for line in text.lines() {

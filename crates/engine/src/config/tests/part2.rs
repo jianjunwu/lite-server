@@ -1030,7 +1030,7 @@ fn probe_reads_only_backend_fields() {
 #[test]
 fn unknown_config_key_warns_once_per_key() {
     let yaml = "server:\n  host: 127.0.0.1\n  unknown_knob: 1\n";
-    let counts = lite_server_testkit::test_tracing::event_counts(|| {
+    let counts = testkit::test_tracing::event_counts(|| {
         let _: Config =
             deserialize_with_unknown_key_warnings("unknown-key-server-test", yaml).unwrap();
         let _: Config =
@@ -1045,7 +1045,7 @@ fn unknown_config_key_warns_once_per_key() {
 #[test]
 fn unknown_model_config_key_is_ignored_but_warns() {
     let yaml = "bogus_knob: 1\nmax_batch_size: 2\n";
-    let counts = lite_server_testkit::test_tracing::event_counts(|| {
+    let counts = testkit::test_tracing::event_counts(|| {
         let config: ModelConfig =
             deserialize_with_unknown_key_warnings("unknown-key-model-test", yaml).unwrap();
         assert_eq!(config.max_batch_size, 2, "known keys still parse");

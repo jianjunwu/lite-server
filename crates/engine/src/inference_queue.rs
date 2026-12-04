@@ -2509,12 +2509,12 @@ mod tests {
         assert!(outlier.is_recycling(0));
 
         // Slot 1 crosses: the ticket-exhausted refusal logs once...
-        let c = lite_server_testkit::test_tracing::event_counts(|| {
+        let c = testkit::test_tracing::event_counts(|| {
             check_worker_budget(&dispatch, &inflight, 1, 2);
         });
         assert_eq!(c.info, 1, "the first ticket-exhausted refusal must log");
         // ...and the per-completion retries stay silent.
-        let c = lite_server_testkit::test_tracing::event_counts(|| {
+        let c = testkit::test_tracing::event_counts(|| {
             check_worker_budget(&dispatch, &inflight, 1, 2);
         });
         assert_eq!(c.info, 0, "retries must not flood the log");
@@ -2524,7 +2524,7 @@ mod tests {
         outlier.reset(0);
         check_worker_budget(&dispatch, &inflight, 1, 1); // retry: claim lands
         assert!(outlier.is_recycling(1));
-        let c = lite_server_testkit::test_tracing::event_counts(|| {
+        let c = testkit::test_tracing::event_counts(|| {
             check_worker_budget(&dispatch, &inflight, 0, 2);
         });
         assert_eq!(c.info, 1, "a new waiting episode must log again");
@@ -2537,7 +2537,7 @@ mod tests {
         // Slot 1 is ejected for a health reason while the ticket is FREE:
         // its refused claim is not ticket-waiting and must stay silent.
         eject(&outlier, 1);
-        let c = lite_server_testkit::test_tracing::event_counts(|| {
+        let c = testkit::test_tracing::event_counts(|| {
             check_worker_budget(&dispatch, &inflight, 1, 2);
         });
         assert_eq!(c.info, 0, "an ejected slot is not waiting on the ticket");
