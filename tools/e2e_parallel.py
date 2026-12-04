@@ -29,6 +29,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import check_e2e_ports
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VENV_BIN = REPO_ROOT / ".venv" / "bin"
 BUILD_LOG_NAME = "build.log"
@@ -293,6 +295,12 @@ def main(argv: list[str] | None = None) -> int:
     if not targets:
         print("no integration targets found", file=sys.stderr)
         return 2
+    port_errors = check_e2e_ports.validate(REPO_ROOT)
+    if port_errors:
+        print("e2e-parallel: port allocation violations:", file=sys.stderr)
+        for error in port_errors:
+            print(f"  {error}", file=sys.stderr)
+        return 1
     log_dir = args.log_dir if args.log_dir is not None else default_log_dir()
     runner = ParallelRunner(
         log_dir=log_dir,

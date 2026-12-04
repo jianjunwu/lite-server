@@ -227,6 +227,8 @@ fn write_server_yaml(repo: &std::path::Path, http_port: u16, extra: &str) -> std
         &path,
         format!(
             "server:\n  http_port: {http_port}\n{extra}\n\
+             grpc:\n  enabled: false\n\n\
+             metrics:\n  enabled: false\n\n\
              model_repository:\n  path: {}\n\n\
              orchestration:\n  control_mode: explicit\n  load_models:\n    - slowgen\n",
             repo.display()
@@ -331,6 +333,8 @@ fn write_server_yaml_multi(
         &path,
         format!(
             "server:\n  http_port: {http_port}\n{extra}\n\
+             grpc:\n  enabled: false\n\n\
+             metrics:\n  enabled: false\n\n\
              model_repository:\n  path: {}\n\n\
              orchestration:\n  control_mode: explicit\n  load_models:\n{models}",
             repo.display()

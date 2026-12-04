@@ -396,7 +396,7 @@ fn write_server_yaml(
             format!("  grpc_port: {p}\n"),
             "grpc:\n  enabled: true\n\n".to_string(),
         ),
-        None => (String::new(), String::new()),
+        None => (String::new(), "grpc:\n  enabled: false\n\n".to_string()),
     };
     let load_list = models
         .iter()
@@ -407,6 +407,7 @@ fn write_server_yaml(
         format!(
             "server:\n  http_port: {http_port}\n{grpc_port_line}  timeout: 30.0\n{extra}\n\n\
              {grpc_block}\
+             metrics:\n  enabled: false\n\n\
              model_repository:\n  path: {}\n\n\
              orchestration:\n  control_mode: explicit\n  load_models:\n{load_list}",
             repo.display()

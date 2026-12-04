@@ -1468,6 +1468,8 @@ fn write_server_yaml(
         &path,
         format!(
             "server:\n  http_port: {http_port}\n  timeout: 30.0\n{extra}\n\n\
+             grpc:\n  enabled: false\n\n\
+             metrics:\n  enabled: false\n\n\
              model_repository:\n  path: {}\n\n\
              orchestration:\n  control_mode: explicit\n  load_models:\n{load_models}",
             repo.display()
@@ -2083,6 +2085,7 @@ async fn boot_server_grpc(
         format!(
             "server:\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  timeout: 30.0\n{extra}\n\n\
              grpc:\n  enabled: true\n\n\
+             metrics:\n  enabled: false\n\n\
              model_repository:\n  path: {}\n\n\
              orchestration:\n  control_mode: explicit\n  load_models:\n{load_models}",
             repo.display()

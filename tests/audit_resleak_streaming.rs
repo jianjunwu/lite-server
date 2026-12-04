@@ -307,6 +307,8 @@ fn write_server_yaml(
         &path,
         format!(
             "server:\n  http_port: {http_port}\n{extra}\n\n\
+             grpc:\n  enabled: false\n\n\
+             metrics:\n  enabled: false\n\n\
              model_repository:\n  path: {}\n\n\
              orchestration:\n  control_mode: explicit\n  load_models:\n{load_list}",
             repo.display()

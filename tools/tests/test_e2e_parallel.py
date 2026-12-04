@@ -251,6 +251,15 @@ class RunnerTests(TempDirTestCase):
         self.assertTrue(factory.procs[0].killed)
 
 
+class PreflightTests(unittest.TestCase):
+    @mock.patch.object(e2e, "ParallelRunner")
+    @mock.patch.object(e2e, "discover_targets", return_value=["a"])
+    @mock.patch.object(e2e.check_e2e_ports, "validate", return_value=["overlap"])
+    def test_port_violation_stops_before_build(self, validate, discover, runner):
+        self.assertEqual(e2e.main(["a"]), 1)
+        runner.assert_not_called()
+
+
 class ArgumentTests(unittest.TestCase):
     def test_jobs_must_be_positive(self):
         with self.assertRaises(argparse.ArgumentTypeError):

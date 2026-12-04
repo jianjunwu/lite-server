@@ -85,6 +85,19 @@ jobs:
       - name: Check layers and graph freshness
         run: python tools/check_architecture.py
 
+  # File-parallel e2e relies on each integration binary owning disjoint
+  # dynamic ranges and fixed ports. This static gate does not run the servers.
+  e2e-ports:
+    name: e2e port ownership
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Check port allocation
+        run: python tools/check_e2e_ports.py
+
   # Rust file-size ratchet: every file <= 1000 non-comment lines, existing
   # offenders recorded in tools/file-size-baseline.json with owner and expiry.
   file-size:
