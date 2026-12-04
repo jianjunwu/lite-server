@@ -235,17 +235,19 @@ impl<B: Backend> RuntimeState<B> {
         drop(backend);
 
         match result {
-            Ok(StreamTermination::Done) if cancellation.is_cancelled() => {}
-            Ok(StreamTermination::Done) => {
-                let metrics = pb_metrics(&self.metrics);
-                outbound.send(stream_done_frame(&stream_id, metrics).encode_to_vec());
-            }
-            // A cancelled stream ends without a terminal frame: the server
-            // already closed its side (python parity).
-            Ok(StreamTermination::Cancelled) => {}
-            Ok(StreamTermination::Deadline) => {
-                outbound.send(stream_deadline_error_frame(&stream_id).encode_to_vec());
-            }
+            Ok(outcome) => match outcome.termination {
+                StreamTermination::Done if cancellation.is_cancelled() => {}
+                StreamTermination::Done => {
+                    let metrics = pb_stream_metrics(&self.metrics, outcome.tokens_generated);
+                    outbound.send(stream_done_frame(&stream_id, metrics).encode_to_vec());
+                }
+                // A cancelled stream ends without a terminal frame: the server
+                // already closed its side (python parity).
+                StreamTermination::Cancelled => {}
+                StreamTermination::Deadline => {
+                    outbound.send(stream_deadline_error_frame(&stream_id).encode_to_vec());
+                }
+            },
             Err(error) => {
                 outbound.send(stream_error_response(stream_id.clone(), &error).encode_to_vec());
             }
@@ -331,11 +333,13 @@ impl<B: Backend> RuntimeState<B> {
 
         // Python parity for the typed loops: a chunk error is followed by
         // Done, while a cancelled or deadline-cut stream emits nothing more.
+        // The typed Done carries no metrics (Python sends a bare
+        // `_make_stream_done`), so custom metrics stay buffered for the next
+        // inference response.
         if matches!(end, OpenAiStreamEnd::Completed | OpenAiStreamEnd::Failed)
             && !cancellation.is_cancelled()
         {
-            let metrics = pb_metrics(&self.metrics);
-            outbound.send(stream_done_frame(&stream_id, metrics).encode_to_vec());
+            outbound.send(stream_done_frame(&stream_id, None).encode_to_vec());
         }
         self.remove_stream(&stream_id);
     }
@@ -379,14 +383,23 @@ impl<B: Backend> RuntimeState<B> {
                 Ok(DecodedStream::Input(input)) => input,
                 Ok(DecodedStream::Early(response)) => {
                     out.send(stream_chunk_frame(&sid, response).encode_to_vec());
-                    out.send(stream_done_frame(&sid, pb_metrics(&state.metrics)).encode_to_vec());
+                    // Python counts the preprocess-early response as the
+                    // stream's only chunk.
+                    out.send(
+                        stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 1))
+                            .encode_to_vec(),
+                    );
                     notify_stream_close(&state, &ctx, StreamCloseReason::Done).await;
                     state.remove_stream(&sid);
                     return;
                 }
                 Ok(DecodedStream::Recovered(response)) => {
                     out.send(stream_chunk_frame(&sid, response).encode_to_vec());
-                    out.send(stream_done_frame(&sid, pb_metrics(&state.metrics)).encode_to_vec());
+                    // The recovered-error path passes no tokens (Python parity).
+                    out.send(
+                        stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 0))
+                            .encode_to_vec(),
+                    );
                     notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
                     state.remove_stream(&sid);
                     return;
@@ -412,6 +425,9 @@ impl<B: Backend> RuntimeState<B> {
             let mut reason = StreamCloseReason::Done;
             let mut error: Option<BackendError> = None;
             let mut predict_done = false;
+            // Per-stream emitted-chunk count for the Done metrics (never the
+            // shared handle — concurrent streams must not misattribute).
+            let mut tokens_generated = 0u64;
             // # Cancel Safety
             //
             // Every arm wakes on the cancellation token, so a cancel reclaims
@@ -461,18 +477,24 @@ impl<B: Backend> RuntimeState<B> {
                                 match process_stream_output(&state, output, &mut ctx).await {
                                     Ok(ChunkOutcome::Emit(response)) => {
                                         out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                        tokens_generated += 1;
                                     }
                                     Ok(ChunkOutcome::Early(response)) => {
                                         // The early response is the final
                                         // chunk: the stream ends cleanly with
                                         // one Done; chunks queued behind it
                                         // (including model-held sender
-                                        // clones) never ship.
+                                        // clones) never ship. An early frame
+                                        // counts as one chunk (Python parity).
                                         out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                        tokens_generated += 1;
                                         break;
                                     }
                                     Ok(ChunkOutcome::Recovered(response)) => {
                                         out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                        // The recovered-error path passes no
+                                        // tokens (Python parity).
+                                        tokens_generated = 0;
                                         reason = StreamCloseReason::Error;
                                         break;
                                     }
@@ -512,7 +534,10 @@ impl<B: Backend> RuntimeState<B> {
             } else if let Some(error) = &error {
                 out.send(stream_error_response(sid.clone(), error).encode_to_vec());
             } else {
-                out.send(stream_done_frame(&sid, pb_metrics(&state.metrics)).encode_to_vec());
+                out.send(
+                    stream_done_frame(&sid, pb_stream_metrics(&state.metrics, tokens_generated))
+                        .encode_to_vec(),
+                );
             }
             notify_stream_close(&state, &ctx, reason).await;
             state.remove_stream(&sid);
@@ -597,4 +622,5 @@ async fn drive_openai_stream<T: serde::Serialize>(
 mod tests {
     include!("stream_tests.rs");
     include!("stream_callback_tests.rs");
+    include!("stream_metrics_tests.rs");
 }

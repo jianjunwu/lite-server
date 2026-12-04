@@ -4,7 +4,15 @@
 //! the handshake, and values are reported through this cloneable handle on the
 //! response's piggyback channel.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+
+/// Bound on the accelerator buffer's unique (device, accel) pairs, mirroring
+/// the core's `MAX_ACCELERATOR_DEVICES` and the Python worker's
+/// `_MAX_ACCELERATOR_DEVICES`: the key strings are model-code-controlled, so
+/// without a cap a buggy model grows per-worker memory without bound between
+/// responses.
+pub const MAX_ACCELERATOR_DEVICES: usize = 64;
 
 /// Kernel of a worker-declared custom metric.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,7 +60,9 @@ struct MetricsState {
     specs: Vec<(String, MetricKind)>,
     values: Vec<Option<f64>>,
     tokens: u64,
-    accelerator: Option<AcceleratorReading>,
+    /// Latest reading per (device, accel); a `BTreeMap` so the wire order is
+    /// deterministic regardless of report order.
+    accelerator: BTreeMap<(String, String), AcceleratorReading>,
 }
 
 /// Snapshot handed to the runtime when it assembles a response frame.
@@ -62,7 +72,9 @@ pub struct MetricsSnapshot {
     pub counters: Vec<(u32, f64)>,
     pub histograms: Vec<(u32, f64)>,
     pub tokens_generated: u64,
-    pub accelerator: Option<AcceleratorReading>,
+    /// Latest reading per (device, accel), in deterministic (device, accel)
+    /// order.
+    pub accelerator: Vec<AcceleratorReading>,
 }
 
 impl MetricsSnapshot {
@@ -71,7 +83,7 @@ impl MetricsSnapshot {
             && self.counters.is_empty()
             && self.histograms.is_empty()
             && self.tokens_generated == 0
-            && self.accelerator.is_none()
+            && self.accelerator.is_empty()
     }
 }
 
@@ -116,9 +128,19 @@ impl MetricsHandle {
         state.tokens += count;
     }
 
+    /// Buffer the latest reading for its (device, accel) pair; the reading
+    /// rides the next response's metrics. New pairs beyond
+    /// [`MAX_ACCELERATOR_DEVICES`] are dropped (Python parity), while an
+    /// already-buffered pair can always be refreshed.
     pub fn report_accelerator(&self, reading: AcceleratorReading) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.accelerator = Some(reading);
+        let key = (reading.device.clone(), reading.accel.clone());
+        if !state.accelerator.contains_key(&key)
+            && state.accelerator.len() >= MAX_ACCELERATOR_DEVICES
+        {
+            return;
+        }
+        state.accelerator.insert(key, reading);
     }
 
     /// Declared specs, in registration order; the handshake serializes these.
@@ -142,7 +164,9 @@ impl MetricsHandle {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut snapshot = MetricsSnapshot {
             tokens_generated: 0,
-            accelerator: state.accelerator.take(),
+            accelerator: std::mem::take(&mut state.accelerator)
+                .into_values()
+                .collect(),
             ..MetricsSnapshot::default()
         };
         // Wire ids are per-kind ordinals over the declared specs, not the
@@ -221,7 +245,75 @@ mod tests {
         });
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.tokens_generated, 5);
-        assert_eq!(snapshot.accelerator.unwrap().device, "0");
-        assert_eq!(metrics.snapshot().tokens_generated, 0);
+        assert_eq!(snapshot.accelerator.len(), 1);
+        assert_eq!(snapshot.accelerator[0].device, "0");
+        let drained = metrics.snapshot();
+        assert_eq!(drained.tokens_generated, 0);
+        assert!(drained.accelerator.is_empty());
+    }
+
+    fn reading(device: &str, accel: &str, utilization: f32) -> AcceleratorReading {
+        AcceleratorReading {
+            device: device.to_string(),
+            accel: accel.to_string(),
+            utilization_percent: Some(utilization),
+            ..AcceleratorReading::default()
+        }
+    }
+
+    #[test]
+    fn accelerator_keeps_the_latest_reading_per_device_pair() {
+        let metrics = MetricsHandle::new();
+        metrics.report_accelerator(reading("0", "cuda", 40.0));
+        metrics.report_accelerator(reading("0", "cuda", 55.0));
+        metrics.report_accelerator(reading("1", "cuda", 10.0));
+        // A different accel kind on the same device id is its own pair.
+        metrics.report_accelerator(reading("0", "mlu", 5.0));
+
+        let snapshot = metrics.snapshot();
+        let got: Vec<(&str, &str, f32)> = snapshot
+            .accelerator
+            .iter()
+            .map(|r| {
+                (
+                    r.device.as_str(),
+                    r.accel.as_str(),
+                    r.utilization_percent.unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![("0", "cuda", 55.0), ("0", "mlu", 5.0), ("1", "cuda", 10.0)],
+            "latest per (device, accel), emitted in deterministic sorted order"
+        );
+        assert!(metrics.snapshot().accelerator.is_empty(), "drained");
+    }
+
+    #[test]
+    fn accelerator_buffer_is_capped_at_max_devices() {
+        let metrics = MetricsHandle::new();
+        for index in 0..(MAX_ACCELERATOR_DEVICES * 2) {
+            metrics.report_accelerator(reading(&format!("junk-{index}"), "cuda", 1.0));
+        }
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.accelerator.len(), MAX_ACCELERATOR_DEVICES);
+
+        // At the cap an existing pair still refreshes; only new pairs drop.
+        let metrics = MetricsHandle::new();
+        for index in 0..MAX_ACCELERATOR_DEVICES {
+            metrics.report_accelerator(reading(&format!("dev-{index}"), "cuda", 1.0));
+        }
+        metrics.report_accelerator(reading("dev-0", "cuda", 99.0));
+        metrics.report_accelerator(reading("dev-new", "cuda", 1.0));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.accelerator.len(), MAX_ACCELERATOR_DEVICES);
+        let dev0 = snapshot
+            .accelerator
+            .iter()
+            .find(|r| r.device == "dev-0")
+            .expect("dev-0 retained");
+        assert_eq!(dev0.utilization_percent, Some(99.0));
+        assert!(snapshot.accelerator.iter().all(|r| r.device != "dev-new"));
     }
 }

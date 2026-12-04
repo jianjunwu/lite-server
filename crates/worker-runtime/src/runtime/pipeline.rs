@@ -57,6 +57,20 @@ pub(crate) enum StreamTermination {
     Deadline,
 }
 
+/// Terminal state of a regular stream plus the chunk count the caller
+/// projects into the Done frame's `tokens_generated`.
+///
+/// Python `collect_metrics` parity: the count is a per-stream parameter fed
+/// directly into the Done metrics, never accumulated through the shared
+/// metric channel — concurrent streams must not misattribute chunks to each
+/// other. Counting rules (Python parity, verified per call site):
+/// emitted chunks count; a mid-stream early frame counts as one more; an
+/// open-time early response and a `map_error` replacement report zero.
+pub(crate) struct StreamOutcome {
+    pub(crate) termination: StreamTermination,
+    pub(crate) tokens_generated: u64,
+}
+
 /// What one streamed output became after the callback chain.
 pub(crate) enum ChunkOutcome {
     /// Encoded chunk ready for the wire.
@@ -373,17 +387,23 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         mut request: InboundRequest,
         ctx: &mut RequestContext,
         mut emit: F,
-    ) -> Result<StreamTermination, BackendError>
+    ) -> Result<StreamOutcome, BackendError>
     where
         F: FnMut(WorkerResponse),
     {
+        // Emitted-chunk count for the Done metrics; the early/recovered
+        // arms below override it to match the Python call sites.
+        let mut tokens_generated = 0u64;
         for callback in self.callbacks {
             match callback.before_decode_request(&mut request, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
                 Ok(CallbackFlow::Respond(response)) => {
                     emit(merge_ctx_headers(response, ctx));
                     self.notify_stream_close(ctx, StreamCloseReason::Done).await;
-                    return Ok(StreamTermination::Done);
+                    return Ok(StreamOutcome {
+                        termination: StreamTermination::Done,
+                        tokens_generated,
+                    });
                 }
                 Err(error) => return self.fail_stream(ctx, error, &mut emit).await,
             }
@@ -399,7 +419,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 Ok(CallbackFlow::Respond(response)) => {
                     emit(merge_ctx_headers(response, ctx));
                     self.notify_stream_close(ctx, StreamCloseReason::Done).await;
-                    return Ok(StreamTermination::Done);
+                    return Ok(StreamOutcome {
+                        termination: StreamTermination::Done,
+                        tokens_generated,
+                    });
                 }
                 Err(error) => return self.fail_stream(ctx, error, &mut emit).await,
             }
@@ -425,7 +448,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 _ = ctx.cancellation.cancelled() => {
                     self.notify_stream_close(ctx, StreamCloseReason::Cancel)
                         .await;
-                    return Ok(StreamTermination::Cancelled);
+                    return Ok(StreamOutcome {
+                        termination: StreamTermination::Cancelled,
+                        tokens_generated,
+                    });
                 }
                 _ = wait_for_deadline(&ctx.meta) => {
                     // A spent deadline is an abnormal termination (Python
@@ -434,7 +460,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     // hooks stay silent (no exception was raised).
                     self.notify_stream_close(ctx, StreamCloseReason::Error)
                         .await;
-                    return Ok(StreamTermination::Deadline);
+                    return Ok(StreamOutcome {
+                        termination: StreamTermination::Deadline,
+                        tokens_generated,
+                    });
                 }
             };
             let Some(item) = item else {
@@ -443,28 +472,43 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             if ctx.is_cancelled() {
                 self.notify_stream_close(ctx, StreamCloseReason::Cancel)
                     .await;
-                return Ok(StreamTermination::Cancelled);
+                return Ok(StreamOutcome {
+                    termination: StreamTermination::Cancelled,
+                    tokens_generated,
+                });
             }
             let output = match item {
                 Ok(output) => output,
                 Err(error) => return self.fail_stream(ctx, error, &mut emit).await,
             };
             match self.process_chunk(output, ctx).await {
-                Ok(ChunkOutcome::Emit(response)) => emit(response),
+                Ok(ChunkOutcome::Emit(response)) => {
+                    emit(response);
+                    tokens_generated += 1;
+                }
                 Ok(ChunkOutcome::Early(response)) => {
                     // The early response is the final chunk: the stream ends
-                    // cleanly with one Done and later chunks never ship.
+                    // cleanly with one Done and later chunks never ship. An
+                    // early frame counts as one chunk (Python parity).
                     emit(response);
+                    tokens_generated += 1;
                     self.notify_stream_close(ctx, StreamCloseReason::Done).await;
-                    return Ok(StreamTermination::Done);
+                    return Ok(StreamOutcome {
+                        termination: StreamTermination::Done,
+                        tokens_generated,
+                    });
                 }
                 Ok(ChunkOutcome::Recovered(response)) => {
                     // Python sends the replacement and Done, but close hooks
-                    // still observe that the stream ended through an error.
+                    // still observe that the stream ended through an error —
+                    // and its recovered path passes no tokens.
                     emit(response);
                     self.notify_stream_close(ctx, StreamCloseReason::Error)
                         .await;
-                    return Ok(StreamTermination::Done);
+                    return Ok(StreamOutcome {
+                        termination: StreamTermination::Done,
+                        tokens_generated: 0,
+                    });
                 }
                 Err(error) => {
                     self.notify_stream_close(ctx, StreamCloseReason::Error)
@@ -475,11 +519,17 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             if deadline_passed(&ctx.meta) {
                 self.notify_stream_close(ctx, StreamCloseReason::Error)
                     .await;
-                return Ok(StreamTermination::Deadline);
+                return Ok(StreamOutcome {
+                    termination: StreamTermination::Deadline,
+                    tokens_generated,
+                });
             }
         }
         self.notify_stream_close(ctx, StreamCloseReason::Done).await;
-        Ok(StreamTermination::Done)
+        Ok(StreamOutcome {
+            termination: StreamTermination::Done,
+            tokens_generated,
+        })
     }
 
     /// Terminal translation for a stream failure that fired `on_error`: a
@@ -490,7 +540,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         ctx: &RequestContext,
         error: BackendError,
         emit: &mut F,
-    ) -> Result<StreamTermination, BackendError>
+    ) -> Result<StreamOutcome, BackendError>
     where
         F: FnMut(WorkerResponse),
     {
@@ -498,7 +548,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             emit(replacement);
             self.notify_stream_close(ctx, StreamCloseReason::Error)
                 .await;
-            return Ok(StreamTermination::Done);
+            return Ok(StreamOutcome {
+                termination: StreamTermination::Done,
+                tokens_generated: 0,
+            });
         }
         self.notify_stream_close(ctx, StreamCloseReason::Error)
             .await;

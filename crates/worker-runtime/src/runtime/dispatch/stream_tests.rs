@@ -136,25 +136,61 @@ impl Backend for Probe {
 
     fn bidi(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
         Ok(Box::new(ProbeBidi {
             stash: self.bidi_stash.clone(),
+            // Open-phase pushes are opted in via meta headers so existing
+            // tests keep a quiet on_open/on_close.
+            push_on_open: ctx.meta.headers.get("x-bidi-open").is_some(),
+            push_on_close: ctx.meta.headers.get("x-bidi-close").is_some(),
+            retain_on_open: ctx.meta.headers.get("x-bidi-retain-open").is_some(),
         }))
     }
 }
 
 struct ProbeBidi {
     stash: Arc<Mutex<Option<BidiSender<Value>>>>,
+    push_on_open: bool,
+    push_on_close: bool,
+    retain_on_open: bool,
 }
 
 #[async_trait::async_trait]
 impl BidiSession<Value> for ProbeBidi {
+    async fn on_open(
+        &mut self,
+        _initial: BidiOpen,
+        out: &BidiSender<Value>,
+    ) -> Result<(), BackendError> {
+        if self.retain_on_open {
+            *self.stash.lock().unwrap() = Some(out.clone());
+        }
+        if self.push_on_open {
+            out.send(json!({ "open": true })).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_close(&mut self, out: &BidiSender<Value>) -> Result<(), BackendError> {
+        if self.push_on_close {
+            out.send(json!({ "final": true })).await?;
+        }
+        Ok(())
+    }
+
     async fn on_chunk(
         &mut self,
         chunk: BidiChunk,
         out: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
+        if chunk.data.as_ref() == b"from-open" {
+            let on_open = self.stash.lock().unwrap().clone();
+            return on_open
+                .expect("on_open sender was stashed")
+                .send(json!({ "open_late": true }))
+                .await;
+        }
         // Only marker chunks stash a sender clone: a held clone keeps the
         // output channel open, so an unconditional stash would park the
         // drain join of every bidi test that closes its session.

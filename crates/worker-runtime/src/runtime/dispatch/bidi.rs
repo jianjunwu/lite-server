@@ -87,17 +87,27 @@ impl<B: Backend> RuntimeState<B> {
             meta: request.meta.clone(),
             payload: request.payload,
         };
+        // Per-session emitted-chunk count for the Done metrics (never the
+        // shared handle — concurrent sessions must not misattribute). The
+        // drain increments it for counted chunks; `on_open` pushes ship
+        // through an uncounted sender clone (Python counts on_chunk and
+        // on_close outputs only).
+        let tokens_generated = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         tokio::spawn(async move {
             let sid = stream_id.clone();
             let mut reason = StreamCloseReason::Done;
             let mut error: Option<BackendError> = None;
+            // A `map_error` replacement ended the session: Done still goes
+            // out but reports zero tokens (Python parity).
+            let mut recovered = false;
 
             let drain_state = Arc::clone(&state);
             let mut drain_ctx = ctx.clone();
             let drain_out = out.clone();
             let drain_cancel = cancellation.clone();
             let drain_sid = sid.clone();
+            let drain_tokens = Arc::clone(&tokens_generated);
             let (terminal_tx, mut terminal_rx) = mpsc::channel::<BidiTerminal>(1);
             let mut drain = tokio::spawn(async move {
                 // The first terminal signal wins: a close still flushes the
@@ -126,12 +136,27 @@ impl<B: Backend> RuntimeState<B> {
                         return None;
                     }
                     match event {
-                        BidiEvent::Item(output) => {
+                        BidiEvent::Item { output, counted } => {
                             match process_stream_output(&drain_state, output, &mut drain_ctx).await
                             {
-                                Ok(ChunkOutcome::Emit(response)) => drain_out
-                                    .send(stream_chunk_frame(&drain_sid, response).encode_to_vec()),
+                                Ok(ChunkOutcome::Emit(response)) => {
+                                    if counted {
+                                        drain_tokens
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    drain_out.send(
+                                        stream_chunk_frame(&drain_sid, response).encode_to_vec(),
+                                    )
+                                }
                                 Ok(ChunkOutcome::Early(response)) => {
+                                    // An early frame counts as one chunk
+                                    // (Python parity) — but only when the
+                                    // triggering push was itself counted; an
+                                    // on_open early reports zero.
+                                    if counted {
+                                        drain_tokens
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                     drain_out.send(
                                         stream_chunk_frame(&drain_sid, response).encode_to_vec(),
                                     );
@@ -181,7 +206,17 @@ impl<B: Backend> RuntimeState<B> {
             // Set once the encoder task has been joined inside the loop, so
             // the shared flush below does not await it twice.
             let mut drain_joined = false;
-            if let Err(open_error) = session.on_open(initial, &sender).await {
+            // `on_open` pushes ship through an uncounted sender: they reach
+            // the wire but do not count toward tokens_generated (Python
+            // counts on_chunk/on_close outputs only). The counting flag is
+            // shared with every clone and switches on after the call.
+            let open_sender = sender.clone().uncounted();
+            let opened = session.on_open(initial, &open_sender).await;
+            // Later sends through any retained clone count toward the stream
+            // total; only outputs produced during on_open are excluded.
+            open_sender.count_tokens();
+            drop(open_sender);
+            if let Err(open_error) = opened {
                 tracing::debug!(stream_id = %sid, error = %open_error, "bidi on_open failed");
                 error = Some(open_error);
                 reason = StreamCloseReason::Error;
@@ -228,6 +263,7 @@ impl<B: Backend> RuntimeState<B> {
                         }
                         SessionEvent::Terminal(BidiTerminal::RecoveredClose) => {
                             let _ = session.on_close(&sender).await;
+                            recovered = true;
                             reason = StreamCloseReason::Error;
                             break;
                         }
@@ -296,7 +332,19 @@ impl<B: Backend> RuntimeState<B> {
             } else if let Some(error) = &error {
                 out.send(stream_error_response(sid.clone(), error).encode_to_vec());
             } else {
-                out.send(stream_done_frame(&sid, pb_metrics(&state.metrics)).encode_to_vec());
+                // The drain was joined above, so every counted chunk is
+                // visible. A recovered error passes no tokens (Python
+                // parity); otherwise the count is the emitted on_chunk and
+                // on_close chunks, including a counted early frame.
+                let tokens = if recovered {
+                    0
+                } else {
+                    tokens_generated.load(std::sync::atomic::Ordering::Relaxed)
+                };
+                out.send(
+                    stream_done_frame(&sid, pb_stream_metrics(&state.metrics, tokens))
+                        .encode_to_vec(),
+                );
             }
             notify_stream_close(&state, &ctx, reason).await;
             state.remove_stream(&sid);

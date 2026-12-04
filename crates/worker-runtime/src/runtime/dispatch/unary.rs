@@ -271,7 +271,10 @@ impl<B: Backend> RuntimeState<B> {
                 if !started {
                     outbound.send(default_route_start_frame(&uid, &ctx).encode_to_vec());
                 }
-                outbound.send(stream_done_frame(&uid, pb_metrics(&self.metrics)).encode_to_vec());
+                // Python `_send_route_stream` parity: a streaming route ends
+                // with a metrics-free Done; custom metrics stay buffered for
+                // the next inference response.
+                outbound.send(stream_done_frame(&uid, None).encode_to_vec());
                 pipeline
                     .notify_stream_close(&ctx, StreamCloseReason::Done)
                     .await;

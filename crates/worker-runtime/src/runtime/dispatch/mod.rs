@@ -899,6 +899,27 @@ fn pb_metrics(metrics: &MetricsHandle) -> Option<pb::Metrics> {
     if snapshot.is_empty() {
         return None;
     }
+    Some(snapshot_metrics(snapshot))
+}
+
+/// Done-frame metrics for a stream: the drained snapshot plus the
+/// per-stream emitted-chunk count (Python `collect_metrics(tokens_generated=...)`
+/// parity — the count is a per-stream parameter, never accumulated into the
+/// shared handle, so concurrent streams cannot misattribute). Tokens a model
+/// reported explicitly through `report_tokens` ride on top of the count.
+fn pb_stream_metrics(metrics: &MetricsHandle, tokens_generated: u64) -> Option<pb::Metrics> {
+    let snapshot = metrics.snapshot();
+    if snapshot.is_empty() && tokens_generated == 0 {
+        return None;
+    }
+    let mut metrics = snapshot_metrics(snapshot);
+    metrics.tokens_generated = metrics
+        .tokens_generated
+        .saturating_add(tokens_generated.min(i32::MAX as u64) as i32);
+    Some(metrics)
+}
+
+fn snapshot_metrics(snapshot: worker_sdk::metrics::MetricsSnapshot) -> pb::Metrics {
     let values = |entries: Vec<(u32, f64)>| -> Vec<pb::MetricValue> {
         entries
             .into_iter()
@@ -908,11 +929,11 @@ fn pb_metrics(metrics: &MetricsHandle) -> Option<pb::Metrics> {
             })
             .collect()
     };
-    Some(pb::Metrics {
+    pb::Metrics {
         gauges: values(snapshot.gauges),
         counters: values(snapshot.counters),
         histograms: values(snapshot.histograms),
-        tokens_generated: snapshot.tokens_generated as i32,
+        tokens_generated: snapshot.tokens_generated.min(i32::MAX as u64) as i32,
         accelerator: snapshot
             .accelerator
             .into_iter()
@@ -926,7 +947,7 @@ fn pb_metrics(metrics: &MetricsHandle) -> Option<pb::Metrics> {
             })
             .collect(),
         ..Default::default()
-    })
+    }
 }
 
 /// Decode one frame. Exposed for the socket loop.

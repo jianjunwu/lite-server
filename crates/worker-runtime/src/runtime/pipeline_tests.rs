@@ -380,14 +380,15 @@ async fn stream_chunks_run_the_post_predict_chain_in_registration_order() {
     let mut ctx = RequestContext::default();
     let mut chunks = Vec::new();
 
-    let termination = pipeline
+    let outcome = pipeline
         .run_stream(request(json!({"chunks": 2})), &mut ctx, |response| {
             chunks.push(response)
         })
         .await
         .expect("stream");
 
-    assert!(matches!(termination, StreamTermination::Done));
+    assert!(matches!(outcome.termination, StreamTermination::Done));
+    assert_eq!(outcome.tokens_generated, 2, "one count per emitted chunk");
     assert_eq!(chunks.len(), 2);
     for (index, chunk) in chunks.iter().enumerate() {
         let body: Value = serde_json::from_slice(&chunk.data).unwrap();
@@ -434,14 +435,14 @@ async fn a_predict_respond_hook_ends_the_stream_with_the_early_chunk() {
     let mut ctx = RequestContext::default();
     let mut chunks = Vec::new();
 
-    let termination = pipeline
+    let outcome = pipeline
         .run_stream(request(json!({"chunks": 3})), &mut ctx, |response| {
             chunks.push(response)
         })
         .await
         .expect("stream");
 
-    assert!(matches!(termination, StreamTermination::Done));
+    assert!(matches!(outcome.termination, StreamTermination::Done));
     let bodies: Vec<Value> = chunks
         .iter()
         .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
@@ -748,14 +749,18 @@ async fn a_stream_hook_error_override_ships_as_the_final_chunk_then_done() {
     let mut ctx = RequestContext::default();
     let mut chunks = Vec::new();
 
-    let termination = pipeline
+    let outcome = pipeline
         .run_stream(request(json!({"chunks": 3})), &mut ctx, |response| {
             chunks.push(response)
         })
         .await
         .expect("the override ends the stream cleanly");
 
-    assert!(matches!(termination, StreamTermination::Done));
+    assert!(matches!(outcome.termination, StreamTermination::Done));
+    assert_eq!(
+        outcome.tokens_generated, 0,
+        "a recovered stream reports zero tokens (Python parity)"
+    );
     let bodies: Vec<Value> = chunks
         .iter()
         .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
@@ -796,7 +801,7 @@ async fn a_mid_stream_backend_error_override_closes_error() {
     let mut ctx = RequestContext::default();
     let mut chunks = Vec::new();
 
-    let termination = pipeline
+    let outcome = pipeline
         .run_stream(
             request(json!({"chunks": 1, "stream_fail": true})),
             &mut ctx,
@@ -805,7 +810,11 @@ async fn a_mid_stream_backend_error_override_closes_error() {
         .await
         .expect("the override ends the stream cleanly");
 
-    assert!(matches!(termination, StreamTermination::Done));
+    assert!(matches!(outcome.termination, StreamTermination::Done));
+    assert_eq!(
+        outcome.tokens_generated, 0,
+        "a recovered stream reports zero tokens (Python parity)"
+    );
     let bodies: Vec<Value> = chunks
         .iter()
         .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())

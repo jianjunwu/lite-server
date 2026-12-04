@@ -1067,3 +1067,39 @@ async fn batch_hook_failure_fires_on_error_once_per_item() {
          notifies every decoded item"
     );
 }
+
+#[tokio::test]
+async fn route_stream_done_carries_no_metrics() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = route_harness(&events, Vec::new());
+    // Custom metrics on the shared handle must not leak into a streaming
+    // route's Done (Python `_send_route_stream` sends a bare Done).
+    let id = h
+        .state
+        .metrics
+        .register("hits", worker_sdk::metrics::MetricKind::Counter);
+    h.state.metrics.report(id, 1.0);
+
+    let outcome = drive_route(&h, "GET", "/probe/stream", b"", &[]).await;
+    assert!(matches!(outcome, Outcome::Consumed), "stream route consumes");
+
+    let mut frames = h.frames;
+    let mut kinds = Vec::new();
+    let mut done_metrics = None;
+    for _ in 0..4 {
+        match stream_payload(recv_route_frame(&mut frames).await) {
+            pb::stream_response::Payload::Start(_) => kinds.push("start"),
+            pb::stream_response::Payload::Chunk(_) => kinds.push("chunk"),
+            pb::stream_response::Payload::Done(done) => {
+                kinds.push("done");
+                done_metrics = done.metrics;
+            }
+            other => panic!("unexpected route stream frame: {other:?}"),
+        }
+    }
+    assert_eq!(kinds, vec!["start", "chunk", "chunk", "done"]);
+    assert!(
+        done_metrics.is_none(),
+        "streaming routes end with a metrics-free Done (Python parity)"
+    );
+}

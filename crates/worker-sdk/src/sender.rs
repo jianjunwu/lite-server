@@ -1,6 +1,8 @@
 //! Model-controlled streams: decoupled 1:N and bidi sessions.
 
 use bytes::Bytes;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::context::Cancellation;
@@ -145,7 +147,14 @@ pub enum BidiCommand {
 /// the terminal Done/Error frame when it sees them.
 #[doc(hidden)]
 pub enum BidiEvent<O> {
-    Item(O),
+    Item {
+        output: O,
+        /// Whether the chunk counts toward the Done frame's
+        /// `tokens_generated`. Chunks pushed during `on_open` ship on the
+        /// wire but are not counted (Python counts on_chunk/on_close
+        /// outputs only).
+        counted: bool,
+    },
     Close,
     Error(BackendError),
 }
@@ -164,6 +173,7 @@ pub enum BidiEvent<O> {
 pub struct BidiSender<O> {
     tx: mpsc::Sender<BidiEvent<O>>,
     cancellation: Cancellation,
+    counted: Arc<AtomicBool>,
 }
 
 impl<O> Clone for BidiSender<O> {
@@ -171,6 +181,7 @@ impl<O> Clone for BidiSender<O> {
         Self {
             tx: self.tx.clone(),
             cancellation: self.cancellation.clone(),
+            counted: Arc::clone(&self.counted),
         }
     }
 }
@@ -179,7 +190,27 @@ impl<O> BidiSender<O> {
     #[doc(hidden)]
     #[must_use]
     pub fn new(tx: mpsc::Sender<BidiEvent<O>>, cancellation: Cancellation) -> Self {
-        Self { tx, cancellation }
+        Self {
+            tx,
+            cancellation,
+            counted: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Mark this sender's chunks as not counted toward `tokens_generated`;
+    /// the runtime hands an uncounted sender to `on_open` only. The flag is
+    /// shared with clones so counting can resume when the open phase ends.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn uncounted(self) -> Self {
+        self.counted.store(false, Ordering::Relaxed);
+        self
+    }
+
+    /// Count later outputs from this sender and every clone.
+    #[doc(hidden)]
+    pub fn count_tokens(&self) {
+        self.counted.store(true, Ordering::Relaxed);
     }
 
     /// Queue one output chunk for the session.
@@ -194,7 +225,10 @@ impl<O> BidiSender<O> {
             return Err(BackendError::invalid_request("session cancelled"));
         }
         self.tx
-            .send(BidiEvent::Item(output))
+            .send(BidiEvent::Item {
+                output,
+                counted: self.counted.load(Ordering::Relaxed),
+            })
             .await
             .map_err(|_| BackendError::invalid_request("session closed by runtime"))
     }
@@ -259,8 +293,39 @@ mod tests {
         let sender = BidiSender::new(tx, Cancellation::default());
         sender.send(7u8).await.unwrap();
         sender.close().await.unwrap();
-        assert!(matches!(rx.recv().await, Some(BidiEvent::Item(7))));
+        assert!(matches!(
+            rx.recv().await,
+            Some(BidiEvent::Item {
+                output: 7,
+                counted: true
+            })
+        ));
         assert!(matches!(rx.recv().await, Some(BidiEvent::Close)));
+    }
+
+    #[tokio::test]
+    async fn bidi_uncounted_sender_marks_its_items() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sender = BidiSender::new(tx, Cancellation::default()).uncounted();
+        sender.send(7u8).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(BidiEvent::Item {
+                output: 7,
+                counted: false
+            })
+        ));
+
+        let retained = sender.clone();
+        sender.count_tokens();
+        retained.send(8u8).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(BidiEvent::Item {
+                output: 8,
+                counted: true
+            })
+        ));
     }
 
     #[tokio::test]
