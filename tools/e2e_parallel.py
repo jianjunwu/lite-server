@@ -6,8 +6,10 @@ within-file execution stays serial (``--test-threads=1``). This runner adds
 one opt-in outer level of parallelism instead: it builds everything once,
 then runs at most one ``cargo test --test TARGET`` process per target,
 bounded by ``--jobs``. It never retries and never stops early; every
-scheduled target runs to completion so one run reports all failures. Port
-ownership is validated by ``check_e2e_ports.py`` before the build starts.
+scheduled target runs to completion so one run reports all failures. Measured
+long-running targets start first by default, while explicit target order is
+preserved. Port ownership is validated by ``check_e2e_ports.py`` before the
+build starts.
 
 Usage:
     python tools/e2e_parallel.py                    # every tests/*.rs target
@@ -41,6 +43,14 @@ def discover_targets(tests_dir: Path) -> list[str]:
     # Only top-level *.rs files are cargo integration targets; subdirectories
     # hold shared fixtures and snapshot data, not targets.
     return sorted(path.stem for path in tests_dir.glob("*.rs"))
+
+
+def prioritize_targets(targets: list[str]) -> list[str]:
+    # Start measured long poles immediately; alphabetical target order would
+    # otherwise leave the largest integration binaries until the final wave.
+    longest = ("integration_test", "audit_ensemble_stream", "integration_orchestration")
+    rank = {name: index for index, name in enumerate(longest)}
+    return sorted(targets, key=lambda name: (rank.get(name, len(longest)), name))
 
 
 def select_targets(requested: list[str], available: list[str]) -> tuple[list[str], list[str]]:
@@ -297,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"unknown targets: {', '.join(unknown)}", file=sys.stderr)
             return 2
     else:
-        targets = available
+        targets = prioritize_targets(available)
     if not targets:
         print("no integration targets found", file=sys.stderr)
         return 2

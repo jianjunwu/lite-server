@@ -109,6 +109,25 @@ class DiscoveryTests(TempDirTestCase):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_default_order_starts_longest_known_targets_first(self):
+        available = [
+            "audit_decoupled",
+            "audit_ensemble_stream",
+            "integration_orchestration",
+            "integration_test",
+            "tls_test",
+        ]
+        self.assertEqual(
+            e2e.prioritize_targets(available),
+            [
+                "integration_test",
+                "audit_ensemble_stream",
+                "integration_orchestration",
+                "audit_decoupled",
+                "tls_test",
+            ],
+        )
+
     def test_requested_order_and_dedupe(self):
         targets, unknown = e2e.select_targets(["b", "a", "b"], ["a", "b", "c"])
         self.assertEqual(targets, ["b", "a"])
