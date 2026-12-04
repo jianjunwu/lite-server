@@ -25,24 +25,35 @@ impl<B: Backend> RuntimeState<B> {
                 });
             return Outcome::Reply(ok_response(uid, response, None));
         }
+        // The ctx exists before the body parse so a malformed body can still
+        // drive on_error with its own context (Python `_handle_add` parity).
+        let mut ctx = self.request_context(meta.clone());
         let payload = match inbound_payload(single.data, &meta.headers) {
             Ok(payload) => payload,
-            Err(error) => return Outcome::Reply(error_response(uid, &error)),
+            Err(error) => {
+                // Python CB parity: the on_error hooks run for observation
+                // only — `run_on_error`'s replacement is discarded and the
+                // add fails with the original error, its ctx-accumulated
+                // headers riding the frame.
+                let backend = self.backend.read().await;
+                let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+                let _ = pipeline.notify_error(&ctx, &error).await;
+                return Outcome::Reply(error_response_with_ctx(uid, &error, &ctx));
+            }
         };
         let request = InboundRequest { payload, meta };
-        let mut ctx = self.request_context(request.meta.clone());
 
         let decoded = {
             let backend = self.backend.read().await;
             let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
-            pipeline.decode_stream(request, &mut ctx).await
+            pipeline.decode_stream_observe_only(request, &mut ctx).await
         };
         let input = match decoded {
             Ok(DecodedStream::Input(input)) => input,
             Ok(DecodedStream::Early(response) | DecodedStream::Recovered(response)) => {
                 return Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
             }
-            Err(error) => return Outcome::Reply(error_response(uid, &error)),
+            Err(error) => return Outcome::Reply(error_response_with_ctx(uid, &error, &ctx)),
         };
 
         let mut guard = self.cb.lock().await;
@@ -151,4 +162,9 @@ impl<B: Backend> RuntimeState<B> {
             .unwrap_or_else(|_| worker_sdk::wire::WorkerResponse::new(Bytes::new(), 200));
         ok_response(uid, response, None)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    include!("lifecycle_tests.rs");
 }

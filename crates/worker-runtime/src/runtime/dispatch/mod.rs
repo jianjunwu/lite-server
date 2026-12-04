@@ -451,6 +451,7 @@ fn inbound_payload(data: Bytes, headers: &Headers) -> Result<InboundPayload, Bac
         } else {
             serde_json::from_slice(&data).map_err(|e| {
                 BackendError::invalid_request(format!("invalid JSON in request body: {e}"))
+                    .with_code("invalid_json")
             })?
         };
         Ok(InboundPayload::Json(value))

@@ -280,8 +280,27 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     /// replacement comes back as [`DecodedStream::Recovered`].
     pub(crate) async fn decode_stream(
         &self,
+        request: InboundRequest,
+        ctx: &mut RequestContext,
+    ) -> Result<DecodedStream<B>, BackendError> {
+        self.decode_stream_with_policy(request, ctx, true).await
+    }
+
+    /// Decode for a lifecycle path whose Python counterpart discards error
+    /// replacements. Hooks still run for observation.
+    pub(crate) async fn decode_stream_observe_only(
+        &self,
+        request: InboundRequest,
+        ctx: &mut RequestContext,
+    ) -> Result<DecodedStream<B>, BackendError> {
+        self.decode_stream_with_policy(request, ctx, false).await
+    }
+
+    async fn decode_stream_with_policy(
+        &self,
         mut request: InboundRequest,
         ctx: &mut RequestContext,
+        allow_override: bool,
     ) -> Result<DecodedStream<B>, BackendError> {
         for callback in self.callbacks {
             match callback.before_decode_request(&mut request, ctx).await {
@@ -290,21 +309,13 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     return Ok(DecodedStream::Early(merge_ctx_headers(response, ctx)))
                 }
                 Err(error) => {
-                    return match self.notify_error(ctx, &error).await {
-                        Some(replacement) => Ok(DecodedStream::Recovered(replacement)),
-                        None => Err(error),
-                    };
+                    return self.decode_error(ctx, error, allow_override).await;
                 }
             }
         }
         let mut input = match self.backend.decode_request(request, ctx).await {
             Ok(input) => input,
-            Err(error) => {
-                return match self.notify_error(ctx, &error).await {
-                    Some(replacement) => Ok(DecodedStream::Recovered(replacement)),
-                    None => Err(error),
-                };
-            }
+            Err(error) => return self.decode_error(ctx, error, allow_override).await,
         };
         for callback in self.callbacks {
             match callback.after_decode_request(&mut input, ctx).await {
@@ -313,14 +324,24 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     return Ok(DecodedStream::Early(merge_ctx_headers(response, ctx)))
                 }
                 Err(error) => {
-                    return match self.notify_error(ctx, &error).await {
-                        Some(replacement) => Ok(DecodedStream::Recovered(replacement)),
-                        None => Err(error),
-                    };
+                    return self.decode_error(ctx, error, allow_override).await;
                 }
             }
         }
         Ok(DecodedStream::Input(input))
+    }
+
+    async fn decode_error(
+        &self,
+        ctx: &RequestContext,
+        error: BackendError,
+        allow_override: bool,
+    ) -> Result<DecodedStream<B>, BackendError> {
+        let replacement = self.notify_error(ctx, &error).await;
+        if allow_override {
+            return replacement.map(DecodedStream::Recovered).ok_or(error);
+        }
+        Err(error)
     }
 
     /// Decode → predict → encode for one request. A `map_error` override of

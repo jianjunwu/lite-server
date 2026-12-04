@@ -205,9 +205,24 @@ async fn open_and_collect<B: Backend>(
     stream_id: &str,
     data: Value,
 ) -> Vec<pb::Response> {
+    open_raw_and_collect(h, stream_id, &serde_json::to_vec(&data).unwrap()).await
+}
+
+/// Raw-bytes variant of [`open_and_collect`] for malformed open payloads.
+async fn open_raw_and_collect<B: Backend>(
+    h: &FallbackHarness<B>,
+    stream_id: &str,
+    data: &[u8],
+) -> Vec<pb::Response> {
     let state = h.state.clone();
     let outbound = h.outbound.clone();
-    let request = stream_request(stream_id, open_action(data, false, false));
+    let action = pb::stream_request::Action::Open(pb::StreamOpen {
+        data: Bytes::copy_from_slice(data),
+        meta: Some(pb::RequestMeta::default()),
+        decoupled: None,
+        bidi: None,
+    });
+    let request = stream_request(stream_id, action);
     state.handle_stream(request, &outbound).await;
 
     let mut frames = Vec::new();

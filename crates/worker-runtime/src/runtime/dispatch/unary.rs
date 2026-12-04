@@ -12,6 +12,18 @@ impl<B: Backend> RuntimeState<B> {
         let meta = request_meta(&self.config, meta);
         let ctx_meta = meta.clone();
 
+        // The server has already returned to the client at the deadline;
+        // running the backend now only burns compute whose result nobody can
+        // receive. Python `_handle_request_async` parity: this 504 precedes
+        // everything, including the health probe — a probe whose deadline
+        // already passed answers 504, not a synthetic Ok.
+        if deadline_passed(&meta) {
+            return error_response(
+                uid,
+                &BackendError::deadline_exceeded("request deadline elapsed before dispatch"),
+            );
+        }
+
         if meta.is_health_probe() {
             return ok_response(
                 uid,
@@ -19,16 +31,6 @@ impl<B: Backend> RuntimeState<B> {
                     |_| worker_sdk::wire::WorkerResponse::new(Bytes::from_static(b"{}"), 200),
                 ),
                 None,
-            );
-        }
-
-        // The server has already returned to the client at the deadline;
-        // running the backend now only burns compute whose result nobody can
-        // receive.
-        if deadline_passed(&meta) {
-            return error_response(
-                uid,
-                &BackendError::deadline_exceeded("request deadline elapsed before dispatch"),
             );
         }
 
@@ -398,6 +400,73 @@ mod tests {
             single.status.as_ref().map(|s| s.message.as_str()),
             Some("504")
         );
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_precedes_the_health_probe() {
+        let called = Arc::new(AtomicBool::new(false));
+        let state = state(called.clone());
+        let meta = pb::RequestMeta {
+            request_id: "probe-deadline".to_string(),
+            deadline_unix_ns: Some(1),
+            headers: [(
+                worker_sdk::wire::HEALTH_PROBE_HEADER.to_string(),
+                worker_sdk::wire::HEALTH_PROBE_VALUE.to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let response = state
+            .handle_single(
+                "probe-deadline".to_string(),
+                Some(&meta),
+                pb::SingleRequest { data: Bytes::new() },
+            )
+            .await;
+
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "an expired probe must not run the backend"
+        );
+        let Some(pb::response::Payload::Single(single)) = response.payload else {
+            panic!("expected a single response");
+        };
+        assert_eq!(
+            single.status_code, 504,
+            "Python parity: the pre-dispatch deadline 504 precedes the health \
+             probe shortcut"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_probe_without_a_deadline_answers_ok() {
+        let called = Arc::new(AtomicBool::new(false));
+        let state = state(called.clone());
+        let meta = pb::RequestMeta {
+            request_id: "probe-live".to_string(),
+            headers: [(
+                worker_sdk::wire::HEALTH_PROBE_HEADER.to_string(),
+                worker_sdk::wire::HEALTH_PROBE_VALUE.to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let response = state
+            .handle_single(
+                "probe-live".to_string(),
+                Some(&meta),
+                pb::SingleRequest { data: Bytes::new() },
+            )
+            .await;
+
+        assert!(!called.load(Ordering::SeqCst));
+        let Some(pb::response::Payload::Single(single)) = response.payload else {
+            panic!("expected a single response");
+        };
+        assert_eq!(single.status_code, 200);
+        assert_eq!(single.data.as_ref(), b"{}");
     }
 
     #[tokio::test]

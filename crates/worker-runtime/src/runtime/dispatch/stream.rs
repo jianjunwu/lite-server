@@ -243,7 +243,14 @@ impl<B: Backend> RuntimeState<B> {
             Err(error) => {
                 self.take_pending_commands(&stream_id);
                 self.remove_opening(&stream_id);
-                outbound.send(stream_error_response(stream_id, &error).encode_to_vec());
+                // The predict fallback ships its only chunk with is_final set
+                // (Python run_single's return path); every other shape ships
+                // an override through `_send_stream_early` (a plain chunk).
+                let predict_fallback = !open.decoupled.unwrap_or(false)
+                    && !open.bidi.unwrap_or(false)
+                    && !B::CAPABILITIES.stream;
+                self.fail_stream_open(&stream_id, meta, &error, predict_fallback, outbound)
+                    .await;
                 return;
             }
         };
@@ -322,6 +329,47 @@ impl<B: Backend> RuntimeState<B> {
             }
         }
         self.remove_stream(&stream_id);
+    }
+
+    /// Terminal handling for a stream open whose body failed to parse
+    /// (Python `_handle_stream_open_async` parity): the parse sits inside
+    /// the open handler's try, so a malformed payload still drives the
+    /// on_error hooks — a `map_error` replacement ships as the final chunk
+    /// followed by Done with zero tokens, otherwise the structured stream
+    /// error frame goes out — and close hooks observe Error. No session
+    /// ever registers for a failed open, so no bidi `on_close` runs (Python
+    /// calls the quiet close only to balance a completed `on_open`).
+    async fn fail_stream_open(
+        &self,
+        stream_id: &str,
+        meta: RequestMeta,
+        error: &BackendError,
+        predict_fallback: bool,
+        outbound: &Outbound,
+    ) {
+        let ctx = self.request_context(meta);
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+        match pipeline.notify_error(&ctx, error).await {
+            Some(replacement) => {
+                let frame = if predict_fallback {
+                    stream_final_chunk_frame(stream_id, replacement)
+                } else {
+                    stream_chunk_frame(stream_id, replacement)
+                };
+                outbound.send(frame.encode_to_vec());
+                outbound.send(
+                    stream_done_frame(stream_id, pb_stream_metrics(&self.metrics, 0))
+                        .encode_to_vec(),
+                );
+            }
+            None => {
+                outbound.send(stream_error_response(stream_id.to_string(), error).encode_to_vec());
+            }
+        }
+        pipeline
+            .notify_stream_close(&ctx, StreamCloseReason::Error)
+            .await;
     }
 
     /// Predict-once fallback for a backend without the stream capability
@@ -808,4 +856,5 @@ mod tests {
     include!("stream_metrics_tests.rs");
     include!("stream_fallback_tests.rs");
     include!("stream_bidi_tests.rs");
+    include!("stream_open_parse_tests.rs");
 }

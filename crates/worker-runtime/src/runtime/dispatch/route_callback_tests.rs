@@ -944,6 +944,7 @@ async fn unary_invalid_json_fires_on_error_before_any_hook() {
 
     let single = single_of(Outcome::Reply(response));
     assert_eq!(single.status_code, 400);
+    assert_eq!(single_body(&single)["error"]["code"], "invalid_json");
     assert_eq!(
         recorded_route(&h.events),
         vec!["a:on_error"],
