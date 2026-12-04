@@ -102,12 +102,7 @@
     },
     "tests/model_repository_test.rs": {
       "expires": "0.10.0",
-      "lines": 1413,
-      "owner": "E6"
-    },
-    "tests/worker_parity_e2e.rs": {
-      "expires": "0.10.0",
-      "lines": 1038,
+      "lines": 1412,
       "owner": "E6"
     }
   },

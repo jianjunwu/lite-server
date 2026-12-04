@@ -10,6 +10,9 @@
 
 #![cfg(unix)]
 
+mod common;
+
+use common::process_guard::{assert_no_repo_processes, TestServer};
 use futures::StreamExt;
 use lite_server::proto::liteserver as pb;
 use lite_server::proto::liteserver::{
@@ -20,7 +23,7 @@ use serde_json::{json, Value};
 use serial_test::serial;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -244,6 +247,32 @@ fn next_port() -> u16 {
     p
 }
 
+/// Write a Rust-backend model version: manifest, config, and the reference
+/// worker binary copied in as the declared executable.
+fn write_rust_model(repo: &std::path::Path, model: &str, extra_config: &str) {
+    let version = repo.join(model).join("1");
+    std::fs::create_dir_all(version.join("bin")).unwrap();
+    std::fs::write(version.join("worker.toml"), "name = \"echo\"\n").unwrap();
+    std::fs::write(
+        version.join("config.yaml"),
+        format!(
+            "backend: rust\n\
+             backend_manifest: worker.toml\n\
+             backend_executable: bin/echo-worker\n\
+             accelerator: cpu\n\
+             devices: 1\n\
+             workers_per_device: 1\n\
+             {extra_config}"
+        ),
+    )
+    .unwrap();
+    let destination = version.join("bin/echo-worker");
+    std::fs::copy(echo_worker_binary(), &destination).unwrap();
+    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&destination, permissions).unwrap();
+}
+
 fn unique_repo() -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -255,28 +284,11 @@ fn unique_repo() -> PathBuf {
     let python_version = repo.join("py_echo").join("1");
     std::fs::create_dir_all(&python_version).unwrap();
     std::fs::write(python_version.join("model.py"), MODEL_PY).unwrap();
-
-    let rust_version = repo.join("rust_echo").join("1");
-    std::fs::create_dir_all(rust_version.join("bin")).unwrap();
-    std::fs::write(rust_version.join("worker.toml"), "name = \"echo\"\n").unwrap();
-    std::fs::write(
-        rust_version.join("config.yaml"),
-        "backend: rust\n\
-         backend_manifest: worker.toml\n\
-         backend_executable: bin/echo-worker\n\
-         accelerator: cpu\n\
-         devices: 1\n\
-         workers_per_device: 1\n\
-         max_batch_size: 1\n\
-         batch_timeout: 0.0\n\
-         stream: true\n",
-    )
-    .unwrap();
-    let destination = rust_version.join("bin/echo-worker");
-    std::fs::copy(echo_worker_binary(), &destination).unwrap();
-    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&destination, permissions).unwrap();
+    write_rust_model(
+        &repo,
+        "rust_echo",
+        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: true\n",
+    );
 
     // Continuous-batching models are separate: enabling CB changes the whole
     // request pipeline for a version and would hide the unary/OpenAI paths.
@@ -284,28 +296,11 @@ fn unique_repo() -> PathBuf {
     std::fs::create_dir_all(&python_cb).unwrap();
     std::fs::write(python_cb.join("model.py"), MODEL_CB_PY).unwrap();
     std::fs::write(python_cb.join("config.yaml"), "continuous_batching: true\n").unwrap();
-
-    let rust_cb = repo.join("rust_cb").join("1");
-    std::fs::create_dir_all(rust_cb.join("bin")).unwrap();
-    std::fs::write(rust_cb.join("worker.toml"), "name = \"echo\"\n").unwrap();
-    std::fs::write(
-        rust_cb.join("config.yaml"),
-        "backend: rust\n\
-         backend_manifest: worker.toml\n\
-         backend_executable: bin/echo-worker\n\
-         accelerator: cpu\n\
-         devices: 1\n\
-         workers_per_device: 1\n\
-         max_batch_size: 2\n\
-         batch_timeout: 0.0\n\
-         continuous_batching: true\n",
-    )
-    .unwrap();
-    let destination = rust_cb.join("bin/echo-worker");
-    std::fs::copy(echo_worker_binary(), &destination).unwrap();
-    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&destination, permissions).unwrap();
+    write_rust_model(
+        &repo,
+        "rust_cb",
+        "max_batch_size: 2\nbatch_timeout: 0.0\ncontinuous_batching: true\n",
+    );
 
     // Custom routes get their own models: the route pipeline validates the
     // callback surface, and a global data callback with decode/predict hooks
@@ -318,29 +313,11 @@ fn unique_repo() -> PathBuf {
         "hot_reload: true\nhot_reload_patterns:\n  - \"*\"\n",
     )
     .unwrap();
-
-    let rust_routes = repo.join("rust_routes").join("1");
-    std::fs::create_dir_all(rust_routes.join("bin")).unwrap();
-    std::fs::write(rust_routes.join("worker.toml"), "name = \"echo\"\n").unwrap();
-    std::fs::write(
-        rust_routes.join("config.yaml"),
-        "backend: rust\n\
-         backend_manifest: worker.toml\n\
-         backend_executable: bin/echo-worker\n\
-         accelerator: cpu\n\
-         devices: 1\n\
-         workers_per_device: 1\n\
-         max_batch_size: 1\n\
-         batch_timeout: 0.0\n\
-         hot_reload: true\n\
-         hot_reload_patterns: [\"*\"]\n",
-    )
-    .unwrap();
-    let destination = rust_routes.join("bin/echo-worker");
-    std::fs::copy(echo_worker_binary(), &destination).unwrap();
-    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&destination, permissions).unwrap();
+    write_rust_model(
+        &repo,
+        "rust_routes",
+        "max_batch_size: 1\nbatch_timeout: 0.0\nhot_reload: true\nhot_reload_patterns: [\"*\"]\n",
+    );
 
     // Bidi lives on its own models: in the Python worker, a class that
     // implements `bidi_stream` routes every stream open through the bidi
@@ -348,112 +325,12 @@ fn unique_repo() -> PathBuf {
     let python_bidi = repo.join("py_bidi").join("1");
     std::fs::create_dir_all(&python_bidi).unwrap();
     std::fs::write(python_bidi.join("model.py"), MODEL_BIDI_PY).unwrap();
-
-    let rust_bidi = repo.join("rust_bidi").join("1");
-    std::fs::create_dir_all(rust_bidi.join("bin")).unwrap();
-    std::fs::write(rust_bidi.join("worker.toml"), "name = \"echo\"\n").unwrap();
-    std::fs::write(
-        rust_bidi.join("config.yaml"),
-        "backend: rust\n\
-         backend_manifest: worker.toml\n\
-         backend_executable: bin/echo-worker\n\
-         accelerator: cpu\n\
-         devices: 1\n\
-         workers_per_device: 1\n\
-         max_batch_size: 1\n\
-         batch_timeout: 0.0\n",
-    )
-    .unwrap();
-    let destination = rust_bidi.join("bin/echo-worker");
-    std::fs::copy(echo_worker_binary(), &destination).unwrap();
-    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&destination, permissions).unwrap();
-    repo
-}
-
-struct Server {
-    child: Option<Child>,
-    repo: PathBuf,
-}
-
-fn kill_repo_processes(repo: &std::path::Path) {
-    let repo = repo.to_string_lossy();
-    let output = Command::new("ps")
-        .args(["-axo", "pid=,args="])
-        .output()
-        .expect("list processes");
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if !line.contains(repo.as_ref()) {
-            continue;
-        }
-        if let Some(pid) = line
-            .split_whitespace()
-            .next()
-            .and_then(|pid| pid.parse::<i32>().ok())
-        {
-            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-    }
-}
-
-fn stop_server(mut child: Child, repo: &std::path::Path) {
-    let pid = child.id() as i32;
-    // Give the supervisor a bounded window to stop workers that may have
-    // detached from the core's process group before forcing core teardown.
-    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-                let _ = child.wait();
-                break;
-            }
-        }
-    }
-    // Rust workers may be outside the core group; the per-test repository is
-    // the final ownership key for cleaning up any detached survivors.
-    kill_repo_processes(repo);
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
-            stop_server(child, &self.repo);
-        }
-    }
-}
-
-fn repo_processes(repo: &std::path::Path) -> Vec<String> {
-    let repo = repo.to_string_lossy();
-    let output = Command::new("ps")
-        .args(["-axo", "args="])
-        .output()
-        .expect("list processes");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| line.contains(repo.as_ref()))
-        .map(str::to_owned)
-        .collect()
-}
-
-async fn assert_no_repo_processes(repo: &std::path::Path) {
-    for _ in 0..100 {
-        if repo_processes(repo).is_empty() {
-            return;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!(
-        "server processes still reference {}: {:?}",
-        repo.display(),
-        repo_processes(repo)
+    write_rust_model(
+        &repo,
+        "rust_bidi",
+        "max_batch_size: 1\nbatch_timeout: 0.0\n",
     );
+    repo
 }
 
 async fn wait_ready(base: &str, model: &str) {
@@ -478,7 +355,7 @@ async fn wait_ready(base: &str, model: &str) {
     panic!("model {model} did not become ready");
 }
 
-async fn boot() -> (Server, String, u16, PathBuf) {
+async fn boot() -> (TestServer, String, u16, PathBuf) {
     let port = next_port();
     let grpc_port = next_port();
     let repo = unique_repo();
@@ -548,15 +425,7 @@ async fn boot() -> (Server, String, u16, PathBuf) {
         );
         wait_ready(&base, model).await;
     }
-    (
-        Server {
-            child: Some(child),
-            repo: repo.clone(),
-        },
-        base,
-        grpc_port,
-        repo,
-    )
+    (TestServer::new(child, repo.clone()), base, grpc_port, repo)
 }
 
 async fn grpc_batch(port: u16, model: &str) -> Vec<Value> {

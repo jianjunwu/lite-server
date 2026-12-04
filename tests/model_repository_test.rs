@@ -15,12 +15,8 @@ use tokio::time::sleep;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn lite_server_bin() -> std::path::PathBuf {
-    project_root().join("target/debug/lite-server-core")
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/lite-server-core")
 }
 
 /// Per-process monotonic port allocator over block 20000-20099 (same scheme
@@ -72,7 +68,7 @@ impl Drop for ServerGuard {
 fn start_server(args: &[&str]) -> ServerGuard {
     let mut cmd = Command::new(lite_server_bin());
     cmd.arg("serve")
-        .current_dir(project_root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         // Nobody reads the child's stdout: a pipe would fill its 64KB buffer
         // and block the server on write (same rationale as integration_test.rs).
         .stdout(Stdio::null())

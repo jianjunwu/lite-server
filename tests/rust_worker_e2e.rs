@@ -9,11 +9,14 @@
 
 #![cfg(unix)]
 
+mod common;
+
+use common::process_guard::{assert_no_repo_processes, TestServer};
 use serde_json::{json, Value};
 use serial_test::serial;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -134,122 +137,33 @@ fn add_rust_model(repo: &std::path::Path, model: &str) {
     std::fs::set_permissions(&destination, permissions).unwrap();
 }
 
-struct ServerGuard {
-    child: Option<Child>,
-    repo: PathBuf,
-}
-
-impl ServerGuard {
-    fn start(args: &[&str]) -> Self {
-        let repo = args
-            .windows(2)
-            .find(|pair| pair[0] == "--model-repo")
-            .map(|pair| PathBuf::from(pair[1]))
-            .expect("server model repository");
-        let mut cmd = Command::new(lite_server_bin());
-        cmd.arg("serve")
-            .current_dir(project_root())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .env("LITESERVER_DIE_WITH_PARENT", "1");
-        for arg in args {
-            cmd.arg(arg);
-        }
-        if !args.contains(&"--threads") {
-            cmd.args(["--threads", "2"]);
-        }
-        // Keep the core in its own group so forced teardown cannot signal the
-        // test runner. Normal teardown still goes through the supervisor.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-        Self {
-            child: Some(cmd.spawn().expect("start server")),
-            repo,
-        }
+fn start_server(args: &[&str]) -> TestServer {
+    let repo = args
+        .windows(2)
+        .find(|pair| pair[0] == "--model-repo")
+        .map(|pair| PathBuf::from(pair[1]))
+        .expect("server model repository");
+    let mut cmd = Command::new(lite_server_bin());
+    cmd.arg("serve")
+        .current_dir(project_root())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .env("LITESERVER_DIE_WITH_PARENT", "1");
+    for arg in args {
+        cmd.arg(arg);
     }
-}
-
-fn kill_repo_processes(repo: &std::path::Path) {
-    let repo = repo.to_string_lossy();
-    let output = Command::new("ps")
-        .args(["-axo", "pid=,args="])
-        .output()
-        .expect("list processes");
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if !line.contains(repo.as_ref()) {
-            continue;
-        }
-        if let Some(pid) = line
-            .split_whitespace()
-            .next()
-            .and_then(|pid| pid.parse::<i32>().ok())
-        {
-            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
+    if !args.contains(&"--threads") {
+        cmd.args(["--threads", "2"]);
     }
-}
-
-fn stop_server(mut child: Child, repo: &std::path::Path) {
-    let pid = child.id() as i32;
-    // Rust workers can own separate process groups. A graceful core shutdown
-    // lets the supervisor terminate them; killing the core group cannot.
-    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-                let _ = child.wait();
-                break;
-            }
-        }
+    // Keep the core in its own group so forced teardown cannot signal the
+    // test runner. Normal teardown still goes through the supervisor.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
     }
-    // Detached workers survive the core group. The unique test repository is
-    // a precise final ownership boundary for forced cleanup.
-    kill_repo_processes(repo);
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
-            stop_server(child, &self.repo);
-        }
-    }
-}
-
-fn repo_processes(repo: &std::path::Path) -> Vec<String> {
-    let repo = repo.to_string_lossy();
-    let output = Command::new("ps")
-        .args(["-axo", "args="])
-        .output()
-        .expect("list processes");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| line.contains(repo.as_ref()))
-        .map(str::to_owned)
-        .collect()
-}
-
-async fn assert_no_repo_processes(repo: &std::path::Path) {
-    for _ in 0..100 {
-        if repo_processes(repo).is_empty() {
-            return;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!(
-        "server processes still reference {}: {:?}",
-        repo.display(),
-        repo_processes(repo)
-    );
+    TestServer::new(cmd.spawn().expect("start server"), repo)
 }
 
 async fn wait_for_server(port: u16) {
@@ -294,10 +208,10 @@ async fn wait_model_ready(base: &str, model: &str) {
     panic!("model {model} did not become ready");
 }
 
-async fn boot_with(model: &str, extra_config: &str) -> (ServerGuard, String, PathBuf) {
+async fn boot_with(model: &str, extra_config: &str) -> (TestServer, String, PathBuf) {
     let port = next_test_port();
     let repo = unique_repo(model, extra_config);
-    let server = ServerGuard::start(&[
+    let server = start_server(&[
         "--port",
         &port.to_string(),
         "--model-repo",
@@ -322,16 +236,16 @@ async fn boot_with(model: &str, extra_config: &str) -> (ServerGuard, String, Pat
     (server, base, repo)
 }
 
-async fn boot(model: &str) -> (ServerGuard, String) {
+async fn boot(model: &str) -> (TestServer, String) {
     let (server, base, _repo) = boot_with(model, "").await;
     (server, base)
 }
 
-async fn boot_with_grpc(model: &str, extra_config: &str) -> (ServerGuard, String, u16) {
+async fn boot_with_grpc(model: &str, extra_config: &str) -> (TestServer, String, u16) {
     let port = next_test_port();
     let grpc_port = next_test_port();
     let repo = unique_repo(model, extra_config);
-    let server = ServerGuard::start(&[
+    let server = start_server(&[
         "--port",
         &port.to_string(),
         "--grpc-port",
