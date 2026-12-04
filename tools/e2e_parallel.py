@@ -6,7 +6,8 @@ within-file execution stays serial (``--test-threads=1``). This runner adds
 one opt-in outer level of parallelism instead: it builds everything once,
 then runs at most one ``cargo test --test TARGET`` process per target,
 bounded by ``--jobs``. It never retries and never stops early; every
-scheduled target runs to completion so one run reports all failures.
+scheduled target runs to completion so one run reports all failures. Port
+ownership is validated by ``check_e2e_ports.py`` before the build starts.
 
 Usage:
     python tools/e2e_parallel.py                    # every tests/*.rs target
@@ -62,6 +63,11 @@ def build_env(base_env: dict, venv_bin: Path) -> dict:
     return env
 
 
+def print_progress(line: str) -> None:
+    # Redirected runs are logs too; do not hide progress in stdio buffering.
+    print(line, flush=True)
+
+
 def default_log_dir() -> Path:
     # Logs default to a fresh directory under /tmp, never the repo root, so a
     # run leaves no untracked files in the worktree.
@@ -112,7 +118,7 @@ class ParallelRunner:
         env: dict | None = None,
         popen_factory=subprocess.Popen,
         poll_interval: float = 0.1,
-        printer=print,
+        printer=print_progress,
     ):
         self.repo_root = repo_root
         self.log_dir = log_dir

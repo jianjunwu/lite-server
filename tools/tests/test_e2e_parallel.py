@@ -121,6 +121,11 @@ class SelectionTests(unittest.TestCase):
 
 
 class CommandTests(TempDirTestCase):
+    def test_progress_output_is_flushed(self):
+        with mock.patch("builtins.print") as output:
+            e2e.print_progress("START a")
+        output.assert_called_once_with("START a", flush=True)
+
     def test_target_command_keeps_within_file_serial(self):
         self.assertEqual(
             e2e.target_command("tls_test"),
