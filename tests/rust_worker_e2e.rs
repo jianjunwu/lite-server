@@ -11,6 +11,7 @@
 
 use serde_json::{json, Value};
 use serial_test::serial;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -149,6 +150,14 @@ impl ServerGuard {
         if !args.contains(&"--threads") {
             cmd.args(["--threads", "2"]);
         }
+        // Workers inherit the core's process group, so teardown can reap the
+        // whole tree instead of orphaning workers by killing only the core.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
         Self(Some(cmd.spawn().expect("start server")))
     }
 }
@@ -156,10 +165,38 @@ impl ServerGuard {
 impl Drop for ServerGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
+            let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.wait();
         }
     }
+}
+
+fn process_group_id(pid: u32) -> i32 {
+    let output = Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .output()
+        .expect("inspect server process group");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("numeric server process group")
+}
+
+async fn assert_process_group_reaped(pgid: i32) {
+    for _ in 0..100 {
+        let output = Command::new("ps")
+            .args(["-axo", "pgid="])
+            .output()
+            .expect("list process groups");
+        let alive = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.trim().parse::<i32>() == Ok(pgid));
+        if !alive {
+            return;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    panic!("server process group {pgid} still has live members");
 }
 
 async fn wait_for_server(port: u16) {
@@ -303,7 +340,10 @@ async fn rust_worker_serves_unary_and_reports_ready() {
         "{body}"
     );
 
+    let server_pid = server.0.as_ref().unwrap().id();
+    let pgid = process_group_id(server_pid);
     drop(server);
+    assert_process_group_reaped(pgid).await;
 }
 
 #[tokio::test]

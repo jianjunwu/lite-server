@@ -18,6 +18,7 @@ use lite_server::proto::liteserver::{
 use lite_server::streaming::lpm;
 use serde_json::{json, Value};
 use serial_test::serial;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -376,10 +377,38 @@ struct Server(Option<Child>);
 impl Drop for Server {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
+            let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.wait();
         }
     }
+}
+
+fn process_group_id(pid: u32) -> i32 {
+    let output = Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .output()
+        .expect("inspect server process group");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("numeric server process group")
+}
+
+async fn assert_process_group_reaped(pgid: i32) {
+    for _ in 0..100 {
+        let output = Command::new("ps")
+            .args(["-axo", "pgid="])
+            .output()
+            .expect("list process groups");
+        let alive = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.trim().parse::<i32>() == Ok(pgid));
+        if !alive {
+            return;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    panic!("server process group {pgid} still has live members");
 }
 
 async fn wait_ready(base: &str, model: &str) {
@@ -421,6 +450,14 @@ async fn boot() -> (Server, String, u16, PathBuf) {
         .env("LITESERVER_DIE_WITH_PARENT", "1");
     if let Some(python) = python_interpreter() {
         command.env("LITESERVER_PYTHON", python);
+    }
+    // Both worker runtimes inherit this group; dropping the server must reap
+    // them together with the core rather than leaving orphan workers behind.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
     }
     let child = command.spawn().expect("start core");
 
@@ -1161,5 +1198,8 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     assert_eq!(python[1]["chunk"], "hi");
     assert_eq!(python[2]["closed"], true);
 
+    let server_pid = server.0.as_ref().unwrap().id();
+    let pgid = process_group_id(server_pid);
     drop(server);
+    assert_process_group_reaped(pgid).await;
 }
