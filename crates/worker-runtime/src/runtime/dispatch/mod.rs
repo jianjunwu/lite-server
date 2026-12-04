@@ -28,7 +28,9 @@ use worker_sdk::sender::{
 };
 use worker_sdk::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
 
-use super::pipeline::{DecodedStream, Pipeline};
+use super::pipeline::{
+    deadline_passed, wait_for_deadline, DecodedStream, Pipeline, StreamTermination,
+};
 use super::Outbound;
 
 mod batch;
@@ -360,20 +362,6 @@ async fn notify_error<B: Backend>(
     let backend = state.backend.read().await;
     let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
     pipeline.notify_error(ctx, error).await;
-}
-
-fn deadline_passed(meta: &RequestMeta) -> bool {
-    match meta.deadline_unix_ns {
-        Some(deadline) => now_ns() >= deadline,
-        None => false,
-    }
-}
-
-fn now_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos() as i64)
-        .unwrap_or_default()
 }
 
 // ===== Request decoding =====
@@ -771,6 +759,31 @@ pub(crate) fn stream_error_response(stream_id: String, error: &BackendError) -> 
             payload: Some(pb::stream_response::Payload::Error(pb::StreamError {
                 message: serde_json::to_string(&body)
                     .unwrap_or_else(|_| error.message().to_string()),
+            })),
+        })),
+    }
+}
+
+/// Mid-stream deadline cut frame (Python parity): the streaming consumers
+/// report a spent deadline as error type `deadline_exceeded` with a null
+/// code — a different shape from the unary pre-dispatch 504 frame.
+fn stream_deadline_error_frame(stream_id: &str) -> pb::Response {
+    let body = serde_json::json!({
+        "error": {
+            "type": "deadline_exceeded",
+            "message": "deadline exceeded",
+            "code": serde_json::Value::Null,
+            "param": serde_json::Value::Null,
+        }
+    });
+    pb::Response {
+        uid: format!("stream-error-{stream_id}"),
+        metrics: None,
+        payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::stream_response::Payload::Error(pb::StreamError {
+                message: serde_json::to_string(&body)
+                    .unwrap_or_else(|_| "deadline exceeded".to_string()),
             })),
         })),
     }

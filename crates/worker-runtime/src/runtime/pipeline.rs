@@ -10,13 +10,49 @@ use worker_backend::callback::{Callback, CallbackFlow, StreamCloseReason};
 use worker_sdk::context::{BatchContext, RequestContext};
 use worker_sdk::error::BackendError;
 use worker_sdk::metrics::MetricsHandle;
-use worker_sdk::wire::{InboundRequest, WorkerResponse};
+use worker_sdk::wire::{InboundRequest, RequestMeta, WorkerResponse};
+
+/// True when the request's absolute deadline (UNIX ns) has passed.
+pub(crate) fn deadline_passed(meta: &RequestMeta) -> bool {
+    match meta.deadline_unix_ns {
+        Some(deadline) => now_ns() >= deadline,
+        None => false,
+    }
+}
+
+/// Resolve once the request deadline passes; never resolves without one, so
+/// it can sit in a `select!` next to the chunk wait unconditionally.
+pub(crate) async fn wait_for_deadline(meta: &RequestMeta) {
+    let Some(deadline) = meta.deadline_unix_ns else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let remaining = deadline.saturating_sub(now_ns()).max(0) as u64;
+    tokio::time::sleep(std::time::Duration::from_nanos(remaining)).await;
+}
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as i64)
+        .unwrap_or_default()
+}
 
 /// Result of decoding a model-controlled stream request.
 pub(crate) enum DecodedStream<B: Backend> {
     Input(B::Input),
     /// A callback short-circuited with a ready response.
     Early(WorkerResponse),
+}
+
+/// How a regular stream finished without a backend error.
+///
+/// The runtime deadline is separate from `BackendError` so a model that
+/// returns its own `deadline_exceeded` error keeps the generic error contract.
+pub(crate) enum StreamTermination {
+    Done,
+    Cancelled,
+    Deadline,
 }
 
 /// Runs one request through the backend pipeline and callback chain.
@@ -186,13 +222,14 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     ///
     /// Every terminal path fires `on_stream_close` exactly once: `Done` after
     /// the stream is exhausted, `Cancel` when the cancellation token flips,
-    /// and `Error` on a failure. A cancelled stream emits no terminal frame.
+    /// and `Error` on a failure or a deadline cut. The termination tells the
+    /// caller whether to emit Done, nothing, or the runtime deadline frame.
     pub(crate) async fn run_stream<F>(
         &self,
         mut request: InboundRequest,
         ctx: &mut RequestContext,
         mut emit: F,
-    ) -> Result<(), BackendError>
+    ) -> Result<StreamTermination, BackendError>
     where
         F: FnMut(WorkerResponse),
     {
@@ -202,7 +239,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 Ok(CallbackFlow::Respond(response)) => {
                     emit(merge_ctx_headers(response, ctx));
                     self.notify_stream_close(ctx, StreamCloseReason::Done).await;
-                    return Ok(());
+                    return Ok(StreamTermination::Done);
                 }
                 Err(error) => {
                     self.notify_error(ctx, &error).await;
@@ -228,7 +265,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 Ok(CallbackFlow::Respond(response)) => {
                     emit(merge_ctx_headers(response, ctx));
                     self.notify_stream_close(ctx, StreamCloseReason::Done).await;
-                    return Ok(());
+                    return Ok(StreamTermination::Done);
                 }
                 Err(error) => {
                     self.notify_error(ctx, &error).await;
@@ -241,11 +278,39 @@ impl<'a, B: Backend> Pipeline<'a, B> {
 
         let mut stream = self.backend.stream(input, ctx);
         use futures::StreamExt;
-        while let Some(item) = stream.next().await {
+        loop {
+            // Cancellation and the deadline are checked between chunks, and
+            // the wait for the next chunk is interruptible so a parked
+            // generator cannot outlive either. `biased` keeps the outcome
+            // deterministic when a chunk and a terminal condition are ready
+            // together: the chunk is taken first, then the checks below
+            // decide whether it may ship (Python ships the chunk that
+            // crosses the deadline, and never ships after a cancel).
+            let item = tokio::select! {
+                biased;
+                item = stream.next() => item,
+                _ = ctx.cancellation.cancelled() => {
+                    self.notify_stream_close(ctx, StreamCloseReason::Cancel)
+                        .await;
+                    return Ok(StreamTermination::Cancelled);
+                }
+                _ = wait_for_deadline(&ctx.meta) => {
+                    // A spent deadline is an abnormal termination (Python
+                    // parity): the caller emits the deadline stream error
+                    // frame; the close reason is `Error`, and the on_error
+                    // hooks stay silent (no exception was raised).
+                    self.notify_stream_close(ctx, StreamCloseReason::Error)
+                        .await;
+                    return Ok(StreamTermination::Deadline);
+                }
+            };
+            let Some(item) = item else {
+                break;
+            };
             if ctx.is_cancelled() {
                 self.notify_stream_close(ctx, StreamCloseReason::Cancel)
                     .await;
-                return Ok(());
+                return Ok(StreamTermination::Cancelled);
             }
             let output = match item {
                 Ok(output) => output,
@@ -265,9 +330,14 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     return Err(error);
                 }
             }
+            if deadline_passed(&ctx.meta) {
+                self.notify_stream_close(ctx, StreamCloseReason::Error)
+                    .await;
+                return Ok(StreamTermination::Deadline);
+            }
         }
         self.notify_stream_close(ctx, StreamCloseReason::Done).await;
-        Ok(())
+        Ok(StreamTermination::Done)
     }
 
     pub(crate) async fn notify_stream_close(
