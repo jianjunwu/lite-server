@@ -18,6 +18,10 @@ use worker_sdk::wire::WorkerResponse;
 /// chunk — the wire shape of a model wrapping up inside a grace window.
 struct Probe {
     release: Arc<Notify>,
+    /// Model-held sender clones, stashed so tests can push after the
+    /// runtime reclaimed the stream.
+    decoupled_stash: Arc<Mutex<Option<DecoupledSender<Value>>>>,
+    bidi_stash: Arc<Mutex<Option<BidiSender<Value>>>>,
 }
 
 impl Backend for Probe {
@@ -106,6 +110,7 @@ impl Backend for Probe {
         ctx: &RequestContext,
         sender: DecoupledSender<Self::Output>,
     ) -> Result<(), BackendError> {
+        *self.decoupled_stash.lock().unwrap() = Some(sender.clone());
         let gate = input
             .get("gate")
             .and_then(Value::as_str)
@@ -133,19 +138,29 @@ impl Backend for Probe {
         &self,
         _ctx: &RequestContext,
     ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
-        Ok(Box::new(ProbeBidi))
+        Ok(Box::new(ProbeBidi {
+            stash: self.bidi_stash.clone(),
+        }))
     }
 }
 
-struct ProbeBidi;
+struct ProbeBidi {
+    stash: Arc<Mutex<Option<BidiSender<Value>>>>,
+}
 
 #[async_trait::async_trait]
 impl BidiSession<Value> for ProbeBidi {
     async fn on_chunk(
         &mut self,
-        _chunk: BidiChunk,
+        chunk: BidiChunk,
         out: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
+        // Only marker chunks stash a sender clone: a held clone keeps the
+        // output channel open, so an unconditional stash would park the
+        // drain join of every bidi test that closes its session.
+        if chunk.data.windows(5).any(|window| window == b"stash") {
+            *self.stash.lock().unwrap() = Some(out.clone());
+        }
         out.send(json!({ "echo": true })).await
     }
 }
@@ -298,18 +313,31 @@ struct Harness {
     closes: UnboundedReceiver<StreamCloseReason>,
     openai_drops: UnboundedReceiver<&'static str>,
     release: Arc<Notify>,
+    decoupled_stash: Arc<Mutex<Option<DecoupledSender<Value>>>>,
+    bidi_stash: Arc<Mutex<Option<BidiSender<Value>>>>,
     _zmq: zmq::Context,
 }
 
 fn harness() -> Harness {
+    harness_with(Vec::new())
+}
+
+/// Harness with extra callbacks registered after the close recorder.
+fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
     let release = Arc::new(Notify::new());
     let (close_tx, closes) = tokio::sync::mpsc::unbounded_channel();
     let (drop_tx, openai_drops) = tokio::sync::mpsc::unbounded_channel();
+    let decoupled_stash = Arc::new(Mutex::new(None));
+    let bidi_stash = Arc::new(Mutex::new(None));
+    let mut callbacks: Vec<Arc<dyn Callback<Probe>>> = vec![Arc::new(CloseRecorder(close_tx))];
+    callbacks.extend(extra);
     let state = Arc::new(RuntimeState {
         backend: Arc::new(tokio::sync::RwLock::new(Probe {
             release: release.clone(),
+            decoupled_stash: decoupled_stash.clone(),
+            bidi_stash: bidi_stash.clone(),
         })),
-        callbacks: Arc::new(vec![Arc::new(CloseRecorder(close_tx))]),
+        callbacks: Arc::new(callbacks),
         metrics: MetricsHandle::default(),
         config: worker_sdk::context::WorkerConfig::default(),
         streams: Mutex::new(HashMap::new()),
@@ -333,6 +361,8 @@ fn harness() -> Harness {
         closes,
         openai_drops,
         release,
+        decoupled_stash,
+        bidi_stash,
         _zmq: zmq_context,
     }
 }

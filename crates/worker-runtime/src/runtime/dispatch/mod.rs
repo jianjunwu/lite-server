@@ -29,7 +29,7 @@ use worker_sdk::sender::{
 use worker_sdk::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
 
 use super::pipeline::{
-    deadline_passed, wait_for_deadline, DecodedStream, Pipeline, StreamTermination,
+    deadline_passed, wait_for_deadline, ChunkOutcome, DecodedStream, Pipeline, StreamTermination,
 };
 use super::Outbound;
 
@@ -535,15 +535,16 @@ fn split_binary_inputs(
     Ok(result)
 }
 
-/// Encode one output produced by a model-controlled stream.
-async fn encode_stream_output<B: Backend>(
+/// Run one model-controlled stream output through the shared per-chunk
+/// callback tail (`after_predict` → encode → `after_encode_response`).
+async fn process_stream_output<B: Backend>(
     state: &Arc<RuntimeState<B>>,
     output: B::Output,
-    ctx: &RequestContext,
-) -> Result<worker_sdk::wire::WorkerResponse, BackendError> {
+    ctx: &mut RequestContext,
+) -> Result<ChunkOutcome, BackendError> {
     let backend = state.backend.read().await;
     let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
-    pipeline.encode_output(output, ctx).await
+    pipeline.process_chunk(output, ctx).await
 }
 
 /// Fire `on_stream_close` exactly once for a model-controlled stream.

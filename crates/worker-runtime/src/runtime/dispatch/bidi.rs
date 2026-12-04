@@ -6,6 +6,10 @@ use super::*;
 /// the session cleanly, `error()` fails it. Mirrors `DecoupledEvent`.
 enum BidiTerminal {
     Close,
+    /// An `after_predict` hook short-circuited: the early response already
+    /// shipped as the final chunk, so `on_close` runs quietly (its pushes
+    /// are dropped) and the session ends with Done.
+    EarlyClose,
     Error(BackendError),
 }
 
@@ -87,7 +91,7 @@ impl<B: Backend> RuntimeState<B> {
             let mut error: Option<BackendError> = None;
 
             let drain_state = Arc::clone(&state);
-            let drain_ctx = ctx.clone();
+            let mut drain_ctx = ctx.clone();
             let drain_out = out.clone();
             let drain_cancel = cancellation.clone();
             let drain_sid = sid.clone();
@@ -120,9 +124,25 @@ impl<B: Backend> RuntimeState<B> {
                     }
                     match event {
                         BidiEvent::Item(output) => {
-                            match encode_stream_output(&drain_state, output, &drain_ctx).await {
-                                Ok(response) => drain_out
+                            match process_stream_output(&drain_state, output, &mut drain_ctx).await
+                            {
+                                Ok(ChunkOutcome::Emit(response)) => drain_out
                                     .send(stream_chunk_frame(&drain_sid, response).encode_to_vec()),
+                                Ok(ChunkOutcome::Early(response)) => {
+                                    drain_out.send(
+                                        stream_chunk_frame(&drain_sid, response).encode_to_vec(),
+                                    );
+                                    // The early response is the final chunk:
+                                    // stop draining so nothing queued behind
+                                    // it ships, and ask the session task to
+                                    // close. try_send because a full buffer
+                                    // means a terminal is already pending —
+                                    // blocking here could deadlock the drain
+                                    // join if the session exits its loop
+                                    // without consuming it.
+                                    let _ = terminal_tx.try_send(BidiTerminal::EarlyClose);
+                                    return None;
+                                }
                                 Err(encode_error) => return Some(encode_error),
                             }
                         }
@@ -187,6 +207,13 @@ impl<B: Backend> RuntimeState<B> {
                                 error = Some(close_error);
                                 reason = StreamCloseReason::Error;
                             }
+                            break;
+                        }
+                        SessionEvent::Terminal(BidiTerminal::EarlyClose) => {
+                            // The early chunk is already on the wire; on_close
+                            // stays balanced but quiet (Python parity) and the
+                            // session ends with Done.
+                            let _ = session.on_close(&sender).await;
                             break;
                         }
                         SessionEvent::Terminal(BidiTerminal::Error(event_error)) => {

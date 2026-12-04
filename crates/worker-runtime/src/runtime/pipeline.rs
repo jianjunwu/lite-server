@@ -55,6 +55,15 @@ pub(crate) enum StreamTermination {
     Deadline,
 }
 
+/// What one streamed output became after the callback chain.
+pub(crate) enum ChunkOutcome {
+    /// Encoded chunk ready for the wire.
+    Emit(WorkerResponse),
+    /// An `after_predict` hook short-circuited with a ready response: it
+    /// ships as the final chunk and the stream ends cleanly with Done.
+    Early(WorkerResponse),
+}
+
 /// Runs one request through the backend pipeline and callback chain.
 pub(crate) struct Pipeline<'a, B: Backend> {
     backend: &'a B,
@@ -104,6 +113,36 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
         }
         Ok(response)
+    }
+
+    /// Run the per-output tail shared by every streaming shape:
+    /// `after_predict` → `encode_response` → `after_encode_response`, in
+    /// callback registration order (Python `Pipeline.postprocess` parity).
+    ///
+    /// A hook failure fires `on_error` and returns the error; the caller
+    /// owns the terminal frame and `on_stream_close`. An `after_predict`
+    /// `Respond` comes back as [`ChunkOutcome::Early`] so the caller can
+    /// ship it as the final chunk and close the stream with Done.
+    pub(crate) async fn process_chunk(
+        &self,
+        mut output: B::Output,
+        ctx: &mut RequestContext,
+    ) -> Result<ChunkOutcome, BackendError> {
+        for callback in self.callbacks {
+            match callback.after_predict(&mut output, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => {
+                    return Ok(ChunkOutcome::Early(merge_ctx_headers(response, ctx)))
+                }
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    return Err(error);
+                }
+            }
+        }
+        self.encode_output(output, ctx)
+            .await
+            .map(ChunkOutcome::Emit)
     }
 
     /// Decode one inbound request for a model-controlled stream, running the
@@ -183,39 +222,19 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
         }
 
-        let mut output = match self.backend.predict(input, ctx).await {
+        let output = match self.backend.predict(input, ctx).await {
             Ok(output) => output,
             Err(error) => {
                 self.notify_error(ctx, &error).await;
                 return Err(error);
             }
         };
-        for callback in self.callbacks {
-            match callback.after_predict(&mut output, ctx).await {
-                Ok(CallbackFlow::Continue) => {}
-                Ok(CallbackFlow::Respond(response)) => return Ok(merge_ctx_headers(response, ctx)),
-                Err(error) => {
-                    self.notify_error(ctx, &error).await;
-                    return Err(error);
-                }
-            }
+        // A unary early response and a normal response share one reply
+        // shape, so both outcomes collapse to the response.
+        match self.process_chunk(output, ctx).await {
+            Ok(ChunkOutcome::Emit(response)) | Ok(ChunkOutcome::Early(response)) => Ok(response),
+            Err(error) => Err(error),
         }
-
-        let response = match self.backend.encode_response(output, ctx).await {
-            Ok(response) => merge_ctx_headers(response, ctx),
-            Err(error) => {
-                self.notify_error(ctx, &error).await;
-                return Err(error);
-            }
-        };
-        let mut response = response;
-        for callback in self.callbacks {
-            if let Err(error) = callback.after_encode_response(&mut response, ctx).await {
-                self.notify_error(ctx, &error).await;
-                return Err(error);
-            }
-        }
-        Ok(response)
     }
 
     /// Decode → stream → encode each yielded output.
@@ -276,7 +295,11 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
         }
 
-        let mut stream = self.backend.stream(input, ctx);
+        // The backend stream borrows its context for its whole lifetime, so
+        // it gets a snapshot; the callback chain keeps the live context —
+        // `after_predict` takes it by `&mut` between chunks.
+        let stream_ctx = ctx.clone();
+        let mut stream = self.backend.stream(input, &stream_ctx);
         use futures::StreamExt;
         loop {
             // Cancellation and the deadline are checked between chunks, and
@@ -321,10 +344,16 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     return Err(error);
                 }
             };
-            match self.backend.encode_response(output, ctx).await {
-                Ok(response) => emit(merge_ctx_headers(response, ctx)),
+            match self.process_chunk(output, ctx).await {
+                Ok(ChunkOutcome::Emit(response)) => emit(response),
+                Ok(ChunkOutcome::Early(response)) => {
+                    // The early response is the final chunk: the stream ends
+                    // cleanly with one Done and later chunks never ship.
+                    emit(response);
+                    self.notify_stream_close(ctx, StreamCloseReason::Done).await;
+                    return Ok(StreamTermination::Done);
+                }
                 Err(error) => {
-                    self.notify_error(ctx, &error).await;
                     self.notify_stream_close(ctx, StreamCloseReason::Error)
                         .await;
                     return Err(error);
@@ -591,10 +620,13 @@ mod tests {
 
         fn stream<'a>(
             &'a self,
-            _input: Self::Input,
+            input: Self::Input,
             _ctx: &'a RequestContext,
         ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
-            Box::pin(futures::stream::iter([Ok(json!({"chunk": 1}))]))
+            let chunks = input.get("chunks").and_then(Value::as_i64).unwrap_or(1);
+            Box::pin(futures::stream::iter(
+                (0..chunks).map(|index| Ok(json!({ "chunk": index }))),
+            ))
         }
     }
 
@@ -781,6 +813,279 @@ mod tests {
                 .filter(|event| **event == "on_stream_close")
                 .count(),
             1
+        );
+    }
+
+    /// Per-chunk probe: records hook order, mutates the output/response,
+    /// and can short-circuit or fail at a chosen call index.
+    struct ChunkHook {
+        label: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+        respond_at: Option<usize>,
+        fail_predict_at: Option<usize>,
+        fail_encode_at: Option<usize>,
+        predict_calls: Mutex<usize>,
+        encode_calls: Mutex<usize>,
+    }
+
+    fn chunk_hook(
+        label: &'static str,
+        events: &Arc<Mutex<Vec<String>>>,
+        respond_at: Option<usize>,
+        fail_predict_at: Option<usize>,
+        fail_encode_at: Option<usize>,
+    ) -> Arc<ChunkHook> {
+        Arc::new(ChunkHook {
+            label,
+            events: Arc::clone(events),
+            respond_at,
+            fail_predict_at,
+            fail_encode_at,
+            predict_calls: Mutex::new(0),
+            encode_calls: Mutex::new(0),
+        })
+    }
+
+    fn bump(calls: &Mutex<usize>) -> usize {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        *calls - 1
+    }
+
+    #[async_trait::async_trait]
+    impl Callback<Echo> for ChunkHook {
+        async fn after_predict(
+            &self,
+            output: &mut Value,
+            ctx: &mut RequestContext,
+        ) -> Result<CallbackFlow, BackendError> {
+            let call = bump(&self.predict_calls);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:after_predict:{call}", self.label));
+            if self.fail_predict_at == Some(call) {
+                return Err(BackendError::internal("predict hook rejected the chunk"));
+            }
+            if self.respond_at == Some(call) {
+                let response = WorkerResponse::json(&json!({"early": call}))
+                    .map_err(|error| BackendError::internal(error.to_string()))?;
+                return Ok(CallbackFlow::Respond(response));
+            }
+            if let Some(object) = output.as_object_mut() {
+                object.insert("predicted_by".to_string(), json!(self.label));
+            }
+            ctx.response_headers
+                .insert(format!("x-{}", self.label), "1".to_string());
+            Ok(CallbackFlow::Continue)
+        }
+
+        async fn after_encode_response(
+            &self,
+            response: &mut WorkerResponse,
+            _ctx: &RequestContext,
+        ) -> Result<(), BackendError> {
+            let call = bump(&self.encode_calls);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:after_encode:{call}", self.label));
+            if self.fail_encode_at == Some(call) {
+                return Err(BackendError::internal("encode hook rejected the chunk"));
+            }
+            response
+                .headers
+                .insert(format!("x-encoded-{}", self.label), "1");
+            Ok(())
+        }
+
+        async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:on_error", self.label));
+        }
+
+        async fn on_stream_close(&self, _ctx: &RequestContext, reason: StreamCloseReason) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:close:{reason:?}", self.label));
+        }
+    }
+
+    fn recorded(events: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        events.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn stream_chunks_run_the_post_predict_chain_in_registration_order() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![
+            chunk_hook("a", &events, None, None, None),
+            chunk_hook("b", &events, None, None, None),
+        ];
+        let backend = Echo;
+        let metrics = MetricsHandle::new();
+        let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+        let mut ctx = RequestContext::default();
+        let mut chunks = Vec::new();
+
+        let termination = pipeline
+            .run_stream(request(json!({"chunks": 2})), &mut ctx, |response| {
+                chunks.push(response)
+            })
+            .await
+            .expect("stream");
+
+        assert!(matches!(termination, StreamTermination::Done));
+        assert_eq!(chunks.len(), 2);
+        for (index, chunk) in chunks.iter().enumerate() {
+            let body: Value = serde_json::from_slice(&chunk.data).unwrap();
+            assert_eq!(body["chunk"], json!(index));
+            assert_eq!(
+                body["predicted_by"],
+                json!("b"),
+                "every chunk passes through after_predict"
+            );
+            assert_eq!(chunk.headers.get("x-encoded-a"), Some("1"));
+            assert_eq!(chunk.headers.get("x-encoded-b"), Some("1"));
+            assert_eq!(
+                chunk.headers.get("x-a"),
+                Some("1"),
+                "callback ctx headers merge into every chunk"
+            );
+            assert_eq!(chunk.headers.get("x-b"), Some("1"));
+        }
+        assert_eq!(
+            recorded(&events),
+            vec![
+                "a:after_predict:0",
+                "b:after_predict:0",
+                "a:after_encode:0",
+                "b:after_encode:0",
+                "a:after_predict:1",
+                "b:after_predict:1",
+                "a:after_encode:1",
+                "b:after_encode:1",
+                "a:close:Done",
+                "b:close:Done",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_predict_respond_hook_ends_the_stream_with_the_early_chunk() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callbacks: Vec<Arc<dyn Callback<Echo>>> =
+            vec![chunk_hook("a", &events, Some(1), None, None)];
+        let backend = Echo;
+        let metrics = MetricsHandle::new();
+        let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+        let mut ctx = RequestContext::default();
+        let mut chunks = Vec::new();
+
+        let termination = pipeline
+            .run_stream(request(json!({"chunks": 3})), &mut ctx, |response| {
+                chunks.push(response)
+            })
+            .await
+            .expect("stream");
+
+        assert!(matches!(termination, StreamTermination::Done));
+        let bodies: Vec<Value> = chunks
+            .iter()
+            .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                json!({"chunk": 0, "predicted_by": "a"}),
+                json!({"early": 1}),
+            ],
+            "the early response is the final chunk; later chunks never ship"
+        );
+        assert_eq!(
+            recorded(&events),
+            vec![
+                "a:after_predict:0",
+                "a:after_encode:0",
+                "a:after_predict:1",
+                "a:close:Done",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_encode_hook_error_suppresses_the_chunk_and_fails_the_stream() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callbacks: Vec<Arc<dyn Callback<Echo>>> =
+            vec![chunk_hook("a", &events, None, None, Some(1))];
+        let backend = Echo;
+        let metrics = MetricsHandle::new();
+        let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+        let mut ctx = RequestContext::default();
+        let mut chunks = Vec::new();
+
+        let error = match pipeline
+            .run_stream(request(json!({"chunks": 3})), &mut ctx, |response| {
+                chunks.push(response)
+            })
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("expected the encode hook error to fail the stream"),
+        };
+
+        assert_eq!(error.message(), "encode hook rejected the chunk");
+        let bodies: Vec<Value> = chunks
+            .iter()
+            .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![json!({"chunk": 0, "predicted_by": "a"})],
+            "the rejected chunk must not be emitted"
+        );
+        assert_eq!(
+            recorded(&events),
+            vec![
+                "a:after_predict:0",
+                "a:after_encode:0",
+                "a:after_predict:1",
+                "a:after_encode:1",
+                "a:on_error",
+                "a:close:Error",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_predict_hook_error_fails_the_stream_before_the_chunk() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callbacks: Vec<Arc<dyn Callback<Echo>>> =
+            vec![chunk_hook("a", &events, None, Some(0), None)];
+        let backend = Echo;
+        let metrics = MetricsHandle::new();
+        let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+        let mut ctx = RequestContext::default();
+        let mut chunks = Vec::new();
+
+        let error = match pipeline
+            .run_stream(request(json!({"chunks": 2})), &mut ctx, |response| {
+                chunks.push(response)
+            })
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("expected the predict hook error to fail the stream"),
+        };
+
+        assert_eq!(error.message(), "predict hook rejected the chunk");
+        assert!(chunks.is_empty(), "no chunk may ship after a hook error");
+        assert_eq!(
+            recorded(&events),
+            vec!["a:after_predict:0", "a:on_error", "a:close:Error"]
         );
     }
 }

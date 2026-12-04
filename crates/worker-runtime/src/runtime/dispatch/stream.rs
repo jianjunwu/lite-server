@@ -451,9 +451,18 @@ impl<B: Backend> RuntimeState<B> {
                                     reason = StreamCloseReason::Cancel;
                                     break;
                                 }
-                                match encode_stream_output(&state, output, &ctx).await {
-                                    Ok(response) => {
+                                match process_stream_output(&state, output, &mut ctx).await {
+                                    Ok(ChunkOutcome::Emit(response)) => {
                                         out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                    }
+                                    Ok(ChunkOutcome::Early(response)) => {
+                                        // The early response is the final
+                                        // chunk: the stream ends cleanly with
+                                        // one Done; chunks queued behind it
+                                        // (including model-held sender
+                                        // clones) never ship.
+                                        out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                        break;
                                     }
                                     Err(encode_error) => {
                                         error = Some(encode_error);
@@ -575,4 +584,5 @@ async fn drive_openai_stream<T: serde::Serialize>(
 #[cfg(test)]
 mod tests {
     include!("stream_tests.rs");
+    include!("stream_callback_tests.rs");
 }
