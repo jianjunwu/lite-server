@@ -22,12 +22,41 @@ impl TestServer {
             repo,
         }
     }
+
+    /// Bounded wait for the core to exit on its own, for startup-failure
+    /// tests. Returns `None` when the process is still running at the
+    /// deadline; repository-scoped cleanup runs on Drop either way. Used only
+    /// by the dynamic-ports target, so sibling targets compiling this shared
+    /// module see it as dead code.
+    #[allow(dead_code)]
+    pub async fn wait_for_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let child = self.child.as_mut()?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // Do not let Drop signal the reaped PID: the OS may
+                    // already have recycled it for an unrelated process.
+                    self.child.take();
+                    return Some(status);
+                }
+                Ok(None) if tokio::time::Instant::now() < deadline => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                _ => return None,
+            }
+        }
+    }
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
             stop_server(child, &self.repo);
+        } else {
+            // A startup-failure test may already have reaped the core. Its
+            // detached workers still need repository-scoped cleanup.
+            kill_repo_processes(&self.repo);
         }
     }
 }
