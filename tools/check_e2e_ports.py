@@ -117,14 +117,15 @@ GRPC_DISABLED_RE = re.compile(
     LINE_START + r"grpc:(?:\\n|\n)\s*enabled:\s*false"
 )
 GRPC_PORT_KEY_RE = re.compile(LINE_START + r"grpc_port\s*:")
-# The audit harnesses build gRPC config through this paired placeholder
-# set: `{grpc_port_line}` expands to a `grpc_port: N` line (Some) or
-# nothing (None), and `{grpc_block}` expands to the matching `grpc:`
-# section (enabled true/false). Together they are explicit gRPC ownership,
-# so the chunk must not record an implicit 8001 claim. The exemption is
-# deliberately exact: a generic `{extra}` fragment proves nothing about
-# the gRPC listener and stays implicit.
-GRPC_OWNERSHIP_PLACEHOLDERS = ("{grpc_port_line}", "{grpc_block}")
+# These audit harnesses pair a `{grpc_port_line}` with either a complete
+# `{grpc_block}` or an `{grpc_enabled}` value. Both forms expand to a real
+# `grpc_port: N` line and matching enabled=true, or no port and enabled=false,
+# so they are explicit ownership rather than an implicit default claim. The
+# exemptions are exact: a generic `{extra}` fragment proves nothing.
+GRPC_OWNERSHIP_PLACEHOLDER_SETS = (
+    ("{grpc_port_line}", "{grpc_block}"),
+    ("{grpc_port_line}", "{grpc_enabled}"),
+)
 METRICS_DISABLED_RE = re.compile(
     LINE_START + r"metrics:(?:\\n|\n)\s*enabled:\s*false"
 )
@@ -310,7 +311,10 @@ def find_implicit_default_ports(relative: str, text: str) -> list[FixedPort]:
         grpc_configured = (
             GRPC_DISABLED_RE.search(chunk)
             or GRPC_PORT_KEY_RE.search(chunk)
-            or all(ph in chunk for ph in GRPC_OWNERSHIP_PLACEHOLDERS)
+            or any(
+                all(placeholder in chunk for placeholder in placeholders)
+                for placeholders in GRPC_OWNERSHIP_PLACEHOLDER_SETS
+            )
         )
         if not no_grpc and not grpc_configured:
             claims.append(

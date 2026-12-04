@@ -400,6 +400,18 @@ class ImplicitMetricsTests(GateCase):
         )
         self.assertEqual([claim.port for claim in claims], [8001])
 
+    def test_grpc_enabled_placeholder_pair_passes(self):
+        source = (
+            'format!("server:\\n  http_port: {p}\\n'
+            '{grpc_port_line}  timeout: 30.0\\n\\n'
+            'grpc:\\n  enabled: {grpc_enabled}\\n\\n'
+            'metrics:\\n  enabled: false\\n")\n'
+        )
+        claims = ports.find_implicit_default_ports(
+            "a.rs", ports.strip_comments(source)
+        )
+        self.assertEqual(claims, [])
+
     def test_generic_extra_placeholder_does_not_suppress_grpc_claim(self):
         self.write(
             "a_test.rs",

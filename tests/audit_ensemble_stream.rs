@@ -3,8 +3,11 @@
 
 //! Evidence tests — ensemble final-step streaming.
 //! Real server subprocess + model fixtures; port block 20500-20699.
-//! Named test_audit_<dimension>_<scenario>; each test has an independent repo + server to prevent
-//! cross-test state leakage.
+//! Named test_audit_<dimension>_<scenario>. The stateless ens_stream scenarios
+//! (SSE happy/400s, WS bidi rejections, gRPC streaming parity) share ONE
+//! lazily booted gRPC-enabled server via `shared_ens_stream()`; scenarios that
+//! mutate state (reload), assert on cumulative metrics, or need different YAML
+//! keep an independent repo + server to prevent cross-test state leakage.
 //!
 //! Run it with `cargo audit-stream` (single-threaded): every test is
 //! `#[serial]`, so libtest's default thread pool only parks waiters on the
@@ -1449,6 +1452,7 @@ fn write_all_fixtures(repo: &std::path::Path) {
 fn write_server_yaml(
     repo: &std::path::Path,
     http_port: u16,
+    grpc_port: Option<u16>,
     extra: &str,
     orch_extra: &str,
     models: &[&str],
@@ -1464,11 +1468,14 @@ fn write_server_yaml(
     // `load_models` is the CALLING TEST's set (see `boot_server`): the server
     // loads exactly these at boot, so a test pays only for what it uses.
     let load_models: String = models.iter().map(|m| format!("    - {m}\n")).collect();
+    let (grpc_port_line, grpc_enabled) = grpc_port.map_or((String::new(), false), |p| {
+        (format!("  grpc_port: {p}\n"), true)
+    });
     std::fs::write(
         &path,
         format!(
-            "server:\n  http_port: {http_port}\n  timeout: 30.0\n{extra}\n\n\
-             grpc:\n  enabled: false\n\n\
+            "server:\n  http_port: {http_port}\n{grpc_port_line}  timeout: 30.0\n{extra}\n\n\
+             grpc:\n  enabled: {grpc_enabled}\n\n\
              metrics:\n  enabled: false\n\n\
              model_repository:\n  path: {}\n\n\
              orchestration:\n  control_mode: explicit\n  load_models:\n{load_models}",
@@ -1519,7 +1526,7 @@ async fn boot_server_orch(
     ));
     let _ = std::fs::remove_dir_all(&repo);
     write_all_fixtures(&repo);
-    let server_yaml = write_server_yaml(&repo, http_port, extra, orch_extra, models);
+    let server_yaml = write_server_yaml(&repo, http_port, None, extra, orch_extra, models);
     let log_path = repo.join("server.log");
     let guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()], &log_path);
     // 90s: the budget was sized for a whole suite booting ~90 models per
@@ -1547,8 +1554,7 @@ async fn wait_ready_all(base: &str, models: &[&str]) {
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_ensemble_sse_happy() {
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
 
     let body = sse_post(
         &base,
@@ -1588,8 +1594,7 @@ async fn test_audit_stream_unary_dag_on_stream_endpoint_400() {
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_unary_endpoint_on_stream_dag_400() {
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1642,8 +1647,7 @@ async fn test_audit_stream_pipeline_form_rejected_batch0() {
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_binary_output_flag_400() {
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -2061,10 +2065,10 @@ async fn boot_server_grpc(
     models: &[&str],
     extra: &str,
 ) -> (String, u16, ServerGuard, std::path::PathBuf) {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
+    let (http_port, grpc_port) = (next_test_port(), next_test_port());
+    for p in [http_port, grpc_port] {
+        kill_stale_on_port(p);
+    }
     let repo = std::env::temp_dir().join(format!(
         "lite-server-ens-stream-{}-{}",
         std::process::id(),
@@ -2072,26 +2076,7 @@ async fn boot_server_grpc(
     ));
     let _ = std::fs::remove_dir_all(&repo);
     write_all_fixtures(&repo);
-    let dir = std::env::temp_dir().join(format!(
-        "lite-server-ens-stream-yaml-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server_yaml = dir.join("server.yaml");
-    let load_models: String = models.iter().map(|m| format!("    - {m}\n")).collect();
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  timeout: 30.0\n{extra}\n\n\
-             grpc:\n  enabled: true\n\n\
-             metrics:\n  enabled: false\n\n\
-             model_repository:\n  path: {}\n\n\
-             orchestration:\n  control_mode: explicit\n  load_models:\n{load_models}",
-            repo.display()
-        ),
-    )
-    .unwrap();
+    let server_yaml = write_server_yaml(&repo, http_port, Some(grpc_port), extra, "", models);
     let log_path = repo.join("server.log");
     let guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()], &log_path);
     // 90s: see boot_server_orch.
@@ -2102,6 +2087,39 @@ async fn boot_server_grpc(
         guard,
         repo,
     )
+}
+
+/// (base URL, gRPC port, guard, repo) of the one shared ens_stream server.
+/// The guard/repo live in the cell for the process lifetime — dropping the
+/// guard would kill the shared server mid-suite; it still exits with the test
+/// process via LITESERVER_DIE_WITH_PARENT.
+type SharedEnsStream = (String, u16, ServerGuard, std::path::PathBuf);
+
+static SHARED_STREAM: tokio::sync::OnceCell<SharedEnsStream> = tokio::sync::OnceCell::const_new();
+
+/// Boot (once) the shared gRPC-enabled server for the stateless ens_stream
+/// scenarios (same YAML as [`boot_server_grpc`]) and return borrowed
+/// base/grpc values. Callers only issue read-only traffic against
+/// ens_stream; scenarios that mutate the plan (reload) or assert on
+/// cumulative metrics keep dedicated boots.
+async fn shared_ens_stream() -> &'static SharedEnsStream {
+    SHARED_STREAM
+        .get_or_init(|| async {
+            let s = boot_server_grpc(&["ens_stream", "pre", "tail"], "").await;
+            wait_ready_all(&s.0, &["ens_stream"]).await;
+            s
+        })
+        .await
+}
+
+/// Pin: every caller gets the SAME shared server (one boot for the whole
+/// file). Pointer equality on the cell value is order-independent — whichever
+/// test initializes the cell first, all callers observe that one boot.
+#[serial]
+#[tokio::test]
+async fn test_audit_stream_shared_ens_stream_is_one_boot() {
+    let first = shared_ens_stream().await;
+    assert!(std::ptr::eq(first, shared_ens_stream().await));
 }
 
 #[cfg(unix)]
@@ -2123,9 +2141,8 @@ async fn test_audit_stream_grpc_server_streaming_parity() {
     use lite_server::proto::liteserver::StreamInferRequest;
     use std::collections::HashMap;
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_server_grpc(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let shared = shared_ens_stream().await;
+    let (base, grpc_port) = (shared.0.clone(), shared.1);
 
     // SSE reference sequence.
     let sse = sse_post(
@@ -2397,8 +2414,7 @@ async fn test_audit_stream_h2_bidi_aggregation() {
 #[serial]
 async fn test_audit_stream_ws_bidi_multi_round_rejected() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
     let http_port = base
         .trim_start_matches("http://127.0.0.1:")
         .parse::<u16>()
@@ -2481,8 +2497,7 @@ async fn test_audit_stream_ws_bidi_multi_round_rejected() {
 #[serial]
 async fn test_audit_stream_ws_bidi_mixed_frames_rejected() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
     let http_port = base
         .trim_start_matches("http://127.0.0.1:")
         .parse::<u16>()
@@ -2779,8 +2794,7 @@ async fn test_audit_stream_h2_bidi_aggregation_stall_reclaimed() {
 #[serial]
 async fn test_audit_stream_ws_bidi_error_close_code_is_contractual() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
     let http_port = base
         .trim_start_matches("http://127.0.0.1:")
         .parse::<u16>()
@@ -4669,7 +4683,7 @@ async fn test_audit_stream_e5_nested_step_timeout_enforced() {
 #[tokio::test]
 async fn test_audit_stream_e4_metric_version_label_normalized_to_latest() {
     let (base, _guard, _repo) = boot_server(&["drift", "ens_drift"], "").await;
-    wait_ready_all(&base, &["ens_drift"]).await;
+    wait_ready_all(&base, &["drift", "ens_drift"]).await;
 
     let client = reqwest::Client::new();
     let resp = client
