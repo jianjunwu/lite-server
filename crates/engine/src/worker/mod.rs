@@ -78,8 +78,11 @@ pub struct WorkerManager {
     grpc_health: GrpcHealthHandle,
     // Loopback HTTP base URL of this server (e.g. http://127.0.0.1:8000),
     // passed to workers as --server-http so @route handlers can query the
-    // hosting server via ctx.server. None for unix-socket HTTP.
-    server_http: Option<String>,
+    // hosting server via ctx.server. None for unix-socket HTTP. Behind a
+    // lock because the composition root rewrites it once the real listener
+    // is bound: a configured port 0 only resolves to the OS-assigned port
+    // at bind time, which happens after construction but before any spawn.
+    server_http: std::sync::RwLock<Option<String>>,
     // Grace period for draining in-flight requests on unload.
     // Defaults to the server.timeout default; overridden via
     // `set_unload_grace` at startup.
@@ -167,7 +170,7 @@ impl WorkerManager {
             callback_runner,
             status_coordinators: Arc::new(RwLock::new(HashMap::new())),
             grpc_health: Arc::new(RwLock::new(None)),
-            server_http: None,
+            server_http: std::sync::RwLock::new(None),
             unload_grace: Duration::from_secs(30),
             server_tunables: crate::config::ServerTunables::default(),
             custom_metrics: false,
@@ -262,8 +265,26 @@ impl WorkerManager {
     /// (ctx.server for @route handlers). Builder-style so existing
     /// WorkerManager::new call sites stay untouched.
     pub fn with_server_http(mut self, server_http: Option<String>) -> Self {
-        self.server_http = server_http;
+        self.server_http = std::sync::RwLock::new(server_http);
         self
+    }
+
+    /// Rewrite the loopback HTTP base URL once the real HTTP listener is
+    /// bound. A configured port 0 resolves to the OS-assigned port only at
+    /// bind time, so the composition root calls this before any worker
+    /// spawn; spawn paths then read the resolved value.
+    pub fn set_server_http(&self, server_http: Option<String>) {
+        *self.server_http.write().unwrap_or_else(|e| e.into_inner()) = server_http;
+    }
+
+    /// Snapshot of the loopback HTTP base URL for one worker launch. The
+    /// read guard is dropped with the clone, so no lock is held across the
+    /// spawn/handshake awaits that follow.
+    fn server_http(&self) -> Option<String> {
+        self.server_http
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Set the unload drain grace period, from `server.timeout`.
@@ -527,6 +548,29 @@ mod tests {
              suppression never fires and a `mode=write_only` PATCH still triggers a reload, \
              which is the exact outcome H3 exists to prevent"
         );
+    }
+
+    // ===== Loopback HTTP URL: resolved-port rewrite =====
+
+    /// A configured port 0 only resolves at bind time, so the composition
+    /// root rewrites the loopback URL through `set_server_http` before any
+    /// worker spawn; every spawn path must observe the rewritten value.
+    #[test]
+    fn set_server_http_rewrites_the_loopback_url_for_later_spawns() {
+        let wm = test_manager_with_repo(std::path::PathBuf::new())
+            .with_server_http(Some("http://127.0.0.1:0".to_string()));
+        assert_eq!(wm.server_http().as_deref(), Some("http://127.0.0.1:0"));
+
+        wm.set_server_http(Some("http://127.0.0.1:54321".to_string()));
+        assert_eq!(
+            wm.server_http().as_deref(),
+            Some("http://127.0.0.1:54321"),
+            "spawn paths must read the resolved URL, not the configured placeholder"
+        );
+
+        // The unix-socket deployment keeps ctx.server disabled.
+        wm.set_server_http(None);
+        assert_eq!(wm.server_http(), None);
     }
 
     // ===== Key format: underscore in model name / version =====

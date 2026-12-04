@@ -1056,7 +1056,7 @@ impl WorkerManager {
                 endpoint: &endpoint,
                 log_level: &self.log_level,
                 continuous_batching: model_config.continuous_batching,
-                server_http: self.server_http.as_deref(),
+                server_http: self.server_http().as_deref(),
                 startup_timeout: model_config.startup_timeout,
             }),
             _ => python_launch_spec(&PythonWorkerParams {
@@ -1068,7 +1068,7 @@ impl WorkerManager {
                 endpoint: &endpoint,
                 log_level: &self.log_level,
                 continuous_batching: model_config.continuous_batching,
-                server_http: self.server_http.as_deref(),
+                server_http: self.server_http().as_deref(),
                 startup_timeout: model_config.startup_timeout,
                 python_module_dir: Self::find_python_module_path(),
                 interpreter: self.python_interpreter(),

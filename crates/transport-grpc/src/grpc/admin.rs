@@ -1667,10 +1667,11 @@ mod tests {
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<Result<(), AppError>>,
     ) {
-        // Ephemeral TCP port (tiny TOCTOU race, fails clearly rather than hangs).
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Pre-bind on an ephemeral port (no TOCTOU race); read back the port.
+        let listener = crate::grpc::bind_grpc_listener("127.0.0.1", 0, 0o600, false, "gRPC")
+            .await
+            .expect("bind test gRPC listener");
+        let port = listener.local_addr().expect("local_addr").port();
 
         let queue = Arc::new(InferenceQueue::new());
         let wm = Arc::new(WorkerManager::new(
@@ -1683,8 +1684,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(crate::grpc::start_grpc_server(
             crate::grpc::GrpcServerOptions {
-                host: "127.0.0.1".to_string(),
-                port,
+                listener,
                 registry,
                 worker_manager: wm,
                 streaming_metrics: false,

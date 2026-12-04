@@ -87,12 +87,14 @@ mod tests {
         let mut config = Config::default();
         config.grpc.reflection = reflection;
         let grpc_config = config.grpc.clone();
+        let listener = crate::grpc::bind_grpc_listener("127.0.0.1", port, 0o600, false, "gRPC")
+            .await
+            .expect("bind test gRPC listener");
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             let _ = start_grpc_server(
                 crate::grpc::GrpcServerOptions {
-                    host: "127.0.0.1".to_string(),
-                    port,
+                    listener,
                     registry,
                     worker_manager: wm,
                     streaming_metrics: false,

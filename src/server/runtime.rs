@@ -3,6 +3,7 @@
 //! HTTP, gRPC, and metrics listeners are started from here but live in their
 //! adapters.
 
+use super::listeners;
 use super::reconcile::{reconcile_models, start_reconcile_task};
 use super::tmp_cleanup;
 use super::watcher::{process_watch_events, start_file_watcher, WatchEventKind};
@@ -112,9 +113,12 @@ impl LiteServer {
     }
 
     /// Loopback HTTP base URL handed to workers as --server-http so @route
-    /// handlers can reach this server via ctx.server. Wildcard
-    /// binds collapse to 127.0.0.1; unix-socket HTTP has no TCP loopback and
-    /// yields None (ctx.server stays None in that deployment).
+    /// handlers can reach this server via ctx.server, computed from the
+    /// CONFIGURED host/port. This is a placeholder: run() rewrites it from
+    /// the bound listener (resolving a configured port 0) before any worker
+    /// spawns. Wildcard binds collapse to 127.0.0.1; unix-socket HTTP has
+    /// no TCP loopback and yields None (ctx.server stays None in that
+    /// deployment).
     fn loopback_http_base(config: &Config) -> Option<String> {
         if config.server.host.starts_with("unix:") {
             return None;
@@ -123,7 +127,16 @@ impl LiteServer {
             "" | "0.0.0.0" | "::" => "127.0.0.1",
             h => h,
         };
-        Some(format!("http://{}:{}", host, config.server.http_port))
+        // Bracket IPv6 literals so even the placeholder is a valid URL.
+        Some(match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => {
+                format!(
+                    "http://{}",
+                    std::net::SocketAddr::new(ip, config.server.http_port)
+                )
+            }
+            Err(_) => format!("http://{}:{}", host, config.server.http_port),
+        })
     }
 
     // The force-quit signal watcher installs Unix signal handlers at startup;
@@ -271,59 +284,12 @@ impl LiteServer {
                 let _ = stop_watch_tx.send(());
             });
         }
-        let seen_lma = tokio::select! {
-            _ = &mut shutdown_sig => {
-                info!("shutdown signal received during startup; exiting before serving");
-                crate::telemetry::shutdown().await;
-                self.worker_manager.shutdown().await;
-                return Ok(());
-            }
-            _ = startup_stop_rx.changed() => {
-                info!("stop_server received during startup; exiting before serving");
-                crate::telemetry::shutdown().await;
-                self.worker_manager.shutdown().await;
-                return Ok(());
-            }
-            result = self.load_initial_models() => result?,
-        };
-
-        // Fire ServerStart callbacks
-        self.callback_runner
-            .on_server_start(&ServerContext {
-                http_port: self.config.server.http_port,
-                grpc_port: self.config.server.grpc_port,
-                metrics_port: self.config.server.metrics_port,
-            })
-            .await;
-
-        // Check if any loaded model has hot_reload enabled
-        let has_hot_reload = Arc::new(AtomicBool::new(self.registry_has_hot_reload_models()));
-        if has_hot_reload.load(Ordering::Relaxed) {
-            info!("Hot reload: enabled models detected, starting file watcher");
-        } else {
-            // The watcher still runs (unconditionally, below) — without
-            // hot_reload models it gates events: lifecycle-only (dir-gone
-            // unloads, auto-mode reconcile).
-            info!("Hot reload: no models with hot_reload enabled — watcher active for lifecycle events only");
-        }
-
-        // Single source of truth for the repo root spelling: the watcher,
-        // the reconcile task and the scanner all key on this, and it must agree
-        // with what `AppState` / `WorkerManager` hold.
-        let repo_path = crate::config::resolve_repo_path(&self.config.model_repository.path);
-
-        // Create shared shutdown state for pending request tracking
-        let shutdown_state = Arc::new(ShutdownState::new());
-        // Shared draining flag — set true at the start of graceful
-        // shutdown so /livez, /readyz fail and new HTTP inference is rejected
-        // (503) while in-flight work drains. gRPC health fail-fast is driven
-        // separately via WorkerManager::mark_draining.
-        let draining = Arc::new(AtomicBool::new(false));
 
         // Build rotating TLS stores before binding anything — invalid
-        // PEM / key mismatch / empty CA bundle fail startup here (fail fast).
-        // Structural checks (pairing, UDS exclusivity) already ran in
-        // Config::validate; tls_settings() is None unless cert+key are set.
+        // PEM / key mismatch / empty CA bundle fail startup here (fail fast),
+        // before any worker loads. Structural checks (pairing, UDS
+        // exclusivity) already ran in Config::validate; tls_settings() is
+        // None unless cert+key are set.
         let http_tls = match self.config.server.tls_settings() {
             // ka <= 0 disables keep-alive — on the TLS path that means
             // dropping the h2 ALPN offer (h2 has no Connection: close).
@@ -345,27 +311,6 @@ impl LiteServer {
         } else {
             None
         };
-
-        // Start HTTP server as spawned task with graceful shutdown channel
-        let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel();
-        let has_hot_reload_for_http = has_hot_reload.clone();
-        let draining_for_http = draining.clone();
-        let mut http_handle = tokio::spawn(http::start_http_server(
-            http::HttpServerOptions {
-                config: self.config.clone(),
-                registry: self.registry.clone(),
-                worker_manager: self.worker_manager.clone(),
-                inference_queue: self.inference_queue.clone(),
-                shutdown_state: shutdown_state.clone(),
-                draining: draining_for_http,
-                callback_runner: self.callback_runner.clone(),
-                has_hot_reload: has_hot_reload_for_http,
-                rate_limiter: rate_limiter.clone(),
-                tls: http_tls.clone(),
-                cli_overrides: self.cli_overrides.clone(),
-            },
-            http_shutdown_rx,
-        ));
 
         // metrics always needs a TCP host (UDS not supported); when HTTP uses a
         // Unix socket, fall back to loopback. gRPC resolves its own bind target
@@ -398,24 +343,116 @@ impl LiteServer {
             );
         }
 
-        // Start metrics server if enabled
-        let mut metrics_handle = if self.config.metrics.enabled {
-            Some(tokio::spawn(start_metrics_server(
-                metrics_host,
-                self.config.server.metrics_port,
-            )))
-        } else {
-            None
+        // Bind every enabled listener BEFORE the initial model load so the
+        // actual addresses — including OS-assigned ports from a configured
+        // port 0 — are known before any worker spawns. Accept loops start
+        // only after the load, in the same relative order as before. A bind
+        // failure drops every earlier-bound listener (owned by the failed
+        // call) and exits before any worker has loaded.
+        let bound =
+            match listeners::PreboundListeners::bind(&self.config, &grpc_host, &metrics_host).await
+            {
+                Ok(bound) => bound,
+                Err(e) => {
+                    crate::telemetry::shutdown().await;
+                    self.worker_manager.shutdown().await;
+                    return Err(e);
+                }
+            };
+        let resolved_ports = bound.resolved_ports(&self.config);
+
+        // Workers spawned by the initial load (and every later spawn) must
+        // receive the resolved loopback URL — a configured port 0 is only
+        // known now. Unix-socket HTTP keeps ctx.server disabled (None).
+        self.worker_manager
+            .set_server_http(bound.worker_loopback_base());
+
+        let seen_lma = tokio::select! {
+            _ = &mut shutdown_sig => {
+                info!("shutdown signal received during startup; exiting before serving");
+                crate::telemetry::shutdown().await;
+                self.worker_manager.shutdown().await;
+                return Ok(());
+            }
+            _ = startup_stop_rx.changed() => {
+                info!("stop_server received during startup; exiting before serving");
+                crate::telemetry::shutdown().await;
+                self.worker_manager.shutdown().await;
+                return Ok(());
+            }
+            result = self.load_initial_models() => result?,
         };
 
+        // Fire ServerStart callbacks with the actual bound ports — a
+        // configured port 0 resolves only at bind time. Disabled listeners
+        // keep their configured values.
+        self.callback_runner
+            .on_server_start(&ServerContext {
+                http_port: resolved_ports.http,
+                grpc_port: resolved_ports.grpc,
+                metrics_port: resolved_ports.metrics,
+            })
+            .await;
+
+        // Check if any loaded model has hot_reload enabled
+        let has_hot_reload = Arc::new(AtomicBool::new(self.registry_has_hot_reload_models()));
+        if has_hot_reload.load(Ordering::Relaxed) {
+            info!("Hot reload: enabled models detected, starting file watcher");
+        } else {
+            // The watcher still runs (unconditionally, below) — without
+            // hot_reload models it gates events: lifecycle-only (dir-gone
+            // unloads, auto-mode reconcile).
+            info!("Hot reload: no models with hot_reload enabled — watcher active for lifecycle events only");
+        }
+
+        // Single source of truth for the repo root spelling: the watcher,
+        // the reconcile task and the scanner all key on this, and it must agree
+        // with what `AppState` / `WorkerManager` hold.
+        let repo_path = crate::config::resolve_repo_path(&self.config.model_repository.path);
+
+        // Create shared shutdown state for pending request tracking
+        let shutdown_state = Arc::new(ShutdownState::new());
+        // Shared draining flag — set true at the start of graceful
+        // shutdown so /livez, /readyz fail and new HTTP inference is rejected
+        // (503) while in-flight work drains. gRPC health fail-fast is driven
+        // separately via WorkerManager::mark_draining.
+        let draining = Arc::new(AtomicBool::new(false));
+
+        // Start HTTP server as spawned task with graceful shutdown channel.
+        // The listener was pre-bound above; the accept loop starts here.
+        let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel();
+        let has_hot_reload_for_http = has_hot_reload.clone();
+        let draining_for_http = draining.clone();
+        let mut http_handle = tokio::spawn(http::start_http_server(
+            http::HttpServerOptions {
+                config: self.config.clone(),
+                listener: bound.http,
+                registry: self.registry.clone(),
+                worker_manager: self.worker_manager.clone(),
+                inference_queue: self.inference_queue.clone(),
+                shutdown_state: shutdown_state.clone(),
+                draining: draining_for_http,
+                callback_runner: self.callback_runner.clone(),
+                has_hot_reload: has_hot_reload_for_http,
+                rate_limiter: rate_limiter.clone(),
+                tls: http_tls.clone(),
+                cli_overrides: self.cli_overrides.clone(),
+            },
+            http_shutdown_rx,
+        ));
+
+        // Start metrics server if enabled (listener pre-bound above).
+        let mut metrics_handle = bound
+            .metrics
+            .map(|metrics_listener| tokio::spawn(listeners::serve_metrics(metrics_listener)));
+
         // Start gRPC server if enabled (the graceful-shutdown channel mirrors
-        // HTTP's; sent in parallel during drain).
+        // HTTP's; sent in parallel during drain). Listener pre-bound above.
         let (grpc_shutdown_tx, grpc_shutdown_rx) = tokio::sync::oneshot::channel();
-        let mut grpc_handle = if self.config.grpc.enabled {
-            Some(tokio::spawn(crate::grpc::start_grpc_server(
+        let mut grpc_handle = bound.grpc.map(|grpc_listener| {
+            tokio::spawn(crate::grpc::start_grpc_server(
                 crate::grpc::GrpcServerOptions {
-                    host: grpc_host,
-                    port: self.config.server.grpc_port,
+                    listener: grpc_listener,
                     registry: self.registry.clone(),
                     worker_manager: self.worker_manager.clone(),
                     streaming_metrics: self.config.features.streaming_metrics,
@@ -431,10 +468,8 @@ impl LiteServer {
                     cli_overrides: self.cli_overrides.clone(),
                 },
                 grpc_shutdown_rx,
-            )))
-        } else {
-            None
-        };
+            ))
+        });
 
         // Certificate hot rotation: SIGHUP triggers
         // immediately + 10s content polling as a fallback (covers k8s secret
@@ -645,12 +680,13 @@ impl LiteServer {
             std::process::exit(130);
         });
 
-        // Fire ServerEnd callbacks
+        // Fire ServerEnd callbacks with the same resolved ports ServerStart
+        // reported.
         self.callback_runner
             .on_server_end(&ServerContext {
-                http_port: self.config.server.http_port,
-                grpc_port: self.config.server.grpc_port,
-                metrics_port: self.config.server.metrics_port,
+                http_port: resolved_ports.http,
+                grpc_port: resolved_ports.grpc,
+                metrics_port: resolved_ports.metrics,
             })
             .await;
 
@@ -680,8 +716,8 @@ impl LiteServer {
         }
 
         // Notify HTTP and gRPC servers to start graceful shutdown (drain in
-        // parallel). gRPC serve_with_shutdown stops accepting new streams and
-        // sends GOAWAY; HTTP stops accepting new connections. The
+        // parallel). gRPC stops accepting new streams and sends GOAWAY; HTTP
+        // stops accepting new connections. The
         // draining flag set above also fails readyz/livez + gRPC health so the
         // LB stops sending new traffic during the drain window.
         let _ = http_shutdown_tx.send(());
@@ -872,38 +908,6 @@ impl LiteServer {
 
         Ok(seen_lma)
     }
-}
-
-// The response uses a static header and an infallible body; the builder error
-// arm exists only in the type signature.
-#[allow(clippy::expect_used)]
-async fn start_metrics_server(host: String, port: u16) -> Result<(), AppError> {
-    let addr: std::net::SocketAddr = format!("{}:{}", host, port)
-        .parse()
-        .map_err(|e| AppError::Config(format!("invalid metrics address: {}", e)))?;
-
-    let app = axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(|| async {
-            let body = prometheus::gather_metrics();
-            axum::response::Response::builder()
-                .header("content-type", "text/plain; charset=utf-8")
-                .body(body)
-                .expect("metrics response: builder should not fail with string body")
-        }),
-    );
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(AppError::Io)?;
-
-    info!("Starting metrics server on {}", addr);
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| AppError::Internal(format!("metrics server error: {}", e)))?;
-
-    Ok(())
 }
 
 /// Shutdown stream closer: near the end of the drain window, ask every

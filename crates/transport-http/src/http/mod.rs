@@ -4,13 +4,14 @@ pub mod cors;
 pub(crate) mod decompress;
 pub mod handlers;
 pub mod kserve;
+pub mod listener;
 pub(crate) mod panic_guard;
 pub mod protocol_adapter;
 pub mod range;
 pub mod routes;
 pub mod state;
 
-use crate::config::{unix_socket_path, Config};
+use crate::config::Config;
 use crate::error::AppError;
 use crate::http::api_error::{ApiError, ProtocolError};
 use crate::http::routes::create_routes;
@@ -66,6 +67,7 @@ async fn request_body_timeout_middleware(
 }
 
 pub use crate::request_context::RequestId;
+pub use listener::HttpListener;
 
 /// Fallback for unmatched routes. A `/v2/models/<model>/<tail>` path that no
 /// exact route matched is dispatched as a custom `@route`; everything
@@ -529,6 +531,10 @@ use tokio::net::UnixListener;
 /// this with `GrpcServerOptions`).
 pub struct HttpServerOptions {
     pub config: Config,
+    /// Pre-bound main listener (see `listener.rs`): bound by the caller
+    /// before the initial model load so the actual address is known before
+    /// any worker spawns. The accept loop starts only here.
+    pub listener: HttpListener,
     pub registry: Arc<ModelRegistry>,
     pub worker_manager: Arc<WorkerManager>,
     pub inference_queue: Arc<InferenceQueue>,
@@ -545,14 +551,16 @@ pub struct HttpServerOptions {
 /// # Errors
 /// Returns `AppError` when access-control, CORS origins, the openai-compact
 /// auth gate, or trusted-proxy CIDRs fail to build from the configuration,
-/// when the listener cannot bind the configured address, or when the serve
-/// loop fails.
+/// or when the serve loop fails. The listener is pre-bound by the caller
+/// (`HttpListener::bind`), so bind errors surface there, before any model
+/// loads.
 pub async fn start_http_server(
     options: HttpServerOptions,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), AppError> {
     let HttpServerOptions {
         config,
+        listener,
         registry,
         worker_manager,
         inference_queue,
@@ -730,91 +738,69 @@ pub async fn start_http_server(
         inflight_middleware,
     ));
 
-    if let Some(path) = unix_socket_path(&config.server.host) {
+    match listener {
         #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(path);
-            let listener = UnixListener::bind(path).map_err(AppError::Io)?;
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let metadata = std::fs::metadata(path).map_err(AppError::Io)?;
-                let mut permissions = metadata.permissions();
-                // Configurable via `server.socket_mode` (default 0o666). The
-                // HTTP UDS serves admin too — tighten to 0o600 on multi-tenant hosts.
-                permissions.set_mode(config.server.socket_mode);
-                std::fs::set_permissions(path, permissions).map_err(AppError::Io)?;
-            }
+        HttpListener::Uds { listener, path } => {
             info!("Starting HTTP server on unix:{}", path);
             serve_unix(listener, app, config.server.clone(), shutdown_rx).await?;
         }
-        #[cfg(not(unix))]
-        {
-            return Err(AppError::Config(
-                "Unix domain sockets are not supported on this platform".to_string(),
-            ));
-        }
-    } else {
-        let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.http_port)
-            .parse()
-            .map_err(|e| AppError::Config(format!("invalid address: {}", e)))?;
-
-        if let Some(tls_store) = tls {
-            // TLS/mTLS termination. axum-server drives the accept loop
-            // (per-connection handshake concurrency); RotatingTlsAcceptor
-            // snapshots the current rustls config per connection so the cert
-            // reloader's swap applies to the NEXT handshake. Graceful shutdown
-            // parity with the plaintext path: the outer graceful_timeout +
-            // task-abort backstop in server/mod.rs still bounds the drain.
-            let std_listener = std::net::TcpListener::bind(addr).map_err(AppError::Io)?;
-            std_listener.set_nonblocking(true).map_err(AppError::Io)?;
-            info!(
-                "Starting HTTPS server on {} ({})",
-                addr,
-                tls_store.describe()
-            );
-            let handle = axum_server::Handle::new();
-            tokio::spawn({
-                let handle = handle.clone();
-                async move {
-                    let _ = shutdown_rx.await;
-                    handle.graceful_shutdown(None);
-                }
-            });
-            let mut server = axum_server::Server::from_tcp(std_listener);
-            {
-                // Same shared builder wiring as serve_tcp/serve_unix
-                // (axum-server's default builder is exactly
-                // Builder::new(TokioExecutor::new()) — the replace is a no-op
-                // swap).
-                let b = server.http_builder();
-                let taken = std::mem::replace(
-                    b,
-                    hyper_util::server::conn::auto::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    ),
+        HttpListener::Tcp(listener) => {
+            let addr = listener.local_addr().map_err(AppError::Io)?;
+            if let Some(tls_store) = tls {
+                // TLS/mTLS termination. axum-server drives the accept loop
+                // (per-connection handshake concurrency); RotatingTlsAcceptor
+                // snapshots the current rustls config per connection so the cert
+                // reloader's swap applies to the NEXT handshake. Graceful shutdown
+                // parity with the plaintext path: the outer graceful_timeout +
+                // task-abort backstop in server/mod.rs still bounds the drain.
+                // into_std keeps the socket non-blocking (axum-server requires
+                // it) and preserves the pre-bound address.
+                let std_listener = listener.into_std().map_err(AppError::Io)?;
+                info!(
+                    "Starting HTTPS server on {} ({})",
+                    addr,
+                    tls_store.describe()
                 );
-                *b = configure_conn_builder(taken, &config.server);
+                let handle = axum_server::Handle::new();
+                tokio::spawn({
+                    let handle = handle.clone();
+                    async move {
+                        let _ = shutdown_rx.await;
+                        handle.graceful_shutdown(None);
+                    }
+                });
+                let mut server = axum_server::Server::from_tcp(std_listener);
+                {
+                    // Same shared builder wiring as serve_tcp/serve_unix
+                    // (axum-server's default builder is exactly
+                    // Builder::new(TokioExecutor::new()) — the replace is a no-op
+                    // swap).
+                    let b = server.http_builder();
+                    let taken = std::mem::replace(
+                        b,
+                        hyper_util::server::conn::auto::Builder::new(
+                            hyper_util::rt::TokioExecutor::new(),
+                        ),
+                    );
+                    *b = configure_conn_builder(taken, &config.server);
+                }
+                server
+                    .handle(handle)
+                    .acceptor(
+                        crate::tls::RotatingTlsAcceptor::new(tls_store)
+                            .with_connection_limit(config.server.max_connections),
+                    )
+                    .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+                    .map_err(|e| AppError::Internal(format!("server error: {}", e)))?;
+            } else {
+                info!("Starting HTTP server on {}", addr);
+                // into_make_service_with_connect_info makes ConnectInfo<SocketAddr>
+                // available to extractors/middleware — peer_ip_fallback uses it to
+                // populate client_ip for direct connections. serve_tcp preserves it
+                // via Connected<SocketAddr> (axum serve.rs parity).
+                serve_tcp(listener, app, config.server.clone(), shutdown_rx, None).await?;
             }
-            server
-                .handle(handle)
-                .acceptor(
-                    crate::tls::RotatingTlsAcceptor::new(tls_store)
-                        .with_connection_limit(config.server.max_connections),
-                )
-                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-                .await
-                .map_err(|e| AppError::Internal(format!("server error: {}", e)))?;
-        } else {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .map_err(AppError::Io)?;
-
-            info!("Starting HTTP server on {}", addr);
-            // into_make_service_with_connect_info makes ConnectInfo<SocketAddr>
-            // available to extractors/middleware — peer_ip_fallback uses it to
-            // populate client_ip for direct connections. serve_tcp preserves it
-            // via Connected<SocketAddr> (axum serve.rs parity).
-            serve_tcp(listener, app, config.server.clone(), shutdown_rx, None).await?;
         }
     }
 

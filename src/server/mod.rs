@@ -6,6 +6,7 @@
 #[cfg(test)]
 use std::sync::Arc;
 
+mod listeners;
 mod reconcile;
 mod runtime;
 mod scanner;

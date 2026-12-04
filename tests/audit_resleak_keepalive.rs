@@ -122,8 +122,12 @@ mod keepalive_server {
         tokio::task::JoinHandle<()>,
     ) {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let listener = lite_server::http::HttpListener::bind(&deps.config.server)
+            .await
+            .expect("bind test listener");
         let options = HttpServerOptions {
             config: deps.config,
+            listener,
             registry: deps.registry,
             worker_manager: deps.worker_manager,
             inference_queue: deps.inference_queue,
@@ -150,8 +154,8 @@ mod keepalive_server {
         (shutdown_tx, handle)
     }
 
-    /// Spawn the test server on plaintext TCP. The bind happens inside
-    /// start_http_server, so readiness is probed by connecting.
+    /// Spawn the test server on plaintext TCP. The listener is pre-bound, so
+    /// the port is already owned; readiness is probed by connecting.
     async fn spawn_test_server_tcp(
         port: u16,
         deps: TestDeps,
@@ -160,8 +164,12 @@ mod keepalive_server {
         tokio::task::JoinHandle<()>,
     ) {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let listener = lite_server::http::HttpListener::bind(&deps.config.server)
+            .await
+            .expect("bind test listener");
         let options = HttpServerOptions {
             config: deps.config,
+            listener,
             registry: deps.registry,
             worker_manager: deps.worker_manager,
             inference_queue: deps.inference_queue,

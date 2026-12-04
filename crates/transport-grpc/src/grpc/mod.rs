@@ -22,6 +22,7 @@ mod canary;
 pub mod ensemble_meta;
 mod error;
 mod health_sink;
+pub mod listener;
 pub mod metadata;
 mod panic_guard;
 mod payload;
@@ -31,6 +32,7 @@ mod rpc;
 
 use error::grpc_code_to_status_family;
 pub(crate) use error::{app_error_to_grpc_status, err, with_retry_after};
+pub use listener::{bind_grpc_listener, GrpcListener};
 use metadata::{echo_grpc_response_headers, metadata_request_id, record_grpc_request_end};
 pub use pb::lite_server_server::{LiteServer, LiteServerServer};
 
@@ -40,8 +42,8 @@ pub use pb::lite_server_server::{LiteServer, LiteServerServer};
 /// middleware so gRPC inference counts toward the graceful-shutdown `pending`
 /// tally. For unary RPCs the guard spans the whole handler; for streaming RPCs
 /// it is dropped when the handler returns the stream (the open phase) — the
-/// long-lived stream itself is drained by `serve_with_shutdown` + the
-/// `graceful_timeout` backstop, not by this observability counter.
+/// long-lived stream itself is drained by `serve_with_incoming_shutdown` +
+/// the `graceful_timeout` backstop, not by this observability counter.
 struct InflightGuard(Arc<crate::server::ShutdownState>);
 impl InflightGuard {
     fn new(state: Arc<crate::server::ShutdownState>) -> Self {
@@ -661,8 +663,10 @@ impl LiteServer for GrpcService {
 /// 15-positional-arg list (1.96 too_many_arguments batch; aligns with the
 /// HTTP side's `ServerOptions` precedent).
 pub struct GrpcServerOptions {
-    pub host: String,
-    pub port: u16,
+    /// Pre-bound main listener (see `listener.rs`): bound by the caller
+    /// before the initial model load so the actual address is known before
+    /// any worker spawns. The accept loop starts only here.
+    pub listener: GrpcListener,
     pub registry: Arc<ModelRegistry>,
     pub worker_manager: Arc<WorkerManager>,
     pub streaming_metrics: bool,
@@ -683,16 +687,17 @@ pub struct GrpcServerOptions {
 ///
 /// # Errors
 /// Returns `AppError` when access-control or trusted-proxy configuration
-/// fails to build, when the listener cannot bind the configured address, or
-/// when the tonic serve loop fails; the error is returned only after the
-/// shutdown signal has been observed or startup failed.
+/// fails to build, when the admin listener cannot bind, or when the tonic
+/// serve loop fails; the error is returned only after the shutdown signal
+/// has been observed or startup failed. The main listener is pre-bound by
+/// the caller (`bind_grpc_listener`), so its bind errors surface there,
+/// before any model loads.
 pub async fn start_grpc_server(
     options: GrpcServerOptions,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), AppError> {
     let GrpcServerOptions {
-        host,
-        port,
+        listener,
         registry,
         worker_manager,
         streaming_metrics,
@@ -933,31 +938,24 @@ pub async fn start_grpc_server(
         let _ = shutdown_rx.await;
     });
 
-    let main_fut = serve_grpc_router(
-        main_router,
-        host,
-        port,
-        tls,
-        grpc_config.socket_mode,
-        false,
-        "gRPC",
-        shutdown.clone(),
-    );
+    let main_fut = serve_grpc_router(main_router, listener, tls, "gRPC", shutdown.clone());
 
     if let Some(admin_bind) = admin_bind {
         let (admin_host, admin_port, admin_mode) = resolve_admin_bind(&admin_bind)?;
         // admin_bind never uses TLS (it is for local/loopback isolation; TLS is
         // the main port's concern). Admin UDS is forced owner-only 0o600 so a
         // world-writable admin socket cannot let any local user bypass fail-closed.
+        let admin_listener =
+            bind_grpc_listener(&admin_host, admin_port, admin_mode, true, "gRPC admin").await?;
+        // With a separate admin_bind the admin surface is its own service
+        // group; reflection mounts here too so grpcurl can discover Admin and
+        // health on the admin address.
         let admin_router = make_builder()
             .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
                 GRPC_GLOBAL_CONCURRENCY_LIMIT,
             ))
             .add_service(admin_server_opt.take().unwrap_or_else(|| unreachable!()))
             .add_service(health_service);
-        // With a separate admin_bind the admin surface is its own service
-        // group; reflection mounts here too so grpcurl can discover Admin and
-        // health on the admin address.
         let admin_router = if grpc_config.reflection {
             admin_router.add_service(tonic::codegen::InterceptedService::new(
                 build_reflection()?,
@@ -972,11 +970,8 @@ pub async fn start_grpc_server(
         };
         let admin_fut = serve_grpc_router(
             admin_router,
-            admin_host,
-            admin_port,
+            admin_listener,
             None,
-            admin_mode,
-            true,
             "gRPC admin",
             shutdown.clone(),
         );
@@ -1015,15 +1010,10 @@ fn resolve_admin_bind(admin_bind: &str) -> Result<(String, u16, u32), AppError> 
     Ok((host.to_string(), port, 0o600))
 }
 
-/// Serve a tonic router on a bind target (factored out of the single-server
-/// path so the main and admin servers share it). `host` is `unix:/path` (port
-/// ignored) or a TCP host. `owner_only` (admin UDS) additionally requires the
-/// bound socket be owned by the current process with no group/other permission
-/// bits, so a misconfigured admin socket cannot weaken fail-closed.
-// allow: the main/admin call sites have heterogeneous binding parameters
-// (router/address/TLS/permissions/shutdown); collecting them into a struct
-// would just move the list around with no clarity benefit.
-#[allow(clippy::too_many_arguments)]
+/// Serve a tonic router on a pre-bound listener (factored out of the
+/// single-server path so the main and admin servers share it). Binding —
+/// including all UDS stale-socket/permission handling — happens in
+/// `bind_grpc_listener` before this runs.
 async fn serve_grpc_router(
     router: tonic::transport::server::Router<
         tower::layer::util::Stack<
@@ -1031,30 +1021,14 @@ async fn serve_grpc_router(
             tower::layer::util::Identity,
         >,
     >,
-    host: String,
-    port: u16,
+    listener: GrpcListener,
     tls: Option<Arc<crate::tls::TlsConfigStore>>,
-    socket_mode: u32,
-    owner_only: bool,
     label: &str,
     shutdown: impl std::future::Future<Output = ()> + Send + Clone + 'static,
 ) -> Result<(), AppError> {
-    if let Some(path) = crate::config::unix_socket_path(&host) {
+    match listener {
         #[cfg(unix)]
-        {
-            // Defensive (symlink safety): only clear our OWN stale socket from an
-            // unclean exit; never remove one owned by another user.
-            if std::path::Path::new(path).exists() {
-                check_uds_owner(path, label)?;
-            }
-            let _ = std::fs::remove_file(path);
-            let listener = tokio::net::UnixListener::bind(path).map_err(|e| {
-                AppError::Config(format!("failed to bind {} UDS {}: {}", label, path, e))
-            })?;
-            chmod_uds(path, socket_mode, label)?;
-            if owner_only {
-                enforce_owner_only_uds(path, label)?;
-            }
+        GrpcListener::Uds { listener, path } => {
             tracing::info!("Starting {} on unix:{}", label, path);
             // UnixListenerStream yields bare AsyncRead+AsyncWrite streams — exactly
             // what serve_with_incoming wants (tonic provides `Connected` for UnixStream).
@@ -1064,48 +1038,39 @@ async fn serve_grpc_router(
                 .await
                 .map_err(|e| AppError::Internal(format!("{} server error: {}", label, e)))?;
         }
-        #[cfg(not(unix))]
-        {
-            return Err(AppError::Config(format!(
-                "{} host '{}' requires Unix domain sockets, which are not supported on this \
-                 platform; set it to a TCP host:port instead",
-                label, host
-            )));
+        GrpcListener::Tcp(listener) => {
+            let addr = listener.local_addr().map_err(AppError::Io)?;
+            if let Some(tls_store) = tls {
+                // TLS/mTLS termination over TCP (main port only). Our own incoming
+                // (tls.rs) terminates TLS per connection from the rotating store, so the
+                // cert reloader's swap applies to the NEXT handshake; tonic's blanket
+                // `Connected for TlsStream<TcpStream>` keeps remote_addr() and peer certs.
+                tracing::info!(
+                    "Starting {} on {} (TLS, {})",
+                    label,
+                    addr,
+                    tls_store.describe()
+                );
+                let incoming = crate::tls::tls_incoming(listener, tls_store, shutdown.clone());
+                router
+                    .serve_with_incoming_shutdown(incoming, shutdown)
+                    .await
+                    .map_err(|e| AppError::Internal(format!("{} server error: {}", label, e)))?;
+            } else {
+                tracing::info!("Starting {} on {}", label, addr);
+                // Plaintext serves the pre-bound socket through TcpListenerStream:
+                // tonic's address-based serve_with_shutdown would re-bind (hiding
+                // the OS-assigned port of a configured port 0), while
+                // serve_with_incoming_shutdown keeps the same graceful behavior —
+                // stop accepting, send GOAWAY, drain in-flight RPCs — bounded by
+                // the caller's graceful_timeout + abort backstop.
+                let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+                router
+                    .serve_with_incoming_shutdown(incoming, shutdown)
+                    .await
+                    .map_err(|e| AppError::Internal(format!("{} server error: {}", label, e)))?;
+            }
         }
-    } else if let Some(tls_store) = tls {
-        // TLS/mTLS termination over TCP (main port only). Our own incoming
-        // (tls.rs) terminates TLS per connection from the rotating store, so the
-        // cert reloader's swap applies to the NEXT handshake; tonic's blanket
-        // `Connected for TlsStream<TcpStream>` keeps remote_addr() and peer certs.
-        let addr: std::net::SocketAddr = format!("{}:{}", host, port)
-            .parse()
-            .map_err(|e| AppError::Config(format!("invalid {} address: {}", label, e)))?;
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(AppError::Io)?;
-        tracing::info!(
-            "Starting {} on {} (TLS, {})",
-            label,
-            addr,
-            tls_store.describe()
-        );
-        let incoming = crate::tls::tls_incoming(listener, tls_store, shutdown.clone());
-        router
-            .serve_with_incoming_shutdown(incoming, shutdown)
-            .await
-            .map_err(|e| AppError::Internal(format!("{} server error: {}", label, e)))?;
-    } else {
-        let addr: std::net::SocketAddr = format!("{}:{}", host, port)
-            .parse()
-            .map_err(|e| AppError::Config(format!("invalid {} address: {}", label, e)))?;
-        tracing::info!("Starting {} on {}", label, addr);
-        // Graceful shutdown — tonic stops accepting new connections (sends
-        // GOAWAY) and drains in-flight RPCs; bounded by the caller's
-        // graceful_timeout + abort backstop.
-        router
-            .serve_with_shutdown(addr, shutdown)
-            .await
-            .map_err(|e| AppError::Internal(format!("{} server error: {}", label, e)))?;
     }
     Ok(())
 }
