@@ -169,6 +169,7 @@ impl Backend for Probe {
             push_on_open: ctx.meta.headers.get("x-bidi-open").is_some(),
             push_on_close: ctx.meta.headers.get("x-bidi-close").is_some(),
             retain_on_open: ctx.meta.headers.get("x-bidi-retain-open").is_some(),
+            fail_on_open: ctx.meta.headers.get("x-bidi-open-fail").is_some(),
             fail_on_chunk: ctx.meta.headers.get("x-bidi-chunk-fail").is_some(),
         }))
     }
@@ -182,6 +183,7 @@ struct ProbeBidi {
     push_on_open: bool,
     push_on_close: bool,
     retain_on_open: bool,
+    fail_on_open: bool,
     fail_on_chunk: bool,
 }
 
@@ -193,6 +195,9 @@ impl BidiSession<Value> for ProbeBidi {
         out: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
         self.opens.lock().unwrap().push(initial);
+        if self.fail_on_open {
+            return Err(BackendError::internal("open failed"));
+        }
         if self.retain_on_open {
             *self.stash.lock().unwrap() = Some(out.clone());
         }

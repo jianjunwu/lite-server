@@ -338,8 +338,9 @@ impl<B: Backend> RuntimeState<B> {
     /// followed by Done with zero tokens, otherwise the structured stream
     /// error frame goes out — and close hooks observe Error. No session
     /// ever registers for a failed open, so no bidi `on_close` runs (Python
-    /// calls the quiet close only to balance a completed `on_open`).
-    async fn fail_stream_open(
+    /// calls the quiet close only to balance a completed `on_open`). The
+    /// bidi factory rejection reuses this tail for the same reason.
+    pub(super) async fn fail_stream_open(
         &self,
         stream_id: &str,
         meta: RequestMeta,
@@ -857,4 +858,5 @@ mod tests {
     include!("stream_fallback_tests.rs");
     include!("stream_bidi_tests.rs");
     include!("stream_open_parse_tests.rs");
+    include!("stream_bidi_open_tests.rs");
 }

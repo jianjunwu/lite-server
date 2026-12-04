@@ -76,8 +76,14 @@ impl<B: Backend> RuntimeState<B> {
         let mut session = match session {
             Ok(session) => session,
             Err(error) => {
+                // Python `_handle_stream_error` parity for a rejected bidi
+                // factory: the on_error/map_error hooks run before the
+                // terminal frame (an override ships as the final chunk +
+                // Done with zero tokens), and close hooks observe Error. No
+                // session ever opened, so no on_close runs.
                 self.remove_stream(&stream_id);
-                outbound.send(stream_error_response(stream_id, &error).encode_to_vec());
+                self.fail_stream_open(&stream_id, request.meta, &error, false, outbound)
+                    .await;
                 return;
             }
         };
@@ -236,6 +242,11 @@ impl<B: Backend> RuntimeState<B> {
                 tracing::debug!(stream_id = %sid, error = %open_error, "bidi on_open failed");
                 error = Some(open_error);
                 reason = StreamCloseReason::Error;
+                // Python `_handle_stream_error` parity: a failed on_open runs
+                // the on_error/map_error hooks like any other handler
+                // failure, but on_open never completed, so no quiet on_close
+                // balances it (Python passes no extra_cleanup here).
+                notify_failure = true;
             } else {
                 loop {
                     let event = if cancellation.is_cancelled() {
