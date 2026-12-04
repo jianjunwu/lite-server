@@ -86,7 +86,7 @@ scenarios share a server.
 **Start the dynamic-port production redesign in the same change.** Rejected to
 keep runtime optimization independent from listener startup ordering and
 loopback address propagation. That design is recorded separately in the
-[OS-assigned port proposal](../../proposed/testing/2026-12-04-os-assigned-e2e-ports.md).
+[OS-assigned port design](2026-12-04-os-assigned-e2e-ports.md).
 
 ## Consequences
 

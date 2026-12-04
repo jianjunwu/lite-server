@@ -108,8 +108,10 @@ each binary can start several workers.
 The runner is proven for root `tests/*.rs` targets. The [runtime optimization
 work](2026-12-04-e2e-runtime-optimization.md) has extracted
 `integration_orchestration` and consolidated stateless ensemble fixtures.
-Discovering operating-system-assigned bound ports and enabling per-test nextest
-execution for independently isolated fixtures remain separate work.
+The subsequent [OS-assigned bound-address
+mechanism](2026-12-04-os-assigned-e2e-ports.md) is implemented separately.
+Migrating existing fixtures and enabling per-test nextest execution for
+independently isolated fixtures remain separate work.
 
 ## Verification
 

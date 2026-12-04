@@ -1,6 +1,6 @@
 # Agent Note: OS-assigned ports for e2e servers
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -18,7 +18,7 @@ resolved loopback HTTP address earlier than the current listener startup order
 can provide it. gRPC plaintext also delegates binding to tonic, so its selected
 port is unavailable to the core.
 
-## Proposal
+## Decision
 
 Bind all enabled listeners before initial model loading and retain their actual
 bound addresses. Pass pre-bound listeners to the HTTP, metrics, and gRPC
@@ -33,18 +33,32 @@ Keep UDS behavior unchanged: loopback HTTP remains disabled there. Server-start
 callbacks should receive resolved ports. `/v2/server/config` continues to expose
 configured values because changing its wire meaning is outside this work.
 
-Add an opt-in test-only bound-address file through an environment variable such
-as `LITESERVER_BOUND_FILE`. Write it atomically with mode `0600` after all
-listeners bind and before model loading. Record the server PID and actual
-HTTP/gRPC/metrics TCP addresses or Unix socket paths, with nulls for disabled
-listeners. Tests wait for this file to learn addresses, then use the existing
-health and model-readiness endpoints as readiness signals. Production behavior
-is unchanged when the variable is unset, including no announcement file.
+Add an opt-in test-only bound-address file through `LITESERVER_BOUND_FILE`.
+Write it atomically with mode `0600` after all listeners bind and before model
+loading. The JSON shape is:
 
-Start with one new port-free e2e target covering three distinct nonzero
-listeners, health and metrics access, gRPC health, a custom route that uses
-`ctx.server`, UDS plus dynamic metrics, and fixed-port conflict behavior. Adopt
-the mechanism in existing fixtures only after those contracts pass.
+```json
+{
+  "pid": 12345,
+  "http": "127.0.0.1:45678",
+  "grpc": "127.0.0.1:45679",
+  "metrics": "127.0.0.1:45680"
+}
+```
+
+TCP values are actual `SocketAddr` strings; a UDS value is `unix:<path>`, and a
+disabled gRPC or metrics listener is null. Tests wait for this file to learn
+addresses, then use the existing health and model-readiness endpoints as
+readiness signals. Production behavior is unchanged when the variable is unset
+or empty, including no announcement file. An announcement error after a
+successful bind fails startup before any worker spawns.
+
+The new [dynamic-port e2e target](../../../../tests/dynamic_ports_e2e.rs)
+covers three distinct nonzero listeners, health and metrics access, gRPC health,
+a custom route that uses `ctx.server` in both initial and subsequently loaded
+workers, UDS plus dynamic metrics, and fixed-port conflict behavior. Existing
+fixtures and the static ownership checker remain unchanged; migration is still
+separate work.
 
 ## Alternatives considered
 
@@ -70,21 +84,40 @@ Rejected to keep the listener startup redesign independently reviewable.
 Migration, dynamic gRPC admin binding, nextest per-test concurrency, WebUI
 ports, and telemetry endpoints are separate work.
 
-## Acceptance criteria
+## Consequences
 
-- Port 0 yields distinct nonzero HTTP, gRPC, and metrics addresses that are
-  retained by the core and announced through the opt-in file.
-- Initial and subsequently loaded workers receive the resolved loopback URL;
-  a custom route using `ctx.server` succeeds under HTTP port 0.
-- Fixed-port startup behavior and graceful gRPC shutdown remain unchanged, and
-  a fixed-port conflict writes no bound-address file.
-- UDS records its socket path, keeps loopback HTTP disabled, and permits an
-  independently discovered metrics port.
-- Existing serial and file-parallel suites remain green; no production protocol
-  or default-configuration behavior changes.
-- The existing [file-parallel e2e ownership
-  model](../../implemented/testing/2026-12-04-file-parallel-e2e.md) remains in
-  place until fixture migration is separately validated.
+Listener binding and accept-loop startup are now separate operations. Fixed-port
+logs and behavior are unchanged, while port 0 leaves the actual address owned by
+the core from before model loading until shutdown. HTTP and gRPC adapter tests
+construct their listeners explicitly. Plaintext and TLS gRPC share the pre-bound
+incoming-stream path, preserving graceful GOAWAY and drain behavior.
+
+The announcement uses a unique same-directory temporary file opened with
+`create_new`, then an atomic rename. The final mode is pinned to `0600`, including
+when replacing a more-permissive file; a destination symlink itself is replaced
+rather than followed, and failed writes or renames remove the temporary file.
+The separate `grpc.admin_bind` listener still binds at serve time and is not
+announced.
+
+The existing static port ranges, ownership gate, and serial CI execution remain
+in place. Migrating those fixtures, dynamic admin binding, per-test nextest
+concurrency, WebUI ports, and telemetry endpoints remain separate work.
+
+## Verification
+
+- The four tests in `dynamic_ports_e2e` pass serially: three TCP listeners,
+  initial and post-startup worker loopback routes, UDS plus metrics, and partial
+  bind failure without an announcement.
+- Listener and announcement unit tests cover actual port-0 addresses, disabled
+  nulls, UDS paths, exact file permissions, atomic replacement, symlink safety,
+  and temporary-file cleanup.
+- Root and adapter unit suites, `audit_fd`, `audit_resleak_keepalive`, `tls_test`,
+  and focused health/gRPC/custom-route integration tests pass after prebinding.
+- The complete root integration run passed 28 of 28 targets with two-way file
+  parallelism and serial execution inside each target.
+- `cargo clippy --all-targets --all-features -- -D warnings`, rustfmt,
+  architecture, file-size, comment-language, e2e-port ownership, and Agent Note
+  checks pass.
 
 ## Risks
 

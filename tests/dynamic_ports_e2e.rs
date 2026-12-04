@@ -8,7 +8,7 @@
 //! `LITESERVER_BOUND_FILE` announcement: a JSON file written atomically with
 //! mode 0600 after all main listeners bind and before model loading. The
 //! design rationale lives in
-//! `.agents/notes/proposed/testing/2026-12-04-os-assigned-e2e-ports.md`.
+//! `.agents/notes/implemented/testing/2026-12-04-os-assigned-e2e-ports.md`.
 //!
 //! Unix-only because the UDS coverage requires a Unix socket. No fixed
 //! numeric ports appear in this file: every configured port is 0 and every
