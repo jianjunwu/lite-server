@@ -235,9 +235,12 @@ fn python_interpreter() -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+/// Port block 20200-20299 (teardown_marker_test owns 20100-20199).
 fn next_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(19600);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    static NEXT: AtomicU16 = AtomicU16::new(20200);
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20300, "parity port range 20200-20299 exhausted");
+    p
 }
 
 fn unique_repo() -> PathBuf {

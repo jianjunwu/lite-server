@@ -23,13 +23,16 @@ fn lite_server_bin() -> std::path::PathBuf {
     project_root().join("target/debug/lite-server-core")
 }
 
-/// Per-process monotonic port allocator (same scheme as integration_test.rs):
-/// no two concurrent tests share a port, so `kill_stale_servers` can only
-/// ever hit this test's own stale server from a previously crashed run.
+/// Per-process monotonic port allocator over block 20000-20099 (same scheme
+/// as integration_test.rs): no two concurrent tests share a port, so
+/// `kill_stale_servers` can only ever hit this test's own stale server from a
+/// previously crashed run.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(20000);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20100, "repository port range 20000-20099 exhausted");
+    p
 }
 
 fn kill_stale_servers(port: u16) {

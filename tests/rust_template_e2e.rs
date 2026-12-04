@@ -34,9 +34,12 @@ fn lite_server_bin() -> PathBuf {
         .join("lite-server-core")
 }
 
+/// Port block 20700-20799 (audit_ensemble_stream owns 20500-20699).
 fn next_test_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(19750);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    static NEXT: AtomicU16 = AtomicU16::new(20700);
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20800, "template port range 20700-20799 exhausted");
+    p
 }
 
 /// The generated project lives outside the repo, so rustup would resolve the

@@ -25,26 +25,26 @@ fn lite_server_bin() -> std::path::PathBuf {
 
 /// Hand out a monotonically-unique TCP port for a dedicated-server test.
 ///
-/// `kill_stale_on_port` pre-emptively `SIGKILL`s any `lite-server` holding the
-/// port. If two tests shared a fixed port and ran at once — and a `#[serial]`
-/// test is only excluded from *other serial* tests, not from non-serial ones —
-/// one test's `kill_stale_on_port` would murder the other's live server
-/// mid-flight. Under default-thread parallelism that surfaces as a server
-/// dying mid-test and, depending on timing, a hang the runner `SIGKILL`s with
-/// no FAILED line.
+/// The 19000-19999 block belongs exclusively to this integration binary, and
+/// the counter makes each allocation unique within its process. The file-level
+/// parallel runner starts only one process for this target, so a sibling target
+/// can never allocate from this block.
 ///
-/// A per-process monotonic allocator guarantees no two concurrent tests ever
-/// share a port, so `kill_stale_on_port` can only ever find THIS test's own
-/// stale server (a previous crashed run reused the same reset counter value),
-/// never a sibling's. The counter resets each process; a stale server left by
-/// a crashed run is reclaimed by the next run's `kill_stale_on_port` on the
-/// same number.
+/// `kill_stale_on_port` pre-emptively `SIGKILL`s any `lite-server` holding the
+/// port. Disjoint target blocks ensure this can only find a stale server from
+/// a previous crashed run of this target, never a sibling target's live server.
+/// Without that ownership, concurrent cleanup could kill a server mid-test and,
+/// depending on timing, hang the runner with no FAILED line.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    // Above every fixed port still baked into server_yaml literals (18020-18391)
-    // and below the macOS/Linux ephemeral ranges.
+    // Block 19000-19999: above every fixed port still baked into server_yaml
+    // literals (18020-18391) and below the macOS/Linux ephemeral ranges. The
+    // block is wide because the allocator-uniqueness pins at the bottom of
+    // this file draw ~770 numbers from the same counter.
     static NEXT: AtomicU16 = AtomicU16::new(19000);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20000, "integration port range 19000-19999 exhausted");
+    p
 }
 
 fn start_server(args: &[&str]) -> std::process::Child {

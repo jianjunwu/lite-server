@@ -54,9 +54,13 @@ fn echo_worker_bin() -> PathBuf {
     candidate
 }
 
+/// Port block 20300-20399 (integration_test owns 19000-19999,
+/// audit_ensemble_grpc owns 20400-20499).
 fn next_test_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(19500);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    static NEXT: AtomicU16 = AtomicU16::new(20300);
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20400, "rust worker port range 20300-20399 exhausted");
+    p
 }
 
 fn unique_repo(model: &str, extra_config: &str) -> PathBuf {

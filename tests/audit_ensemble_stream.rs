@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
 //! Evidence tests — ensemble final-step streaming.
-//! Real server subprocess + model fixtures; port block 19700.
+//! Real server subprocess + model fixtures; port block 20500-20699.
 //! Named test_audit_<dimension>_<scenario>; each test has an independent repo + server to prevent
 //! cross-test state leakage.
 //!
@@ -33,12 +33,15 @@ fn lite_server_bin() -> std::path::PathBuf {
     project_root().join("target/debug/lite-server-core")
 }
 
-/// Monotonic port allocation (starting at 19700, avoiding integration_test's 19000 block and
-/// audit_ensemble_grpc's 19600 block).
+/// Port block 20500-20699 (between audit_ensemble_grpc's 20400 block and
+/// rust_template_e2e's 20700 block). Sized for one port per HTTP boot plus
+/// two per gRPC boot across the whole file, with headroom.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(19700);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    static NEXT: AtomicU16 = AtomicU16::new(20500);
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20700, "stream audit port range 20500-20699 exhausted");
+    p
 }
 
 fn start_server(args: &[&str], log_path: &std::path::Path) -> Child {

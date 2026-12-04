@@ -31,11 +31,14 @@ fn lite_server_bin() -> std::path::PathBuf {
         .join("lite-server-core")
 }
 
-/// Monotonic port allocation (starting at 19600, avoiding integration_test.rs's 19000 block).
+/// Port block 20400-20499 (above integration_test.rs's 19000 block and
+/// rust_worker_e2e's 20300 block, below audit_ensemble_stream's 20500 block).
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(19600);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    static NEXT: AtomicU16 = AtomicU16::new(20400);
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20500, "grpc audit port range 20400-20499 exhausted");
+    p
 }
 
 fn start_server(args: &[&str]) -> Child {

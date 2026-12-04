@@ -3,7 +3,8 @@
 
 // Port block for this file: 18241-18245 (fixed — kill_stale_servers needs
 // stable ports). Must not overlap integration_test.rs (18092-18099/18212-18232),
-// audit_ensemble_stream.rs (port block 19700) or model_repository_test.rs (port block 20000).
+// audit_ensemble_stream.rs (port block 20500-20699) or model_repository_test.rs
+// (port block 20000-20099).
 
 use serde_json::json;
 use std::process::{Command, Stdio};

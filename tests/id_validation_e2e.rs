@@ -24,12 +24,15 @@ fn lite_server_bin() -> std::path::PathBuf {
     project_root().join("target/debug/lite-server-core")
 }
 
-/// Per-process monotonic port allocator: no two tests in this binary share a
-/// port, and the range is above the fixed ports and below the ephemeral range.
+/// Per-process monotonic port allocator over block 21000-21099: no two tests
+/// in this binary share a port, and the range is above the fixed ports and
+/// below the ephemeral range.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(21000);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 21100, "id validation port range 21000-21099 exhausted");
+    p
 }
 
 fn kill_stale_on_port(port: u16) {

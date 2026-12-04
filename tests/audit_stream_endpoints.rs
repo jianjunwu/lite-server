@@ -24,7 +24,7 @@
 //!   reason=idle_timeout/deadline).
 //!
 //! Real server subprocess + model fixtures (same shape as tests/audit_ensemble_stream.rs);
-//! port block 23100-23199.
+//! port block 23200-23299.
 
 use serde_json::{json, Value};
 use serial_test::serial;
@@ -50,12 +50,12 @@ fn lite_server_bin() -> std::path::PathBuf {
         .join("lite-server-core")
 }
 
-/// Port block 23100-23199.
+/// Port block 23200-23299 (audit_resleak_streaming owns 23100-23199).
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(23100);
+    static NEXT: AtomicU16 = AtomicU16::new(23200);
     let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 23200, "audit port range 23100-23199 exhausted");
+    assert!(p < 23300, "audit port range 23200-23299 exhausted");
     p
 }
 
