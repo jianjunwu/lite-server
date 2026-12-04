@@ -9,6 +9,7 @@
 pub mod args;
 mod dispatch;
 mod pipeline;
+mod startup;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -57,6 +58,10 @@ pub struct WorkerBuilder<B: Backend> {
     callbacks: Vec<Arc<dyn Callback<B>>>,
     metadata: Option<WorkerMetadata>,
     openai: Option<Arc<dyn worker_backend::chat::ChatBackend>>,
+    /// Parent (core) pid captured before argument parsing / model setup, used
+    /// by the parent-death watchpoint. `run` captures it before parsing argv;
+    /// `run_with_args` falls back to capturing it at entry for embedders.
+    parent_pid: Option<i32>,
 }
 
 impl<B: Backend> WorkerBuilder<B> {
@@ -66,6 +71,7 @@ impl<B: Backend> WorkerBuilder<B> {
             callbacks: Vec::new(),
             metadata: None,
             openai: None,
+            parent_pid: None,
         }
     }
 
@@ -96,7 +102,11 @@ impl<B: Backend> WorkerBuilder<B> {
     ///
     /// Returns `WorkerError::Args` when the launch argv violates the launch
     /// contract; otherwise the same errors as [`Self::run_with_args`].
-    pub fn run(self) -> Result<(), WorkerError> {
+    pub fn run(mut self) -> Result<(), WorkerError> {
+        // Capture the parent pid before argument parsing so a core that dies
+        // during argv handling or the (potentially slow) model setup is still
+        // detected by the watchpoint.
+        self.parent_pid = startup::capture_parent_pid();
         let args = args::WorkerArgs::parse(std::env::args_os())?;
         self.run_with_args(args)
     }
@@ -111,6 +121,9 @@ impl<B: Backend> WorkerBuilder<B> {
     /// or socket I/O failure, and `WorkerError::Serialization` when the
     /// handshake cannot be encoded.
     pub fn run_with_args(mut self, args: args::WorkerArgs) -> Result<(), WorkerError> {
+        // Embedders calling `run_with_args` directly still get the watchpoint:
+        // capture at entry if `run` did not already (before any model setup).
+        let parent_pid = self.parent_pid.take().or_else(startup::capture_parent_pid);
         init_logging(&args.config.log_level);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -124,15 +137,31 @@ impl<B: Backend> WorkerBuilder<B> {
         let callbacks = std::mem::take(&mut self.callbacks);
 
         // Lifecycle setup runs before the handshake: a backend that fails
-        // setup never reports ready.
-        handle
-            .block_on(setup_backend(
+        // setup never reports ready. fd 1 is redirected to stderr for the
+        // duration so native-library init logs cannot corrupt the first stdout
+        // line; the guard restores fd 1 on drop (success or failure).
+        let setup_result = {
+            let _stdout_guard = startup::StdoutGuard::new();
+            handle.block_on(setup_backend(
                 &mut self.backend,
                 &callbacks,
                 &config,
                 &metrics,
             ))
-            .map_err(WorkerError::Setup)?;
+        };
+        if let Err(message) = setup_result {
+            // Emit one structured error handshake on the clean stdout so the
+            // core can report an actionable cause, then fail nonzero.
+            let handshake = build_error_handshake(args.worker_id, &message);
+            println!("{}", serde_json::to_string(&handshake)?);
+            std::io::stdout().flush()?;
+            return Err(WorkerError::Setup(message));
+        }
+
+        // Parent-death watchpoint: exit now if the core died during setup,
+        // else install a 1 Hz watcher. Runs before the ready handshake so an
+        // orphaned worker never prints ready to a dead core.
+        startup::install_parent_watchpoint(parent_pid);
 
         let metadata = self.metadata.unwrap_or_else(B::metadata);
         let handshake = build_handshake(
@@ -257,6 +286,26 @@ fn build_handshake<B: Backend>(
         metadata,
         metric_specs: (!metric_specs.is_empty()).then_some(metric_specs),
         custom_routes,
+    }
+}
+
+/// Failure handshake emitted on stdout when backend setup fails.
+///
+/// Mirrors the Python worker's error line: a v2 handshake with an `error`
+/// status and an actionable message, so the core reports the setup cause
+/// instead of an opaque crash. Capabilities/metadata are empty — the worker is
+/// not serving.
+fn build_error_handshake(worker_id: u32, message: &str) -> WorkerHandshakeV2 {
+    WorkerHandshakeV2 {
+        protocol_version: WORKER_PROTOCOL_VERSION_V2,
+        backend_kind: BackendKind::Rust,
+        status: "error".to_string(),
+        worker_id,
+        message: Some(message.to_string()),
+        capabilities: CapabilitySet::none(),
+        metadata: WorkerMetadata::default(),
+        metric_specs: None,
+        custom_routes: Vec::new(),
     }
 }
 

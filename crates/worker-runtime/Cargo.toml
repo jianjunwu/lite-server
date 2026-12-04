@@ -14,6 +14,10 @@ worker-backend = { workspace = true }
 
 async-trait = { workspace = true }
 bytes = { workspace = true }
+# getppid/dup/dup2/_exit for the parent-death watchpoint and setup stdout
+# protection (cfg unix). Already in the graph via tokio/zmq; pinned as a
+# direct dependency like the other crates that call it.
+libc = "0.2"
 futures = { workspace = true }
 mime = { workspace = true }
 prost = { workspace = true }

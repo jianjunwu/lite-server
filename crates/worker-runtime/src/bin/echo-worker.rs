@@ -81,6 +81,26 @@ impl Backend for Echo {
     }
 
     async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
+        // Contract-test hooks, all inert unless the env var is set:
+        // - ECHO_SETUP_FD1_NOISE writes raw bytes to fd 1 the way a native
+        //   library emits init logs, to prove the runtime keeps the handshake
+        //   line clean.
+        // - ECHO_SETUP_BLOCK_FILE blocks setup until the named file exists
+        //   (dropping a sibling ".entered" marker first) so a test can kill
+        //   the parent deterministically while setup is in flight.
+        // - ECHO_SETUP_FAIL fails setup with the given message, to prove the
+        //   structured error handshake.
+        if let Ok(noise) = std::env::var("ECHO_SETUP_FD1_NOISE") {
+            write_fd1(&noise);
+        }
+        if let Ok(release) = std::env::var("ECHO_SETUP_BLOCK_FILE") {
+            block_setup_until_release(&release);
+        }
+        if let Ok(reason) = std::env::var("ECHO_SETUP_FAIL") {
+            return Err(BackendError::internal(format!(
+                "echo setup failed: {reason}"
+            )));
+        }
         self.hits = Some(ctx.metrics.register("parity_hits", MetricKind::Counter));
         self.ready = true;
         Ok(())
@@ -805,6 +825,42 @@ impl Callback<Echo> for EchoCallbacks {
     ) {
         self.stream_closes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Write `text` straight to fd 1, bypassing Rust's buffered stdout — the way a
+/// native inference library emits init logs during setup. Only reached when
+/// `ECHO_SETUP_FD1_NOISE` is set.
+#[allow(unsafe_code)]
+fn write_fd1(text: &str) {
+    #[cfg(unix)]
+    {
+        let bytes = text.as_bytes();
+        // SAFETY: fd 1 is the process stdout; the pointer and length describe a
+        // live slice for the duration of the call. Short writes and errors are
+        // ignored — this is a best-effort test probe.
+        unsafe {
+            libc::write(1, bytes.as_ptr().cast(), bytes.len());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = text;
+    }
+}
+
+/// Block setup until `release` exists, first dropping a sibling
+/// `<release>.entered` marker so a test can observe that setup is in flight
+/// (and the parent pid has therefore already been captured) before killing the
+/// parent. Only reached when `ECHO_SETUP_BLOCK_FILE` is set. A generous cap
+/// keeps a broken test from hanging the worker forever.
+fn block_setup_until_release(release: &str) {
+    let entered = std::path::PathBuf::from(format!("{release}.entered"));
+    let release = std::path::Path::new(release);
+    let _ = std::fs::write(&entered, b"entered");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !release.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
