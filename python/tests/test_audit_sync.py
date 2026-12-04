@@ -7,7 +7,7 @@ Mechanically verifies:
 - the new messages carry the fields/numbers declared in
   src/proto/liteserver.proto;
 - python/lite_server/ensemble.py dataclass field surfaces match the Rust
-  serde structs in src/ensemble/types.rs (parsed mechanically, no
+  serde structs in crates/engine/src/ensemble/types.rs (parsed mechanically, no
   hardcoded field lists on the Rust side).
 """
 
@@ -24,7 +24,7 @@ from lite_server.proto import liteserver_pb2 as pb2
 from lite_server.proto import liteserver_pb2_grpc as pb2_grpc
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-TYPES_RS = REPO_ROOT / "src" / "ensemble" / "types.rs"
+TYPES_RS = REPO_ROOT / "crates" / "engine" / "src" / "ensemble" / "types.rs"
 
 ADMIN_RPCS = {
     # name: (client_streaming, server_streaming, request, response)
