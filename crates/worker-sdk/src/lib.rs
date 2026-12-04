@@ -6,6 +6,7 @@
 
 pub mod context;
 pub mod error;
+pub mod kserve;
 pub mod metrics;
 pub mod routes;
 pub mod scrape;
@@ -17,6 +18,10 @@ pub use context::{
     SetupContext, TeardownContext, WorkerConfig,
 };
 pub use error::{BackendError, ErrorKind, RetryClass};
+pub use kserve::{
+    build_response, parse_inputs, parse_payload, TensorDatatype, TensorElement, TensorIter,
+    TensorOutput, TensorOutputElement, TensorView, INVALID_ENVELOPE, INVALID_TRITON_BINARY_HEAD,
+};
 pub use metrics::{AcceleratorReading, MetricId, MetricKind, MetricsHandle, MetricsSnapshot};
 pub use routes::{ModelInfo, RouteContext, RouteRequest, RouteResponse, RouteSpec, ServerProxy};
 pub use scrape::{parse_prometheus_text, MetricSample};

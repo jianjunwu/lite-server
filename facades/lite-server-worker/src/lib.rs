@@ -61,7 +61,7 @@
 
 pub use worker_backend::{backend, callback, chat};
 pub use worker_runtime::{pb, runtime};
-pub use worker_sdk::{context, error, metrics, routes, scrape, sender, wire};
+pub use worker_sdk::{context, error, kserve, metrics, routes, scrape, sender, wire};
 
 pub use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend, StreamCloseReason};
 pub use worker_protocol::{
@@ -71,11 +71,14 @@ pub use worker_protocol::{
     ProtocolCapabilities, StreamOptions,
 };
 pub use worker_runtime::{run, WorkerBuilder, WorkerError};
+pub use worker_sdk::{build_response, parse_inputs, parse_payload};
 pub use worker_sdk::{
     parse_prometheus_text, AcceleratorReading, ActiveSequence, BackendError, BatchContext,
     BidiChunk, BidiOpen, BidiSender, BidiSession, Cancellation, ChangeContext, ChangeOutcome,
     DecoupledSender, ErrorKind, Headers, InboundPayload, InboundRequest, Method, MetricId,
     MetricKind, MetricSample, MetricsHandle, MetricsSnapshot, ModelInfo, RequestContext,
     RequestMeta, RequestState, RetryClass, RouteContext, RouteRequest, RouteResponse, RouteSpec,
-    SequenceId, ServerProxy, SetupContext, TeardownContext, WorkerConfig, WorkerResponse,
+    SequenceId, ServerProxy, SetupContext, TeardownContext, TensorDatatype, TensorElement,
+    TensorIter, TensorOutput, TensorOutputElement, TensorView, WorkerConfig, WorkerResponse,
+    INVALID_ENVELOPE, INVALID_TRITON_BINARY_HEAD,
 };

@@ -24,3 +24,31 @@ fn public_paths_are_stable() {
     let _sequence: Option<lite_server_worker::SequenceId> = None;
     let _kind = lite_server_worker::ErrorKind::Unavailable;
 }
+
+#[test]
+fn kserve_tensor_helpers_are_reachable() {
+    // Type and function paths, both flat and under `kserve`.
+    let _datatype: Option<lite_server_worker::TensorDatatype> = None;
+    let _view: Option<lite_server_worker::TensorView> = None;
+    let _output: Option<lite_server_worker::TensorOutput> = None;
+
+    let head = serde_json::json!({
+        "inputs": [{"name": "a", "shape": [1], "datatype": "FP32"}],
+    });
+    let mut inputs = std::collections::BTreeMap::new();
+    inputs.insert("a".to_string(), bytes::Bytes::from(vec![0u8; 4]));
+    let views = lite_server_worker::kserve::parse_inputs(&head, &inputs).unwrap();
+    assert_eq!(
+        views["a"].datatype(),
+        lite_server_worker::TensorDatatype::Fp32
+    );
+
+    let output = lite_server_worker::TensorOutput::typed("o", vec![1], [1.0f32]).unwrap();
+    let envelope = lite_server_worker::build_response(&[output], Some("r1"));
+    assert_eq!(envelope["id"], "r1");
+
+    // The additive error-code builder used by the helpers.
+    let err = lite_server_worker::BackendError::invalid_request("bad head")
+        .with_code(lite_server_worker::kserve::INVALID_TRITON_BINARY_HEAD);
+    assert_eq!(err.code(), Some("invalid_triton_binary_head"));
+}

@@ -201,6 +201,14 @@ impl BackendError {
         self.param = Some(param.into());
         self
     }
+
+    /// Attach a stable machine-readable code, rendered as `"code"` in the
+    /// structured error body (for example `invalid_triton_binary_head`).
+    #[must_use]
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
 }
 
 impl std::fmt::Display for BackendError {
@@ -247,6 +255,21 @@ mod tests {
             .with_headers(headers);
         assert_eq!(err.param(), Some("model"));
         assert_eq!(err.retry_class(), RetryClass::RetryAfter(5));
+    }
+
+    #[test]
+    fn with_code_sets_a_stable_machine_readable_code() {
+        let err = BackendError::invalid_request("bad head").with_code("invalid_triton_binary_head");
+        assert_eq!(err.code(), Some("invalid_triton_binary_head"));
+        assert_eq!(err.status_code(), Some(400));
+        assert_eq!(err.kind(), ErrorKind::InvalidRequest);
+
+        // The builder composes with the other builders in any order.
+        let err = BackendError::invalid_request("bad head")
+            .with_param("inputs[0]")
+            .with_code("invalid_triton_binary_head");
+        assert_eq!(err.code(), Some("invalid_triton_binary_head"));
+        assert_eq!(err.param(), Some("inputs[0]"));
     }
 
     #[test]

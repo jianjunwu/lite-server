@@ -1074,6 +1074,14 @@
       "worker_sdk::wire"
     ],
     [
+      "worker_sdk::kserve",
+      "worker_sdk::error"
+    ],
+    [
+      "worker_sdk::kserve",
+      "worker_sdk::wire"
+    ],
+    [
       "worker_sdk::routes",
       "worker_sdk::context"
     ],
