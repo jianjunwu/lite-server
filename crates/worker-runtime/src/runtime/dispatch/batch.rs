@@ -24,27 +24,31 @@ impl<B: Backend> RuntimeState<B> {
             );
         }
 
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         for (index, item) in batch.items.iter().enumerate() {
             let meta = RequestMeta {
                 request_id: item.uid.clone(),
                 ..base.clone()
             };
+            // The item ctx exists before the body parse so a malformed item
+            // can still drive on_error with its own context (Python
+            // `_handle_batch` parity).
+            let ctx = self.request_context(meta.clone());
             match inbound_payload(item.data.clone(), &meta.headers) {
                 Ok(payload) => {
                     valid_indices.push(index);
-                    requests.push(InboundRequest {
-                        payload,
-                        meta: meta.clone(),
-                    });
-                    ctxs.push(self.request_context(meta));
+                    requests.push(InboundRequest { payload, meta });
+                    ctxs.push(ctx);
                 }
                 // A malformed item is a per-item error, not a batch-wide one.
-                Err(error) => item_results[index] = Some(Err(error)),
+                Err(error) => {
+                    pipeline.notify_error(&ctx, &error).await;
+                    item_results[index] = Some(Err(error));
+                }
             }
         }
 
-        let backend = self.backend.read().await;
-        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         let results = pipeline.run_batch(requests, &mut ctxs).await;
         // item_uid → response headers to attach to a failed item (Python
         // `_merge_err_headers` parity: the item ctx's accumulated headers

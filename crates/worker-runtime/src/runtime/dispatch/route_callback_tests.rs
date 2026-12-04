@@ -754,3 +754,283 @@ async fn batch_item_error_merges_the_item_ctx_headers() {
         "the failed item carries the headers its own ctx accumulated"
     );
 }
+
+/// Records every `on_error` with the ctx's request id (the batch item uid)
+/// so the tests can attribute notifications to item contexts. Can fail the
+/// `after_batch` batch hook on demand.
+struct ErrorProbe {
+    events: Arc<Mutex<Vec<String>>>,
+    fail_after_batch: bool,
+}
+
+#[async_trait::async_trait]
+impl Callback<RouteProbe> for ErrorProbe {
+    async fn after_batch(
+        &self,
+        _ctxs: &mut [RequestContext],
+        _batched: &mut Vec<Value>,
+    ) -> Result<(), BackendError> {
+        if self.fail_after_batch {
+            return Err(BackendError::internal("after_batch rejected"));
+        }
+        Ok(())
+    }
+
+    async fn on_error(&self, ctx: &RequestContext, _error: &BackendError) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("on_error:{}", ctx.meta.request_id));
+    }
+}
+
+fn error_probe_harness(events: &Arc<Mutex<Vec<String>>>, fail_after_batch: bool) -> RouteHarness {
+    route_harness(
+        events,
+        vec![Arc::new(ErrorProbe {
+            events: Arc::clone(events),
+            fail_after_batch,
+        })],
+    )
+}
+
+fn batch_item(uid: &str, data: &'static [u8]) -> pb::BatchItem {
+    pb::BatchItem {
+        uid: uid.to_string(),
+        data: Bytes::from_static(data),
+    }
+}
+
+async fn drive_batch(h: &RouteHarness, items: Vec<pb::BatchItem>) -> pb::BatchResponse {
+    let response = h
+        .state
+        .handle_batch(
+            "batch-uid".to_string(),
+            Some(&route_meta("POST", "/v2/models/probe/infer", &[])),
+            pb::BatchRequest { items },
+        )
+        .await;
+    let Some(pb::response::Payload::Batch(batch)) = response.payload else {
+        panic!("expected a batch response");
+    };
+    batch
+}
+
+#[tokio::test]
+async fn route_expired_deadline_returns_504_before_body_callbacks_and_handler() {
+    let h = hooked_harness(&["a"]);
+    let mut meta = route_meta("POST", "/probe/echo", &[("content-type", "application/json")]);
+    meta.deadline_unix_ns = Some(1);
+
+    // The malformed body proves parsing never runs: a parse would be a 400.
+    let single = single_of(
+        h.state
+            .handle_route(
+                "route-uid".to_string(),
+                Some(&meta),
+                pb::SingleRequest {
+                    data: Bytes::from_static(b"{oops"),
+                },
+                &h.outbound,
+            )
+            .await,
+    );
+
+    assert_eq!(single.status_code, 504);
+    assert_eq!(
+        single.status.as_ref().map(|s| s.message.as_str()),
+        Some("504")
+    );
+    let body = single_body(&single);
+    assert_eq!(body["error"]["type"], "server_error");
+    assert_eq!(body["error"]["code"], "deadline_exceeded");
+    assert_eq!(
+        body["error"]["message"],
+        "request deadline elapsed before dispatch"
+    );
+    assert!(
+        recorded_route(&h.events).is_empty(),
+        "Python parity: the pre-dispatch 504 precedes body parsing, callbacks, \
+         the handler, and on_error: {:?}",
+        recorded_route(&h.events)
+    );
+}
+
+#[tokio::test]
+async fn route_expired_deadline_precedes_a_streaming_handler() {
+    let h = hooked_harness(&["a"]);
+    let mut meta = route_meta("GET", "/probe/stream", &[]);
+    meta.deadline_unix_ns = Some(1);
+
+    let outcome = h
+        .state
+        .handle_route(
+            "route-uid".to_string(),
+            Some(&meta),
+            pb::SingleRequest {
+                data: Bytes::new(),
+            },
+            &h.outbound,
+        )
+        .await;
+
+    let single = single_of(outcome);
+    assert_eq!(single.status_code, 504);
+    assert!(
+        recorded_route(&h.events).is_empty(),
+        "no callbacks, handler, or close hooks for an expired deadline"
+    );
+    assert!(
+        h.frames.try_recv().is_err(),
+        "no stream frames may ship for an expired deadline"
+    );
+}
+
+#[tokio::test]
+async fn unary_invalid_json_fires_on_error_before_any_hook() {
+    let h = hooked_harness(&["a"]);
+
+    let response = h
+        .state
+        .handle_single(
+            "unary-uid".to_string(),
+            Some(&route_meta("POST", "/v2/models/probe/infer", &[])),
+            pb::SingleRequest {
+                data: Bytes::from_static(b"{oops"),
+            },
+        )
+        .await;
+
+    let single = single_of(Outcome::Reply(response));
+    assert_eq!(single.status_code, 400);
+    assert_eq!(
+        recorded_route(&h.events),
+        vec!["a:on_error"],
+        "Python parity: run_single's body parse sits inside the pipeline try, \
+         so a malformed body still drives on_error"
+    );
+}
+
+#[tokio::test]
+async fn batch_item_parse_failure_fires_on_error_on_that_items_ctx() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = error_probe_harness(&events, false);
+
+    let batch = drive_batch(
+        &h,
+        vec![
+            batch_item("item-ok", br#"{"id": "ok"}"#),
+            batch_item("item-bad", b"{oops"),
+        ],
+    )
+    .await;
+
+    assert_eq!(batch.items[0].status_code, 200);
+    assert_eq!(batch.items[1].status_code, 400);
+    assert_eq!(
+        recorded_route(&events),
+        vec!["on_error:item-bad"],
+        "Python parity: a malformed item drives on_error on its own ctx; the \
+         valid item is untouched"
+    );
+}
+
+#[tokio::test]
+async fn batch_predict_failure_fires_on_error_once_per_decoded_item() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = error_probe_harness(&events, false);
+
+    let batch = drive_batch(
+        &h,
+        vec![
+            batch_item("item-ok", br#"{"id": "ok"}"#),
+            batch_item("item-bad", br#"{"id": "bad", "fail": true}"#),
+            batch_item("item-ok2", br#"{"id": "ok2"}"#),
+        ],
+    )
+    .await;
+
+    for item in &batch.items {
+        assert_eq!(item.status_code, 422, "one predict failure fails the batch");
+    }
+    assert_eq!(
+        recorded_route(&events),
+        vec!["on_error:item-ok", "on_error:item-bad", "on_error:item-ok2"],
+        "Python parity: a batch-level predict failure drives on_error once per \
+         decoded item, in item order"
+    );
+}
+
+#[tokio::test]
+async fn batch_level_failure_does_not_renotify_an_item_that_failed_parsing() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = error_probe_harness(&events, false);
+
+    let batch = drive_batch(
+        &h,
+        vec![
+            batch_item("item-bad", b"{oops"),
+            batch_item("item-predict", br#"{"fail": true}"#),
+        ],
+    )
+    .await;
+
+    assert_eq!(batch.items[0].status_code, 400);
+    assert_eq!(batch.items[1].status_code, 422);
+    assert_eq!(
+        recorded_route(&events),
+        vec!["on_error:item-bad", "on_error:item-predict"],
+        "the parse failure notifies once; the batch-level failure notifies only \
+         the items that reached it"
+    );
+}
+
+#[tokio::test]
+async fn batch_encode_failure_fires_on_error_only_for_the_failed_item() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = error_probe_harness(&events, false);
+
+    let batch = drive_batch(
+        &h,
+        vec![
+            batch_item("item-ok", br#"{"id": "ok"}"#),
+            batch_item("item-bad", br#"{"id": "bad", "fail_encode": true}"#),
+            batch_item("item-ok2", br#"{"id": "ok2"}"#),
+        ],
+    )
+    .await;
+
+    assert_eq!(batch.items[0].status_code, 200);
+    assert_eq!(batch.items[1].status_code, 500);
+    assert_eq!(batch.items[2].status_code, 200);
+    assert_eq!(
+        recorded_route(&events),
+        vec!["on_error:item-bad"],
+        "Python parity: a per-item encode failure drives on_error on that \
+         item's ctx only"
+    );
+}
+
+#[tokio::test]
+async fn batch_hook_failure_fires_on_error_once_per_item() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = error_probe_harness(&events, true);
+
+    let batch = drive_batch(
+        &h,
+        vec![
+            batch_item("item-a", br#"{"id": "a"}"#),
+            batch_item("item-b", br#"{"id": "b"}"#),
+        ],
+    )
+    .await;
+
+    assert_eq!(batch.items[0].status_code, 500);
+    assert_eq!(batch.items[1].status_code, 500);
+    assert_eq!(
+        recorded_route(&events),
+        vec!["on_error:item-a", "on_error:item-b"],
+        "Python parity: an after_batch hook failure is batch-level and \
+         notifies every decoded item"
+    );
+}

@@ -40,13 +40,23 @@ impl<B: Backend> RuntimeState<B> {
             }
         }
 
+        // The ctx exists before the body parse so a malformed body can still
+        // drive on_error with the request's own context (Python parity).
+        let mut ctx = self.request_context(ctx_meta);
         let payload = match inbound_payload(single.data, &meta.headers) {
             Ok(payload) => payload,
-            Err(error) => return error_response(uid, &error),
+            Err(error) => {
+                // Python parity (`Pipeline.run_single`): the body parse sits
+                // inside the pipeline's try, so a malformed body still drives
+                // on_error before the error frame ships.
+                let backend = self.backend.read().await;
+                let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+                pipeline.notify_error(&ctx, &error).await;
+                return error_response_with_ctx(uid, &error, &ctx);
+            }
         };
         let request = InboundRequest { payload, meta };
 
-        let mut ctx = self.request_context(ctx_meta);
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         match pipeline.run_unary(request, &mut ctx).await {
@@ -140,6 +150,15 @@ impl<B: Backend> RuntimeState<B> {
         use futures::StreamExt;
 
         let meta = request_meta(&self.config, meta);
+        // Python parity (`_handle_request_async`): the pre-dispatch deadline
+        // 504 precedes body parsing, the callback chain, and the handler, and
+        // no on_error fires — the pipeline is never entered.
+        if deadline_passed(&meta) {
+            return Outcome::Reply(error_response(
+                uid,
+                &BackendError::deadline_exceeded("request deadline elapsed before dispatch"),
+            ));
+        }
         // Body decoding precedes every callback (Python parity): a malformed
         // JSON body is a 400 with no callback involvement.
         let payload = match route_payload(&route.data, &meta.headers) {
