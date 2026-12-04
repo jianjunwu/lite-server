@@ -34,6 +34,8 @@ DEFAULT_BASELINE = Path("tools/file-size-baseline.json")
 LIMIT = 1000
 SCAN_ROOTS = ("src", "tests", "benches", "examples", "benchmarks")
 CRATE_SCAN_ROOTS = ("src", "tests", "benches", "examples")
+# Internal crates live in crates/, publishable facades in facades/.
+CRATE_CONTAINER_ROOTS = ("crates", "facades")
 
 RAW_STRING_RE = re.compile(r'(?:b?r)(?P<hashes>#*)"')
 CHAR_LITERAL_RE = re.compile(r"'(?:\\.|[^\\'\n])'")
@@ -173,11 +175,13 @@ def scan_roots(root: Path) -> list[FileSize]:
     sizes: list[FileSize] = []
     for relative in SCAN_ROOTS:
         sizes.extend(scan(root, relative))
-    crates = root / "crates"
-    if crates.is_dir():
-        for crate_dir in sorted(path for path in crates.iterdir() if path.is_dir()):
+    for container in CRATE_CONTAINER_ROOTS:
+        container_dir = root / container
+        if not container_dir.is_dir():
+            continue
+        for crate_dir in sorted(path for path in container_dir.iterdir() if path.is_dir()):
             for relative in CRATE_SCAN_ROOTS:
-                sizes.extend(scan(root, f"crates/{crate_dir.name}/{relative}"))
+                sizes.extend(scan(root, f"{container}/{crate_dir.name}/{relative}"))
     return sorted(sizes, key=lambda size: size.path)
 
 

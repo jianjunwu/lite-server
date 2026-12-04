@@ -2,9 +2,9 @@
 """Enforce the 0.9.0 layering rule and the checked-in module graph.
 
 The gate parses Rust ``use`` statements and inline ``crate::`` paths from the
-core ``src/`` tree and every ``crates/*/src`` workspace member, builds the
-module and crate graph, and checks forbidden edges against a path-precise
-allowlist. The architectural target and rationale live in
+core ``src/`` tree and every ``crates/*/src`` and ``facades/*/src`` workspace
+member, builds the module and crate graph, and checks forbidden edges against a
+path-precise allowlist. The architectural target and rationale live in
 ``.agents/notes/implemented/architecture/2026-11-10-layered-request-context-and-seams.md``.
 
 Two rule families cover the physical layout:
@@ -40,7 +40,9 @@ DEFAULT_GRAPH = Path("tools/architecture/module-graph.json")
 DEFAULT_ALLOWLIST = Path("tools/architecture/allowlist.json")
 
 CORE_CRATE = "lite_server"
-WORKSPACE_CRATE_PREFIX = "crates"
+# Internal crates live in crates/; publishable lite-server-* compatibility
+# facades live in facades/. Both are workspace members with the same rules.
+WORKSPACE_CRATE_PREFIXES = ("crates", "facades")
 
 # Transport crates banned inside the hexagon and the client-protocol codecs.
 TRANSPORT_CRATES = frozenset({"axum", "tonic", "zmq", "tower", "hyper", "http"})
@@ -511,26 +513,27 @@ PACKAGE_NAME_RE = re.compile(r'^name\s*=\s*"([^"]+)"', re.MULTILINE)
 
 
 def workspace_crates(root: Path) -> dict[str, Path]:
-    """Return ``{crate_name: crate_root}`` for every ``crates/*`` member.
+    """Return ``{crate_name: crate_root}`` for every member under the crate roots.
 
     Names are normalized to Rust identifiers (``transport-http`` ->
     ``transport_http``), matching the root of a ``use`` path.
     """
     crates: dict[str, Path] = {}
-    crates_dir = root / WORKSPACE_CRATE_PREFIX
-    if not crates_dir.is_dir():
-        return crates
-    for manifest in sorted(crates_dir.glob("*/Cargo.toml")):
-        try:
-            text = manifest.read_text(encoding="utf-8")
-        except OSError:
+    for prefix in WORKSPACE_CRATE_PREFIXES:
+        crates_dir = root / prefix
+        if not crates_dir.is_dir():
             continue
-        package = re.search(
-            r"^\[package\](?P<body>.*?)(?=^\[|\Z)", text, re.M | re.S
-        )
-        match = PACKAGE_NAME_RE.search(package.group("body")) if package else None
-        name = match.group(1) if match else manifest.parent.name
-        crates[name.replace("-", "_")] = manifest.parent
+        for manifest in sorted(crates_dir.glob("*/Cargo.toml")):
+            try:
+                text = manifest.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            package = re.search(
+                r"^\[package\](?P<body>.*?)(?=^\[|\Z)", text, re.M | re.S
+            )
+            match = PACKAGE_NAME_RE.search(package.group("body")) if package else None
+            name = match.group(1) if match else manifest.parent.name
+            crates[name.replace("-", "_")] = manifest.parent
     return crates
 
 

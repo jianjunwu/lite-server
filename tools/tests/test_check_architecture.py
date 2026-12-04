@@ -275,12 +275,18 @@ class CrateScanTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
 
     def write_crate(self, name: str, files: dict[str, str]) -> None:
+        self.write_crate_at("crates", name, files)
+
+    def write_facade(self, name: str, files: dict[str, str]) -> None:
+        self.write_crate_at("facades", name, files)
+
+    def write_crate_at(self, container: str, name: str, files: dict[str, str]) -> None:
         self.write(
-            f"crates/{name}/Cargo.toml",
+            f"{container}/{name}/Cargo.toml",
             f'[package]\nname = "{name}"\n\n[dependencies]\n',
         )
         for rel, text in files.items():
-            self.write(f"crates/{name}/src/{rel}", text)
+            self.write(f"{container}/{name}/src/{rel}", text)
 
     def set_allowlist(self, entries: list[dict[str, str]]) -> None:
         self.allowlist.write_text(
@@ -409,6 +415,29 @@ class CrateScanTests(unittest.TestCase):
                 ["engine::inference_queue", "engine::config"],
                 ["server", "engine"],
             ],
+        )
+
+    def test_workspace_crates_covers_facades(self):
+        self.write_facade(
+            "lite-server-worker",
+            {"lib.rs": ""},
+        )
+        crates = arch.workspace_crates(self.root)
+        self.assertEqual(
+            crates["lite_server_worker"],
+            self.root / "facades" / "lite-server-worker",
+        )
+
+    def test_collect_edges_covers_facade_sources(self):
+        self.write_crate("worker-protocol", {"handshake.rs": ""})
+        self.write_facade(
+            "lite-server-worker-protocol",
+            {"lib.rs": "use worker_protocol::handshake::Hello;\n"},
+        )
+        edges = arch.collect_edges(self.root, [])
+        graph = json.loads(arch.render_graph(edges))
+        self.assertIn(
+            ["lite_server_worker_protocol", "worker_protocol"], graph["edges"]
         )
 
 

@@ -135,5 +135,40 @@ class RatchetTests(unittest.TestCase):
         self.assertTrue(any("stale" in error or "baseline" in error for error in self.errors()))
 
 
+class ScanRootsTests(unittest.TestCase):
+    """The ratchet must cover crate sources in both crates/ and facades/."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        (self.root / "Cargo.toml").write_text(MANIFEST, encoding="utf-8")
+        self.baseline = self.root / "baseline.json"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, relative: str, count: int) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code_lines(count), encoding="utf-8")
+
+    def test_crates_sources_are_scanned(self):
+        self.write("crates/engine/src/big.rs", sizes.LIMIT + 1)
+        errors = sizes.check(self.root, self.baseline)
+        self.assertTrue(
+            any("crates/engine/src/big.rs" in error for error in errors), errors
+        )
+
+    def test_facades_sources_are_scanned(self):
+        self.write("facades/lite-server-worker/src/big.rs", sizes.LIMIT + 1)
+        errors = sizes.check(self.root, self.baseline)
+        self.assertTrue(
+            any(
+                "facades/lite-server-worker/src/big.rs" in error for error in errors
+            ),
+            errors,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

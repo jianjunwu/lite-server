@@ -356,7 +356,7 @@ def load_baseline(path: Path) -> dict:
 
 def derive_owner(path: str) -> str:
     parts = path.split("/")
-    if parts[0] in ("crates", "python") and len(parts) > 1:
+    if parts[0] in ("crates", "facades", "python") and len(parts) > 1:
         return f"{parts[0]}/{parts[1]}"
     if len(parts) > 1:
         return parts[0]

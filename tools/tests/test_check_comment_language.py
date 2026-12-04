@@ -145,6 +145,25 @@ class FileScanTests(unittest.TestCase):
         self.assertNotIn("src/lib.rs", found)
 
 
+class DeriveOwnerTests(unittest.TestCase):
+    def test_two_level_roots_own_their_children(self):
+        self.assertEqual(
+            language.derive_owner("crates/engine/src/lib.rs"), "crates/engine"
+        )
+        self.assertEqual(
+            language.derive_owner("facades/lite-server-worker/src/lib.rs"),
+            "facades/lite-server-worker",
+        )
+        self.assertEqual(
+            language.derive_owner("python/lite_server/worker.py"),
+            "python/lite_server",
+        )
+
+    def test_other_paths_fall_back_to_the_top_level(self):
+        self.assertEqual(language.derive_owner("tools/check_workspace.py"), "tools")
+        self.assertEqual(language.derive_owner("README.md"), "root")
+
+
 class BaselineTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
