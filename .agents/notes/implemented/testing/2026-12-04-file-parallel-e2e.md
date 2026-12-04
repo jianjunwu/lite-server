@@ -30,7 +30,8 @@ consuming resources after a successful test.
 [`tools/e2e_parallel.py`](../../../../tools/e2e_parallel.py) schedules one root
 integration-test binary per slot. It builds once, runs each binary with libtest
 `--test-threads=1`, defaults to two concurrent binaries, and never retries or
-fails fast. Positional target names provide focused runs. The runner writes a
+fails fast. Measured long-running targets start first by default; positional
+target names provide focused runs in caller-specified order. The runner writes a
 build log and one log per binary under a fresh `/tmp` directory, flushes
 progress even when redirected, aggregates all failures, and returns nonzero on
 build, test, or timeout failure. Optional per-target timeout and interruption
@@ -59,13 +60,13 @@ dedicated listener. The checker runs before the parallel build and as the
 
 ### Worker teardown
 
-The Rust worker and parity guards give each core its own process group, send
-SIGTERM to the core for a bounded graceful shutdown, and force core-group
-teardown after the window. They also retain the unique model-repository path
-and kill any remaining processes referring to that path, because detached Rust
-workers do not necessarily belong to the core's group. Repository-scoped
-assertions poll until no core or worker process remains; process-group-only
-assertions were rejected as insufficient.
+The shared [`TestServer`](../../../../tests/common/process_guard.rs) guard gives
+each core its own process group, sends SIGTERM for a bounded graceful shutdown,
+and forces core-group teardown after the window. It also retains the unique
+model-repository path and kills any remaining processes referring to that path,
+because detached Rust workers do not necessarily belong to the core's group.
+Repository-scoped assertions poll until no core or worker process remains;
+process-group-only assertions were rejected as insufficient.
 
 ## Alternatives considered
 
@@ -99,22 +100,23 @@ File-level parallelism preserves shared-server amortization and keeps process
 globals isolated, but the longest integration binary still bounds wall-clock
 speedup. Static ranges need headroom and the checker cannot infer ports built
 through arbitrary arithmetic or configuration indirection. The gRPC checker
-recognizes the existing paired `{grpc_port_line}`/`{grpc_block}` placeholders
-as explicit ownership; other indirection is conservatively treated as an
-implicit default claim. Default concurrency stays at two because each binary
-can start several workers.
+recognizes `{grpc_port_line}` paired with either `{grpc_block}` or
+`{grpc_enabled}` as explicit ownership; other indirection is conservatively
+treated as an implicit default claim. Default concurrency stays at two because
+each binary can start several workers.
 
-The runner is proven for root `tests/*.rs` targets. Splitting the largest
-integration binary by fixture ownership, discovering operating-system-assigned
-bound ports, and enabling per-test nextest execution for independently isolated
-fixtures remain separate work.
+The runner is proven for root `tests/*.rs` targets. The [runtime optimization
+work](2026-12-04-e2e-runtime-optimization.md) has extracted
+`integration_orchestration` and consolidated stateless ensemble fixtures.
+Discovering operating-system-assigned bound ports and enabling per-test nextest
+execution for independently isolated fixtures remain separate work.
 
 ## Verification
 
-- 131 tool self-tests pass, including runner scheduling, failure aggregation,
+- 132 tool self-tests pass, including runner scheduling, failure aggregation,
   timeout cleanup, progress flushing, dynamic/fixed port ownership, and implicit
   default listener detection.
-- The complete root integration run passed 26 of 26 targets with `--jobs 2`;
+- The complete root integration run passed 27 of 27 targets with `--jobs 2`;
   logs are written outside the worktree.
 - Formerly colliding port owners and the default-listener failure pair pass in
   parallel.
