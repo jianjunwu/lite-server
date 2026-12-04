@@ -427,6 +427,57 @@ impl Backend for Echo {
     }
 }
 
+/// Unary-only variant selected by `ECHO_UNARY_ONLY`: declares only unary
+/// inference (reusing the echo pipeline stages) so e2e tests exercise the
+/// runtime's batch/stream fallbacks and the fallback-upgraded capability
+/// advertisement. The batch/stream methods keep their unsupported defaults;
+/// the runtime must never call them.
+struct UnaryEcho(Echo);
+
+impl Backend for UnaryEcho {
+    type Input = Value;
+    type Output = Value;
+    type BatchedInput = ();
+    type BatchedOutput = ();
+    const CAPABILITIES: CapabilitySet = CapabilitySet {
+        unary: true,
+        protocols: worker_protocol::ProtocolCapabilities {
+            native: true,
+            kserve: true,
+            openai: true,
+        },
+        ..CapabilitySet::none()
+    };
+
+    async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
+        self.0.setup(ctx).await
+    }
+
+    async fn decode_request(
+        &self,
+        request: InboundRequest,
+        ctx: &RequestContext,
+    ) -> Result<Self::Input, BackendError> {
+        self.0.decode_request(request, ctx).await
+    }
+
+    async fn predict(
+        &self,
+        input: Self::Input,
+        ctx: &RequestContext,
+    ) -> Result<Self::Output, BackendError> {
+        self.0.predict(input, ctx).await
+    }
+
+    async fn encode_response(
+        &self,
+        output: Self::Output,
+        ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        self.0.encode_response(output, ctx).await
+    }
+}
+
 /// Bidi session used by the e2e tests: echoes the open payload, every client
 /// chunk, and a final marker on close.
 #[derive(Default)]
@@ -865,6 +916,16 @@ fn block_setup_until_release(release: &str) {
 }
 
 fn main() {
+    // Contract-test hook: run the unary-only variant so the core boots a
+    // backend whose batch/stream surfaces exist only as runtime fallbacks.
+    if std::env::var_os("ECHO_UNARY_ONLY").is_some() {
+        let builder = worker_runtime::WorkerBuilder::new(UnaryEcho(Echo::default()));
+        if let Err(error) = builder.run() {
+            eprintln!("[ERROR] unary echo worker failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let stream_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let backend = Echo {
         stream_closes: Arc::clone(&stream_closes),

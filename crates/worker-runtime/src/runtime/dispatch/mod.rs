@@ -30,7 +30,7 @@ use worker_sdk::wire::{Headers, InboundPayload, InboundRequest, Method, RequestM
 
 use super::pipeline::{
     deadline_passed, wait_for_deadline, ChunkOutcome, DecodedStream, Pipeline, RouteDecoded,
-    StreamTermination,
+    StreamTermination, UnaryOutcome,
 };
 use super::Outbound;
 
@@ -708,7 +708,13 @@ fn batch_item_ok(uid: String, response: worker_sdk::wire::WorkerResponse) -> pb:
             code: "Ok".to_string(),
             message: String::new(),
         }),
-        status_code: i32::from(response.status_code),
+        // Python leaves the normal status unset (proto3 zero) unless a model
+        // explicitly chooses a non-200 response; preserve that wire shape.
+        status_code: if response.status_code == 200 {
+            0
+        } else {
+            i32::from(response.status_code)
+        },
         media_type: response.media_type.unwrap_or_default(),
         headers: response
             .headers
@@ -819,6 +825,24 @@ fn stream_chunk_bytes(stream_id: &str, data: Vec<u8>) -> pb::Response {
 }
 
 fn stream_chunk_frame(stream_id: &str, response: worker_sdk::wire::WorkerResponse) -> pb::Response {
+    stream_chunk_frame_with_final(stream_id, response, false)
+}
+
+/// The predict-fallback's single chunk: Python sets `is_final` on the one
+/// chunk a non-streaming model produces (`_make_stream_chunk(...,
+/// is_final=True)`).
+fn stream_final_chunk_frame(
+    stream_id: &str,
+    response: worker_sdk::wire::WorkerResponse,
+) -> pb::Response {
+    stream_chunk_frame_with_final(stream_id, response, true)
+}
+
+fn stream_chunk_frame_with_final(
+    stream_id: &str,
+    response: worker_sdk::wire::WorkerResponse,
+    is_final: bool,
+) -> pb::Response {
     pb::Response {
         uid: format!("stream-chunk-{stream_id}"),
         metrics: None,
@@ -827,7 +851,7 @@ fn stream_chunk_frame(stream_id: &str, response: worker_sdk::wire::WorkerRespons
             payload: Some(pb::stream_response::Payload::Chunk(
                 pb::StreamChunkResponse {
                     data: response.data,
-                    is_final: false,
+                    is_final,
                 },
             )),
         })),

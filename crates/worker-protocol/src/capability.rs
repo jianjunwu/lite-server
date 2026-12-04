@@ -295,6 +295,24 @@ impl CapabilitySet {
         }
     }
 
+    /// The set a runtime advertises for this declaration when it implements
+    /// the unary fallbacks: a backend that serves unary requests also serves
+    /// batch requests (per-item predict) and streaming requests (predict
+    /// once, one final chunk), so the runtime advertises those two flags on
+    /// its behalf — Python worker parity, where the full surface is
+    /// advertised and the worker falls back internally. Every other flag
+    /// stays as declared: an advertised-but-unimplemented capability is a
+    /// defect the runtime must surface, never a fallback trigger.
+    #[must_use]
+    pub const fn with_unary_fallbacks(&self) -> Self {
+        let mut set = *self;
+        if set.unary {
+            set.batch = true;
+            set.stream = true;
+        }
+        set
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::none()
     }
@@ -429,5 +447,39 @@ mod tests {
             })
         );
         assert_eq!(CapabilitySet::from_flag("NOT_A_FLAG"), None);
+    }
+
+    #[test]
+    fn unary_fallbacks_upgrade_only_batch_and_stream() {
+        let unary = CapabilitySet::from_flag("UNARY").unwrap();
+        let advertised = unary.with_unary_fallbacks();
+        assert!(advertised.unary);
+        assert!(advertised.batch, "per-item predict serves batch requests");
+        assert!(advertised.stream, "predict-once serves streaming requests");
+        assert!(!advertised.bidi);
+        assert!(!advertised.decoupled);
+        assert!(!advertised.continuous_batching);
+        assert!(!advertised.custom_routes);
+
+        // Without unary there is nothing to fall back to.
+        assert_eq!(
+            CapabilitySet::none().with_unary_fallbacks(),
+            CapabilitySet::none()
+        );
+
+        // Declared flags are never narrowed.
+        let declared = CapabilitySet {
+            unary: true,
+            batch: true,
+            bidi: true,
+            ..CapabilitySet::none()
+        };
+        assert_eq!(
+            declared.with_unary_fallbacks(),
+            CapabilitySet {
+                stream: true,
+                ..declared
+            }
+        );
     }
 }

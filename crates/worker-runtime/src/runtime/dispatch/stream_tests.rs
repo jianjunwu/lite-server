@@ -29,7 +29,16 @@ impl Backend for Probe {
     type Output = Value;
     type BatchedInput = ();
     type BatchedOutput = ();
-    const CAPABILITIES: CapabilitySet = CapabilitySet::none();
+    // Declare every shape this probe implements: the runtime keys its
+    // unary fallbacks on the declaration, so an undeclared stream open
+    // would take the predict-once fallback instead of `Backend::stream`.
+    const CAPABILITIES: CapabilitySet = CapabilitySet {
+        unary: true,
+        stream: true,
+        bidi: true,
+        decoupled: true,
+        ..CapabilitySet::none()
+    };
 
     async fn decode_request(
         &self,

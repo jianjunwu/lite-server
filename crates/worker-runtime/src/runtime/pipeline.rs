@@ -94,6 +94,17 @@ pub(crate) enum RouteDecoded {
     Early(WorkerResponse),
 }
 
+/// Result of the unary pipeline when the caller needs the error-override
+/// signal (Python `ctx.error_overridden`): the stream predict-fallback
+/// ships the same chunk + Done either way, but close hooks observe `Error`
+/// for an override.
+pub(crate) enum UnaryOutcome {
+    /// The pipeline produced the response without an error override.
+    Clean(WorkerResponse),
+    /// A `map_error` hook replaced a failure with this response.
+    Overridden(WorkerResponse),
+}
+
 /// Runs one request through the backend pipeline and callback chain.
 pub(crate) struct Pipeline<'a, B: Backend> {
     backend: &'a B,
@@ -317,16 +328,31 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     /// (Python `run_single`'s `ctx.early = custom` parity).
     pub(crate) async fn run_unary(
         &self,
-        mut request: InboundRequest,
+        request: InboundRequest,
         ctx: &mut RequestContext,
     ) -> Result<WorkerResponse, BackendError> {
+        match self.run_unary_tracked(request, ctx).await? {
+            UnaryOutcome::Clean(response) | UnaryOutcome::Overridden(response) => Ok(response),
+        }
+    }
+
+    /// [`Self::run_unary`] plus the override signal the stream
+    /// predict-fallback needs to pick its close reason (Python
+    /// `ctx.error_overridden` parity).
+    pub(crate) async fn run_unary_tracked(
+        &self,
+        mut request: InboundRequest,
+        ctx: &mut RequestContext,
+    ) -> Result<UnaryOutcome, BackendError> {
         for callback in self.callbacks {
             match callback.before_decode_request(&mut request, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
-                Ok(CallbackFlow::Respond(response)) => return Ok(merge_ctx_headers(response, ctx)),
+                Ok(CallbackFlow::Respond(response)) => {
+                    return Ok(UnaryOutcome::Clean(merge_ctx_headers(response, ctx)))
+                }
                 Err(error) => {
                     return match self.notify_error(ctx, &error).await {
-                        Some(replacement) => Ok(replacement),
+                        Some(replacement) => Ok(UnaryOutcome::Overridden(replacement)),
                         None => Err(error),
                     };
                 }
@@ -337,7 +363,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             Ok(input) => input,
             Err(error) => {
                 return match self.notify_error(ctx, &error).await {
-                    Some(replacement) => Ok(replacement),
+                    Some(replacement) => Ok(UnaryOutcome::Overridden(replacement)),
                     None => Err(error),
                 };
             }
@@ -345,10 +371,12 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         for callback in self.callbacks {
             match callback.after_decode_request(&mut input, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
-                Ok(CallbackFlow::Respond(response)) => return Ok(merge_ctx_headers(response, ctx)),
+                Ok(CallbackFlow::Respond(response)) => {
+                    return Ok(UnaryOutcome::Clean(merge_ctx_headers(response, ctx)))
+                }
                 Err(error) => {
                     return match self.notify_error(ctx, &error).await {
-                        Some(replacement) => Ok(replacement),
+                        Some(replacement) => Ok(UnaryOutcome::Overridden(replacement)),
                         None => Err(error),
                     };
                 }
@@ -359,7 +387,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             Ok(output) => output,
             Err(error) => {
                 return match self.notify_error(ctx, &error).await {
-                    Some(replacement) => Ok(replacement),
+                    Some(replacement) => Ok(UnaryOutcome::Overridden(replacement)),
                     None => Err(error),
                 };
             }
@@ -367,9 +395,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         // A unary early response and a normal response share one reply
         // shape, so both outcomes collapse to the response.
         match self.process_chunk(output, ctx).await {
-            Ok(ChunkOutcome::Emit(response))
-            | Ok(ChunkOutcome::Early(response))
-            | Ok(ChunkOutcome::Recovered(response)) => Ok(response),
+            Ok(ChunkOutcome::Emit(response)) | Ok(ChunkOutcome::Early(response)) => {
+                Ok(UnaryOutcome::Clean(response))
+            }
+            Ok(ChunkOutcome::Recovered(response)) => Ok(UnaryOutcome::Overridden(response)),
             Err(error) => Err(error),
         }
     }
@@ -568,10 +597,18 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         }
     }
 
-    /// Decode each item, run one batched predict, then unbatch and encode.
+    /// Decode each item, run the batch predict stage, then run every item
+    /// through the postprocess chain.
     ///
-    /// A per-item decode/encode failure only fails that item; a batch-level
-    /// failure fails every item that reached it.
+    /// The predict stage keys on the declared batch capability (Python
+    /// `has_batch_methods` parity): a backend that declares `batch` runs the
+    /// native `batch` → `predict_batch` → `unbatch` chain — a failure there
+    /// is a batch-level error and is never hidden by the fallback. A backend
+    /// without the declaration runs `predict` per item concurrently, and
+    /// each item's result (or error) keeps its request position.
+    ///
+    /// A per-item decode/postprocess failure only fails that item; a
+    /// batch-level failure fails every item that reached it.
     pub(crate) async fn run_batch(
         &self,
         requests: Vec<InboundRequest>,
@@ -640,6 +677,53 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             return finish_batch(results);
         }
 
+        let mut outputs: Vec<(usize, B::Output)> = Vec::with_capacity(indices.len());
+        if B::CAPABILITIES.batch {
+            match self.run_native_batch(&indices, inputs, ctxs).await {
+                Ok(native_outputs) => outputs = native_outputs,
+                Err(error) => return self.fail_batch(results, &indices, ctxs, error).await,
+            }
+        } else {
+            // Per-item fallback (Python `asyncio.gather` parity): every
+            // decoded item predicts concurrently, results keep the request
+            // order, and a failed item notifies its own ctx only.
+            let predictions = futures::future::join_all(indices.iter().copied().zip(inputs).map(
+                |(index, input)| {
+                    let ctx = &ctxs[index];
+                    async move { (index, self.backend.predict(input, ctx).await) }
+                },
+            ))
+            .await;
+            for (index, prediction) in predictions {
+                match prediction {
+                    Ok(output) => outputs.push((index, output)),
+                    Err(error) => {
+                        // Python batch responses ignore error replacements:
+                        // hooks still run for observation, but the item
+                        // stays an error.
+                        let _ = self.notify_error(&ctxs[index], &error).await;
+                        results[index] = Some(Err(error));
+                    }
+                }
+            }
+        }
+
+        for (index, output) in outputs {
+            results[index] = Some(self.process_batch_item(output, &mut ctxs[index]).await);
+        }
+
+        finish_batch(results)
+    }
+
+    /// The declared-batch path: `batch` → `after_batch` → `predict_batch` →
+    /// `unbatch` → arity check → `after_unbatch`. Any failure is batch-level
+    /// and reported to every item that reached the stage.
+    async fn run_native_batch(
+        &self,
+        indices: &[usize],
+        inputs: Vec<B::Input>,
+        ctxs: &mut [RequestContext],
+    ) -> Result<Vec<(usize, B::Output)>, BackendError> {
         let fallback_cancellation = ctxs
             .first()
             .map(|ctx| ctx.cancellation.clone())
@@ -654,15 +738,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 metrics: self.metrics,
                 cancellation: &fallback_cancellation,
             };
-            match self.backend.batch(inputs, &batch_ctx).await {
-                Ok(batched) => batched,
-                Err(error) => return self.fail_batch(results, &indices, ctxs, error).await,
-            }
+            self.backend.batch(inputs, &batch_ctx).await?
         };
         for callback in self.callbacks {
-            if let Err(error) = callback.after_batch(ctxs, &mut batched).await {
-                return self.fail_batch(results, &indices, ctxs, error).await;
-            }
+            callback.after_batch(ctxs, &mut batched).await?;
         }
 
         let batched_output = {
@@ -671,10 +750,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 metrics: self.metrics,
                 cancellation: &fallback_cancellation,
             };
-            match self.backend.predict_batch(batched, &batch_ctx).await {
-                Ok(output) => output,
-                Err(error) => return self.fail_batch(results, &indices, ctxs, error).await,
-            }
+            self.backend.predict_batch(batched, &batch_ctx).await?
         };
         let mut outputs = {
             let batch_ctx = BatchContext {
@@ -682,46 +758,59 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 metrics: self.metrics,
                 cancellation: &fallback_cancellation,
             };
-            match self.backend.unbatch(batched_output, &batch_ctx).await {
-                Ok(outputs) => outputs,
-                Err(error) => return self.fail_batch(results, &indices, ctxs, error).await,
-            }
+            self.backend.unbatch(batched_output, &batch_ctx).await?
         };
         if outputs.len() != indices.len() {
-            return self
-                .fail_batch(
-                    results,
-                    &indices,
-                    ctxs,
-                    BackendError::internal(format!(
-                        "unbatch returned {} outputs for {} inputs",
-                        outputs.len(),
-                        indices.len()
-                    )),
-                )
-                .await;
+            return Err(BackendError::internal(format!(
+                "unbatch returned {} outputs for {} inputs",
+                outputs.len(),
+                indices.len()
+            )));
         }
-
         for callback in self.callbacks {
-            if let Err(error) = callback.after_unbatch(ctxs, &mut outputs).await {
-                return self.fail_batch(results, &indices, ctxs, error).await;
+            callback.after_unbatch(ctxs, &mut outputs).await?;
+        }
+        Ok(indices.iter().copied().zip(outputs).collect())
+    }
+
+    /// Per-item batch postprocess (Python `_handle_batch` parity):
+    /// `after_predict` → `encode_response` → `after_encode_response`, with
+    /// an `after_predict` short-circuit shipping as the item's response.
+    ///
+    /// This deliberately does not reuse [`Self::process_chunk`]: Python
+    /// batch items do not merge ctx-accumulated headers into a successful
+    /// response (those ride only the item's error frame), and a `map_error`
+    /// replacement is observed by the hooks but discarded — the item stays
+    /// an error with the original failure.
+    async fn process_batch_item(
+        &self,
+        mut output: B::Output,
+        ctx: &mut RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        for callback in self.callbacks {
+            match callback.after_predict(&mut output, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => return Ok(response),
+                Err(error) => {
+                    let _ = self.notify_error(ctx, &error).await;
+                    return Err(error);
+                }
             }
         }
-
-        for (index, output) in indices.into_iter().zip(outputs) {
-            let encoded = self.backend.encode_response(output, &ctxs[index]).await;
-            // Python `_handle_batch` parity: a per-item encode failure drives
-            // on_error on that item's ctx only.
-            results[index] = Some(match encoded {
-                Ok(response) => Ok(response),
-                Err(error) => {
-                    let _ = self.notify_error(&ctxs[index], &error).await;
-                    Err(error)
-                }
-            });
+        let mut response = match self.backend.encode_response(output, ctx).await {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = self.notify_error(ctx, &error).await;
+                return Err(error);
+            }
+        };
+        for callback in self.callbacks {
+            if let Err(error) = callback.after_encode_response(&mut response, ctx).await {
+                let _ = self.notify_error(ctx, &error).await;
+                return Err(error);
+            }
         }
-
-        finish_batch(results)
+        Ok(response)
     }
 
     /// Batch-level failure (Python `batch_predict` exception parity): one
@@ -772,4 +861,5 @@ fn merge_ctx_headers(mut response: WorkerResponse, ctx: &RequestContext) -> Work
 #[cfg(test)]
 mod tests {
     include!("pipeline_tests.rs");
+    include!("pipeline_batch_tests.rs");
 }

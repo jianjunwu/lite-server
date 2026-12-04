@@ -29,7 +29,14 @@ impl Backend for RouteProbe {
     type Output = Value;
     type BatchedInput = Vec<Value>;
     type BatchedOutput = Vec<Value>;
-    const CAPABILITIES: CapabilitySet = CapabilitySet::none();
+    // Declared so the batch tests below exercise the native batch path; an
+    // undeclared batch capability now routes to the per-item fallback.
+    const CAPABILITIES: CapabilitySet = CapabilitySet {
+        unary: true,
+        batch: true,
+        custom_routes: true,
+        ..CapabilitySet::none()
+    };
 
     async fn decode_request(
         &self,
@@ -741,7 +748,7 @@ async fn batch_item_error_merges_the_item_ctx_headers() {
     };
     assert_eq!(batch.items.len(), 2);
     let ok = &batch.items[0];
-    assert_eq!(ok.status_code, 200);
+    assert_eq!(ok.status_code, 0);
     assert!(
         !ok.headers.contains_key("x-item"),
         "successful batch items keep their existing wire shape"
@@ -958,7 +965,7 @@ async fn batch_item_parse_failure_fires_on_error_on_that_items_ctx() {
     )
     .await;
 
-    assert_eq!(batch.items[0].status_code, 200);
+    assert_eq!(batch.items[0].status_code, 0);
     assert_eq!(batch.items[1].status_code, 400);
     assert_eq!(
         recorded_route(&events),
@@ -1033,9 +1040,9 @@ async fn batch_encode_failure_fires_on_error_only_for_the_failed_item() {
     )
     .await;
 
-    assert_eq!(batch.items[0].status_code, 200);
+    assert_eq!(batch.items[0].status_code, 0);
     assert_eq!(batch.items[1].status_code, 500);
-    assert_eq!(batch.items[2].status_code, 200);
+    assert_eq!(batch.items[2].status_code, 0);
     assert_eq!(
         recorded_route(&events),
         vec!["on_error:item-bad"],

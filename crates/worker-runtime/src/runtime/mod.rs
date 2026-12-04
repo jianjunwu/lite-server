@@ -273,7 +273,7 @@ fn build_handshake<B: Backend>(
             methods: vec![route.method.as_str().to_string()],
         })
         .collect();
-    let mut capabilities = B::CAPABILITIES;
+    let mut capabilities = B::CAPABILITIES.with_unary_fallbacks();
     if let Some(openai) = openai {
         capabilities.openai = openai.capabilities();
     }
@@ -530,11 +530,83 @@ pub fn parse_method(value: &str) -> Option<Method> {
 
 /// Convenience for tests and embedders: the capability set advertised by any
 /// backend implementing the trait.
+///
+/// This is the declared set plus the unary fallbacks the runtime provides
+/// (batch via per-item predict, streaming via predict-once), matching the
+/// handshake — never the raw `B::CAPABILITIES` declaration.
 pub fn capabilities<B: Backend>() -> CapabilitySet {
-    B::CAPABILITIES
+    B::CAPABILITIES.with_unary_fallbacks()
 }
 
 /// Path helper used by tests to build a model version directory.
 pub fn model_version_dir(root: &std::path::Path, model: &str, version: &str) -> PathBuf {
     root.join(model).join(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use worker_sdk::error::BackendError;
+    use worker_sdk::wire::{InboundRequest, WorkerResponse};
+
+    /// Declares unary inference only; the runtime's fallbacks must still
+    /// advertise batch and streaming on its behalf.
+    struct UnaryOnly;
+
+    impl Backend for UnaryOnly {
+        type Input = ();
+        type Output = ();
+        type BatchedInput = ();
+        type BatchedOutput = ();
+        const CAPABILITIES: CapabilitySet = CapabilitySet {
+            unary: true,
+            ..CapabilitySet::none()
+        };
+
+        async fn decode_request(
+            &self,
+            _request: InboundRequest,
+            _ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<Self::Input, BackendError> {
+            Ok(())
+        }
+
+        async fn predict(
+            &self,
+            _input: Self::Input,
+            _ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<Self::Output, BackendError> {
+            Ok(())
+        }
+
+        async fn encode_response(
+            &self,
+            _output: Self::Output,
+            _ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<WorkerResponse, BackendError> {
+            WorkerResponse::json(&serde_json::json!({}))
+                .map_err(|error| BackendError::internal(error.to_string()))
+        }
+    }
+
+    #[test]
+    fn handshake_advertises_the_unary_fallbacks() {
+        let metrics = MetricsHandle::new();
+        let handshake = build_handshake(&UnaryOnly, None, 0, WorkerMetadata::default(), &metrics);
+        assert!(handshake.capabilities.unary);
+        assert!(
+            handshake.capabilities.batch,
+            "per-item predict serves batch requests"
+        );
+        assert!(
+            handshake.capabilities.stream,
+            "predict-once serves streaming requests"
+        );
+        assert!(!handshake.capabilities.bidi);
+        assert!(!handshake.capabilities.decoupled);
+        assert!(!handshake.capabilities.continuous_batching);
+        assert!(!handshake.capabilities.custom_routes);
+
+        assert_eq!(capabilities::<UnaryOnly>(), handshake.capabilities);
+    }
 }

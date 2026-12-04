@@ -465,9 +465,9 @@ mod tests {
         )
         .await;
 
-        assert_eq!(batch.items[0].status_code, 200);
+        assert_eq!(batch.items[0].status_code, 0);
         assert_eq!(batch.items[1].status_code, 500);
-        assert_eq!(batch.items[2].status_code, 200);
+        assert_eq!(batch.items[2].status_code, 0);
         let body: Value = serde_json::from_slice(&batch.items[1].data).unwrap();
         assert_eq!(body["error"]["message"], "encode failed");
         assert_eq!(

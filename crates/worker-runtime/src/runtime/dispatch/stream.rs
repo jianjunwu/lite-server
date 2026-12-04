@@ -207,6 +207,18 @@ impl<B: Backend> RuntimeState<B> {
             return;
         }
 
+        if !B::CAPABILITIES.stream {
+            // Python parity (`not pipe.has_stream_predict`): a backend that
+            // does not declare streaming serves the open through the
+            // predict-once fallback instead of `Backend::stream`. A backend
+            // that declares streaming but ships the unsupported default is
+            // advertised-but-broken — that error must surface, not fall
+            // back.
+            self.open_predict_fallback(stream_id, request, outbound)
+                .await;
+            return;
+        }
+
         let cancellation = Cancellation::default();
         self.streams
             .lock()
@@ -253,6 +265,47 @@ impl<B: Backend> RuntimeState<B> {
             }
         }
         self.remove_stream(&stream_id);
+    }
+
+    /// Predict-once fallback for a backend without the stream capability
+    /// (Python `stream_predict` fallback parity): the full unary pipeline
+    /// runs once, the response ships as a single `is_final` chunk, and Done
+    /// follows. The stream never registers as active — Python runs the
+    /// fallback inline in the open handler, so a cancel finds nothing to
+    /// reclaim and no mid-predict cancellation or deadline cut applies. A
+    /// `map_error`-overridden response still ships chunk + Done, but close
+    /// hooks observe `Error` (Python `ctx.error_overridden`).
+    pub(super) async fn open_predict_fallback(
+        &self,
+        stream_id: String,
+        request: InboundRequest,
+        outbound: &Outbound,
+    ) {
+        let mut ctx = self.request_context(request.meta.clone());
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+        match pipeline.run_unary_tracked(request, &mut ctx).await {
+            Ok(outcome) => {
+                let (response, reason) = match outcome {
+                    UnaryOutcome::Clean(response) => (response, StreamCloseReason::Done),
+                    UnaryOutcome::Overridden(response) => (response, StreamCloseReason::Error),
+                };
+                outbound.send(stream_final_chunk_frame(&stream_id, response).encode_to_vec());
+                // Python passes the unary metrics straight through: custom
+                // metrics ride the Done, the token count stays zero.
+                outbound.send(
+                    stream_done_frame(&stream_id, pb_stream_metrics(&self.metrics, 0))
+                        .encode_to_vec(),
+                );
+                pipeline.notify_stream_close(&ctx, reason).await;
+            }
+            Err(error) => {
+                outbound.send(stream_error_response(stream_id.clone(), &error).encode_to_vec());
+                pipeline
+                    .notify_stream_close(&ctx, StreamCloseReason::Error)
+                    .await;
+            }
+        }
     }
 
     /// Open a typed OpenAI stream (`chat_stream` or `completion_stream`).
@@ -623,4 +676,5 @@ mod tests {
     include!("stream_tests.rs");
     include!("stream_callback_tests.rs");
     include!("stream_metrics_tests.rs");
+    include!("stream_fallback_tests.rs");
 }
