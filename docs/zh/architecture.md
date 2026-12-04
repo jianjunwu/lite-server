@@ -212,9 +212,12 @@ sender.close()  ──►  DecoupledResponse{is_final=true}（终结帧）
 | Proto | `proto.rs` + `proto/` | Protobuf 定义及生成代码 |
 | 服务器 | `server.rs` | 主服务器生命周期、优雅关闭、文件监听 |
 
-### Rust 工作区（`crates/`）
+### Rust 工作区（`crates/` 与 `facades/`）
 
-0.9.0 起 Rust 内核拆分为 Cargo workspace，完整 crate 表见英文版。本版本新增：
+0.9.0 起 Rust 内核拆分为 Cargo workspace，完整 crate 表见英文版。工作区成员按
+受众拆分：`crates/` 存放短命名的内部 crate（均 `publish = false`），
+`facades/` 存放可发布的 `lite-server-*` 兼容门面（`lite-server-worker`、
+`lite-server-worker-protocol`），门面的包名与 lib 名保持不变。本版本新增：
 
 | Crate | 职责 |
 |-------|------|

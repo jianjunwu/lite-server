@@ -34,7 +34,7 @@ sessions, and a single capability declaration. The hard parts are:
   `CapabilitySet`, version constants, and handshake DTOs.
 - `lite-server-worker` owns the runtime and SDK: `Backend`, contexts, senders,
   errors, callbacks, routes, metrics, and `WorkerBuilder`.
-- `lite-server-testkit` owns the scripted backend, fake core, fixtures, and
+- `testkit` owns the scripted backend, fake core, fixtures, and
   parity harness used by the [worker parity contract
   suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md).
 - The core imports/re-exports `CapabilitySet` from the worker-protocol crate as

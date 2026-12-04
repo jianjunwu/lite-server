@@ -263,8 +263,9 @@ crates/
   worker-sdk/        # contexts, wire, senders, routes
   worker-backend/    # Backend/ChatBackend and callbacks
   worker-runtime/    # ZMQ loop, dispatch, reference backend
+  testkit/           # fakes, scripted worker, contract harness
+facades/
   lite-server-worker*/  # public facades for published imports
-  lite-server-testkit/  # fakes, scripted worker, contract harness
 ```
 
 The core (`lite-server`) remains one crate through 0.9.0: `engine`,

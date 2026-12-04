@@ -91,7 +91,7 @@ C2-C4 suites on Linux and macOS.
 Fixtures are shared JSON documents under `tests/parity/fixtures` with a `kind`
 discriminator: `http`, `stream`, `bidi`, `worker`, `lifecycle`, `metrics`,
 `route`, and `callback`. The same documents are read by
-`lite-server-testkit` (`load_dir`, `load_fixture`, `Fixture`) and by
+`testkit` (`load_dir`, `load_fixture`, `Fixture`) and by
 [`python/tests/test_parity_contract.py`](../../../../python/tests/test_parity_contract.py);
 neither side keeps a second expected-output table.
 
@@ -106,8 +106,8 @@ tokens, bidi open/chunk/close, decoupled push, continuous prefill/step,
 | Level | Scope | Where |
 |---|---|---|
 | **C0** | SDK unit: types, serialization, error mapping, capability bits, callback chain order | `lite-server-worker-protocol` and `lite-server-worker` unit tests |
-| **C1** | Backend/codec contract: scripted backend and shared fixtures; no core, no ZMQ | `lite-server-testkit`, `lite-server-worker/src/runtime/pipeline.rs`, `src/protocol/openai_codec.rs` |
-| **C2** | Worker protocol: fake core over ZMQ; handshake, typed unary, stream, bidi, graceful stop | `crates/lite-server-worker/tests/worker_protocol_contract.rs` |
+| **C1** | Backend/codec contract: scripted backend and shared fixtures; no core, no ZMQ | `testkit`, `crates/worker-runtime/src/runtime/pipeline.rs`, `crates/codec-openai` |
+| **C2** | Worker protocol: fake core over ZMQ; handshake, typed unary, stream, bidi, graceful stop | `crates/worker-runtime/tests/worker_protocol_contract.rs` |
 | **C3** | Server e2e: real core + one worker runtime; HTTP/gRPC; serial | `tests/rust_worker_e2e.rs`, `tests/integration_test.rs` |
 | **C4** | Python/Rust parity: one core, both runtimes, normalized wire comparison | `tests/worker_parity_e2e.rs` |
 

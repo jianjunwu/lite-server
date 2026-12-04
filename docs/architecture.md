@@ -193,12 +193,15 @@ Models can implement `prefill()` / `step()` / `has_finished()` hooks to implemen
 
 ## Key Components
 
-### Rust Workspace (`crates/`)
+### Rust Workspace (`crates/` and `facades/`)
 
 Since 0.9.0 the Rust core is a Cargo workspace. The root crate `lite_server`
 (`src/`) is a thin composition root and compatibility facade: it re-exports the
 workspace crates and owns process wiring (`app/`, `server/`, `preflight`,
 `tls`, `logging`), plus the canonical protobuf file `src/proto/liteserver.proto`.
+
+Workspace members are split by audience. `crates/` holds the short-named
+internal crates, all `publish = false`:
 
 | Crate | Role |
 |-------|------|
@@ -210,13 +213,21 @@ workspace crates and owns process wiring (`app/`, `server/`, `preflight`,
 | `transport-http` | axum HTTP adapter: routes, middleware, SSE/WebSocket, KServe/Triton parsing, protocol rendering |
 | `transport-grpc` | tonic gRPC adapter: inference and admin RPCs, auth, reflection, metadata extraction |
 | `worker-protocol` | Worker wire contract: handshake, capability declaration, backend identity (pure serde, no transport deps) |
-| `lite-server-worker-protocol` | Published facade keeping the `lite_server_worker_protocol::...` paths source-compatible |
 | `worker-sdk` | Transport-independent worker SDK: contexts, wire projections, metric handles, model-controlled senders, loopback `ServerProxy` |
 | `worker-backend` | `Backend` and callback traits for worker authors, plus the typed OpenAI adapters (`ChatBackend`) |
 | `worker-runtime` | Runtime that launches a `Backend` and speaks the worker wire (includes the `echo-worker` test binary) |
-| `lite-server-worker` | The facade crate Rust worker authors depend on (`lite_server_worker::{Backend, WorkerBuilder, run}`) |
 | `liteserver-proto` | Generated Rust protobuf code compiled from `src/proto/liteserver.proto` |
-| `lite-server-testkit` | Dev-only contract-test harness for the worker parity suite |
+| `testkit` | Dev-only contract-test harness for the worker parity suite |
+
+`facades/` holds the publishable `lite-server-*` compatibility facades. They
+own no logic of their own; they re-export the internal crates under the
+package and lib names downstream users depend on, so the public API and the
+semver contract stay stable while internal crates stay free to move:
+
+| Facade | Role |
+|--------|------|
+| `lite-server-worker-protocol` | Published facade keeping the `lite_server_worker_protocol::...` paths source-compatible |
+| `lite-server-worker` | The facade crate Rust worker authors depend on (`lite_server_worker::{Backend, WorkerBuilder, run}`) |
 
 ### Layering
 
@@ -722,7 +733,8 @@ Driven when a request fails; exception-isolated, never masks the original error.
 
 `tools/check_architecture.py` enforces the 0.9.0 dependency rule on every PR.
 It parses `use` trees and inline `crate::` paths across the root `src/` tree
-and every `crates/*/src` member, and checks two rule families:
+and every `crates/*/src` and `facades/*/src` member, and checks two rule
+families:
 
 - **Module rules** scope a top-level module inside the core crates:
   `domain` and `application` must not depend on `axum`/`tonic`/`zmq` or the
