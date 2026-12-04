@@ -8,16 +8,18 @@ pub mod context;
 pub mod error;
 pub mod metrics;
 pub mod routes;
+pub mod scrape;
 pub mod sender;
 pub mod wire;
 
 pub use context::{
-    BatchContext, Cancellation, ChangeContext, ChangeOutcome, RequestContext, SetupContext,
-    TeardownContext, WorkerConfig,
+    BatchContext, Cancellation, ChangeContext, ChangeOutcome, RequestContext, RequestState,
+    SetupContext, TeardownContext, WorkerConfig,
 };
 pub use error::{BackendError, ErrorKind, RetryClass};
 pub use metrics::{AcceleratorReading, MetricId, MetricKind, MetricsHandle, MetricsSnapshot};
 pub use routes::{ModelInfo, RouteContext, RouteRequest, RouteResponse, RouteSpec, ServerProxy};
+pub use scrape::{parse_prometheus_text, MetricSample};
 pub use sender::{
     ActiveSequence, BidiChunk, BidiOpen, BidiSender, BidiSession, DecoupledSender, SequenceId,
 };

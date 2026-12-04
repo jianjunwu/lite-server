@@ -224,12 +224,10 @@ impl<B: Backend> RuntimeState<B> {
             path_params: route_request.path_params.clone(),
             query: route_request.query.clone(),
             headers: route_request.headers.clone(),
-            server: worker_sdk::routes::ServerProxy::new(
-                self.config.server_http_base.clone().unwrap_or_default(),
-            )
-            .for_model(self.config.model.clone(), self.config.version.clone()),
+            server: server_proxy(&self.config),
             metrics: self.metrics.clone(),
             cancellation: Cancellation::default(),
+            state: ctx.state.clone(),
         };
 
         match backend.handle_route(route_request, &route_ctx).await {
@@ -296,9 +294,23 @@ impl<B: Backend> RuntimeState<B> {
     }
 }
 
+/// Build the loopback proxy for a route handler.
+///
+/// Without `--server-http` there is no core address to dial: hand the handler
+/// an explicitly unavailable proxy that fails fast with an actionable error,
+/// not an empty base that only fails once a request is attempted.
+fn server_proxy(config: &worker_sdk::context::WorkerConfig) -> worker_sdk::routes::ServerProxy {
+    let proxy = match config.server_http_base.as_deref() {
+        Some(base) => worker_sdk::routes::ServerProxy::new(base),
+        None => worker_sdk::routes::ServerProxy::unavailable(),
+    };
+    proxy.for_model(config.model.clone(), config.version.clone())
+}
+
 #[cfg(test)]
 mod tests {
     include!("route_callback_tests.rs");
+    include!("route_server_proxy_tests.rs");
 
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};

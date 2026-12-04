@@ -61,7 +61,7 @@
 
 pub use worker_backend::{backend, callback, chat};
 pub use worker_runtime::{pb, runtime};
-pub use worker_sdk::{context, error, metrics, routes, sender, wire};
+pub use worker_sdk::{context, error, metrics, routes, scrape, sender, wire};
 
 pub use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend, StreamCloseReason};
 pub use worker_protocol::{
@@ -72,10 +72,10 @@ pub use worker_protocol::{
 };
 pub use worker_runtime::{run, WorkerBuilder, WorkerError};
 pub use worker_sdk::{
-    AcceleratorReading, ActiveSequence, BackendError, BatchContext, BidiChunk, BidiOpen,
-    BidiSender, BidiSession, Cancellation, ChangeContext, ChangeOutcome, DecoupledSender,
-    ErrorKind, Headers, InboundPayload, InboundRequest, Method, MetricId, MetricKind,
-    MetricsHandle, MetricsSnapshot, ModelInfo, RequestContext, RequestMeta, RetryClass,
-    RouteContext, RouteRequest, RouteResponse, RouteSpec, SequenceId, ServerProxy, SetupContext,
-    TeardownContext, WorkerConfig, WorkerResponse,
+    parse_prometheus_text, AcceleratorReading, ActiveSequence, BackendError, BatchContext,
+    BidiChunk, BidiOpen, BidiSender, BidiSession, Cancellation, ChangeContext, ChangeOutcome,
+    DecoupledSender, ErrorKind, Headers, InboundPayload, InboundRequest, Method, MetricId,
+    MetricKind, MetricSample, MetricsHandle, MetricsSnapshot, ModelInfo, RequestContext,
+    RequestMeta, RequestState, RetryClass, RouteContext, RouteRequest, RouteResponse, RouteSpec,
+    SequenceId, ServerProxy, SetupContext, TeardownContext, WorkerConfig, WorkerResponse,
 };

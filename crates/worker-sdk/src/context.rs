@@ -4,10 +4,12 @@
 //! these values. Mutation happens only through explicit `&mut` callback
 //! contexts or senders.
 
-use std::collections::BTreeMap;
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::metrics::MetricsHandle;
 use crate::wire::RequestMeta;
@@ -83,6 +85,63 @@ pub struct TeardownContext<'a> {
     pub metrics: &'a MetricsHandle,
 }
 
+/// Per-request typed state shared by every clone of a [`RequestContext`].
+///
+/// Python parity: `ctx.state` is one dict per request that hooks and backend
+/// stages read and write to pass data along the pipeline. Here the bag is
+/// keyed by value type instead of string: `insert`/`get` are monomorphic, so
+/// a lookup can never fail a runtime downcast — an absent type is `None`.
+/// The bag lives behind an `Arc`, so the stream snapshot the backend holds
+/// and the live context the callback chain mutates see the same entries; a
+/// fresh request starts with a fresh bag, so nothing leaks between requests.
+#[derive(Clone, Default)]
+pub struct RequestState {
+    entries: Arc<Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
+}
+
+impl RequestState {
+    /// Store `value`, replacing any previous entry of the same type, and
+    /// return the shared handle.
+    pub fn insert<T: Send + Sync + 'static>(&self, value: T) -> Arc<T> {
+        let value = Arc::new(value);
+        self.lock().insert(
+            TypeId::of::<T>(),
+            value.clone() as Arc<dyn Any + Send + Sync>,
+        );
+        value
+    }
+
+    /// The entry stored for `T`, or `None` when no value of that type was
+    /// inserted.
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let entry = self.lock().get(&TypeId::of::<T>())?.clone();
+        // The map key is the entry's own TypeId, so the downcast cannot
+        // fail; `ok` keeps that invariant from ever becoming a panic.
+        entry.downcast::<T>().ok()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<TypeId, Arc<dyn Any + Send + Sync>>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl std::fmt::Debug for RequestState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Values are type-erased; report the shape, not the payloads.
+        f.debug_struct("RequestState")
+            .field("entries", &self.len())
+            .finish()
+    }
+}
+
 /// Per-request context.
 #[derive(Clone, Debug, Default)]
 pub struct RequestContext {
@@ -93,6 +152,9 @@ pub struct RequestContext {
     pub cancellation: Cancellation,
     /// Response headers accumulated by callbacks; merged into the response.
     pub response_headers: BTreeMap<String, String>,
+    /// Typed state shared by clones, for passing data between hooks and
+    /// backend stages (Python `ctx.state` parity).
+    pub state: RequestState,
 }
 
 impl RequestContext {
@@ -106,6 +168,32 @@ impl RequestContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancellation.is_cancelled()
     }
+
+    /// Milliseconds until the per-request deadline; `None` when unbounded.
+    ///
+    /// Negative once the deadline has passed. Derived from
+    /// `meta.deadline_unix_ns` (absolute UNIX ns), matching Python's
+    /// `RequestContext.deadline_remaining_ms`; a callback checks this
+    /// cooperatively (e.g. per chunk) to stop work before the server
+    /// hard-closes the stream.
+    pub fn deadline_remaining_ms(&self) -> Option<f64> {
+        let deadline = self.meta.deadline_unix_ns?;
+        Some((deadline - now_unix_ns()) as f64 / 1_000_000.0)
+    }
+
+    /// Milliseconds since the request started (`meta.timestamp_ns`),
+    /// matching Python's `RequestContext.elapsed_ms`. Clones share `meta`,
+    /// so a mid-request snapshot keeps measuring from the original start.
+    pub fn elapsed_ms(&self) -> f64 {
+        (now_unix_ns() - self.meta.timestamp_ns) as f64 / 1_000_000.0
+    }
+}
+
+fn now_unix_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as i64)
+        .unwrap_or_default()
 }
 
 /// Context for batching methods; per-item contexts keep request order.
@@ -143,5 +231,135 @@ mod tests {
         assert!(!clone.is_cancelled());
         cancellation.cancel();
         assert!(clone.is_cancelled());
+    }
+
+    #[test]
+    fn request_context_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<RequestContext>();
+        assert_send_sync::<RequestState>();
+    }
+
+    #[test]
+    fn state_is_shared_across_clones() {
+        let ctx = RequestContext::new(RequestMeta::default());
+        let clone = ctx.clone();
+        clone.state.insert(String::from("from-clone"));
+        assert_eq!(
+            ctx.state.get::<String>().map(|value| (*value).clone()),
+            Some("from-clone".to_string()),
+            "a clone writes into the same per-request bag"
+        );
+        ctx.state.insert(7u32);
+        assert_eq!(clone.state.get::<u32>().map(|value| *value), Some(7));
+    }
+
+    #[test]
+    fn state_lookup_is_typed_and_never_a_downcast_error() {
+        let ctx = RequestContext::new(RequestMeta::default());
+        ctx.state.insert(42u32);
+        ctx.state.insert(String::from("label"));
+        assert_eq!(ctx.state.get::<u32>().map(|value| *value), Some(42));
+        assert_eq!(
+            ctx.state.get::<String>().map(|value| (*value).clone()),
+            Some("label".to_string())
+        );
+        assert!(
+            ctx.state.get::<Vec<u8>>().is_none(),
+            "an absent type yields None, not a runtime downcast failure"
+        );
+
+        // Re-inserting the same type replaces the value.
+        ctx.state.insert(7u32);
+        assert_eq!(ctx.state.get::<u32>().map(|value| *value), Some(7));
+        assert_eq!(ctx.state.len(), 2);
+    }
+
+    #[test]
+    fn state_does_not_leak_between_requests() {
+        let first = RequestContext::new(RequestMeta::default());
+        let second = RequestContext::new(RequestMeta::default());
+        first.state.insert(String::from("first"));
+        assert!(second.state.get::<String>().is_none());
+        assert!(second.state.is_empty());
+    }
+
+    #[test]
+    fn state_debug_reports_the_entry_count_not_the_values() {
+        let ctx = RequestContext::new(RequestMeta::default());
+        ctx.state.insert(String::from("secret-payload"));
+        let rendered = format!("{:?}", ctx.state);
+        assert!(rendered.contains('1'), "{rendered}");
+        assert!(
+            !rendered.contains("secret-payload"),
+            "type-erased values stay out of Debug output: {rendered}"
+        );
+        // The owning context keeps its derived Debug.
+        let _ = format!("{ctx:?}");
+    }
+
+    fn meta_with(timestamp_ns: i64, deadline_unix_ns: Option<i64>) -> RequestMeta {
+        RequestMeta {
+            timestamp_ns,
+            deadline_unix_ns,
+            ..RequestMeta::default()
+        }
+    }
+
+    fn now_unix_ns() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as i64)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn elapsed_ms_is_nonnegative_right_after_construction() {
+        let ctx = RequestContext::new(meta_with(now_unix_ns(), None));
+        assert!(ctx.elapsed_ms() >= 0.0, "{}", ctx.elapsed_ms());
+    }
+
+    #[test]
+    fn elapsed_ms_increases_with_time() {
+        let ctx = RequestContext::new(meta_with(now_unix_ns(), None));
+        let first = ctx.elapsed_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(ctx.elapsed_ms() > first);
+    }
+
+    #[test]
+    fn clones_keep_measuring_from_the_original_request_start() {
+        // The stream pipeline hands the backend a clone mid-request; timing
+        // must not restart at the clone (Python parity: the clone shares
+        // `meta`, including `timestamp_ns`).
+        let started_ns = now_unix_ns() - 50_000_000;
+        let ctx = RequestContext::new(meta_with(started_ns, None));
+        let snapshot = ctx.clone();
+        assert!(snapshot.elapsed_ms() >= 50.0, "{}", snapshot.elapsed_ms());
+    }
+
+    #[test]
+    fn deadline_remaining_ms_is_none_without_a_deadline() {
+        let ctx = RequestContext::new(meta_with(now_unix_ns(), None));
+        assert_eq!(ctx.deadline_remaining_ms(), None);
+        assert_eq!(
+            RequestContext::default().deadline_remaining_ms(),
+            None,
+            "the default context is unbounded"
+        );
+    }
+
+    #[test]
+    fn deadline_remaining_ms_is_positive_before_the_deadline() {
+        let ctx = RequestContext::new(meta_with(1, Some(now_unix_ns() + 1_000_000_000)));
+        let remaining = ctx.deadline_remaining_ms().expect("deadline is set");
+        assert!(remaining > 0.0 && remaining <= 1000.0, "{remaining}");
+    }
+
+    #[test]
+    fn deadline_remaining_ms_is_negative_after_the_deadline() {
+        let ctx = RequestContext::new(meta_with(1, Some(now_unix_ns() - 1_000_000_000)));
+        let remaining = ctx.deadline_remaining_ms().expect("deadline is set");
+        assert!(remaining < 0.0, "{remaining}");
     }
 }

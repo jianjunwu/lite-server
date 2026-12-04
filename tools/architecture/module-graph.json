@@ -1087,6 +1087,10 @@
     ],
     [
       "worker_sdk::routes",
+      "worker_sdk::scrape"
+    ],
+    [
+      "worker_sdk::routes",
       "worker_sdk::wire"
     ],
     [
