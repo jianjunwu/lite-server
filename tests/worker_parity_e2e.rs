@@ -372,43 +372,88 @@ fn unique_repo() -> PathBuf {
     repo
 }
 
-struct Server(Option<Child>);
+struct Server {
+    child: Option<Child>,
+    repo: PathBuf,
+}
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = child.wait();
+fn kill_repo_processes(repo: &std::path::Path) {
+    let repo = repo.to_string_lossy();
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,args="])
+        .output()
+        .expect("list processes");
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if !line.contains(repo.as_ref()) {
+            continue;
+        }
+        if let Some(pid) = line
+            .split_whitespace()
+            .next()
+            .and_then(|pid| pid.parse::<i32>().ok())
+        {
+            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
 }
 
-fn process_group_id(pid: u32) -> i32 {
-    let output = Command::new("ps")
-        .args(["-o", "pgid=", "-p", &pid.to_string()])
-        .output()
-        .expect("inspect server process group");
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .expect("numeric server process group")
+fn stop_server(mut child: Child, repo: &std::path::Path) {
+    let pid = child.id() as i32;
+    // Give the supervisor a bounded window to stop workers that may have
+    // detached from the core's process group before forcing core teardown.
+    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    // Rust workers may be outside the core group; the per-test repository is
+    // the final ownership key for cleaning up any detached survivors.
+    kill_repo_processes(repo);
 }
 
-async fn assert_process_group_reaped(pgid: i32) {
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            stop_server(child, &self.repo);
+        }
+    }
+}
+
+fn repo_processes(repo: &std::path::Path) -> Vec<String> {
+    let repo = repo.to_string_lossy();
+    let output = Command::new("ps")
+        .args(["-axo", "args="])
+        .output()
+        .expect("list processes");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains(repo.as_ref()))
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn assert_no_repo_processes(repo: &std::path::Path) {
     for _ in 0..100 {
-        let output = Command::new("ps")
-            .args(["-axo", "pgid="])
-            .output()
-            .expect("list process groups");
-        let alive = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|line| line.trim().parse::<i32>() == Ok(pgid));
-        if !alive {
+        if repo_processes(repo).is_empty() {
             return;
         }
         sleep(Duration::from_millis(50)).await;
     }
-    panic!("server process group {pgid} still has live members");
+    panic!(
+        "server processes still reference {}: {:?}",
+        repo.display(),
+        repo_processes(repo)
+    );
 }
 
 async fn wait_ready(base: &str, model: &str) {
@@ -451,8 +496,8 @@ async fn boot() -> (Server, String, u16, PathBuf) {
     if let Some(python) = python_interpreter() {
         command.env("LITESERVER_PYTHON", python);
     }
-    // Both worker runtimes inherit this group; dropping the server must reap
-    // them together with the core rather than leaving orphan workers behind.
+    // Keep the core in its own group for forced teardown; normal shutdown is
+    // driven through the supervisor so detached workers are reaped too.
     unsafe {
         command.pre_exec(|| {
             libc::setpgid(0, 0);
@@ -503,7 +548,15 @@ async fn boot() -> (Server, String, u16, PathBuf) {
         );
         wait_ready(&base, model).await;
     }
-    (Server(Some(child)), base, grpc_port, repo)
+    (
+        Server {
+            child: Some(child),
+            repo: repo.clone(),
+        },
+        base,
+        grpc_port,
+        repo,
+    )
 }
 
 async fn grpc_batch(port: u16, model: &str) -> Vec<Value> {
@@ -1198,8 +1251,6 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     assert_eq!(python[1]["chunk"], "hi");
     assert_eq!(python[2]["closed"], true);
 
-    let server_pid = server.0.as_ref().unwrap().id();
-    let pgid = process_group_id(server_pid);
     drop(server);
-    assert_process_group_reaped(pgid).await;
+    assert_no_repo_processes(&repo).await;
 }

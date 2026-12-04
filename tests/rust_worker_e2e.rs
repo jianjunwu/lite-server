@@ -134,10 +134,18 @@ fn add_rust_model(repo: &std::path::Path, model: &str) {
     std::fs::set_permissions(&destination, permissions).unwrap();
 }
 
-struct ServerGuard(Option<Child>);
+struct ServerGuard {
+    child: Option<Child>,
+    repo: PathBuf,
+}
 
 impl ServerGuard {
     fn start(args: &[&str]) -> Self {
+        let repo = args
+            .windows(2)
+            .find(|pair| pair[0] == "--model-repo")
+            .map(|pair| PathBuf::from(pair[1]))
+            .expect("server model repository");
         let mut cmd = Command::new(lite_server_bin());
         cmd.arg("serve")
             .current_dir(project_root())
@@ -150,53 +158,98 @@ impl ServerGuard {
         if !args.contains(&"--threads") {
             cmd.args(["--threads", "2"]);
         }
-        // Workers inherit the core's process group, so teardown can reap the
-        // whole tree instead of orphaning workers by killing only the core.
+        // Keep the core in its own group so forced teardown cannot signal the
+        // test runner. Normal teardown still goes through the supervisor.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setpgid(0, 0);
                 Ok(())
             });
         }
-        Self(Some(cmd.spawn().expect("start server")))
+        Self {
+            child: Some(cmd.spawn().expect("start server")),
+            repo,
+        }
     }
+}
+
+fn kill_repo_processes(repo: &std::path::Path) {
+    let repo = repo.to_string_lossy();
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,args="])
+        .output()
+        .expect("list processes");
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if !line.contains(repo.as_ref()) {
+            continue;
+        }
+        if let Some(pid) = line
+            .split_whitespace()
+            .next()
+            .and_then(|pid| pid.parse::<i32>().ok())
+        {
+            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+fn stop_server(mut child: Child, repo: &std::path::Path) {
+    let pid = child.id() as i32;
+    // Rust workers can own separate process groups. A graceful core shutdown
+    // lets the supervisor terminate them; killing the core group cannot.
+    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    // Detached workers survive the core group. The unique test repository is
+    // a precise final ownership boundary for forced cleanup.
+    kill_repo_processes(repo);
 }
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = child.wait();
+        if let Some(child) = self.child.take() {
+            stop_server(child, &self.repo);
         }
     }
 }
 
-fn process_group_id(pid: u32) -> i32 {
+fn repo_processes(repo: &std::path::Path) -> Vec<String> {
+    let repo = repo.to_string_lossy();
     let output = Command::new("ps")
-        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .args(["-axo", "args="])
         .output()
-        .expect("inspect server process group");
+        .expect("list processes");
     String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .expect("numeric server process group")
+        .lines()
+        .filter(|line| line.contains(repo.as_ref()))
+        .map(str::to_owned)
+        .collect()
 }
 
-async fn assert_process_group_reaped(pgid: i32) {
+async fn assert_no_repo_processes(repo: &std::path::Path) {
     for _ in 0..100 {
-        let output = Command::new("ps")
-            .args(["-axo", "pgid="])
-            .output()
-            .expect("list process groups");
-        let alive = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|line| line.trim().parse::<i32>() == Ok(pgid));
-        if !alive {
+        if repo_processes(repo).is_empty() {
             return;
         }
         sleep(Duration::from_millis(50)).await;
     }
-    panic!("server process group {pgid} still has live members");
+    panic!(
+        "server processes still reference {}: {:?}",
+        repo.display(),
+        repo_processes(repo)
+    );
 }
 
 async fn wait_for_server(port: u16) {
@@ -307,7 +360,7 @@ async fn boot_with_grpc(model: &str, extra_config: &str) -> (ServerGuard, String
 #[tokio::test]
 #[serial]
 async fn rust_worker_serves_unary_and_reports_ready() {
-    let (server, base) = boot("rust_echo").await;
+    let (server, base, repo) = boot_with("rust_echo", "").await;
     let client = reqwest::Client::new();
 
     let resp = client
@@ -340,10 +393,8 @@ async fn rust_worker_serves_unary_and_reports_ready() {
         "{body}"
     );
 
-    let server_pid = server.0.as_ref().unwrap().id();
-    let pgid = process_group_id(server_pid);
     drop(server);
-    assert_process_group_reaped(pgid).await;
+    assert_no_repo_processes(&repo).await;
 }
 
 #[tokio::test]
