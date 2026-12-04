@@ -8,6 +8,7 @@
 
 pub mod args;
 mod dispatch;
+mod outbound;
 mod pipeline;
 mod startup;
 
@@ -17,7 +18,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use prost::Message;
-use tokio::sync::mpsc;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
@@ -34,6 +34,7 @@ use worker_sdk::metrics::MetricsHandle;
 use worker_sdk::wire::Method;
 
 use dispatch::{CbState, Outcome, RuntimeState};
+pub(crate) use outbound::Outbound;
 
 /// Errors that stop the worker process.
 #[derive(Debug, thiserror::Error)]
@@ -313,24 +314,6 @@ fn build_error_handshake(worker_id: u32, message: &str) -> WorkerHandshakeV2 {
 
 const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
 
-#[derive(Clone)]
-pub(crate) struct Outbound {
-    tx: mpsc::Sender<Vec<u8>>,
-    wake: Arc<std::sync::Mutex<zmq::Socket>>,
-}
-
-impl Outbound {
-    pub(crate) fn send(&self, bytes: Vec<u8>) {
-        if self.tx.try_send(bytes).is_err() {
-            tracing::debug!("worker outbound queue full; shedding frame");
-            return;
-        }
-        if let Ok(socket) = self.wake.lock() {
-            let _ = socket.send(b"\0".as_ref(), zmq::DONTWAIT);
-        }
-    }
-}
-
 fn socket_loop<B: Backend>(
     handle: tokio::runtime::Handle,
     state: Arc<RuntimeState<B>>,
@@ -387,12 +370,12 @@ fn socket_loop<B: Backend>(
         .map_err(|e| WorkerError::Transport(format!("connect wake sender: {e}")))?;
 
     // Bounded: a slow or wedged parent must not grow worker memory without
-    // limit. On overflow the frame is shed rather than buffered forever.
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE_CAPACITY);
-    let outbound = Outbound {
-        tx: outbound_tx,
-        wake: Arc::new(std::sync::Mutex::new(wake_tx)),
-    };
+    // limit. A full queue blocks producers (backpressure) instead of shedding
+    // frames; see the `outbound` module docs for the design tradeoff.
+    let (outbound, outbound_rx) = outbound::channel(
+        OUTBOUND_QUEUE_CAPACITY,
+        Arc::new(std::sync::Mutex::new(wake_tx)),
+    );
 
     let cb_task = if state.config.continuous_batching {
         let cb_state = state.clone();

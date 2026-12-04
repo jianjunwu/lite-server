@@ -309,7 +309,7 @@ impl worker_backend::chat::ChatBackend for OpenAiProbe {
 struct Harness {
     state: Arc<RuntimeState<Probe>>,
     outbound: Outbound,
-    frames: mpsc::Receiver<Vec<u8>>,
+    frames: std::sync::mpsc::Receiver<Vec<u8>>,
     closes: UnboundedReceiver<StreamCloseReason>,
     openai_drops: UnboundedReceiver<&'static str>,
     release: Arc<Notify>,
@@ -345,18 +345,10 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
         cb: tokio::sync::Mutex::new(None),
         openai: Some(Arc::new(OpenAiProbe { drops: drop_tx })),
     });
-    let (tx, frames) = mpsc::channel(64);
-    // The wake socket only pokes the socket thread's poll loop; the tests
-    // read frames straight off the channel, so it stays unconnected (its
-    // DONTWAIT send fails and is ignored).
-    let zmq_context = zmq::Context::new();
-    let wake = zmq_context.socket(zmq::PAIR).expect("wake socket");
+    let (outbound, frames, zmq_context) = crate::runtime::outbound::test_channel(64);
     Harness {
         state,
-        outbound: Outbound {
-            tx,
-            wake: Arc::new(std::sync::Mutex::new(wake)),
-        },
+        outbound,
         frames,
         closes,
         openai_drops,
@@ -435,15 +427,30 @@ async fn drive(h: &Harness, request: pb::StreamRequest) {
     h.state.handle_stream(request, &h.outbound).await;
 }
 
-async fn recv_frame(frames: &mut mpsc::Receiver<Vec<u8>>) -> pb::Response {
-    let bytes = tokio::time::timeout(Duration::from_secs(5), frames.recv())
-        .await
-        .expect("timed out waiting for a worker frame")
-        .expect("outbound channel closed");
+/// Poll the sync outbound receiver without parking the test's runtime
+/// thread; the channel is std because production senders span both sync and
+/// async contexts.
+async fn recv_frame(frames: &mut std::sync::mpsc::Receiver<Vec<u8>>) -> pb::Response {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let bytes = loop {
+        match frames.try_recv() {
+            Ok(bytes) => break bytes,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for a worker frame"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                panic!("outbound channel closed")
+            }
+        }
+    };
     pb::Response::decode(bytes.as_slice()).expect("decode worker frame")
 }
 
-async fn recv_chunk(frames: &mut mpsc::Receiver<Vec<u8>>) -> Value {
+async fn recv_chunk(frames: &mut std::sync::mpsc::Receiver<Vec<u8>>) -> Value {
     match recv_frame(frames).await.payload {
         Some(pb::response::Payload::Stream(stream)) => match stream.payload {
             Some(pb::stream_response::Payload::Chunk(chunk)) => {
@@ -455,7 +462,7 @@ async fn recv_chunk(frames: &mut mpsc::Receiver<Vec<u8>>) -> Value {
     }
 }
 
-async fn recv_done(frames: &mut mpsc::Receiver<Vec<u8>>) {
+async fn recv_done(frames: &mut std::sync::mpsc::Receiver<Vec<u8>>) {
     let response = recv_frame(frames).await;
     let Some(pb::response::Payload::Stream(stream)) = response.payload else {
         panic!("expected a stream frame, got {:?}", response.payload);
@@ -468,7 +475,7 @@ async fn recv_done(frames: &mut mpsc::Receiver<Vec<u8>>) {
 }
 
 /// Receive a StreamError frame and parse its structured JSON body.
-async fn recv_stream_error(frames: &mut mpsc::Receiver<Vec<u8>>) -> Value {
+async fn recv_stream_error(frames: &mut std::sync::mpsc::Receiver<Vec<u8>>) -> Value {
     match recv_frame(frames).await.payload {
         Some(pb::response::Payload::Stream(stream)) => match stream.payload {
             Some(pb::stream_response::Payload::Error(error)) => {
@@ -489,9 +496,13 @@ async fn recv_close(closes: &mut UnboundedReceiver<StreamCloseReason>) -> Stream
 
 /// Assert nothing else reaches the wire. The bounded wait only guards
 /// this negative check; every positive signal above is event-driven.
-async fn assert_no_frame(frames: &mut mpsc::Receiver<Vec<u8>>) {
-    if let Ok(frame) = tokio::time::timeout(Duration::from_millis(200), frames.recv()).await {
-        panic!("unexpected frame after the terminal decision: {frame:?}");
+async fn assert_no_frame(frames: &mut std::sync::mpsc::Receiver<Vec<u8>>) {
+    let deadline = std::time::Instant::now() + Duration::from_millis(200);
+    while std::time::Instant::now() < deadline {
+        if let Ok(frame) = frames.try_recv() {
+            panic!("unexpected frame after the terminal decision: {frame:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 

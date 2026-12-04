@@ -279,7 +279,7 @@ impl Callback<RouteProbe> for RouteHook {
 struct RouteHarness {
     state: Arc<RuntimeState<RouteProbe>>,
     outbound: Outbound,
-    frames: mpsc::Receiver<Vec<u8>>,
+    frames: std::sync::mpsc::Receiver<Vec<u8>>,
     events: Arc<Mutex<Vec<String>>>,
     _zmq: zmq::Context,
 }
@@ -302,18 +302,10 @@ fn route_harness(
         cb: tokio::sync::Mutex::new(None),
         openai: None,
     });
-    let (tx, frames) = mpsc::channel(64);
-    // The wake socket only pokes the socket thread's poll loop; the tests
-    // read frames straight off the channel, so it stays unconnected (its
-    // DONTWAIT send fails and is ignored).
-    let zmq_context = zmq::Context::new();
-    let wake = zmq_context.socket(zmq::PAIR).expect("wake socket");
+    let (outbound, frames, zmq_context) = crate::runtime::outbound::test_channel(64);
     RouteHarness {
         state,
-        outbound: Outbound {
-            tx,
-            wake: Arc::new(std::sync::Mutex::new(wake)),
-        },
+        outbound,
         frames,
         events: Arc::clone(events),
         _zmq: zmq_context,
@@ -374,11 +366,23 @@ fn single_body(single: &pb::SingleResponse) -> Value {
     serde_json::from_slice(&single.data).expect("single body JSON")
 }
 
-async fn recv_route_frame(frames: &mut mpsc::Receiver<Vec<u8>>) -> pb::Response {
-    let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
-        .await
-        .expect("frame timed out")
-        .expect("frame channel closed");
+async fn recv_route_frame(frames: &mut std::sync::mpsc::Receiver<Vec<u8>>) -> pb::Response {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let bytes = loop {
+        match frames.try_recv() {
+            Ok(bytes) => break bytes,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "frame timed out"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                panic!("frame channel closed")
+            }
+        }
+    };
     pb::Response::decode(bytes.as_slice()).expect("frame decodes")
 }
 
