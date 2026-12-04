@@ -48,6 +48,7 @@ pub struct BackendError {
     status_code: Option<u16>,
     code: Option<String>,
     message: String,
+    param: Option<String>,
     headers: Headers,
     retryable: bool,
 }
@@ -109,6 +110,7 @@ impl BackendError {
             status_code: Some(status_code),
             code: Some(code.into()),
             message: message.into(),
+            param: None,
             headers,
             retryable: false,
         }
@@ -125,6 +127,7 @@ impl BackendError {
             status_code,
             code,
             message: message.into(),
+            param: None,
             headers: Headers::default(),
             retryable: false,
         }
@@ -144,6 +147,13 @@ impl BackendError {
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The request parameter that caused the error, rendered as `"param"` in
+    /// the structured error body (or `null` when absent) — Python
+    /// `HTTPException.param` parity.
+    pub fn param(&self) -> Option<&str> {
+        self.param.as_deref()
     }
 
     pub fn headers(&self) -> &Headers {
@@ -183,6 +193,14 @@ impl BackendError {
         self.headers = headers;
         self
     }
+
+    /// Name the offending request parameter, rendered as `"param"` in the
+    /// structured error body.
+    #[must_use]
+    pub fn with_param(mut self, param: impl Into<String>) -> Self {
+        self.param = Some(param.into());
+        self
+    }
 }
 
 impl std::fmt::Display for BackendError {
@@ -201,6 +219,35 @@ impl std::error::Error for BackendError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn param_defaults_to_none_and_with_param_sets_it() {
+        assert_eq!(BackendError::invalid_request("bad shape").param(), None);
+        assert_eq!(BackendError::not_found("no such model").param(), None);
+        assert_eq!(BackendError::unavailable("worker restarting").param(), None);
+        assert_eq!(BackendError::internal("boom").param(), None);
+        assert_eq!(
+            BackendError::deadline_exceeded("deadline elapsed").param(),
+            None
+        );
+        assert_eq!(BackendError::unsupported("bidi").param(), None);
+        assert_eq!(
+            BackendError::model_error(422, "too_long", "input too long", Headers::new()).param(),
+            None
+        );
+
+        let err = BackendError::invalid_request("bad shape").with_param("inputs[0].shape");
+        assert_eq!(err.param(), Some("inputs[0].shape"));
+
+        // The builder composes with the other builders in any order.
+        let mut headers = Headers::new();
+        headers.insert("Retry-After", "5");
+        let err = BackendError::unavailable("overloaded")
+            .with_param("model")
+            .with_headers(headers);
+        assert_eq!(err.param(), Some("model"));
+        assert_eq!(err.retry_class(), RetryClass::RetryAfter(5));
+    }
 
     #[test]
     fn unsupported_maps_to_501() {

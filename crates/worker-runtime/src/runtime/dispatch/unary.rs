@@ -48,10 +48,13 @@ impl<B: Backend> RuntimeState<B> {
             Err(error) => {
                 // Python parity (`Pipeline.run_single`): the body parse sits
                 // inside the pipeline's try, so a malformed body still drives
-                // on_error before the error frame ships.
+                // on_error before the error frame ships — and a `map_error`
+                // override replaces that frame with the hook's response.
                 let backend = self.backend.read().await;
                 let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
-                pipeline.notify_error(&ctx, &error).await;
+                if let Some(replacement) = pipeline.notify_error(&ctx, &error).await {
+                    return ok_response(uid, replacement, pb_metrics(&self.metrics));
+                }
                 return error_response_with_ctx(uid, &error, &ctx);
             }
         };
@@ -192,7 +195,13 @@ impl<B: Backend> RuntimeState<B> {
             match encode_route_body(&request.payload) {
                 Ok(body) => body,
                 Err(error) => {
-                    pipeline.notify_error(&ctx, &error).await;
+                    if let Some(replacement) = pipeline.notify_error(&ctx, &error).await {
+                        return Outcome::Reply(ok_response(
+                            uid,
+                            replacement,
+                            pb_metrics(&self.metrics),
+                        ));
+                    }
                     return Outcome::Reply(error_response_with_ctx(uid, &error, &ctx));
                 }
             }
@@ -269,7 +278,15 @@ impl<B: Backend> RuntimeState<B> {
                 Outcome::Consumed
             }
             Err(error) => {
-                pipeline.notify_error(&ctx, &error).await;
+                // Python `Pipeline.run_route` parity: an on_error hook that
+                // returns a response replaces the error reply.
+                if let Some(replacement) = pipeline.notify_error(&ctx, &error).await {
+                    return Outcome::Reply(ok_response(
+                        uid,
+                        replacement,
+                        pb_metrics(&self.metrics),
+                    ));
+                }
                 Outcome::Reply(error_response_with_ctx(uid, &error, &ctx))
             }
         }
@@ -364,6 +381,134 @@ mod tests {
         assert_eq!(
             single.status.as_ref().map(|s| s.message.as_str()),
             Some("504")
+        );
+    }
+
+    #[tokio::test]
+    async fn unary_error_override_replaces_the_error_response() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let h = error_override_harness(&events, serde_json::json!({"custom": "unary"}));
+
+        let response = h
+            .state
+            .handle_single(
+                "unary-uid".to_string(),
+                Some(&route_meta("POST", "/v2/models/probe/infer", &[])),
+                pb::SingleRequest {
+                    data: Bytes::from_static(b"{\"fail\": true}"),
+                },
+            )
+            .await;
+
+        let single = single_of(Outcome::Reply(response));
+        assert_eq!(single.status_code, 200);
+        assert_eq!(single.status.as_ref().map(|s| s.code.as_str()), Some("Ok"));
+        assert_eq!(single_body(&single), serde_json::json!({"custom": "unary"}));
+        assert_eq!(
+            recorded_route(&events),
+            vec!["on_error:", "map_error:"],
+            "on_error still fires exactly once before the override"
+        );
+    }
+
+    #[tokio::test]
+    async fn unary_invalid_json_error_override_replaces_the_error_response() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let h = error_override_harness(&events, serde_json::json!({"custom": "parse"}));
+
+        let response = h
+            .state
+            .handle_single(
+                "unary-uid".to_string(),
+                Some(&route_meta("POST", "/v2/models/probe/infer", &[])),
+                pb::SingleRequest {
+                    data: Bytes::from_static(b"{oops"),
+                },
+            )
+            .await;
+
+        let single = single_of(Outcome::Reply(response));
+        assert_eq!(single.status_code, 200);
+        assert_eq!(single_body(&single), serde_json::json!({"custom": "parse"}));
+    }
+
+    #[tokio::test]
+    async fn route_handler_error_override_replaces_the_error_response() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let h = error_override_harness(&events, serde_json::json!({"custom": "route"}));
+
+        let single = single_of(drive_route(&h, "GET", "/probe/fail", b"", &[]).await);
+
+        assert_eq!(single.status_code, 200);
+        assert_eq!(single_body(&single), serde_json::json!({"custom": "route"}));
+        assert_eq!(
+            recorded_route(&events),
+            vec!["handler:/probe/fail", "on_error:", "map_error:"]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_item_error_override_is_observed_but_not_used() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let h = error_override_harness(&events, serde_json::json!({"custom": "item"}));
+
+        let batch = drive_batch(
+            &h,
+            vec![
+                batch_item("item-ok", br#"{"id": "ok"}"#),
+                batch_item("item-bad", br#"{"id": "bad", "fail_encode": true}"#),
+                batch_item("item-ok2", br#"{"id": "ok2"}"#),
+            ],
+        )
+        .await;
+
+        assert_eq!(batch.items[0].status_code, 200);
+        assert_eq!(batch.items[1].status_code, 500);
+        assert_eq!(batch.items[2].status_code, 200);
+        let body: Value = serde_json::from_slice(&batch.items[1].data).unwrap();
+        assert_eq!(body["error"]["message"], "encode failed");
+        assert_eq!(
+            recorded_route(&events),
+            vec!["on_error:item-bad", "map_error:item-bad"],
+            "Python still runs the hook but discards its batch-item replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_level_error_override_is_observed_but_not_used() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let h = route_harness(
+            &events,
+            vec![Arc::new(ErrorProbe {
+                events: Arc::clone(&events),
+                fail_after_batch: true,
+                override_body: Some(serde_json::json!({"custom": "batch"})),
+            })],
+        );
+
+        let batch = drive_batch(
+            &h,
+            vec![
+                batch_item("item-a", br#"{"id": "a"}"#),
+                batch_item("item-b", br#"{"id": "b"}"#),
+            ],
+        )
+        .await;
+
+        for item in &batch.items {
+            assert_eq!(item.status_code, 500);
+            let body: Value = serde_json::from_slice(&item.data).unwrap();
+            assert_eq!(body["error"]["message"], "after_batch rejected");
+        }
+        assert_eq!(
+            recorded_route(&events),
+            vec![
+                "on_error:item-a",
+                "map_error:item-a",
+                "on_error:item-b",
+                "map_error:item-b",
+            ],
+            "one notification and one discarded mapping per item, in item order"
         );
     }
 }

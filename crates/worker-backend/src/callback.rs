@@ -81,6 +81,20 @@ pub trait Callback<B: Backend>: Send + Sync {
 
     async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {}
 
+    /// Error-response override (Python parity: an `on_error` hook returning
+    /// a `Response`). A `Some` replaces unary, route, and stream errors;
+    /// batch responses observe but discard replacements, as Python does.
+    /// The runtime keeps the last `Some` in registration order. The original
+    /// error still reaches `on_error` first, and a failure here is logged
+    /// and ignored so it can never mask that error.
+    async fn map_error(
+        &self,
+        _ctx: &RequestContext,
+        _error: &BackendError,
+    ) -> Result<Option<WorkerResponse>, BackendError> {
+        Ok(None)
+    }
+
     async fn on_stream_close(&self, _ctx: &RequestContext, _reason: StreamCloseReason) {}
 
     async fn before_setup(&self, _config: &WorkerConfig, _device: &str) {}

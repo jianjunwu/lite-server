@@ -39,7 +39,7 @@ impl<B: Backend> RuntimeState<B> {
         };
         let input = match decoded {
             Ok(DecodedStream::Input(input)) => input,
-            Ok(DecodedStream::Early(response)) => {
+            Ok(DecodedStream::Early(response) | DecodedStream::Recovered(response)) => {
                 return Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
             }
             Err(error) => return Outcome::Reply(error_response(uid, &error)),

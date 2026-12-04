@@ -65,9 +65,17 @@ impl Backend for Echo {
         _ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
         let chunks = input.get("chunks").and_then(Value::as_i64).unwrap_or(1);
-        Box::pin(futures::stream::iter(
-            (0..chunks).map(|index| Ok(json!({ "chunk": index }))),
-        ))
+        let mut items: Vec<Result<Value, BackendError>> = (0..chunks)
+            .map(|index| Ok(json!({ "chunk": index })))
+            .collect();
+        if input
+            .get("stream_fail")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            items.push(Err(BackendError::unavailable("stream backend failed")));
+        }
+        Box::pin(futures::stream::iter(items))
     }
 }
 
@@ -527,5 +535,298 @@ async fn a_predict_hook_error_fails_the_stream_before_the_chunk() {
     assert_eq!(
         recorded(&events),
         vec!["a:after_predict:0", "a:on_error", "a:close:Error"]
+    );
+}
+
+/// Error-override probe (Python parity: an `on_error` hook returning a
+/// `Response`). Records the error hooks, tags ctx headers in
+/// `before_decode_request` so the merge into the replacement is observable,
+/// and can fail the request there or fail its own `map_error`.
+struct ErrorMapper {
+    label: &'static str,
+    events: Arc<Mutex<Vec<String>>>,
+    override_response: Option<WorkerResponse>,
+    fail_before_decode: bool,
+    fail_map: bool,
+}
+
+fn error_mapper(
+    label: &'static str,
+    events: &Arc<Mutex<Vec<String>>>,
+    override_body: Option<Value>,
+) -> Arc<ErrorMapper> {
+    Arc::new(ErrorMapper {
+        label,
+        events: Arc::clone(events),
+        override_response: override_body.map(|body| {
+            WorkerResponse::json(&body)
+                .map(|response| response.with_header("x-mapper", "explicit"))
+                .map_err(|error| BackendError::internal(error.to_string()))
+                .expect("override response")
+        }),
+        fail_before_decode: false,
+        fail_map: false,
+    })
+}
+
+#[async_trait::async_trait]
+impl Callback<Echo> for ErrorMapper {
+    async fn before_decode_request(
+        &self,
+        _request: &mut InboundRequest,
+        ctx: &mut RequestContext,
+    ) -> Result<CallbackFlow, BackendError> {
+        ctx.response_headers
+            .insert(format!("x-ctx-{}", self.label), "1".to_string());
+        ctx.response_headers
+            .insert("x-mapper".to_string(), "ctx".to_string());
+        if self.fail_before_decode {
+            return Err(BackendError::invalid_request("before_decode rejected"));
+        }
+        Ok(CallbackFlow::Continue)
+    }
+
+    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{}:on_error", self.label));
+    }
+
+    async fn map_error(
+        &self,
+        _ctx: &RequestContext,
+        _error: &BackendError,
+    ) -> Result<Option<WorkerResponse>, BackendError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{}:map_error", self.label));
+        if self.fail_map {
+            return Err(BackendError::internal("map_error hook failed"));
+        }
+        Ok(self.override_response.clone())
+    }
+}
+
+#[tokio::test]
+async fn a_map_error_override_replaces_the_unary_error() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![
+        chunk_hook("a", &events, None, None, None),
+        error_mapper("m", &events, Some(json!({"custom": "unary"}))),
+    ];
+    let backend = Echo;
+    let metrics = MetricsHandle::new();
+    let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+    let mut ctx = RequestContext::default();
+
+    let response = pipeline
+        .run_unary(request(json!({"fail": true})), &mut ctx)
+        .await
+        .expect("the override replaces the error");
+    let body: Value = serde_json::from_slice(&response.data).unwrap();
+    assert_eq!(body, json!({"custom": "unary"}));
+    assert_eq!(
+        response.headers.get("x-ctx-m"),
+        Some("1"),
+        "ctx headers merge into the replacement"
+    );
+    assert_eq!(
+        response.headers.get("x-mapper"),
+        Some("explicit"),
+        "the replacement's own headers win over ctx headers"
+    );
+    assert_eq!(
+        recorded(&events),
+        vec!["a:on_error", "m:on_error", "m:map_error"],
+        "every on_error observes the failure before the mapping runs"
+    );
+}
+
+#[tokio::test]
+async fn a_map_error_override_replaces_a_hook_failure() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mapper = Arc::new(ErrorMapper {
+        label: "m",
+        events: Arc::clone(&events),
+        override_response: Some(
+            WorkerResponse::json(&json!({"custom": "hook"}))
+                .map_err(|error| BackendError::internal(error.to_string()))
+                .expect("override response"),
+        ),
+        fail_before_decode: true,
+        fail_map: false,
+    });
+    let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![mapper];
+    let backend = Echo;
+    let metrics = MetricsHandle::new();
+    let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+    let mut ctx = RequestContext::default();
+
+    let response = pipeline
+        .run_unary(request(json!({"input": 1})), &mut ctx)
+        .await
+        .expect("the override replaces the hook error");
+    let body: Value = serde_json::from_slice(&response.data).unwrap();
+    assert_eq!(body, json!({"custom": "hook"}));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["m:on_error", "m:map_error"],
+        "decode/predict never ran, so the data hooks stayed silent"
+    );
+}
+
+#[tokio::test]
+async fn the_last_map_error_override_in_registration_order_wins() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![
+        error_mapper("a", &events, Some(json!({"who": "a"}))),
+        error_mapper("b", &events, Some(json!({"who": "b"}))),
+    ];
+    let backend = Echo;
+    let metrics = MetricsHandle::new();
+    let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+    let mut ctx = RequestContext::default();
+
+    let response = pipeline
+        .run_unary(request(json!({"fail": true})), &mut ctx)
+        .await
+        .expect("override");
+    let body: Value = serde_json::from_slice(&response.data).unwrap();
+    assert_eq!(
+        body,
+        json!({"who": "b"}),
+        "Python parity: the last response returned by a hook wins"
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "a:on_error",
+            "b:on_error",
+            "a:map_error",
+            "b:map_error"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failing_map_error_hook_never_masks_the_original_error() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mapper = Arc::new(ErrorMapper {
+        label: "m",
+        events: Arc::clone(&events),
+        override_response: None,
+        fail_before_decode: false,
+        fail_map: true,
+    });
+    let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![mapper];
+    let backend = Echo;
+    let metrics = MetricsHandle::new();
+    let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+    let mut ctx = RequestContext::default();
+
+    let error = pipeline
+        .run_unary(request(json!({"fail": true})), &mut ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), Some(422));
+    assert_eq!(error.message(), "rejected by model");
+    assert_eq!(*events.lock().unwrap(), vec!["m:on_error", "m:map_error"]);
+}
+
+#[tokio::test]
+async fn a_stream_hook_error_override_ships_as_the_final_chunk_then_done() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![
+        chunk_hook("a", &events, None, Some(1), None),
+        error_mapper("m", &events, Some(json!({"custom": "stream"}))),
+    ];
+    let backend = Echo;
+    let metrics = MetricsHandle::new();
+    let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+    let mut ctx = RequestContext::default();
+    let mut chunks = Vec::new();
+
+    let termination = pipeline
+        .run_stream(request(json!({"chunks": 3})), &mut ctx, |response| {
+            chunks.push(response)
+        })
+        .await
+        .expect("the override ends the stream cleanly");
+
+    assert!(matches!(termination, StreamTermination::Done));
+    let bodies: Vec<Value> = chunks
+        .iter()
+        .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            json!({"chunk": 0, "predicted_by": "a"}),
+            json!({"custom": "stream"}),
+        ],
+        "the replacement is the final chunk; the failing chunk never ships"
+    );
+    assert_eq!(
+        recorded(&events),
+        vec![
+            "a:after_predict:0",
+            "a:after_encode:0",
+            "a:after_predict:1",
+            "a:on_error",
+            "m:on_error",
+            "m:map_error",
+            "a:close:Error",
+        ],
+        "one close reports Error even though the wire ends with Done"
+    );
+}
+
+#[tokio::test]
+async fn a_mid_stream_backend_error_override_closes_error() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![
+        chunk_hook("a", &events, None, None, None),
+        error_mapper("m", &events, Some(json!({"custom": "backend"}))),
+    ];
+    let backend = Echo;
+    let metrics = MetricsHandle::new();
+    let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+    let mut ctx = RequestContext::default();
+    let mut chunks = Vec::new();
+
+    let termination = pipeline
+        .run_stream(
+            request(json!({"chunks": 1, "stream_fail": true})),
+            &mut ctx,
+            |response| chunks.push(response),
+        )
+        .await
+        .expect("the override ends the stream cleanly");
+
+    assert!(matches!(termination, StreamTermination::Done));
+    let bodies: Vec<Value> = chunks
+        .iter()
+        .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            json!({"chunk": 0, "predicted_by": "a"}),
+            json!({"custom": "backend"}),
+        ]
+    );
+    assert_eq!(
+        recorded(&events),
+        vec![
+            "a:after_predict:0",
+            "a:after_encode:0",
+            "a:on_error",
+            "m:on_error",
+            "m:map_error",
+            "a:close:Error",
+        ],
+        "exactly one close reports Error; the wire still ends with Done"
     );
 }

@@ -10,6 +10,9 @@ enum BidiTerminal {
     /// shipped as the final chunk, so `on_close` runs quietly (its pushes
     /// are dropped) and the session ends with Done.
     EarlyClose,
+    /// An error hook supplied the final chunk; Done still goes out but close
+    /// hooks observe Error.
+    RecoveredClose,
     Error(BackendError),
 }
 
@@ -143,6 +146,13 @@ impl<B: Backend> RuntimeState<B> {
                                     let _ = terminal_tx.try_send(BidiTerminal::EarlyClose);
                                     return None;
                                 }
+                                Ok(ChunkOutcome::Recovered(response)) => {
+                                    drain_out.send(
+                                        stream_chunk_frame(&drain_sid, response).encode_to_vec(),
+                                    );
+                                    let _ = terminal_tx.try_send(BidiTerminal::RecoveredClose);
+                                    return None;
+                                }
                                 Err(encode_error) => return Some(encode_error),
                             }
                         }
@@ -214,6 +224,11 @@ impl<B: Backend> RuntimeState<B> {
                             // stays balanced but quiet (Python parity) and the
                             // session ends with Done.
                             let _ = session.on_close(&sender).await;
+                            break;
+                        }
+                        SessionEvent::Terminal(BidiTerminal::RecoveredClose) => {
+                            let _ = session.on_close(&sender).await;
+                            reason = StreamCloseReason::Error;
                             break;
                         }
                         SessionEvent::Terminal(BidiTerminal::Error(event_error)) => {

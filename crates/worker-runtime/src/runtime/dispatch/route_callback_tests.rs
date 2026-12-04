@@ -757,10 +757,12 @@ async fn batch_item_error_merges_the_item_ctx_headers() {
 
 /// Records every `on_error` with the ctx's request id (the batch item uid)
 /// so the tests can attribute notifications to item contexts. Can fail the
-/// `after_batch` batch hook on demand.
+/// `after_batch` batch hook on demand, and can replace any error with a
+/// canned response through `map_error`.
 struct ErrorProbe {
     events: Arc<Mutex<Vec<String>>>,
     fail_after_batch: bool,
+    override_body: Option<Value>,
 }
 
 #[async_trait::async_trait]
@@ -782,6 +784,25 @@ impl Callback<RouteProbe> for ErrorProbe {
             .unwrap()
             .push(format!("on_error:{}", ctx.meta.request_id));
     }
+
+    async fn map_error(
+        &self,
+        ctx: &RequestContext,
+        _error: &BackendError,
+    ) -> Result<Option<WorkerResponse>, BackendError> {
+        let Some(body) = &self.override_body else {
+            return Ok(None);
+        };
+        // Only an armed override records, so the observation-only tests keep
+        // their exact event sequences.
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("map_error:{}", ctx.meta.request_id));
+        WorkerResponse::json(body)
+            .map(Some)
+            .map_err(|error| BackendError::internal(error.to_string()))
+    }
 }
 
 fn error_probe_harness(events: &Arc<Mutex<Vec<String>>>, fail_after_batch: bool) -> RouteHarness {
@@ -790,6 +811,18 @@ fn error_probe_harness(events: &Arc<Mutex<Vec<String>>>, fail_after_batch: bool)
         vec![Arc::new(ErrorProbe {
             events: Arc::clone(events),
             fail_after_batch,
+            override_body: None,
+        })],
+    )
+}
+
+fn error_override_harness(events: &Arc<Mutex<Vec<String>>>, override_body: Value) -> RouteHarness {
+    route_harness(
+        events,
+        vec![Arc::new(ErrorProbe {
+            events: Arc::clone(events),
+            fail_after_batch: false,
+            override_body: Some(override_body),
         })],
     )
 }

@@ -354,7 +354,9 @@ async fn fail_cb<B: Backend>(
     cb.active.clear();
 }
 
-/// Fire `on_error` for a continuous-batching sequence.
+/// Fire `on_error` for a continuous-batching sequence. The CB wire contract
+/// has no error-response override (the sequence already streams tokens), so
+/// any `map_error` replacement is deliberately discarded here.
 async fn notify_error<B: Backend>(
     state: &Arc<RuntimeState<B>>,
     ctx: &RequestContext,
@@ -362,7 +364,7 @@ async fn notify_error<B: Backend>(
 ) {
     let backend = state.backend.read().await;
     let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
-    pipeline.notify_error(ctx, error).await;
+    let _ = pipeline.notify_error(ctx, error).await;
 }
 
 // ===== Request decoding =====
@@ -658,7 +660,7 @@ fn error_frame(uid: String, error: &BackendError, headers: Headers) -> pb::Respo
             "type": error.kind().wire_type(),
             "message": error.message(),
             "code": error.code(),
-            "param": serde_json::Value::Null,
+            "param": error.param(),
         }
     });
     pb::Response {
@@ -727,7 +729,7 @@ fn batch_item_error(
             "type": error.kind().wire_type(),
             "message": error.message(),
             "code": error.code(),
-            "param": serde_json::Value::Null,
+            "param": error.param(),
         }
     });
     let headers = match ctx_headers {
@@ -851,7 +853,7 @@ pub(crate) fn stream_error_response(stream_id: String, error: &BackendError) -> 
             "type": error.kind().wire_type(),
             "message": error.message(),
             "code": error.code(),
-            "param": serde_json::Value::Null,
+            "param": error.param(),
         }
     });
     pb::Response {
@@ -1056,5 +1058,39 @@ mod tests {
         assert_eq!(body["error"]["message"], "nope");
         assert_eq!(body["error"]["code"], "too_long");
         assert_eq!(body["error"]["type"], "model_error");
+    }
+
+    #[test]
+    fn error_frames_emit_the_optional_param() {
+        let error = BackendError::invalid_request("bad shape").with_param("inputs[0].shape");
+
+        let response = error_response("u".to_string(), &error);
+        let Some(pb::response::Payload::Single(single)) = response.payload else {
+            panic!("expected single");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&single.data).unwrap();
+        assert_eq!(body["error"]["param"], "inputs[0].shape");
+
+        let item = batch_item_error("i".to_string(), &error, None);
+        let body: serde_json::Value = serde_json::from_slice(&item.data).unwrap();
+        assert_eq!(body["error"]["param"], "inputs[0].shape");
+
+        let response = stream_error_response("s".to_string(), &error);
+        let Some(pb::response::Payload::Stream(stream)) = response.payload else {
+            panic!("expected stream");
+        };
+        let Some(pb::stream_response::Payload::Error(stream_error)) = stream.payload else {
+            panic!("expected stream error");
+        };
+        let body: serde_json::Value = serde_json::from_str(&stream_error.message).unwrap();
+        assert_eq!(body["error"]["param"], "inputs[0].shape");
+
+        // Without a param the field stays null on every shape.
+        let response = error_response("u".to_string(), &BackendError::internal("boom"));
+        let Some(pb::response::Payload::Single(single)) = response.payload else {
+            panic!("expected single");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&single.data).unwrap();
+        assert_eq!(body["error"]["param"], serde_json::Value::Null);
     }
 }

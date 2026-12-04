@@ -43,7 +43,10 @@ impl<B: Backend> RuntimeState<B> {
                 }
                 // A malformed item is a per-item error, not a batch-wide one.
                 Err(error) => {
-                    pipeline.notify_error(&ctx, &error).await;
+                    // Python batch responses ignore on_error replacements:
+                    // hooks still run for observation, but the item stays an
+                    // error.
+                    let _ = pipeline.notify_error(&ctx, &error).await;
                     item_results[index] = Some(Err(error));
                 }
             }

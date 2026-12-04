@@ -384,6 +384,13 @@ impl<B: Backend> RuntimeState<B> {
                     state.remove_stream(&sid);
                     return;
                 }
+                Ok(DecodedStream::Recovered(response)) => {
+                    out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                    out.send(stream_done_frame(&sid, pb_metrics(&state.metrics)).encode_to_vec());
+                    notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
+                    state.remove_stream(&sid);
+                    return;
+                }
                 Err(error) => {
                     out.send(stream_error_response(sid.clone(), &error).encode_to_vec());
                     notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
@@ -462,6 +469,11 @@ impl<B: Backend> RuntimeState<B> {
                                         // (including model-held sender
                                         // clones) never ship.
                                         out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                        break;
+                                    }
+                                    Ok(ChunkOutcome::Recovered(response)) => {
+                                        out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                        reason = StreamCloseReason::Error;
                                         break;
                                     }
                                     Err(encode_error) => {
