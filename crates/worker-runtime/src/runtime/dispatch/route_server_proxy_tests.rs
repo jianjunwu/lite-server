@@ -109,6 +109,7 @@ fn proxy_harness(
         config,
         streams: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
+        opening: Mutex::new(HashSet::new()),
         cb: tokio::sync::Mutex::new(None),
         openai: None,
     });

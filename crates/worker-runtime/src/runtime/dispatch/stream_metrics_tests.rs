@@ -275,7 +275,7 @@ async fn bidi_on_open_sender_counts_chunks_sent_after_open() {
         .await;
 
     assert_eq!(recv_chunk(&mut h.frames).await, json!({"open": true}));
-    drive_bidi_data(&h, "b1", "from-open").await;
+    drive_bidi_data(&h, "b1", "{\"from-open\":true}").await;
     assert_eq!(recv_chunk(&mut h.frames).await, json!({"open_late": true}));
     h.state
         .backend

@@ -107,6 +107,10 @@ impl<B: Backend> RuntimeState<B> {
     /// an explicit terminal error so the client does not wait for its deadline.
     pub(super) fn handle_cb_stream(&self, stream: pb::StreamRequest) -> Outcome {
         if matches!(stream.action, Some(pb::stream_request::Action::Open(_))) {
+            // The socket thread queued frames and the in-flight mark for this
+            // id before the rejection; nothing will drain them now.
+            self.take_pending_commands(&stream.stream_id);
+            self.remove_opening(&stream.stream_id);
             return Outcome::Reply(stream_error_response(
                 stream.stream_id,
                 &BackendError::unsupported("streaming on a continuous-batching model"),

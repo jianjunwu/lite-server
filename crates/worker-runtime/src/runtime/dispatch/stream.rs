@@ -27,27 +27,36 @@ impl<B: Backend> RuntimeState<B> {
             }
             Some(pb::stream_request::Action::Close(_)) => {
                 // The socket thread already queued this close in stream order.
-                // A bidi session consumes it; every other stream shape treats
-                // close as a cancel. An absent session means the open is still
-                // in flight, so the queue keeps the close for it.
-                let bidi_or_opening = {
-                    let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-                    matches!(
-                        streams.get(&stream_id),
-                        Some(ActiveStream::Bidi { .. }) | None
-                    )
-                };
-                if bidi_or_opening {
-                    self.flush_pending_commands(&stream_id);
-                } else {
-                    self.cancel_stream(&stream_id);
+                // A bidi session consumes it; while the open is still in
+                // flight the queue keeps the close for it. Every other active
+                // stream shape treats close as a cancel, and a close for an
+                // unknown stream is a quiet no-op (Python parity).
+                match self.frame_target(&stream_id) {
+                    StreamFrameTarget::Bidi | StreamFrameTarget::Opening => {
+                        self.flush_pending_commands(&stream_id);
+                    }
+                    StreamFrameTarget::Active => self.cancel_stream(&stream_id),
+                    StreamFrameTarget::Unknown => {
+                        self.take_pending_commands(&stream_id);
+                    }
                 }
                 Outcome::Consumed
             }
             Some(pb::stream_request::Action::Chunk(_)) => {
                 // Queued in receive order by the socket thread; deliver it to
                 // a live session now, or let a still-opening session drain it.
-                self.flush_pending_commands(&stream_id);
+                // A chunk for a stream that is not (or no longer) a bidi
+                // session is an explicit error, never a silent buffer
+                // (Python `_handle_stream_chunk_async` parity).
+                match self.frame_target(&stream_id) {
+                    StreamFrameTarget::Bidi | StreamFrameTarget::Opening => {
+                        self.flush_pending_commands(&stream_id);
+                    }
+                    StreamFrameTarget::Active | StreamFrameTarget::Unknown => {
+                        self.take_pending_commands(&stream_id);
+                        outbound.send(bidi_stream_not_found_frame(&stream_id).encode_to_vec());
+                    }
+                }
                 Outcome::Consumed
             }
             None => Outcome::Reply(stream_error_response(
@@ -67,6 +76,36 @@ impl<B: Backend> RuntimeState<B> {
             stream.cancellation().cancel();
         }
         self.pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id);
+        self.remove_opening(stream_id);
+    }
+
+    /// Where a chunk/close frame goes. The streams map and the opening set
+    /// are read under one lock hold (streams first, the consistent order) so
+    /// a session registering concurrently cannot be misclassified.
+    fn frame_target(&self, stream_id: &str) -> StreamFrameTarget {
+        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        match streams.get(stream_id) {
+            Some(ActiveStream::Bidi { .. }) => StreamFrameTarget::Bidi,
+            Some(_) => StreamFrameTarget::Active,
+            None => {
+                let opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+                if opening.contains(stream_id) {
+                    StreamFrameTarget::Opening
+                } else {
+                    StreamFrameTarget::Unknown
+                }
+            }
+        }
+    }
+
+    /// Forget an in-flight open mark: the open resolved to a non-bidi shape,
+    /// failed before registering, or its session registered (the stream
+    /// table is the liveness signal from then on).
+    pub(super) fn remove_opening(&self, stream_id: &str) {
+        self.opening
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(stream_id);
@@ -111,17 +150,28 @@ impl<B: Backend> RuntimeState<B> {
     /// Append one chunk/close frame to a stream's ordered queue.
     ///
     /// This runs on the socket thread, before any per-frame task is spawned,
-    /// so frames keep the order the worker received them in. The open drains
-    /// the queue once its session exists; later frames are flushed by their
-    /// own handler.
+    /// so frames keep the order the worker received them in. A bidi open is
+    /// marked in flight here too — the only in-order point — so a chunk that
+    /// overtakes the open queues behind it instead of failing as unknown.
+    /// The open drains the queue once its session exists; later frames are
+    /// flushed by their own handler.
     pub(crate) fn enqueue_stream_action(&self, request: &pb::Request) {
         let Some(pb::request::Payload::Stream(stream)) = &request.payload else {
             return;
         };
+        if let Some(pb::stream_request::Action::Open(open)) = &stream.action {
+            if open.bidi.unwrap_or(false) {
+                self.opening
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(stream.stream_id.clone());
+            }
+            return;
+        }
         let command = match &stream.action {
-            Some(pb::stream_request::Action::Chunk(chunk)) => BidiCommand::Chunk(BidiChunk {
-                data: chunk.data.clone(),
-            }),
+            Some(pb::stream_request::Action::Chunk(chunk)) => {
+                BidiCommand::Chunk(BidiChunk::raw(chunk.data.clone()))
+            }
             Some(pb::stream_request::Action::Close(_)) => BidiCommand::Close,
             _ => return,
         };
@@ -179,14 +229,20 @@ impl<B: Backend> RuntimeState<B> {
         let meta = request_meta(&self.config, open.meta.as_ref());
         if let Some(operation) = meta.operation.clone() {
             if matches!(operation.as_str(), "chat" | "completions") {
+                // A typed operation never becomes a bidi session: drop any
+                // frames and the in-flight mark queued under this id.
+                self.take_pending_commands(&stream_id);
+                self.remove_opening(&stream_id);
                 self.open_openai_stream(stream_id, operation, open.data, meta, outbound)
                     .await;
                 return;
             }
         }
-        let payload = match inbound_payload(open.data, &meta.headers) {
+        let payload = match stream_open_payload(open.data, &meta.headers) {
             Ok(payload) => payload,
             Err(error) => {
+                self.take_pending_commands(&stream_id);
+                self.remove_opening(&stream_id);
                 outbound.send(stream_error_response(stream_id, &error).encode_to_vec());
                 return;
             }
@@ -197,6 +253,7 @@ impl<B: Backend> RuntimeState<B> {
             // Chunk frames are only meaningful for a bidi session; anything
             // buffered for a uni or decoupled open is dropped.
             self.take_pending_commands(&stream_id);
+            self.remove_opening(&stream_id);
         }
         if open.decoupled.unwrap_or(false) {
             self.open_decoupled(stream_id, request, outbound).await;
@@ -598,6 +655,79 @@ impl<B: Backend> RuntimeState<B> {
     }
 }
 
+/// Where a chunk/close frame goes: a live bidi session, an active non-bidi
+/// stream, an open still in flight, or nowhere.
+enum StreamFrameTarget {
+    Bidi,
+    /// Uni/decoupled: chunks are a protocol error, close cancels.
+    Active,
+    /// The open frame arrived but its session has not registered yet;
+    /// queued frames wait for the open to drain them.
+    Opening,
+    Unknown,
+}
+
+/// Python `_make_stream_error(stream_id, "bidi stream not found")` parity:
+/// the message rides the StreamError verbatim (no structured JSON body).
+fn bidi_stream_not_found_frame(stream_id: &str) -> pb::Response {
+    pb::Response {
+        uid: format!("stream-error-{stream_id}"),
+        metrics: None,
+        payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::stream_response::Payload::Error(pb::StreamError {
+                message: "bidi stream not found".to_string(),
+            })),
+        })),
+    }
+}
+
+const BIDI_FRAMING_CONTENT_TYPE: &str = "application/x-lite-bidi";
+
+/// Python `_payload_content_type` parity: the bidi framing content type
+/// names the LPM transport wrapper, not the payload, so payload dispatch
+/// treats it as absent — the JSON default applies. Any other value (or a
+/// missing header) is the payload's own content type.
+pub(super) fn stream_payload_content_type(headers: &Headers) -> &str {
+    match headers.get("content-type") {
+        Some(value)
+            if value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(BIDI_FRAMING_CONTENT_TYPE) =>
+        {
+            "application/json"
+        }
+        Some(value) => value,
+        None => "application/json",
+    }
+}
+
+/// Stream-open payload decoding: identical to [`inbound_payload`] except the
+/// bidi framing content type keeps the JSON default (Python
+/// `_handle_stream_open_async` applies `_payload_content_type` on every
+/// stream open).
+fn stream_open_payload(data: Bytes, headers: &Headers) -> Result<InboundPayload, BackendError> {
+    let Some(declared) = headers.get("content-type") else {
+        return inbound_payload(data, headers);
+    };
+    if stream_payload_content_type(headers) == declared {
+        return inbound_payload(data, headers);
+    }
+    // The framing type mapped to the JSON default; Headers::get returns the
+    // first match, so the mapped value must replace the entry, not shadow it.
+    let mapped = Headers::from_pairs(headers.iter().map(|(name, value)| {
+        if name.eq_ignore_ascii_case("content-type") {
+            (name.to_string(), "application/json".to_string())
+        } else {
+            (name.to_string(), value.to_string())
+        }
+    }));
+    inbound_payload(data, &mapped)
+}
+
 /// Terminal state of a typed OpenAI stream loop.
 enum OpenAiStreamEnd {
     /// The backend stream ran to exhaustion; Done still goes out.
@@ -677,4 +807,5 @@ mod tests {
     include!("stream_callback_tests.rs");
     include!("stream_metrics_tests.rs");
     include!("stream_fallback_tests.rs");
+    include!("stream_bidi_tests.rs");
 }

@@ -182,6 +182,7 @@ impl<B: Backend> WorkerBuilder<B> {
             config: config.clone(),
             streams: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_commands: std::sync::Mutex::new(std::collections::HashMap::new()),
+            opening: std::sync::Mutex::new(std::collections::HashSet::new()),
             cb: tokio::sync::Mutex::new(config.continuous_batching.then(CbState::default)),
             openai: self.openai,
         });

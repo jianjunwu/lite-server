@@ -131,7 +131,29 @@ pub struct BidiOpen {
 /// One client chunk in a bidi session.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BidiChunk {
+    /// Original wire bytes, preserved verbatim regardless of the session's
+    /// content type.
     pub data: Bytes,
+    /// Structured view of `data` under the content type locked at open:
+    /// [`InboundPayload::Json`] for a JSON session, [`InboundPayload::Raw`]
+    /// otherwise. The runtime resolves it before `on_chunk`; chunks are
+    /// never [`InboundPayload::TritonBinary`].
+    pub payload: InboundPayload,
+}
+
+impl BidiChunk {
+    /// A chunk as read off the wire, before the session's content-type
+    /// dispatch: raw bytes.
+    #[must_use]
+    pub fn raw(data: Bytes) -> Self {
+        Self {
+            payload: InboundPayload::Raw {
+                bytes: data.clone(),
+                content_type: None,
+            },
+            data,
+        }
+    }
 }
 
 /// Commands the runtime delivers to an open bidi session.

@@ -5,7 +5,7 @@
 //! structured error body, metrics projection) live here so the backend never
 //! sees protobuf types.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -101,6 +101,12 @@ pub(crate) struct RuntimeState<B: Backend> {
     /// each frame independently, so a fast client can deliver data before the
     /// open task registered its session; the open drains this queue.
     pub(crate) pending_commands: Mutex<HashMap<String, Vec<BidiCommand>>>,
+    /// Bidi opens the socket thread accepted whose session has not registered
+    /// yet. A chunk for an id in this set queues behind the open; a chunk for
+    /// any other unknown id is an explicit "bidi stream not found" error
+    /// (Python parity), never a silent buffer. The mark is cleared when the
+    /// session registers and on every open failure/close/cancel path.
+    pub(crate) opening: Mutex<HashSet<String>>,
     /// `None` unless the worker was launched in continuous-batching mode.
     pub(crate) cb: tokio::sync::Mutex<Option<CbState<B::Input>>>,
     /// Typed OpenAI adapter; `None` when the worker serves inference only.

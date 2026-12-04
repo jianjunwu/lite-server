@@ -331,7 +331,10 @@ fn fake_core_drives_bidi_frames() {
             payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
                 stream_id: "b1".to_string(),
                 action: Some(pb::stream_request::Action::Chunk(pb::StreamChunk {
-                    data: Bytes::from_static(b"hi"),
+                    // A default-meta open is a JSON session: chunks must be
+                    // valid JSON (Python parity — malformed JSON is a
+                    // terminal 400, not a raw-bytes delivery).
+                    data: Bytes::from_static(b"{\"text\": \"hi\"}"),
                 })),
             })),
         },
@@ -465,9 +468,9 @@ fn fake_core_sees_model_initiated_bidi_error() {
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let _worker = spawn_worker(&endpoint, &socket);
 
-    // The model calls `BidiSender::error()`: the session must end with an
-    // error frame, no Done, and no on_close final chunk (same shape as a
-    // failing on_chunk).
+    // The model calls `BidiSender::error()`: the session ends with an error
+    // frame, no Done, and no on_close final chunk (the sender's direct error
+    // signal does not run the chunk-handler error pipeline).
     open_bidi_and_chunk(&socket, "b-error", "__error__");
 
     let mut saw_error = false;

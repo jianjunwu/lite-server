@@ -22,6 +22,13 @@ struct Probe {
     /// runtime reclaimed the stream.
     decoupled_stash: Arc<Mutex<Option<DecoupledSender<Value>>>>,
     bidi_stash: Arc<Mutex<Option<BidiSender<Value>>>>,
+    /// `on_close` invocations across every bidi session, including quiet
+    /// closes whose pushes never reach the wire.
+    bidi_close_calls: Arc<Mutex<usize>>,
+    /// Every `on_open`/`on_chunk` input, so tests can assert the payload
+    /// the content-type dispatch produced.
+    bidi_opens: Arc<Mutex<Vec<BidiOpen>>>,
+    bidi_chunks: Arc<Mutex<Vec<BidiChunk>>>,
 }
 
 impl Backend for Probe {
@@ -147,31 +154,45 @@ impl Backend for Probe {
         &self,
         ctx: &RequestContext,
     ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
+        // Opt-in backend rejection so tests can drive an open that fails
+        // before any session exists.
+        if ctx.meta.headers.get("x-bidi-fail").is_some() {
+            return Err(BackendError::internal("bidi rejected"));
+        }
         Ok(Box::new(ProbeBidi {
             stash: self.bidi_stash.clone(),
+            close_calls: self.bidi_close_calls.clone(),
+            opens: self.bidi_opens.clone(),
+            chunks: self.bidi_chunks.clone(),
             // Open-phase pushes are opted in via meta headers so existing
             // tests keep a quiet on_open/on_close.
             push_on_open: ctx.meta.headers.get("x-bidi-open").is_some(),
             push_on_close: ctx.meta.headers.get("x-bidi-close").is_some(),
             retain_on_open: ctx.meta.headers.get("x-bidi-retain-open").is_some(),
+            fail_on_chunk: ctx.meta.headers.get("x-bidi-chunk-fail").is_some(),
         }))
     }
 }
 
 struct ProbeBidi {
     stash: Arc<Mutex<Option<BidiSender<Value>>>>,
+    close_calls: Arc<Mutex<usize>>,
+    opens: Arc<Mutex<Vec<BidiOpen>>>,
+    chunks: Arc<Mutex<Vec<BidiChunk>>>,
     push_on_open: bool,
     push_on_close: bool,
     retain_on_open: bool,
+    fail_on_chunk: bool,
 }
 
 #[async_trait::async_trait]
 impl BidiSession<Value> for ProbeBidi {
     async fn on_open(
         &mut self,
-        _initial: BidiOpen,
+        initial: BidiOpen,
         out: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
+        self.opens.lock().unwrap().push(initial);
         if self.retain_on_open {
             *self.stash.lock().unwrap() = Some(out.clone());
         }
@@ -182,6 +203,7 @@ impl BidiSession<Value> for ProbeBidi {
     }
 
     async fn on_close(&mut self, out: &BidiSender<Value>) -> Result<(), BackendError> {
+        *self.close_calls.lock().unwrap() += 1;
         if self.push_on_close {
             out.send(json!({ "final": true })).await?;
         }
@@ -193,7 +215,14 @@ impl BidiSession<Value> for ProbeBidi {
         chunk: BidiChunk,
         out: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
-        if chunk.data.as_ref() == b"from-open" {
+        self.chunks.lock().unwrap().push(chunk.clone());
+        if self.fail_on_chunk {
+            return Err(BackendError::internal("chunk failed"));
+        }
+        // The marker is a JSON object: a default (JSON) session parses every
+        // chunk before on_chunk, so a bare non-JSON marker would now be a
+        // terminal 400.
+        if chunk.data.as_ref() == b"{\"from-open\":true}" {
             let on_open = self.stash.lock().unwrap().clone();
             return on_open
                 .expect("on_open sender was stashed")
@@ -360,6 +389,9 @@ struct Harness {
     release: Arc<Notify>,
     decoupled_stash: Arc<Mutex<Option<DecoupledSender<Value>>>>,
     bidi_stash: Arc<Mutex<Option<BidiSender<Value>>>>,
+    bidi_close_calls: Arc<Mutex<usize>>,
+    bidi_opens: Arc<Mutex<Vec<BidiOpen>>>,
+    bidi_chunks: Arc<Mutex<Vec<BidiChunk>>>,
     _zmq: zmq::Context,
 }
 
@@ -374,6 +406,9 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
     let (drop_tx, openai_drops) = tokio::sync::mpsc::unbounded_channel();
     let decoupled_stash = Arc::new(Mutex::new(None));
     let bidi_stash = Arc::new(Mutex::new(None));
+    let bidi_close_calls = Arc::new(Mutex::new(0));
+    let bidi_opens = Arc::new(Mutex::new(Vec::new()));
+    let bidi_chunks = Arc::new(Mutex::new(Vec::new()));
     let mut callbacks: Vec<Arc<dyn Callback<Probe>>> = vec![Arc::new(CloseRecorder(close_tx))];
     callbacks.extend(extra);
     let state = Arc::new(RuntimeState {
@@ -381,12 +416,16 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
             release: release.clone(),
             decoupled_stash: decoupled_stash.clone(),
             bidi_stash: bidi_stash.clone(),
+            bidi_close_calls: bidi_close_calls.clone(),
+            bidi_opens: bidi_opens.clone(),
+            bidi_chunks: bidi_chunks.clone(),
         })),
         callbacks: Arc::new(callbacks),
         metrics: MetricsHandle::default(),
         config: worker_sdk::context::WorkerConfig::default(),
         streams: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
+        opening: Mutex::new(HashSet::new()),
         cb: tokio::sync::Mutex::new(None),
         openai: Some(Arc::new(OpenAiProbe { drops: drop_tx })),
     });
@@ -400,6 +439,9 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
         release,
         decoupled_stash,
         bidi_stash,
+        bidi_close_calls,
+        bidi_opens,
+        bidi_chunks,
         _zmq: zmq_context,
     }
 }

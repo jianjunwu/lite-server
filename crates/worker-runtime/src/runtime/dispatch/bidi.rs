@@ -60,6 +60,9 @@ impl<B: Backend> RuntimeState<B> {
                     commands: commands_tx.clone(),
                 },
             );
+        // The session is registered: later chunks find it in the stream
+        // table, so the in-flight mark has served its purpose.
+        self.remove_opening(&stream_id);
         let pending = self.take_pending_commands(&stream_id);
         tracing::debug!(stream_id = %stream_id, pending = pending.len(), "bidi session registered");
         for command in pending {
@@ -83,6 +86,11 @@ impl<B: Backend> RuntimeState<B> {
         let sender = BidiSender::new(output_tx, cancellation.clone());
         let state = Arc::clone(self);
         let out = outbound.clone();
+        // The content type locked at open dispatches every mid-stream chunk
+        // (Python `_handle_stream_chunk_async` parity): JSON sessions parse
+        // before `on_chunk`, non-JSON sessions keep raw bytes.
+        let chunk_is_json =
+            is_json_content_type(stream::stream_payload_content_type(&ctx.meta.headers));
         let initial = BidiOpen {
             meta: request.meta.clone(),
             payload: request.payload,
@@ -101,6 +109,14 @@ impl<B: Backend> RuntimeState<B> {
             // A `map_error` replacement ended the session: Done still goes
             // out but reports zero tokens (Python parity).
             let mut recovered = false;
+            // Chunk parse/handler failures use Python's full error sequence:
+            // quiet on_close, then on_error/map_error. Other terminal paths
+            // keep their established direct-frame behavior.
+            let mut notify_failure = false;
+            let mut quiet_close = false;
+            // A malformed JSON chunk ended the session before `on_chunk`:
+            // the terminal frame goes through the map_error hook tail.
+            let mut parse_failure: Option<BackendError> = None;
 
             let drain_state = Arc::clone(&state);
             let mut drain_ctx = ctx.clone();
@@ -237,10 +253,26 @@ impl<B: Backend> RuntimeState<B> {
                         }
                     };
                     match event {
-                        SessionEvent::Command(Some(BidiCommand::Chunk(chunk))) => {
+                        SessionEvent::Command(Some(BidiCommand::Chunk(mut chunk))) => {
+                            if chunk_is_json {
+                                // A JSON session parses every chunk before
+                                // `on_chunk`; malformed JSON is terminal,
+                                // never a silent raw chunk (Python parity).
+                                match bidi_chunk_payload(&chunk.data) {
+                                    Ok(payload) => chunk.payload = payload,
+                                    Err(chunk_parse_error) => {
+                                        parse_failure = Some(chunk_parse_error);
+                                        notify_failure = true;
+                                        quiet_close = true;
+                                        break;
+                                    }
+                                }
+                            }
                             if let Err(chunk_error) = session.on_chunk(chunk, &sender).await {
                                 error = Some(chunk_error);
                                 reason = StreamCloseReason::Error;
+                                notify_failure = true;
+                                quiet_close = true;
                                 break;
                             }
                         }
@@ -305,6 +337,20 @@ impl<B: Backend> RuntimeState<B> {
                 }
             }
 
+            // Chunk parse/handler failures keep `on_close` balanced but
+            // quiet (Python `_handle_stream_error` extra_cleanup parity):
+            // the close runs on a dead-end sender so its pushes never reach
+            // the wire behind the terminal frame, and a close error is
+            // swallowed exactly like Python's exception-isolated quiet close.
+            if quiet_close {
+                let (quiet_tx, quiet_rx) = mpsc::channel::<BidiEvent<B::Output>>(1);
+                drop(quiet_rx);
+                let quiet = BidiSender::new(quiet_tx, cancellation.clone());
+                let _ = session.on_close(&quiet).await;
+                error = parse_failure.or(error);
+                reason = StreamCloseReason::Error;
+            }
+
             // Drop the session before joining the drain: a model that stored
             // a sender clone (e.g. for background pushes) keeps the output
             // channel open, and the drain join below would never return.
@@ -330,7 +376,27 @@ impl<B: Backend> RuntimeState<B> {
             if reason == StreamCloseReason::Cancel {
                 // A cancelled session emits no terminal frame.
             } else if let Some(error) = &error {
-                out.send(stream_error_response(sid.clone(), error).encode_to_vec());
+                // Python `_handle_stream_error` parity for a chunk parse or
+                // handler failure: `on_error`/`map_error` hooks run first,
+                // and an override ships as the final chunk + Done (zero
+                // tokens) instead of the error frame.
+                let replacement = if notify_failure {
+                    let backend = state.backend.read().await;
+                    let pipeline =
+                        Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
+                    pipeline.notify_error(&ctx, error).await
+                } else {
+                    None
+                };
+                if let Some(response) = replacement {
+                    out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                    out.send(
+                        stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 0))
+                            .encode_to_vec(),
+                    );
+                } else {
+                    out.send(stream_error_response(sid.clone(), error).encode_to_vec());
+                }
             } else {
                 // The drain was joined above, so every counted chunk is
                 // visible. A recovered error passes no tokens (Python
@@ -350,4 +416,21 @@ impl<B: Backend> RuntimeState<B> {
             state.remove_stream(&sid);
         });
     }
+}
+
+/// Python `_parse_request_json` parity for a mid-stream chunk of a JSON
+/// session: an empty chunk is `{}`; malformed JSON is a 400
+/// `invalid_request_error` with code `invalid_json`.
+fn bidi_chunk_payload(data: &Bytes) -> Result<InboundPayload, BackendError> {
+    if data.is_empty() {
+        return Ok(InboundPayload::Json(serde_json::Value::Object(
+            Default::default(),
+        )));
+    }
+    serde_json::from_slice(data)
+        .map(InboundPayload::Json)
+        .map_err(|error| {
+            BackendError::invalid_request(format!("invalid JSON in request body: {error}"))
+                .with_code("invalid_json")
+        })
 }

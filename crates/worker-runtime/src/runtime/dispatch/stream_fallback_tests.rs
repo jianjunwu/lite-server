@@ -187,6 +187,7 @@ fn fallback_harness<B: Backend>(
         config: worker_sdk::context::WorkerConfig::default(),
         streams: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
+        opening: Mutex::new(HashSet::new()),
         cb: tokio::sync::Mutex::new(None),
         openai: None,
     });

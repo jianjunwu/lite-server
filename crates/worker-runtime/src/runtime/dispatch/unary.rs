@@ -361,6 +361,7 @@ mod tests {
             config: worker_sdk::context::WorkerConfig::default(),
             streams: std::sync::Mutex::new(HashMap::new()),
             pending_commands: std::sync::Mutex::new(HashMap::new()),
+            opening: std::sync::Mutex::new(std::collections::HashSet::new()),
             cb: tokio::sync::Mutex::new(None),
             openai: None,
         }
