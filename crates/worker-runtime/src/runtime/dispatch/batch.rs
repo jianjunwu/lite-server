@@ -46,7 +46,14 @@ impl<B: Backend> RuntimeState<B> {
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         let results = pipeline.run_batch(requests, &mut ctxs).await;
-        for (index, result) in valid_indices.into_iter().zip(results) {
+        // item_uid → response headers to attach to a failed item (Python
+        // `_merge_err_headers` parity: the item ctx's accumulated headers
+        // ride its error frame).
+        let mut err_headers_map: HashMap<usize, BTreeMap<String, String>> = HashMap::new();
+        for ((index, result), ctx) in valid_indices.into_iter().zip(results).zip(ctxs.iter()) {
+            if result.is_err() && !ctx.response_headers.is_empty() {
+                err_headers_map.insert(index, ctx.response_headers.clone());
+            }
             item_results[index] = Some(result);
         }
 
@@ -54,12 +61,16 @@ impl<B: Backend> RuntimeState<B> {
             .items
             .iter()
             .zip(item_results)
-            .map(|(item, result)| match result {
+            .enumerate()
+            .map(|(index, (item, result))| match result {
                 Some(Ok(response)) => batch_item_ok(item.uid.clone(), response),
-                Some(Err(error)) => batch_item_error(item.uid.clone(), &error),
+                Some(Err(error)) => {
+                    batch_item_error(item.uid.clone(), &error, err_headers_map.get(&index))
+                }
                 None => batch_item_error(
                     item.uid.clone(),
                     &BackendError::internal("batch item was not run"),
+                    None,
                 ),
             })
             .collect();

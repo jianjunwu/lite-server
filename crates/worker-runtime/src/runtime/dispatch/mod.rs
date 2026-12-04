@@ -29,7 +29,8 @@ use worker_sdk::sender::{
 use worker_sdk::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
 
 use super::pipeline::{
-    deadline_passed, wait_for_deadline, ChunkOutcome, DecodedStream, Pipeline, StreamTermination,
+    deadline_passed, wait_for_deadline, ChunkOutcome, DecodedStream, Pipeline, RouteDecoded,
+    StreamTermination,
 };
 use super::Outbound;
 
@@ -453,6 +454,52 @@ fn inbound_payload(data: Bytes, headers: &Headers) -> Result<InboundPayload, Bac
     }
 }
 
+/// Route body decoding (Python `_handle_route_call` parity): JSON by
+/// default — an empty body is `{}` even under a non-JSON content type — and
+/// raw bytes only for a declared non-JSON content type. Malformed JSON is a
+/// 400 before any callback runs. Routes never parse the Triton binary
+/// extension.
+fn route_payload(data: &Bytes, headers: &Headers) -> Result<InboundPayload, BackendError> {
+    let content_type = headers.get("content-type").unwrap_or("application/json");
+    if !data.is_empty() && !is_json_content_type(content_type) {
+        return Ok(InboundPayload::Raw {
+            bytes: data.clone(),
+            content_type: Some(content_type.to_string()),
+        });
+    }
+    let value = if data.is_empty() {
+        serde_json::Value::Object(Default::default())
+    } else {
+        serde_json::from_slice(data).map_err(|e| {
+            BackendError::invalid_request(format!("invalid JSON in request body: {e}"))
+        })?
+    };
+    Ok(InboundPayload::Json(value))
+}
+
+/// Serialize a callback-mutated route payload back into the raw body the
+/// route handler receives. Only called when a callback actually replaced
+/// the payload, so untouched bodies keep their original bytes.
+fn encode_route_body(payload: &InboundPayload) -> Result<Bytes, BackendError> {
+    match payload {
+        InboundPayload::Json(value) => serde_json::to_vec(value)
+            .map(Bytes::from)
+            .map_err(|e| BackendError::internal(format!("re-encode route body: {e}"))),
+        InboundPayload::Raw { bytes, .. } => Ok(bytes.clone()),
+        InboundPayload::TritonBinary { head, inputs } => {
+            // Routes never parse a binary tail; a callback that synthesizes
+            // this variant gets the wire encoding (head, then the tail in
+            // map order).
+            let mut body = serde_json::to_vec(head)
+                .map_err(|e| BackendError::internal(format!("re-encode route body: {e}")))?;
+            for value in inputs.values() {
+                body.extend_from_slice(value);
+            }
+            Ok(Bytes::from(body))
+        }
+    }
+}
+
 /// Mirror of the core's JSON content-type rule: `application/json` and
 /// `application/*+json`, case-insensitive, parameters ignored.
 pub(crate) fn is_json_content_type(value: &str) -> bool {
@@ -585,10 +632,26 @@ fn ok_response(
     }
 }
 
+/// Callback-accumulated ctx headers merged under the error's own headers
+/// (Python `_merge_err_headers` parity: ctx headers ride the error frame;
+/// the error's headers win on conflict).
+fn merged_error_headers(error: &BackendError, ctx_headers: &BTreeMap<String, String>) -> Headers {
+    let mut merged = Headers::new();
+    for (name, value) in ctx_headers {
+        if error.headers().get(name).is_none() {
+            merged.insert(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in error.headers().iter() {
+        merged.insert(name.to_string(), value.to_string());
+    }
+    merged
+}
+
 /// Structured error frame matching the Python worker contract: the HTTP status
 /// travels in `Status.message` (the core parses it as a model-level error) and
 /// the JSON body carries `{"error": {type, message, code, param}}`.
-pub(crate) fn error_response(uid: String, error: &BackendError) -> pb::Response {
+fn error_frame(uid: String, error: &BackendError, headers: Headers) -> pb::Response {
     let status_code = error.status_code().unwrap_or(500);
     let body = serde_json::json!({
         "error": {
@@ -607,8 +670,7 @@ pub(crate) fn error_response(uid: String, error: &BackendError) -> pb::Response 
                 code: "Error".to_string(),
                 message: status_code.to_string(),
             }),
-            headers: error
-                .headers()
+            headers: headers
                 .iter()
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
@@ -616,6 +678,24 @@ pub(crate) fn error_response(uid: String, error: &BackendError) -> pb::Response 
             media_type: "application/json".to_string(),
         })),
     }
+}
+
+pub(crate) fn error_response(uid: String, error: &BackendError) -> pb::Response {
+    error_frame(uid, error, error.headers().clone())
+}
+
+/// Error frame carrying the callback-accumulated ctx headers alongside the
+/// error's own (Python parity for unary, route, and batch-item failures).
+pub(crate) fn error_response_with_ctx(
+    uid: String,
+    error: &BackendError,
+    ctx: &RequestContext,
+) -> pb::Response {
+    error_frame(
+        uid,
+        error,
+        merged_error_headers(error, &ctx.response_headers),
+    )
 }
 
 fn batch_item_ok(uid: String, response: worker_sdk::wire::WorkerResponse) -> pb::BatchItemResponse {
@@ -636,7 +716,11 @@ fn batch_item_ok(uid: String, response: worker_sdk::wire::WorkerResponse) -> pb:
     }
 }
 
-fn batch_item_error(uid: String, error: &BackendError) -> pb::BatchItemResponse {
+fn batch_item_error(
+    uid: String,
+    error: &BackendError,
+    ctx_headers: Option<&BTreeMap<String, String>>,
+) -> pb::BatchItemResponse {
     let status_code = error.status_code().unwrap_or(500);
     let body = serde_json::json!({
         "error": {
@@ -646,6 +730,10 @@ fn batch_item_error(uid: String, error: &BackendError) -> pb::BatchItemResponse 
             "param": serde_json::Value::Null,
         }
     });
+    let headers = match ctx_headers {
+        Some(ctx_headers) => merged_error_headers(error, ctx_headers),
+        None => error.headers().clone(),
+    };
     pb::BatchItemResponse {
         uid,
         data: Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
@@ -655,15 +743,29 @@ fn batch_item_error(uid: String, error: &BackendError) -> pb::BatchItemResponse 
         }),
         status_code: i32::from(status_code),
         media_type: "application/json".to_string(),
-        headers: error
-            .headers()
+        headers: headers
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
     }
 }
 
-fn route_start_frame(stream_id: &str, response: &worker_sdk::wire::WorkerResponse) -> pb::Response {
+/// Start frame for a streaming route: the first chunk's metadata with the
+/// callback-accumulated ctx headers merged underneath (Python
+/// `_send_route_stream` parity — explicit response headers win).
+fn route_start_frame(
+    stream_id: &str,
+    response: &worker_sdk::wire::WorkerResponse,
+    ctx: &RequestContext,
+) -> pb::Response {
+    let mut headers: HashMap<String, String> = ctx
+        .response_headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    for (name, value) in response.headers.iter() {
+        headers.insert(name.to_string(), value.to_string());
+    }
     pb::Response {
         uid: format!("stream-start-{stream_id}"),
         metrics: None,
@@ -672,17 +774,13 @@ fn route_start_frame(stream_id: &str, response: &worker_sdk::wire::WorkerRespons
             payload: Some(pb::stream_response::Payload::Start(pb::StreamStart {
                 status_code: i32::from(response.status_code),
                 media_type: response.media_type.clone().unwrap_or_default(),
-                headers: response
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.to_string(), value.to_string()))
-                    .collect(),
+                headers,
             })),
         })),
     }
 }
 
-fn default_route_start_frame(stream_id: &str) -> pb::Response {
+fn default_route_start_frame(stream_id: &str, ctx: &RequestContext) -> pb::Response {
     pb::Response {
         uid: format!("stream-start-{stream_id}"),
         metrics: None,
@@ -691,7 +789,11 @@ fn default_route_start_frame(stream_id: &str) -> pb::Response {
             payload: Some(pb::stream_response::Payload::Start(pb::StreamStart {
                 status_code: 200,
                 media_type: "text/event-stream".to_string(),
-                headers: HashMap::new(),
+                headers: ctx
+                    .response_headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect(),
             })),
         })),
     }

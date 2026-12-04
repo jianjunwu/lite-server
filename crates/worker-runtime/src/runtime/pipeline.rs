@@ -64,6 +64,17 @@ pub(crate) enum ChunkOutcome {
     Early(WorkerResponse),
 }
 
+/// Outcome of a custom route's pre-handler callback chain.
+// Constructed once per route call and immediately destructured; boxing the
+// request would only add an allocation to satisfy the lint.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum RouteDecoded {
+    /// The (possibly callback-mutated) request for the route handler.
+    Request(InboundRequest),
+    /// A `before_decode_request` hook short-circuited with a ready response.
+    Early(WorkerResponse),
+}
+
 /// Runs one request through the backend pipeline and callback chain.
 pub(crate) struct Pipeline<'a, B: Backend> {
     backend: &'a B,
@@ -99,13 +110,62 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         ctx: &RequestContext,
     ) -> Result<WorkerResponse, BackendError> {
         let response = match self.backend.encode_response(output, ctx).await {
-            Ok(response) => merge_ctx_headers(response, ctx),
+            Ok(response) => response,
             Err(error) => {
                 self.notify_error(ctx, &error).await;
                 return Err(error);
             }
         };
-        let mut response = response;
+        self.finish_encoded(response, ctx).await
+    }
+
+    /// `before_decode_request` chain for a custom route (Python
+    /// `Pipeline.run_route` parity): registration order, a `Respond`
+    /// short-circuits ahead of the handler, and a hook failure fires
+    /// `on_error` before propagating. Routes have no decode/predict stages,
+    /// so `after_decode_request` and `after_predict` never run.
+    pub(crate) async fn route_before_decode(
+        &self,
+        mut request: InboundRequest,
+        ctx: &mut RequestContext,
+    ) -> Result<RouteDecoded, BackendError> {
+        for callback in self.callbacks {
+            match callback.before_decode_request(&mut request, ctx).await {
+                Ok(CallbackFlow::Continue) => {}
+                Ok(CallbackFlow::Respond(response)) => {
+                    return Ok(RouteDecoded::Early(merge_ctx_headers(response, ctx)))
+                }
+                Err(error) => {
+                    self.notify_error(ctx, &error).await;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(RouteDecoded::Request(request))
+    }
+
+    /// Post-handler tail for a unary custom route. Python parity:
+    /// `after_encode_response` runs exactly once per unary route and never
+    /// for a streaming one (the handler's `StreamingResponse` is an early
+    /// return there). The handler already encoded the response, so this is
+    /// the shared post-encode tail.
+    pub(crate) async fn route_after_encode(
+        &self,
+        response: WorkerResponse,
+        ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        self.finish_encoded(response, ctx).await
+    }
+
+    /// Shared post-encode tail: ctx headers merge into the encoded
+    /// response, then `after_encode_response` hooks run in registration
+    /// order. A hook failure fires `on_error` and propagates.
+    async fn finish_encoded(
+        &self,
+        response: WorkerResponse,
+        ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        let mut response = merge_ctx_headers(response, ctx);
         for callback in self.callbacks {
             if let Err(error) = callback.after_encode_response(&mut response, ctx).await {
                 self.notify_error(ctx, &error).await;

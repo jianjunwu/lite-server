@@ -51,7 +51,7 @@ impl<B: Backend> RuntimeState<B> {
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         match pipeline.run_unary(request, &mut ctx).await {
             Ok(response) => ok_response(uid, response, pb_metrics(&self.metrics)),
-            Err(error) => error_response(uid, &error),
+            Err(error) => error_response_with_ctx(uid, &error, &ctx),
         }
     }
 
@@ -117,6 +117,15 @@ impl<B: Backend> RuntimeState<B> {
 
     /// Handle a custom-route call.
     ///
+    /// Python `Pipeline.run_route` parity: the body is decoded (JSON by
+    /// default, raw for a declared non-JSON content type), the
+    /// `before_decode_request` chain runs with mutation and short-circuit
+    /// semantics, the handler runs, and a unary response passes through
+    /// `after_encode_response` exactly once — a streaming route never does,
+    /// and its chunks ship verbatim. `on_error` fires on callback and
+    /// handler failures; `after_decode_request`/`after_predict` never run
+    /// for routes.
+    ///
     /// A unary reply goes back as one `SingleResponse`; a streaming reply is
     /// rendered as `StreamStart` (metadata from the first encoded response),
     /// chunk frames, and a terminal `StreamDone`. The core keys stream frames
@@ -131,20 +140,62 @@ impl<B: Backend> RuntimeState<B> {
         use futures::StreamExt;
 
         let meta = request_meta(&self.config, meta);
-        let request = worker_sdk::routes::RouteRequest {
+        // Body decoding precedes every callback (Python parity): a malformed
+        // JSON body is a 400 with no callback involvement.
+        let payload = match route_payload(&route.data, &meta.headers) {
+            Ok(payload) => payload,
+            Err(error) => return Outcome::Reply(error_response(uid, &error)),
+        };
+        let original = payload.clone();
+        let request = InboundRequest {
+            payload,
+            meta: meta.clone(),
+        };
+        let mut ctx = self.request_context(meta.clone());
+
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+
+        let request = match pipeline.route_before_decode(request, &mut ctx).await {
+            Ok(RouteDecoded::Request(request)) => request,
+            Ok(RouteDecoded::Early(response)) => {
+                return Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
+            }
+            Err(error) => return Outcome::Reply(error_response_with_ctx(uid, &error, &ctx)),
+        };
+
+        // Callback mutations ride back into the raw body; an untouched
+        // payload keeps the original bytes so the handler sees the exact
+        // client body.
+        let body = if request.payload == original {
+            route.data
+        } else {
+            match encode_route_body(&request.payload) {
+                Ok(body) => body,
+                Err(error) => {
+                    pipeline.notify_error(&ctx, &error).await;
+                    return Outcome::Reply(error_response_with_ctx(uid, &error, &ctx));
+                }
+            }
+        };
+
+        // Dispatch-relevant fields come from the pre-callback meta (Python:
+        // the handler is looked up before the hooks run); only the body is
+        // hook-mutable.
+        let route_request = worker_sdk::routes::RouteRequest {
             method: meta.method,
             path: meta.route.clone(),
             path_params: meta.path_params.clone(),
             query: meta.query.clone(),
             headers: meta.headers.clone(),
-            body: route.data,
+            body,
             meta: meta.clone(),
         };
-        let ctx = worker_sdk::routes::RouteContext {
-            meta: meta.clone(),
-            path_params: request.path_params.clone(),
-            query: request.query.clone(),
-            headers: request.headers.clone(),
+        let route_ctx = worker_sdk::routes::RouteContext {
+            meta,
+            path_params: route_request.path_params.clone(),
+            query: route_request.query.clone(),
+            headers: route_request.headers.clone(),
             server: worker_sdk::routes::ServerProxy::new(
                 self.config.server_http_base.clone().unwrap_or_default(),
             )
@@ -153,10 +204,14 @@ impl<B: Backend> RuntimeState<B> {
             cancellation: Cancellation::default(),
         };
 
-        let backend = self.backend.read().await;
-        match backend.handle_route(request, &ctx).await {
+        match backend.handle_route(route_request, &route_ctx).await {
             Ok(worker_sdk::routes::RouteResponse::Unary(response)) => {
-                Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
+                match pipeline.route_after_encode(response, &ctx).await {
+                    Ok(response) => {
+                        Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
+                    }
+                    Err(error) => Outcome::Reply(error_response_with_ctx(uid, &error, &ctx)),
+                }
             }
             Ok(worker_sdk::routes::RouteResponse::Stream(mut stream)) => {
                 let mut started = false;
@@ -164,7 +219,8 @@ impl<B: Backend> RuntimeState<B> {
                     match item {
                         Ok(response) => {
                             if !started {
-                                outbound.send(route_start_frame(&uid, &response).encode_to_vec());
+                                outbound
+                                    .send(route_start_frame(&uid, &response, &ctx).encode_to_vec());
                                 started = true;
                             }
                             outbound.send(stream_chunk_frame(&uid, response).encode_to_vec());
@@ -172,6 +228,12 @@ impl<B: Backend> RuntimeState<B> {
                         Err(error) => {
                             outbound
                                 .send(stream_error_response(uid.clone(), &error).encode_to_vec());
+                            // Python parity: a mid-iteration route stream
+                            // error skips on_error but still closes the
+                            // stream with the error reason.
+                            pipeline
+                                .notify_stream_close(&ctx, StreamCloseReason::Error)
+                                .await;
                             return Outcome::Consumed;
                         }
                     }
@@ -179,18 +241,26 @@ impl<B: Backend> RuntimeState<B> {
                 // An empty stream still needs a start frame so the server can
                 // build a response instead of waiting for the first chunk.
                 if !started {
-                    outbound.send(default_route_start_frame(&uid).encode_to_vec());
+                    outbound.send(default_route_start_frame(&uid, &ctx).encode_to_vec());
                 }
                 outbound.send(stream_done_frame(&uid, pb_metrics(&self.metrics)).encode_to_vec());
+                pipeline
+                    .notify_stream_close(&ctx, StreamCloseReason::Done)
+                    .await;
                 Outcome::Consumed
             }
-            Err(error) => Outcome::Reply(error_response(uid, &error)),
+            Err(error) => {
+                pipeline.notify_error(&ctx, &error).await;
+                Outcome::Reply(error_response_with_ctx(uid, &error, &ctx))
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    include!("route_callback_tests.rs");
+
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use worker_protocol::CapabilitySet;
