@@ -361,6 +361,15 @@ impl LiteServer {
             };
         let resolved_ports = bound.resolved_ports(&self.config);
 
+        // Opt-in (test-only) bound-address announcement: only after every
+        // listener has bound, before any worker spawns. A write failure
+        // takes the same cleanup path as a bind failure.
+        if let Err(e) = super::bound_file::announce_if_requested(&bound) {
+            crate::telemetry::shutdown().await;
+            self.worker_manager.shutdown().await;
+            return Err(e);
+        }
+
         // Workers spawned by the initial load (and every later spawn) must
         // receive the resolved loopback URL — a configured port 0 is only
         // known now. Unix-socket HTTP keeps ctx.server disabled (None).

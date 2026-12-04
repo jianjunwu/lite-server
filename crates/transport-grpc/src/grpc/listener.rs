@@ -31,6 +31,25 @@ impl GrpcListener {
             Self::Uds { .. } => None,
         }
     }
+
+    /// The address string for the opt-in bound-address announcement
+    /// (`LITESERVER_BOUND_FILE`): the actual bound TCP address (port 0
+    /// already resolved), or `unix:<path>` on the unix-socket path. Unlike
+    /// `local_addr`, a failed address lookup is an error — the announcement
+    /// must never silently fall back to configured values.
+    ///
+    /// # Errors
+    /// Returns `AppError::Io` when the bound TCP address cannot be read.
+    pub fn announce_addr(&self) -> Result<String, AppError> {
+        match self {
+            Self::Tcp(listener) => listener
+                .local_addr()
+                .map(|addr| addr.to_string())
+                .map_err(AppError::Io),
+            #[cfg(unix)]
+            Self::Uds { path, .. } => Ok(format!("unix:{path}")),
+        }
+    }
 }
 
 /// Bind a gRPC target (`unix:/path`, or TCP `host`:`port`). All UDS
