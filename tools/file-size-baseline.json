@@ -90,9 +90,14 @@
       "lines": 5364,
       "owner": "E6"
     },
+    "tests/integration_orchestration.rs": {
+      "expires": "0.10.0",
+      "lines": 1600,
+      "owner": "E6"
+    },
     "tests/integration_test.rs": {
       "expires": "0.10.0",
-      "lines": 10693,
+      "lines": 9242,
       "owner": "E6"
     },
     "tests/model_repository_test.rs": {
