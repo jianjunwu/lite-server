@@ -464,6 +464,50 @@ def _cmd_serve(args):
     return 0
 
 
+def _probe_version_backend(version_dir: Path) -> tuple:
+    """Probe one model version's backend declaration from its config.yaml.
+
+    Mirrors the Rust discovery probe: a missing, unreadable, or malformed
+    config uses the Python default. This is a summary only; model validation
+    still owns rejecting an invalid version at load time.
+    """
+    import yaml
+
+    try:
+        data = yaml.safe_load((version_dir / "config.yaml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return "python", None
+    if not isinstance(data, dict):
+        return "python", None
+    backend = data.get("backend") or "python"
+    executable = data.get("backend_executable") or None
+    return str(backend), executable
+
+
+def _repo_backend_lines(repo: Path) -> list:
+    """One backend summary line per model version, sorted for stable output.
+
+    Directory rules mirror the core scanner: dot-prefixed model/version
+    directories are staging or backup leftovers, never models.
+    """
+    if not repo.is_dir():
+        return []
+    lines = []
+    for model_dir in sorted(p for p in repo.iterdir() if p.is_dir()):
+        if model_dir.name.startswith("."):
+            continue
+        for version_dir in sorted(p for p in model_dir.iterdir() if p.is_dir()):
+            if version_dir.name.startswith("."):
+                continue
+            backend, executable = _probe_version_backend(version_dir)
+            suffix = f" (executable: {executable})" if executable else ""
+            lines.append(
+                f"    {model_dir.name}/{version_dir.name}: "
+                f"backend={backend}{suffix}"
+            )
+    return lines
+
+
 def _cmd_config_check(args):
     from lite_server import validate_model_config, validate_server_config
 
@@ -492,9 +536,20 @@ def _cmd_config_check(args):
             print(f"  gRPC port: {s.get('grpc_port', 8001)}")
             print(f"  Metrics port: {s.get('metrics_port', 8002)}")
         if "model_repository" in cfg:
-            print(f"  Model repo: {cfg['model_repository'].get('path', './model_repo')}")
+            repo = Path(cfg["model_repository"].get("path", "./model_repo"))
+            print(f"  Model repo: {repo}")
+            version_lines = _repo_backend_lines(repo)
+            if version_lines:
+                print("  Model versions:")
+                for line in version_lines:
+                    print(line)
         # Model-level config (no server section)
         if "server" not in cfg:
+            # Always print the backend (probed default: python) so operators
+            # can confirm Python vs Rust before launch.
+            print(f"  backend: {cfg.get('backend') or 'python'}")
+            if cfg.get("backend_executable"):
+                print(f"  backend_executable: {cfg['backend_executable']}")
             if "max_batch_size" in cfg:
                 print(f"  max_batch_size: {cfg['max_batch_size']}")
             if "stream" in cfg:

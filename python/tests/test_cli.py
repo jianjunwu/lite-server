@@ -467,6 +467,81 @@ class TestConfigCheck:
             "The server (Rust serde) would reject this config at startup."
         )
 
+    def test_config_check_model_config_shows_python_backend_default(
+            self, tmp_path, capsys):
+        """A model config without a backend key probes as python."""
+        config = tmp_path / "model_config.yaml"
+        config.write_text("max_batch_size: 4\n")
+        args = type("Args", (), {"config": str(config)})()
+        assert cli._cmd_config_check(args) == 0
+        out = capsys.readouterr().out
+        assert "backend: python" in out
+
+    def test_config_check_model_config_shows_rust_backend(
+            self, tmp_path, capsys):
+        """A rust model config surfaces backend and backend_executable."""
+        config = tmp_path / "model_config.yaml"
+        config.write_text(textwrap.dedent("""\
+            backend: rust
+            backend_manifest: worker.toml
+            backend_executable: bin/my_model
+        """))
+        args = type("Args", (), {"config": str(config)})()
+        assert cli._cmd_config_check(args) == 0
+        out = capsys.readouterr().out
+        assert "backend: rust" in out
+        assert "backend_executable: bin/my_model" in out
+
+    def test_config_check_server_config_lists_version_backends(
+            self, tmp_path, capsys):
+        """Server config-check summarizes each repo version's backend."""
+        repo = tmp_path / "model_repo"
+        py_version = repo / "py_model" / "1"
+        py_version.mkdir(parents=True)
+        (py_version / "model.py").write_text("# python model\n")
+        (py_version / "config.yaml").write_text("max_batch_size: 1\n")
+        rs_version = repo / "rs_model" / "2"
+        rs_version.mkdir(parents=True)
+        (rs_version / "config.yaml").write_text(textwrap.dedent("""\
+            backend: rust
+            backend_manifest: worker.toml
+            backend_executable: bin/rs_model
+        """))
+        # Dot-prefixed dirs are staging leftovers and must not be listed.
+        staging = repo / ".staging" / "1"
+        staging.mkdir(parents=True)
+        (staging / "config.yaml").write_text("backend: rust\n")
+
+        config = tmp_path / "server.yaml"
+        config.write_text(textwrap.dedent(f"""\
+            server:
+              http_port: 8000
+            model_repository:
+              path: {repo}
+        """))
+        args = type("Args", (), {"config": str(config)})()
+        assert cli._cmd_config_check(args) == 0
+        out = capsys.readouterr().out
+        assert "Model versions:" in out
+        assert "py_model/1: backend=python" in out
+        assert "rs_model/2: backend=rust (executable: bin/rs_model)" in out
+        assert ".staging" not in out
+
+    def test_config_check_server_config_missing_repo_still_ok(
+            self, tmp_path, capsys):
+        """A repo path that does not exist yet must not fail config-check."""
+        config = tmp_path / "server.yaml"
+        config.write_text(textwrap.dedent(f"""\
+            server:
+              http_port: 8000
+            model_repository:
+              path: {tmp_path / "no_such_repo"}
+        """))
+        args = type("Args", (), {"config": str(config)})()
+        assert cli._cmd_config_check(args) == 0
+        out = capsys.readouterr().out
+        assert "Model versions:" not in out
+
 
 class TestInit:
     def test_init_empty_template(self, tmp_path, monkeypatch):
