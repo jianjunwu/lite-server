@@ -203,9 +203,9 @@ impl Drop for StdoutGuard {
 
 /// A handshake channel captured before setup redirects process-global stdout.
 ///
-/// Windows writes the ready/error line directly to the original pipe handle so
-/// CRT descriptor duplication and Rust's stdout handle cache cannot swallow the
-/// handshake. Other platforms keep the ordinary stdout path.
+/// Windows writes the ready/error line to an owned duplicate of the original
+/// pipe handle, so CRT descriptor duplication, handle closure, and Rust's
+/// stdout cache cannot swallow the handshake. Other platforms keep stdout.
 pub(crate) struct HandshakeOutput {
     #[cfg(windows)]
     handle: Option<windows_sys::Win32::Foundation::HANDLE>,
@@ -215,13 +215,37 @@ impl HandshakeOutput {
     pub(crate) fn capture() -> Self {
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, INVALID_HANDLE_VALUE};
             use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+            use windows_sys::Win32::System::Threading::{DuplicateHandle, GetCurrentProcess};
             // SAFETY: GetStdHandle only reads the process standard-handle table.
             #[allow(unsafe_code)]
-            let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-            let handle = (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(handle);
-            Self { handle }
+            let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+                return Self { handle: None };
+            }
+            let mut duplicate = std::ptr::null_mut();
+            // SAFETY: both process pseudo-handles are valid, `stdout` is the
+            // inherited pipe, and the output handle is checked before use.
+            #[allow(unsafe_code)]
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    stdout,
+                    GetCurrentProcess(),
+                    &mut duplicate,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "could not duplicate handshake stdout");
+                return Self { handle: None };
+            }
+            Self {
+                handle: Some(duplicate),
+            }
         }
         #[cfg(not(windows))]
         {
@@ -239,8 +263,8 @@ impl HandshakeOutput {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "handshake too large")
             })?;
             let mut written = 0u32;
-            // SAFETY: `handle` is the original process stdout captured before
-            // setup, and the byte slice remains live for the synchronous call.
+            // SAFETY: `handle` is an owned duplicate of the original stdout,
+            // and the byte slice remains live for the synchronous call.
             #[allow(unsafe_code)]
             let ok = unsafe {
                 WriteFile(
@@ -265,6 +289,19 @@ impl HandshakeOutput {
         use std::io::Write;
         println!("{line}");
         std::io::stdout().flush()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HandshakeOutput {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: the duplicate is owned by this guard and closed once.
+            #[allow(unsafe_code)]
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+            }
+        }
     }
 }
 
