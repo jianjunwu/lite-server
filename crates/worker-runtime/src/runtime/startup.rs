@@ -201,6 +201,73 @@ impl Drop for StdoutGuard {
     }
 }
 
+/// A handshake channel captured before setup redirects process-global stdout.
+///
+/// Windows writes the ready/error line directly to the original pipe handle so
+/// CRT descriptor duplication and Rust's stdout handle cache cannot swallow the
+/// handshake. Other platforms keep the ordinary stdout path.
+pub(crate) struct HandshakeOutput {
+    #[cfg(windows)]
+    handle: Option<windows_sys::Win32::Foundation::HANDLE>,
+}
+
+impl HandshakeOutput {
+    pub(crate) fn capture() -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+            // SAFETY: GetStdHandle only reads the process standard-handle table.
+            #[allow(unsafe_code)]
+            let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            let handle = (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(handle);
+            Self { handle }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    pub(crate) fn write_line(&self, line: &str) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if let Some(handle) = self.handle {
+            use windows_sys::Win32::Storage::FileSystem::WriteFile;
+            let mut bytes = line.as_bytes().to_vec();
+            bytes.push(b'\n');
+            let count = u32::try_from(bytes.len()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "handshake too large")
+            })?;
+            let mut written = 0u32;
+            // SAFETY: `handle` is the original process stdout captured before
+            // setup, and the byte slice remains live for the synchronous call.
+            #[allow(unsafe_code)]
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    bytes.as_ptr().cast(),
+                    count,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if written != count {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "partial handshake write",
+                ));
+            }
+            return Ok(());
+        }
+        use std::io::Write;
+        println!("{line}");
+        std::io::stdout().flush()
+    }
+}
+
 /// CRT fd-table calls. windows-sys only exposes the Win32 API surface, but
 /// native libraries linked against the C runtime write through its fd table,
 /// so `_dup`/`_dup2`/`_close` (declared in `<io.h>`) are declared here and

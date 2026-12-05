@@ -13,7 +13,6 @@ mod outbound;
 mod pipeline;
 mod startup;
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,6 +127,7 @@ impl<B: Backend> WorkerBuilder<B> {
         // capture at entry if `run` did not already (before any model setup).
         let parent = self.parent.take().or_else(startup::capture_parent);
         init_logging(&args.config.log_level);
+        let handshake_output = startup::HandshakeOutput::capture();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("lite-worker")
@@ -165,8 +165,7 @@ impl<B: Backend> WorkerBuilder<B> {
             // Emit one structured error handshake on the clean stdout so the
             // core can report an actionable cause, then fail nonzero.
             let handshake = build_error_handshake(args.worker_id, &message);
-            println!("{}", serde_json::to_string(&handshake)?);
-            std::io::stdout().flush()?;
+            handshake_output.write_line(&serde_json::to_string(&handshake)?)?;
             return Err(WorkerError::Setup(message));
         }
 
@@ -185,8 +184,7 @@ impl<B: Backend> WorkerBuilder<B> {
             &metrics,
         );
         tracing::debug!(worker_id = args.worker_id, "emitting ready handshake");
-        println!("{}", serde_json::to_string(&handshake)?);
-        std::io::stdout().flush()?;
+        handshake_output.write_line(&serde_json::to_string(&handshake)?)?;
 
         let state = Arc::new(RuntimeState {
             backend: Arc::new(tokio::sync::RwLock::new(self.backend)),
