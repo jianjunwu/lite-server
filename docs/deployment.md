@@ -2,6 +2,7 @@
 
 - [Graceful Shutdown & Rolling Updates](#graceful-shutdown--rolling-updates)
 - [Autoscaling with KEDA](#autoscaling-with-keda)
+- [Updating a Rust Backend Binary](#updating-a-rust-backend-binary)
 
 ## Graceful Shutdown & Rolling Updates
 
@@ -159,3 +160,57 @@ Notes:
 - Scaling *up* too aggressively just moves the wait from the queue to model
   loading — pair `maxReplicaCount` with how fast a worker becomes ready on
   your hardware (see `liteserver_model_ready`).
+
+## Updating a Rust Backend Binary
+
+Projects generated with `lite-server init --template rust` deploy the worker
+executable with a **new-file + config switch** flow (`make build` →
+`deploy.py`) instead of copying over `bin/<name>` in place. Overwriting a
+binary that a worker is executing is unsafe: on Unix the copy can fail with
+`ETXTBSY` (and truncating a running executable's file corrupts it), and on
+Windows an executing binary is locked against writes.
+
+The deploy helper does three things, in order:
+
+1. **Content-addressed copy.** The built executable is hashed (SHA-256) and
+   copied to `bin/<name>-<hash12>` (keeping the `.exe` suffix on Windows).
+   The copy goes through a temp file + rename, so readers never see a
+   partial binary, and an existing file is never overwritten — redeploying
+   identical bytes is a no-op. The old executable stays on disk for any
+   worker still running it.
+2. **Validated config switch.** Only the single `backend_executable:` line
+   in the version's `config.yaml` is rewritten, via a temp file + atomic
+   rename in the same directory. The helper fails loudly (non-zero exit)
+   when the binary is missing or the config does not contain exactly one
+   `backend_executable` line — it never leaves a half-applied deploy.
+3. **Watcher-driven reload.** The generated `config.yaml` sets
+   `hot_reload: true` with `hot_reload_patterns: [config.yaml]`, so the
+   server file watcher sees the config change and reloads the model:
+   new workers spawn from the new binary, old workers drain. Scoping the
+   patterns to `config.yaml` keeps the binary copy itself from triggering
+   a reload before the switch. With the server stopped, the new config
+   simply takes effect on the next start — the initial deploy works either
+   way.
+
+Reload timing is bounded by the watcher debounce
+(`tunables.watcher_debounce_secs`, default 2.5s) and a per-version cooldown
+(`tunables.hot_reload_cooldown_secs`, default 3s) that skips back-to-back
+reloads — wait a few seconds between consecutive deploys.
+
+### Cleanup
+
+Older executables accumulate in `bin/`; they are deliberately never deleted
+by the deploy helper because a worker may still be executing one. Once the
+model has reloaded onto the new binary, delete every file in `bin/` except
+the one named by `backend_executable` in `config.yaml`. On Windows, a
+failed deletion is the signal that a worker still holds the file — retry
+after the reload has finished.
+
+### Production rollouts
+
+For production, prefer shipping a **new version directory**
+(`model_repo/<model>/2/` with its own `bin/` and `config.yaml`) and loading
+it via the Admin API or `control_mode: auto`, rather than mutating a live
+version. Version-level rollout gives you atomic cutover (traffic weights,
+`load_policy`) and instant rollback (the previous version directory and its
+binary are untouched).

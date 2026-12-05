@@ -863,11 +863,16 @@ class ProjectGenerator:
         (root / "Cargo.toml").write_text(render("Cargo.toml.tmpl"))
         (root / "src" / "main.rs").write_text(render("main.rs.tmpl"))
         (root / "Makefile").write_text(render("Makefile.tmpl"))
+        (root / "deploy.py").write_text(render("deploy.py.tmpl"))
         (root / "README.md").write_text(render("README.md.tmpl"))
 
         model_dir = root / "model_repo" / self.model_name / "1"
         model_dir.mkdir(parents=True)
         (model_dir / "worker.toml").write_text(f'name = "{self.model_name}"\n')
+        # deploy.py switches backend_executable to a content-addressed name
+        # under bin/; the file watcher turns that config edit into a worker
+        # reload. Scoping hot_reload_patterns to config.yaml keeps the binary
+        # copies themselves from triggering a reload before the switch.
         (model_dir / "config.yaml").write_text(
             "backend: rust\n"
             "backend_manifest: worker.toml\n"
@@ -878,6 +883,9 @@ class ProjectGenerator:
             "max_batch_size: 1\n"
             "batch_timeout: 0.0\n"
             "stream: false\n"
+            "hot_reload: true\n"
+            "hot_reload_patterns:\n"
+            "  - config.yaml\n"
         )
 
         (root / "server.yaml").write_text(
