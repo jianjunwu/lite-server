@@ -7,16 +7,19 @@
 //! `liteserver` protobuf over a ZMQ PAIR socket. No HTTP server and no model
 //! runtime: this isolates the worker protocol boundary (handshake, typed
 //! OpenAI operations, stream frames, graceful stop).
+//!
+//! Endpoints are ipc sockets on Unix and OS-assigned localhost TCP ports on
+//! Windows (libzmq has no ipc transport there); see `tests/common`.
 
-#![cfg(unix)]
+mod common;
 
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use common::{BoundPair, bind_pair, remove_ipc, temp_file, worker_binary};
 use prost::Message;
 use serde_json::json;
 use worker_protocol::{
@@ -24,23 +27,6 @@ use worker_protocol::{
     EmbeddingRequest, EmbeddingResponse,
 };
 use worker_runtime::pb::liteserver as pb;
-
-fn worker_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_echo-worker"))
-}
-
-fn endpoint() -> (String, PathBuf) {
-    // Wall-clock nanos are too coarse on some platforms (µs on macOS): tests
-    // starting in the same tick would bind the same ipc path and fail with
-    // EADDRINUSE. A process-local counter makes every endpoint unique.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "lite-server-contract-{}-{seq}.sock",
-        std::process::id()
-    ));
-    (format!("ipc://{}", path.display()), path)
-}
 
 struct Worker {
     child: Child,
@@ -132,10 +118,12 @@ fn chat_request() -> ChatRequest {
 
 #[test]
 fn handshake_advertises_the_openai_surface() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     let worker = spawn_worker(&endpoint, &socket);
 
     let capabilities = &worker.handshake["capabilities"];
@@ -148,20 +136,22 @@ fn handshake_advertises_the_openai_surface() {
     assert_eq!(capabilities["openai"]["usage_reporting"], true);
 
     drop(worker);
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 #[test]
 fn custom_config_flows_from_launch_into_predict() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
 
     // The `--config` YAML is parsed once before setup; setup captures the
     // `custom` subtree and predict echoes it back on request.
-    let config_path = socket_path.with_extension("yaml");
+    let config_path = temp_file("contract-config.yaml");
     std::fs::write(
         &config_path,
         "custom:\n  label: contract\n  nested:\n    threshold: 7\n    enabled: true\n  \
@@ -195,16 +185,18 @@ fn custom_config_flows_from_launch_into_predict() {
     assert_eq!(body["config"]["tags"], json!(["alpha", "beta"]));
 
     drop(worker);
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
     let _ = std::fs::remove_file(config_path);
 }
 
 #[test]
 fn fake_core_drives_typed_openai_unary_and_stream() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let mut worker = spawn_worker(&endpoint, &socket);
 
@@ -343,7 +335,7 @@ fn fake_core_drives_typed_openai_unary_and_stream() {
         .expect("wait for worker exit");
     assert!(status.success(), "worker must stop cleanly");
 
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 /// Send a native-batch request and return the decoded batch response.
@@ -373,10 +365,12 @@ fn batch_item(uid: &str, data: &'static [u8]) -> pb::BatchItem {
 
 #[test]
 fn fake_core_drives_native_batch() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let worker = spawn_worker(&endpoint, &socket);
     assert_eq!(worker.handshake["capabilities"]["batch"], true);
@@ -408,15 +402,17 @@ fn fake_core_drives_native_batch() {
     assert_eq!(second["output"], 10);
 
     drop(worker);
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 #[test]
 fn fake_core_batch_isolates_a_malformed_item() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let _worker = spawn_worker(&endpoint, &socket);
 
@@ -450,15 +446,17 @@ fn fake_core_batch_isolates_a_malformed_item() {
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["code"], "invalid_json");
 
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 #[test]
 fn fake_core_drives_bidi_frames() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let _worker = spawn_worker(&endpoint, &socket);
 
@@ -537,7 +535,7 @@ fn fake_core_drives_bidi_frames() {
     }
     assert!(opened && chunked && closed, "missing bidi frames");
 
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 /// Send a bidi open for `stream_id` plus one `{"text": text}` chunk.
@@ -575,10 +573,12 @@ fn open_bidi_and_chunk(socket: &zmq::Socket, stream_id: &str, text: &str) {
 
 #[test]
 fn fake_core_sees_model_initiated_bidi_close() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let _worker = spawn_worker(&endpoint, &socket);
 
@@ -611,15 +611,17 @@ fn fake_core_sees_model_initiated_bidi_close() {
         "on_close must run exactly once after a model-initiated close"
     );
 
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 #[test]
 fn fake_core_sees_model_initiated_bidi_error() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let _worker = spawn_worker(&endpoint, &socket);
 
@@ -658,15 +660,17 @@ fn fake_core_sees_model_initiated_bidi_error() {
         }
     }
 
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 #[test]
 fn fake_core_bidi_close_then_error_does_not_hang() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let _worker = spawn_worker(&endpoint, &socket);
 
@@ -696,15 +700,17 @@ fn fake_core_bidi_close_then_error_does_not_hang() {
     }
     assert_eq!(closed_chunks, 1, "on_close must run exactly once");
 
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 #[test]
 fn fake_core_bidi_close_with_held_sender_completes() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let _worker = spawn_worker(&endpoint, &socket);
 
@@ -750,7 +756,7 @@ fn fake_core_bidi_close_with_held_sender_completes() {
         "on_close must run exactly once when the model holds a sender clone"
     );
 
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 /// Read `/echo/lifecycle` through a route-call frame and return the reported
@@ -789,10 +795,12 @@ fn lifecycle_stream_closes(socket: &zmq::Socket, uid: &str) -> u64 {
 
 #[test]
 fn fake_core_bidi_cancel_with_held_sender_reaps_session() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
     let _worker = spawn_worker(&endpoint, &socket);
 
@@ -846,23 +854,19 @@ fn fake_core_bidi_cancel_with_held_sender_reaps_session() {
         "a cancelled bidi session must be reaped (on_stream_close fired)"
     );
 
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 #[test]
 fn fake_core_cb_worker_runs_teardown_on_stop() {
-    let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();
-    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
-    socket.bind(&endpoint).expect("bind endpoint");
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
     socket.set_rcvtimeo(10_000).expect("rcv timeout");
-    let marker = std::env::temp_dir().join(format!(
-        "lite-server-teardown-marker-{}",
-        socket_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-    ));
+    let marker = temp_file("teardown-marker");
     let _ = std::fs::remove_file(&marker);
     let marker_str = marker.display().to_string();
     let mut worker = spawn_worker_opts(
@@ -895,7 +899,7 @@ fn fake_core_cb_worker_runs_teardown_on_stop() {
     );
 
     let _ = std::fs::remove_file(&marker);
-    let _ = std::fs::remove_file(socket_path);
+    remove_ipc(ipc_path);
 }
 
 trait WaitTimeout {
