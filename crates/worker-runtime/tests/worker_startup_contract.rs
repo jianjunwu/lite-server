@@ -449,7 +449,7 @@ fn kill_pid(pid: i32) {
 #[cfg(windows)]
 fn kill_pid(pid: i32) {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
     // SAFETY: the handle is opened for a pid this test spawned and closed
     // exactly once; a null handle (already exited) is ignored.
     unsafe {
@@ -569,7 +569,7 @@ fn pid_alive(pid: i32) -> bool {
 fn pid_alive(pid: i32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
     // SAFETY: the handle is opened for a pid this test spawned and closed
     // exactly once; a null handle means the process is already gone. A zero

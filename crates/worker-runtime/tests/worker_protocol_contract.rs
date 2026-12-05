@@ -19,7 +19,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{BoundPair, bind_pair, remove_ipc, temp_file, worker_binary};
+use common::{bind_pair, remove_ipc, temp_file, worker_binary, BoundPair};
 use prost::Message;
 use serde_json::json;
 use worker_protocol::{
