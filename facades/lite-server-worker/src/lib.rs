@@ -71,7 +71,7 @@ pub use worker_protocol::{
     ProtocolCapabilities, StopSequences, StreamOptions,
 };
 pub use worker_runtime::{run, WorkerBuilder, WorkerError};
-pub use worker_sdk::{build_response, parse_inputs, parse_payload};
+pub use worker_sdk::{build_response, encode_tensor, parse_inputs, parse_payload};
 pub use worker_sdk::{
     parse_prometheus_text, AcceleratorReading, ActiveSequence, BackendError, BatchContext,
     BidiChunk, BidiOpen, BidiSender, BidiSession, Cancellation, ChangeContext, ChangeOutcome,
@@ -81,4 +81,5 @@ pub use worker_sdk::{
     RouteResponse, RouteSpec, SequenceId, ServerProxy, SetupContext, TeardownContext,
     TensorDatatype, TensorElement, TensorIter, TensorOutput, TensorOutputElement, TensorView,
     WorkerConfig, WorkerResponse, INVALID_ENVELOPE, INVALID_TRITON_BINARY_HEAD,
+    TENSOR_DTYPE_HEADER, TENSOR_SHAPE_HEADER,
 };

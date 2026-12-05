@@ -39,6 +39,43 @@ fn public_paths_are_stable() {
 }
 
 #[test]
+fn response_helpers_are_reachable() {
+    // Response shortcuts mirror Python's PlainTextResponse / HTMLResponse /
+    // RedirectResponse and `encode_tensor`.
+    let text = lite_server_worker::WorkerResponse::text("hello");
+    assert_eq!(text.status_code, 200);
+    assert_eq!(text.media_type.as_deref(), Some("text/plain"));
+
+    let html = lite_server_worker::WorkerResponse::html("<p>hi</p>");
+    assert_eq!(html.media_type.as_deref(), Some("text/html"));
+
+    let redirect = lite_server_worker::WorkerResponse::redirect("/login")
+        .with_status(307)
+        .with_header("x-custom", "val");
+    assert_eq!(redirect.status_code, 307);
+    assert_eq!(redirect.headers.get("location"), Some("/login"));
+    assert_eq!(redirect.headers.get("x-custom"), Some("val"));
+
+    let tensor = lite_server_worker::encode_tensor(vec![0u8, 159, 255, 128], "|u1", &[2, 2])
+        .expect("tensor response");
+    assert_eq!(
+        tensor.media_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        tensor.headers.get(lite_server_worker::TENSOR_DTYPE_HEADER),
+        Some("|u1")
+    );
+    assert_eq!(
+        tensor.headers.get(lite_server_worker::TENSOR_SHAPE_HEADER),
+        Some("2,2")
+    );
+    assert_eq!(tensor.data.as_ref(), &[0u8, 159, 255, 128]);
+
+    assert!(lite_server_worker::encode_tensor(Vec::new(), "<f4", &[]).is_err());
+}
+
+#[test]
 fn kserve_tensor_helpers_are_reachable() {
     // Type and function paths, both flat and under `kserve`.
     let _datatype: Option<lite_server_worker::TensorDatatype> = None;

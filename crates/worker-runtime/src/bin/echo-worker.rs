@@ -19,9 +19,10 @@ use worker_protocol::{
     OpenAiCapabilities, TensorMetadata, WorkerMetadata,
 };
 use worker_sdk::{
-    AcceleratorReading, ActiveSequence, BackendError, BidiChunk, BidiOpen, BidiSender, BidiSession,
-    DecoupledSender, InboundPayload, InboundRequest, Method, MetricId, MetricKind, RequestContext,
-    RouteContext, RouteRequest, RouteResponse, RouteSpec, SequenceId, SetupContext, WorkerResponse,
+    encode_tensor, AcceleratorReading, ActiveSequence, BackendError, BidiChunk, BidiOpen,
+    BidiSender, BidiSession, DecoupledSender, InboundPayload, InboundRequest, Method, MetricId,
+    MetricKind, RequestContext, RouteContext, RouteRequest, RouteResponse, RouteSpec, SequenceId,
+    SetupContext, WorkerResponse,
 };
 
 #[derive(Default)]
@@ -170,6 +171,12 @@ impl Backend for Echo {
             memory_total_bytes: Some(2048.0),
             temperature_celsius: None,
         });
+        // Response-helper probes pass through untouched so encode_response
+        // can build the helper response (parity: the Python model returns
+        // PlainTextResponse/HTMLResponse/RedirectResponse/encode_tensor).
+        if input.get("respond").is_some() || input.get("tensor").is_some() {
+            return Ok(input);
+        }
         let mut output = match input.get("input").and_then(Value::as_i64) {
             Some(value) => json!({ "output": value.saturating_mul(2) }),
             None => json!({ "output": input }),
@@ -229,6 +236,55 @@ impl Backend for Echo {
         output: Self::Output,
         _ctx: &RequestContext,
     ) -> Result<WorkerResponse, BackendError> {
+        // Opt-in response-helper branches driven by the parity fixtures; the
+        // default JSON path below is unchanged.
+        if let Some(kind) = output.get("respond").and_then(Value::as_str) {
+            let content = output
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            return match kind {
+                "text" => Ok(WorkerResponse::text(content)),
+                "html" => Ok(WorkerResponse::html(content)),
+                "redirect" => {
+                    let location =
+                        output
+                            .get("location")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                BackendError::invalid_request("redirect requires a location")
+                            })?;
+                    let status = output.get("status").and_then(Value::as_u64).unwrap_or(302) as u16;
+                    Ok(WorkerResponse::redirect(location).with_status(status))
+                }
+                other => Err(BackendError::invalid_request(format!(
+                    "unknown respond kind: {other}"
+                ))),
+            };
+        }
+        if let Some(spec) = output.get("tensor") {
+            let dtype = spec
+                .get("dtype")
+                .and_then(Value::as_str)
+                .ok_or_else(|| BackendError::invalid_request("tensor requires a dtype"))?;
+            let shape = json_u64_list(spec.get("shape"), "tensor shape")?
+                .into_iter()
+                .map(|dim| {
+                    usize::try_from(dim)
+                        .map_err(|_| BackendError::invalid_request("tensor shape is too large"))
+                })
+                .collect::<Result<Vec<usize>, BackendError>>()?;
+            let bytes = json_u64_list(spec.get("bytes"), "tensor bytes")?
+                .into_iter()
+                .map(|value| {
+                    u8::try_from(value).map_err(|_| {
+                        BackendError::invalid_request("tensor bytes must be in 0..=255")
+                    })
+                })
+                .collect::<Result<Vec<u8>, BackendError>>()?;
+            return encode_tensor(bytes, dtype, &shape);
+        }
         WorkerResponse::json(&output)
             .map_err(|error| BackendError::internal(format!("encode response: {error}")))
     }
@@ -897,6 +953,19 @@ impl Callback<Echo> for EchoCallbacks {
         self.stream_closes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// Parse a JSON array of unsigned integers for the response-helper probes.
+fn json_u64_list(value: Option<&Value>, name: &str) -> Result<Vec<u64>, BackendError> {
+    value
+        .and_then(Value::as_array)
+        .ok_or_else(|| BackendError::invalid_request(format!("{name} must be an array")))?
+        .iter()
+        .map(|item| {
+            item.as_u64()
+                .ok_or_else(|| BackendError::invalid_request(format!("{name} must be unsigned")))
+        })
+        .collect()
 }
 
 /// Write `text` straight to fd 1, bypassing Rust's buffered stdout — the way a

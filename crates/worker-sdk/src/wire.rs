@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use crate::error::BackendError;
+
 /// HTTP method as carried across the worker protocol.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -208,10 +210,86 @@ impl WorkerResponse {
     }
 
     #[must_use]
+    pub fn with_status(mut self, status_code: u16) -> Self {
+        self.status_code = status_code;
+        self
+    }
+
+    #[must_use]
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name, value);
         self
     }
+
+    /// Build a 200 response with a plain-text body (`text/plain`).
+    ///
+    /// Mirrors Python's `PlainTextResponse`; the body goes out verbatim.
+    #[must_use]
+    pub fn text(content: impl Into<Bytes>) -> Self {
+        Self::new(content, 200).with_media_type("text/plain")
+    }
+
+    /// Build a 200 response with an HTML body (`text/html`).
+    ///
+    /// Mirrors Python's `HTMLResponse`; the body goes out verbatim.
+    #[must_use]
+    pub fn html(content: impl Into<Bytes>) -> Self {
+        Self::new(content, 200).with_media_type("text/html")
+    }
+
+    /// Build a 302 redirect with a `location` header and an empty body.
+    ///
+    /// Mirrors Python's `RedirectResponse` (media type `text/plain`); use
+    /// [`WorkerResponse::with_status`] for 301/307/308.
+    #[must_use]
+    pub fn redirect(url: impl Into<String>) -> Self {
+        Self::new(Bytes::new(), 302)
+            .with_media_type("text/plain")
+            .with_header("location", url)
+    }
+}
+
+/// Header carrying the numpy-style dtype string of a raw tensor response.
+pub const TENSOR_DTYPE_HEADER: &str = "x-tensor-dtype";
+/// Header carrying the comma-separated shape of a raw tensor response.
+pub const TENSOR_SHAPE_HEADER: &str = "x-tensor-shape";
+
+/// Encode raw tensor bytes as a binary response, the Rust counterpart of
+/// Python's `encode_tensor`.
+///
+/// The worker wire carries one opaque bytes payload, so a tensor goes out as
+/// its raw (contiguous) bytes with shape/dtype riding in headers:
+/// `application/octet-stream` media type, `x-tensor-dtype` (e.g. `"<f4"`),
+/// and `x-tensor-shape` (e.g. `"2,3"`). This is the unary binary passthrough
+/// convention, not a KServe `TensorOutput` envelope. `dtype` is the numpy
+/// dtype string expected by Python clients (for example `"<f4"` or `"|u1"`);
+/// the SDK stays free of any array dependency and never inspects `data`.
+///
+/// # Errors
+///
+/// Returns an internal `BackendError` for an empty shape: the comma-separated
+/// shape header cannot express 0-d, so reshape to `[1]` first (Python raises
+/// `ValueError` with the same guidance).
+pub fn encode_tensor(
+    data: impl Into<Bytes>,
+    dtype: &str,
+    shape: &[usize],
+) -> Result<WorkerResponse, BackendError> {
+    if shape.is_empty() {
+        return Err(BackendError::internal(
+            "encode_tensor: 0-d tensors (shape ()) have no dims to carry in \
+             the x-tensor-shape header; reshape to (1,) before encoding",
+        ));
+    }
+    let shape = shape
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(WorkerResponse::new(data, 200)
+        .with_media_type("application/octet-stream")
+        .with_header(TENSOR_DTYPE_HEADER, dtype)
+        .with_header(TENSOR_SHAPE_HEADER, shape))
 }
 
 #[cfg(test)]
@@ -246,5 +324,104 @@ mod tests {
     fn method_parses_case_insensitively() {
         assert_eq!(Method::parse("post"), Some(Method::Post));
         assert_eq!(Method::parse("TRACE"), None);
+    }
+
+    #[test]
+    fn text_response_is_200_plain_text_verbatim() {
+        let response = WorkerResponse::text("hello parity");
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.media_type.as_deref(), Some("text/plain"));
+        assert_eq!(response.data, Bytes::from_static(b"hello parity"));
+        assert!(response.headers.is_empty());
+    }
+
+    #[test]
+    fn html_response_is_200_html_verbatim() {
+        let response = WorkerResponse::html("<h1>parity</h1>");
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.media_type.as_deref(), Some("text/html"));
+        assert_eq!(response.data, Bytes::from_static(b"<h1>parity</h1>"));
+    }
+
+    #[test]
+    fn empty_text_response_has_an_empty_body() {
+        let response = WorkerResponse::text("");
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.media_type.as_deref(), Some("text/plain"));
+        assert!(response.data.is_empty());
+    }
+
+    #[test]
+    fn redirect_defaults_to_302_with_location_and_empty_body() {
+        let response = WorkerResponse::redirect("/login");
+        assert_eq!(response.status_code, 302);
+        assert_eq!(response.media_type.as_deref(), Some("text/plain"));
+        assert_eq!(response.headers.get("location"), Some("/login"));
+        assert!(response.data.is_empty());
+    }
+
+    #[test]
+    fn redirect_status_can_be_overridden() {
+        let response = WorkerResponse::redirect("/new").with_status(307);
+        assert_eq!(response.status_code, 307);
+        assert_eq!(response.headers.get("location"), Some("/new"));
+    }
+
+    #[test]
+    fn helpers_do_not_clobber_custom_or_duplicate_headers() {
+        let response = WorkerResponse::redirect("/target")
+            .with_header("x-custom", "val")
+            .with_header("set-cookie", "a=1")
+            .with_header("set-cookie", "b=2");
+        assert_eq!(response.headers.get("location"), Some("/target"));
+        assert_eq!(response.headers.get("x-custom"), Some("val"));
+        assert_eq!(
+            response.headers.get_all("set-cookie").collect::<Vec<_>>(),
+            vec!["a=1", "b=2"]
+        );
+
+        let response = WorkerResponse::text("body").with_header("x-custom", "val");
+        assert_eq!(response.media_type.as_deref(), Some("text/plain"));
+        assert_eq!(response.headers.get("x-custom"), Some("val"));
+    }
+
+    #[test]
+    fn encode_tensor_carries_dtype_and_shape_headers() {
+        let bytes: Vec<u8> = (0u8..24).collect();
+        let response = encode_tensor(bytes.clone(), "<f4", &[2, 3]).unwrap();
+        assert_eq!(response.status_code, 200);
+        assert_eq!(
+            response.media_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        assert_eq!(response.headers.get(TENSOR_DTYPE_HEADER), Some("<f4"));
+        assert_eq!(response.headers.get(TENSOR_SHAPE_HEADER), Some("2,3"));
+        assert_eq!(response.data, Bytes::from(bytes));
+    }
+
+    #[test]
+    fn encode_tensor_preserves_non_utf8_bytes() {
+        let bytes = vec![0u8, 159, 255, 128];
+        let response = encode_tensor(bytes.clone(), "|u1", &[4]).unwrap();
+        assert_eq!(response.data, Bytes::from(bytes));
+        assert_eq!(response.headers.get(TENSOR_SHAPE_HEADER), Some("4"));
+    }
+
+    #[test]
+    fn encode_tensor_supports_multi_dimensional_and_empty_shapes() {
+        let response = encode_tensor(Vec::new(), "<i8", &[1, 2, 2]).unwrap();
+        assert_eq!(response.headers.get(TENSOR_SHAPE_HEADER), Some("1,2,2"));
+
+        // A zero-length dimension is a valid (empty) tensor, not a 0-d one.
+        let response = encode_tensor(Bytes::new(), "<f4", &[0]).unwrap();
+        assert_eq!(response.headers.get(TENSOR_SHAPE_HEADER), Some("0"));
+        assert!(response.data.is_empty());
+    }
+
+    #[test]
+    fn encode_tensor_rejects_a_zero_dimensional_shape() {
+        let error = encode_tensor(vec![0u8; 4], "<f4", &[]).unwrap_err();
+        assert!(error.to_string().contains("0-d"), "{error}");
+        assert!(error.to_string().contains("reshape"), "{error}");
     }
 }

@@ -1116,6 +1116,10 @@
     [
       "worker_sdk::sender",
       "worker_sdk::wire"
+    ],
+    [
+      "worker_sdk::wire",
+      "worker_sdk::error"
     ]
   ]
 }

@@ -1,0 +1,92 @@
+{
+  "id": "tensor_raw",
+  "kind": "worker",
+  "capability": "tensor_raw",
+  "cases": [
+    {
+      "name": "f32_2x3",
+      "request": {
+        "method": "POST",
+        "path": "/v2/models/echo/infer",
+        "headers": {"content-type": "application/json"},
+        "body": {
+          "tensor": {
+            "dtype": "<f4",
+            "shape": [2, 3],
+            "bytes": [0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 128, 64, 0, 0, 160, 64]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/octet-stream",
+          "x-tensor-dtype": "<f4",
+          "x-tensor-shape": "2,3"
+        },
+        "body_bytes": [0, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 128, 64, 0, 0, 160, 64]
+      }
+    },
+    {
+      "name": "non_utf8_u1",
+      "request": {
+        "method": "POST",
+        "path": "/v2/models/echo/infer",
+        "headers": {"content-type": "application/json"},
+        "body": {
+          "tensor": {"dtype": "|u1", "shape": [4], "bytes": [0, 159, 255, 128]}
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/octet-stream",
+          "x-tensor-dtype": "|u1",
+          "x-tensor-shape": "4"
+        },
+        "body_bytes": [0, 159, 255, 128]
+      }
+    },
+    {
+      "name": "i16_3d",
+      "request": {
+        "method": "POST",
+        "path": "/v2/models/echo/infer",
+        "headers": {"content-type": "application/json"},
+        "body": {
+          "tensor": {"dtype": "<i2", "shape": [1, 2, 2], "bytes": [1, 0, 254, 255, 3, 0, 4, 0]}
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/octet-stream",
+          "x-tensor-dtype": "<i2",
+          "x-tensor-shape": "1,2,2"
+        },
+        "body_bytes": [1, 0, 254, 255, 3, 0, 4, 0]
+      }
+    },
+    {
+      "name": "empty_f32",
+      "request": {
+        "method": "POST",
+        "path": "/v2/models/echo/infer",
+        "headers": {"content-type": "application/json"},
+        "body": {
+          "tensor": {"dtype": "<f4", "shape": [0], "bytes": []}
+        }
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/octet-stream",
+          "x-tensor-dtype": "<f4",
+          "x-tensor-shape": "0"
+        },
+        "body_bytes": []
+      }
+    }
+  ],
+  "normalize": []
+}

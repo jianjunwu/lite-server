@@ -185,6 +185,10 @@ def encode_response(self, output):
     return {"prediction": output.tolist(), "confidence": float(output.max())}
 ```
 
+Rust backends get the same control through `WorkerResponse::text`/`html`/
+`redirect` and `encode_tensor` (see
+[Rust Worker Backends](rust-worker.md#response-helpers-and-raw-tensors)).
+
 ### Optional Methods
 
 #### `stream_predict(self, request)`

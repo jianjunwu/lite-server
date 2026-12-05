@@ -27,6 +27,82 @@ async fn assert_custom_config_parity(client: &reqwest::Client, base: &str) {
     }
 }
 
+/// POST a JSON body without following redirects and return the raw response
+/// parts the response-helper and tensor fixtures compare: status, headers,
+/// and body bytes.
+async fn raw_unary(
+    base: &str,
+    model: &str,
+    body: &Value,
+) -> (u16, reqwest::header::HeaderMap, bytes::Bytes) {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("no-redirect client");
+    let response = client
+        .post(format!("{base}/v2/models/{model}/infer"))
+        .json(body)
+        .send()
+        .await
+        .expect("raw unary request");
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let bytes = response.bytes().await.expect("raw unary body");
+    (status, headers, bytes)
+}
+
+/// Check one fixture case against both echo models: every `expect` header
+/// and the exact body bytes must match, so the Python and Rust runtimes are
+/// pinned to the same wire by construction.
+async fn assert_raw_cases(base: &str, fixture: &Value) {
+    for case in fixture["cases"].as_array().expect("fixture cases") {
+        let name = case["name"].as_str().unwrap_or("<unnamed>");
+        let body = &case["request"]["body"];
+        let expected_status = case["expect"]["status"].as_u64().expect("expect status") as u16;
+        let expected_headers = case["expect"]["headers"]
+            .as_object()
+            .expect("expect headers");
+        let expected_body: Vec<u8> = if let Some(text) = case["expect"]["body_text"].as_str() {
+            text.as_bytes().to_vec()
+        } else {
+            case["expect"]["body_bytes"]
+                .as_array()
+                .expect("expect body_bytes")
+                .iter()
+                .map(|byte| u8::try_from(byte.as_u64().expect("byte")).expect("byte in 0..=255"))
+                .collect()
+        };
+        for model in ["py_echo", "rust_echo"] {
+            let (status, headers, bytes) = raw_unary(base, model, body).await;
+            assert_eq!(status, expected_status, "{model}/{name} status");
+            for (header, expected) in expected_headers {
+                assert_eq!(
+                    headers.get(header).and_then(|value| value.to_str().ok()),
+                    expected.as_str(),
+                    "{model}/{name} header {header}"
+                );
+            }
+            assert_eq!(bytes.as_ref(), expected_body.as_slice(), "{model}/{name} body");
+        }
+    }
+}
+
+/// Both runtimes must turn `respond` probe requests into the same raw
+/// text/html/redirect wire: status, content-type, location, and body bytes.
+async fn assert_response_helpers_parity(base: &str) {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/response_helpers.json"))
+        .expect("response_helpers fixture is valid JSON");
+    assert_raw_cases(base, &fixture).await;
+}
+
+/// Both runtimes must turn `tensor` probe requests into the same raw binary
+/// wire: octet-stream body bytes plus the dtype/shape headers.
+async fn assert_tensor_raw_parity(base: &str) {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/tensor_raw.json"))
+        .expect("tensor_raw fixture is valid JSON");
+    assert_raw_cases(base, &fixture).await;
+}
+
 /// Write the main echo model pair (Python + Rust), including the shared
 /// custom-config block each runtime parses from its version config.yaml.
 fn write_echo_models(repo: &std::path::Path) {
@@ -40,6 +116,219 @@ fn write_echo_models(repo: &std::path::Path) {
         &format!("max_batch_size: 1\nbatch_timeout: 0.0\nstream: true\n{CUSTOM_CONFIG_YAML}"),
     );
 }
+
+const MODEL_PY: &str = r#"
+import numpy as np
+
+from lite_server import Callback, ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI
+from lite_server.exceptions import HTTPException
+from lite_server.response import (
+    HTMLResponse, PlainTextResponse, RedirectResponse, encode_tensor,
+)
+from lite_server.chat import (
+    ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatResponse,
+    ChatUsage, CompletionChoice, CompletionChunk, CompletionResponse,
+    EmbeddingObject, EmbeddingResponse, EmbeddingUsage,
+)
+
+
+class Audit(Callback):
+    def _mark(self, ctx, name):
+        events = ctx.state.setdefault("audit", [])
+        events.append(name)
+        ctx.response_headers["x-callback-events"] = ",".join(events)
+
+    def before_decode_request(self, ctx):
+        self._mark(ctx, "before_decode_request")
+
+    def after_decode_request(self, ctx):
+        self._mark(ctx, "after_decode_request")
+
+    def after_predict(self, ctx):
+        self._mark(ctx, "after_predict")
+
+    def after_encode_response(self, ctx):
+        self._mark(ctx, "after_encode_response")
+
+
+class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
+    callbacks = (Audit(),)
+    CHAT_CAPABILITIES = {
+        "tools": True,
+        "structured_outputs": True,
+        "logprobs": True,
+    }
+
+    def setup(self, device):
+        self._hits = self.register_metric("parity_hits", "counter")
+        self._custom = self.config.get("custom")
+
+    def metadata(self):
+        return {
+            "inputs": [{"name": "input", "datatype": "INT64", "shape": [-1]}],
+            "outputs": [{"name": "output", "datatype": "INT64", "shape": [-1]}],
+        }
+
+    def _report(self):
+        self.report_metric(self._hits, 1)
+        self.report_accelerator_metrics(
+            "cpu:0",
+            "cpu",
+            utilization_percent=50.0,
+            memory_used_bytes=1024,
+            memory_total_bytes=2048,
+        )
+
+    def predict(self, x, ctx=None):
+        self._report()
+        if isinstance(x, list):
+            return [
+                {"output": item["input"] * 2, "batch_size": len(x)}
+                for item in x
+            ]
+        if x.get("reject"):
+            raise HTTPException(400, "rejected", error_type="invalid_request_error")
+        if x.get("respond") or x.get("tensor") is not None:
+            # Response-helper probes pass through untouched so
+            # encode_response can build the helper response (parity: the
+            # Rust echo backend does the same).
+            return x
+        output = {"output": x["input"] * 2}
+        if x.get("include_config"):
+            output["config"] = self._custom
+        if x.get("include_meta"):
+            output["sequence_id"] = ctx.meta.headers.get("x-sequence-id")
+            output["header"] = ctx.meta.headers.get("x-parity-meta")
+        return output
+
+    def encode_response(self, output, ctx=None):
+        # Opt-in response-helper branches driven by the parity fixtures; the
+        # default passthrough below is unchanged.
+        if isinstance(output, dict):
+            kind = output.get("respond")
+            if kind == "text":
+                return PlainTextResponse(output.get("content", ""))
+            if kind == "html":
+                return HTMLResponse(output.get("content", ""))
+            if kind == "redirect":
+                return RedirectResponse(
+                    output["location"], status_code=output.get("status", 302)
+                )
+            spec = output.get("tensor")
+            if spec is not None:
+                arr = np.frombuffer(
+                    bytes(spec["bytes"]), dtype=np.dtype(spec["dtype"])
+                ).reshape(spec["shape"])
+                return encode_tensor(arr)
+        return output
+
+    def batch(self, inputs):
+        return inputs
+
+    def unbatch(self, outputs):
+        return outputs
+
+    async def stream_predict(self, x, ctx=None):
+        for index in range(3):
+            yield {"chunk": index}
+
+    async def predict_decoupled(self, data, sender, ctx=None):
+        for index in range(3):
+            await sender.send({"chunk": index})
+        await sender.close()
+
+    async def chat(self, request, ctx=None):
+        text = request.messages[-1].content
+        tool_calls = None
+        logprobs = None
+        if request.extra.get("logprobs"):
+            logprobs = {"content": [{"token": "hi", "logprob": -0.1}]}
+        if request.extra.get("tools"):
+            content = None
+            finish = "tool_calls"
+            tool_calls = [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": '{"q":"hi"}'},
+            }]
+        elif (request.extra.get("response_format") or {}).get("type") == "json_object":
+            content = '{"answer":"hi"}'
+            finish = "stop"
+        else:
+            content = f"echo:{text}"
+            finish = "stop"
+        return ChatResponse(
+            id="", created=0, model="",
+            choices=[ChatChoice(
+                index=0,
+                message=ChatMessage(
+                    role="assistant", content=content, tool_calls=tool_calls
+                ),
+                finish_reason=finish,
+                logprobs=logprobs,
+            )],
+            usage=ChatUsage.of(1, 1),
+        )
+
+    async def chat_stream(self, request, ctx=None):
+        logprobs = None
+        if request.extra.get("logprobs"):
+            logprobs = {"content": [{"token": "hi", "logprob": -0.1}]}
+        if request.extra.get("tools"):
+            yield ChatChunk(id="", created=0, model="", choices=[ChatChunkChoice(
+                index=0,
+                delta=ChatDelta(tool_calls=[{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": ""},
+                }]),
+                logprobs=logprobs,
+            )])
+            yield ChatChunk(id="", created=0, model="", choices=[ChatChunkChoice(
+                index=0,
+                delta=ChatDelta(tool_calls=[{
+                    "index": 0,
+                    "function": {"arguments": '{"q":"hi"}'},
+                }]),
+                finish_reason="tool_calls",
+                logprobs=logprobs,
+            )], usage=ChatUsage.of(1, 2))
+            return
+        structured = (
+            (request.extra.get("response_format") or {}).get("type")
+            == "json_object"
+        )
+        for index, content in enumerate(
+            ['{"answer":"hi"}', ""] if structured else ["a", "b"]
+        ):
+            yield ChatChunk(id="", created=0, model="", choices=[ChatChunkChoice(
+                index=0,
+                delta=ChatDelta(content=content),
+                finish_reason="stop" if index == 1 else None,
+                logprobs=logprobs,
+            )], usage=ChatUsage.of(1, 2) if index == 1 else None)
+
+    async def completion(self, request, ctx=None):
+        return CompletionResponse(
+            id="", created=0, model="",
+            choices=[CompletionChoice(
+                index=0, text=f"echo:{request.prompt}", finish_reason="stop")],
+            usage=ChatUsage.of(1, 2),
+        )
+
+    async def completion_stream(self, request, ctx=None):
+        yield CompletionChunk(id="", created=0, model="", choices=[
+            CompletionChoice(index=0, text="echo", finish_reason="stop")],
+            usage=ChatUsage.of(1, 1))
+
+    async def embeddings(self, request, ctx=None):
+        return EmbeddingResponse(
+            model="",
+            data=[EmbeddingObject(index=0, embedding=[0.1, 0.2])],
+            usage=EmbeddingUsage(prompt_tokens=1, total_tokens=1),
+        )
+"#;
 
 const MODEL_BIDI_PY: &str = r#"
 from lite_server import BidiStreamHandler, LitAPI

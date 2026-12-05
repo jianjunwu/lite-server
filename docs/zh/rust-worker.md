@@ -151,6 +151,39 @@ Python 在文件缺失时回退为 `{}` 不同，Rust 对指定但缺失的文�
 内核总会为 Rust 后端传入配置路径，静默使用空配置会掩盖损坏的启动。YAML
 非法或顶层不是映射时也走相同的结构化错误握手和非零退出，错误信息会指明路径。
 
+## Response 快捷构造与裸张量
+
+`encode_response`（以及自定义路由处理器）直接返回 `WorkerResponse`，因此
+状态码、媒体类型和响应头都由模型控制。快捷构造函数与 Python 的响应类一一
+对应（见 [model-authoring.md](model-authoring.md)）：
+
+```rust
+use lite_server_worker::{encode_tensor, WorkerResponse};
+
+// Python: PlainTextResponse("hello") / HTMLResponse("<h1>hi</h1>")
+let text = WorkerResponse::text("hello"); // 200, text/plain
+let html = WorkerResponse::html("<h1>hi</h1>"); // 200, text/html
+
+// Python: RedirectResponse("/login") —— 302 + location 头 + 空 body；
+// 用 with_status 覆盖状态码（301/307/308）。
+let redirect = WorkerResponse::redirect("/login").with_status(307);
+
+// Python: encode_tensor(arr) —— 原始字节 + dtype/shape 头。
+let tensor = encode_tensor(bytes, "<f4", &[2, 3])?;
+```
+
+`encode_tensor` 把（连续的）张量原始字节以 `application/octet-stream`
+发出，并携带 `x-tensor-dtype`（numpy dtype 字符串，如 `"<f4"`）和
+`x-tensor-shape`（逗号分隔的维度）两个响应头，与 Python 的
+`encode_tensor` 逐字节一致。SDK 不解析字节内容，也不引入任何数组依赖。
+空 shape 会被拒绝——逗号分隔的头部无法表达 0 维张量，请先 reshape 为
+`[1]`。这是 unary 二进制透传约定，不是 KServe 的 `TensorOutput` 信封；
+KServe 原生后端继续使用 `kserve` 模块的辅助函数。
+
+任何 unary 响应只要媒体类型不是 JSON，内核就切换为二进制透传：body 原样
+转发（不做 JSON 解析/重编码），`status_code` 和自定义响应头在 HTTP 与
+gRPC 上都会送达客户端。
+
 ## Typed OpenAI：ChatBackend
 
 提供 OpenAI chat 的模型可以实现 `ChatBackend`，而不必手工拼装线路上

@@ -27,6 +27,8 @@ Generated from `tests/parity/worker-parity.toml` by
 | `protocol_kserve` | KServe V2 dataplane | core KServe codec | `PROTOCOLS.KSERVE` | C0, C3 | - |
 | `protocol_native` | native /v2 HTTP surface | core native codec | `PROTOCOLS.NATIVE` | C0, C3 | - |
 | `protocol_openai` | /v1 OpenAI surface | core OpenAI codec | `PROTOCOLS.OPENAI` | C0, C3 | - |
+| `response_helpers` | PlainTextResponse / HTMLResponse / RedirectResponse | WorkerResponse::text / html / redirect | `NONE` | C0, C4 | - |
 | `sequence_tracing` | ctx.meta sequence_id / traceparent | RequestMeta sequence_id / traceparent | `NONE` | C0, C1, C3, C4 | - |
 | `stream` | LitAPI.stream_predict | Backend::stream | `STREAM` | C0, C1, C2, C3, C4 | - |
+| `tensor_raw` | encode_tensor | worker_sdk::encode_tensor | `NONE` | C0, C4 | - |
 | `unary` | LitAPI.decode_request / predict / encode_response | Backend::decode_request / predict / encode_response | `UNARY` | C0, C1, C2, C3, C4 | - |

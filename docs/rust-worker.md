@@ -162,6 +162,41 @@ serving empty settings would hide a broken launch. Invalid YAML and
 non-mapping documents fail through the same structured error handshake and
 nonzero exit, with the path included in the message.
 
+## Response helpers and raw tensors
+
+`encode_response` (and custom route handlers) return a `WorkerResponse`, so
+status, media type, and headers are under model control. The shortcut
+constructors mirror Python's response classes
+([model-authoring.md](model-authoring.md)):
+
+```rust
+use lite_server_worker::{encode_tensor, WorkerResponse};
+
+// Python: PlainTextResponse("hello") / HTMLResponse("<h1>hi</h1>")
+let text = WorkerResponse::text("hello"); // 200, text/plain
+let html = WorkerResponse::html("<h1>hi</h1>"); // 200, text/html
+
+// Python: RedirectResponse("/login") — 302 + location header + empty body;
+// with_status overrides the status (301/307/308).
+let redirect = WorkerResponse::redirect("/login").with_status(307);
+
+// Python: encode_tensor(arr) — raw bytes + dtype/shape headers.
+let tensor = encode_tensor(bytes, "<f4", &[2, 3])?;
+```
+
+`encode_tensor` sends raw (contiguous) tensor bytes as
+`application/octet-stream` with `x-tensor-dtype` (a numpy dtype string such
+as `"<f4"`) and `x-tensor-shape` (comma-separated dims) headers, matching
+Python's `encode_tensor` byte for byte. The SDK never inspects the bytes and
+stays free of array dependencies. An empty shape is rejected — the header
+cannot express 0-d, so reshape to `[1]` first. This is the unary binary
+passthrough convention, not a KServe `TensorOutput` envelope; KServe-native
+backends keep using the `kserve` module helpers.
+
+A non-JSON media type on any unary response switches the core to binary
+passthrough: the body is forwarded verbatim (no JSON parse/re-encode), and
+`status_code` plus custom headers reach the client on both HTTP and gRPC.
+
 ## Typed OpenAI: ChatBackend
 
 Models that serve OpenAI chat can implement `ChatBackend` instead of hand-

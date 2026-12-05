@@ -28,4 +28,7 @@ pub use scrape::{parse_prometheus_text, MetricSample};
 pub use sender::{
     ActiveSequence, BidiChunk, BidiOpen, BidiSender, BidiSession, DecoupledSender, SequenceId,
 };
-pub use wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta, WorkerResponse};
+pub use wire::{
+    encode_tensor, Headers, InboundPayload, InboundRequest, Method, RequestMeta, WorkerResponse,
+    TENSOR_DTYPE_HEADER, TENSOR_SHAPE_HEADER,
+};

@@ -26,6 +26,13 @@ from lite_server.chat import (
     EmbeddingResponse,
     EmbeddingUsage,
 )
+from lite_server.pipeline import serialize_body
+from lite_server.response import (
+    HTMLResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    encode_tensor,
+)
 
 FIXTURE_DIR = Path(__file__).resolve().parents[2] / "tests" / "parity" / "fixtures"
 OPENAI_CAPABILITIES = {
@@ -174,3 +181,53 @@ def test_python_typed_contract_matches_the_fixture(fixture):
         expected = fixture["expect"]["body"]
 
     assert _strip(wire, fields) == _strip(expected, fields)
+
+
+# ---------------------------------------------------------------------------
+# Response helpers / raw tensor fixtures: the Python helper output must match
+# the same fixture the C4 e2e compares both runtimes against.
+# ---------------------------------------------------------------------------
+
+RESPONSE_WIRE_CAPABILITIES = {"response_helpers", "tensor_raw"}
+
+
+def _python_helper_response(body: dict):
+    """Build the Python helper response for a fixture request body, mirroring
+    the echo model's encode_response branches."""
+    kind = body.get("respond")
+    if kind == "text":
+        return PlainTextResponse(body.get("content", ""))
+    if kind == "html":
+        return HTMLResponse(body.get("content", ""))
+    if kind == "redirect":
+        return RedirectResponse(body["location"], status_code=body.get("status", 302))
+    spec = body.get("tensor")
+    if spec is not None:
+        np = pytest.importorskip("numpy")
+        arr = np.frombuffer(bytes(spec["bytes"]), dtype=np.dtype(spec["dtype"])).reshape(
+            spec["shape"]
+        )
+        return encode_tensor(arr)
+    raise AssertionError(f"fixture body has no helper probe: {body}")
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [fixture for fixture in _fixtures() if fixture["capability"] in RESPONSE_WIRE_CAPABILITIES],
+    ids=lambda fixture: fixture["id"],
+)
+def test_python_response_helpers_match_the_fixture(fixture):
+    for case in fixture["cases"]:
+        response = _python_helper_response(case["request"]["body"])
+        expect = case["expect"]
+        assert response.status_code == expect["status"], case["name"]
+        wire_headers = dict(response.headers)
+        wire_headers["content-type"] = response.media_type
+        for header, expected in expect["headers"].items():
+            assert wire_headers.get(header) == expected, f"{case['name']} header {header}"
+        body = serialize_body(response.content)
+        if "body_text" in expect:
+            expected_body = expect["body_text"].encode()
+        else:
+            expected_body = bytes(expect["body_bytes"])
+        assert body == expected_body, f"{case['name']} body"

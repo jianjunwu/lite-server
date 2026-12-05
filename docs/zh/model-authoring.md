@@ -180,6 +180,10 @@ def encode_response(self, output):
     return {"prediction": output.tolist(), "confidence": float(output.max())}
 ```
 
+Rust 后端通过 `WorkerResponse::text`/`html`/`redirect` 和 `encode_tensor`
+获得同样的控制能力（见
+[Rust Worker 后端](rust-worker.md#response-快捷构造与裸张量)）。
+
 ### 可选方法
 
 #### `stream_predict(self, request)`

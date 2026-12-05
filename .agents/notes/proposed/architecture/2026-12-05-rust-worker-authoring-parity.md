@@ -1,4 +1,4 @@
-# Agent Note: Rust worker authoring parity and parsed model config
+# Agent Note: Rust worker authoring parity, parsed config, and response helpers
 
 Status: proposed
 
@@ -15,8 +15,15 @@ receives the launch-derived `WorkerConfig` scalar fields plus the raw
 feature flag would have to re-read and re-parse YAML itself, with divergent
 error behavior and no parity coverage.
 
-The remaining authoring gaps (typed `Response` control, tensor/schema
-declarations, batch ergonomics) are follow-up slices and out of scope here.
+The second gap is response control: a Python model can return
+`PlainTextResponse`/`HTMLResponse`/`RedirectResponse` from any hook or use
+`encode_tensor` to ship a raw tensor as an octet-stream body with
+`x-tensor-dtype`/`x-tensor-shape` headers, while a Rust backend had to
+hand-assemble the status/media-type/header triple on `WorkerResponse` and
+had no sanctioned raw-tensor convention at all.
+
+The remaining authoring gaps (tensor/schema declarations, batch ergonomics)
+are follow-up slices and out of scope here.
 
 ## Proposal
 
@@ -34,9 +41,13 @@ Goals:
 
 Non-goals for this slice:
 
-- `Response`/tensor/schema/batch authoring surfaces (tracked separately).
+- Tensor/schema declarations and batch authoring surfaces (tracked
+  separately).
 - Same-`model.py` compatibility, dynamic Python loading, and any change to
   the wire protocol, proto, or pb2.
+- Python-side features with no worker wiring: `FileResponse`,
+  `BackgroundTask`, cookie auto-merge, and `flush_metrics` are deliberately
+  not mirrored.
 
 ### Parsed model config injection
 
@@ -72,6 +83,44 @@ parity row whose fixture is exercised end to end in
 `tests/worker_parity_e2e.rs` (C4), with both reference models echoing the
 same nested string/number/bool/list keys.
 
+### Response helpers and raw tensor responses
+
+`WorkerResponse` already carries status/media-type/headers, so the helpers
+are pure constructors on the existing type — no HTTP-framework dependency
+enters the SDK, and the underlying `new`/`with_*` API stays the escape
+hatch:
+
+- `WorkerResponse::text(body)` / `WorkerResponse::html(body)`: 200 with
+  `text/plain` / `text/html`, body verbatim — Python's
+  `PlainTextResponse`/`HTMLResponse`.
+- `WorkerResponse::redirect(url)`: 302, `location` header, empty body,
+  `text/plain` — Python's `RedirectResponse`, whose `status_code` parameter
+  maps to the new `with_status` builder (301/307/308).
+- `worker_sdk::encode_tensor(data, dtype, shape)`: raw bytes as
+  `application/octet-stream` with `x-tensor-dtype` (numpy dtype string) and
+  `x-tensor-shape` (comma-joined dims) headers — Python's `encode_tensor`
+  wire exactly. The caller passes bytes/dtype/shape explicitly, so the
+  default build gains no numpy/ndarray/torch dependency and the SDK never
+  inspects the payload. An empty shape returns an internal `BackendError`
+  carrying Python's 0-d guidance (the comma-separated header cannot express
+  it); Python raises `ValueError` at the same point. This is the unary
+  binary-passthrough convention, deliberately distinct from the KServe
+  `TensorOutput` envelope.
+
+Both are re-exported from the `lite-server-worker` facade root. The helpers
+never touch caller-supplied headers: `with_header` appends (duplicate- and
+order-preserving `Headers`), so custom and repeated headers survive.
+
+Coverage: SDK unit tests (C0: text/html/redirect defaults, status override,
+header preservation, non-UTF-8 bytes, multi-dim/empty shapes, 0-d
+rejection), a facade `public_api` compile test, a Python contract test that
+rebuilds each fixture case through the Python helpers
+(`python/tests/test_parity_contract.py`), and the `response_helpers` /
+`tensor_raw` parity rows whose shared fixtures drive the C4 e2e
+comparison of body bytes, status, content-type, location, and the tensor
+headers for both runtimes (opt-in `respond`/`tensor` request keys on the
+paired echo models; default behavior is unchanged).
+
 ## Alternatives considered
 
 **Keep `config_path` only; backends parse YAML themselves.** Rejected: every
@@ -92,6 +141,19 @@ opaque crash instead of an actionable setup error.
 Python.** Rejected for the reasons above; the strictness difference is recorded
 here and in `docs/rust-worker.md`.
 
+**Give the response helpers Python-style keyword arguments (status/headers
+parameters on the constructors).** Rejected: the existing `with_status`/
+`with_media_type`/`with_header` builders already compose, and a second
+configuration style would fork the API. The constructors set only what the
+Python classes own (status, media type, `location`).
+
+**Accept an `ndarray`/tensor value in `encode_tensor`.** Rejected: any typed
+array parameter pulls an array crate into the SDK's default build and the
+facade's public API, and duck-typing torch tensors is impossible in Rust.
+Taking `(bytes, dtype, shape)` keeps the SDK dependency-free; authors with
+an array crate pass its contiguous byte view and its dtype string
+themselves.
+
 ## Acceptance criteria
 
 - `ModelConfig` is exported from `worker-sdk` and the `lite-server-worker`
@@ -103,6 +165,13 @@ here and in `docs/rust-worker.md`.
 - The `custom_config` row exists in `tests/parity/worker-parity.toml` with a
   fixture and C0/C2/C4 coverage; `docs/worker-parity.md` is regenerated by
   `python tools/check_worker_parity.py --write`.
+- `WorkerResponse::text`/`html`/`redirect`, `with_status`, and
+  `encode_tensor` are exported from `worker-sdk` and the
+  `lite-server-worker` facade, and produce byte-identical wire output to the
+  Python helpers.
+- The `response_helpers` and `tensor_raw` rows exist with shared fixtures
+  and C0/C4 coverage (plus the Python contract test), with no new parity
+  exceptions.
 - `docs/rust-worker.md` (and the zh mirror) show reading custom config in
   `setup`; `python tools/verify_agent_notes.py` passes.
 
@@ -119,3 +188,8 @@ here and in `docs/rust-worker.md`.
   struct literals that do not use `..Default::default()`. Accepted before
   0.9.0 freezes the SDK surface; in-repo constructors are updated in the
   same change.
+- **Header multiplicity divergence**: Python's `Response.headers` is a dict,
+  so setting `location` twice keeps one value; the SDK's `Headers` preserves
+  duplicates, so `redirect(url).with_header("location", other)` emits both
+  (first wins on `get`). Accepted: appending is the documented `with_header`
+  semantic, and the constructors themselves never create duplicates.

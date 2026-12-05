@@ -231,6 +231,28 @@ levels = ["C0", "C2", "C4"]
 exceptions = []
 
 [[capability]]
+id = "response_helpers"
+# Authoring-surface response shortcuts: plain text, HTML, and redirects with
+# helper-owned status/media type/location rules.
+python = "PlainTextResponse / HTMLResponse / RedirectResponse"
+rust = "WorkerResponse::text / html / redirect"
+flag = "NONE"
+fixtures = ["response_helpers"]
+levels = ["C0", "C4"]
+exceptions = []
+
+[[capability]]
+id = "tensor_raw"
+# Raw tensor responses: opaque bytes body + x-tensor-dtype/x-tensor-shape
+# headers (the unary binary passthrough, not a KServe TensorOutput).
+python = "encode_tensor"
+rust = "worker_sdk::encode_tensor"
+flag = "NONE"
+fixtures = ["tensor_raw"]
+levels = ["C0", "C4"]
+exceptions = []
+
+[[capability]]
 id = "sequence_tracing"
 python = "ctx.meta sequence_id / traceparent"
 rust = "RequestMeta sequence_id / traceparent"
