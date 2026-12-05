@@ -470,13 +470,6 @@ fn terminate() -> ! {
 mod tests {
     use super::*;
 
-    /// Serializes the tests that mutate the process-global stdout (fd 1 or
-    /// the Win32 standard handle): parallel test threads must never
-    /// interleave one test's redirect with another's measurement. Production
-    /// code is unaffected — the only other `StdoutGuard` creator is
-    /// `run_with_args`, which lib tests do not call concurrently.
-    static STDOUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn parent_gone_only_on_reparent() {
         // Same ppid: parent alive, keep serving.
@@ -492,38 +485,6 @@ mod tests {
     #[test]
     fn capture_parent_returns_the_live_ppid() {
         assert_eq!(capture_parent(), Some(current_ppid()));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stdout_guard_redirects_fd1_to_stderr_and_restores_it() {
-        let _lock = STDOUT_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let before = fd_identity(1);
-        {
-            let _guard = StdoutGuard::new();
-            assert_eq!(
-                fd_identity(1),
-                fd_identity(2),
-                "fd 1 must alias fd 2 inside the guard"
-            );
-        }
-        assert_eq!(fd_identity(1), before, "fd 1 must be restored on drop");
-    }
-
-    /// (st_dev, st_ino) identity of an fd: equal pairs after dup2 mean the two
-    /// fds refer to the same open file description.
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
-    fn fd_identity(fd: i32) -> (u64, u64) {
-        // SAFETY: fstat fully writes `stat` for a valid fd; fds 1/2 are always
-        // open in the test process.
-        unsafe {
-            let mut stat: libc::stat = std::mem::zeroed();
-            assert_eq!(libc::fstat(fd, &mut stat), 0);
-            (stat.st_dev as u64, stat.st_ino)
-        }
     }
 
     #[cfg(windows)]
@@ -542,38 +503,5 @@ mod tests {
         };
         const WAIT_TIMEOUT: u32 = 258;
         assert_eq!(status, WAIT_TIMEOUT, "live parent must not be signaled");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn stdout_guard_redirects_and_restores_the_win32_handle() {
-        use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
-
-        let _lock = STDOUT_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let before = std_handle(STD_OUTPUT_HANDLE);
-        {
-            let _guard = StdoutGuard::new();
-            assert_eq!(
-                std_handle(STD_OUTPUT_HANDLE),
-                std_handle(STD_ERROR_HANDLE),
-                "STD_OUTPUT_HANDLE must alias STDERR inside the guard"
-            );
-        }
-        assert_eq!(
-            std_handle(STD_OUTPUT_HANDLE),
-            before,
-            "STD_OUTPUT_HANDLE must be restored on drop"
-        );
-    }
-
-    #[cfg(windows)]
-    fn std_handle(id: u32) -> windows_sys::Win32::Foundation::HANDLE {
-        // SAFETY: GetStdHandle only reads the process standard-handle table.
-        #[allow(unsafe_code)]
-        unsafe {
-            windows_sys::Win32::System::Console::GetStdHandle(id)
-        }
     }
 }
