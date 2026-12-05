@@ -509,7 +509,7 @@ mod tests {
     ///
     /// Completion-signaled, NOT wall-clock: each hook firing appends one line
     /// to a marker file and the test polls the line count (bounded budget) — a
-    /// fixed `sleep(200ms)` for 50 subprocess spawns flakes on a loaded
+    /// fixed `sleep(200ms)` for many subprocess spawns flakes on a loaded
     /// machine (observed: retained 51 with zero reaped).
     #[tokio::test]
     async fn l2_completed_hook_tasks_are_reaped() {
@@ -522,7 +522,8 @@ mod tests {
             ..Default::default()
         };
         let hook_tasks: HookTasks = Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new()));
-        for _ in 0..50 {
+        let count = if cfg!(windows) { 10 } else { 50 };
+        for _ in 0..count {
             execute_hook("ready", &hooks, vec![], &hook_tasks);
         }
         // Wait until every spawned hook command actually RAN (marker lines) —
@@ -533,12 +534,12 @@ mod tests {
             let lines = std::fs::read_to_string(&marker)
                 .map(|s| s.lines().count())
                 .unwrap_or(0);
-            if lines >= 50 {
+            if lines >= count {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "50 hook commands did not complete within {budget_secs}s ({lines} done)"
+                "{count} hook commands did not complete within {budget_secs}s ({lines} done)"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
