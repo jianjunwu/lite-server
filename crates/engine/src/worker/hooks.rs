@@ -17,6 +17,18 @@ fn replace_hook_vars(template: &str, vars: &[(String, String)]) -> String {
     result
 }
 
+/// Program and flag used to run a hook through the platform shell. Unix
+/// hooks keep `sh -c`; Windows has no `sh`, so hooks run through `cmd /C`
+/// instead of failing to spawn (a spawn failure only surfaces as a warn
+/// log, silently dropping the hook).
+fn shell_invocation() -> (&'static str, &'static str) {
+    if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    }
+}
+
 /// Execute a worker lifecycle hook (shell command + optional HTTP callback).
 /// Both are fire-and-forget: spawned as background tasks, never block the caller.
 /// Tasks are tracked in `hook_tasks` so WorkerManager::shutdown can abort them
@@ -68,6 +80,8 @@ pub fn execute_hook(
     // its own process group so a compound command's grandchildren die with
     // it (kill_on_drop only covers the direct child — shutdown-abort of a
     // compound hook may still leave grandchildren, documented limit).
+    // Windows has no group kill here: timeout/abort kills only the direct
+    // cmd child, so a compound hook's children can outlive it.
     if let Some(cmd) = shell_cmd {
         let resolved = replace_hook_vars(cmd, &vars);
         let hook_name = hook_type.to_string();
@@ -76,10 +90,11 @@ pub fn execute_hook(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .spawn(async move {
+                let (shell, shell_flag) = shell_invocation();
                 #[allow(unused_mut)]
-                let mut command = tokio::process::Command::new("sh");
+                let mut command = tokio::process::Command::new(shell);
                 command
-                    .arg("-c")
+                    .arg(shell_flag)
                     .arg(&resolved)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -223,6 +238,16 @@ mod tests {
         assert_eq!(result, "no placeholders here");
     }
 
+    #[test]
+    fn shell_invocation_matches_platform() {
+        let (program, flag) = shell_invocation();
+        if cfg!(windows) {
+            assert_eq!((program, flag), ("cmd", "/C"));
+        } else {
+            assert_eq!((program, flag), ("sh", "-c"));
+        }
+    }
+
     /// A hung shell hook must not park forever.
     /// The hook timeout (same knob as HTTP hooks) bounds the wait; on
     /// expiry the child is killed and reaped.
@@ -258,6 +283,80 @@ mod tests {
         assert!(
             completed,
             "the hook task must conclude near the timeout, not park on the hung command"
+        );
+    }
+
+    /// Windows counterpart of the timeout bound: the shell hook runs
+    /// through `cmd /C`, and the same hook_http_timeout knob kills the
+    /// direct cmd child. `ping` is the sleeper because `timeout` refuses
+    /// redirected stdin and `sleep` does not exist on cmd. Only the direct
+    /// child is killed — no process-group parity is claimed.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shell_hook_is_bounded_by_timeout_on_windows() {
+        let hooks = crate::config::WorkerHooksConfig {
+            on_ready: Some("ping -n 300 127.0.0.1 > nul".to_string()),
+            hook_http_timeout: 0.2,
+            ..Default::default()
+        };
+        let hook_tasks: HookTasks = Default::default();
+        execute_hook("ready", &hooks, vec![], &hook_tasks);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let completed = loop {
+            {
+                let mut set = hook_tasks.lock().unwrap_or_else(|e| e.into_inner());
+                if set.try_join_next().is_some() {
+                    break true;
+                }
+                if set.is_empty() {
+                    break true;
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(
+            completed,
+            "the hook task must conclude near the timeout, not park on the hung command"
+        );
+    }
+
+    /// A shell hook must actually execute on Windows: before the
+    /// platform-shell split the `sh` spawn failed and the hook was a
+    /// silent no-op. `echo` is a cmd builtin, so success proves the hook
+    /// went through cmd /C.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shell_hook_runs_through_cmd_on_windows() {
+        let tmp = std::env::temp_dir().join(format!("lite-server-hook-win-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let hooks = crate::config::WorkerHooksConfig {
+            on_ready: Some(format!("echo ok> {}", tmp.display())),
+            ..Default::default()
+        };
+        let hook_tasks: HookTasks = Default::default();
+        execute_hook("ready", &hooks, vec![], &hook_tasks);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if tmp.exists() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cmd hook did not create {} within 10s",
+                tmp.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let contents = std::fs::read_to_string(&tmp).unwrap_or_default();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            contents.contains("ok"),
+            "unexpected hook output: {contents}"
         );
     }
 
@@ -371,12 +470,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_shell_hook_runs_command() {
-        // Use a hook that creates a temp file to verify execution
+        // Use a hook that creates a temp file to verify execution. The
+        // command is a shell builtin on each platform: `touch` on unix,
+        // `echo` redirection under cmd on Windows.
         let tmp =
             std::env::temp_dir().join(format!("lite-server-hook-test-{}", std::process::id()));
         let tmp_str = tmp.to_string_lossy().to_string();
+        let command = if cfg!(windows) {
+            format!("echo x> {tmp_str}")
+        } else {
+            format!("touch {tmp_str}")
+        };
         let hooks = crate::config::WorkerHooksConfig {
-            on_ready: Some(format!("touch {}", tmp_str)),
+            on_ready: Some(command),
             ..Default::default()
         };
         // Bound to a variable: dropping the last Arc aborts the JoinSet's
