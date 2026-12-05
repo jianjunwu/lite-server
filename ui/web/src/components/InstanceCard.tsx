@@ -22,7 +22,7 @@ interface InstanceCardProps {
 }
 
 /**
- * L0 instance card (plan §3.2): name + version · base_url · role tag ·
+ * instance card: name + version · base_url · role tag ·
  * status badge · count row (models / versions / workers). No model rows,
  * no RSS/CPU, no traffic — the instance detail page owns those. With hover
  * actions it is a management card; without, it is a link into the detail.

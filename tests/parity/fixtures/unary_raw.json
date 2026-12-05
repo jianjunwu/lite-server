@@ -1,0 +1,16 @@
+{
+  "id": "unary_raw",
+  "kind": "http",
+  "capability": "UNARY",
+  "request": {
+    "method": "POST",
+    "path": "/v2/models/echo/infer",
+    "headers": {"content-type": "application/octet-stream"},
+    "body_base64": "AAEC"
+  },
+  "expect": {
+    "status": 200,
+    "body_base64": "AAEC"
+  },
+  "normalize": ["request_id", "created", "trace_id", "worker_id"]
+}

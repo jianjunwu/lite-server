@@ -146,7 +146,7 @@ class TestBenchmarkEngine:
 
 
 class TestWorkerPoolStructure:
-    """P0: fixed N worker coroutines — no unbounded create_task fan-out."""
+    """Fixed N worker coroutines — no unbounded create_task fan-out."""
 
     @pytest.mark.asyncio
     async def test_task_count_bounded_by_concurrency(self):
@@ -189,7 +189,7 @@ class TestWorkerPoolStructure:
 
 
 class TestGraceDrain:
-    """P0: bounded drain — stop dispatch at deadline, wait in-flight up to grace."""
+    """Bounded drain — stop dispatch at deadline, wait in-flight up to grace."""
 
     @pytest.mark.asyncio
     async def test_inflight_dropped_after_grace(self):
@@ -237,7 +237,7 @@ class TestGraceDrain:
 
 
 class TestStatsContract:
-    """P0: throughput window, sample-size warning, error buckets, payload factory."""
+    """Throughput window, sample-size warning, error buckets, payload factory."""
 
     @pytest.mark.asyncio
     async def test_throughput_uses_measured_window(self):

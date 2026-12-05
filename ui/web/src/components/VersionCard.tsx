@@ -22,7 +22,7 @@ interface VersionCardProps {
   ops?: boolean;
 }
 
-/** L3 version card (plan §3.2), shared by the model detail page and the
+/** version card, shared by the model detail page and the
  * models list expanded region: version + active dot · status · weight bar ·
  * data row (worker r/t · QPS · p99 · RSS · active streams) · actions.
  * Charts live on the version detail page, never in this card. */

@@ -1,0 +1,21 @@
+{
+  "id": "embedding_vector",
+  "kind": "http",
+  "capability": "OPENAI.EMBEDDINGS",
+  "request": {
+    "method": "POST",
+    "path": "/v1/embeddings",
+    "headers": {"content-type": "application/json"},
+    "body": {"model": "echo", "input": ["a"]}
+  },
+  "expect": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "model": "echo",
+      "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+      "usage": {"prompt_tokens": 1, "total_tokens": 1}
+    }
+  },
+  "normalize": []
+}

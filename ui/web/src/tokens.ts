@@ -1,6 +1,6 @@
 /**
  * TS mirror of tokens.css — the single source of px values for inline
- * styles. Keep in sync with tokens.css (.claude/apple-ui-redesign-plan.md §2).
+ * styles. Keep in sync with tokens.css.
  */
 export const SPACE = {
   1: 4,
@@ -19,7 +19,7 @@ export const RADIUS = {
   pill: 980,
 } as const;
 
-/** Section gap in the hero layer (>=80 per plan); data layer uses 5/6. */
+/** Section gap in the hero layer (>=80); data layer uses 5/6. */
 export const SECTION_GAP = SPACE[8];
 
 /** Stagger delay for route-enter reveals (40ms per block). */

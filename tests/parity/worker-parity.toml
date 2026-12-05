@@ -1,0 +1,301 @@
+# Worker parity matrix.
+#
+# This file is the single source of truth for Rust/Python worker parity. The
+# gate (tools/check_worker_parity.py) validates it against the fixture set and
+# the closed exception table, and the generated docs table must stay current.
+#
+# levels: C0 SDK unit, C1 backend contract, C2 worker protocol, C3 server e2e,
+#         C4 Python/Rust normalized wire comparison.
+# exceptions: see the closed table in the parity contract note.
+
+version = 1
+
+[[capability]]
+id = "unary"
+python = "LitAPI.decode_request / predict / encode_response"
+rust = "Backend::decode_request / predict / encode_response"
+flag = "UNARY"
+fixtures = ["unary_json", "unary_raw"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "batch"
+# Python runs batch → predict → unbatch; Rust names the middle step
+# predict_batch because predict stays the per-item operation.
+python = "LitAPI.batch / predict / unbatch"
+rust = "Backend::batch / predict_batch / unbatch"
+flag = "BATCH"
+fixtures = ["unary_json"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "stream"
+python = "LitAPI.stream_predict"
+rust = "Backend::stream"
+flag = "STREAM"
+fixtures = ["stream_tokens"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "bidi"
+python = "BidiStreamHandler.on_open / on_chunk / on_close"
+rust = "Backend::bidi"
+flag = "BIDI"
+fixtures = ["stream_tokens"]
+levels = ["C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "decoupled"
+python = "LitAPI.predict_decoupled + DecoupledSender"
+rust = "Backend::predict_decoupled + DecoupledSender"
+flag = "DECOUPLED"
+fixtures = ["stream_tokens"]
+levels = ["C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "continuous_batching"
+python = "LitAPI.prefill / step / has_finished"
+rust = "Backend::prefill / step / has_finished"
+flag = "CONTINUOUS_BATCHING"
+fixtures = ["stream_tokens"]
+levels = ["C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "cb_sequence_context"
+# Per-sequence CB context: each active sequence carries its own request
+# context (meta/state) and generated-token history; step takes no
+# batch-level context in either runtime, so one sequence's data can never
+# be attributed to the whole batch.
+python = "CBSequence ctx / meta / state / output"
+rust = "ActiveSequence ctx / meta() / state() / generated"
+flag = "NONE"
+fixtures = ["cb_sequence_context"]
+levels = ["C0", "C4"]
+exceptions = []
+
+[[capability]]
+id = "custom_routes"
+python = "@route handlers + ctx.server"
+rust = "Backend::routes / handle_route + ServerProxy"
+flag = "CUSTOM_ROUTES"
+fixtures = ["route_echo"]
+levels = ["C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "callbacks"
+python = "LitAPI data/lifecycle callbacks"
+rust = "Backend callbacks through Callback"
+flag = "CALLBACKS"
+fixtures = ["callback_audit"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "custom_metrics"
+python = "LitAPI.metrics / custom metric specs"
+rust = "MetricsHandle custom metrics"
+flag = "CUSTOM_METRICS"
+fixtures = ["callback_audit"]
+levels = ["C0", "C1", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "accelerator_metrics"
+python = "LitAPI.report_accelerator_metrics"
+rust = "MetricsHandle::report_accelerator"
+flag = "ACCELERATOR_METRICS"
+fixtures = ["callback_audit"]
+levels = ["C0", "C1", "C4"]
+exceptions = []
+
+[[capability]]
+id = "file_changed"
+python = "LitAPI.on_file_changed"
+rust = "Backend::on_file_changed"
+flag = "FILE_CHANGED"
+fixtures = ["file_changed_weights", "file_changed_source_restart"]
+levels = ["C0", "C1", "C3", "C4"]
+exceptions = ["file_changed_source_reload"]
+
+[[capability]]
+id = "protocol_native"
+python = "native /v2 HTTP surface"
+rust = "core native codec"
+flag = "PROTOCOLS.NATIVE"
+fixtures = ["unary_json", "unary_raw"]
+levels = ["C0", "C3"]
+exceptions = []
+
+[[capability]]
+id = "protocol_kserve"
+python = "KServe V2 dataplane"
+rust = "core KServe codec"
+flag = "PROTOCOLS.KSERVE"
+fixtures = ["unary_json"]
+levels = ["C0", "C3"]
+exceptions = []
+
+[[capability]]
+id = "protocol_openai"
+python = "/v1 OpenAI surface"
+rust = "core OpenAI codec"
+flag = "PROTOCOLS.OPENAI"
+fixtures = ["chat_completion"]
+levels = ["C0", "C3"]
+exceptions = []
+
+[[capability]]
+id = "openai_chat"
+python = "ChatAPI.chat"
+rust = "ChatBackend::chat"
+flag = "OPENAI.CHAT"
+fixtures = ["chat_completion"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_stream"
+python = "ChatAPI.chat_stream"
+rust = "ChatBackend::chat_stream"
+flag = "OPENAI.STREAM"
+fixtures = ["chat_stream"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_tools"
+python = "ChatAPI tool_call parsing"
+rust = "ChatBackend tool_call parsing"
+flag = "OPENAI.TOOLS"
+fixtures = ["chat_completion"]
+levels = ["C0", "C1", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_structured_outputs"
+python = "ChatAPI response_format enforcement"
+rust = "ChatBackend response_format enforcement"
+flag = "OPENAI.STRUCTURED_OUTPUTS"
+fixtures = ["chat_completion"]
+levels = ["C0", "C1", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_logprobs"
+python = "ChatAPI logprobs pass-through"
+rust = "ChatBackend logprobs pass-through"
+flag = "OPENAI.LOGPROBS"
+fixtures = ["chat_completion"]
+levels = ["C0", "C1", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_completions"
+python = "CompletionAPI.completion / completion_stream"
+rust = "ChatBackend::completion / completion_stream"
+flag = "OPENAI.COMPLETIONS"
+fixtures = ["completion_text"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "openai_embeddings"
+python = "EmbeddingAPI.embeddings"
+rust = "ChatBackend::embeddings"
+flag = "OPENAI.EMBEDDINGS"
+fixtures = ["embedding_vector"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "error_status"
+python = "HTTPException status/code/headers mapping"
+rust = "BackendError status/code/headers mapping"
+flag = "NONE"
+fixtures = ["error_status"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "lifecycle"
+python = "LitAPI.setup / teardown / warmup"
+rust = "Backend::setup / teardown / warmup"
+flag = "NONE"
+fixtures = ["callback_audit", "lifecycle_state"]
+levels = ["C0", "C1", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "custom_config"
+# Parsed config.yaml injection: Python reads `self.config`; Rust reads the
+# read-only `WorkerConfig::settings` view filled before setup.
+python = "LitAPI.config (parsed config.yaml)"
+rust = "WorkerConfig::settings (ModelConfig)"
+flag = "NONE"
+fixtures = ["custom_config"]
+levels = ["C0", "C2", "C4"]
+exceptions = []
+
+[[capability]]
+id = "response_helpers"
+# Authoring-surface response shortcuts: plain text, HTML, and redirects with
+# helper-owned status/media type/location rules.
+python = "PlainTextResponse / HTMLResponse / RedirectResponse"
+rust = "WorkerResponse::text / html / redirect"
+flag = "NONE"
+fixtures = ["response_helpers"]
+levels = ["C0", "C4"]
+exceptions = []
+
+[[capability]]
+id = "tensor_raw"
+# Raw tensor responses: opaque bytes body + x-tensor-dtype/x-tensor-shape
+# headers (the unary binary passthrough, not a KServe TensorOutput).
+python = "encode_tensor"
+rust = "worker_sdk::encode_tensor"
+flag = "NONE"
+fixtures = ["tensor_raw"]
+levels = ["C0", "C4"]
+exceptions = []
+
+[[capability]]
+id = "json_schema_validation"
+# Built-in JSON Schema validator callback: schemas compile once at
+# construction, the request body is validated before decode, and complete
+# (unary/batch/route) responses after encode; streaming chunks and non-JSON
+# passthrough are skipped. error.message wording is runtime-specific and
+# normalized in the fixture; type/code/param/status compare exactly.
+python = "lite_server.callbacks.JsonSchemaValidator"
+rust = "worker_backend::JsonSchemaValidator (json-schema feature)"
+flag = "NONE"
+fixtures = ["json_schema"]
+levels = ["C0", "C4"]
+exceptions = []
+
+[[capability]]
+id = "sequence_tracing"
+python = "ctx.meta sequence_id / traceparent"
+rust = "RequestMeta sequence_id / traceparent"
+flag = "NONE"
+fixtures = ["unary_json"]
+levels = ["C0", "C1", "C3", "C4"]
+exceptions = []
+
+[[capability]]
+id = "context_stage_stats"
+# ctx.stage / ctx.stream_stats: the pipeline stage tag is set before each
+# stage runs (error hooks read it), and a uni-stream's chunk/byte totals are
+# installed when the run starts consuming and read at on_stream_close.
+python = "ctx.stage / ctx.stream_stats"
+rust = "RequestContext::stage / stream_stats"
+flag = "NONE"
+fixtures = ["context_stage_stats"]
+levels = ["C0", "C1", "C4"]
+exceptions = []

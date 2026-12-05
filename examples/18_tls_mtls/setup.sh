@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Generate a local CA + server + client certificate for the TLS/mTLS example.
-# Idempotent: skips generation once certs/ exists (the server picks up file
+# Idempotent: skips generation once certs exists (the server picks up file
 # changes live, so re-running this script is itself a rotation demo).
 #
 # Uses the two-step req -> x509 -req flow everywhere (with -extfile) so it

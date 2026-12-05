@@ -1,0 +1,94 @@
+//! Batched inference dispatch.
+
+use super::*;
+
+impl<B: Backend> RuntimeState<B> {
+    pub(super) async fn handle_batch(
+        &self,
+        uid: String,
+        meta: Option<&pb::RequestMeta>,
+        batch: pb::BatchRequest,
+    ) -> pb::Response {
+        let mut ctxs = Vec::with_capacity(batch.items.len());
+        let mut requests = Vec::with_capacity(batch.items.len());
+        let mut item_results: Vec<Option<Result<worker_sdk::wire::WorkerResponse, BackendError>>> =
+            (0..batch.items.len()).map(|_| None).collect();
+        let mut valid_indices = Vec::with_capacity(batch.items.len());
+        let base = request_meta(&self.config, meta);
+        // The server has already returned at the deadline; skip the whole
+        // batch rather than run backends nobody is waiting for.
+        if deadline_passed(&base) {
+            return error_response(
+                uid,
+                &BackendError::deadline_exceeded("request deadline elapsed before dispatch"),
+            );
+        }
+
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+        for (index, item) in batch.items.iter().enumerate() {
+            let meta = RequestMeta {
+                request_id: item.uid.clone(),
+                ..base.clone()
+            };
+            // The item ctx exists before the body parse so a malformed item
+            // can still drive on_error with its own context (Python
+            // `_handle_batch` parity).
+            let mut ctx = self.request_context(meta.clone());
+            ctx.mode = RequestMode::Batch;
+            match inbound_payload(item.data.clone(), &meta.headers) {
+                Ok(payload) => {
+                    valid_indices.push(index);
+                    requests.push(InboundRequest { payload, meta });
+                    ctxs.push(ctx);
+                }
+                // A malformed item is a per-item error, not a batch-wide one.
+                Err(error) => {
+                    // Python batch responses ignore on_error replacements:
+                    // hooks still run for observation, but the item stays an
+                    // error.
+                    let _ = pipeline.notify_error(&ctx, &error).await;
+                    item_results[index] = Some(Err(error));
+                }
+            }
+        }
+
+        let results = pipeline.run_batch(requests, &mut ctxs).await;
+        // item_uid → response headers to attach to a failed item (Python
+        // `_merge_err_headers` parity: the item ctx's accumulated headers
+        // ride its error frame).
+        let mut err_headers_map: HashMap<usize, BTreeMap<String, String>> = HashMap::new();
+        for ((index, result), ctx) in valid_indices.into_iter().zip(results).zip(ctxs.iter()) {
+            if result.is_err() && !ctx.response_headers.is_empty() {
+                err_headers_map.insert(index, ctx.response_headers.clone());
+            }
+            item_results[index] = Some(result);
+        }
+
+        let items = batch
+            .items
+            .iter()
+            .zip(item_results)
+            .enumerate()
+            .map(|(index, (item, result))| match result {
+                Some(Ok(response)) => batch_item_ok(item.uid.clone(), response),
+                Some(Err(error)) => {
+                    batch_item_error(item.uid.clone(), &error, err_headers_map.get(&index))
+                }
+                None => batch_item_error(
+                    item.uid.clone(),
+                    &BackendError::internal("batch item was not run"),
+                    None,
+                ),
+            })
+            .collect();
+        pb::Response {
+            uid,
+            metrics: pb_metrics(&self.metrics),
+            payload: Some(pb::response::Payload::Batch(pb::BatchResponse {
+                items,
+                headers: HashMap::new(),
+            })),
+        }
+    }
+}

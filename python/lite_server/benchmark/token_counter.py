@@ -1,8 +1,8 @@
-"""Client-side exact token counting for streaming benchmarks (批次 4, plan §8.2).
+"""Client-side exact token counting for streaming benchmarks.
 
 ``TokenizerCounter`` wraps a ``tokenizers.Tokenizer`` and counts tokens per
 chunk from a configured text field.  Server-reported ``token_count`` chunk
-meta always wins (§8.2 B4) — the tokenizer only fills in when the model
+meta always wins — the tokenizer only fills in when the model
 cannot be modified to report counts.
 
 ``tokenizers`` lives in the ``benchmark`` optional extra (not dev, not
@@ -60,7 +60,7 @@ class TokenizerCounter:
         if not isinstance(meta, dict):
             return None
         if meta.get("token_count") is not None:
-            return None  # server-reported count wins (B4)
+            return None  # server-reported count wins
         if self._field is not None:
             text = meta.get(self._field)
         else:

@@ -373,7 +373,7 @@ describe('ModelDetailPage metrics tab', () => {
 
   it('should_mark_a_chart_unsupported_when_the_instance_omits_that_field', () => {
     loadEcho();
-    // Pre-M3 schema: no ttft/tbt at all → the card explains instead of
+    // Older schema: no ttft/tbt at all → the card explains instead of
     // faking zeros; p99 is present and renders.
     timelineWith({ qps: 1.2, p99_ms: 1.8, queue_depth: 0 });
     renderPage('echo');
@@ -422,7 +422,7 @@ describe('ModelDetailPage metrics tab', () => {
 
   it('should_disable_ranges_beyond_the_instances_retention_window', async () => {
     loadEcho();
-    // M3 instance: 5-minute retention via X-Timeline-* headers.
+    // Instance: 5-minute retention via X-Timeline-* headers.
     mockTimelineAll.data = {
       snapshots: [],
       coverageSeconds: 300,

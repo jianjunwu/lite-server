@@ -1,4 +1,4 @@
-/** Schema metadata driving the model config view (admin-enhancement §3.4).
+/** Schema metadata driving the model config view.
  * Field semantics live HERE, not in the API: the GET endpoint returns a
  * generic tree, so a future config restructure only touches this table.
  * Keys not listed here fall into the "advanced" bucket untouched.
@@ -16,7 +16,7 @@ export interface ConfigFieldMeta {
   /** Server-side default (Rust `ModelConfig::default()`), shown as the
    * placeholder of unset fields. */
   defaultValue?: unknown;
-  /** Dangerous at edit time (M2 asks for confirmation): device placement,
+  /** Dangerous at edit time (asks for confirmation): device placement,
    * accelerator switch, lifecycle hooks. */
   danger?: boolean;
 }

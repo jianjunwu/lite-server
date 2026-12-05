@@ -1,4 +1,4 @@
-"""Process-tree resource sampling (plan §2.7): RSS/CPU of the server +
+"""Process-tree resource sampling: RSS/CPU of the server +
 workers, sampled during the measurement window."""
 
 import os
@@ -9,12 +9,12 @@ from lite_server.profile.process import sample_process_cpu_percent
 
 class TestCpuSampler:
     def test_cpu_percent_reflects_actual_usage_between_calls(self):
-        # AUDIT B2 (pure-function assumption): sample_process_cpu_percent
+        # sample_process_cpu_percent
         # builds a NEW psutil.Process instance on every call. psutil's
         # cpu_percent(interval=None) is documented to return a meaningless
         # 0.0 on an instance's FIRST call — with a fresh instance every time,
         # every sample is 0.0, so cpu_mean is always 0.0 (silent fake data,
-        # the exact failure mode plan §0.1 exists to eradicate).
+        # the exact failure mode to eradicate).
         sample_process_cpu_percent(os.getpid())  # prime any caches
         samples = []
         for _ in range(2):

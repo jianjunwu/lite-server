@@ -1,0 +1,21 @@
+{
+  "id": "callback_audit",
+  "kind": "callback",
+  "capability": "CALLBACKS",
+  "request": {
+    "method": "POST",
+    "path": "/v2/models/echo/infer",
+    "body": {"input": 1}
+  },
+  "expect": {
+    "events": [
+      "before_decode_request",
+      "after_decode_request",
+      "before_predict",
+      "after_predict",
+      "before_encode_response",
+      "after_encode_response"
+    ]
+  },
+  "normalize": []
+}

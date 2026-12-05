@@ -1,4 +1,4 @@
-"""Per-instance role grants (M2): store, guard enforcement, management API."""
+"""Per-instance role grants: store, guard enforcement, management API."""
 
 import httpx
 import pytest
@@ -210,7 +210,7 @@ def test_should_audit_grant_changes(ctx):
     assert entries[0]["detail"] == {"instance_id": "prod", "role": "viewer"}
 
 
-# ---- M5: instance config read (GET /v2/server/config) ----
+# ---- instance config read (GET /v2/server/config) ----
 
 def test_should_let_viewer_read_server_config(ctx):
     # No model segment in the path, so the model whitelist never engages;

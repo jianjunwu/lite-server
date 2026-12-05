@@ -19,7 +19,7 @@ const PlaygroundPage = lazy(() => import('./pages/PlaygroundPage').then((m) => (
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 const InstanceDetailPage = lazy(() => import('./pages/InstanceDetailPage').then((m) => ({ default: m.InstanceDetailPage })));
 
-/** /metrics is retired (hierarchy plan §6): the same capabilities live on
+/** /metrics is retired: the same capabilities live on
  * the model detail page. Preserve the ?i= pin so "I want model metrics"
  * lands on the right instance's model list. */
 function MetricsRedirect() {

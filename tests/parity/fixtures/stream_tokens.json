@@ -1,0 +1,20 @@
+{
+  "id": "stream_tokens",
+  "kind": "stream",
+  "capability": "STREAM",
+  "request": {
+    "method": "POST",
+    "path": "/events/echo",
+    "body": {"input": "hi"}
+  },
+  "expect": {
+    "status": 200,
+    "media_type": "text/event-stream",
+    "frames": [
+      {"data": "a"},
+      {"data": "b"},
+      {"kind": "done"}
+    ]
+  },
+  "normalize": ["request_id", "created", "trace_id", "worker_id"]
+}

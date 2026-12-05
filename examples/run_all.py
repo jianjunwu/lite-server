@@ -51,9 +51,9 @@ Examples:
 """
 
 
-# ---------------------------------------------------------------------------
+#
 # HTTP helpers
-# ---------------------------------------------------------------------------
+#
 
 def http_json(method, path, body=None, headers=None, timeout=10,
               base=BASE, context=None):
@@ -122,9 +122,9 @@ def read_sse(path, body, want_lines=4, deadline_s=8.0):
     return count
 
 
-# ---------------------------------------------------------------------------
+#
 # Server lifecycle
-# ---------------------------------------------------------------------------
+#
 
 def run_setup(example):
     """Run example/setup.sh (if present) before the server starts. Used by
@@ -182,10 +182,10 @@ def stop_server(proc):
     time.sleep(1.0)
 
 
-# ---------------------------------------------------------------------------
+#
 # Per-example checks — each mirrors its README's expected output.
 # Returns (ok: bool, detail: str).
-# ---------------------------------------------------------------------------
+#
 
 def check_01():
     st, r = http_json("POST", "/v2/models/echo/infer", {"input": 21})
@@ -559,7 +559,7 @@ def check_12():
 
 def check_13():
     # Bidirectional streaming runs over gRPC (the /stream WebSocket path is
-    # server-side only).  Open a bidi session, send two chunks, close.
+    # server-side only). Open a bidi session, send two chunks, close.
     import grpc.aio
     from lite_server.proto import BidiChunk, BidiData, BidiOpen, BidiClose
 
@@ -1167,9 +1167,9 @@ SPECS = {
 }
 
 
-# ---------------------------------------------------------------------------
+#
 # Driver
-# ---------------------------------------------------------------------------
+#
 
 def run_one(example, timeout=45, verbose=False):
     spec = SPECS[example]

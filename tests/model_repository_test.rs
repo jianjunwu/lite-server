@@ -1,9 +1,11 @@
-//! End-to-end coverage for the model repository upload/download surface
-//! (.claude/model-upload-and-retire-plan.md, batches 0-2).
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
+//! End-to-end coverage for the model repository upload/download surface.
 //!
 //! `test_upload_lma_places_files_and_loads_model` and
-//! `test_upload_lma_reports_load_failure` guard the `.lma` upload fix
-//! (plan part 1); the raw round-trips guard F7.1/F7.2.
+//! `test_upload_lma_reports_load_failure` guard the `.lma` upload fix;
+//! the raw round-trips guard byte-identical download and LMA unpack.
 
 use serde_json::json;
 use std::process::{Command, Stdio};
@@ -13,24 +15,20 @@ use tokio::time::sleep;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/lite-server-core")
 }
 
-/// Per-process monotonic port allocator (same scheme as integration_test.rs):
-/// no two concurrent tests share a port, so `kill_stale_servers` can only
-/// ever hit this test's own stale server from a previously crashed run.
+/// Per-process monotonic port allocator over block 20000-20099 (same scheme
+/// as integration_test.rs): no two concurrent tests share a port, so
+/// `kill_stale_servers` can only ever hit this test's own stale server from a
+/// previously crashed run.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(20000);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20100, "repository port range 20000-20099 exhausted");
+    p
 }
 
 fn kill_stale_servers(port: u16) {
@@ -70,7 +68,7 @@ impl Drop for ServerGuard {
 fn start_server(args: &[&str]) -> ServerGuard {
     let mut cmd = Command::new(lite_server_bin());
     cmd.arg("serve")
-        .current_dir(project_root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         // Nobody reads the child's stdout: a pipe would fill its 64KB buffer
         // and block the server on write (same rationale as integration_test.rs).
         .stdout(Stdio::null())
@@ -257,7 +255,7 @@ class TestAPI(LitAPI):
         return {"result": output}
 "#;
 
-/// Plan part 1: uploading a `.lma` must place files under {name}/{v}
+/// Uploading a `.lma` must place files under {name}/{v}
 /// (no nested version directory), auto-load on ?load=true, and report the
 /// real load outcome in `loaded`.
 #[tokio::test]
@@ -347,7 +345,7 @@ async fn test_upload_lma_places_files_and_loads_model() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// Plan part 1: when auto-load after upload fails, the response must say so
+/// When auto-load after upload fails, the response must say so
 /// (loaded=false + load_error) instead of echoing the ?load= query param.
 #[tokio::test]
 async fn test_upload_lma_reports_load_failure() {
@@ -400,7 +398,7 @@ async fn test_upload_lma_reports_load_failure() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// F7.1: raw upload → single-file download must return byte-identical content.
+/// Raw upload → single-file download must return byte-identical content.
 #[tokio::test]
 async fn test_raw_upload_single_file_download_byte_identical() {
     let tmp = std::env::temp_dir().join(format!(
@@ -454,7 +452,7 @@ async fn test_raw_upload_single_file_download_byte_identical() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// F7.2: raw upload → whole-directory .lma download → CLI unpack must
+/// Raw upload → whole-directory .lma download → CLI unpack must
 /// validate and reproduce the uploaded files.
 #[tokio::test]
 async fn test_raw_upload_lma_download_unpack_matches_manifest() {
@@ -545,7 +543,7 @@ async fn test_raw_upload_lma_download_unpack_matches_manifest() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-// ===== G1: delete-version coverage (plan part 2, batch 1) =====
+// ===== delete-version coverage =====
 
 /// Poll the versioned ready endpoint until `ready: true` or the deadline.
 async fn wait_until_ready(base: &str, model: &str, version: &str, timeout_secs: u64) -> bool {
@@ -612,7 +610,7 @@ fn any_process_matches(needle: &str) -> bool {
     }
 }
 
-/// G1: deleting a loaded version must stop the worker, remove the version
+/// Deleting a loaded version must stop the worker, remove the version
 /// directory, and drop it from the registry (list_versions 404) and the
 /// repository index. Re-uploading the same version afterwards must load
 /// cleanly — proving no orphan worker still holds the ZMQ socket.
@@ -662,7 +660,7 @@ async fn test_delete_loaded_version_stops_worker_and_removes_files() {
         "worker process must be running before delete"
     );
 
-    // v1 is the only (hence active) version — E3 requires force.
+    // V1 is the only (hence active) version — requires force.
     let resp = delete_version(&base, "mymodel", "1", true).await;
     let status = resp.status();
     let body = resp.text().await.unwrap();
@@ -750,9 +748,9 @@ async fn test_delete_loaded_version_stops_worker_and_removes_files() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// G1/E3: deleting the active version with ?force=true must fall back to
-/// another ready version (activation is a requirement the plan fixes in a
-/// later step; force is accepted here because it just deletes today).
+/// Deleting the active version with ?force=true must fall back to
+/// another ready version (activation is not handled here; force is
+/// accepted because it just deletes today).
 #[tokio::test]
 async fn test_delete_active_version_with_force_falls_back_to_other_ready() {
     let tmp = std::env::temp_dir().join(format!(
@@ -838,7 +836,7 @@ async fn test_delete_active_version_with_force_falls_back_to_other_ready() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// E3: deleting the active version without ?force=true must be refused
+/// Deleting the active version without ?force=true must be refused
 /// with 409 (accident protection); ?force=true proceeds.
 #[tokio::test]
 async fn test_delete_active_version_requires_force() {
@@ -911,7 +909,7 @@ async fn test_delete_active_version_requires_force() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// E2: batch retire with `{"keep": N}` deletes the lowest versions,
+/// Batch retire with `{"keep": N}` deletes the lowest versions,
 /// semver-lenient (10 > 2 > 1), keeping the N highest.
 #[tokio::test]
 async fn test_delete_versions_keep_preserves_latest() {
@@ -968,7 +966,7 @@ async fn test_delete_versions_keep_preserves_latest() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// E2+E3: a batch containing the active version without force must report
+/// A batch containing the active version without force must report
 /// it in `failed` (with the force explanation) while deleting the rest.
 #[tokio::test]
 async fn test_delete_versions_list_reports_partial_failure_for_active() {
@@ -1050,7 +1048,7 @@ async fn test_delete_versions_list_reports_partial_failure_for_active() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// E2: invalid batch requests are 400 (keep must be >= 1; each listed
+/// Invalid batch requests are 400 (keep must be >= 1; each listed
 /// version must pass validate_version; one of keep/versions is required).
 #[tokio::test]
 async fn test_delete_versions_invalid_request_is_400() {
@@ -1088,7 +1086,7 @@ async fn test_delete_versions_invalid_request_is_400() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// E1: model-level delete — force required while an active version exists;
+/// Model-level delete — force required while an active version exists;
 /// force removes the whole model directory and the linked artifacts
 /// (.artifacts/<name>_v*.lma + root <name>_v*.lma).
 #[tokio::test]
@@ -1100,7 +1098,7 @@ async fn test_delete_model_removes_directory_and_linked_artifacts() {
     let repo = tmp.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    // v1 via .lma (F10a keeps it in .artifacts/), v2 raw.
+    // v1 via .lma (keeps it in .artifacts), v2 raw.
     let src = tmp.join("src").join("mymodel");
     let v1 = src.join("1");
     std::fs::create_dir_all(&v1).unwrap();
@@ -1160,7 +1158,7 @@ async fn test_delete_model_removes_directory_and_linked_artifacts() {
     std::fs::write(repo.join("mymodel_v1.lma"), &lma_bytes).unwrap();
     assert!(
         repo.join(".artifacts").join("mymodel_v1.lma").exists(),
-        "F10a must keep the artifact"
+        "the artifact must be kept"
     );
 
     // Without force → 409 (an active version exists).
@@ -1226,7 +1224,7 @@ async fn test_delete_model_removes_directory_and_linked_artifacts() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// F7.3: full loop — upload .lma → download .lma → delete → re-upload the
+/// Full loop — upload .lma → download .lma → delete → re-upload the
 /// downloaded artifact → files land without nesting and match the originals.
 #[tokio::test]
 async fn test_lma_upload_download_reupload_round_trip() {
@@ -1273,7 +1271,7 @@ async fn test_lma_upload_download_reupload_round_trip() {
         "no nesting after upload"
     );
 
-    // Download the whole version as .lma (repacked — F10b serves the
+    // Download the whole version as .lma (repacked — serves the
     // original only in a later step).
     let client = reqwest::Client::new();
     let dl = client
@@ -1322,7 +1320,7 @@ async fn test_lma_upload_download_reupload_round_trip() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// F8: model-level upload — the version comes from the package manifest,
+/// Model-level upload — the version comes from the package manifest,
 /// and ?load=true must bring the model up ready.
 #[tokio::test]
 async fn test_model_level_upload_lma_loads_model() {
@@ -1400,7 +1398,7 @@ async fn test_model_level_upload_lma_loads_model() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// E4: the drift endpoint exists and reports empty groups on a fresh repo
+/// The drift endpoint exists and reports empty groups on a fresh repo
 /// (read-only; detailed semantics covered by mod tests).
 #[tokio::test]
 async fn test_drift_endpoint_returns_empty_groups_on_fresh_repo() {
@@ -1431,7 +1429,7 @@ async fn test_drift_endpoint_returns_empty_groups_on_fresh_repo() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// E1: deleting a model that never existed is an idempotent success.
+/// Deleting a model that never existed is an idempotent success.
 #[tokio::test]
 async fn test_delete_model_nonexistent_is_idempotent() {
     let tmp = std::env::temp_dir().join(format!(
@@ -1465,7 +1463,7 @@ async fn test_delete_model_nonexistent_is_idempotent() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// G1: deleting a version that never existed is an idempotent success.
+/// Deleting a version that never existed is an idempotent success.
 #[tokio::test]
 async fn test_delete_nonexistent_version_is_idempotent() {
     let tmp = std::env::temp_dir().join(format!(
@@ -1498,7 +1496,7 @@ async fn test_delete_nonexistent_version_is_idempotent() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// G1: in auto mode the watcher must not resurrect a version deleted via
+/// In auto mode the watcher must not resurrect a version deleted via
 /// the endpoint — the version directory is gone, so reconcile has nothing
 /// to load.
 #[tokio::test]
@@ -1533,7 +1531,7 @@ async fn test_delete_in_auto_mode_does_not_resurrect() {
         "watcher must load the model"
     );
 
-    // The watcher auto-activates the first loaded version — E3 needs force.
+    // The watcher auto-activates the first loaded version — needs force.
     let resp = delete_version(&base, "mymodel", "1", true).await;
     let status = resp.status();
     let body = resp.text().await.unwrap();
@@ -1565,8 +1563,8 @@ async fn test_delete_in_auto_mode_does_not_resurrect() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// G5: deleting a version must remove the linked artifacts — the
-/// scanner-placed root `.lma` and the F10a `.artifacts/` copy — so a
+/// Deleting a version must remove the linked artifacts — the
+/// scanner-placed root `.lma` and the `.artifacts/` copy — so a
 /// restart with a fresh `seen` set cannot resurrect the version via
 /// auto-unpack.
 #[tokio::test]
@@ -1580,7 +1578,7 @@ async fn test_delete_version_removes_linked_artifacts_and_survives_restart() {
     let repo = tmp.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    // Pack a real model and upload the .lma (F10a keeps it in .artifacts/).
+    // Pack a real model and upload the .lma (keeps it in .artifacts).
     let src = tmp.join("src").join("mymodel");
     let v1 = src.join("1");
     std::fs::create_dir_all(&v1).unwrap();
@@ -1617,14 +1615,14 @@ async fn test_delete_version_removes_linked_artifacts_and_survives_restart() {
     );
     assert!(
         repo.join(".artifacts").join("mymodel_v1.lma").exists(),
-        "F10a must keep the original artifact"
+        "the original artifact must be kept"
     );
 
     // Simulate an ops-placed artifact at the repo root (explicit mode has
     // no reconcile task, so it stays put while this server runs).
     std::fs::write(repo.join("mymodel_v1.lma"), &lma_bytes).unwrap();
 
-    // v1 is the only (hence active) version — E3 requires force.
+    // V1 is the only (hence active) version — requires force.
     let resp = delete_version(&base, "mymodel", "1", true).await;
     let status = resp.status();
     let body = resp.text().await.unwrap();
@@ -1634,14 +1632,14 @@ async fn test_delete_version_removes_linked_artifacts_and_survives_restart() {
         !repo.join("mymodel").join("1").exists(),
         "version dir must be deleted"
     );
-    // G5: linked cleanup — RED until implemented.
+    // Linked cleanup — RED until implemented.
     assert!(
         !repo.join("mymodel_v1.lma").exists(),
-        "root .lma must be deleted with the version (G5)"
+        "root .lma must be deleted with the version"
     );
     assert!(
         !repo.join(".artifacts").join("mymodel_v1.lma").exists(),
-        ".artifacts copy must be deleted with the version (G5)"
+        ".artifacts copy must be deleted with the version"
     );
 
     // Restart against the same repo in auto mode: with the linked

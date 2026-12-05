@@ -71,7 +71,7 @@ def _upstream_headers(request: Request, inst) -> dict[str, str]:
         headers["x-admin-key"] = inst.admin_key
     else:
         headers.pop("x-admin-key", None)
-    # BFF-asserted identity for the instance's audit trail (M2). Set from
+    # BFF-asserted identity for the instance's audit trail. Set from
     # the authenticated session, never from the browser (stripped above).
     user = getattr(request.state, "user", None)
     if user and user.get("username"):
@@ -91,13 +91,13 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
     # `.../versions/1/../2` must not skip the version-ownership rule.
     tail = ownership.normalize_tail(tail)
 
-    # Ownership policy (M2): version/session-scoped authorization, run after
+    # Ownership policy: version/session-scoped authorization, run after
     # the auth guard has populated request.state.user. Inactive when the app
     # has no user store (single-user local mode).
     user = getattr(request.state, "user", None)
     store = getattr(request.app.state, "user_store", None)
     if store is not None and user is not None:
-        # Model whitelist (M3) runs before ownership: it decides whether the
+        # Model whitelist runs before ownership: it decides whether the
         # caller may touch this model at all on this instance.
         model = ownership.parse_model_path(tail)
         if model is not None:
@@ -145,7 +145,7 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
 
     headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _STRIP_RESPONSE}
 
-    # Model whitelist read filtering (M3): small-JSON list responses (model
+    # Model whitelist read filtering: small-JSON list responses (model
     # lists, repo scan, timeline/alerts/health/info/drift) are buffered and
     # stripped of models the caller has no grant for.
     if (store is not None and user is not None

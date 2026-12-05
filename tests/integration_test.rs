@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 use serde_json::{json, Value};
 use serial_test::serial;
 use std::process::{Child, Command, Stdio};
@@ -8,43 +11,40 @@ use tokio::time::sleep;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-// ---------------------------------------------------------------------------
+//
 // Helpers
-// ---------------------------------------------------------------------------
+//
 
 fn project_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
 fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
+    project_root().join("target/debug/lite-server-core")
 }
 
 /// Hand out a monotonically-unique TCP port for a dedicated-server test.
 ///
-/// `kill_stale_on_port` pre-emptively `SIGKILL`s any `lite-server` holding the
-/// port. If two tests shared a fixed port and ran at once — and a `#[serial]`
-/// test is only excluded from *other serial* tests, not from non-serial ones —
-/// one test's `kill_stale_on_port` would murder the other's live server
-/// mid-flight. Under default-thread parallelism that surfaces as a server
-/// dying mid-test and, depending on timing, a hang the runner `SIGKILL`s with
-/// no FAILED line.
+/// The 19000-19999 block belongs exclusively to this integration binary, and
+/// the counter makes each allocation unique within its process. The file-level
+/// parallel runner starts only one process for this target, so a sibling target
+/// can never allocate from this block.
 ///
-/// A per-process monotonic allocator guarantees no two concurrent tests ever
-/// share a port, so `kill_stale_on_port` can only ever find THIS test's own
-/// stale server (a previous crashed run reused the same reset counter value),
-/// never a sibling's. The counter resets each process; a stale server left by
-/// a crashed run is reclaimed by the next run's `kill_stale_on_port` on the
-/// same number.
+/// `kill_stale_on_port` pre-emptively `SIGKILL`s any `lite-server` holding the
+/// port. Disjoint target blocks ensure this can only find a stale server from
+/// a previous crashed run of this target, never a sibling target's live server.
+/// Without that ownership, concurrent cleanup could kill a server mid-test and,
+/// depending on timing, hang the runner with no FAILED line.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    // Above every fixed port still baked into server_yaml literals (18020-18391)
-    // and below the macOS/Linux ephemeral ranges.
+    // Block 19000-19999: above every fixed port still baked into server_yaml
+    // literals (18020-18391) and below the macOS/Linux ephemeral ranges. The
+    // block is wide because the allocator-uniqueness pins at the bottom of
+    // this file draw ~770 numbers from the same counter.
     static NEXT: AtomicU16 = AtomicU16::new(19000);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20000, "integration port range 19000-19999 exhausted");
+    p
 }
 
 fn start_server(args: &[&str]) -> std::process::Child {
@@ -158,7 +158,7 @@ class TestAPI(LitAPI):
     )
     .unwrap();
 
-    // bin_model: unary binary passthrough (P1) — encode_response declares a
+    // bin_model: unary binary passthrough — encode_response declares a
     // non-JSON media_type and returns raw bytes; the server must forward them
     // verbatim instead of JSON-parsing (which collapses non-JSON to `{}`).
     let bin_dir = tmp.join("bin_model/1");
@@ -192,7 +192,7 @@ class BinAPI(LitAPI):
 
     // ord_model: multi-key JSON response. The unary JSON path re-encodes via
     // serde_json (BTreeMap → sorted keys); byte-identity of that output is
-    // pinned by test_unary_json_response_byte_identical so the P1 passthrough
+    // pinned by test_unary_json_response_byte_identical so the passthrough
     // change cannot silently alter the JSON path.
     let ord_dir = tmp.join("ord_model/1");
     std::fs::create_dir_all(&ord_dir).unwrap();
@@ -224,7 +224,7 @@ class OrdAPI(LitAPI):
 
     // raw_echo_model: accepts raw bytes requests (application/octet-stream)
     // and echoes the byte length back as JSON — end-to-end proof that the
-    // Content-Type dispatch reaches the worker with raw bytes intact (D9).
+    // Content-Type dispatch reaches the worker with raw bytes intact.
     let raw_echo_dir = tmp.join("raw_echo_model/1");
     std::fs::create_dir_all(&raw_echo_dir).unwrap();
     std::fs::write(
@@ -256,7 +256,7 @@ class RawEchoAPI(LitAPI):
     .unwrap();
 
     // batch_model: max_batch_size=2 so concurrent requests aggregate into
-    // one BatchRequest.  predict() records the aggregated batch size in each
+    // one BatchRequest. predict() records the aggregated batch size in each
     // item's body; encode_response() gives the "bad" item its own 400 status
     // and X-Item header.
     let batch_dir = tmp.join("batch_model/1");
@@ -328,7 +328,7 @@ class PolicyAPI(LitAPI):
     )
     .unwrap();
 
-    // route_model: declares @route custom routes (phase 2). /status, /pets/{id}
+    // route_model: declares @route custom routes. /status, /pets/{id}
     // (path params), /echo (POST body). The shadow @route.post("/infer") hits a
     // reserved leaf and must be skipped at ingest so it never shadows inference.
     let route_dir = tmp.join("route_model/1");
@@ -367,30 +367,30 @@ class RouteAPI(LitAPI):
     def shadow(self, ctx):
         return {"shadowed": True}
 
-    @route.get("/livez")  # root probe lives at /livez — no model-namespace collision (B3)
+    @route.get("/livez")  # root probe lives at /livez — no model-namespace collision
     def livez(self, ctx):
         return {"alive": True}
 
     @route.get("/models")
     def models(self, ctx):
-        # ctx.server: live registry of the hosting server (phase 2b)
+        # ctx.server: live registry of the hosting server
         return {"loaded": ctx.server.registry.list_loaded()}
 
     @route.post("/call_test_model")
     async def call_test_model(self, ctx):
-        # cross-model inference through ctx.server (phase 2b)
+        # cross-model inference through ctx.server
         out = await ctx.server.inference.infer("test_model", {"input": 7})
         return {"test_model_out": out}
 
     @route.post("/call_self")
     async def call_self(self, ctx):
-        # self-inference must raise ValueError (deadlock guard, phase 2b)
+        # self-inference must raise ValueError (deadlock guard)
         out = await ctx.server.inference.infer("route_model", {"input": 7})
         return {"self_out": out}
 
     @route.get("/ticks")
     def ticks(self, ctx):
-        # StreamingResponse: SSE framing by default media type (phase 3)
+        # StreamingResponse: SSE framing by default media type
         from lite_server.response import StreamingResponse
 
         async def gen():
@@ -401,7 +401,7 @@ class RouteAPI(LitAPI):
 
     @route.get("/download")
     def download(self, ctx):
-        # non-SSE media type: chunk bytes pass through verbatim (phase 3)
+        # non-SSE media type: chunk bytes pass through verbatim
         from lite_server.response import StreamingResponse
 
         return StreamingResponse(
@@ -451,7 +451,7 @@ class RouteAPI(LitAPI):
     )
     .unwrap();
 
-    // decoupled_model: implements predict_decoupled (P9-1) — pushes N chunks
+    // decoupled_model: implements predict_decoupled — pushes N chunks
     // (N = input) then closes. Used by the gRPC DecoupledInfer integration test.
     let decoupled_dir = tmp.join("decoupled_model/1");
     std::fs::create_dir_all(&decoupled_dir).unwrap();
@@ -485,8 +485,8 @@ class DecoupledAPI(LitAPI):
     )
     .unwrap();
 
-    // warmup_model (P-WARM): same logic as test_model (doubles input) but with
-    // warmup enabled — M7 多样本：sample1 ×2 + sample2 ×1 = 3 dummy inferences
+    // warmup_model: same logic as test_model (doubles input) but with
+    // warmup enabled — multi-sample: sample1 ×2 + sample2 ×1 = 3 dummy inferences
     // must complete before the version becomes Ready. Proves warmup runs the
     // real predict path (multi-sample loop) and still serves traffic afterward.
     let warmup_dir = tmp.join("warmup_model/1");
@@ -516,7 +516,7 @@ class WarmupAPI(LitAPI):
         "{\"input\": 5}\n",
     )
     .unwrap();
-    // M7 多样本：第二个样本文件（不同输入形状），iterations 缺省 1。
+    // Multi-sample: the second sample file (different input shape), iterations defaults to 1.
     std::fs::write(
         warmup_dir.join("warmup").join("input_batch.json"),
         "{\"input\": [5, 6, 7]}\n",
@@ -528,7 +528,7 @@ class WarmupAPI(LitAPI):
     )
     .unwrap();
 
-    // warmup_fail_model (P-WARM / D33): warmup enabled but dummy_input_ref
+    // warmup_fail_model: warmup enabled but dummy_input_ref
     // points to a missing file → run_warmup fails reading it → the version is
     // marked Failed with last_failure, never serving.
     let warmup_fail_dir = tmp.join("warmup_fail_model/1");
@@ -559,9 +559,9 @@ class WarmupFailAPI(LitAPI):
     )
     .unwrap();
 
-    // ws_probe_model (B2): reports how the worker dispatched the first WS
+    // ws_probe_model: reports how the worker dispatched the first WS
     // frame — raw bytes vs parsed JSON — plus the content-type it saw in
-    // meta.headers, so tests can pin the E3/E4 dispatch and CT normalization.
+    // meta.headers, so tests can pin the dispatch and CT normalization.
     let ws_probe_dir = tmp.join("ws_probe_model/1");
     std::fs::create_dir_all(&ws_probe_dir).unwrap();
     std::fs::write(
@@ -700,9 +700,9 @@ async fn unload_model(base: &str, model: &str, version: &str) {
         .await;
 }
 
-// ---------------------------------------------------------------------------
-// P4-2 graceful-shutdown helpers (unix)
-// ---------------------------------------------------------------------------
+//
+// Graceful-shutdown helpers (unix)
+//
 
 /// A model whose `predict` sleeps `sleep_secs` — used to keep an RPC in-flight
 /// across a SIGTERM so drain / abort behavior is observable. `slow_model/1`
@@ -749,7 +749,7 @@ class SlowAPI(LitAPI):
     tmp
 }
 
-/// A model with a `bidi_stream` handler (P-FLOW bidi cancel test): `on_chunk`
+/// A model with a `bidi_stream` handler (bidi cancel test): `on_chunk`
 /// sleeps 5s so a client disconnect lands mid-processing — the reply chunk
 /// produced after the sleep is what makes the server's dead-response-stream
 /// `tx.send` fail and its cleanup run; `on_close` writes `marker` so the test
@@ -844,9 +844,9 @@ async fn grpc_tcp_channel(grpc_port: u16) -> tonic::transport::Channel {
         .expect("grpc connect")
 }
 
-// ---------------------------------------------------------------------------
+//
 // Shared server fixture — one server for most tests
-// ---------------------------------------------------------------------------
+//
 
 static SHARED_SERVER: Mutex<Option<Child>> = Mutex::new(None);
 
@@ -939,13 +939,13 @@ async fn shared_base() -> String {
     format!("http://127.0.0.1:{}", SHARED_PORT)
 }
 
-// ---------------------------------------------------------------------------
-// G-test shared server (streaming lifecycle G1-G5/Q2) — one server for the
+//
+// Shared server for the streaming lifecycle — one server for the
 // five dedicated-server tests in this file. Five separate servers (each with
 // Python workers) saturated the late-scheduled test wave and starved
 // unrelated tests' startups; one shared server with all G models removes
 // that peak without touching test parallelism.
-// ---------------------------------------------------------------------------
+//
 
 static G_SERVER: Mutex<Option<Child>> = Mutex::new(None);
 const G_PORT: u16 = 18011;
@@ -1218,9 +1218,9 @@ fn g_metrics_base() -> String {
     format!("http://127.0.0.1:{}", G_METRICS_PORT)
 }
 
-// ---------------------------------------------------------------------------
+//
 // Health & Info (shared server, no state mutation)
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -1230,7 +1230,7 @@ async fn test_health_endpoint() {
 
     let resp = client.get(format!("{}/health", base)).send().await.unwrap();
     assert_eq!(resp.status(), 200);
-    // Structured JSON since phase 3 (no plain-text "ok" compat).
+    // Structured JSON (no plain-text "ok" compat).
     let body: Value = resp.json().await.unwrap();
     assert!(body["status"].is_string());
     assert!(body["models"].is_array());
@@ -1274,7 +1274,7 @@ async fn test_health_probes() {
     assert!(models.contains(&MODEL), "readyz models: {:?}", models);
 
     // /health: per-version status (snake_case serde) + loaded_at epoch secs,
-    // grouped under the model since §4.5.
+    // grouped under the model.
     let resp = client.get(format!("{}/health", base)).send().await.unwrap();
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
@@ -1385,7 +1385,7 @@ async fn test_model_health_fields() {
 
 /// route_model declares @route.get("/livez"). The root probe lives at /livez,
 /// so a model-namespace route with the same leaf does not shadow it and must
-/// be served (B3: probes removed from SYSTEM_ROUTE_LEAVES).
+/// be served (probes removed from SYSTEM_ROUTE_LEAVES).
 #[tokio::test]
 #[serial]
 async fn test_custom_route_probe_leaf_served() {
@@ -1422,9 +1422,9 @@ async fn test_info_endpoint() {
     assert_eq!(body["server"], "lite-server");
 }
 
-// ---------------------------------------------------------------------------
+//
 // Model lifecycle (sequential — each test loads/unloads test_model)
-// ---------------------------------------------------------------------------
+//
 
 const MODEL: &str = "test_model";
 const ROUTE_MODEL: &str = "route_model";
@@ -1487,7 +1487,7 @@ async fn test_model_load_ready_infer_unload() {
     assert_eq!(body["ready"], false);
 }
 
-/// P-WARM (§4.3): a model with warmup enabled loads to Ready only after the
+/// A model with warmup enabled loads to Ready only after the
 /// dummy inferences complete, then serves real traffic normally. A Ready
 /// outcome under `warmup.enabled: true` is itself proof the warmup succeeded
 /// — a failed dummy inference would have marked the version Failed.
@@ -1522,7 +1522,7 @@ async fn test_warmup_enabled_model_loads_and_serves() {
     unload_model(&base, "warmup_model", "1").await;
 }
 
-/// P-WARM / D33: warmup failure (missing dummy input file) marks the version
+/// Warmup failure (missing dummy input file) marks the version
 /// Failed with `last_failure`, never serving. The load returns an error and
 /// the model stays not-ready.
 #[tokio::test]
@@ -1632,9 +1632,9 @@ async fn test_model_infer_versioned() {
     unload_model(&base, MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// Custom routes (@route, phase 2)
-// ---------------------------------------------------------------------------
+//
+// Custom routes (@route)
+//
 
 #[tokio::test]
 #[serial]
@@ -1807,7 +1807,7 @@ async fn test_custom_route_multi_version_isolation() {
 #[serial]
 async fn test_custom_route_ctx_server_registry() {
     // ctx.server.registry.list_loaded() queries the hosting server live
-    // (phase 2b: worker → loopback HTTP GET /v2/models).
+    // (worker → loopback HTTP GET /v2/models).
     let base = shared_base().await;
     let client = reqwest::Client::new();
 
@@ -1835,7 +1835,7 @@ async fn test_custom_route_ctx_server_registry() {
 #[serial]
 async fn test_custom_route_ctx_server_cross_model_infer() {
     // ctx.server.inference.infer() runs inference on a *different* model via
-    // loopback HTTP POST /v2/models/:m/infer (phase 2b).
+    // loopback HTTP POST /v2/models/:m/infer.
     let base = shared_base().await;
     let client = reqwest::Client::new();
 
@@ -1883,7 +1883,7 @@ async fn test_custom_route_ctx_server_self_infer_rejected() {
 #[tokio::test]
 #[serial]
 async fn test_custom_route_streaming() {
-    // StreamingResponse from a @route handler (phase 3): the default media
+    // StreamingResponse from a @route handler: the default media
     // type frames each chunk as one SSE event; other media types pass chunk
     // bytes through verbatim.
     let base = shared_base().await;
@@ -1907,7 +1907,7 @@ async fn test_custom_route_streaming() {
     assert_eq!(ticks_headers.get("x-route").unwrap(), "ticks");
     assert_eq!(
         body,
-        // P1: orjson 紧凑输出(无空格)
+        // orjson compact output (no spaces)
         "data: {\"n\":1}\n\ndata: {\"n\":2}\n\ndata: {\"n\":3}\n\n"
     );
 
@@ -1953,9 +1953,9 @@ async fn test_model_repository_index() {
     unload_model(&base, MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
+//
 // Batch aggregation: per-item status codes / headers must stay independent
-// ---------------------------------------------------------------------------
+//
 
 const BATCH_MODEL: &str = "batch_model";
 const DECOUPLED_MODEL: &str = "decoupled_model";
@@ -2002,9 +2002,9 @@ async fn test_batch_aggregation_per_item_status_and_headers() {
     unload_model(&base, BATCH_MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// HTTP response compression (P1-4)
-// ---------------------------------------------------------------------------
+//
+// HTTP response compression
+//
 
 /// With `server.compression: true`: JSON responses are gzipped when the
 /// client advertises `accept-encoding: gzip`; SSE streams are excluded
@@ -2122,9 +2122,9 @@ async fn test_http_response_compression() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// gRPC Unix domain socket (P4-1)
-// ---------------------------------------------------------------------------
+//
+// gRPC Unix domain socket
+//
 //
 // `grpc.host: unix:/path` makes the gRPC server bind a UDS instead of TCP.
 // Verified end-to-end: a tonic client connects over the socket, an Infer RPC
@@ -2313,9 +2313,9 @@ async fn test_grpc_uds_custom_socket_mode() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// gRPC graceful shutdown (P4-2)
-// ---------------------------------------------------------------------------
+//
+// gRPC graceful shutdown
+//
 
 /// An in-flight gRPC Infer started before SIGTERM must complete (tonic
 /// `serve_with_shutdown` drains in-flight RPCs), then the server self-exits.
@@ -2398,9 +2398,9 @@ async fn test_grpc_graceful_shutdown_drains_inflight() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// P4-2（对账 C）超时→abort（HTTP + gRPC 双侧）：graceful_timeout(2s) <
-/// RPC 时长(30s) 时 drain 窗口耗尽即强制 abort——server 远早于 30s 退出，
-/// 不会傻等慢 RPC 完成。
+/// Timeout → abort (both HTTP + gRPC): when graceful_timeout(2s) <
+/// RPC duration(30s), the drain window is exhausted and the server forces an abort — it exits
+/// well before 30s instead of waiting for the slow RPC to finish.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -2411,9 +2411,9 @@ async fn test_graceful_shutdown_aborts_inflight_after_timeout() {
         kill_stale_on_port(http_port);
         kill_stale_on_port(grpc_port);
         let repo = create_slow_model_repo(30);
-        // 端到端退出时间 = server abort(graceful_timeout=2s) + 队列 drain
-        // 兜底(unload_grace 沿用 server.timeout=5s) + worker SIGKILL 升级
-        // (worker_kill_timeout)——把模型的 kill 超时收窄到 3s,全程 ≪ 30s。
+        // End-to-end exit time = server abort (graceful_timeout=2s) + queue drain
+        // fallback (unload_grace inherits server.timeout=5s) + worker SIGKILL escalation
+        // (worker_kill_timeout) — narrow the model's kill timeout to 3s, so the whole run is ≪ 30s.
         let model_cfg = repo.join("slow_model/1/config.yaml");
         let mut cfg_text = std::fs::read_to_string(&model_cfg).unwrap();
         cfg_text.push_str("worker_kill_timeout: 3\n");
@@ -2440,7 +2440,7 @@ async fn test_graceful_shutdown_aborts_inflight_after_timeout() {
         let base = format!("http://127.0.0.1:{}", http_port);
         load_model(&base, "slow_model", "1").await;
 
-        // 30s 慢推理在途（结果不重要——abort 后必然失败/被断）。
+        // A 30s slow inference is in flight (the result does not matter — after abort it must fail/be cut).
         let inflight = if use_grpc {
             let channel = grpc_tcp_channel(grpc_port).await;
             tokio::spawn(async move {
@@ -2468,7 +2468,7 @@ async fn test_graceful_shutdown_aborts_inflight_after_timeout() {
                     .await;
             })
         };
-        sleep(Duration::from_secs(1)).await; // RPC 已在 worker 内执行
+        sleep(Duration::from_secs(1)).await; // the RPC is already executing inside the worker
 
         let sigterm_at = std::time::Instant::now();
         send_sigterm(&child);
@@ -2595,9 +2595,9 @@ async fn test_grpc_shutdown_rejects_new_rpcs() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// C3 (P4-2): once SIGTERM arrives, /readyz stops returning 200 within a short
+/// Once SIGTERM arrives, /readyz stops returning 200 within a short
 /// window — either 503 (draining flag, on a keep-alive connection) or
-/// connection-refused (listener stopped) — so the LB摘流.
+/// connection-refused (listener stopped) — so the LB drains it.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -2640,7 +2640,7 @@ async fn test_shutdown_health_goes_unavailable() {
     send_sigterm(&child);
 
     // readyz must stop returning 200 within the drain window — 503 (draining
-    // flag) or connection-refused (listener stopped) both count as摘流.
+    // flag) or connection-refused (listener stopped) both count as drained from the LB.
     let mut unavailable = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
@@ -2665,9 +2665,9 @@ async fn test_shutdown_health_goes_unavailable() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
+//
 // SSE streaming
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -2716,9 +2716,9 @@ async fn test_sse_streaming() {
     unload_model(&base, MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// SSE decoupled streaming (HTTP decoupled plan PR-1)
-// ---------------------------------------------------------------------------
+//
+// SSE decoupled streaming
+//
 
 #[tokio::test]
 #[serial]
@@ -2780,9 +2780,9 @@ async fn test_http_sse_decoupled_pushes_chunks_then_done() {
     unload_model(&base, DECOUPLED_MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
+//
 // WebSocket streaming
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -3067,9 +3067,9 @@ async fn test_ws_bidi_unknown_control_frame() {
     unload_model(&base, MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// B2 (tensor-bytes-consistency): WS first-frame dispatch (E3/E4/E5)
-// ---------------------------------------------------------------------------
+//
+// Tensor-bytes consistency: WS first-frame dispatch
+//
 
 /// Connect a WS client, optionally setting Content-Type on the upgrade
 /// request (non-browser clients can; browsers cannot — which is why the
@@ -3126,7 +3126,7 @@ async fn ws_binary_first_frame_probe(ws_url: &str, ct: Option<&str>) -> Value {
     }
 }
 
-/// B2 §7.2 (regression): a Text first frame that is not valid JSON is
+/// Regression: a Text first frame that is not valid JSON is
 /// rejected with {"error":"invalid JSON"} then close — the legacy path is
 /// byte-identical to 0.8.2.
 #[tokio::test]
@@ -3154,7 +3154,7 @@ async fn test_ws_first_frame_text_invalid_json_rejected() {
             Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
                 let body: Value = serde_json::from_str(&text).unwrap_or(json!({}));
                 if body.get("error").is_some() {
-                    // §4.4 note ② (B3, 2026-08-28): early rejects send the
+                    // Early rejects send the
                     // contractual {error:{code,message}} — the malformed-JSON
                     // first frame maps to parse_error.
                     assert_eq!(
@@ -3174,7 +3174,7 @@ async fn test_ws_first_frame_text_invalid_json_rejected() {
     unload_model(&base, "ws_probe_model", "1").await;
 }
 
-/// B2 §7.2 (E4): Binary first frame + missing upgrade CT → raw bytes to the
+/// Binary first frame + missing upgrade CT → raw bytes to the
 /// worker with content-type injected as application/octet-stream.
 #[tokio::test]
 #[serial]
@@ -3197,7 +3197,7 @@ async fn test_ws_first_frame_binary_missing_ct_injected() {
     unload_model(&base, "ws_probe_model", "1").await;
 }
 
-/// B2 §7.2 (E4): Binary first frame + non-JSON CT → CT preserved as payload
+/// Binary first frame + non-JSON CT → CT preserved as payload
 /// metadata for the model.
 #[tokio::test]
 #[serial]
@@ -3219,7 +3219,7 @@ async fn test_ws_first_frame_binary_non_json_ct_preserved() {
     unload_model(&base, "ws_probe_model", "1").await;
 }
 
-/// B2 §7.2 (E4/E5 pin): Binary first frame + JSON CT is contradictory —
+/// Pin: Binary first frame + JSON CT is contradictory —
 /// frame type wins and the CT is rewritten to octet-stream (0.8.2 parsed
 /// such frames as JSON; this is the documented behavior change).
 #[tokio::test]
@@ -3244,7 +3244,7 @@ async fn test_ws_first_frame_binary_json_ct_rewritten() {
     unload_model(&base, "ws_probe_model", "1").await;
 }
 
-/// B2 §7.2: decoupled WS shares handle_ws_stream — the missing-CT injection
+/// Decoupled WS shares handle_ws_stream — the missing-CT injection
 /// must behave identically on /decoupled-stream.
 #[tokio::test]
 #[serial]
@@ -3267,7 +3267,7 @@ async fn test_ws_decoupled_first_frame_binary_missing_ct_injected() {
     unload_model(&base, "ws_probe_model", "1").await;
 }
 
-/// B2 §7.2: decoupled WS — JSON CT rewrite parity with /stream.
+/// Decoupled WS — JSON CT rewrite parity with /stream.
 #[tokio::test]
 #[serial]
 async fn test_ws_decoupled_first_frame_binary_json_ct_rewritten() {
@@ -3285,9 +3285,9 @@ async fn test_ws_decoupled_first_frame_binary_json_ct_rewritten() {
     unload_model(&base, "ws_probe_model", "1").await;
 }
 
-// ---------------------------------------------------------------------------
+//
 // Metrics
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -3328,9 +3328,9 @@ async fn test_metrics_endpoint() {
     stop_server(server);
 }
 
-// ---------------------------------------------------------------------------
+//
 // API Response Standardization — error body + observability headers
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -3531,9 +3531,9 @@ async fn test_malformed_json_standardized_400() {
     assert!(body["error"]["param"].is_null());
 }
 
-// ---------------------------------------------------------------------------
-// SSE streaming must carry CORS headers — covers A2
-// ---------------------------------------------------------------------------
+//
+// SSE streaming must carry CORS headers — covers
+//
 
 #[tokio::test]
 #[serial]
@@ -3591,9 +3591,9 @@ async fn test_sse_rate_limit_returns_429() {
     // _server guard kills the process group on drop (incl. panic path).
 }
 
-// ---------------------------------------------------------------------------
-// SSE streaming must carry CORS headers — covers A2
-// ---------------------------------------------------------------------------
+//
+// SSE streaming must carry CORS headers — covers
+//
 
 #[tokio::test]
 #[serial]
@@ -3631,9 +3631,9 @@ async fn test_sse_response_carries_cors_headers() {
     unload_model(&base, POLICY_MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// OPTIONS preflight (CORS) on inference routes — covers A1
-// ---------------------------------------------------------------------------
+//
+// OPTIONS preflight (CORS) on inference routes — covers
+//
 
 const POLICY_MODEL: &str = "policy_model";
 
@@ -3647,8 +3647,8 @@ async fn test_inference_options_preflight_all_routes() {
     load_model(&base, POLICY_MODEL, "1").await;
 
     // All four inference routes (incl. the two versioned ones) must answer
-    // a CORS preflight (OPTIONS + Origin + ACRM) with 204 + ACAO. P-CORS moved
-    // preflight into cors_middleware (short-circuits before routing).
+    // a CORS preflight (OPTIONS + Origin + ACRM) with 204 + ACAO. Preflight
+    // handling moved into cors_middleware (short-circuits before routing).
     let routes = [
         format!("/v2/models/{}/infer", POLICY_MODEL),
         format!("/v2/models/{}/versions/1/infer", POLICY_MODEL),
@@ -3693,9 +3693,9 @@ async fn test_inference_options_preflight_all_routes() {
     unload_model(&base, MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// Inference CORS on success + rate-limit error — covers A8
-// ---------------------------------------------------------------------------
+//
+// Inference CORS on success + rate-limit error — covers
+//
 
 #[tokio::test]
 #[serial]
@@ -3754,7 +3754,7 @@ async fn test_infer_cors_success_and_rate_limit_error() {
     // 4th: rate-limited → 429 + Retry-After. The error response must still
     // carry ACAO (cors_middleware attaches it on the response regardless of
     // downstream status), and Retry-After must be a sane 1..=60 seconds
-    // (C1 Rust defense against rpm<=0 → u64::MAX).
+    // (Rust defense against rpm<=0 → u64::MAX).
     let resp = client
         .post(format!("{}/v2/models/{}/infer", base, POLICY_MODEL))
         .header("origin", "https://app.example.com")
@@ -3783,9 +3783,9 @@ async fn test_infer_cors_success_and_rate_limit_error() {
     );
 }
 
-// ---------------------------------------------------------------------------
+//
 // Hot reload (separate server with temp dir)
-// ---------------------------------------------------------------------------
+//
 
 #[tokio::test]
 #[serial]
@@ -3884,9 +3884,9 @@ class TestAPI(LitAPI):
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
-// ---------------------------------------------------------------------------
-// P3: on_file_changed hook refreshes in-process (no worker restart)
-// ---------------------------------------------------------------------------
+//
+// on_file_changed hook refreshes in-process (no worker restart)
+//
 
 /// The model reads its multiplier from mult.txt at setup AND in its
 /// on_file_changed hook. Changing mult.txt must change inference output
@@ -4009,1801 +4009,9 @@ class TestAPI(LitAPI):
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
-// ---------------------------------------------------------------------------
-// §4.1: max_requests rolling recycle must target the triggering worker only
-// ---------------------------------------------------------------------------
-
-/// v1 hits max_requests while v2 is the active version: the per-worker
-/// rolling recycle must respawn exactly one worker of v1 (one
-/// `liteserver_worker_respawns_total{reason="rolling_recycle"}` tick) and
-/// leave v1's sibling worker, the whole v2 version (loaded_at unchanged),
-/// and the active pointer untouched.
-#[tokio::test]
-async fn test_max_requests_rolling_recycle_targets_triggering_worker() {
-    let model_py = r#"from lite_server import LitAPI
-
-
-class ReloadAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-reloadver-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let base_cfg =
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\n";
-    for (v, cfg) in [
-        (
-            "1",
-            format!("{}workers_per_device: 2\nmax_requests: 1\n", base_cfg),
-        ),
-        ("2", format!("{}workers_per_device: 1\n", base_cfg)),
-    ] {
-        let dir = tmp_dir.join("reload_model").join(v);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.py"), model_py).unwrap();
-        std::fs::write(dir.join("config.yaml"), cfg).unwrap();
-    }
-
-    let port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(port);
-    kill_stale_on_port(metrics_port);
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &tmp_dir.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-
-    // /health (§4.5): per-version entries nested under their model.
-    let health_entry = |body: &Value, v: &str| {
-        body["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["name"] == "reload_model")
-            .and_then(|m| {
-                m["versions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|e| e["version"] == v)
-            })
-            .cloned()
-    };
-    let get_health = || async {
-        let resp = client.get(format!("{}/health", base)).send().await.unwrap();
-        resp.json::<Value>().await.unwrap()
-    };
-    // Rolling-recycle count per version from the metrics endpoint (the
-    // series is absent until the first recycle).
-    let rolling_recycles = |body: &str, v: &str| -> f64 {
-        let needle = format!(
-            "liteserver_worker_respawns_total{{model=\"reload_model\",reason=\"rolling_recycle\",version=\"{v}\"}}"
-        );
-        body.lines()
-            .find(|l| l.starts_with(&needle))
-            .and_then(|l| l.rsplit_once(' '))
-            .and_then(|(_, n)| n.parse().ok())
-            .unwrap_or(0.0)
-    };
-    let get_metrics = || async {
-        let resp = client
-            .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
-            .send()
-            .await
-            .unwrap();
-        resp.text().await.unwrap()
-    };
-
-    // Load both versions explicitly (default control_mode loads nothing at
-    // startup). Loading v1 auto-activates it (no active version yet).
-    load_model(&base, "reload_model", "1").await;
-    load_model(&base, "reload_model", "2").await;
-
-    // load_model waits on the bare /ready (active version); poll /health until
-    // v2 itself reports ready.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut v2 = None;
-    while tokio::time::Instant::now() < deadline {
-        let body = get_health().await;
-        v2 = health_entry(&body, "2").filter(|e| e["status"] == "ready");
-        if v2.is_some() {
-            break;
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-    let v2 = v2.expect("v2 did not become ready");
-    let v2_loaded_at = v2["loaded_at"].clone();
-    // L3: without this presence check a missing loaded_at would make the
-    // poll-loop equality below pass vacuously (Null == Null).
-    assert!(
-        v2_loaded_at.as_u64().is_some(),
-        "v2 loaded_at: {:?}",
-        v2_loaded_at
-    );
-    let body = get_health().await;
-    let v1_loaded_at = health_entry(&body, "1").expect("v1 loaded")["loaded_at"].clone();
-    assert!(
-        v1_loaded_at.as_u64().is_some(),
-        "v1 loaded_at: {:?}",
-        v1_loaded_at
-    );
-
-    // Make v2 the active version.
-    let resp = client
-        .post(format!(
-            "{}/v2/models/reload_model/versions/2/activate",
-            base
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    // Hit v1's per-worker max_requests via the versioned path.
-    let resp = client
-        .post(format!("{}/v2/models/reload_model/versions/1/infer", base))
-        .json(&json!({"input": 21}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    // Poll: exactly one rolling recycle for v1 (one worker only — its
-    // sibling keeps serving), none for v2, and NEITHER version is reloaded
-    // (loaded_at unchanged — a rolling recycle is not a version reload).
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut recycled = false;
-    while tokio::time::Instant::now() < deadline {
-        let body = get_health().await;
-        let v2 = health_entry(&body, "2").expect("v2 must stay registered");
-        assert_eq!(
-            v2["status"], "ready",
-            "active v2 must be untouched: {:?}",
-            v2
-        );
-        assert_eq!(
-            v2["loaded_at"], v2_loaded_at,
-            "active v2 must not be reloaded"
-        );
-        let v1 = health_entry(&body, "1")
-            .expect("v1 must stay registered — rolling recycle is not an unload");
-        assert_eq!(v1["loaded_at"], v1_loaded_at, "v1 must not be reloaded");
-        let m = get_metrics().await;
-        assert_eq!(rolling_recycles(&m, "2"), 0.0, "v2 must not recycle");
-        if rolling_recycles(&m, "1") == 1.0 {
-            recycled = true;
-            break;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        recycled,
-        "v1 did not roll a worker within 60s of hitting max_requests"
-    );
-
-    // Exactly one slot recycled, and v1 returns to ready.
-    let m = get_metrics().await;
-    assert_eq!(
-        rolling_recycles(&m, "1"),
-        1.0,
-        "exactly one worker recycles for a single crossing"
-    );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut v1_back = false;
-    while tokio::time::Instant::now() < deadline {
-        let body = get_health().await;
-        if health_entry(&body, "1").is_some_and(|v1| v1["status"] == "ready") {
-            v1_back = true;
-            break;
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-    assert!(v1_back, "v1 did not return to ready after recycle");
-
-    // The recycled standby version must not steal the active pointer (§4.3).
-    let resp = client
-        .get(format!("{}/v2/models/reload_model/versions", base))
-        .send()
-        .await
-        .unwrap();
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(
-        body["active_version"], "2",
-        "active must stay v2 after v1 recycle"
-    );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// A rolling recycle must not drop traffic: with two workers and a small
-/// max_requests, a sequential burst is fully served (200s) while workers
-/// recycle underneath.
-#[tokio::test]
-async fn should_keep_serving_during_rolling_recycle() {
-    let model_py = r#"from lite_server import LitAPI
-
-
-class RollingAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-rolling-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let dir = tmp_dir.join("rolling_model").join("1");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("model.py"), model_py).unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 2\nmax_requests: 3\n",
-    )
-    .unwrap();
-
-    let port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(port);
-    kill_stale_on_port(metrics_port);
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &tmp_dir.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-    load_model(&base, "rolling_model", "1").await;
-
-    // Sequential burst: 8 requests against two slots with max_requests=3 —
-    // both slots cross their budget mid-burst.
-    for i in 0..8 {
-        let resp = client
-            .post(format!("{}/v2/models/rolling_model/infer", base))
-            .json(&json!({"input": i}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            200,
-            "request {i} must be served during recycle"
-        );
-        let body: Value = resp.json().await.unwrap();
-        assert_eq!(body["output"], json!(i * 2));
-    }
-
-    // At least one worker must have been replaced by a rolling recycle.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut recycled = false;
-    while tokio::time::Instant::now() < deadline {
-        let resp = client
-            .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
-            .send()
-            .await
-            .unwrap();
-        let body = resp.text().await.unwrap();
-        let count = body.lines()
-            .find(|l| l.starts_with(
-                "liteserver_worker_respawns_total{model=\"rolling_model\",reason=\"rolling_recycle\",version=\"1\"}"
-            ))
-            .and_then(|l| l.rsplit_once(' '))
-            .and_then(|(_, n)| n.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        if count >= 1.0 {
-            recycled = true;
-            break;
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-    assert!(
-        recycled,
-        "at least one worker must be recycled during the burst"
-    );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// H1 regression: with the status coordinator running (health_check_interval
-/// > 0), a rolling recycle must NEVER flip the version to Degraded — every
-/// request during the recycle window is served (200), because the recycle
-/// claims the slot without ejecting it. setup() sleeps 2s so the recycle
-/// window spans many coordinator (0.2s) ticks; a 0.5s predict keeps several
-/// request admissions inside that window.
-#[tokio::test]
-async fn should_stay_ready_during_rolling_recycle_with_health_checks() {
-    let model_py = r#"import time
-from lite_server import LitAPI
-
-
-class ReadyAPI(LitAPI):
-    def setup(self, device):
-        time.sleep(2)
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        time.sleep(0.5)
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-ready-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let dir = tmp_dir.join("ready_model").join("1");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("model.py"), model_py).unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 2\nmax_requests: 3\nhealth_check_interval: 0.2\n",
-    )
-    .unwrap();
-
-    let port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(port);
-    kill_stale_on_port(metrics_port);
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &tmp_dir.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-    load_model(&base, "ready_model", "1").await;
-
-    // Sequential burst: 8 slow requests (≈4s) against two slots with
-    // max_requests=3 — both slots cross their budget mid-burst, and the
-    // 0.2s coordinator ticks many times inside each recycle window.
-    for i in 0..8 {
-        let resp = client
-            .post(format!("{}/v2/models/ready_model/infer", base))
-            .json(&json!({"input": i}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            200,
-            "request {i} must be served: a rolling recycle must not degrade the version"
-        );
-        let body: Value = resp.json().await.unwrap();
-        assert_eq!(body["output"], json!(i * 2));
-    }
-
-    // Sanity: the burst really did trigger at least one rolling recycle.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut recycled = false;
-    while tokio::time::Instant::now() < deadline {
-        let resp = client
-            .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
-            .send()
-            .await
-            .unwrap();
-        let body = resp.text().await.unwrap();
-        let count = body.lines()
-            .find(|l| l.starts_with(
-                "liteserver_worker_respawns_total{model=\"ready_model\",reason=\"rolling_recycle\",version=\"1\"}"
-            ))
-            .and_then(|l| l.rsplit_once(' '))
-            .and_then(|(_, n)| n.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        if count >= 1.0 {
-            recycled = true;
-            break;
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-    assert!(recycled, "the burst must have triggered a rolling recycle");
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// H2 regression (path a): the old worker dies on its own after the recycle
-/// was claimed but before the respawn runs. The graceful respawn must NOT
-/// queue a stop for the dead peer — ZMQ PAIR would replay it to the
-/// replacement on reconnect and kill it silently.
-///
-/// The kill window is created deterministically WITHOUT in-flight tricks
-/// (a worker slot executes batches serially, so a quick request can never
-/// cross the budget while a slow one is still in flight): the respawn
-/// listener is serial and global — a blocker model's slow-starting recycle
-/// (8s setup) occupies it while replay_model's recycle signal sits queued,
-/// leaving ample time to SIGKILL the already-claimed worker.
-#[tokio::test]
-async fn should_not_replay_stop_to_replacement_when_old_worker_dies_mid_recycle() {
-    let blocker_py = r#"import time
-from lite_server import LitAPI
-
-
-class BlockerAPI(LitAPI):
-    def setup(self, device):
-        time.sleep(8)
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x}
-
-    def encode_response(self, output):
-        return output
-"#;
-    let replay_py = r#"from lite_server import LitAPI
-
-
-class ReplayAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-replay-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let blocker_dir = tmp_dir.join("blocker_model").join("1");
-    let replay_dir = tmp_dir.join("replay_model").join("1");
-    std::fs::create_dir_all(&blocker_dir).unwrap();
-    std::fs::create_dir_all(&replay_dir).unwrap();
-    std::fs::write(blocker_dir.join("model.py"), blocker_py).unwrap();
-    std::fs::write(
-        blocker_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\nmax_requests: 1\n",
-    )
-    .unwrap();
-    std::fs::write(replay_dir.join("model.py"), replay_py).unwrap();
-    std::fs::write(
-        replay_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 2\nmax_requests: 1\n",
-    )
-    .unwrap();
-
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    // Clean leftover workers from a previous failed run — replay_model's
-    // worker 0 is found by pgrep below, and a stale match would be killed
-    // instead of the real one.
-    let _ = std::process::Command::new("pkill")
-        .args([
-            "-9",
-            "-f",
-            "lite_server.worker.inference --model-name replay_model",
-        ])
-        .status();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--model-repo",
-        &tmp_dir.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    // 60s: dedicated-server startup is the suite's bottleneck under full
-    // parallel load (30s proved flaky there).
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-    load_model(&base, "blocker_model", "1").await;
-    load_model(&base, "replay_model", "1").await;
-
-    // replay_model's worker 0 python process, found by its command line
-    // (unique to this test's model name; /health exposes no pids).
-    let worker_pid = || {
-        let out = std::process::Command::new("pgrep")
-            .args([
-                "-f",
-                "lite_server.worker.inference --model-name replay_model .* --worker-id 0 ",
-            ])
-            .output()
-            .expect("pgrep runs");
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.trim().parse::<u32>().ok())
-            .next()
-    };
-    let infer = |model: &str, pin_worker0: bool| {
-        let client = client.clone();
-        let base = base.clone();
-        let model = model.to_string();
-        async move {
-            let mut req = client
-                .post(format!("{}/v2/models/{}/infer", base, model))
-                .timeout(Duration::from_secs(30))
-                .json(&json!({"input": 1}));
-            if pin_worker0 {
-                req = req.header("x-lite-worker-id", "0");
-            }
-            req.send().await.map(|r| r.status().as_u16())
-        }
-    };
-
-    // 1. Occupy the serial respawn listener: blocker_model crosses its
-    //    budget and its replacement takes ~8s to start.
-    let status = infer("blocker_model", false)
-        .await
-        .expect("blocker answered");
-    assert_eq!(status, 200);
-
-    // 2. replay_model slot 0 crosses its budget; its recycle signal queues
-    //    behind blocker_model's respawn.
-    let status = infer("replay_model", true).await.expect("replay answered");
-    assert_eq!(status, 200, "the crossing request itself is served");
-
-    // 3. Kill the claimed worker while its recycle signal is still queued
-    //    (H2 path a: the old worker dies on its own before the respawn).
-    let old_pid = worker_pid().expect("replay_model worker 0 python process found");
-    let killed = std::process::Command::new("kill")
-        .args(["-9", &old_pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    assert!(killed, "must SIGKILL the claimed worker 0 (pid {old_pid})");
-
-    // 4. The replacement must come up with a fresh pid (only after the
-    //    listener finishes blocker_model's ~8s respawn)…
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut new_pid = None;
-    while tokio::time::Instant::now() < deadline {
-        match worker_pid() {
-            Some(pid) if pid != old_pid => {
-                new_pid = Some(pid);
-                break;
-            }
-            _ => sleep(Duration::from_millis(200)).await,
-        }
-    }
-    let new_pid = new_pid.expect("replacement worker 0 came up");
-
-    // …and it must SURVIVE: a replayed stop would kill it within seconds of
-    // its connect. Observe well past the startup window, then serve slot 0.
-    sleep(Duration::from_secs(5)).await;
-    assert_eq!(
-        worker_pid(),
-        Some(new_pid),
-        "replacement must not be killed by a replayed stale stop"
-    );
-    let status = infer("replay_model", true).await.expect("slot 0 answered");
-    assert_eq!(status, 200, "the recycled slot serves its replacement");
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-// ---------------------------------------------------------------------------
-// §4.2: max_loaded_versions LRU eviction
-// ---------------------------------------------------------------------------
-
-/// With max_loaded_versions=2 and v1 active, loading a third version must
-/// evict the least-recently-used non-active version (v2) while the active
-/// version stays untouched.
-#[tokio::test]
-async fn test_max_loaded_versions_lru_eviction() {
-    let model_py = r#"from lite_server import LitAPI
-
-
-class LruAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-lru-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let cfg = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
-    for v in ["1", "2", "3"] {
-        let dir = tmp_dir.join("lru_model").join(v);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.py"), model_py).unwrap();
-        std::fs::write(dir.join("config.yaml"), cfg).unwrap();
-    }
-    let port = next_test_port();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: 18991\n  metrics_port: 18992\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\norchestration:\n  control_mode: explicit\n  models:\n    - name: lru_model\n      load_policy: explicit\n      max_loaded_versions: 2\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-
-    let health_versions = |body: &Value| -> Vec<String> {
-        body["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m["name"] == "lru_model")
-            .flat_map(|m| {
-                m["versions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|e| e["version"].as_str().unwrap().to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    };
-
-    // v1 loads first and becomes active (no active version yet); v2 loads
-    // next without taking over active.
-    load_model(&base, "lru_model", "1").await;
-    load_model(&base, "lru_model", "2").await;
-
-    // Loading v3 exceeds max_loaded_versions=2 → v2 (the only non-active
-    // version) is evicted; active v1 must survive.
-    load_model(&base, "lru_model", "3").await;
-
-    let resp = client.get(format!("{}/health", base)).send().await.unwrap();
-    let body: Value = resp.json().await.unwrap();
-    let mut versions = health_versions(&body);
-    versions.sort();
-    assert_eq!(
-        versions,
-        vec!["1".to_string(), "3".to_string()],
-        "v2 must be evicted, active v1 and new v3 remain: {:?}",
-        body["models"]
-    );
-
-    // Active v1 still serves.
-    let resp = client
-        .post(format!("{}/v2/models/lru_model/infer", base))
-        .json(&json!({"input": 21}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["output"], 42);
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-// ---------------------------------------------------------------------------
-// control_mode: auto — model poller
-// ---------------------------------------------------------------------------
-
-const POLL_MODEL_PY: &str = r#"from lite_server import LitAPI
-
-
-class PollAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-const POLL_MODEL_CFG: &str =
-    "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
-
-fn write_poll_model_version(repo: &std::path::Path, version: &str) {
-    let dir = repo.join("poll_model").join(version);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("model.py"), POLL_MODEL_PY).unwrap();
-    std::fs::write(dir.join("config.yaml"), POLL_MODEL_CFG).unwrap();
-}
-
-fn write_auto_poll_server_yaml(
-    tmp_dir: &std::path::Path,
-    port: u16,
-    grpc_port: u16,
-    metrics_port: u16,
-) -> std::path::PathBuf {
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: {}\n  metrics_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\norchestration:\n  control_mode: auto\n  poll_interval: 1\n  load_models:\n    - poll_model\n",
-            port,
-            grpc_port,
-            metrics_port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    server_yaml
-}
-
-/// Auto-mode server.yaml with a per-model strategy entry. Unlike
-/// `write_auto_poll_server_yaml` (no strategy → legacy load-all default),
-/// this exercises the documented load_policy paths under reconcile.
-fn write_auto_poll_strategy_yaml(
-    tmp_dir: &std::path::Path,
-    port: u16,
-    grpc_port: u16,
-    metrics_port: u16,
-    load_policy: &str,
-    versions_to_load: &[&str],
-) -> std::path::PathBuf {
-    let versions_yaml = versions_to_load
-        .iter()
-        .map(|v| format!("\"{}\"", v))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: {}\n  metrics_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\norchestration:\n  control_mode: auto\n  poll_interval: 1\n  load_models:\n    - poll_model\n  models:\n    - name: poll_model\n      load_policy: {}\n      versions_to_load: [{}]\n",
-            port,
-            grpc_port,
-            metrics_port,
-            tmp_dir.to_string_lossy(),
-            load_policy,
-            versions_yaml
-        ),
-    )
-    .unwrap();
-    server_yaml
-}
-
-/// Versions of poll_model listed in a /health response body.
-fn poll_model_versions(body: &Value) -> Vec<String> {
-    body["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|m| m["name"] == "poll_model")
-        .flat_map(|m| {
-            m["versions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|e| e["version"].as_str().unwrap().to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-/// control_mode=auto: a version directory created after startup is
-/// discovered by the poller and loaded without any API call.
-#[tokio::test]
-async fn test_auto_poll_discovers_new_version() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-autopoll-disc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    write_poll_model_version(&tmp_dir, "1");
-
-    let port = next_test_port();
-    let server_yaml = write_auto_poll_server_yaml(&tmp_dir, port, 18111, 18112);
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-
-    // v1 is loaded at startup (initial reconcile).
-    assert!(
-        wait_model_ready(&base, "poll_model", 30).await,
-        "v1 did not become ready at startup"
-    );
-
-    // Create v2 after startup; the poller must discover and load it.
-    write_poll_model_version(&tmp_dir, "2");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut found = false;
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client.get(format!("{}/health", base)).send().await {
-            let body: Value = resp.json().await.unwrap();
-            if poll_model_versions(&body).iter().any(|v| v == "2") {
-                found = true;
-                break;
-            }
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
-    assert!(found, "poller did not discover and load v2 within 30s");
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// control_mode=auto: a version directory removed from disk is unloaded by
-/// the poller (declarative semantics — disk state is the source of truth).
-#[tokio::test]
-async fn test_auto_poll_unloads_removed_version() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-autopoll-unload-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    write_poll_model_version(&tmp_dir, "1");
-    write_poll_model_version(&tmp_dir, "2");
-
-    let port = next_test_port();
-    let server_yaml = write_auto_poll_server_yaml(&tmp_dir, port, 18113, 18114);
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-
-    // Both versions load at startup (no strategy → all disk versions).
-    assert!(
-        wait_model_ready(&base, "poll_model", 30).await,
-        "startup versions did not become ready"
-    );
-    let resp = client.get(format!("{}/health", base)).send().await.unwrap();
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(
-        poll_model_versions(&body).len(),
-        2,
-        "both versions should be loaded at startup: {:?}",
-        body["models"]
-    );
-
-    // Remove v2 from disk; the poller must unload it.
-    std::fs::remove_dir_all(tmp_dir.join("poll_model").join("2")).unwrap();
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut removed = false;
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client.get(format!("{}/health", base)).send().await {
-            let body: Value = resp.json().await.unwrap();
-            let versions = poll_model_versions(&body);
-            if versions.len() == 1 && versions[0] == "1" {
-                removed = true;
-                break;
-            }
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
-    assert!(removed, "poller did not unload removed v2 within 30s");
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// control_mode=auto + load_policy=latest: when a newer version directory
-/// appears, reconcile loads it AND unloads the superseded version (the
-/// target set is the single latest version).
-#[tokio::test]
-async fn test_auto_poll_latest_unloads_superseded_version() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-autopoll-latest-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    write_poll_model_version(&tmp_dir, "1");
-
-    let port = next_test_port();
-    let server_yaml = write_auto_poll_strategy_yaml(&tmp_dir, port, 18115, 18116, "latest", &[]);
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-
-    // v1 is the latest on disk at startup.
-    assert!(
-        wait_model_ready(&base, "poll_model", 30).await,
-        "v1 did not become ready at startup"
-    );
-
-    // A newer version appears; reconcile must load v2 and unload v1.
-    write_poll_model_version(&tmp_dir, "2");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut swapped = false;
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client.get(format!("{}/health", base)).send().await {
-            let body: Value = resp.json().await.unwrap();
-            if poll_model_versions(&body) == vec!["2".to_string()] {
-                swapped = true;
-                break;
-            }
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
-    assert!(
-        swapped,
-        "latest policy did not swap to v2 (load v2 + unload v1) within 30s"
-    );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// control_mode=auto + load_policy=explicit: a version directory that is not
-/// in versions_to_load must NOT be loaded, no matter how many poll ticks pass.
-#[tokio::test]
-async fn test_auto_poll_explicit_ignores_unlisted_version() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-autopoll-expl-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    write_poll_model_version(&tmp_dir, "1");
-
-    let port = next_test_port();
-    let server_yaml =
-        write_auto_poll_strategy_yaml(&tmp_dir, port, 18117, 18118, "explicit", &["1"]);
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-
-    assert!(
-        wait_model_ready(&base, "poll_model", 30).await,
-        "v1 did not become ready at startup"
-    );
-
-    // v2 is not in versions_to_load; it must stay unloaded across several
-    // poll ticks (poll_interval = 1s).
-    write_poll_model_version(&tmp_dir, "2");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        let resp = client.get(format!("{}/health", base)).send().await.unwrap();
-        let body: Value = resp.json().await.unwrap();
-        assert_eq!(
-            poll_model_versions(&body),
-            vec!["1".to_string()],
-            "explicit policy must not load unlisted v2: {:?}",
-            body["models"]
-        );
-        sleep(Duration::from_millis(500)).await;
-    }
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-// ---------------------------------------------------------------------------
-// §4.3: weighted / canary routing
-// ---------------------------------------------------------------------------
-
-/// Two versions of canary_model — v1 computes x*2, v2 computes x*3, so
-/// responses identify the serving version (§4.3 weights / §4.4 canary pin).
-fn write_canary_model_repo(tmp_dir: &std::path::Path) {
-    let model_py = |factor: i32| {
-        format!(
-            r#"from lite_server import LitAPI
-
-
-class CanaryAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {{"output": x * {}}}
-
-    def encode_response(self, output):
-        return output
-"#,
-            factor
-        )
-    };
-
-    let _ = std::fs::remove_dir_all(tmp_dir);
-    let cfg = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
-    for (v, factor) in [("1", 2), ("2", 3)] {
-        let dir = tmp_dir.join("canary_model").join(v);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.py"), model_py(factor)).unwrap();
-        std::fs::write(dir.join("config.yaml"), cfg).unwrap();
-    }
-}
-
-/// Weights drive bare-request distribution; x-lite-version pins explicitly
-/// (requires `features.canary_override: true`, P5-2); activate is a hard
-/// cutover.
-#[tokio::test]
-async fn test_weighted_routing_canary() {
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-canary-{}", std::process::id()));
-    write_canary_model_repo(&tmp_dir);
-
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let cfg_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\nfeatures:\n  canary_override: true\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-
-    load_model(&base, "canary_model", "1").await;
-    load_model(&base, "canary_model", "2").await;
-
-    let infer_output = |headers: &[(&str, &str)]| {
-        let base = base.clone();
-        let client = client.clone();
-        let headers: Vec<(String, String)> = headers
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        async move {
-            let mut req = client
-                .post(format!("{}/v2/models/canary_model/infer", base))
-                .json(&json!({"input": 1}));
-            for (k, v) in headers {
-                req = req.header(k, v);
-            }
-            let resp = req.send().await.unwrap();
-            assert_eq!(resp.status(), 200);
-            resp.json::<Value>().await.unwrap()["output"]
-                .as_i64()
-                .unwrap()
-        }
-    };
-    let put_weights = |body: &str| {
-        let base = base.clone();
-        let client = client.clone();
-        let body = body.to_string();
-        async move {
-            let resp = client
-                .put(format!("{}/v2/models/canary_model/routing", base))
-                .header("content-type", "application/json")
-                .body(body)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), 200);
-        }
-    };
-
-    // 100/0: all traffic to v1.
-    put_weights(r#"{"weights":{"1":100,"2":0}}"#).await;
-    for _ in 0..20 {
-        assert_eq!(infer_output(&[]).await, 2, "100/0 must serve only v1");
-    }
-
-    // 90/10: roughly proportional split (n=100, expect ~10 v2, wide bounds).
-    put_weights(r#"{"weights":{"1":90,"2":10}}"#).await;
-    let mut v2_count = 0;
-    for _ in 0..100 {
-        if infer_output(&[]).await == 3 {
-            v2_count += 1;
-        }
-    }
-    assert!(
-        (2..=25).contains(&v2_count),
-        "v2 served {} / 100, expected ~10",
-        v2_count
-    );
-
-    // Header pin beats weights: 0/100 with x-lite-version: 1 → v1.
-    put_weights(r#"{"weights":{"2":100}}"#).await;
-    assert_eq!(infer_output(&[]).await, 3, "100% v2 after zeroing v1");
-    assert_eq!(
-        infer_output(&[("x-lite-version", "1")]).await,
-        2,
-        "x-lite-version header must pin to v1"
-    );
-
-    // activate(v1) is a hard cutover: weights become 100/0.
-    let resp = client
-        .post(format!(
-            "{}/v2/models/canary_model/versions/1/activate",
-            base
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    for _ in 0..20 {
-        assert_eq!(
-            infer_output(&[]).await,
-            2,
-            "activate must hard-switch to v1"
-        );
-    }
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// Streaming variant of the canary fixture — v1 yields token "one", v2 yields
-/// token "two", so the first SSE frame identifies the serving version.
-fn write_canary_stream_model_repo(tmp_dir: &std::path::Path) {
-    let model_py = |token: &str| {
-        format!(
-            r#"from lite_server import LitAPI
-
-
-class CanaryStreamAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    async def stream_predict(self, request, ctx):
-        yield {{"token": "{token}"}}
-"#,
-            token = token
-        )
-    };
-
-    let _ = std::fs::remove_dir_all(tmp_dir);
-    let cfg = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: true\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
-    for (v, token) in [("1", "one"), ("2", "two")] {
-        let dir = tmp_dir.join("canary_stream_model").join(v);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.py"), model_py(token)).unwrap();
-        std::fs::write(dir.join("config.yaml"), cfg).unwrap();
-    }
-}
-
-/// §4.3 weighted routing applies to bare streaming URLs too — SSE/WS/h2 bidi
-/// share `resolve_version` with unary (explicit version > pin > weighted >
-/// active). `test_weighted_routing_canary` only covers /infer; this closes
-/// the SSE gap (weighted split + pin + versioned-path skip).
-#[tokio::test]
-async fn test_weighted_routing_canary_sse() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-sse-{}", std::process::id()));
-    write_canary_stream_model_repo(&tmp_dir);
-
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let cfg_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-sse-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\nfeatures:\n  canary_override: true\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-
-    load_model(&base, "canary_stream_model", "1").await;
-    load_model(&base, "canary_stream_model", "2").await;
-
-    // One bare /events request; the worker yields a single token then [DONE],
-    // so the SSE body closes quickly. Returns 1/2 per the served version.
-    let sse_version = |headers: &[(&str, &str)]| {
-        let base = base.clone();
-        let client = client.clone();
-        let headers: Vec<(String, String)> = headers
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        async move {
-            let mut req = client
-                .post(format!("{}/v2/models/canary_stream_model/events", base))
-                .json(&json!({"input": 1}));
-            for (k, v) in headers {
-                req = req.header(k, v);
-            }
-            let resp = req.send().await.unwrap();
-            assert_eq!(resp.status(), 200);
-            let body = tokio::time::timeout(Duration::from_secs(15), resp.text())
-                .await
-                .expect("SSE body did not close within 15s")
-                .unwrap();
-            if body.contains(r#""token":"one""#) {
-                1
-            } else if body.contains(r#""token":"two""#) {
-                2
-            } else {
-                panic!("unexpected SSE body: {body}");
-            }
-        }
-    };
-    let put_weights = |body: &str| {
-        let base = base.clone();
-        let client = client.clone();
-        let body = body.to_string();
-        async move {
-            let resp = client
-                .put(format!("{}/v2/models/canary_stream_model/routing", base))
-                .header("content-type", "application/json")
-                .body(body)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), 200);
-        }
-    };
-
-    // 100/0: all traffic to v1.
-    put_weights(r#"{"weights":{"1":100,"2":0}}"#).await;
-    for _ in 0..20 {
-        assert_eq!(sse_version(&[]).await, 1, "100/0 must serve only v1");
-    }
-
-    // 90/10: roughly proportional split (n=100, expect ~10 v2, wide bounds).
-    put_weights(r#"{"weights":{"1":90,"2":10}}"#).await;
-    let mut v2_count = 0;
-    for _ in 0..100 {
-        if sse_version(&[]).await == 2 {
-            v2_count += 1;
-        }
-    }
-    assert!(
-        (2..=25).contains(&v2_count),
-        "v2 served {} / 100, expected ~10",
-        v2_count
-    );
-
-    // Header pin beats weights: 0/100 with x-lite-version: 1 → v1.
-    put_weights(r#"{"weights":{"2":100}}"#).await;
-    assert_eq!(sse_version(&[]).await, 2, "100% v2 after zeroing v1");
-    assert_eq!(
-        sse_version(&[("x-lite-version", "1")]).await,
-        1,
-        "x-lite-version header must pin to v1"
-    );
-
-    // Versioned URL skips pin and weights: /versions/1/events under 0/100.
-    let resp = client
-        .post(format!(
-            "{base}/v2/models/canary_stream_model/versions/1/events"
-        ))
-        .json(&json!({"input": 1}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body = tokio::time::timeout(Duration::from_secs(15), resp.text())
-        .await
-        .expect("SSE body did not close within 15s")
-        .unwrap();
-    assert!(
-        body.contains(r#""token":"one""#),
-        "versioned path must serve the explicit v1: {body}"
-    );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// Bidi variant of the canary fixture — v1's `on_chunk` returns token "one",
-/// v2 returns token "two", so the echo frame identifies the serving version.
-fn write_canary_bidi_model_repo(tmp_dir: &std::path::Path) {
-    let model_py = |token: &str| {
-        format!(
-            r#"from lite_server import LitAPI
-
-
-class BidiHandler:
-    def on_open(self, initial_data):
-        return {{"opened": True}}
-
-    def on_chunk(self, chunk):
-        return {{"token": "{token}"}}
-
-    def on_close(self):
-        pass
-
-
-class CanaryBidiAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        return {{"output": x}}
-
-    def encode_response(self, output):
-        return output
-
-    def bidi_stream(self):
-        return BidiHandler()
-"#,
-            token = token
-        )
-    };
-
-    let _ = std::fs::remove_dir_all(tmp_dir);
-    let cfg = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
-    for (v, token) in [("1", "one"), ("2", "two")] {
-        let dir = tmp_dir.join("canary_bidi_model").join(v);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.py"), model_py(token)).unwrap();
-        std::fs::write(dir.join("config.yaml"), cfg).unwrap();
-    }
-}
-
-/// §4.3 weighted routing applies to bare h2 bidi URLs too — h2 bidi shares
-/// `resolve_version` with SSE/WS/unary (bidi.rs). This closes the last
-/// transport gap: weighted split + pin + versioned-path skip, over real h2
-/// full-duplex sessions (harness = test_h2_bidi_prior_knowledge_full_duplex).
-#[tokio::test]
-async fn test_weighted_routing_canary_h2_bidi() {
-    use lite_server::proto::liteserver as pb;
-    use lite_server::streaming::lpm;
-
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-bidi-{}", std::process::id()));
-    write_canary_bidi_model_repo(&tmp_dir);
-
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let cfg_dir = std::env::temp_dir().join(format!(
-        "lite-server-canary-bidi-cfg-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\nfeatures:\n  canary_override: true\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::builder()
-        .http2_prior_knowledge()
-        .build()
-        .unwrap();
-
-    load_model(&base, "canary_bidi_model", "1").await;
-    load_model(&base, "canary_bidi_model", "2").await;
-
-    // One full-duplex h2 bidi session: Open → on_open frame → Data chunk →
-    // echo frame (token identifies the served version) → Close → terminal
-    // Close frame. Returns 1/2 per the served version.
-    let bidi_version = |path: String, headers: &[(&str, &str)]| {
-        let base = base.clone();
-        let client = client.clone();
-        let headers: Vec<(String, String)> = headers
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        async move {
-            async fn read_frame(
-                stream: &mut (impl futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin),
-                buf: &mut bytes::BytesMut,
-            ) -> pb::BidiChunk {
-                use futures::StreamExt;
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                loop {
-                    if let Ok(Some(c)) = lpm::try_decode_frame(buf) {
-                        return c;
-                    }
-                    let next = tokio::time::timeout_at(deadline, stream.next())
-                        .await
-                        .expect("timed out waiting for LPM frame")
-                        .expect("response stream ended before frame");
-                    buf.extend_from_slice(&next.expect("response stream error"));
-                }
-            }
-
-            let (body_tx, body_rx) =
-                tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
-            let body_rx = std::sync::Arc::new(std::sync::Mutex::new(body_rx));
-            let body_stream =
-                futures::stream::poll_fn(move |cx| body_rx.lock().unwrap().poll_recv(cx));
-            // Full-duplex bootstrap: the server awaits the first LPM frame
-            // before committing the 200 — queue BidiOpen up front.
-            body_tx
-                .send(Ok(lpm::encode_frame(&pb::BidiChunk {
-                    stream_id: String::new(),
-                    payload: Some(pb::bidi_chunk::Payload::Open(pb::BidiOpen {
-                        initial_data: bytes::Bytes::from_static(b"{}"),
-                        ..Default::default()
-                    })),
-                })))
-                .await
-                .unwrap();
-            let mut req = client
-                .post(format!("{base}{path}"))
-                .header("content-type", "application/x-lite-bidi")
-                .body(reqwest::Body::wrap_stream(body_stream));
-            for (k, v) in headers {
-                req = req.header(k, v);
-            }
-            let resp = req.send().await.unwrap();
-            assert_eq!(resp.status(), 200, "h2 bidi must accept the session");
-
-            let mut resp_stream = resp.bytes_stream();
-            let mut buf = bytes::BytesMut::new();
-
-            // 1. The queued Open → on_open Data frame.
-            let f = read_frame(&mut resp_stream, &mut buf).await;
-            assert!(
-                matches!(f.payload, Some(pb::bidi_chunk::Payload::Data(_))),
-                "expected on_open Data frame, got {:?}",
-                f.payload
-            );
-
-            // 2. Data sent mid-stream → echo Data frame carrying the token.
-            body_tx
-                .send(Ok(lpm::encode_frame(&pb::BidiChunk {
-                    stream_id: String::new(),
-                    payload: Some(pb::bidi_chunk::Payload::Data(pb::BidiData {
-                        data: bytes::Bytes::from_static(br#"{"chunk": 1}"#),
-                    })),
-                })))
-                .await
-                .unwrap();
-            let f = read_frame(&mut resp_stream, &mut buf).await;
-            let served = match f.payload {
-                Some(pb::bidi_chunk::Payload::Data(d)) => {
-                    let body = String::from_utf8_lossy(&d.data);
-                    if body.contains(r#""token":"one""#) {
-                        1
-                    } else if body.contains(r#""token":"two""#) {
-                        2
-                    } else {
-                        panic!("unexpected echo frame: {body}");
-                    }
-                }
-                other => panic!("expected echo Data frame, got {other:?}"),
-            };
-
-            // 3. Close → terminal Close frame.
-            body_tx
-                .send(Ok(lpm::encode_frame(&pb::BidiChunk {
-                    stream_id: String::new(),
-                    payload: Some(pb::bidi_chunk::Payload::Close(pb::BidiClose {})),
-                })))
-                .await
-                .unwrap();
-            let f = read_frame(&mut resp_stream, &mut buf).await;
-            assert!(
-                matches!(f.payload, Some(pb::bidi_chunk::Payload::Close(_))),
-                "expected terminal Close frame, got {:?}",
-                f.payload
-            );
-            served
-        }
-    };
-    let put_weights = |body: &str| {
-        let base = base.clone();
-        let client = reqwest::Client::new();
-        let body = body.to_string();
-        async move {
-            let resp = client
-                .put(format!("{}/v2/models/canary_bidi_model/routing", base))
-                .header("content-type", "application/json")
-                .body(body)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), 200);
-        }
-    };
-    let bare = "/v2/models/canary_bidi_model/bidi".to_string();
-
-    // 100/0: all traffic to v1.
-    put_weights(r#"{"weights":{"1":100,"2":0}}"#).await;
-    for _ in 0..20 {
-        assert_eq!(
-            bidi_version(bare.clone(), &[]).await,
-            1,
-            "100/0 must serve only v1"
-        );
-    }
-
-    // 90/10: roughly proportional split (n=100, expect ~10 v2, wide bounds).
-    put_weights(r#"{"weights":{"1":90,"2":10}}"#).await;
-    let mut v2_count = 0;
-    for _ in 0..100 {
-        if bidi_version(bare.clone(), &[]).await == 2 {
-            v2_count += 1;
-        }
-    }
-    assert!(
-        (2..=25).contains(&v2_count),
-        "v2 served {} / 100, expected ~10",
-        v2_count
-    );
-
-    // Header pin beats weights: 0/100 with x-lite-version: 1 → v1.
-    put_weights(r#"{"weights":{"2":100}}"#).await;
-    assert_eq!(
-        bidi_version(bare.clone(), &[]).await,
-        2,
-        "100% v2 after zeroing v1"
-    );
-    assert_eq!(
-        bidi_version(bare.clone(), &[("x-lite-version", "1")]).await,
-        1,
-        "x-lite-version header must pin to v1"
-    );
-
-    // Versioned URL skips pin and weights: /versions/1/bidi under 0/100.
-    assert_eq!(
-        bidi_version(
-            "/v2/models/canary_bidi_model/versions/1/bidi".to_string(),
-            &[]
-        )
-        .await,
-        1,
-        "versioned path must serve the explicit v1"
-    );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// P5-2 (蓝图 §4.4): gRPC x-lite-version pin parity——metadata 优先、fallback
-/// proto headers map；非法 pin → InvalidArgument；pin 版本不存在 → NotFound。
-#[tokio::test]
-async fn test_grpc_canary_pin_parity() {
-    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-    use lite_server::proto::liteserver::InferRequest;
-    use std::collections::HashMap;
-
-    async fn grpc_infer(
-        infer: &mut LiteServerClient<tonic::transport::Channel>,
-        pin_metadata: Option<&'static str>,
-        pin_proto_header: Option<&'static str>,
-    ) -> Result<i64, tonic::Status> {
-        let mut req = tonic::Request::new(InferRequest {
-            model_name: "canary_model".to_string(),
-            version: String::new(),
-            data: br#"{"input":1}"#.to_vec().into(),
-            headers: pin_proto_header
-                .map(|p| HashMap::from([("x-lite-version".to_string(), p.to_string())]))
-                .unwrap_or_default(),
-
-            ..Default::default()
-        });
-        if let Some(p) = pin_metadata {
-            req.metadata_mut()
-                .insert("x-lite-version", p.parse().unwrap());
-        }
-        let resp = infer.infer(req).await?.into_inner();
-        let body: Value = serde_json::from_slice(&resp.data).unwrap();
-        Ok(body["output"].as_i64().unwrap())
-    }
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-grpc-canary-{}", std::process::id()));
-    write_canary_model_repo(&tmp_dir);
-    let cfg_dir = std::env::temp_dir().join(format!(
-        "lite-server-grpc-canary-cfg-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  grpc_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {}\nfeatures:\n  canary_override: true\n",
-            http_port,
-            grpc_port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
-    load_model(&base, "canary_model", "1").await;
-    load_model(&base, "canary_model", "2").await;
-
-    // Weights 0/100: bare infer goes to v2 — only a pin can land on v1.
-    let resp = reqwest::Client::new()
-        .put(format!("{}/v2/models/canary_model/routing", base))
-        .header("content-type", "application/json")
-        .body(r#"{"weights":{"2":100}}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", grpc_port))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-    let mut infer = LiteServerClient::new(channel);
-
-    // metadata pin → v1 despite 0/100 weights.
-    assert_eq!(
-        grpc_infer(&mut infer, Some("1"), None).await.unwrap(),
-        2,
-        "metadata pin must route to v1"
-    );
-    // proto headers map fallback → v1.
-    assert_eq!(
-        grpc_infer(&mut infer, None, Some("1")).await.unwrap(),
-        2,
-        "proto headers map pin must route to v1"
-    );
-    // metadata beats proto headers when both are present.
-    assert_eq!(
-        grpc_infer(&mut infer, Some("1"), Some("2")).await.unwrap(),
-        2,
-        "metadata pin must win over proto headers pin"
-    );
-    // no pin → weighted routing (v2).
-    assert_eq!(
-        grpc_infer(&mut infer, None, None).await.unwrap(),
-        3,
-        "no pin → weights route to v2"
-    );
-    // pin to an unregistered version → NotFound.
-    let err = grpc_infer(&mut infer, Some("9"), None).await.unwrap_err();
-    assert_eq!(
-        err.code(),
-        tonic::Code::NotFound,
-        "unknown pin version → NotFound"
-    );
-    // invalid pin → InvalidArgument.
-    let err = grpc_infer(&mut infer, Some("a b"), None).await.unwrap_err();
-    assert_eq!(
-        err.code(),
-        tonic::Code::InvalidArgument,
-        "invalid pin → InvalidArgument"
-    );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-/// P5-2 (蓝图 §4.4, D16): 默认配置（features 段缺省 → canary_override=false）
-/// 下 x-lite-version 被整体忽略——pin 不影响权重路由，非法/不存在的 pin 也不报错。
-#[tokio::test]
-async fn test_canary_override_default_off_ignores_pin() {
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-off-{}", std::process::id()));
-    write_canary_model_repo(&tmp_dir);
-    let cfg_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-off-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
-    let client = reqwest::Client::new();
-    load_model(&base, "canary_model", "1").await;
-    load_model(&base, "canary_model", "2").await;
-
-    let resp = client
-        .put(format!("{}/v2/models/canary_model/routing", base))
-        .header("content-type", "application/json")
-        .body(r#"{"weights":{"2":100}}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    let infer_output = |pin: Option<&str>| {
-        let base = base.clone();
-        let client = client.clone();
-        let pin = pin.map(str::to_string);
-        async move {
-            let mut req = client
-                .post(format!("{}/v2/models/canary_model/infer", base))
-                .json(&json!({"input": 1}));
-            if let Some(p) = pin {
-                req = req.header("x-lite-version", p);
-            }
-            let resp = req.send().await.unwrap();
-            assert_eq!(
-                resp.status(),
-                200,
-                "pin must not affect status when switch is off"
-            );
-            resp.json::<Value>().await.unwrap()["output"]
-                .as_i64()
-                .unwrap()
-        }
-    };
-
-    assert_eq!(
-        infer_output(Some("1")).await,
-        3,
-        "switch off → pin ignored, weights (v2) serve"
-    );
-    assert_eq!(
-        infer_output(Some("9")).await,
-        3,
-        "switch off → unknown pin ignored, no 404"
-    );
-    assert_eq!(infer_output(None).await, 3);
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-// ---------------------------------------------------------------------------
+//
 // Helpers
-// ---------------------------------------------------------------------------
+//
 
 async fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     tokio::fs::create_dir_all(dst).await?;
@@ -5821,13 +4029,13 @@ async fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// gRPC unary infer routes through the InferenceQueue (#1)
-// ---------------------------------------------------------------------------
+//
+// gRPC unary infer routes through the InferenceQueue
+//
 
 /// Two concurrent gRPC `Infer` RPCs against batch_model (max_batch_size=2,
 /// batch_timeout=0.1) must aggregate into ONE BatchRequest, so each response
-/// carries batch_size=2. Before #1, gRPC sent each request directly to a worker
+/// carries batch_size=2. Previously, gRPC sent each request directly to a worker
 /// via client.send(), bypassing the queue, so both would report batch_size=1.
 #[tokio::test]
 #[serial]
@@ -5892,9 +4100,9 @@ async fn test_grpc_infer_aggregates_into_batch() {
     unload_model(&base, BATCH_MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// P9-1: gRPC DecoupledInfer (1:N, model-controlled channel lifetime)
-// ---------------------------------------------------------------------------
+//
+// gRPC DecoupledInfer (1:N, model-controlled channel lifetime)
+//
 
 /// `DecoupledInfer` against `decoupled_model` (predict_decoupled pushes N
 /// chunks then closes): the client receives N `is_final=false` data frames
@@ -6033,11 +4241,11 @@ async fn test_grpc_decoupled_infer_not_implemented_is_failed_precondition() {
     unload_model(&base, MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// P9-1（对账 C）：Rust 侧断连回收 + idle 超时 e2e
-// ---------------------------------------------------------------------------
+//
+// Rust-side disconnect reclamation + idle timeout e2e
+//
 
-/// 慢速 decoupled 模型 fixture：每 chunk 间隔 100ms，共 50 个（约 5s）。
+/// Slow decoupled model fixture: 100ms between chunks, 50 chunks total (~5s).
 fn write_slow_decoupled_repo(repo: &std::path::Path) {
     let dir = repo.join("slow_decoupled/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -6072,9 +4280,9 @@ class SlowDecoupledAPI(LitAPI):
     .unwrap();
 }
 
-/// Rust client 中途断开 → worker sender 失效 + 通道回收（对账 C）。可观察
-/// 断言：断连后 worker 不被孤儿推送卡死——同一模型的后续 decoupled 请求
-/// 正常完成。
+/// The Rust client disconnects mid-stream → the worker sender becomes invalid + the channel is
+/// reclaimed. Observable assertion: after disconnect the worker is not stuck pushing orphans — a
+/// subsequent decoupled request for the same model completes normally.
 #[tokio::test]
 #[serial]
 async fn test_grpc_decoupled_client_disconnect_reclaims_stream() {
@@ -6110,7 +4318,7 @@ async fn test_grpc_decoupled_client_disconnect_reclaims_stream() {
         .await
         .expect("gRPC client must connect");
 
-    // 第一条流：读 2 帧后断开（drop stream = client disconnect）。
+    // First stream: read 2 frames then disconnect (drop stream = client disconnect).
     let resp = client
         .decoupled_infer(DecoupledInferRequest {
             model_name: "slow_decoupled".to_string(),
@@ -6130,10 +4338,10 @@ async fn test_grpc_decoupled_client_disconnect_reclaims_stream() {
             .expect("some");
     }
     drop(stream);
-    // 给断连→cancel→回收留传播时间。
+    // Allow propagation time for disconnect → cancel → reclamation.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // 第二条流（input=3）：worker 未被断连流的孤儿推送卡死 → 正常完成。
+    // Second stream (input=3): the worker is not stuck pushing orphans from the disconnected stream → completes normally.
     let resp = client
         .decoupled_infer(DecoupledInferRequest {
             model_name: "slow_decoupled".to_string(),
@@ -6164,8 +4372,8 @@ async fn test_grpc_decoupled_client_disconnect_reclaims_stream() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// idle 超时 → 服务端关闭（对账 C）：模型 30s 不推送任何 chunk，
-/// decoupled_idle_timeout_secs=1 → 流在远小于 30s 内被回收结束。
+/// idle timeout → server closes the stream: the model pushes no chunk for 30s, with
+/// decoupled_idle_timeout_secs=1 → the stream is reclaimed and ends well before 30s.
 #[tokio::test]
 #[serial]
 async fn test_grpc_decoupled_idle_timeout_closes_stream() {
@@ -6180,7 +4388,7 @@ async fn test_grpc_decoupled_idle_timeout_closes_stream() {
 
     let repo = std::env::temp_dir().join(format!("lite-server-p9idle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&repo);
-    // 永不推送的模型：sleep 30s 后才 close。
+    // A model that never pushes: it closes only after sleeping 30s.
     let dir = repo.join("never_push/1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -6250,7 +4458,7 @@ class NeverPushAPI(LitAPI):
                 }
             }
             Ok(Ok(None)) => break,
-            Ok(Err(_)) => break, // idle 回收可表现为错误终态或流结束
+            Ok(Err(_)) => break, // idle reclamation may surface as an error terminal state or stream end
             Err(_) => panic!("stream not reclaimed within 15s (idle=1s)"),
         }
     }
@@ -6269,13 +4477,13 @@ class NeverPushAPI(LitAPI):
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// P2-1: gRPC 请求指标 + GIE 指标语义
-// ---------------------------------------------------------------------------
+//
+// gRPC request metrics + GIE metric semantics
+//
 
-/// gRPC Infer 完成（成功 + 失败）记请求指标：/metrics 暴露
-/// liteserver_requests_total（D5: 无 protocol label，与 HTTP 共享计数），
-/// 并暴露 GIE 语义 gauge（默认 namespace `liteserver`）。
+/// Completed gRPC Infer (success + failure) records a request metric: /metrics exposes
+/// liteserver_requests_total (no protocol label, sharing the count with HTTP),
+/// and exposes the GIE-semantics gauges (default namespace `liteserver`).
 #[tokio::test]
 #[serial]
 async fn test_grpc_infer_records_request_metrics() {
@@ -6311,7 +4519,7 @@ async fn test_grpc_infer_records_request_metrics() {
         .await
         .expect("gRPC client must connect");
 
-    // 成功 → 2xx
+    // Success → 2xx
     let ok = client
         .infer(InferRequest {
             model_name: MODEL.to_string(),
@@ -6324,7 +4532,7 @@ async fn test_grpc_infer_records_request_metrics() {
         .await;
     assert!(ok.is_ok(), "gRPC infer must succeed: {:?}", ok.err());
 
-    // 模型不存在 → NotFound (4xx)
+    // Model missing → NotFound (4xx)
     let err = client
         .infer(InferRequest {
             model_name: "no_such_model".to_string(),
@@ -6353,7 +4561,7 @@ async fn test_grpc_infer_records_request_metrics() {
         "2xx series missing: {}",
         body
     );
-    // A2 (leak-gap-audit-0821): a never-registered model's reject records
+    // A never-registered model's reject records
     // under the constant ~unknown~ label — nothing ever unloads such a pair,
     // so raw-label recording is a permanent series per probe (enumeration
     // cardinality attack). Registered models keep their real labels.
@@ -6369,8 +4577,8 @@ async fn test_grpc_infer_records_request_metrics() {
         "a never-registered model name must not create its own series: {}",
         body
     );
-    // GIE/EPP 语义 gauge（默认 namespace `liteserver`）：TotalQueuedRequests
-    // 映射既有 queue depth；KVCacheUtilization 无 KV 概念上报 N/A (NaN)。
+    // GIE/EPP-semantics gauges (default namespace `liteserver`): TotalQueuedRequests
+    // maps the existing queue depth; KVCacheUtilization has no KV concept and reports N/A (NaN).
     assert!(
         body.contains("liteserver:total_queued_requests"),
         "GIE TotalQueuedRequests gauge missing: {}",
@@ -6385,14 +4593,14 @@ async fn test_grpc_infer_records_request_metrics() {
     unload_model(&base, MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// P2-2: gRPC x-request-id + x-processing-time-ms 回显
-// ---------------------------------------------------------------------------
+//
+// gRPC x-request-id + x-processing-time-ms echo
+//
 
-/// gRPC 客户端传 `x-client-request-id` metadata → 响应 metadata 回显
-/// `x-request-id`（同值）+ `x-processing-time-ms`（蓝图 §4.1 P2-2）。
-/// 错误路径（模型不存在）同样回显——覆盖 interceptor→RequestContext→handler
-/// 出口注入的全链路（unit test 直调 handler 不经 interceptor）。
+/// A gRPC client passes `x-client-request-id` metadata → the response metadata echoes
+/// `x-request-id` (same value) + `x-processing-time-ms`.
+/// Error paths (model missing) echo as well — covering the full chain of
+/// interceptor→RequestContext→handler exit injection (a unit test calling the handler directly bypasses the interceptor).
 #[tokio::test]
 #[serial]
 async fn test_grpc_infer_echoes_request_id() {
@@ -6429,7 +4637,7 @@ async fn test_grpc_infer_echoes_request_id() {
         .await
         .expect("gRPC client must connect");
 
-    // 成功路径回显
+    // Success-path echo
     let mut req = Request::new(InferRequest {
         model_name: MODEL.to_string(),
         version: "1".to_string(),
@@ -6453,7 +4661,7 @@ async fn test_grpc_infer_echoes_request_id() {
         "x-processing-time-ms must be present"
     );
 
-    // 错误路径（模型不存在）同样回显
+    // Error path (model missing) also echoes
     let mut err_req = Request::new(InferRequest {
         model_name: "no_such_model".to_string(),
         version: String::new(),
@@ -6486,12 +4694,12 @@ async fn test_grpc_infer_echoes_request_id() {
     unload_model(&base, MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// P3-1: gRPC 限流（ResourceExhausted 专给限流，落 4xx）
-// ---------------------------------------------------------------------------
+//
+// gRPC rate limiting (ResourceExhausted is dedicated to rate limiting, lands in 4xx)
+//
 
-/// policy_model 声明 rate_limit rpm=3 burst=3。gRPC 连续 4 次 infer：前 3 次
-/// 放行，第 4 次 ResourceExhausted + retry-after（蓝图 §4.1 P3-1 / §4.0.9）。
+/// policy_model declares rate_limit rpm=3 burst=3. Four consecutive gRPC infer calls: the first
+/// 3 pass, and the 4th gets ResourceExhausted + retry-after.
 #[tokio::test]
 #[serial]
 async fn test_grpc_infer_rate_limit_returns_resource_exhausted() {
@@ -6540,7 +4748,7 @@ async fn test_grpc_infer_rate_limit_returns_resource_exhausted() {
         ..Default::default()
     };
 
-    // burst=3：前 3 次放行。
+    // burst=3: the first 3 pass.
     for i in 0..3 {
         let r = client.infer(mk()).await;
         assert!(
@@ -6550,7 +4758,7 @@ async fn test_grpc_infer_rate_limit_returns_resource_exhausted() {
             r.err()
         );
     }
-    // 第 4 次 ResourceExhausted + retry-after。
+    // The 4th gets ResourceExhausted + retry-after.
     let err = client
         .infer(mk())
         .await
@@ -6570,9 +4778,9 @@ async fn test_grpc_infer_rate_limit_returns_resource_exhausted() {
     unload_model(&base, "policy_model", "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// gRPC health checking (grpc.health.v1, phase 3)
-// ---------------------------------------------------------------------------
+//
+// gRPC health checking (grpc.health.v1)
+//
 
 #[tokio::test]
 async fn test_grpc_health_service() {
@@ -6638,7 +4846,7 @@ async fn test_grpc_health_service() {
         .into_inner();
     assert_eq!(resp.status(), ServingStatus::Serving);
 
-    // Per-version service "{model}/{version}" (§4.5).
+    // Per-version service "{model}/{version}".
     let resp = client
         .check(HealthCheckRequest {
             service: format!("{}/1", MODEL),
@@ -6686,9 +4894,9 @@ async fn test_grpc_health_service() {
     assert_eq!(resp.status(), ServingStatus::NotServing);
 }
 
-// ---------------------------------------------------------------------------
-// gRPC response compression (P1-3)
-// ---------------------------------------------------------------------------
+//
+// gRPC response compression
+//
 
 /// With `grpc.response_compression: true` and a gzip-capable client, unary
 /// Infer responses must be gzip-compressed (`grpc-encoding: gzip`).
@@ -6755,12 +4963,13 @@ async fn test_grpc_response_compression_gzip() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// P1-2 keepalive 装配冒烟(对账 C):配置→builder→serve 全链真实生效
-// ---------------------------------------------------------------------------
+//
+// keepalive wiring smoke test: config → builder → serve takes effect end to end
+//
 
-/// 装配冒烟:配 http2_keepalive_interval/timeout 后 server 正常装配并服务,
-/// 且空闲超过一个 ping 周期后连接仍健康(keepalive 帧路径真实走过)。
+/// Wiring smoke test: after configuring http2_keepalive_interval/timeout the server wires up and
+/// serves normally, and the connection stays healthy after idling longer than one ping period
+/// (the keepalive frame path is actually exercised).
 #[tokio::test]
 async fn test_grpc_http2_keepalive_assembly_smoke() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
@@ -6798,7 +5007,7 @@ async fn test_grpc_http2_keepalive_assembly_smoke() {
         .expect("gRPC channel must connect with keepalive configured");
     let mut client = LiteServerClient::new(channel);
 
-    // 空闲超过一个 ping 周期(1s),让 server 的 keepalive PING 真实发出。
+    // Idle for longer than one ping period (1s) so the server actually emits a keepalive PING.
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
     let resp = client
@@ -6854,9 +5063,9 @@ class SlowAPI(LitAPI):
 }
 
 /// A 3-step serial ensemble (a→b→c), each step sleeping 1.5s, runs ~4.5s total.
-/// With `--timeout 2.0` the outer total-timeout (#3) must abort it at ~2.0s
+/// With `--timeout 2.0` the outer total-timeout must abort it at ~2.0s
 /// with an error — whereas the per-step timeout (also 2.0s) never fires
-/// because no single step exceeds it. Before #3 there was no outer bound, so
+/// because no single step exceeds it. Previously there was no outer bound, so
 /// the chain completed successfully (~4.5s, HTTP 200).
 #[tokio::test]
 #[serial]
@@ -6944,11 +5153,11 @@ ensemble:
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-// ---------------------------------------------------------------------------
-// P-ENSEMBLE-GRPC: gRPC unary infer dispatches ensemble models through the DAG
+//
+// gRPC unary infer dispatches ensemble models through the DAG
 // executor (mirrors HTTP do_infer), instead of falling through to the worker
 // queue (ensemble models have no workers).
-// ---------------------------------------------------------------------------
+//
 
 /// Write a fast sub-model whose `predict` returns immediately. `predict_body`
 /// is the indented body of `def predict(self, x):` (must return a dict with an
@@ -7099,7 +5308,7 @@ ensemble:
 
 /// A malformed ensemble DAG (cycle) surfaces as a gRPC error Status, not OK and
 /// not a panic — the cycle is detected when `execute_ensemble` parses the config
-/// (load succeeds; the error fires at infer time) and maps through D4.
+/// (load succeeds; the error fires at infer time) and maps through.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -7165,10 +5374,10 @@ ensemble:
     let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
     wait_for_server(http_port, 30).await;
     let base = format!("http://127.0.0.1:{}", http_port);
-    // §4.4 note ③ (batch 0): config validation fires at LOAD time — a cyclic
+    // Config validation fires at LOAD time — a cyclic
     // DAG fails load (invalid_configuration 400), the model never registers.
     // (Previously the cycle was only detected when the config was parsed at
-    // infer time; batch 0 moves DAG validation onto the load path, P0/P6.)
+    // infer time; this moves DAG validation onto the load path.)
     let client = reqwest::Client::new();
     let load_resp = client
         .post(format!(
@@ -7181,7 +5390,7 @@ ensemble:
     assert_eq!(
         load_resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "cyclic DAG must fail at load time (§4.4 note ③)"
+        "cyclic DAG must fail at load time"
     );
 
     let channel = grpc_tcp_channel(grpc_port).await;
@@ -7207,12 +5416,12 @@ ensemble:
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// P7-1: endpoint-class access control. Admin class in key mode requires a key
+//
+// Endpoint-class access control. Admin class in key mode requires a key
 // on BOTH protocols; a missing/wrong key is rejected (401 / Unauthenticated).
 // Health stays public; inference stays public (default). No workers needed —
 // only GetInfo / list_models / health are exercised.
-// ---------------------------------------------------------------------------
+//
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -7301,10 +5510,10 @@ async fn test_access_control_admin_key_mode_both_protocols() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// P6-2(对账 C):gRPC Admin Load/Unload happy-path 状态流转(真实 worker)
-// ---------------------------------------------------------------------------
+//
+//
+// gRPC Admin Load/Unload happy-path state transitions (real worker)
+//
 #[tokio::test]
 async fn test_grpc_admin_load_unload_happy_path() {
     use lite_server::proto::liteserver::admin_client::AdminClient;
@@ -7336,7 +5545,7 @@ async fn test_grpc_admin_load_unload_happy_path() {
     let channel = grpc_tcp_channel(grpc_port).await;
     let mut admin = AdminClient::new(channel);
 
-    // Load(真实 Python worker 拉起)→ ModelReady 轮询转就绪。
+    // Load (spins up a real Python worker) → poll ModelReady until ready.
     let load = admin
         .load_model(LoadModelRequest {
             model_name: MODEL.to_string(),
@@ -7378,7 +5587,7 @@ async fn test_grpc_admin_load_unload_happy_path() {
         models.models
     );
 
-    // Unload → ListModels 不再含该模型。
+    // Unload → ListModels no longer contains the model.
     let unload = admin
         .unload_model(UnloadModelRequest {
             model_name: MODEL.to_string(),
@@ -7400,11 +5609,11 @@ async fn test_grpc_admin_load_unload_happy_path() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// P7-2: grpc.admin_bind splits Admin onto a second server. With admin_bind set
+// grpc.admin_bind splits Admin onto a second server. With admin_bind set
 // to a UDS, Admin RPCs are reachable ONLY via the UDS (and the socket is
 // owner-only 0o600); the main TCP port returns UNIMPLEMENTED for Admin (the
 // service is not registered there). health stays on both ports.
-// ---------------------------------------------------------------------------
+//
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -7486,12 +5695,12 @@ async fn test_admin_bind_splits_admin_onto_udf() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
+//
 // Parent-death self-cleanup — robust to the test binary being SIGKILLed.
 // atexit/ServerGuard cannot catch SIGKILL, so the spawned server (and its
 // python workers) must self-terminate when reparented to init. Gated by
 // LITESERVER_DIE_WITH_PARENT, which start_server sets for every test server.
-// ---------------------------------------------------------------------------
+//
 
 /// Find the pid of a server's python worker for `model`, polling until it
 /// appears or `timeout_secs` elapse. macOS/Linux `pgrep -P` lists children.
@@ -7777,7 +5986,7 @@ async fn sigint_during_model_load_exits_cleanly_python_embedded() {
     }
 }
 
-/// R4: in PRODUCTION (no LITESERVER_DIE_WITH_PARENT), a worker must still
+/// In PRODUCTION (no LITESERVER_DIE_WITH_PARENT), a worker must still
 /// self-terminate when its server is SIGKILLed. The worker's parent-death watch
 /// must be on by default — not gated by the test-only env flag — or a hard
 /// server crash (SIGKILL / abort, where kill_on_drop can't fire) orphans every
@@ -7843,9 +6052,9 @@ async fn worker_self_terminates_in_prod_no_env_flag() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// P8-1: sequence_id cross-request worker affinity (sticky routing)
-// ---------------------------------------------------------------------------
+//
+// sequence_id cross-request worker affinity (sticky routing)
+//
 
 /// Parse `liteserver_worker_inference_total{...,worker_id="N"} <value>` for one
 /// worker out of a /metrics scrape. Returns 0 when the series is absent.
@@ -7866,10 +6075,10 @@ fn worker_inference_total(body: &str, model: &str, worker_id: u32) -> u64 {
     0
 }
 
-/// P8-1: many CONCURRENT requests carrying the SAME `sequence_id` all land on
+/// Many CONCURRENT requests carrying the SAME `sequence_id` all land on
 /// ONE worker (rendezvous hashing is deterministic even before the registry
 /// records), while concurrent requests WITHOUT a sequence_id balance across
-/// both workers via least-loaded. B2 load-threshold fallback is disabled via
+/// both workers via least-loaded. load-threshold fallback is disabled via
 /// config so pure stickiness is observable.
 #[tokio::test]
 #[serial]
@@ -7912,7 +6121,7 @@ class StickyAPI(LitAPI):
     )
     .unwrap();
 
-    // Disable B2 load-threshold fallback so a pinned worker that gets 2+ ahead
+    // Disable load-threshold fallback so a pinned worker that gets 2+ ahead
     // does not trigger power-of-two — pure stickiness is what we assert here.
     let cfg_path =
         std::env::temp_dir().join(format!("lite-server-p81-cfg-{}.yaml", std::process::id()));
@@ -8019,9 +6228,9 @@ class StickyAPI(LitAPI):
     let _ = std::fs::remove_file(&cfg_path);
 }
 
-// ---------------------------------------------------------------------------
+//
 // Port allocator — collision-free ports for dedicated-server tests
-// ---------------------------------------------------------------------------
+//
 //
 // `kill_stale_on_port` does a blind `libc::kill(pid, SIGKILL)` on any
 // `lite-server` process holding the port. Two tests reusing a fixed port and
@@ -8070,9 +6279,9 @@ fn next_test_port_is_unique_under_concurrency() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// P-DEADLINE — per-request deadline propagation (蓝图 §4.0.10 / §4.4)
-// ---------------------------------------------------------------------------
+//
+// per-request deadline propagation
+//
 
 /// Slow model repo with configurable worker count. A unary server-side timeout
 /// does NOT cancel the worker (it keeps running its predict), so a single-worker
@@ -8127,9 +6336,9 @@ class SlowAPI(LitAPI):
 // three unary cases end-to-end. The 4 workers let the three concurrent requests
 // run independently (a unary server timeout does not cancel the still-running
 // worker, so a 1-worker model would serialize them):
-//   1. no client header  → server.timeout fallback fires (504).
-//   2. x-lite-timeout    → client deadline fires, tighter than the fallback.
-//   3. x-lite-timeout    → a generous client deadline lets the slow request
+// 1. no client header → server.timeout fallback fires (504).
+// 2. x-lite-timeout → client deadline fires, tighter than the fallback.
+// 3. x-lite-timeout → a generous client deadline lets the slow request
 //                          complete (200), proving the path is not broken.
 
 #[tokio::test]
@@ -8284,11 +6493,11 @@ async fn test_p_deadline_grpc_server_timeout() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// AUDIT (P1, P-DEADLINE): `batch_infer_impl` resolves the deadline
-/// (grpc/mod.rs:470-471) and writes it into `meta.deadline_unix_ns` (482), but —
+/// `batch_infer_impl` resolves the deadline
+/// (crates/transport-grpc/src/grpc/mod.rs) and writes it into `meta.deadline_unix_ns` (482), but —
 /// unlike unary `infer_impl` (307-323, which wraps `response_rx` in
 /// `tokio::time::timeout(remaining(...))`) — its response wait is the bare
-/// `client.send(internal_req).await` (grpc/mod.rs:530-533). So a BatchInfer
+/// `client.send(internal_req).await` (crates/transport-grpc/src/grpc/mod.rs). So a BatchInfer
 /// whose worker outlives `server.timeout` is NOT bounded server-side; the server
 /// waits for the full worker run and returns Ok. This test sends a BatchInfer to
 /// the 5s slow model under `server.timeout: 1.0` and asserts the server enforces
@@ -8354,9 +6563,9 @@ async fn test_p_deadline_grpc_batch_infer_must_enforce_server_timeout() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// AUDIT (P1, P-FLOW §4.0.9): `bidi_stream_impl`'s cleanup block never sent
+/// `bidi_stream_impl`'s cleanup block never sent
 /// `build_stream_cancel` to the worker, unlike its siblings `stream_infer`
-/// (grpc/mod.rs:791-792) and `decoupled_infer` (:1038-1039). A bidi client
+/// (crates/transport-grpc/src/grpc/mod.rs) and `decoupled_infer` (1038-1039). A bidi client
 /// dropping the RPC mid-session therefore orphaned the worker-side session
 /// (compute slot held until model unload / worker shutdown). This test opens
 /// a bidi stream, hard-drops the client while the fixture's `on_chunk` is
@@ -8462,8 +6671,7 @@ async fn test_p_flow_grpc_bidi_disconnect_propagates_cancel() {
     }
     assert!(
         marker.exists(),
-        "worker never received StreamCancel: bidi on_close marker missing \
-         (P-FLOW cancel-propagation gap on the bidi path)"
+        "worker never received StreamCancel: bidi on_close marker missing"
     );
 
     unload_model(&base, "bidi_model", "1").await;
@@ -8471,7 +6679,7 @@ async fn test_p_flow_grpc_bidi_disconnect_propagates_cancel() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// D4 half-close (蓝图 §4 HTTP bidi): when a gRPC bidi client ends its request
+/// half-close (HTTP bidi): when a gRPC bidi client ends its request
 /// stream without sending an explicit `BidiClose`, the server must send
 /// `StreamRequest::Close` to the worker so the input side is gracefully
 /// terminated (rather than hanging until the forwarder's cleanup Cancel).
@@ -8541,7 +6749,7 @@ class BidiAPI(LitAPI):
         &server_yaml,
         format!(
             "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18214\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {}\n",
-            // Repository ROOT (contains <model>/<version>/); model_dir is the
+            // Repository ROOT (contains <model>/<version>); model_dir is the
             // version dir itself — parent() alone would point one level too deep.
             tmp_dir.to_string_lossy()
         ),
@@ -8613,7 +6821,7 @@ class BidiAPI(LitAPI):
     }
     assert!(
         marker.exists(),
-        "D4 half-close: worker never received Close (on_close marker missing after client half-close)"
+        "worker never received Close (on_close marker missing after client half-close)"
     );
 
     // Drain remaining responses (on_chunk echo + close frame).
@@ -8629,7 +6837,7 @@ class BidiAPI(LitAPI):
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-/// §6.9-6: real h2 end-to-end — dedicated server (h2c prior-knowledge via
+/// Real h2 end-to-end — dedicated server (h2c prior-knowledge via
 /// hyper auto-detect) + reqwest prior-knowledge client, full-duplex roundtrip
 /// through a `bidi_stream` echo model: Open → on_open Data; mid-stream Data →
 /// echo Data; Close → terminal Close frame + body EOF.
@@ -8711,7 +6919,7 @@ class BidiAPI(LitAPI):
         .http2_prior_knowledge()
         .build()
         .unwrap();
-    // Full-duplex bootstrap (plan §8): the client MUST start streaming the
+    // Full-duplex bootstrap: the client MUST start streaming the
     // body immediately — the server awaits the first LPM frame (bounded by
     // server.timeout) before committing the 200, so queue BidiOpen up front.
     body_tx
@@ -8820,11 +7028,11 @@ class BidiAPI(LitAPI):
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// B1 (tensor-bytes-consistency): h2 bidi initial_data Content-Type dispatch
-// ---------------------------------------------------------------------------
+//
+// Tensor-bytes consistency: h2 bidi initial_data Content-Type dispatch
+//
 
-/// Shared fixture for the B1 dispatch tests: a bidi model whose `on_open`
+/// Shared fixture for the dispatch tests: a bidi model whose `on_open`
 /// reports how the worker dispatched the initial_data (raw bytes vs parsed
 /// JSON), so the test can assert the Rust/Python dispatch agreement.
 #[cfg(unix)]
@@ -8944,7 +7152,7 @@ async fn h2_bidi_first_data(resp: reqwest::Response) -> Vec<u8> {
     }
 }
 
-/// B1 §7.1: JSON Content-Type + malformed initial_data → 400 before the
+/// JSON Content-Type + malformed initial_data → 400 before the
 /// worker stream opens (a committed 200 would prove the worker opened).
 #[cfg(unix)]
 #[tokio::test]
@@ -8968,9 +7176,9 @@ async fn test_h2_bidi_initial_data_invalid_json_ct_400() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// B1 §7.1 (E1 pin): the framing Content-Type is treated as absent (JSON
+/// Pin: the framing Content-Type is treated as absent (JSON
 /// default), so malformed JSON under application/x-lite-bidi must ALSO 400 —
-/// without the E1 mirror rule this would slip through as "raw".
+/// without the mirror rule this would slip through as "raw".
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -8981,14 +7189,14 @@ async fn test_h2_bidi_initial_data_framing_ct_invalid_json_400() {
     assert_eq!(
         resp.status(),
         400,
-        "framing CT must keep JSON-default dispatch (E1), got {}",
+        "framing CT must keep JSON-default dispatch, got {}",
         resp.status()
     );
 
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// B1 §7.1: application/octet-stream + arbitrary bytes → no validation, the
+/// Application/octet-stream + arbitrary bytes → no validation, the
 /// worker receives raw bytes (Python raw branch).
 #[cfg(unix)]
 #[tokio::test]
@@ -9010,7 +7218,7 @@ async fn test_h2_bidi_initial_data_octet_stream_raw_passthrough() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// B1 §7.1 (E2 pin): empty initial_data with a JSON Content-Type is legal —
+/// Pin: empty initial_data with a JSON Content-Type is legal —
 /// Python maps it to {} — and must not be rejected by the Rust validation.
 #[cfg(unix)]
 #[tokio::test]
@@ -9022,7 +7230,7 @@ async fn test_h2_bidi_initial_data_empty_skips_validation() {
     assert_eq!(
         resp.status(),
         200,
-        "empty initial_data must skip validation (E2), got {}",
+        "empty initial_data must skip validation, got {}",
         resp.status()
     );
     let data = h2_bidi_first_data(resp).await;
@@ -9037,12 +7245,12 @@ async fn test_h2_bidi_initial_data_empty_skips_validation() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// WS6 (P-DEADLINE bidi parity, O7-aligned 2026-08-28): a bidi stream whose
+/// gRPC bidi parity: a bidi stream whose
 /// client never sends the opening message must be recovered instead of
 /// hanging the handler unbounded. The first-message wait is bounded by a
 /// CLIENT-specified deadline only (server.timeout must not cut bidi, same
 /// gating as stream_deadline); a silent client is reclaimed by the always-on
-/// decoupled idle budget (FD-5). With `decoupled_idle_timeout_secs: 2.0`,
+/// decoupled idle budget. With `decoupled_idle_timeout_secs: 2.0`,
 /// `server.timeout: 30.0` (must NOT fire) and no client `grpc-timeout`, the
 /// RPC fails with `DeadlineExceeded` at ~2s.
 #[tokio::test]
@@ -9108,7 +7316,7 @@ async fn test_grpc_bidi_first_message_timeout() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// WS6 (P-DEADLINE WS parity): a WebSocket client that upgrades but never sends
+/// WebSocket parity: a WebSocket client that upgrades but never sends
 /// the first message must be closed after `server.timeout`, not held open
 /// forever. With `server.timeout: 2.0`, the server's first-message recv is
 /// bounded by the idle budget and the socket is closed.
@@ -9159,7 +7367,7 @@ async fn test_ws_first_message_timeout() {
     );
 }
 
-/// WS4 (features.* gating): with the route-gated features off, the corresponding
+/// Feature gating: with the route-gated features off, the corresponding
 /// routes are unmounted (404 via route_fallback), while always-on routes stay up.
 #[tokio::test]
 #[serial]
@@ -9260,7 +7468,7 @@ async fn test_feature_toggles_unmount_routes() {
     );
 }
 
-/// WS4 (features.grpc_streaming): with grpc_streaming off, the three streaming
+/// grpc_streaming gating: with grpc_streaming off, the three streaming
 /// RPCs return UNIMPLEMENTED before admission. stream_infer is exercised here;
 /// batch_infer (unary) is ungated and unaffected.
 #[tokio::test]
@@ -9319,7 +7527,7 @@ async fn test_grpc_streaming_disabled_returns_unimplemented() {
     );
 }
 
-/// WS2 (cache_registry): on graceful shutdown the registry snapshot is written;
+/// cache_registry: on graceful shutdown the registry snapshot is written;
 /// on restart it is consumed. Boot a server with `cache_registry: true`, load +
 /// activate a version, SIGTERM, assert the snapshot file pins the version, then
 /// restart and confirm the server boots cleanly (restore ran).
@@ -9414,7 +7622,7 @@ async fn test_cache_registry_snapshots_and_restores() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-/// WS2 regression (cache_registry): with `cache_registry` on, a pinned
+/// cache_registry regression: with `cache_registry` on, a pinned
 /// (previously active) version that fails to load on restart suppresses
 /// reconcile's auto-activate fallback. Boot #1 pins cm → v1; v1's model.py is
 /// broken before boot #2. Observed defect: v2 loads fine but is never
@@ -9605,7 +7813,7 @@ async fn test_cache_registry_stale_pin_blocks_auto_activation() {
 }
 
 // ===========================================================================
-// Multi-platform / multi-version audit regression tests (2026-08-02)
+// Multi-platform / multi-version regression tests
 // ===========================================================================
 
 /// A gRPC port already taken at startup must fail fast with a startup error,
@@ -9679,8 +7887,9 @@ async fn test_grpc_port_conflict_fails_fast_not_wedge() {
 
 /// Worker spawn must not depend on a `python` alias on PATH: Debian/Ubuntu
 /// installs and many container base images ship only `python3` (no
-/// `python-is-python3`). The worker command is hardcoded to `python`
-/// (worker/process.rs::new_worker_command), so models fail to load there.
+/// `python-is-python3`). The interpreter is resolved by
+/// `worker/launch.rs::python_launch_spec` via `resolve_python_interpreter`,
+/// which prefers `python3`; a hardcoded `python` makes models fail to load.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -9836,7 +8045,7 @@ async fn test_log_level_warning_is_accepted() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// F4/F6 — Strategy 1 e2e: after a health-check kill + respawn, the worker's
+// — Strategy 1 e2e: after a health-check kill + respawn, the worker's
 // bound ZMQ PAIR socket is REUSED (respawn does not create a new client).
 //
 // Decisive assertion routes through `get_zmq_clients` (a custom @route): under
@@ -9869,7 +8078,7 @@ async fn test_worker_respawn_after_health_check_kill_reuses_client() {
         "warn",
         // Fast health-check cadence so a frozen worker is killed within
         // ~1s — mirrors the in-crate kill-escalation test
-        // (inference_queue.rs:2961).
+        // (crates/engine/src/inference_queue.rs).
         "--health-check-interval",
         "0.5",
         "--health-check-timeout",
@@ -9945,7 +8154,7 @@ async fn test_worker_respawn_after_health_check_kill_reuses_client() {
 
     // DECISIVE — custom route dispatches via get_zmq_clients (the zmq_clients
     // map), not the inference_queue snapshot:
-    //   pre-fix   → slot holds the colliding/dead replacement client → non-200
+    // Pre-fix → slot holds the colliding/dead replacement client → non-200
     //   Strategy 1 → slot holds the reused original client → 200
     let resp = client
         .get(format!("{}/v2/models/route_model/status", base))
@@ -9975,12 +8184,12 @@ async fn test_worker_respawn_after_health_check_kill_reuses_client() {
     assert_eq!(body["output"], 10);
 }
 
-// ---------------------------------------------------------------------------
-// P1: unary binary passthrough (media_type non-JSON → data verbatim)
-// ---------------------------------------------------------------------------
+//
+// Unary binary passthrough (media_type non-JSON → data verbatim)
+//
 
 /// A model that declares media_type=application/octet-stream and returns raw
-/// bytes must have those bytes forwarded verbatim. Before P1 the unary Ok
+/// bytes must have those bytes forwarded verbatim. Before the unary Ok
 /// path JSON-parsed every response and collapsed non-JSON payloads to `{}`.
 #[tokio::test]
 #[serial]
@@ -10016,7 +8225,7 @@ async fn test_unary_binary_media_type_passthrough() {
     );
 }
 
-/// P1 guard: the JSON path (media_type empty) must stay byte-identical,
+/// Guard: the JSON path (media_type empty) must stay byte-identical,
 /// including serde_json's sorted-key re-encode. Pins ord_model's response so
 /// the passthrough change cannot silently alter the JSON path.
 #[tokio::test]
@@ -10040,9 +8249,9 @@ async fn test_unary_json_response_byte_identical() {
     );
 }
 
-// ---------------------------------------------------------------------------
+//
 // tensor/bytes request (0.8.3) — Content-Type dispatch, error semantics
-// ---------------------------------------------------------------------------
+//
 
 /// End-to-end: POST raw bytes (application/octet-stream) → worker receives
 /// raw bytes → echoes length back. Proves the Content-Type dispatch chain
@@ -10095,7 +8304,7 @@ async fn test_unary_missing_content_type_defaults_json() {
     unload_model(&base, "raw_echo_model", "1").await;
 }
 
-/// D6: Content-Encoding on any inference route → 415.
+/// Content-Encoding on any inference route → 415.
 #[tokio::test]
 #[serial]
 async fn test_unary_415_content_encoding() {
@@ -10157,7 +8366,7 @@ async fn test_unary_large_json_payload_8mb() {
     unload_model(&base, "raw_echo_model", "1").await;
 }
 
-/// D11: metrics endpoint must expose `lite_server_http_request_body_bytes`
+/// Metrics endpoint must expose `lite_server_http_request_body_bytes`
 /// with `content_type="json"` and `content_type="raw"` labels.
 #[tokio::test]
 #[serial]
@@ -10210,7 +8419,7 @@ async fn test_unary_metrics_body_bytes() {
     unload_model(&base, "raw_echo_model", "1").await;
 }
 
-/// §6.3 test_ensemble_accepts_json (P0): HTTP ensemble + JSON walks the DAG
+/// test_ensemble_accepts_json: HTTP ensemble + JSON walks the DAG
 /// (parallel recall_a ∥ recall_b → serial merge; {x:5} → {out:10}). The
 /// ensemble branch materializes Value from the validated JSON bytes — the
 /// DAG must behave exactly as before the Content-Type dispatch change.
@@ -10293,10 +8502,10 @@ ensemble:
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// §6.3 test_ensemble_binary_root_field_access_400 (P0 → B3): HTTP ensemble
-/// + non-JSON Content-Type is now accepted as binary root input (B3, E6 —
-/// D7 relaxed). However, field-level access (`$request.x`) on binary data is
-/// rejected because bytes carry no field semantics (E7).
+/// test_ensemble_binary_root_field_access_400: HTTP ensemble
+/// + non-JSON Content-Type is now accepted as binary root input
+/// (relaxed). However, field-level access (`$request.x`) on binary data is
+/// rejected because bytes carry no field semantics.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -10349,8 +8558,8 @@ ensemble:
         .send()
         .await
         .unwrap();
-    // B3: binary root input is accepted (D7 relaxed), but field access
-    // ($request.x) on binary → 400 (E7: no field semantics on bytes).
+    // Binary root input is accepted (relaxed), but field access
+    // ($request.x) on binary → 400 (no field semantics on bytes).
     assert_eq!(
         resp.status(),
         400,
@@ -10366,11 +8575,11 @@ ensemble:
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// AUDIT (B3 egress, inference.rs): a final-step binary output whose
+/// Egress (inference.rs): a final-step binary output whose
 /// media_type is not a valid HTTP header value must NOT panic the request
 /// handler. The unary binary passthrough this egress mirrors
-/// (inference.rs:291-302) builds the response with
-/// `.body(...).map_err(AppError::Internal)`; the B3 ensemble egress calls
+/// (crates/transport-http/src/http/handlers/inference.rs) builds the response with
+/// `.body(...).map_err(AppError::Internal)`; the ensemble egress calls
 /// `.unwrap()` on the same builder, so a worker-controlled media_type
 /// containing CR/LF turns into a handler panic and the connection drops
 /// without any response. Correct behavior (unary parity): a 500 response.
@@ -10388,7 +8597,7 @@ async fn test_audit_ensemble_binary_egress_invalid_media_type() {
     let _ = std::fs::remove_dir_all(&repo);
     // Submodel declares a non-JSON media_type containing CR/LF (invalid in an
     // HTTP header value). Content is raw bytes, so the step output becomes
-    // EnsembleValue::Binary and reaches the B3 HTTP egress.
+    // EnsembleValue::Binary and reaches the HTTP egress.
     let dir = repo.join("badmt/1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -10466,7 +8675,7 @@ ensemble:
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// B3 §7.3 (Option A full chain): image bytes → ensemble root (Binary) →
+/// Option A, full chain: image bytes → ensemble root (Binary) →
 /// first layer receives raw bytes → JSON features → final layer → JSON out.
 /// Pins root→first-layer binary passthrough AND mid-DAG Json flow together.
 #[cfg(unix)]
@@ -10586,7 +8795,7 @@ class BinOutAPI(LitAPI):
     .unwrap();
 }
 
-/// B3 §7.3 (E7 boundary): a step's binary output referenced by a downstream
+/// Boundary: a step's binary output referenced by a downstream
 /// step → 400 (binary must not flow between internal DAG steps; Option A
 /// scope). Regression pin for the Option-B slope.
 #[cfg(unix)]
@@ -10663,7 +8872,7 @@ ensemble:
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// B3 §7.3: final-step binary output → HTTP response passes the bytes and
+/// Final-step binary output → HTTP response passes the bytes and
 /// content-type through verbatim (mirrors the unary passthrough).
 #[cfg(unix)]
 #[tokio::test]
@@ -10737,7 +8946,7 @@ ensemble:
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// B3 §7.3 (infer.rs:96 regression pin): gRPC ensemble with malformed-JSON
+/// Regression pin (crates/transport-grpc/src/grpc/rpc/infer.rs): gRPC ensemble with malformed-JSON
 /// `data` falls back to Binary (opaque bytes reach the first layer) instead
 /// of the old silent `Value::Null` swallow.
 #[cfg(unix)]
@@ -10833,10 +9042,10 @@ ensemble:
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-/// §6.3 test_sse_raw_bytes_input (P0): SSE + application/octet-stream →
-/// the worker receives raw bytes (D3 zero-round-trip applies to the SSE
-/// path too — audit B confirmed sse_infer_impl never reads JSON fields).
-/// (§6.3 test_sse_json_input is already covered by test_sse_streaming.)
+/// test_sse_raw_bytes_input: SSE + application/octet-stream →
+/// the worker receives raw bytes (zero-round-trip applies to the SSE
+/// path too — confirmed sse_infer_impl never reads JSON fields).
+/// (test_sse_json_input is already covered by test_sse_streaming.)
 #[tokio::test]
 #[serial]
 async fn test_sse_raw_bytes_input() {
@@ -10873,9 +9082,9 @@ async fn test_sse_raw_bytes_input() {
     unload_model(&base, "raw_echo_model", "1").await;
 }
 
-/// §6.3 test_unary_413_body_too_large (P0 status assertion; P1 structured
+/// test_unary_413_body_too_large (status assertion; structured
 /// fields): a body over server.max_request_body_bytes → 413 with max_size,
-/// and actual_size when Content-Length is known (B3 fix, e2e lock).
+/// and actual_size when Content-Length is known (e2e lock).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -10924,17 +9133,17 @@ async fn test_unary_413_body_too_large() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// Triton Binary Tensor Data Extension(阶段 1,批次 1)
-// ---------------------------------------------------------------------------
+//
+// Triton Binary Tensor Data Extension
+//
 
-/// kserve-master `test_infer_type.py:262` wire 夹具移植(与
-/// src/http/handlers/triton_binary_tests.rs 同一常量):546B JSON 头 +
-/// 14B 二进制尾,Σ binary_data_size = 8 + 6 = 14。
+/// Ported from the kserve-master `test_infer_type.py:262` wire fixture (the same constant as
+/// crates/transport-http/src/http/handlers/triton_binary_tests.rs): a 546B JSON header +
+/// 14B binary tail, Σ binary_data_size = 8 + 6 = 14.
 const KSERVE_E2E_HEAD: &str = r#"{"id":"4be4e82f-5500-420a-a5c5-ac86841e271b","model_name":"test_model","inputs":[{"name":"input1","shape":[3],"datatype":"INT32","parameters":{"test-str":"dummy"},"data":[1,2,3]},{"name":"input2","shape":[1],"datatype":"BYTES","parameters":{"test-int":2,"binary_data_size":8}},{"name":"input3","shape":[3],"datatype":"FP16","parameters":{"binary_data_size":6}}],"outputs":[{"name":"output-0","parameters":{"test-str":"dummy","test-bool":true,"test-int":100}},{"name":"output-1","parameters":{"test-str":"dummy","test-bool":true,"test-int":100}}]}"#;
 const KSERVE_E2E_TAIL: &[u8] = b"\x04\x00\x00\x00test\xcd<f@fB";
 
-/// 阶段 1:暴露 ctx.binary_data 切分结果的 worker(Python 侧切分验收)。
+/// A worker that exposes the ctx.binary_data split result (verifying Python-side splitting).
 fn write_triton_binary_split_model(repo: &std::path::Path, name: &str) {
     let dir = repo.join(format!("{name}/1"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -10965,9 +9174,10 @@ class TritonSplitAPI(LitAPI):
     .unwrap();
 }
 
-/// 阶段 1:按声明顺序拼接二进制尾并直通(byte-identical 验收,§7 验收 1)。
-/// worker 契约(D4)下 ctx.request = 解析后的 JSON 头 dict,头部字节保真由
-/// extractor 单测 /echo-bytes 锁定;本 worker 锁定**二进制尾**端到端逐字节。
+/// Concatenates the binary tail in declaration order and passes it through (byte-identical
+/// verification). Under the worker contract, ctx.request = the parsed JSON-header dict; header
+/// byte fidelity is locked by the extractor unit test /echo-bytes; this worker locks the
+/// **binary tail** byte-for-byte end to end.
 fn write_triton_binary_echo_model(repo: &std::path::Path, name: &str) {
     let dir = repo.join(format!("{name}/1"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -10999,8 +9209,8 @@ class TritonEchoAPI(LitAPI):
     .unwrap();
 }
 
-/// §6.1 test_unary_triton_binary_e2e (P0):多 tensor 二进制请求 → worker
-/// 侧 ctx.binary_data 按声明顺序切分正确(JSON 头 dict 进 ctx.request)。
+/// test_unary_triton_binary_e2e: a multi-tensor binary request → the worker-side
+/// ctx.binary_data is split correctly in declaration order (the JSON-header dict goes into ctx.request).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -11056,9 +9266,9 @@ async fn test_unary_triton_binary_e2e() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// §6.1 test_unary_triton_binary_byte_identical (P0):端到端字节不变——
-/// 二进制尾按声明顺序拼接后逐字节等于原 wire tail(头部字节保真由
-/// extractor 单测 /echo-bytes 锁定)。
+/// test_unary_triton_binary_byte_identical: end-to-end bytes are unchanged — the binary tail
+/// concatenated in declaration order equals the original wire tail byte-for-byte (header byte
+/// fidelity is locked by the extractor unit test /echo-bytes).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -11106,8 +9316,8 @@ async fn test_unary_triton_binary_byte_identical() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// §6.1 test_unary_triton_binary_metrics (P1):content_type="triton_binary"
-/// count +1。
+/// test_unary_triton_binary_metrics: content_type="triton_binary"
+/// count +1.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -11163,8 +9373,8 @@ async fn test_unary_triton_binary_metrics() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// §6.1 test_unary_triton_binary_400_mismatch (P1):Σ 不匹配 e2e → 400 +
-/// 结构化错误体。
+/// test_unary_triton_binary_400_mismatch: a Σ mismatch end-to-end → 400 +
+/// structured error body.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -11189,7 +9399,7 @@ async fn test_unary_triton_binary_400_mismatch() {
     let base = format!("http://127.0.0.1:{http_port}");
     load_model(&base, "triton_echo", "1").await;
 
-    // Σ = 14,但 tail 只给 10 字节
+    // Σ = 14, but the tail provides only 10 bytes
     let mut body = KSERVE_E2E_HEAD.as_bytes().to_vec();
     body.extend_from_slice(&[0u8; 10]);
     let client = reqwest::Client::new();
@@ -11205,14 +9415,14 @@ async fn test_unary_triton_binary_400_mismatch() {
     let v: Value = resp.json().await.unwrap();
     assert!(
         v["error"].is_string(),
-        "Triton 客户端(IHCL header → T1 Kserve)的错误体必须扁平(C9,批次 2): {v}"
+        "Triton 客户端(IHCL header → Kserve)的错误体必须扁平: {v}"
     );
 
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// §6.6 test_kserve_flat_worker_error_e2e:信封 JSON + worker 错误 → 扁平
-/// 错误体(经协议层分派)。
+/// test_kserve_flat_worker_error_e2e: envelope JSON + worker error → flat
+/// error body (dispatched through the protocol layer).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -11262,7 +9472,7 @@ class BoomAPI(LitAPI):
     load_model(&base, "boom", "1").await;
 
     let client = reqwest::Client::new();
-    // 信封请求(T2 命中)→ Kserve 模式 → worker 错误扁平
+    // Envelope request (hit) → Kserve mode → worker error is flat
     let resp = client
         .post(format!("{base}/v2/models/boom/infer"))
         .json(&json!({"inputs": [{"name": "a", "shape": [1], "datatype": "FP32", "data": [1.0]}]}))
@@ -11273,7 +9483,7 @@ class BoomAPI(LitAPI):
     let v: Value = resp.json().await.unwrap();
     assert!(v["error"].is_string(), "信封请求的错误体必须扁平,got: {v}");
 
-    // 非信封自由 JSON(同 worker)→ OpenAI 形状(回归)
+    // Non-envelope free JSON (same worker) → OpenAI shape (regression)
     let resp = client
         .post(format!("{base}/v2/models/boom/infer"))
         .json(&json!({"prompt": "hello"}))
@@ -11290,9 +9500,9 @@ class BoomAPI(LitAPI):
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// §6.2 test_binary_data_output_e2e:请求带 binary_data_output flag →
-/// 响应 JSON 头 + 二进制尾 + Inference-Header-Content-Length;客户端重组
-/// 数值一致。
+/// test_binary_data_output_e2e: request carries the binary_data_output flag →
+/// response JSON header + binary tail + Inference-Header-Content-Length; client reassembly
+/// yields matching values.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -11301,7 +9511,7 @@ async fn test_binary_data_output_e2e() {
     kill_stale_on_port(http_port);
     let repo = std::env::temp_dir().join(format!("lite-server-bdo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&repo);
-    // worker 返回 KServe 信封(FP32 输出)
+    // The worker returns a KServe envelope (FP32 output)
     let dir = repo.join("env_model/1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -11370,7 +9580,7 @@ class EnvAPI(LitAPI):
         .unwrap();
     let body = resp.bytes().await.unwrap();
     assert_eq!(body.len() - head_len, 8, "二进制尾 = 2 × FP32(4B)");
-    // 客户端重组:JSON 头 + 二进制尾 → 数值一致
+    // Client reassembly: JSON header + binary tail → matching values
     let head: Value = serde_json::from_slice(&body[..head_len]).unwrap();
     assert_eq!(head["id"], "r1", "id 回显");
     assert_eq!(head["outputs"][0]["parameters"]["binary_data_size"], 8);
@@ -11382,7 +9592,7 @@ class EnvAPI(LitAPI):
     }
     assert_eq!(vals, vec![1.0, 2.0], "客户端重组数值一致");
 
-    // 无 flag → 既有 passthrough(JSON 信封原样)
+    // No flag → existing passthrough (JSON envelope verbatim)
     let resp = client
         .post(format!("{base}/v2/models/env_model/infer"))
         .json(&json!({
@@ -11403,8 +9613,8 @@ class EnvAPI(LitAPI):
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// §6.1 test_triton_binary_ensemble_rejects (P0,C4):ensemble + TritonBinary
-/// → 400,信息明确(容器格式须等 §9.6 Option B)。
+/// test_triton_binary_ensemble_rejects: ensemble + TritonBinary
+/// → 400 with a clear message (container format must wait for Option B).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -11459,9 +9669,9 @@ ensemble:
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400, "ensemble 必须显式拒绝 TritonBinary(C4)");
+    assert_eq!(resp.status(), 400, "ensemble 必须显式拒绝 TritonBinary");
     let v: Value = resp.json().await.unwrap();
-    // C9(批次 2):Triton 客户端(IHCL → T1 Kserve)错误体扁平
+    // Triton client (IHCL → Kserve) error body is flat
     let msg = v["error"].as_str().unwrap_or_default();
     assert!(
         msg.contains("Triton Binary"),
@@ -11471,8 +9681,8 @@ ensemble:
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// 从 /metrics 抓取 `lite_server_http_request_body_bytes_count{content_type=...}`
-/// 的计数值;系列缺失时返回 0。
+/// Reads the `lite_server_http_request_body_bytes_count{content_type=...}` counter from /metrics;
+/// returns 0 when the series is missing.
 fn body_bytes_count(body: &str, content_type: &str) -> u64 {
     let needle = format!("content_type=\"{content_type}\"");
     for line in body.lines() {
@@ -11487,12 +9697,12 @@ fn body_bytes_count(body: &str, content_type: &str) -> u64 {
     0
 }
 
-// ---------------------------------------------------------------------------
-// KServe V2 管理面(阶段 3,批次 3):/v2 元数据 / health / 模型元数据 / bare load
-// ---------------------------------------------------------------------------
+//
+// KServe V2 management surface: /v2 metadata / health / model metadata / bare load
+//
 
-/// §6.3 test_v2_server_metadata (P0):/v2 → name/version/extensions 含
-/// binary_tensor_data。
+/// test_v2_server_metadata: /v2 → name/version/extensions including
+/// binary_tensor_data.
 #[tokio::test]
 #[serial]
 async fn test_v2_server_metadata() {
@@ -11519,9 +9729,9 @@ async fn fetch_json(
     (resp.status(), resp.json().await.unwrap())
 }
 
-/// §6.3 test_v2_health_paths (P0):/v2/health/live、/v2/health/ready 与
-/// /livez /readyz **语义一致**(同一 handler 别名路由)——livez 恒 200;
-/// readyz 的 status 与 body 与 /readyz 逐项相同(无模型加载时同为 503)。
+/// test_v2_health_paths: /v2/health/live and /v2/health/ready are **semantically identical**
+/// to /livez and /readyz (alias routes to the same handler) — livez is always 200;
+/// readyz's status and body match /readyz item by item (both are 503 when no model is loaded).
 #[tokio::test]
 #[serial]
 async fn test_v2_health_paths() {
@@ -11533,15 +9743,15 @@ async fn test_v2_health_paths() {
         let v: Value = resp.json().await.unwrap();
         assert_eq!(v["status"], "alive", "{path} semantics == livez");
     }
-    // 别名语义一致:状态码与 body 均相同(共享同一 handler)
+    // Alias semantics: both the status code and body are identical (shared handler)
     let (s1, b1) = fetch_json(&client, &base, "/readyz").await;
     let (s2, b2) = fetch_json(&client, &base, "/v2/health/ready").await;
     assert_eq!(s1, s2, "/readyz 与 /v2/health/ready 状态码必须一致");
     assert_eq!(b1, b2, "/readyz 与 /v2/health/ready body 必须一致");
 }
 
-/// §6.3 test_v2_model_metadata_spec_shape + versioned (P0/P1):规范形状
-/// name/platform/inputs/outputs 必填,无 state 字段。
+/// test_v2_model_metadata_spec_shape + versioned: spec shape —
+/// name/platform/inputs/outputs are required, and there is no state field.
 #[tokio::test]
 #[serial]
 async fn test_v2_model_metadata_spec_shape() {
@@ -11559,16 +9769,16 @@ async fn test_v2_model_metadata_spec_shape() {
         assert_eq!(v["name"], MODEL);
         assert!(
             v["platform"].as_str().is_some_and(|p| !p.is_empty()),
-            "platform 必填(J1 兜底 custom 不空串): {v}"
+            "platform 必填(兜底 custom 不空串): {v}"
         );
         assert!(v["inputs"].is_array(), "inputs 必填(可空数组): {v}");
         assert!(v["outputs"].is_array(), "outputs 必填(可空数组): {v}");
         assert!(
             v.get("state").is_none(),
-            "state 不是 KServe 规范字段(C2),不得返回: {v}"
+            "state 不是 KServe 规范字段,不得返回: {v}"
         );
     }
-    // 不存在的模型 → 404
+    // Missing model → 404
     let resp = client
         .get(format!("{base}/v2/models/definitely-not-a-model"))
         .send()
@@ -11579,8 +9789,8 @@ async fn test_v2_model_metadata_spec_shape() {
     unload_model(&base, MODEL, "1").await;
 }
 
-/// §6.3 test_v2_bare_load_alias (P0,G14):bare load → 加载 active 版本,
-/// 幂等 200;无 active → 明确错误;响应 KServe 形状 {"name","load":true}(J2)。
+/// test_v2_bare_load_alias: bare load → loads the active version,
+/// idempotent 200; no active → a clear error; response follows the KServe shape {"name","load":true}.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -11602,7 +9812,7 @@ async fn test_v2_bare_load_alias() {
     let base = format!("http://127.0.0.1:{http_port}");
     let client = reqwest::Client::new();
 
-    // 无 active → 明确错误(404)
+    // No active version → explicit error (404)
     let resp = client
         .post(format!("{base}/v2/repository/models/{MODEL}/load"))
         .send()
@@ -11610,7 +9820,7 @@ async fn test_v2_bare_load_alias() {
         .unwrap();
     assert_eq!(resp.status(), 404, "无 active 版本必须明确报错");
 
-    // 加载 + 激活后 → 幂等 200(重复调用仍 200,KServe load 语义 C10)
+    // After load + activate → idempotent 200 (repeated calls still 200, per KServe load semantics)
     load_model(&base, MODEL, "1").await;
     for _ in 0..2 {
         let resp = client
@@ -11621,26 +9831,26 @@ async fn test_v2_bare_load_alias() {
         assert_eq!(resp.status(), 200, "bare load 必须幂等 200");
         let v: Value = resp.json().await.unwrap();
         assert_eq!(v["name"], MODEL);
-        assert_eq!(v["load"], true, "KServe 响应形状(J2): {v}");
+        assert_eq!(v["load"], true, "KServe 响应形状: {v}");
     }
 }
 
-/// §6.3 test_new_routes_fallback_regression (P1,G17):新路由注册后原
-/// fallback 路径行为锁定——/v2/models/:m 现为 200(原 404)。
+/// test_new_routes_fallback_regression: after the new routes are registered, the original
+/// fallback path behavior is locked — /v2/models/:m is now 200 (previously 404).
 #[tokio::test]
 #[serial]
 async fn test_new_routes_fallback_regression() {
     let base = shared_base().await;
     load_model(&base, MODEL, "1").await;
     let client = reqwest::Client::new();
-    // 裸模型路径不再是 404(G17:注册前落 route_fallback)
+    // The bare model path is no longer 404 (before registration it hit route_fallback)
     let resp = client
         .get(format!("{base}/v2/models/{MODEL}"))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "模型元数据路径必须已注册(G17)");
-    // 不存在模型的裸路径 → 404(路由注册了,但模型不存在)
+    assert_eq!(resp.status(), 200, "模型元数据路径必须已注册");
+    // Bare path for a missing model → 404 (the route is registered, but the model does not exist)
     let resp = client
         .get(format!("{base}/v2/models/no-such-model"))
         .send()
@@ -11650,12 +9860,12 @@ async fn test_new_routes_fallback_regression() {
     unload_model(&base, MODEL, "1").await;
 }
 
-// ---------------------------------------------------------------------------
-// Triton Generate extension(阶段 4,批次 4,D9)
-// ---------------------------------------------------------------------------
+//
+// Triton Generate extension
+//
 
-/// §6.4 test_generate_unary_passthrough (P0):/generate 与 /infer 同请求 →
-/// 响应 byte-identical(别名语义,J3:unary 即 infer 别名,无 gate)。
+/// test_generate_unary_passthrough: /generate with the same request as /infer →
+/// byte-identical response (alias semantics: unary is an infer alias with no gate).
 #[tokio::test]
 #[serial]
 async fn test_generate_unary_passthrough() {
@@ -11686,8 +9896,8 @@ async fn test_generate_unary_passthrough() {
     unload_model(&base, MODEL, "1").await;
 }
 
-/// §6.4 test_generate_stream_sse_envelope (P0):每 SSE 事件 = data: <JSON>;
-/// 结束即连接关闭(Generate 风格无 [DONE]——D9/Triton 行为)。
+/// test_generate_stream_sse_envelope: each SSE event = data: <JSON>;
+/// ending closes the connection (Generate style has no [DONE] — Triton behavior).
 #[tokio::test]
 #[serial]
 async fn test_generate_stream_sse_envelope() {
@@ -11722,8 +9932,8 @@ async fn test_generate_stream_sse_envelope() {
     unload_model(&base, MODEL, "1").await;
 }
 
-/// §6.4 test_generate_stream_binary_flag_400 (P1):generate_stream + binary
-/// flag → 400(SSE 文本不能携带二进制,D10;与 /events 同一检查)。
+/// test_generate_stream_binary_flag_400: generate_stream + binary
+/// flag → 400 (SSE text cannot carry binary; the same check as /events).
 #[tokio::test]
 #[serial]
 async fn test_generate_stream_binary_flag_400() {
@@ -11739,7 +9949,7 @@ async fn test_generate_stream_binary_flag_400() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400, "SSE 不能携带二进制输出(D10)");
+    assert_eq!(resp.status(), 400, "SSE 不能携带二进制输出");
     let v: Value = resp.json().await.unwrap();
     assert!(
         v["error"].is_object() || v["error"].is_string(),
@@ -11749,9 +9959,9 @@ async fn test_generate_stream_binary_flag_400() {
     unload_model(&base, MODEL, "1").await;
 }
 
-/// §6.4 test_generate_stream_nonstream_worker + test_generate_stream_unary_untouched
-/// (P1/P0):非流式 worker 的 generate_stream 与 /events 同路径同行为(J4);
-/// 非流式 /infer 响应 byte-identical 回归。
+/// test_generate_stream_nonstream_worker + test_generate_stream_unary_untouched:
+/// a non-streaming worker's generate_stream follows the same path and behavior as /events;
+/// the non-streaming /infer response is a byte-identical regression check.
 #[tokio::test]
 #[serial]
 async fn test_generate_stream_nonstream_worker_and_unary_untouched() {
@@ -11760,7 +9970,7 @@ async fn test_generate_stream_nonstream_worker_and_unary_untouched() {
     let client = reqwest::Client::new();
     let body = json!({"input": 3});
 
-    // 非流式 worker:generate_stream 与 /events 行为一致(都 200 + SSE 帧)
+    // Non-streaming worker: generate_stream matches /events behavior (both 200 + SSE frames)
     let ev = client
         .post(format!("{base}/v2/models/{MODEL}/events"))
         .json(&body)
@@ -11780,7 +9990,7 @@ async fn test_generate_stream_nonstream_worker_and_unary_untouched() {
         "非流式 worker 的 generate_stream 与 /events 同路径"
     );
 
-    // 非流式 /infer 回归
+    // Non-streaming /infer regression
     let infer = client
         .post(format!("{base}/v2/models/{MODEL}/infer"))
         .json(&body)
@@ -11794,8 +10004,8 @@ async fn test_generate_stream_nonstream_worker_and_unary_untouched() {
     unload_model(&base, MODEL, "1").await;
 }
 
-/// §6.4 test_generate_stream_legacy_events_untouched (P0):/events 自有格式
-/// 回归——data: chunk + data: [DONE](与 generate_stream 并存,帧格式不同)。
+/// test_generate_stream_legacy_events_untouched: /events' own format
+/// regression — data: chunk + data: [DONE] (coexists with generate_stream, with a different frame format).
 #[tokio::test]
 #[serial]
 async fn test_generate_stream_legacy_events_untouched() {
@@ -11822,9 +10032,9 @@ async fn test_generate_stream_legacy_events_untouched() {
     unload_model(&base, MODEL, "1").await;
 }
 
-/// §6.4 test_generate_stream_triton_binary_request (P1):流式 + 多 tensor
-/// 二进制请求组合——规范核对裁定:允许(Triton generate 请求 schema 模型
-/// 自定义,server 维持透传哲学,worker 语义归 worker)。
+/// test_generate_stream_triton_binary_request: streaming + multi-tensor
+/// Binary request combination — allowed (the Triton generate request schema is
+/// model-defined; the server keeps its pass-through philosophy and worker semantics stay in the worker).
 #[tokio::test]
 #[serial]
 async fn test_generate_stream_triton_binary_request() {
@@ -11851,9 +10061,9 @@ async fn test_generate_stream_triton_binary_request() {
     unload_model(&base, MODEL, "1").await;
 }
 
-/// §6.4 test_generate_stream_mid_stream_error (P1):流中途错误 → 后续
-/// data: 携带 error JSON(Triton 行为:HTTP 状态码由首个 SSE 响应固定,
-/// 客户端须逐事件检查——该 caveat 已写入文档)。
+/// test_generate_stream_mid_stream_error: mid-stream error → subsequent
+/// data: carries the error JSON (Triton behavior: the HTTP status code is fixed by the first SSE
+/// response, so the client must check every event — this caveat is documented).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -11909,7 +10119,7 @@ class GenErrAPI(LitAPI):
         .send()
         .await
         .unwrap();
-    // HTTP 状态码由首个 SSE 响应固定(200);错误在后续事件内(Triton 行为)
+    // The HTTP status code is fixed by the first SSE response (200); the error is in a subsequent event (Triton behavior)
     assert_eq!(resp.status(), 200, "流中途错误不改变已固定的 HTTP 状态码");
     let body = tokio::time::timeout(Duration::from_secs(15), resp.text())
         .await
@@ -11927,12 +10137,12 @@ class GenErrAPI(LitAPI):
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-// ---------------------------------------------------------------------------
-// openai-compact(阶段 6,批次 5,J5/J6/C19):/v1 5 端点
-// ---------------------------------------------------------------------------
+//
+// openai-compact: the 5 /v1 endpoints
+//
 
-/// worker:OpenAI 兼容翻译层(helpers/openai.py)——chat/completions/
-/// embeddings 按请求体特征分支;stream_predict 逐 chunk。
+/// Worker: OpenAI-compatible translation layer (helpers/openai.py) — chat/completions/
+/// embeddings branch on request-body features; stream_predict yields chunk by chunk.
 fn write_openai_compat_model(repo: &std::path::Path, name: &str, stream: bool) {
     let dir = repo.join(format!("{name}/1"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -11980,8 +10190,8 @@ class OpenAICompatAPI(LitAPI):
     .unwrap();
 }
 
-/// §6.7 test_chat_completions_unary (P0):/v1/chat/completions 非流式 →
-/// chat 形状 JSON(choices/message)。
+/// test_chat_completions_unary: non-streaming /v1/chat/completions →
+/// chat-shaped JSON (choices/message).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -12026,9 +10236,9 @@ async fn test_chat_completions_unary() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// openai-compact 专属鉴权门(2026-08-09 方案):`openai_compact.auth` 只锁
-/// /v1 5 端点——缺 key → 401(OpenAI 形状),Bearer 通过;错 key 拒绝;
-/// SSE 臂同样过门;v2 infer 与 /health 不带 key 照常 200(侧效为零)。
+/// openai-compact dedicated auth gate: `openai_compact.auth` locks only the
+/// 5 /v1 endpoints — missing key → 401 (OpenAI shape), Bearer passes; a wrong key is rejected;
+/// the SSE arm passes through the gate too; v2 infer and /health stay 200 without a key (zero side effects).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -12061,7 +10271,7 @@ async fn test_v1_gate_scoped_to_openai_compact() {
 
     let client = reqwest::Client::new();
 
-    // 1. /v1/chat/completions:缺 key → 401 OpenAI 形状;Bearer → 200 echo。
+    // 1. /v1/chat/completions: missing key → 401 OpenAI shape; Bearer → 200 echo.
     let resp = client
         .post(format!("{base}/v1/chat/completions"))
         .json(&json!({
@@ -12097,7 +10307,7 @@ async fn test_v1_gate_scoped_to_openai_compact() {
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["choices"][0]["message"]["content"], "echo:hi");
 
-    // 2. 错 key → 401;stream:true 同样被门拦截(worker 之前)。
+    // 2. Wrong key → 401; stream:true is also intercepted by the gate (before the worker).
     let resp = client
         .post(format!("{base}/v1/chat/completions"))
         .header("authorization", "Bearer wrong")
@@ -12122,8 +10332,8 @@ async fn test_v1_gate_scoped_to_openai_compact() {
         .unwrap();
     assert_eq!(resp.status(), 401, "SSE 臂同样过门(worker 前拦截)");
 
-    // 3. /v1/models 缺 key → 401(OpenAI SDK 会先打它;列表端点无 model
-    // 上下文,per-model policies.auth 覆盖不到);带 key → 200 列表。
+    // 3. /v1/models missing key → 401 (the OpenAI SDK hits it first; the list endpoint has no
+    // model context, so per-model policies.auth cannot cover it); with a key → 200 list.
     let resp = client
         .get(format!("{base}/v1/models"))
         .send()
@@ -12140,7 +10350,7 @@ async fn test_v1_gate_scoped_to_openai_compact() {
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["object"], "list");
 
-    // 4. 边界:非 /v1 端点零影响——v2 infer 与 /health 不带 key 照常 200。
+    // 4. Boundary: non-/v1 endpoints are unaffected — v2 infer and /health stay 200 without a key.
     let resp = client
         .post(format!("{base}/v2/models/chat/infer"))
         .json(&json!({"input": 5}))
@@ -12155,8 +10365,8 @@ async fn test_v1_gate_scoped_to_openai_compact() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-/// §6.7 test_chat_completions_sse (P0):stream: true → data: {json} 逐 chunk
-/// + data: [DONE];连接正常终止。
+/// test_chat_completions_sse: stream: true → data: {json} per chunk
+/// + data: [DONE]; the connection terminates normally.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -12221,8 +10431,8 @@ async fn test_chat_completions_sse() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// §6.7 test_completions_echo + test_embeddings (P1):/v1/completions 与
-/// /v1/embeddings 透传 worker(翻译层在 worker 侧,J6)。
+/// test_completions_echo + test_embeddings: /v1/completions and
+/// /v1/embeddings pass through to the worker (the translation layer is on the worker side).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -12274,8 +10484,8 @@ async fn test_completions_and_embeddings() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// §6.7 test_v1_models_list + test_v1_models_retrieve (P1):/v1/models 列表 =
-/// 注册模型名;/v1/models/{model} 单模型对象;不存在 → 404 OpenAI 形状。
+/// test_v1_models_list + test_v1_models_retrieve: /v1/models lists the registered
+/// model names; /v1/models/{model} returns a single-model object; missing → 404 OpenAI shape.
 #[tokio::test]
 #[serial]
 async fn test_v1_models_list_and_retrieve() {
@@ -12309,7 +10519,7 @@ async fn test_v1_models_list_and_retrieve() {
     assert_eq!(v["id"], MODEL);
     assert_eq!(v["object"], "model");
 
-    // 不存在 → 404 OpenAI 形状(经协议层分派)
+    // Missing → 404 OpenAI shape (dispatched through the protocol layer)
     let resp = client
         .get(format!("{base}/v1/models/no-such-model"))
         .send()
@@ -12322,7 +10532,7 @@ async fn test_v1_models_list_and_retrieve() {
     unload_model(&base, MODEL, "1").await;
 }
 
-/// §6.7 test_v1_404_model_not_found (P0):不存在模型 → 404 + OpenAI 错误形状。
+/// test_v1_404_model_not_found: missing model → 404 + OpenAI error shape.
 #[tokio::test]
 #[serial]
 async fn test_v1_404_model_not_found() {
@@ -12342,8 +10552,8 @@ async fn test_v1_404_model_not_found() {
     assert!(v["error"].is_object(), "OpenAI 错误形状: {v}");
 }
 
-/// §6.7 test_v1_mid_stream_error (P1):流中途错误 → 后续 data: 携带 error
-/// JSON(OpenAI SSE 惯例)。
+/// test_v1_mid_stream_error: mid-stream error → subsequent data: carries error
+/// JSON (OpenAI SSE convention).
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -12418,12 +10628,12 @@ class ErrAPI(LitAPI):
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-// ---------------------------------------------------------------------------
-// P-TRACE（对账 C，feature=telemetry）：traceparent 端到端传播 + SIGTERM flush
-// ---------------------------------------------------------------------------
+//
+// feature=telemetry: traceparent end-to-end propagation + SIGTERM flush
+//
 
-/// traceparent 回显模型：把 worker 收到的 RequestMeta.headers["traceparent"]
-/// 回传给客户端。
+/// traceparent echo model: returns the RequestMeta.headers["traceparent"] the worker
+/// received back to the client.
 #[cfg(all(unix, feature = "telemetry"))]
 fn write_tp_echo_repo(repo: &std::path::Path) {
     let dir = repo.join("tp_echo/1");
@@ -12460,10 +10670,10 @@ const TP_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 #[cfg(all(unix, feature = "telemetry"))]
 const TP_VALUE: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
-/// HTTP：带 traceparent 的请求，worker 收到的 RequestMeta.headers 必须含
-/// 同 trace-id 的 traceparent（propagator 提取→注入链路的端到端证据）。
-/// SIGTERM：telemetry 开启时进程须在窗口内干净退出（force_flush 有界，
-/// 无 #2715 死锁）。
+/// HTTP: for a request carrying traceparent, the RequestMeta.headers the worker receives must
+/// contain a traceparent with the same trace-id (end-to-end evidence of the propagator
+/// extract→inject chain). SIGTERM: with telemetry enabled the process must exit cleanly within the
+/// window (force_flush is bounded, with no #2715 deadlock).
 #[cfg(all(unix, feature = "telemetry"))]
 #[tokio::test]
 #[serial]
@@ -12497,7 +10707,7 @@ async fn test_telemetry_traceparent_e2e_and_sigterm_flush_http() {
     let base = format!("http://127.0.0.1:{}", http_port);
     load_model(&base, "tp_echo", "1").await;
 
-    // HTTP: traceparent 头 → worker 回显的 trace-id 必须一致。
+    // HTTP: traceparent header → the trace-id echoed by the worker must match.
     let resp = reqwest::Client::new()
         .post(format!("{}/v2/models/tp_echo/infer", base))
         .header("content-type", "application/json")
@@ -12514,7 +10724,7 @@ async fn test_telemetry_traceparent_e2e_and_sigterm_flush_http() {
         "worker 收到的 traceparent 须含入站 trace-id {TP_TRACE_ID}; got: {echoed:?}"
     );
 
-    // SIGTERM:telemetry 开启时优雅退出(force_flush 有界,不死锁)。
+    // SIGTERM: graceful exit with telemetry enabled (force_flush is bounded, no deadlock).
     send_sigterm(&child);
     let exited = wait_for_exit(&mut child, 15).await;
     if !exited {
@@ -12527,7 +10737,7 @@ async fn test_telemetry_traceparent_e2e_and_sigterm_flush_http() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-/// gRPC:metadata traceparent → 同款传播断言。
+/// gRPC: metadata traceparent → the same propagation assertion.
 #[cfg(all(unix, feature = "telemetry"))]
 #[tokio::test]
 #[serial]
@@ -12590,13 +10800,13 @@ async fn test_telemetry_traceparent_e2e_grpc() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-// ---------------------------------------------------------------------------
-// G5: WorkerEof terminal frame (T5)
-// ---------------------------------------------------------------------------
+//
+// WorkerEof terminal frame
+//
 
 /// A worker dying mid-stream must reach the SSE client as an explicit error
 /// frame — never a silent EOF indistinguishable from a normal [DONE] end
-/// (G5: recycle / health kill / unload all produce WorkerEof).
+/// (recycle / health kill / unload all produce WorkerEof).
 #[tokio::test]
 async fn should_send_terminal_error_frame_when_worker_dies_mid_stream() {
     // Clean leftover workers from a previous failed run — the worker is
@@ -12639,7 +10849,7 @@ async fn should_send_terminal_error_frame_when_worker_dies_mid_stream() {
     assert!(killed, "must SIGKILL the worker (pid {pid})");
 
     // The stream must terminate with an explicit error frame, bounded. Two
-    // server paths can produce it, both G5-correct: the forwarder's
+    // server paths can produce it, both correct: the forwarder's
     // WorkerEof arm ("worker exited mid-stream") when the dead peer is
     // detected as a channel close, or a synthesized worker Error frame when
     // a send to the dead worker fails first (EAGAIN) — the race between
@@ -12650,7 +10860,7 @@ async fn should_send_terminal_error_frame_when_worker_dies_mid_stream() {
         .unwrap();
     assert!(
         body.contains("\"error\""),
-        "G5: a killed worker must surface as an error frame, not a silent EOF: {body}"
+        "a killed worker must surface as an error frame, not a silent EOF: {body}"
     );
     assert!(
         !body.contains("[DONE]"),
@@ -12658,9 +10868,9 @@ async fn should_send_terminal_error_frame_when_worker_dies_mid_stream() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// G3: streams count toward max_requests (T4) + ensemble per-node counting (T4b)
-// ---------------------------------------------------------------------------
+//
+// Streams count toward max_requests + ensemble per-node counting
+//
 
 const QUICK_STREAM_PY: &str = r#"from lite_server import LitAPI
 
@@ -12693,7 +10903,7 @@ fn rolling_recycle_count(body: &str, model: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// T4: pure streaming load must roll-recycle a worker (G3) — streams count
+/// Pure streaming load must roll-recycle a worker — streams count
 /// toward max_requests at open. The sibling model with
 /// count_streams_toward_max_requests: false proves the escape hatch keeps
 /// legacy behavior. 5 sequential streams over 2 slots with threshold 2:
@@ -12745,7 +10955,7 @@ async fn should_roll_recycle_on_pure_streaming_load() {
     }
     assert!(
         recycled,
-        "G3: pure streaming load must trigger a rolling recycle"
+        "pure streaming load must trigger a rolling recycle"
     );
 
     // The escape-hatch model must NOT have recycled (the counted model's
@@ -12765,7 +10975,7 @@ async fn should_roll_recycle_on_pure_streaming_load() {
     );
 }
 
-/// T4b: ensemble streams count toward the budget PER DAG NODE (Q4) — the
+/// Ensemble streams count toward the budget PER DAG NODE — the
 /// streaming tail's workers roll-recycle on ensemble load alone.
 #[tokio::test]
 async fn should_count_ensemble_streams_per_dag_node_toward_max_requests() {
@@ -12814,13 +11024,13 @@ async fn should_count_ensemble_streams_per_dag_node_toward_max_requests() {
     }
     assert!(
         recycled,
-        "T4b: ensemble streams must count per DAG node — the tail must roll-recycle"
+        "ensemble streams must count per DAG node — the tail must roll-recycle"
     );
 }
 
-// ---------------------------------------------------------------------------
-// G4: max_concurrent_streams (T6)
-// ---------------------------------------------------------------------------
+//
+// max_concurrent_streams
+//
 
 /// Over-cap stream opens are rejected 429 + Retry-After; a closing stream
 /// re-admits. The model streams ~3s so two concurrent streams fill the cap
@@ -12879,9 +11089,9 @@ async fn should_reject_streams_over_max_concurrent_streams() {
     assert_eq!(s4.status(), 200, "a closed stream's permit must re-admit");
 }
 
-// ---------------------------------------------------------------------------
-// Q2: negotiated close on recycle eviction (grace cancel)
-// ---------------------------------------------------------------------------
+//
+// Negotiated close on recycle eviction (grace cancel)
+//
 
 /// A long decoupled stream crossing a rolling recycle must NOT be cut with
 /// an eviction error when the model cooperates: the grace cancel flags
@@ -12945,9 +11155,9 @@ async fn should_close_decoupled_stream_cleanly_within_recycle_grace() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Q2-at-shutdown: negotiated close for in-flight streams on server shutdown
-// ---------------------------------------------------------------------------
+//
+// Shutdown contract: negotiated close for in-flight streams on server shutdown
+//
 
 /// A decoupled model that never checks `sender.closing` — the grace cancel
 /// expires unanswered and the server must evict the stream with a terminal

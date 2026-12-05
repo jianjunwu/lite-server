@@ -25,8 +25,8 @@ export function useInstances() {
   });
 }
 
-/** Display name of the current instance for breadcrumbs (hierarchy plan
- * §3.4): resolved from the BFF instance list by the ?i= pin. */
+/** Display name of the current instance for breadcrumbs: resolved from the
+ * BFF instance list by the ?i= pin. */
 export function useInstanceName(instanceId: string | null): string | null {
   const { data } = useInstances();
   if (!instanceId) return null;
@@ -167,7 +167,7 @@ export function useModelHealth(instanceId: string | null, model: string, version
 
 export interface TimelineAllResult extends TimelineAllResponse {
   /** X-Timeline-Coverage header: retention window in seconds. Undefined on
-   * instances older than the M3 schema. */
+   * instances older than the schema. */
   coverageSeconds?: number;
   /** X-Timeline-Interval header: timeline point spacing in seconds. */
   intervalSeconds?: number;
@@ -216,7 +216,7 @@ export function useAlerts(instanceId: string | null, refetchInterval: number | f
   });
 }
 
-/** M4: per-device accelerator readings. `null` data on 404 — the instance
+/** per-device accelerator readings. `null` data on 404 — the instance
  * predates the endpoint or runs with features.accelerator_metrics off. */
 export function useAcceleratorMetrics(instanceId: string | null, refetchInterval: number | false = 10_000, active = true) {
   return useQuery({

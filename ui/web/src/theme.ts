@@ -1,6 +1,6 @@
 import { theme, type ThemeConfig } from 'antd';
 
-// Design tokens per .claude/apple-ui-redesign-plan.md §2:
+// Design tokens per
 // Apple-style visual language — single accent, white cards with diffuse
 // shadows, 24px card radius, pill buttons. Values mirror tokens.css.
 export function getThemeConfig(dark: boolean): ThemeConfig {

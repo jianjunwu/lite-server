@@ -1,8 +1,8 @@
-"""Bidi session orchestrator — transport-agnostic (批次 2, plan §4.2/§4.8).
+"""Bidi session orchestrator — transport-agnostic.
 
 A bidi session is the benchmark unit: open → paced chunks → close.  The
 orchestrator drives producer/consumer coroutines over an injected IO object;
-transports (WS now, h2/gRPC in 批次 3) only map their frame protocol onto
+transports (WS now, h2/gRPC later) only map their frame protocol onto
 the ``Data`` / ``Done`` / ``Error`` frame tri-state.
 
 IO contract (duck-typed; transports provide an object with these methods)::
@@ -14,7 +14,7 @@ IO contract (duck-typed; transports provide an object with these methods)::
 
 Lock-step requires a response per chunk (``on_chunk`` must not return None)
 and an ``on_open`` ready response — sparse-response models must use a paced
-mode (§4.8 D3).
+mode.
 """
 
 from __future__ import annotations

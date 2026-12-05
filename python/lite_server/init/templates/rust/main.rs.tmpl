@@ -1,0 +1,63 @@
+//! Generated lite-server Rust backend.
+//!
+//! Implements the `Backend` trait; the runtime speaks the same protobuf/ZMQ
+//! wire as the Python worker. Replace `predict` with your model.
+
+use lite_server_worker::{
+    Backend, BackendError, CapabilitySet, InboundPayload, InboundRequest,
+    ProtocolCapabilities, RequestContext, WorkerBuilder, WorkerResponse,
+};
+
+#[derive(Default)]
+struct Model;
+
+impl Backend for Model {
+    type Input = serde_json::Value;
+    type Output = serde_json::Value;
+    type BatchedInput = ();
+    type BatchedOutput = ();
+
+    const CAPABILITIES: CapabilitySet = CapabilitySet {
+        unary: true,
+        protocols: ProtocolCapabilities {
+            native: true,
+            kserve: true,
+            openai: false,
+        },
+        ..CapabilitySet::none()
+    };
+
+    async fn decode_request(
+        &self,
+        request: InboundRequest,
+        _ctx: &RequestContext,
+    ) -> Result<Self::Input, BackendError> {
+        match request.payload {
+            InboundPayload::Json(value) => Ok(value),
+            InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
+                .map_err(|e| BackendError::invalid_request(format!("payload must be JSON: {e}"))),
+            InboundPayload::TritonBinary { head, .. } => Ok(head),
+        }
+    }
+
+    async fn predict(
+        &self,
+        input: Self::Input,
+        _ctx: &RequestContext,
+    ) -> Result<Self::Output, BackendError> {
+        Ok(input)
+    }
+
+    async fn encode_response(
+        &self,
+        output: Self::Output,
+        _ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        WorkerResponse::json(&serde_json::json!({ "output": output }))
+            .map_err(|e| BackendError::internal(format!("serialize response: {e}")))
+    }
+}
+
+fn main() -> Result<(), lite_server_worker::WorkerError> {
+    WorkerBuilder::new(Model).run()
+}

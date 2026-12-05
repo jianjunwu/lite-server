@@ -62,8 +62,8 @@ server:
   decoupled_idle_timeout_secs: 300.0  # DecoupledInfer 流的 idle 超时（秒）——窗口内无
                                # chunk 到达 → 服务端关闭并取消 worker。0 = 关闭
                                # （流存活至模型 close / 客户端取消）
-  # 过载保护——全部默认关闭，行为不变
-  max_inflight: 0             # 全局在途推理上限。>0 → 超过此并发数的推理请求被拒（503 /
+  # 过载保护
+  max_inflight: 4096          # 全局在途推理上限。超过此并发数的推理请求被拒（503 /
                                # gRPC Unavailable + Retry-After）。health/admin 端点豁免（探活
                                # 不能挂）。0 = 无限。
   max_request_body_bytes: 67108864 # 单请求体上限（字节）。超限 → HTTP 413 / gRPC
@@ -366,6 +366,18 @@ telemetry:
 所有字段均可选，省略时使用默认值。
 
 ```yaml
+# Backend（运行时）
+backend: python                # 执行该版本的运行时：python（默认）| rust
+                               #（"external" 为保留值，校验时直接拒绝）。
+                               # 与模型类型（普通模型 vs ensemble）正交。
+backend_manifest: null         # 仅 backend=rust：版本目录内的 manifest 文件
+                               #（通常为 worker.toml），经 --manifest 传给 worker。
+                               # rust 必填；python 忽略。
+backend_executable: null       # 仅 backend=rust：supervisor 拉起/重启的 worker 二进制，
+                               # 相对版本目录（如 bin/my_model）。rust 必填；python 忽略。
+                               # 两个路径都必须是版本目录内的相对路径——绝对路径与
+                               # ".." 段会被拒绝（见下文「Backend 选择」）。
+
 # 动态 Batching
 max_batch_size: 1              # 每批最大请求数（1 = 不批处理）
 batch_timeout: 0.0             # 等待 batch 填满的最大秒数（0 = 不等待）
@@ -517,6 +529,35 @@ callbacks:                     # Worker 启动时加载的 callback 类路径列
 > 自动加载）；在已存在但未加载的版本目录内修改文件只记 debug 日志，
 > 不打扰正常开发。加载请改用 Admin API 显式加载或切换到
 > `control_mode: "auto"`。
+
+### Backend 选择（Python vs Rust）
+
+`backend` 指定执行该版本的运行时。省略时默认为 `python`，经 Python worker
+运行 `model.py`；`rust` 则拉起 `backend_executable` 指定的编译产物
+（编写指南见 [rust-worker.md](rust-worker.md)）。`external` 为保留值，
+校验时拒绝。
+
+加载与每次 reload 都会执行以下校验：
+
+- `backend: rust` 要求 `backend_manifest` 与 `backend_executable` 同时
+  存在，且都必须是**版本目录内的相对路径**——绝对路径与 `..` 段会被
+  拒绝，过期或手工改坏的配置无法执行模型仓库之外的文件。
+- `backend: python` 忽略这两个字段；程序就是 `model.py`。
+- 仓库发现遵循同样的划分：声明非 Python backend 的版本凭其可执行文件
+  被发现，因此 Rust 版本目录不需要 `model.py`。不可读或格式错误的
+  `config.yaml` 在发现阶段按 Python 默认处理，随后由加载器拒绝。
+
+核心按配置原样拉起可执行文件，**不做平台后缀改写**：Windows 上配置
+必须写 `.exe` 文件名（如 `bin/my_model.exe`）。
+
+**内容寻址的二进制部署。** `lite-server init --template rust` 生成的
+项目从不覆盖运行中的二进制：`make build` 调用 `deploy.py`，把可执行
+文件复制为 `bin/<名称>-<hash12>`（Windows 上保留 `.exe` 后缀），再
+原子地只改写 `config.yaml` 中的 `backend_executable:` 一行。配合生成
+模板默认的 `hot_reload: true` 与 `hot_reload_patterns: [config.yaml]`，
+文件监听器会把这次单行修改转化为模型 reload，切换到新二进制。完整
+流程与清理见
+[deployment.md](../deployment.md#updating-a-rust-backend-binary)。
 
 ## 编排配置
 
@@ -678,6 +719,19 @@ max_batch_size: 4
 batch_timeout: 0.05
 workers_per_device: 1
 request_timeout: 120.0
+```
+
+### Rust backend（最小配置）
+
+```yaml
+# model_repo/my_model/1/config.yaml
+backend: rust
+backend_manifest: worker.toml
+backend_executable: bin/my_model  # Windows 上为 bin/my_model.exe；每次 deploy.py
+                                  # 会把该行改写为 bin/my_model-<hash12>
+hot_reload: true                  # 文件监听器把每次部署的配置修改转化为 reload
+hot_reload_patterns:
+  - config.yaml
 ```
 
 ### 生产环境 + 健康检查杀进程 + 生命周期钩子

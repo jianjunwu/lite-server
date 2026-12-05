@@ -1,4 +1,4 @@
-"""Audit: user-store mutations must be atomic and the auth SQLite must not
+"""User-store mutations must be atomic and the auth SQLite must not
 leave world-readable sidecar files behind.
 
 - ``UserStore.update`` commits the role change before validating the new

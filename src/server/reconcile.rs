@@ -43,7 +43,7 @@ pub(super) enum PostLoadActivation {
 /// Honour the configured `default_version` when this round loaded it;
 /// otherwise, when no usable active version remains (a stale pin seeded by
 /// cache_registry restore pointing at a version that failed to reload must
-/// read as "no active version" — B1), fall back to a loaded version so the
+/// read as "no active version"), fall back to a loaded version so the
 /// model is never left Ready with no active version (every unversioned
 /// request would 404 until an operator intervenes).
 pub(super) fn activate_after_load(
@@ -176,7 +176,7 @@ pub(super) async fn reconcile_models(
         let loaded: HashSet<String> = registry
             .list_versions(name)
             .into_iter()
-            .map(|v| v.version)
+            .map(|v| v.version.to_string())
             .collect();
         let target_set: HashSet<String> = target.iter().cloned().collect();
 
@@ -222,9 +222,11 @@ pub(super) async fn reconcile_models(
                 }
             }
             let config_path = repo_path.join(name).join(version).join("config.yaml");
-            // 配置解析/校验失败必须可见（此前 unwrap_or_default 静默回退默认
-            // 配置——坏配置按默认值跑，比加载失败更难查；M7 迁移哨兵也依赖此
-            // 错误上浮）。
+            // Config parse/validation failures must be visible (previously
+            // unwrap_or_default silently fell back to the default config —
+            // running on defaults after a bad config is harder to diagnose than
+            // a load failure; the migration sentinel also relies on this
+            // error surfacing).
             let mut config = match crate::config::load_model_config(&config_path) {
                 Ok(c) => c,
                 Err(e) => {
@@ -245,7 +247,7 @@ pub(super) async fn reconcile_models(
         }
 
         // Post-load activation: honour the configured default, else fall back
-        // so the model never sits Ready with no active version (B1). See
+        // so the model never sits Ready with no active version. See
         // `activate_after_load` for the warning policy (the "falling back"
         // warning fires only when the fallback genuinely engages).
         let default_version = strategy.and_then(|s| s.default_version.clone());
@@ -305,8 +307,8 @@ fn compute_target_versions(
 /// backstop (watch events can be lost, e.g. on network filesystems).
 /// `seen_lma` comes from the startup load so artifacts unpacked there are
 /// not re-unpacked on the first tick.
-// allow: server/mod.rs 单点 spawn 的 reconcile 任务,参数为 registry/
-// worker_manager/tunables/触发通道等异构运行时部件。
+// allow: the single reconcile task spawned by server/mod.rs; the parameters are
+// the heterogeneous runtime parts (registry/worker_manager/tunables/trigger channel).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn start_reconcile_task(
     repo_path: PathBuf,
@@ -446,7 +448,7 @@ mod tests {
 
         let outcome = activate_after_load(&registry, "m", Some("1"), &[]);
         assert_eq!(outcome, PostLoadActivation::Unchanged);
-        assert_eq!(registry.get_active_version("m").as_deref(), Some("1"));
+        assert_eq!(registry.active_version("m").as_deref(), Some("1"));
     }
 
     #[test]
@@ -455,7 +457,7 @@ mod tests {
 
         let outcome = activate_after_load(&registry, "m", Some("1"), &["1".to_string()]);
         assert_eq!(outcome, PostLoadActivation::DefaultActivated);
-        assert_eq!(registry.get_active_version("m").as_deref(), Some("1"));
+        assert_eq!(registry.active_version("m").as_deref(), Some("1"));
     }
 
     /// Genuine fallback (default not honourable, no usable active version)
@@ -466,7 +468,7 @@ mod tests {
         let registry = registry_with_ready("m", &["1", "2"]);
         registry.activate_version("m", "1").unwrap();
         // The configured default "9" does not exist; version 1 stops serving
-        // (pin points at a broken version — the B1 stale-pin shape).
+        // (pin points at a broken version — the stale-pin shape).
         let _ = registry.set_status("m", "1", crate::registry::types::VersionStatus::Failed);
 
         let outcome = activate_after_load(&registry, "m", Some("9"), &["2".to_string()]);
@@ -474,7 +476,7 @@ mod tests {
             outcome,
             PostLoadActivation::FallbackActivated("2".to_string())
         );
-        assert_eq!(registry.get_active_version("m").as_deref(), Some("2"));
+        assert_eq!(registry.active_version("m").as_deref(), Some("2"));
     }
 
     /// The fallback must PREFER the configured default when it is already
@@ -493,7 +495,7 @@ mod tests {
         let outcome = activate_after_load(&registry, "m", Some("1"), &["3".to_string()]);
         assert_eq!(outcome, PostLoadActivation::DefaultReactivated);
         assert_eq!(
-            registry.get_active_version("m").as_deref(),
+            registry.active_version("m").as_deref(),
             Some("1"),
             "the fallback must re-activate the configured default, not versions_loaded[0]"
         );

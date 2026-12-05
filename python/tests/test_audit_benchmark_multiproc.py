@@ -1,24 +1,24 @@
-"""Audit repro tests for 9fafc2a (benchmark multi-process client).
+"""Regression tests for the benchmark multi-process client.
 
 Each test proves one violated assumption in the --processes N machinery.
-They FAIL on the audited commit and must not be "fixed" by editing these
+They FAIL on the unfixed implementation and must not be "fixed" by editing these
 tests — the implementation is what changes.
 
 Defect index:
-- B1  run_benchmark_children joins children before draining result_q:
+- run_benchmark_children joins children before draining result_q:
       a pickled outcome larger than the OS pipe buffer can never flush
       (multiprocessing blocks process exit until the queue feeder drains),
       so the parent kills a healthy child as a false "timeout".
-- B2  merge_child_results copies results[0].target_rate, but children each
+- merge_child_results copies results[0].target_rate, but children each
       ran rate/processes — the merged report undercounts target rate N×.
-- B3  _run_benchmark_level_multiproc budgets timeout as
+- _run_benchmark_level_multiproc budgets timeout as
       duration + grace + 360s; in requests mode (duration=None) the run can
       legitimately take far longer (requests / rate), so long runs are
       killed mid-measurement and reported as crashes.
-- B4  run_benchmark_children dequeues outcomes in completion order while
+- run_benchmark_children dequeues outcomes in completion order while
       its contract promises spec order (ChildPool honors it; this path
       does not).
-- B5  every child runs the full --warmup-requests, yet the merged result
+- Every child runs the full --warmup-requests, yet the merged result
       reports one child's count — the report says N× fewer warmups than
       were actually issued to the server.
 """
@@ -52,7 +52,7 @@ def _audit_sleepy_entry(arg):
 
 
 # ---------------------------------------------------------------------------
-# B1 — control-flow/resource assumption: join() before draining the queue
+# control-flow/resource assumption: join() before draining the queue
 # ---------------------------------------------------------------------------
 
 
@@ -70,7 +70,7 @@ class TestAuditPipeBufferDeadlock:
 
 
 # ---------------------------------------------------------------------------
-# B4 — ordering assumption: outcomes must align with specs
+# Ordering assumption: outcomes must align with specs
 # ---------------------------------------------------------------------------
 
 
@@ -84,7 +84,7 @@ class TestAuditOutcomeOrdering:
 
 
 # ---------------------------------------------------------------------------
-# B2 / B5 — data assumptions in merge_child_results
+# Data assumptions in merge_child_results
 # ---------------------------------------------------------------------------
 
 
@@ -128,7 +128,7 @@ class TestAuditMergeScalarFields:
 
 
 # ---------------------------------------------------------------------------
-# B3 — data assumption: timeout budget must cover the requested workload
+# Data assumption: timeout budget must cover the requested workload
 # ---------------------------------------------------------------------------
 
 

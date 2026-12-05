@@ -1,20 +1,25 @@
-//! stream-chunk-overhead: 流式路径 per-chunk 固定开销测量(自含,零外部工具)。
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
+//! stream-chunk-overhead: measures the fixed per-chunk overhead of the streaming path (self-contained, zero external tools).
 //!
-//! 回答「流式 ASR 这类逐 chunk 负载,管道每 chunk 的固定开销是多少」:
-//!   1. gRPC bidi 逐 chunk RTT(open 后 ping-pong:发一个 chunk 收一个回显)——ASR
-//!      形态的核心指标。两档:爆发 ping-pong(管道延迟下限)与 40ms 节奏(真实 ASR
-//!      帧节奏,顺带报「RTT ≥ 节奏」的违约数——实时性是否成立)。
-//!   2. SSE 逐 chunk 到达间隔(POST /events,stream_predict 输出)——前向循环。
-//!   3. WS 逐 chunk 到达间隔(GET /stream,同一前向循环)。
+//! Answers "for per-chunk workloads like streaming ASR, what is the pipeline's fixed
+//! per-chunk overhead":
+//!   1. gRPC bidi per-chunk RTT (ping-pong after open: send one chunk, receive one echo) — the
+//!      core metric for the ASR shape. Two modes: burst ping-pong (pipeline latency floor) and
+//!      40ms pacing (real ASR frame cadence, also reporting "RTT ≥ cadence" violations —
+//!      whether real-time holds).
+//!   2. SSE per-chunk arrival interval (POST /events, stream_predict output) — forward loop.
+//!   3. WS per-chunk arrival interval (GET /stream, the same forward loop).
 //!
-//! 模型零计算(`bidi_echo_model` / `echo_stream_model`),读数逼近 **server 侧可控
-//! 开销**(gRPC/ZMQ/队列/前向循环),不含模型时间。
+//! The model is zero-compute (`bidi_echo_model` / `echo_stream_model`), so readings approximate
+//! **server-side controllable overhead** (gRPC/ZMQ/queue/forward loop), excluding model time.
 //!
-//! 用法:
-//!   cargo build --release --example stream_chunk_overhead   # 需先 cargo build --release
-//!   cargo run  --release --example stream_chunk_overhead
+//! Usage:
+//! Cargo build --release --example stream_chunk_overhead # requires cargo build --release first
+//! cargo run --release --example stream_chunk_overhead
 //!
-//! 报告写 target/stream-chunk-overhead.json。
+//! The report is written to target/stream-chunk-overhead.json.
 
 use futures::stream::{self, StreamExt};
 use futures::SinkExt;
@@ -26,7 +31,7 @@ use std::time::{Duration, Instant};
 
 const BIDI_BURST_CHUNKS: usize = 1000;
 const BIDI_PACED_CHUNKS: usize = 300;
-const BIDI_PACE_MS: u64 = 40; // 真实 ASR 帧节奏(25 fps)
+const BIDI_PACE_MS: u64 = 40; // Real ASR frame cadence (25 fps)
 const SSE_STREAMS: usize = 8;
 const SSE_CHUNKS: u32 = 200;
 const WS_STREAMS: usize = 4;
@@ -36,7 +41,7 @@ const CHUNK_TIMEOUT: Duration = Duration::from_secs(5);
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     if let Err(e) = run().await {
-        // 测量工具:报告失败不以非零码退出(不挡 shell),但必须可见。
+        // Measurement tool: failure is reported without a non-zero exit (does not block the shell) but must be visible.
         eprintln!("stream-chunk-overhead ERROR: {e}");
     }
 }
@@ -53,8 +58,8 @@ async fn run() -> Result<(), String> {
     let http_port = free_port()?;
     let grpc_port = free_port()?;
 
-    // 起服务(配方同 benchmarks/perf_smoke.rs:LITESERVER_DIE_WITH_PARENT 让
-    // 服务在父进程退出时自尽——含 panic/SIGKILL,无需 RAII guard)。
+    // Start the service (same recipe as benchmarks/perf_smoke.rs: LITESERVER_DIE_WITH_PARENT
+    // makes the service die with the parent — including panic/SIGKILL, so no RAII guard is needed).
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("serve")
         .arg("--port")
@@ -85,7 +90,7 @@ async fn run() -> Result<(), String> {
     load_model(&client, http_port, "bidi_echo_model").await?;
     load_model(&client, http_port, "echo_stream_model").await?;
 
-    // ---- 测量 ----
+    // ---- Measurement ----
     let bidi = bench_bidi_rtt(grpc_port).await?;
     eprintln!("[stream-chunk-overhead] bidi_rtt done");
     let sse = bench_sse(&client, http_port).await?;
@@ -93,7 +98,7 @@ async fn run() -> Result<(), String> {
     let ws = bench_ws(http_port).await?;
     eprintln!("[stream-chunk-overhead] ws done");
 
-    // ---- 停机 ----
+    // ---- Shutdown ----
     if let Some(c) = child.take() {
         kill_server(c);
     }
@@ -122,8 +127,8 @@ async fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// gRPC bidi ping-pong:open 后每发一个 chunk 等一个回显,测逐 chunk RTT。
-/// 两档:爆发(1000 个连续 ping-pong)与 40ms 节奏(300 个,ASR 帧节奏)。
+/// gRPC bidi ping-pong: after open, send one chunk and wait for one echo per chunk, measuring per-chunk RTT.
+/// Two modes: burst (1000 consecutive ping-pongs) and 40ms cadence (300, the ASR frame cadence).
 async fn bench_bidi_rtt(port: u16) -> Result<serde_json::Value, String> {
     let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
         .map_err(|e| e.to_string())?
@@ -132,9 +137,11 @@ async fn bench_bidi_rtt(port: u16) -> Result<serde_json::Value, String> {
         .map_err(|e| format!("grpc connect: {e}"))?;
     let mut client = LiteServerClient::new(channel);
 
-    // ping-pong 走 mpsc 请求流(tonic bidi 标准姿势:响应流与请求流并发驱动)。
-    // BidiOpen 必须先入队再发起 RPC(仓库测试注释:服务器的 handler 在返回
-    // Response 前就要等首个消息,否则两边互等死锁)。
+    // ping-pong uses an mpsc request stream (standard tonic bidi posture: the response stream
+    // and request stream are driven concurrently).
+    // BidiOpen must be enqueued before starting the RPC (repository test comment: the server's
+    // handler waits for the first message before it can return Response, otherwise both sides
+    // deadlock).
     let (tx, rx) = tokio::sync::mpsc::channel::<pb::BidiChunk>(64);
     tx.send(pb::BidiChunk {
         stream_id: String::new(),
@@ -156,13 +163,13 @@ async fn bench_bidi_rtt(port: u16) -> Result<serde_json::Value, String> {
         .map_err(|e| format!("bidi open: {e}"))?
         .into_inner();
 
-    // open → worker on_open 回显(第一个 Data 帧)
+    // open → worker on_open echo (first Data frame)
     let open_ack = recv_echo(&mut resp).await?;
     let open_rtt_ms = t.elapsed().as_secs_f64() * 1000.0;
 
-    // 爆发档:1000 个严格 ping-pong(每个 chunk 等回显后再发下一个)。
-    // 注意:elapsed 必须在循环后立刻求值(报告在 json 组装时才算 rps,
-    // 若求值点拖到后面阶段,会污染本档的 wall)。
+    // Burst mode: 1000 strict ping-pongs (wait for each chunk's echo before sending the next).
+    // Note: elapsed must be evaluated immediately after the loop (rps is computed only when the
+    // JSON is assembled; if the evaluation point slips into a later phase it pollutes this mode's wall).
     let burst_wall = Instant::now();
     let mut burst = Vec::with_capacity(BIDI_BURST_CHUNKS);
     for i in 0..BIDI_BURST_CHUNKS {
@@ -175,7 +182,7 @@ async fn bench_bidi_rtt(port: u16) -> Result<serde_json::Value, String> {
     }
     let burst_wall_elapsed = burst_wall.elapsed();
 
-    // 40ms 节奏档:每 40ms 发一个 chunk;RTT 超过 40ms 说明管道跟不上 ASR 实时。
+    // 40ms-paced mode: send one chunk every 40ms; an RTT above 40ms means the pipeline cannot keep up with ASR real time.
     let pace = Duration::from_millis(BIDI_PACE_MS);
     let paced_wall = Instant::now();
     let mut tick = Instant::now();
@@ -200,7 +207,7 @@ async fn bench_bidi_rtt(port: u16) -> Result<serde_json::Value, String> {
     }
     let paced_wall_elapsed = paced_wall.elapsed();
 
-    // close → on_close 收尾,不测时。
+    // close → on_close wrap-up, not timed.
     let _ = tx
         .send(pb::BidiChunk {
             stream_id: String::new(),
@@ -235,7 +242,7 @@ fn chunk_msg(i: usize) -> pb::BidiChunk {
     }
 }
 
-/// 等一个回显帧;Close/超时视为异常。
+/// Wait for one echo frame; Close/timeout is treated as an error.
 async fn recv_echo(
     resp: &mut tonic::Streaming<pb::BidiChunk>,
 ) -> Result<serde_json::Value, String> {
@@ -259,8 +266,8 @@ async fn recv_echo(
     }
 }
 
-/// SSE 流式:POST /v2/models/echo_stream_model/events,{"n":200}。
-/// 测开流延迟(首字节)、逐 chunk 间隔、整流时长。
+/// SSE streaming: POST /v2/models/echo_stream_model/events, {"n":200}.
+/// Measures stream-open latency (first byte), per-chunk interval, and total stream duration.
 async fn bench_sse(client: &reqwest::Client, port: u16) -> Result<serde_json::Value, String> {
     let url = format!("http://127.0.0.1:{port}/v2/models/echo_stream_model/events");
     let wall_start = Instant::now();
@@ -291,7 +298,7 @@ async fn bench_sse(client: &reqwest::Client, port: u16) -> Result<serde_json::Va
                         open = Some(now.duration_since(start).as_secs_f64());
                     }
                     buf.push_str(&String::from_utf8_lossy(&bytes));
-                    // SSE 事件以空行分隔——逐完整事件记录间隔。
+                    // SSE events are separated by blank lines — record the interval per complete event.
                     while let Some(pos) = buf.find("\n\n") {
                         buf.drain(..pos + 2);
                         intervals.push(now.duration_since(last).as_secs_f64());
@@ -332,8 +339,8 @@ async fn bench_sse(client: &reqwest::Client, port: u16) -> Result<serde_json::Va
     }))
 }
 
-/// WS 流式:GET /v2/models/echo_stream_model/stream,首消息 {"n":200}。
-/// chunk 以 Binary 帧到达(server 前向循环),{"done":true} 收尾。
+/// WS streaming: GET /v2/models/echo_stream_model/stream, first message {"n":200}.
+/// Chunks arrive as Binary frames (server forward loop); {"done":true} closes the stream.
 async fn bench_ws(port: u16) -> Result<serde_json::Value, String> {
     let url = format!("ws://127.0.0.1:{port}/v2/models/echo_stream_model/stream");
     let wall_start = Instant::now();
@@ -374,7 +381,7 @@ async fn bench_ws(port: u16) -> Result<serde_json::Value, String> {
                     }
                 }
                 if intervals.len() != WS_CHUNKS as usize {
-                    return None; // 没凑齐 chunks → 弃流
+                    return None; // not enough chunks → discard the stream
                 }
                 Some((first?, intervals))
             }
@@ -470,7 +477,7 @@ async fn load_model(client: &reqwest::Client, port: u16, model: &str) -> Result<
     Err(format!("{model} not ready within 30s"))
 }
 
-/// 延迟样本 → {n, rps, p50_ms, p99_ms, max_ms, mean_ms}。
+/// Latency samples → {n, rps, p50_ms, p99_ms, max_ms, mean_ms}.
 fn summarize(samples: &[f64], wall: Duration) -> serde_json::Value {
     let mut s = samples.to_vec();
     s.sort_by(|a, b| a.partial_cmp(b).unwrap());

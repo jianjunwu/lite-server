@@ -6,7 +6,7 @@ Reported latencies are service-time only — queueing at the load generator
 is not measured (coordinated omission is inherent to closed-loop); the
 output contract labels this explicitly via ``load_mode``/``latency_basis``.
 
-Streaming (PR-4): ``run_stream()`` wraps a streaming target (async iterator
+Streaming: ``run_stream()`` wraps a streaming target (async iterator
 over ``StreamChunk``) as a unary callable, delegates to the unmodified
 ``run()``, and attaches ``StreamMetrics`` to the result.  Model-specific
 metric computation lives in ``stream_metrics.py``.
@@ -23,7 +23,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Union
 
 import numpy as np
 
-# ── Streaming datatypes (PR-4) ───────────────────────────────────────────
+# ── Streaming datatypes ───────────────────────────────────────────
 
 
 @dataclass
@@ -54,7 +54,7 @@ class StreamMetrics:
     """Aggregated streaming metrics for one benchmark run.
 
     ``model_type`` is stored on the dataclass; ``to_dict()`` emits it as
-    ``"mode"`` (§1.12.4).
+    ``"mode"``.
     """
 
     model_type: str
@@ -68,17 +68,17 @@ class StreamMetrics:
 
     # LLM-specific (None for TTS/STT/generic)
     itl_ms: dict | None = None  # pooled inter-chunk latency
-    tpot_ms: dict | None = None  # per-request TPOT percentiles (R2)
+    tpot_ms: dict | None = None  # per-request TPOT percentiles
     tokens_per_sec: float | None = None  # decode-phase throughput
     tokens_per_sec_e2e: float | None = None  # incl. TTFT
-    tokens_per_sec_aggregate: float | None = None  # total_tokens / window (R2)
+    tokens_per_sec_aggregate: float | None = None  # total_tokens / window
     tokens_per_request: dict | None = None  # per-request token counts
     token_count_basis: str | None = None  # "exact" | "estimated" | "mixed"
 
     # TTS/STT-specific (None for LLM/generic)
     rtf: dict | None = None  # real-time factor percentiles
 
-    # goodput/SLO (批次 4, plan §8.1 A4; None when --goodput not given)
+    # goodput/SLO (None when --goodput is not given)
     goodput: dict | None = None
 
     def to_dict(self) -> dict:
@@ -121,7 +121,7 @@ def _round_percentiles(p: dict) -> dict:
     return {k: round(v, 2) for k, v in p.items()}
 
 
-# ── Bidi session datatypes (批次 2, plan §4.4/§4.8) ─────────────────────────
+# ── Bidi session datatypes ─────────────────────────────────────────────────
 
 
 @dataclass
@@ -225,7 +225,7 @@ class RequestGrpcError(RequestError):
 
 
 class RequestCanceledError(RequestError):
-    """Client-initiated cancel mid-stream (scenario wrapper, plan §7.2 E2)."""
+    """Client-initiated cancel mid-stream."""
 
     kind = "canceled"
 
@@ -415,8 +415,7 @@ class BenchmarkEngine:
                 omission at the load generator.
             min_samples: Override the sample-size warning threshold
                 (default ``max(300, 10*concurrency)``).  Used by bidi
-                sessions whose per-unit cost makes 300 samples impractical
-                (plan §4.5 MIN_SESSIONS).
+                sessions whose per-unit cost makes 300 samples impractical.
 
         Either ``duration`` or ``total_requests`` must be provided.
         """
@@ -548,7 +547,7 @@ class BenchmarkEngine:
                 async for chunk in target(p):
                     now_ns = time.perf_counter_ns()
 
-                    # Empty-chunk filtering (§1.12.1): chunks with no data
+                    # Empty-chunk filtering: chunks with no data
                     # are not counted toward chunk_count / TTFT / ITL, but
                     # their bytes still count and their meta still aggregates.
                     is_empty = chunk.data is None or (
@@ -576,7 +575,7 @@ class BenchmarkEngine:
                             if isinstance(mv, (int, float)):
                                 rec.meta_totals[mk] = rec.meta_totals.get(mk, 0.0) + mv
 
-                    # Client-side token counting (批次 4, §8.2 B3): fills
+                    # Client-side token counting: fills
                     # meta_totals["token_count"] when the model does not
                     # report it (counter returns None when meta already has
                     # a count — no double counting).
@@ -614,7 +613,7 @@ class BenchmarkEngine:
         )
 
         # Compute stream metrics and attach; raw records ride along so the
-        # multi-process parent can re-aggregate exactly (方案 A).
+        # multi-process parent can re-aggregate exactly.
         result.stream_records = records
         sm = compute_stream_metrics(records, model_type, window_secs=result.window or None)
         result.stream_metrics = sm
@@ -659,13 +658,13 @@ class BenchmarkEngine:
         min_samples: int | None = None,
     ) -> BenchmarkResult:
         """Run bidi session benchmark — adapter over unmodified ``run()``
-        (批次 2, plan §4.8 D1: same D4 pattern as ``run_stream``).
+        (same pattern as ``run_stream``).
 
         Wraps *session_runner* (one full bidi session per call) as a unary
         callable; the adapter's latency is the session e2e duration.  Only
         successful sessions produce records — failures raise through to
         ``run()``'s error buckets.  ``min_sessions`` replaces the default
-        300-based sample warning threshold (§4.5).
+        300-based sample warning threshold.
         """
         from lite_server.benchmark.bidi_metrics import compute_bidi_metrics
 
@@ -862,7 +861,7 @@ class BenchmarkEngine:
         result.dropped_inflight = state["started"] - result.total_requests
         self._finish_window(result, state)
 
-        # A7: warn when the load generator cannot sustain the target rate
+        # Warn when the load generator cannot sustain the target rate
         dispatched_count = dispatched
         if dispatched_count > 0 and result.window > 0:
             achieved = dispatched_count / result.window

@@ -1,0 +1,624 @@
+//! ZMQ worker runtime: handshake, receive loop, dispatch, and lifecycle.
+//!
+//! The core binds the PAIR endpoint; the worker connects and speaks the
+//! `liteserver` protobuf data plane. Requests are dispatched concurrently on
+//! the tokio runtime; a dedicated thread owns the socket because libzmq's API
+//! is blocking. A wake pair interrupts the socket poll so replies are written
+//! immediately instead of waiting for the next backstop tick.
+
+pub mod args;
+mod config;
+mod dispatch;
+mod outbound;
+mod pipeline;
+mod startup;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use prost::Message;
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
+use tracing_subscriber::fmt::FmtContext;
+use tracing_subscriber::registry::LookupSpan;
+use worker_protocol::{
+    BackendKind, CapabilitySet, MetricSpec, RouteDecl, WorkerHandshakeV2, WorkerMetadata,
+    WORKER_PROTOCOL_VERSION_V2,
+};
+
+use crate::pb::liteserver as pb;
+use worker_backend::backend::Backend;
+use worker_backend::callback::Callback;
+use worker_sdk::context::{Cancellation, SetupContext, WorkerConfig};
+use worker_sdk::metrics::MetricsHandle;
+use worker_sdk::wire::Method;
+
+use dispatch::{CbState, Outcome, RuntimeState};
+pub(crate) use outbound::Outbound;
+
+/// Errors that stop the worker process.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerError {
+    #[error("launch arguments: {0}")]
+    Args(#[from] args::ArgsError),
+    #[error("worker setup failed: {0}")]
+    Setup(String),
+    #[error("worker transport error: {0}")]
+    Transport(String),
+    #[error("worker I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("worker protocol serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+}
+
+/// Composition root for a worker process.
+///
+/// Owns the backend, the callback chain, the worker config, and the handshake.
+pub struct WorkerBuilder<B: Backend> {
+    backend: B,
+    callbacks: Vec<Arc<dyn Callback<B>>>,
+    metadata: Option<WorkerMetadata>,
+    openai: Option<Arc<dyn worker_backend::chat::ChatBackend>>,
+    /// Parent (core) identity captured before argument parsing / model setup,
+    /// used by the parent-death watchpoint. `run` captures it before parsing
+    /// argv; `run_with_args` falls back to capturing it at entry for
+    /// embedders.
+    parent: Option<startup::ParentIdentity>,
+}
+
+impl<B: Backend> WorkerBuilder<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            callbacks: Vec::new(),
+            metadata: None,
+            openai: None,
+            parent: None,
+        }
+    }
+
+    /// Register the typed OpenAI surface.
+    ///
+    /// The adapter's declared capabilities are merged into the handshake, so
+    /// the core only routes requests the adapter can actually serve.
+    pub fn openai(mut self, backend: Arc<dyn worker_backend::chat::ChatBackend>) -> Self {
+        self.openai = Some(backend);
+        self
+    }
+
+    /// Register callbacks; they run in registration order.
+    pub fn callbacks(mut self, callbacks: Vec<Arc<dyn Callback<B>>>) -> Self {
+        self.callbacks = callbacks;
+        self
+    }
+
+    /// Override the model metadata advertised in the handshake.
+    pub fn metadata(mut self, metadata: WorkerMetadata) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Parse the launch argv from the process environment and run.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerError::Args` when the launch argv violates the launch
+    /// contract; otherwise the same errors as [`Self::run_with_args`].
+    pub fn run(mut self) -> Result<(), WorkerError> {
+        // Capture the parent identity before argument parsing so a core that
+        // dies during argv handling or the (potentially slow) model setup is
+        // still detected by the watchpoint.
+        self.parent = startup::capture_parent();
+        let args = args::WorkerArgs::parse(std::env::args_os())?;
+        self.run_with_args(args)
+    }
+
+    /// Run with explicitly supplied launch arguments (tests, embedders).
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorkerError::Setup` when backend setup fails,
+    /// `WorkerError::Transport` when the tokio runtime or the socket thread
+    /// cannot be built or the socket loop fails, `WorkerError::Io` on stdout
+    /// or socket I/O failure, and `WorkerError::Serialization` when the
+    /// handshake cannot be encoded.
+    pub fn run_with_args(mut self, args: args::WorkerArgs) -> Result<(), WorkerError> {
+        // Embedders calling `run_with_args` directly still get the watchpoint:
+        // capture at entry if `run` did not already (before any model setup).
+        let parent = self.parent.take().or_else(startup::capture_parent);
+        init_logging(&args.config.log_level);
+        let handshake_output = startup::HandshakeOutput::capture();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("lite-worker")
+            .build()
+            .map_err(|e| WorkerError::Transport(format!("tokio runtime: {e}")))?;
+        let handle = runtime.handle().clone();
+
+        let metrics = MetricsHandle::new();
+        let mut config = args.config.clone();
+        let callbacks = std::mem::take(&mut self.callbacks);
+
+        // Lifecycle setup runs before the handshake: a backend that fails
+        // setup never reports ready. stdout is redirected to stderr for the
+        // duration so native-library init logs cannot corrupt the first stdout
+        // line; the guard restores stdout on drop (success or failure). The
+        // model config is parsed first, still inside the guarded window, so a
+        // broken `--config` takes the same structured error path as a setup
+        // failure instead of surfacing as an opaque crash.
+        let setup_result = {
+            let _stdout_guard = startup::StdoutGuard::new();
+            match config::load_model_config(config.config_path.as_deref()) {
+                Ok(settings) => {
+                    config.settings = settings;
+                    handle.block_on(setup_backend(
+                        &mut self.backend,
+                        &callbacks,
+                        &config,
+                        &metrics,
+                    ))
+                }
+                Err(message) => Err(message),
+            }
+        };
+        if let Err(message) = setup_result {
+            // Emit one structured error handshake on the clean stdout so the
+            // core can report an actionable cause, then fail nonzero.
+            let handshake = build_error_handshake(args.worker_id, &message);
+            handshake_output.write_line(&serde_json::to_string(&handshake)?)?;
+            return Err(WorkerError::Setup(message));
+        }
+
+        // Parent-death watchpoint: exit now if the core died during setup,
+        // else install the watcher (a 1 Hz ppid poll on Unix, a blocking wait
+        // on the parent process handle on Windows). Runs before the ready
+        // handshake so an orphaned worker never prints ready to a dead core.
+        startup::install_parent_watchpoint(parent);
+
+        let metadata = self.metadata.unwrap_or_else(B::metadata);
+        let handshake = build_handshake(
+            &self.backend,
+            self.openai.as_deref(),
+            args.worker_id,
+            metadata,
+            &metrics,
+        );
+        tracing::debug!(worker_id = args.worker_id, "emitting ready handshake");
+        handshake_output.write_line(&serde_json::to_string(&handshake)?)?;
+
+        let state = Arc::new(RuntimeState {
+            backend: Arc::new(tokio::sync::RwLock::new(self.backend)),
+            callbacks: Arc::new(callbacks),
+            metrics: metrics.clone(),
+            config: config.clone(),
+            streams: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_commands: std::sync::Mutex::new(std::collections::HashMap::new()),
+            opening: std::sync::Mutex::new(std::collections::HashSet::new()),
+            cb: tokio::sync::Mutex::new(config.continuous_batching.then(CbState::default)),
+            openai: self.openai,
+        });
+
+        let endpoint = args.endpoint.clone();
+        let worker_id = args.worker_id;
+        let socket_state = state.clone();
+        let socket_handle = handle.clone();
+        let socket_thread = std::thread::Builder::new()
+            .name("lite-worker-zmq".to_string())
+            .spawn(move || socket_loop(socket_handle, socket_state, endpoint, worker_id))
+            .map_err(|e| WorkerError::Transport(format!("spawn socket thread: {e}")))?;
+        socket_thread
+            .join()
+            .map_err(|_| WorkerError::Transport("socket thread panicked".to_string()))??;
+
+        // Teardown needs `&mut B`; unwrap the last owners. Streams may still
+        // hold clones; they are cancelled at process exit, so a failed unwrap
+        // only skips teardown.
+        if let Some(state) = Arc::into_inner(state) {
+            if let Some(backend) = Arc::into_inner(state.backend) {
+                let mut backend = backend.into_inner();
+                handle.block_on(dispatch::teardown(
+                    &mut backend,
+                    state.callbacks.as_slice(),
+                    &state.config,
+                    &state.metrics,
+                ));
+            }
+        }
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        Ok(())
+    }
+}
+
+/// Run a backend with the process launch argv.
+///
+/// # Errors
+///
+/// Returns the same errors as [`WorkerBuilder::run`]: `WorkerError::Args`
+/// for an invalid launch argv, otherwise setup/transport/I/O/serialization
+/// failures from running the worker.
+pub fn run<B: Backend>(backend: B) -> Result<(), WorkerError> {
+    WorkerBuilder::new(backend).run()
+}
+
+async fn setup_backend<B: Backend>(
+    backend: &mut B,
+    callbacks: &[Arc<dyn Callback<B>>],
+    config: &WorkerConfig,
+    metrics: &MetricsHandle,
+) -> Result<(), String> {
+    let cancellation = Cancellation::default();
+    for callback in callbacks {
+        callback.before_setup(config, &config.device).await;
+    }
+    let mut ctx = SetupContext {
+        config,
+        metrics,
+        cancellation: &cancellation,
+    };
+    backend
+        .setup(&mut ctx)
+        .await
+        .map_err(|error| error.to_string())?;
+    for callback in callbacks {
+        callback.after_setup(backend, &ctx).await;
+    }
+    Ok(())
+}
+
+fn build_handshake<B: Backend>(
+    backend: &B,
+    openai: Option<&dyn worker_backend::chat::ChatBackend>,
+    worker_id: u32,
+    metadata: WorkerMetadata,
+    metrics: &MetricsHandle,
+) -> WorkerHandshakeV2 {
+    let metric_specs: Vec<MetricSpec> = metrics
+        .specs()
+        .into_iter()
+        .map(|(name, metric_type)| MetricSpec { name, metric_type })
+        .collect();
+    let custom_routes: Vec<RouteDecl> = backend
+        .routes()
+        .into_iter()
+        .map(|route| RouteDecl {
+            route: route.path.to_string(),
+            methods: vec![route.method.as_str().to_string()],
+        })
+        .collect();
+    let mut capabilities = B::CAPABILITIES.with_unary_fallbacks();
+    if let Some(openai) = openai {
+        capabilities.openai = openai.capabilities();
+    }
+    WorkerHandshakeV2 {
+        protocol_version: WORKER_PROTOCOL_VERSION_V2,
+        backend_kind: BackendKind::Rust,
+        status: "ready".to_string(),
+        worker_id,
+        message: None,
+        capabilities,
+        metadata,
+        metric_specs: (!metric_specs.is_empty()).then_some(metric_specs),
+        custom_routes,
+    }
+}
+
+/// Failure handshake emitted on stdout when backend setup fails.
+///
+/// Mirrors the Python worker's error line: a v2 handshake with an `error`
+/// status and an actionable message, so the core reports the setup cause
+/// instead of an opaque crash. Capabilities/metadata are empty — the worker is
+/// not serving.
+fn build_error_handshake(worker_id: u32, message: &str) -> WorkerHandshakeV2 {
+    WorkerHandshakeV2 {
+        protocol_version: WORKER_PROTOCOL_VERSION_V2,
+        backend_kind: BackendKind::Rust,
+        status: "error".to_string(),
+        worker_id,
+        message: Some(message.to_string()),
+        capabilities: CapabilitySet::none(),
+        metadata: WorkerMetadata::default(),
+        metric_specs: None,
+        custom_routes: Vec::new(),
+    }
+}
+
+// ===== Socket thread =====
+
+const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
+
+fn socket_loop<B: Backend>(
+    handle: tokio::runtime::Handle,
+    state: Arc<RuntimeState<B>>,
+    endpoint: String,
+    worker_id: u32,
+) -> Result<(), WorkerError> {
+    let context = zmq::Context::new();
+    let socket = context
+        .socket(zmq::PAIR)
+        .map_err(|e| WorkerError::Transport(format!("create ZMQ PAIR socket: {e}")))?;
+    socket
+        .set_linger(0)
+        .map_err(|e| WorkerError::Transport(format!("set ZMQ linger: {e}")))?;
+    socket
+        .set_sndtimeo(1000)
+        .map_err(|e| WorkerError::Transport(format!("set ZMQ send timeout: {e}")))?;
+    if endpoint.starts_with("tcp://") {
+        socket
+            .set_tcp_keepalive(1)
+            .and_then(|_| socket.set_tcp_keepalive_idle(60))
+            .and_then(|_| socket.set_tcp_keepalive_intvl(10))
+            .and_then(|_| socket.set_tcp_keepalive_cnt(3))
+            .map_err(|e| WorkerError::Transport(format!("set ZMQ TCP keepalive: {e}")))?;
+    }
+    socket
+        .connect(&endpoint)
+        .map_err(|e| WorkerError::Transport(format!("connect ZMQ PAIR to {endpoint}: {e}")))?;
+    tracing::info!(%endpoint, worker_id, "connected to core");
+
+    // Wake pair: handlers interrupt the socket poll so replies are flushed
+    // immediately (the poll timeout is only a backstop).
+    let wake_endpoint = format!(
+        "inproc://lite-worker-wake-{}-{}",
+        std::process::id(),
+        worker_id
+    );
+    let wake_rx = context
+        .socket(zmq::PAIR)
+        .map_err(|e| WorkerError::Transport(format!("create wake socket: {e}")))?;
+    wake_rx
+        .set_linger(0)
+        .map_err(|e| WorkerError::Transport(format!("set wake linger: {e}")))?;
+    wake_rx
+        .bind(&wake_endpoint)
+        .map_err(|e| WorkerError::Transport(format!("bind wake socket: {e}")))?;
+    let wake_tx = context
+        .socket(zmq::PAIR)
+        .map_err(|e| WorkerError::Transport(format!("create wake sender: {e}")))?;
+    wake_tx
+        .set_linger(0)
+        .map_err(|e| WorkerError::Transport(format!("set wake sender linger: {e}")))?;
+    wake_tx
+        .connect(&wake_endpoint)
+        .map_err(|e| WorkerError::Transport(format!("connect wake sender: {e}")))?;
+
+    // Bounded: a slow or wedged parent must not grow worker memory without
+    // limit. A full queue blocks producers (backpressure) instead of shedding
+    // frames; see the `outbound` module docs for the design tradeoff.
+    let (outbound, outbound_rx) = outbound::channel(
+        OUTBOUND_QUEUE_CAPACITY,
+        Arc::new(std::sync::Mutex::new(wake_tx)),
+    );
+
+    let cb_task = if state.config.continuous_batching {
+        let cb_state = state.clone();
+        let cb_out = outbound.clone();
+        Some(handle.spawn(dispatch::run_cb_loop(cb_state, cb_out)))
+    } else {
+        None
+    };
+
+    let mut pending: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let result = (|| -> Result<(), WorkerError> {
+        loop {
+            let socket_item = socket.as_poll_item(zmq::POLLIN);
+            let wake_item = wake_rx.as_poll_item(zmq::POLLIN);
+            let mut items = [socket_item, wake_item];
+            zmq::poll(&mut items, 100)
+                .map_err(|e| WorkerError::Transport(format!("ZMQ poll: {e}")))?;
+
+            if items[1].is_readable() {
+                while wake_rx.recv_bytes(zmq::DONTWAIT).is_ok() {}
+            }
+            while let Ok(bytes) = outbound_rx.try_recv() {
+                socket
+                    .send(&bytes, 0)
+                    .map_err(|e| WorkerError::Transport(format!("ZMQ send: {e}")))?;
+            }
+            if !items[0].is_readable() {
+                continue;
+            }
+
+            let bytes = match socket.recv_bytes(0) {
+                Ok(bytes) => bytes,
+                Err(zmq::Error::EAGAIN) => continue,
+                Err(error) => {
+                    return Err(WorkerError::Transport(format!("ZMQ recv: {error}")));
+                }
+            };
+            let request = match dispatch::decode_frame(&bytes) {
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(%error, "dropping undecodable worker frame");
+                    continue;
+                }
+            };
+            if matches!(request.payload, Some(pb::request::Payload::Stop(_)) | None) {
+                break;
+            }
+
+            // Chunk/close frames are queued here, on the socket thread, so
+            // they keep receive order even though each frame runs in its own
+            // task.
+            state.enqueue_stream_action(&request);
+
+            let state = state.clone();
+            let outbound = outbound.clone();
+            let uid = request.uid.clone();
+            let stream_id = match &request.payload {
+                Some(pb::request::Payload::Stream(stream)) => Some(stream.stream_id.clone()),
+                _ => None,
+            };
+            pending.push(handle.spawn(async move {
+                // Contain a backend panic at the request boundary: the client
+                // gets an explicit internal error and the worker keeps serving
+                // (the supervisor owns crash/respawn for process-level faults).
+                use futures::FutureExt;
+                let outcome = std::panic::AssertUnwindSafe(state.handle(&outbound, request))
+                    .catch_unwind()
+                    .await;
+                match outcome {
+                    Ok(Outcome::Reply(response)) => outbound.send(response.encode_to_vec()),
+                    Ok(_) => {}
+                    Err(_) => {
+                        let error = worker_sdk::error::BackendError::internal("backend panicked");
+                        let response = match stream_id {
+                            Some(stream_id) => dispatch::stream_error_response(stream_id, &error),
+                            None => dispatch::error_response(uid, &error),
+                        };
+                        outbound.send(response.encode_to_vec());
+                    }
+                }
+            }));
+            pending.retain(|task| !task.is_finished());
+        }
+        Ok(())
+    })();
+
+    // Flush anything the handlers produced while stopping, then let in-flight
+    // work finish briefly before the process exits.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        while let Ok(bytes) = outbound_rx.try_recv() {
+            let _ = socket.send(&bytes, 0);
+        }
+        zmq::poll(&mut [wake_rx.as_poll_item(zmq::POLLIN)], 10).ok();
+        while wake_rx.recv_bytes(zmq::DONTWAIT).is_ok() {}
+        if pending.iter().all(|task| task.is_finished()) {
+            break;
+        }
+    }
+    while let Ok(bytes) = outbound_rx.try_recv() {
+        let _ = socket.send(&bytes, 0);
+    }
+
+    // The step loop has no shutdown signal of its own: abort it and wait for
+    // the drop so its `RuntimeState` clone releases before `run_with_args`
+    // unwraps the state for teardown (a live clone skips teardown entirely).
+    if let Some(task) = cb_task {
+        task.abort();
+        let _ = handle.block_on(task);
+    }
+
+    result
+}
+
+// ===== logging =====
+
+/// Initialize a stderr subscriber whose lines carry the `[LEVEL]` prefix the
+/// core's worker stderr forwarder classifies.
+fn init_logging(level: &str) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(format!("warn,{level}")));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .event_format(LevelPrefix)
+        .try_init();
+}
+
+struct LevelPrefix;
+
+impl<S, N> FormatEvent<S, N> for LevelPrefix
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        write!(writer, "[{}] ", event.metadata().level().as_str())?;
+        ctx.field_format().format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
+/// Convenience for the reference backend: translate a method string.
+pub fn parse_method(value: &str) -> Option<Method> {
+    Method::parse(value)
+}
+
+/// Convenience for tests and embedders: the capability set advertised by any
+/// backend implementing the trait.
+///
+/// This is the declared set plus the unary fallbacks the runtime provides
+/// (batch via per-item predict, streaming via predict-once), matching the
+/// handshake — never the raw `B::CAPABILITIES` declaration.
+pub fn capabilities<B: Backend>() -> CapabilitySet {
+    B::CAPABILITIES.with_unary_fallbacks()
+}
+
+/// Path helper used by tests to build a model version directory.
+pub fn model_version_dir(root: &std::path::Path, model: &str, version: &str) -> PathBuf {
+    root.join(model).join(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use worker_sdk::error::BackendError;
+    use worker_sdk::wire::{InboundRequest, WorkerResponse};
+
+    /// Declares unary inference only; the runtime's fallbacks must still
+    /// advertise batch and streaming on its behalf.
+    struct UnaryOnly;
+
+    impl Backend for UnaryOnly {
+        type Input = ();
+        type Output = ();
+        type BatchedInput = ();
+        type BatchedOutput = ();
+        const CAPABILITIES: CapabilitySet = CapabilitySet {
+            unary: true,
+            ..CapabilitySet::none()
+        };
+
+        async fn decode_request(
+            &self,
+            _request: InboundRequest,
+            _ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<Self::Input, BackendError> {
+            Ok(())
+        }
+
+        async fn predict(
+            &self,
+            _input: Self::Input,
+            _ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<Self::Output, BackendError> {
+            Ok(())
+        }
+
+        async fn encode_response(
+            &self,
+            _output: Self::Output,
+            _ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<WorkerResponse, BackendError> {
+            WorkerResponse::json(&serde_json::json!({}))
+                .map_err(|error| BackendError::internal(error.to_string()))
+        }
+    }
+
+    #[test]
+    fn handshake_advertises_the_unary_fallbacks() {
+        let metrics = MetricsHandle::new();
+        let handshake = build_handshake(&UnaryOnly, None, 0, WorkerMetadata::default(), &metrics);
+        assert!(handshake.capabilities.unary);
+        assert!(
+            handshake.capabilities.batch,
+            "per-item predict serves batch requests"
+        );
+        assert!(
+            handshake.capabilities.stream,
+            "predict-once serves streaming requests"
+        );
+        assert!(!handshake.capabilities.bidi);
+        assert!(!handshake.capabilities.decoupled);
+        assert!(!handshake.capabilities.continuous_batching);
+        assert!(!handshake.capabilities.custom_routes);
+
+        assert_eq!(capabilities::<UnaryOnly>(), handshake.capabilities);
+    }
+}

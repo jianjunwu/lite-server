@@ -1,8 +1,13 @@
-//! /audit 举证测试——ensemble 批次 0 末步流式(ensemble-streaming-plan
-//! §4.1/§4.4、D1/D7/D16/D18/D21、m7、P0 缓存、P10 信号量)。
-//! 真 server 子进程 + 模型夹具;端口段 19700(开工时核对全仓:在用段
-//! 180xx-183xx / 18992 / 19000 / 19600,19700 段无冲突)。
-//! 命名 test_audit_<维度>_<场景>;每测试独立 repo + server,防跨测试状态泄漏。
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
+//! Evidence tests — ensemble final-step streaming.
+//! Real server subprocess + model fixtures; port block 20500-20699.
+//! Named test_audit_<dimension>_<scenario>. The stateless ens_stream scenarios
+//! (SSE happy/400s, WS bidi rejections, gRPC streaming parity) share ONE
+//! lazily booted gRPC-enabled server via `shared_ens_stream()`; scenarios that
+//! mutate state (reload), assert on cumulative metrics, or need different YAML
+//! keep an independent repo + server to prevent cross-test state leakage.
 //!
 //! Run it with `cargo audit-stream` (single-threaded): every test is
 //! `#[serial]`, so libtest's default thread pool only parks waiters on the
@@ -19,27 +24,27 @@ use tokio::time::sleep;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-// ---------------------------------------------------------------------------
-// Helpers(与 tests/audit_ensemble_grpc.rs 同构;test target 间不共享代码)
-// ---------------------------------------------------------------------------
+//
+// Helpers (same shape as tests/audit_ensemble_grpc.rs; test targets do not share code)
+//
 
 fn project_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
 fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
+    project_root().join("target/debug/lite-server-core")
 }
 
-/// 单调端口分配(19700 起,避开 integration_test 的 19000 段与
-/// audit_ensemble_grpc 的 19600 段)。
+/// Port block 20500-20699 (between audit_ensemble_grpc's 20400 block and
+/// rust_template_e2e's 20700 block). Sized for one port per HTTP boot plus
+/// two per gRPC boot across the whole file, with headroom.
 fn next_test_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(19700);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    static NEXT: AtomicU16 = AtomicU16::new(20500);
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20700, "stream audit port range 20500-20699 exhausted");
+    p
 }
 
 fn start_server(args: &[&str], log_path: &std::path::Path) -> Child {
@@ -199,9 +204,9 @@ async fn sse_post(base: &str, path: &str, body: Value) -> Result<String, reqwest
     Ok(text)
 }
 
-// ---------------------------------------------------------------------------
-// Fixtures(统一 repo,每测试独立目录)
-// ---------------------------------------------------------------------------
+//
+// Fixtures (one shared repo, an independent directory per test)
+//
 
 fn write_model_py(repo: &std::path::Path, name: &str, py: &str) {
     let dir = repo.join(name).join("1");
@@ -273,7 +278,7 @@ class TailAPI(LitAPI):
     write_model_py(repo, name, &py);
 }
 
-/// Slow streaming tail (0.5s per chunk) — keeps the stream open for the P10
+/// Slow streaming tail (0.5s per chunk) — keeps the stream open for the
 /// capacity test.
 fn write_tail_slow(repo: &std::path::Path) {
     write_model_py(
@@ -336,7 +341,7 @@ class TailFailAPI(LitAPI):
     );
 }
 
-/// Binary streaming tail: yields raw non-UTF-8 bytes (m7 type-mismatch path).
+/// Binary streaming tail: yields raw non-UTF-8 bytes (the type-mismatch path).
 fn write_tail_binary(repo: &std::path::Path) {
     write_model_py(
         repo,
@@ -363,7 +368,7 @@ class TailBinaryAPI(LitAPI):
     );
 }
 
-/// Unary step raising a client 4xx (B3 passthrough).
+/// Unary step raising a client 4xx (passthrough).
 fn write_pre_bad(repo: &std::path::Path) {
     write_model_py(
         repo,
@@ -413,7 +418,7 @@ class Pre5xxAPI(LitAPI):
     );
 }
 
-/// E6 (batch 4): flaky unary step — 500 on the FIRST call only, then
+/// Flaky unary step — 500 on the FIRST call only, then
 /// succeeds (module counter; one worker per process keeps it deterministic).
 fn write_pre_flaky(repo: &std::path::Path) {
     write_model_py(
@@ -446,8 +451,8 @@ class PreFlakyAPI(LitAPI):
     );
 }
 
-/// E6 (batch 4): flaky streaming tail — the FIRST stream raises (first-frame
-/// Error), the second streams normally (build-window retry fixture, D35).
+/// Flaky streaming tail — the FIRST stream raises (first-frame
+/// Error), the second streams normally (build-window retry fixture).
 fn write_tail_flaky(repo: &std::path::Path) {
     write_model_py(
         repo,
@@ -484,7 +489,7 @@ class TailFlakyAPI(LitAPI):
     );
 }
 
-/// MIMO (batch 4①, D8): vision encoder — binary in, JSON out carrying a
+/// MIMO: vision encoder — binary in, JSON out carrying a
 /// `$binary_b64` marker field (the step.outputs binary-alias source).
 fn write_vis_enc(repo: &std::path::Path) {
     write_model_py(
@@ -513,7 +518,7 @@ class VisEncAPI(LitAPI):
     );
 }
 
-/// MIMO (D8): cropper — binary in, binary marker out (chain hop 2).
+/// MIMO: cropper — binary in, binary marker out (chain hop 2).
 fn write_cropper(repo: &std::path::Path) {
     write_model_py(
         repo,
@@ -538,7 +543,7 @@ class CropperAPI(LitAPI):
     );
 }
 
-/// MIMO (D8): classifier — binary in, plain JSON out (chain tail).
+/// MIMO: classifier — binary in, plain JSON out (chain tail).
 fn write_classifier(repo: &std::path::Path) {
     write_model_py(
         repo,
@@ -562,8 +567,8 @@ class ClassifierAPI(LitAPI):
     );
 }
 
-/// E6 (batch 4): streaming tail that ALWAYS raises on the first frame
-/// (build-window retry exhaustion fixture, D35).
+/// Streaming tail that ALWAYS raises on the first frame
+/// (build-window retry exhaustion fixture).
 fn write_tail_fail_always(repo: &std::path::Path) {
     write_model_py(
         repo,
@@ -599,7 +604,7 @@ fn write_missing_model(repo: &std::path::Path) {
 }
 
 /// Array-aware pre-layer: joins aggregated JSON arrays back into a string
-/// (batch-1 bidi aggregation tests send multi-frame arrays).
+/// (bidi aggregation tests send multi-frame arrays).
 fn write_pre_agg(repo: &std::path::Path) {
     write_model_py(
         repo,
@@ -668,7 +673,7 @@ class TailDecoupledAPI(LitAPI):
     );
 }
 
-/// Split-UTF-8 streaming tail: a single multi-byte codepoint ("你" = E4 BD A0)
+/// Split-UTF-8 streaming tail: a single multi-byte codepoint (U+4F60 = E4 BD A0)
 /// split across two chunk yields — byte-oriented chunking is legal for a text
 /// stream (the direct SSE path tolerates it via from_utf8_lossy).
 fn write_tail_split(repo: &std::path::Path) {
@@ -768,7 +773,7 @@ const ENS_UNARY_YAML: &str = r#"ensemble:
 "#;
 
 /// Pipeline form: the streaming step's output is consumed downstream →
-/// rejected at load time (D16 batch-0 boundary), never silently accepted.
+/// rejected at load time (boundary), never silently accepted.
 const ENS_PIPELINE_YAML: &str = r#"ensemble:
   steps:
     - name: s1
@@ -845,10 +850,10 @@ const ENS_FAIL_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-// ===== E6 (batch 4) fixtures =====
+// ===== fixtures =====
 
 /// Skip step (fails 5xx) + independent sibling — the DAG must still produce
-/// the sibling's output (the skip is parse-guaranteed unreferenced, D5).
+/// the sibling's output (the skip is parse-guaranteed unreferenced).
 const ENS_SKIP_YAML: &str = r#"ensemble:
   steps:
     - name: may_skip
@@ -896,7 +901,7 @@ const ENS_RETRY_EXHAUST_YAML: &str = r#"ensemble:
         text: "$request.text"
 "#;
 
-/// Streaming build-window retry recovery (D35): the tail's first stream
+/// Streaming build-window retry recovery: the tail's first stream
 /// opens with a first-frame Error; retries rebuild it and chunks stream.
 const ENS_STREAM_RETRY_YAML: &str = r#"ensemble:
   steps:
@@ -932,7 +937,7 @@ const ENS_STREAM_RETRY_EXHAUST_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-/// Committed-stream pin (D35): a mid-stream failure (3rd chunk) with
+/// Committed-stream pin: a mid-stream failure (3rd chunk) with
 /// retries: 2 must NOT replay — chunks before the Error frame appear once.
 const ENS_STREAM_COMMITTED_YAML: &str = r#"ensemble:
   steps:
@@ -950,7 +955,7 @@ const ENS_STREAM_COMMITTED_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-// ===== MIMO (batch 4①) fixtures =====
+// ===== MIMO fixtures =====
 
 /// Declared multi-input DAG: text + default-carrying sys.
 const ENS_MIMO_YAML: &str = r#"ensemble:
@@ -974,7 +979,7 @@ const ENS_MIMO_YAML: &str = r#"ensemble:
         data: "$tok.pre"
 "#;
 
-/// D8 binary passthrough chain: image → vis_enc (marker output) → cropper
+/// Binary passthrough chain: image → vis_enc (marker output) → cropper
 /// (marker output) → classifier (plain JSON tail). Each binary hop is a
 /// declared alias consumed whole as the step's sole input.
 const ENS_MIMO_BIN_YAML: &str = r#"ensemble:
@@ -1008,7 +1013,7 @@ const ENS_MIMO_BIN_YAML: &str = r#"ensemble:
         img: "$crop.crop"
 "#;
 
-/// MIMO② (D10): json alias projection — pre's `{"pre": ...}` response
+/// MIMO: json alias projection — pre's `{"pre": ...}` response
 /// projects through the declared alias (default path `$.pre`).
 const ENS_MIMO_JSON_ALIAS_YAML: &str = r#"ensemble:
   inputs:
@@ -1030,7 +1035,7 @@ const ENS_MIMO_JSON_ALIAS_YAML: &str = r#"ensemble:
         data: "$tok.pre"
 "#;
 
-/// E7 (D31/D5): multi-sink — json alias + binary alias (marker output) +
+/// Multi-sink — json alias + binary alias (marker output) +
 /// skip alias (pre_5xx with on_error: skip → null).
 const ENS_MULTISINK_YAML: &str = r#"ensemble:
   inputs:
@@ -1065,7 +1070,7 @@ const ENS_MULTISINK_YAML: &str = r#"ensemble:
         text: "$inputs.text"
 "#;
 
-/// E8-1: named DAG sets — default runs `pre`, fast runs `echo` (distinct
+/// Named DAG sets — default runs `pre`, fast runs `echo` (distinct
 /// outputs make the selection observable).
 const ENS_DAGS_YAML: &str = r#"ensemble:
   dags:
@@ -1085,7 +1090,7 @@ const ENS_DAGS_YAML: &str = r#"ensemble:
             data: "$request.text"
 "#;
 
-/// D41: body-field dag selector — `$request.modelName` selects the set when
+/// Body-field dag selector — `$request.modelName` selects the set when
 /// no x-lite-dag header/metadata is present. default runs `pre`, fast runs
 /// `echo` (distinct outputs make the selection observable).
 const ENS_DAGS_SEL_YAML: &str = r#"ensemble:
@@ -1107,7 +1112,7 @@ const ENS_DAGS_SEL_YAML: &str = r#"ensemble:
             data: "$request.text"
 "#;
 
-/// D41 streaming: a selector model whose fast set streams — the WS/bidi
+/// Streaming: a selector model whose fast set streams — the WS/bidi
 /// body-routing tests need a set whose selection is observable as tokens.
 const ENS_DAGS_STREAM_SEL_YAML: &str = r#"ensemble:
   dag_selector: "$request.modelName"
@@ -1134,7 +1139,7 @@ const ENS_DAGS_STREAM_SEL_YAML: &str = r#"ensemble:
             pre: "$pre.pre"
 "#;
 
-/// D41: `$request.dag` must mirror the BODY-RESOLVED set name — the guard
+/// `$request.dag` must mirror the BODY-RESOLVED set name — the guard
 /// step runs only on the fast set (observable via the dag_seen alias).
 const ENS_SEL_WHEN_YAML: &str = r#"ensemble:
   dag_selector: "$request.modelName"
@@ -1173,7 +1178,7 @@ const ENS_SEL_WHEN_YAML: &str = r#"ensemble:
             data: "$request.text"
 "#;
 
-/// D41 nested: the parent maps modelName/text through to the selector-
+/// Nested: the parent maps modelName/text through to the selector-
 /// configured child — the child selects its set from the assembled payload
 /// (nested calls carry no x-lite-dag header).
 const ENS_SEL_PARENT_YAML: &str = r#"ensemble:
@@ -1186,10 +1191,10 @@ const ENS_SEL_PARENT_YAML: &str = r#"ensemble:
         text: "$request.text"
 "#;
 
-/// E8-2: when conditions — `dag_path` runs only when the DEFAULT set is
+/// When conditions — `dag_path` runs only when the DEFAULT set is
 /// selected ($request.dag mirrors the selected name), `maybe` runs only
 /// when the optional input is present (pre_5xx → observable 500), and its
-/// outputs alias is null when skipped (D5). The fast set answers with pre
+/// outputs alias is null when skipped. The fast set answers with pre
 /// (distinct output).
 const ENS_WHEN_YAML: &str = r#"ensemble:
   dags:
@@ -1234,7 +1239,7 @@ const ENS_WHEN_YAML: &str = r#"ensemble:
             text: "$inputs.mode"
 "#;
 
-/// R4 conditional skip: the optional input absent → `cond` (which would 500
+/// Conditional skip: the optional input absent → `cond` (which would 500
 /// if it ran) is skipped, `main` still produces the output.
 const ENS_MIMO_COND_YAML: &str = r#"ensemble:
   inputs:
@@ -1256,7 +1261,7 @@ const ENS_MIMO_COND_YAML: &str = r#"ensemble:
         text: "$inputs.text"
 "#;
 
-/// Declared streaming DAG — the D33 bidi fixture (envelope frame triggers
+/// Declared streaming DAG — the bidi fixture (envelope frame triggers
 /// immediately, no close frame).
 const ENS_MIMO_STREAM_YAML: &str = r#"ensemble:
   inputs:
@@ -1291,7 +1296,7 @@ const ENS_SLOW_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-/// Array-aware DAG for bidi multi-frame aggregation tests (batch 1).
+/// Array-aware DAG for bidi multi-frame aggregation tests.
 const ENS_AGG_YAML: &str = r#"ensemble:
   steps:
     - name: pre
@@ -1323,7 +1328,7 @@ const ENS_DSLOW_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-/// Split-UTF-8 DAG (m7 boundary: byte-split text chunks must not kill the stream).
+/// Split-UTF-8 DAG (boundary: byte-split text chunks must not kill the stream).
 const ENS_SPLIT_YAML: &str = r#"ensemble:
   steps:
     - name: pre
@@ -1381,7 +1386,7 @@ fn write_all_fixtures(repo: &std::path::Path) {
     write_ensemble(repo, "ens_5xx", ENS_5XX_YAML);
     write_ensemble(repo, "ens_fail", ENS_FAIL_YAML);
     write_ensemble(repo, "ens_slow", ENS_SLOW_YAML);
-    // ===== batch 3 (E1/E2/E3/E4/D35) fixtures =====
+    // ===== fixtures =====
     write_reflect(repo);
     write_drift(repo);
     write_tail(repo, "tail_late", "");
@@ -1403,11 +1408,11 @@ fn write_all_fixtures(repo: &std::path::Path) {
     write_ensemble(repo, "ens_drift_parent", ENS_DRIFT_PARENT_YAML);
     write_ensemble(repo, "ens_e5_stream", ENS_E5_STREAM_YAML);
     write_ensemble(repo, "ens_e5_autoload", ENS_E5_AUTOLOAD_YAML);
-    // ===== audit (batch 3) defect-reproduction fixtures =====
+    // ===== defect-reproduction fixtures =====
     write_ensemble(repo, "ens_sibling_race", ENS_SIBLING_RACE_YAML);
     write_ensemble(repo, "ens_e5_slow_child", ENS_E5_SLOW_CHILD_YAML);
     write_ensemble(repo, "ens_e5_nested_timeout", ENS_E5_NESTED_TIMEOUT_YAML);
-    // ===== batch 4 (E6) fixtures =====
+    // ===== fixtures =====
     write_pre_flaky(repo);
     write_tail_flaky(repo);
     write_tail_fail_always(repo);
@@ -1422,7 +1427,7 @@ fn write_all_fixtures(repo: &std::path::Path) {
         ENS_STREAM_RETRY_EXHAUST_YAML,
     );
     write_ensemble(repo, "ens_stream_committed", ENS_STREAM_COMMITTED_YAML);
-    // ===== batch 4 (MIMO①) fixtures =====
+    // ===== MIMO fixtures =====
     write_vis_enc(repo);
     write_cropper(repo);
     write_classifier(repo);
@@ -1438,7 +1443,7 @@ fn write_all_fixtures(repo: &std::path::Path) {
     write_ensemble(repo, "ens_mimo_bin", ENS_MIMO_BIN_YAML);
     write_ensemble(repo, "ens_mimo_cond", ENS_MIMO_COND_YAML);
     write_ensemble(repo, "ens_mimo_stream", ENS_MIMO_STREAM_YAML);
-    // ===== audit (batch 4/5 review) defect-reproduction fixtures =====
+    // ===== defect-reproduction fixtures =====
     write_ensemble(repo, "ens_nested_dags_parent", ENS_NESTED_DAGS_PARENT_YAML);
     write_ensemble(repo, "ens_dags_inputs", ENS_DAGS_INPUTS_YAML);
     write_ensemble(repo, "ens_when_dag_obs", ENS_WHEN_DAG_OBS_YAML);
@@ -1447,6 +1452,7 @@ fn write_all_fixtures(repo: &std::path::Path) {
 fn write_server_yaml(
     repo: &std::path::Path,
     http_port: u16,
+    grpc_port: Option<u16>,
     extra: &str,
     orch_extra: &str,
     models: &[&str],
@@ -1462,10 +1468,15 @@ fn write_server_yaml(
     // `load_models` is the CALLING TEST's set (see `boot_server`): the server
     // loads exactly these at boot, so a test pays only for what it uses.
     let load_models: String = models.iter().map(|m| format!("    - {m}\n")).collect();
+    let (grpc_port_line, grpc_enabled) = grpc_port.map_or((String::new(), false), |p| {
+        (format!("  grpc_port: {p}\n"), true)
+    });
     std::fs::write(
         &path,
         format!(
-            "server:\n  http_port: {http_port}\n  timeout: 30.0\n{extra}\n\n\
+            "server:\n  http_port: {http_port}\n{grpc_port_line}  timeout: 30.0\n{extra}\n\n\
+             grpc:\n  enabled: {grpc_enabled}\n\n\
+             metrics:\n  enabled: false\n\n\
              model_repository:\n  path: {}\n\n\
              orchestration:\n  control_mode: explicit\n  load_models:\n{load_models}",
             repo.display()
@@ -1515,7 +1526,7 @@ async fn boot_server_orch(
     ));
     let _ = std::fs::remove_dir_all(&repo);
     write_all_fixtures(&repo);
-    let server_yaml = write_server_yaml(&repo, http_port, extra, orch_extra, models);
+    let server_yaml = write_server_yaml(&repo, http_port, None, extra, orch_extra, models);
     let log_path = repo.join("server.log");
     let guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()], &log_path);
     // 90s: the budget was sized for a whole suite booting ~90 models per
@@ -1535,16 +1546,15 @@ async fn wait_ready_all(base: &str, models: &[&str]) {
     }
 }
 
-// ---------------------------------------------------------------------------
+//
 // Tests
-// ---------------------------------------------------------------------------
+//
 
 /// SSE happy path: unary pre-layer + streaming tail → per-chunk tokens + [DONE].
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_ensemble_sse_happy() {
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
 
     let body = sse_post(
         &base,
@@ -1565,7 +1575,7 @@ async fn test_audit_stream_ensemble_sse_happy() {
     assert!(!body.contains("error"), "no error expected: {body}");
 }
 
-/// A full-unary DAG hit via a streaming endpoint → 400 (§4.4 unsupported
+/// A full-unary DAG hit via a streaming endpoint → 400 (unsupported
 /// combination — the endpoint would otherwise report "has no workers").
 #[serial]
 #[tokio::test]
@@ -1579,13 +1589,12 @@ async fn test_audit_stream_unary_dag_on_stream_endpoint_400() {
     assert_eq!(err, reqwest::StatusCode::BAD_REQUEST, "must be 400");
 }
 
-/// D1: a streaming DAG hit via the unary endpoint → 400 with an explicit
+/// A streaming DAG hit via the unary endpoint → 400 with an explicit
 /// message (aggregating chunks would fake unary semantics).
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_unary_endpoint_on_stream_dag_400() {
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1598,18 +1607,18 @@ async fn test_audit_stream_unary_endpoint_on_stream_dag_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "D1 must be 400"
+        "a streaming step consumed by a unary step must be 400"
     );
     let body = resp.text().await.unwrap();
     assert!(
         body.contains("streaming step"),
-        "D1 error must name the streaming step: {body}"
+        "error must name the streaming step: {body}"
     );
 }
 
-/// D16/D26: the pipeline form is OPEN in batch 2, but this fixture's chain
+/// The pipeline form is OPEN, but this fixture's chain
 /// has a UNARY consumer (s2 = pre consumes s1's streaming output) — the
-/// chunk→unary→chunk shape is rejected at load (D26), so the model never
+/// chunk→unary→chunk shape is rejected at load, so the model never
 /// becomes ready and requests see not-ready (never a fake 200 stream).
 #[serial]
 #[tokio::test]
@@ -1618,7 +1627,7 @@ async fn test_audit_stream_pipeline_form_rejected_batch0() {
     // ens_pipeline must NOT be ready (config validation failed at load).
     assert!(
         !wait_model_ready(&base, "ens_pipeline", 5).await,
-        "unary-consumer chain must be rejected at load time (D26)"
+        "unary-consumer chain must be rejected at load time"
     );
     let err = sse_post(
         &base,
@@ -1634,12 +1643,11 @@ async fn test_audit_stream_pipeline_form_rejected_batch0() {
     );
 }
 
-/// D7: SSE + binary_data_output request flag → 400 (SSE is a text channel).
+/// SSE + binary_data_output request flag → 400 (SSE is a text channel).
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_binary_output_flag_400() {
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1655,11 +1663,11 @@ async fn test_audit_stream_binary_output_flag_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "D7 must be 400"
+        "SSE with binary_data_output must be 400"
     );
 }
 
-/// m7: a binary chunk from the tail worker (model flag unset) on a text
+/// A binary chunk from the tail worker (model flag unset) on a text
 /// endpoint → Error frame + close, terminal reason type_mismatch (the stream
 /// is already open; no status-code change is possible).
 #[serial]
@@ -1675,7 +1683,7 @@ async fn test_audit_stream_binary_chunk_type_mismatch() {
         body.contains("error") && !body.contains("[DONE]"),
         "binary chunk on SSE must close with an Error frame, no [DONE]: {body}"
     );
-    // m7: pin the TYPE_MISMATCH classification — a generic worker_error
+    // Pin the TYPE_MISMATCH classification — a generic worker_error
     // frame must not satisfy this test.
     assert!(
         body.contains("binary chunk on a text endpoint"),
@@ -1683,7 +1691,7 @@ async fn test_audit_stream_binary_chunk_type_mismatch() {
     );
 }
 
-/// §4.4 autoload-failure row: sub-model with a corrupt config → 503.
+/// Autoload-failure row: sub-model with a corrupt config → 503.
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_autoload_failure_503() {
@@ -1701,11 +1709,11 @@ async fn test_audit_stream_autoload_failure_503() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::SERVICE_UNAVAILABLE,
-        "autoload failure must be 503 (§4.4)"
+        "autoload failure must be 503"
     );
 }
 
-/// B3 passthrough: a sub-model 4xx reaches the client as 400 (not wrapped 500).
+/// Passthrough: a sub-model 4xx reaches the client as 400 (not wrapped 500).
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_step_4xx_passthrough() {
@@ -1723,7 +1731,7 @@ async fn test_audit_stream_step_4xx_passthrough() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "sub-model 4xx must pass through (B3)"
+        "sub-model 4xx must pass through"
     );
     let body = resp.text().await.unwrap();
     assert!(
@@ -1732,7 +1740,7 @@ async fn test_audit_stream_step_4xx_passthrough() {
     );
 }
 
-/// B3 passthrough: a sub-model 5xx → 500.
+/// Passthrough: a sub-model 5xx → 500.
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_step_5xx_500() {
@@ -1750,7 +1758,7 @@ async fn test_audit_stream_step_5xx_500() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-        "sub-model 5xx must be 500 (§4.4)"
+        "sub-model 5xx must be 500"
     );
 }
 
@@ -1778,7 +1786,7 @@ async fn test_audit_stream_midstream_failure_error_frame() {
     );
 }
 
-/// P10: max_concurrent_streaming_dags = 1 — the second concurrent streaming
+/// max_concurrent_streaming_dags = 1 — the second concurrent streaming
 /// DAG is rejected with 429 (immediate, no queueing); the first completes.
 #[tokio::test]
 #[serial]
@@ -1819,7 +1827,7 @@ async fn test_audit_stream_p10_capacity_429() {
     assert_eq!(
         second.status(),
         reqwest::StatusCode::TOO_MANY_REQUESTS,
-        "P10 exhausted capacity must reject with 429"
+        "exhausted capacity must reject with 429"
     );
     let body = second.text().await.unwrap();
     assert!(
@@ -1827,7 +1835,7 @@ async fn test_audit_stream_p10_capacity_429() {
         "429 body must name streaming capacity: {body}"
     );
 
-    // FIX 2: the P10 rejection must be counted EXACTLY ONCE. The ensemble
+    // The rejection must be counted EXACTLY ONCE. The ensemble
     // executor used to record it too (from inside execute_ensemble), on top of
     // the adapter's generic early-reject — so one 429 bumped requests_total 4xx
     // twice and stream_rejected_total twice under two reasons.
@@ -1867,7 +1875,7 @@ async fn test_audit_stream_p10_capacity_429() {
             r#"reason="concurrency_limit""#
         ),
         1,
-        "the P10 rejection must be counted once, as concurrency_limit; metrics:\n{}",
+        "the rejection must be counted once, as concurrency_limit; metrics:\n{}",
         dump()
     );
     assert_eq!(
@@ -1876,7 +1884,7 @@ async fn test_audit_stream_p10_capacity_429() {
             r#"reason="early_reject""#
         ),
         0,
-        "the P10 rejection must NOT also be counted as a generic early_reject \
+        "the rejection must NOT also be counted as a generic early_reject \
          (executor + adapter double count); metrics:\n{}",
         dump()
     );
@@ -1889,7 +1897,7 @@ async fn test_audit_stream_p10_capacity_429() {
     );
 }
 
-/// gRPC parity for the P10 accounting (observability-gap audit 2026-10-16):
+/// gRPC parity for the accounting:
 /// an ensemble streaming rejection over gRPC must bump
 /// `liteserver_stream_rejected_total{reason="concurrency_limit"}` exactly
 /// once. The HTTP adapters count it (see the SSE sibling above); the gRPC
@@ -1939,11 +1947,11 @@ async fn test_audit_stream_p10_capacity_429_grpc_counts_stream_rejected() {
             sequence_id: None,
         })
         .await
-        .expect_err("P10 exhausted capacity must reject the second stream");
+        .expect_err("exhausted capacity must reject the second stream");
     assert_eq!(
         err.code(),
         tonic::Code::ResourceExhausted,
-        "P10 rejection maps to ResourceExhausted: {err}"
+        "the rejection maps to ResourceExhausted: {err}"
     );
 
     let metrics = reqwest::Client::new()
@@ -1974,7 +1982,7 @@ async fn test_audit_stream_p10_capacity_429_grpc_counts_stream_rejected() {
             r#"reason="concurrency_limit""#
         ),
         1,
-        "the gRPC P10 rejection must be counted once, as concurrency_limit"
+        "the gRPC rejection must be counted once, as concurrency_limit"
     );
     assert_eq!(
         sum_for(
@@ -1982,14 +1990,14 @@ async fn test_audit_stream_p10_capacity_429_grpc_counts_stream_rejected() {
             r#"reason="early_reject""#
         ),
         0,
-        "the gRPC P10 rejection must NOT also be counted as a generic early_reject"
+        "the gRPC rejection must NOT also be counted as a generic early_reject"
     );
 
     drop(first);
 }
 
-/// P0: config edit → reload → the next request uses the NEW plan
-/// (validation: reload invalidates the plan cache, D23).
+/// Config edit → reload → the next request uses the NEW plan
+/// (validation: reload invalidates the plan cache).
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_p0_reload_uses_new_plan() {
@@ -2047,20 +2055,20 @@ async fn test_audit_stream_p0_reload_uses_new_plan() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Batch 1: gRPC server-streaming + bidi aggregation (§4.3/D17/D33/D3)
-// ---------------------------------------------------------------------------
+//
+// gRPC server-streaming + bidi aggregation
+//
 
-/// Boot a server with gRPC enabled (batch-1 gRPC tests).
+/// Boot a server with gRPC enabled (gRPC tests).
 /// See [`boot_server`] for `models`.
 async fn boot_server_grpc(
     models: &[&str],
     extra: &str,
 ) -> (String, u16, ServerGuard, std::path::PathBuf) {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
+    let (http_port, grpc_port) = (next_test_port(), next_test_port());
+    for p in [http_port, grpc_port] {
+        kill_stale_on_port(p);
+    }
     let repo = std::env::temp_dir().join(format!(
         "lite-server-ens-stream-{}-{}",
         std::process::id(),
@@ -2068,25 +2076,7 @@ async fn boot_server_grpc(
     ));
     let _ = std::fs::remove_dir_all(&repo);
     write_all_fixtures(&repo);
-    let dir = std::env::temp_dir().join(format!(
-        "lite-server-ens-stream-yaml-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server_yaml = dir.join("server.yaml");
-    let load_models: String = models.iter().map(|m| format!("    - {m}\n")).collect();
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  timeout: 30.0\n{extra}\n\n\
-             grpc:\n  enabled: true\n\n\
-             model_repository:\n  path: {}\n\n\
-             orchestration:\n  control_mode: explicit\n  load_models:\n{load_models}",
-            repo.display()
-        ),
-    )
-    .unwrap();
+    let server_yaml = write_server_yaml(&repo, http_port, Some(grpc_port), extra, "", models);
     let log_path = repo.join("server.log");
     let guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()], &log_path);
     // 90s: see boot_server_orch.
@@ -2099,6 +2089,39 @@ async fn boot_server_grpc(
     )
 }
 
+/// (base URL, gRPC port, guard, repo) of the one shared ens_stream server.
+/// The guard/repo live in the cell for the process lifetime — dropping the
+/// guard would kill the shared server mid-suite; it still exits with the test
+/// process via LITESERVER_DIE_WITH_PARENT.
+type SharedEnsStream = (String, u16, ServerGuard, std::path::PathBuf);
+
+static SHARED_STREAM: tokio::sync::OnceCell<SharedEnsStream> = tokio::sync::OnceCell::const_new();
+
+/// Boot (once) the shared gRPC-enabled server for the stateless ens_stream
+/// scenarios (same YAML as [`boot_server_grpc`]) and return borrowed
+/// base/grpc values. Callers only issue read-only traffic against
+/// ens_stream; scenarios that mutate the plan (reload) or assert on
+/// cumulative metrics keep dedicated boots.
+async fn shared_ens_stream() -> &'static SharedEnsStream {
+    SHARED_STREAM
+        .get_or_init(|| async {
+            let s = boot_server_grpc(&["ens_stream", "pre", "tail"], "").await;
+            wait_ready_all(&s.0, &["ens_stream"]).await;
+            s
+        })
+        .await
+}
+
+/// Pin: every caller gets the SAME shared server (one boot for the whole
+/// file). Pointer equality on the cell value is order-independent — whichever
+/// test initializes the cell first, all callers observe that one boot.
+#[serial]
+#[tokio::test]
+async fn test_audit_stream_shared_ens_stream_is_one_boot() {
+    let first = shared_ens_stream().await;
+    assert!(std::ptr::eq(first, shared_ens_stream().await));
+}
+
 #[cfg(unix)]
 async fn grpc_tcp_channel(grpc_port: u16) -> tonic::transport::Channel {
     tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", grpc_port))
@@ -2108,7 +2131,7 @@ async fn grpc_tcp_channel(grpc_port: u16) -> tonic::transport::Channel {
         .expect("grpc connect")
 }
 
-/// gRPC server-streaming parity (e8430dd precedent): the SAME ensemble DAG
+/// gRPC server-streaming parity: the SAME ensemble DAG
 /// produces the SAME chunk sequence over gRPC StreamInfer and HTTP SSE.
 #[cfg(unix)]
 #[tokio::test]
@@ -2118,9 +2141,8 @@ async fn test_audit_stream_grpc_server_streaming_parity() {
     use lite_server::proto::liteserver::StreamInferRequest;
     use std::collections::HashMap;
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_server_grpc(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let shared = shared_ens_stream().await;
+    let (base, grpc_port) = (shared.0.clone(), shared.1);
 
     // SSE reference sequence.
     let sse = sse_post(
@@ -2202,7 +2224,7 @@ async fn test_audit_stream_grpc_bidi_json_aggregation() {
     })
     .await
     .unwrap();
-    // Half-close → trigger (D33).
+    // Half-close → trigger.
     drop(tx);
 
     let resp = client
@@ -2239,7 +2261,7 @@ async fn test_audit_stream_grpc_bidi_json_aggregation() {
 }
 
 /// WS bidi aggregation: multi-frame JSON + app-level close frame → trigger →
-/// tail stream flows down. (D33: the close frame is the WS trigger.)
+/// tail stream flows down. (the close frame is the WS trigger.)
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_ws_bidi_aggregation() {
@@ -2264,7 +2286,7 @@ async fn test_audit_stream_ws_bidi_aggregation() {
     ))
     .await
     .unwrap();
-    // App-level close frame → aggregation trigger (D33).
+    // App-level close frame → aggregation trigger.
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
         r#"{"type":"close"}"#.into(),
     ))
@@ -2337,7 +2359,7 @@ async fn test_audit_stream_h2_bidi_aggregation() {
     })))
     .await
     .unwrap();
-    drop(tx); // body EOF → half-close → trigger (D33)
+    drop(tx); // body EOF → half-close → trigger
     let body_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let body = reqwest::Body::wrap_stream(body_stream);
 
@@ -2387,13 +2409,12 @@ async fn test_audit_stream_h2_bidi_aggregation() {
 }
 
 /// WS multi-round rejection: frames after the aggregation trigger are a
-/// session violation → error frame + close (§4.3).
+/// session violation → error frame + close.
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_ws_bidi_multi_round_rejected() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
     let http_port = base
         .trim_start_matches("http://127.0.0.1:")
         .parse::<u16>()
@@ -2471,13 +2492,12 @@ async fn test_audit_stream_ws_bidi_multi_round_rejected() {
     );
 }
 
-/// WS mixed frames: JSON + Binary → 400 semantics (error frame + close, D17).
+/// WS mixed frames: JSON + Binary → 400 semantics (error frame + close).
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_ws_bidi_mixed_frames_rejected() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
     let http_port = base
         .trim_start_matches("http://127.0.0.1:")
         .parse::<u16>()
@@ -2514,11 +2534,11 @@ async fn test_audit_stream_ws_bidi_mixed_frames_rejected() {
             _ => break,
         }
     }
-    assert!(saw_error, "mixed JSON/Binary frames must be rejected (D17)");
+    assert!(saw_error, "mixed JSON/Binary frames must be rejected");
 }
 
 /// WS aggregation idle timeout: no close frame within the idle budget →
-/// error + close (§4.3 D17: aggregation reuses the two-stage bound).
+/// error + close (aggregation reuses the two-stage bound).
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_ws_bidi_aggregation_idle_timeout() {
@@ -2550,7 +2570,7 @@ async fn test_audit_stream_ws_bidi_aggregation_idle_timeout() {
     while tokio::time::Instant::now() < deadline && close_code.is_none() {
         match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
             Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))) => {
-                // The §4.4 contract error, not any error: the aggregation
+                // The contract error, not any error: the aggregation
                 // idle-timeout message must be the one sent.
                 if t.contains("bidi aggregation idle timeout") {
                     saw_idle_error = true;
@@ -2567,21 +2587,21 @@ async fn test_audit_stream_ws_bidi_aggregation_idle_timeout() {
         saw_idle_error,
         "aggregation without a close trigger must hit the idle timeout (idle error frame)"
     );
-    // §4.4 close contract: idle timeout → close code 1011.
+    // Close contract: idle timeout → close code 1011.
     assert_eq!(
         close_code,
         Some(1011),
-        "aggregation idle timeout must close with 1011 (§4.4)"
+        "aggregation idle timeout must close with 1011"
     );
 }
 
-// ---------------------------------------------------------------------------
-// /audit 2026-08-12: batch-0/1 defect repros (read-only; no impl changes)
-// ---------------------------------------------------------------------------
+//
+// Defect repros (read-only; no impl changes)
+//
 
-/// D33/现有 decoupled 契约:WS decoupled 的 close/cancel 帧是 cancel 别名
-/// (is_cancel_or_close_frame)。ensemble 分支把 cancel 帧误判为「多轮违规」,
-/// 客户端收到子虚乌有的协议错误。
+/// Existing decoupled contract: WS decoupled close/cancel frames are cancel aliases
+/// (is_cancel_or_close_frame). The ensemble branch mistakes cancel frames for "multi-round
+/// violations", and the client receives a spurious protocol error.
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_ws_decoupled_cancel_frame_is_not_multi_round() {
@@ -2649,8 +2669,8 @@ async fn test_audit_stream_ws_decoupled_cancel_frame_is_not_multi_round() {
     );
 }
 
-/// D33:decoupled 的 close 帧同为 cancel 别名。ensemble 分支静默忽略它——
-/// worker 继续生成、客户端继续收 chunk,cancel 语义丢失。
+/// The decoupled close frame is likewise a cancel alias. The ensemble branch silently ignores
+/// it — the worker keeps generating and the client keeps receiving chunks, losing cancel semantics.
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_ws_decoupled_close_frame_cancels_stream() {
@@ -2718,8 +2738,9 @@ async fn test_audit_stream_ws_decoupled_close_frame_cancels_stream() {
     );
 }
 
-/// D17 硬要求(方案原文「禁止新写不接 idle 超时的聚合循环」):h2 聚合循环在
-/// body_stream.next() 上无超时阻塞,静默客户端可无限期钉住聚合缓冲。
+/// The aggregation loop must not ignore the idle timeout: the h2 loop
+/// blocks on body_stream.next() with no timeout, so a silent client can
+/// pin the aggregation buffer indefinitely.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -2762,19 +2783,18 @@ async fn test_audit_stream_h2_bidi_aggregation_stall_reclaimed() {
     let answered = tokio::time::timeout(Duration::from_secs(6), send).await;
     assert!(
         answered.is_ok(),
-        "h2 aggregation of a stalled client must be reclaimed by the idle budget (D17), \
+        "h2 aggregation of a stalled client must be reclaimed by the idle budget, \
          not hang forever holding the aggregation buffer"
     );
 }
 
-/// §4.4 (D21):WS 错误一律落 close frame + 契约 close code(组合不支持 =
-/// 1003)。当前 ws_send_error 发的是无 code 的普通 close。
+/// WS errors always land as a close frame + contractual close code (unsupported combination =
+/// 1003). The current ws_send_error sends a plain close with no code.
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_ws_bidi_error_close_code_is_contractual() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let base = shared_ens_stream().await.0.clone();
     let http_port = base
         .trim_start_matches("http://127.0.0.1:")
         .parse::<u16>()
@@ -2788,7 +2808,7 @@ async fn test_audit_stream_ws_bidi_error_close_code_is_contractual() {
     ))
     .await
     .unwrap();
-    // Mixed frames (JSON then Binary) → 400 semantics: close 1003 (D17/§4.4).
+    // Mixed frames (JSON then Binary) → 400 semantics: close 1003.
     ws.send(tokio_tungstenite::tungstenite::Message::Binary(vec![
         0u8, 1, 2,
     ]))
@@ -2810,13 +2830,13 @@ async fn test_audit_stream_ws_bidi_error_close_code_is_contractual() {
     assert_eq!(
         close_code,
         Some(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Unsupported),
-        "mixed-frame rejection must close with the contractual 1003 (§4.4)"
+        "mixed-frame rejection must close with the contractual 1003"
     );
 }
 
-/// D17 两段式:per-chunk idle 常开。客户端指定了 overall deadline 时,
-/// 聚合循环丢掉 idle 约束((Some(d), _) 分支),静默连接可挂到 deadline
-/// 才被回收——recv_chunk 的语义是 min(overall, idle)。
+/// Two-phase: per-chunk idle is always on. When the client specifies an overall deadline, the
+/// aggregation loop drops the idle constraint ((Some(d), _) branch), so a silent connection can
+/// hang until the deadline before being reclaimed — recv_chunk's semantics are min(overall, idle).
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_ws_bidi_aggregation_idle_despite_client_deadline() {
@@ -2869,12 +2889,13 @@ async fn test_audit_stream_ws_bidi_aggregation_idle_despite_client_deadline() {
     .await;
     assert!(
         answered.is_ok() && saw_error,
-        "aggregation idle timeout must fire even when the client set an overall deadline (D17 two-stage)"
+        "aggregation idle timeout must fire even when the client set an overall deadline"
     );
 }
 
-/// m7 边界:字节级切分的文本 chunk(多字节 UTF-8 字符跨 chunk)不是 Binary。
-/// 直连 SSE 容忍(from_utf8_lossy),ensemble 不得误判 type_mismatch 杀流。
+/// Edge case: a byte-level split text chunk (a multi-byte UTF-8 character spanning chunks) is
+/// not Binary. Direct SSE tolerates it (from_utf8_lossy); the ensemble must not mistake it for
+/// type_mismatch and kill the stream.
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_split_utf8_chunks_not_type_mismatch() {
@@ -2893,8 +2914,8 @@ async fn test_audit_stream_split_utf8_chunks_not_type_mismatch() {
     );
 }
 
-/// §4.1 指标行:record_ensemble_step_latency 对流式 step 以流 close 时刻计
-/// (EnsembleStream.tail_model/tail_version 即为此携带)。当前没有任何记录点。
+/// Metric line: record_ensemble_step_latency times a streaming step by the stream close moment
+/// (EnsembleStream.tail_model/tail_version carry this). There is currently no recording point.
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_step_latency_covers_streaming_step() {
@@ -2918,14 +2939,14 @@ async fn test_audit_stream_step_latency_covers_streaming_step() {
         .unwrap();
     assert!(
         metrics.contains(r#"step="tail""#),
-        "ensemble_step_latency must include the streaming step (recorded at stream close, §4.1); \
+        "ensemble_step_latency must include the streaming step (recorded at stream close); \
          only pre-layer steps are recorded today"
     );
 }
 
-// ---------------------------------------------------------------------------
-// Batch 2: pipeline chain (§4.2/D2/D18/D20/D26)
-// ---------------------------------------------------------------------------
+//
+// Pipeline chain
+//
 
 /// Second chain hop: consumes the previous step's chunk (per-chunk sub-call),
 /// yields the token uppercased.
@@ -2958,7 +2979,7 @@ class TailUpperAPI(LitAPI):
     );
 }
 
-/// Second chain hop that fails on the 2nd chunk (mid-chain failure, m8).
+/// Second chain hop that fails on the 2nd chunk (mid-chain failure).
 fn write_tail_fail_chain(repo: &std::path::Path) {
     write_model_py(
         repo,
@@ -2991,7 +3012,7 @@ class TailFailChainAPI(LitAPI):
 }
 
 /// Chain head that streams slowly and marks generator cancellation — the
-/// D18 fixture: chain teardown must cancel EVERY streaming step's worker
+/// fixture: chain teardown must cancel EVERY streaming step's worker
 /// (GeneratorExit fires iff the worker receives a StreamCancel with the
 /// correct stream id).
 fn write_chain_slow_head(repo: &std::path::Path) {
@@ -3030,7 +3051,7 @@ class ChainSlowHeadAPI(LitAPI):
     );
 }
 
-/// Chain head that fails on its 2nd chunk (head mid-stream failure — §4.4
+/// Chain head that fails on its 2nd chunk (head mid-stream failure —
 /// requires the failure to surface as an Error frame, not a silent EOF).
 fn write_chain_head_fail(repo: &std::path::Path) {
     write_model_py(
@@ -3097,12 +3118,12 @@ const ENS_CHAIN_FAIL_YAML: &str = r#"ensemble:
         prev: "$t1"
 "#;
 
-/// P0-1 evidence (resource-leak sweep 2026-08-16): a THREE-node pipeline
+/// evidence: a THREE-node pipeline
 /// chain (head -> mid -> tail). `spawn_chain` moves the ORIGINAL inter-hop
-/// senders into the root task (exec.rs:1212-1246); a middle consumer that
-/// ends on the upstream Done (exec.rs:1094) neither forwards the Done nor
+/// senders into the root task (crates/engine/src/ensemble/exec.rs); a middle consumer that
+/// ends on the upstream Done (crates/engine/src/ensemble/exec.rs) neither forwards the Done nor
 /// can close its downstream channel, so the tail parks on `upstream.recv()`
-/// forever and the synthesized [DONE] (exec.rs:1112) is never emitted. The
+/// forever and the synthesized [DONE] (crates/engine/src/ensemble/exec.rs) is never emitted. The
 /// stream only unwinds via idle/deadline reclaim (an Error frame), instead
 /// of the clean completion a 2-node chain gets (ens_chain).
 const ENS_CHAIN3_YAML: &str = r#"ensemble:
@@ -3127,7 +3148,7 @@ const ENS_CHAIN3_YAML: &str = r#"ensemble:
         prev: "$t2"
 "#;
 
-/// Slow-head chain (WS D18 cancel-contract fixture).
+/// Slow-head chain (WS cancel-contract fixture).
 const ENS_CHAIN_SLOW_YAML: &str = r#"ensemble:
   steps:
     - name: t1
@@ -3144,7 +3165,7 @@ const ENS_CHAIN_SLOW_YAML: &str = r#"ensemble:
         prev: "$t1"
 "#;
 
-/// Slow-TAIL chain with a tail wall-clock cap (D35 × §4.2): the tail step's
+/// Slow-TAIL chain with a tail wall-clock cap: the tail step's
 /// `timeout_secs` must terminate the chain with an Error frame — the
 /// adapter-level min(client overall, step_deadline) only works when the
 /// chain surfaces the tail's cap in EnsembleStream.step_deadline.
@@ -3182,7 +3203,7 @@ const ENS_CHAIN_HEAD_FAIL_YAML: &str = r#"ensemble:
         prev: "$t1"
 "#;
 
-/// Chain + a unary sibling in the head's layer (§4.2: non-chain steps still
+/// Chain + a unary sibling in the head's layer (non-chain steps still
 /// run by layer — the sibling must not be silently skipped).
 const ENS_CHAIN_SIBLING_YAML: &str = r#"ensemble:
   steps:
@@ -3205,8 +3226,8 @@ const ENS_CHAIN_SIBLING_YAML: &str = r#"ensemble:
         prev: "$t1"
 "#;
 
-/// §4.2 e2e: a two-level streaming chain drives the tail per upstream chunk
-/// — each t1 token opens a t2 sub-stream (D20), all chunks flow, [DONE].
+/// E2e: a two-level streaming chain drives the tail per upstream chunk
+/// — each t1 token opens a t2 sub-stream, all chunks flow, [DONE].
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_pipeline_chain_sse() {
@@ -3233,10 +3254,10 @@ async fn test_audit_stream_pipeline_chain_sse() {
     assert!(!body.contains("error"), "no error expected: {body}");
 }
 
-/// P0-1 evidence (resource-leak sweep 2026-08-16): a THREE-node pipeline
+/// evidence: a THREE-node pipeline
 /// chain must complete normally in bounded time — the 2-node `ens_chain`
 /// completes, so a correctly-plumbed chain does too. Current code hangs the
-/// stream on the root-held inter-hop sender (exec.rs:1212-1246) until the
+/// stream on the root-held inter-hop sender (crates/engine/src/ensemble/exec.rs) until the
 /// idle/deadline reclaim fires an Error frame instead of [DONE].
 #[serial]
 #[tokio::test]
@@ -3263,7 +3284,7 @@ async fn test_audit_stream_pipeline_three_node_chain_completes() {
     assert!(!body.contains("error"), "no error expected: {body}");
 }
 
-/// §4.2/m8: a mid-chain sub-stream failure delivers the partial output, then
+/// A mid-chain sub-stream failure delivers the partial output, then
 /// an Error frame (no fake [DONE]) — the failure propagates downstream.
 #[serial]
 #[tokio::test]
@@ -3289,7 +3310,7 @@ async fn test_audit_stream_pipeline_midchain_failure() {
     );
 }
 
-/// D35 × §4.2: a pipeline chain tail's `timeout_secs` must apply — the
+/// A pipeline chain tail's `timeout_secs` must apply — the
 /// chain surfaces it as EnsembleStream.step_deadline and the per-hop
 /// consumer enforces its own wall-clock cap; the stream terminates with an
 /// Error frame around the cap, not a 13s run to [DONE].
@@ -3319,14 +3340,15 @@ async fn test_audit_stream_pipeline_chain_tail_timeout() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// /audit 2026-08-13: batch-2 defect repros (read-only; no impl changes)
-// ---------------------------------------------------------------------------
+//
+// Defect repros (read-only; no impl changes)
+//
 
-/// §4.2/D18:WS 适配器未接线 cancel_chain(ensemble_chain/ensemble_abort
-/// 赋值后从未读取,clippy unused_variables 已告警)。客户端断连后主任务只
-/// 向 head client 发携带合成 "chain-*" id 的 StreamCancel,head worker 的
-/// 真实流 id 收不到 cancel → 生成器跑完全部 token,无 GeneratorExit。
+/// WS adapter does not wire cancel_chain (ensemble_chain/ensemble_abort are assigned but never
+/// read; clippy unused_variables already warns). After the client disconnects, the main task only
+/// sends a StreamCancel carrying a synthesized "chain-*" id to the head client; the head worker's
+/// real stream id never receives the cancel → the generator runs through all tokens with no
+/// GeneratorExit.
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_ws_chain_disconnect_cancels_head_worker() {
@@ -3372,7 +3394,7 @@ async fn test_audit_stream_ws_chain_disconnect_cancels_head_worker() {
     );
     drop(ws);
 
-    // D18: chain teardown must cancel EVERY streaming step's worker — the
+    // Chain teardown must cancel EVERY streaming step's worker — the
     // head receives StreamCancel → generator.close() → GeneratorExit marker.
     let marker = repo.join("chain_slow_head").join("1").join("gen_cancelled");
     let mut cancelled = false;
@@ -3386,14 +3408,15 @@ async fn test_audit_stream_ws_chain_disconnect_cancels_head_worker() {
     }
     assert!(
         cancelled,
-        "client disconnect must cancel the chain head worker (D18 broadcast); \
+        "client disconnect must cancel the chain head worker; \
          the head generator ran without receiving a StreamCancel"
     );
 }
 
-/// §4.4:开流后的一切失败 → Error 帧 + close 收口。链头 worker 中途失败
-/// 时,首个消费者的 Error 分支吞帧(注释声称「已由前跳转发」,但链头没有
-/// 前跳),下游静默 EOF——客户端看到 200 流干净结束,无 Error 帧无 [DONE]。
+/// Everything after stream open fails → Error frame + close. When the chain-head worker fails
+/// mid-stream, the first consumer's Error branch swallows the frame (a comment claims "already
+/// forwarded by the predecessor", but the chain head has no predecessor), and downstream sees a
+/// silent EOF — the client sees the 200 stream end cleanly, with no Error frame and no [DONE].
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_pipeline_head_failure_emits_error_frame() {
@@ -3417,14 +3440,15 @@ async fn test_audit_stream_pipeline_head_failure_emits_error_frame() {
     );
     assert!(
         body.contains("error"),
-        "head mid-stream failure must close with an Error frame (§4.4), \
+        "head mid-stream failure must close with an Error frame, \
          got a silent EOF: {body}"
     );
 }
 
-/// §4.2:非链部分仍按层 JoinSet 推进。与链头同层的 unary step(无依赖)
-/// 落在 layers[..head_layer] 之外 → 永远不执行且无任何报错。对照 §4.1
-/// 规则 3(末步流式的同层兄弟并行执行)与规则 1 的拒止精神,属静默截断。
+/// The non-chain part still advances by layer via JoinSet. A unary step at the same layer as
+/// the chain head (no dependencies) falls outside layers[..head_layer] → it never executes and
+/// reports no error. Given the rule that siblings at the same layer of the final streaming step
+/// run in parallel and the rejection spirit of rule 1, this is silent truncation.
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_pipeline_same_layer_unary_sibling_runs() {
@@ -3455,18 +3479,18 @@ async fn test_audit_stream_pipeline_same_layer_unary_sibling_runs() {
         .unwrap_or(0);
     assert!(
         count > 0,
-        "non-chain unary step in the head's layer must still execute (§4.2); \
+        "non-chain unary step in the head's layer must still execute; \
          the sibling worker saw {count} inferences"
     );
 }
 
-// ---------------------------------------------------------------------------
-// Batch 3 fixtures (E1/E2/E3/E4/D35)
-// ---------------------------------------------------------------------------
+//
+// Fixtures
+//
 
 /// Nested ensembles: parent pre → ens_nested_child (echo inside).
 // NOTE: the child only consumes single-level request fields ($request.x) —
-// multi-segment paths ($request.x.pre) are MIMO/R17 territory (batch 4), so
+// multi-segment paths ($request.x.pre) are MIMO territory, so
 // the parent flattens the payload it hands down.
 const ENS_NESTED_CHILD_YAML: &str = r#"ensemble:
   steps:
@@ -3495,7 +3519,7 @@ const ENS_NESTED_PARENT_YAML: &str = r#"ensemble:
         x: "$pre.pre"
 "#;
 
-/// R17: the child declares `inputs` — the parent step's assembled group
+/// The child declares `inputs` — the parent step's assembled group
 /// object maps DIRECTLY onto the child's named inputs (no $inputs wrapper).
 const ENS_NESTED_MIMO_CHILD_YAML: &str = r#"ensemble:
   inputs:
@@ -3522,7 +3546,7 @@ const ENS_NESTED_MIMO_PARENT_YAML: &str = r#"ensemble:
         text: "$pre.pre"
 "#;
 
-/// R17 negative: an unknown key in the parent group object → the child's
+/// Negative: an unknown key in the parent group object → the child's
 /// entry rejects with the same 400 shape as a direct envelope error.
 const ENS_NESTED_MIMO_BADKEY_YAML: &str = r#"ensemble:
   steps:
@@ -3566,7 +3590,7 @@ const ENS_MUT_B_YAML: &str = r#"ensemble:
         x: "$request"
 "#;
 
-/// Parent step pointing at a STREAMING child DAG — rejected (D4).
+/// Parent step pointing at a STREAMING child DAG — rejected.
 const ENS_CHILD_STREAM_YAML: &str = r#"ensemble:
   steps:
     - name: child
@@ -3575,7 +3599,7 @@ const ENS_CHILD_STREAM_YAML: &str = r#"ensemble:
         x: "$request"
 "#;
 
-/// E2: explicit output pointing at a mid-DAG step (s2 still runs).
+/// Explicit output pointing at a mid-DAG step (s2 still runs).
 const ENS_OUT_MID_YAML: &str = r#"ensemble:
   output: "$s1"
   steps:
@@ -3591,7 +3615,7 @@ const ENS_OUT_MID_YAML: &str = r#"ensemble:
         data: "$s1.pre"
 "#;
 
-/// E2: field projection on the output step.
+/// Field projection on the output step.
 const ENS_OUT_FIELD_YAML: &str = r#"ensemble:
   output: "$s1.pre"
   steps:
@@ -3607,7 +3631,7 @@ const ENS_OUT_FIELD_YAML: &str = r#"ensemble:
         data: "$s1.pre"
 "#;
 
-/// E2: output field missing from the model's actual output → 400.
+/// Output field missing from the model's actual output → 400.
 const ENS_OUT_MISSING_YAML: &str = r#"ensemble:
   output: "$s1.nope"
   steps:
@@ -3618,7 +3642,7 @@ const ENS_OUT_MISSING_YAML: &str = r#"ensemble:
         text: "$request.text"
 "#;
 
-/// E3: params merge into the assembled payload (reflect echoes the whole
+/// Params merge into the assembled payload (reflect echoes the whole
 /// request back, so the merged params are observable).
 const ENS_PARAMS_YAML: &str = r#"ensemble:
   steps:
@@ -3631,7 +3655,7 @@ const ENS_PARAMS_YAML: &str = r#"ensemble:
         bias: 2
 "#;
 
-/// E4/D15: two steps of the SAME model (drift, version omitted) must share
+/// Two steps of the SAME model (drift, version omitted) must share
 /// the first resolution even when the active version changes mid-request.
 /// `fin` (reflect) surfaces BOTH steps' versions in the response.
 const ENS_DRIFT_YAML: &str = r#"ensemble:
@@ -3652,7 +3676,7 @@ const ENS_DRIFT_YAML: &str = r#"ensemble:
         b_ver: "$b.ver"
 "#;
 
-/// E4/D36 nested variant: the CHILD DAG resolves the same model through the
+/// Nested variant: the CHILD DAG resolves the same model through the
 /// parent's snapshot — a child building its own table would see the drift.
 const ENS_DRIFT_CHILD_YAML: &str = r#"ensemble:
   steps:
@@ -3680,7 +3704,7 @@ const ENS_DRIFT_PARENT_YAML: &str = r#"ensemble:
         c_ver: "$child.ver"
 "#;
 
-/// D35: streaming step with timeout_secs 1.0 over a 0.5s/chunk tail — the
+/// Streaming step with timeout_secs 1.0 over a 0.5s/chunk tail — the
 /// recv overall bound fires mid-stream → Error frame + close.
 const ENS_E5_STREAM_YAML: &str = r#"ensemble:
   steps:
@@ -3698,7 +3722,7 @@ const ENS_E5_STREAM_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-/// D35 pre-open exhaustion: the tail model is NOT preloaded (autoload at
+/// Pre-open exhaustion: the tail model is NOT preloaded (autoload at
 /// request) and its step budget (0.01s) cannot survive the autoload → 504.
 const ENS_E5_AUTOLOAD_YAML: &str = r#"ensemble:
   steps:
@@ -3716,8 +3740,8 @@ const ENS_E5_AUTOLOAD_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-/// Audit: two SAME-LAYER steps both calling the same child ensemble is legal
-/// fan-out (E3 params make the shape natural) — not recursion. The child
+/// Two SAME-LAYER steps both calling the same child ensemble is legal
+/// fan-out (params make the shape natural) — not recursion. The child
 /// (ens_drift_child → drift v1) runs ~2s, so the first sibling's child run
 /// stays in flight while the second checks the shared ancestor chain.
 const ENS_SIBLING_RACE_YAML: &str = r#"ensemble:
@@ -3732,7 +3756,7 @@ const ENS_SIBLING_RACE_YAML: &str = r#"ensemble:
         x: "$request"
 "#;
 
-/// Audit: child of the nested-timeout parent — a 2s unary sub-model, so the
+/// Child of the nested-timeout parent — a 2s unary sub-model, so the
 /// parent step's 0.3s cap is the only bound that could stop it early.
 const ENS_E5_SLOW_CHILD_YAML: &str = r#"ensemble:
   steps:
@@ -3743,7 +3767,7 @@ const ENS_E5_SLOW_CHILD_YAML: &str = r#"ensemble:
         x: "$request.x"
 "#;
 
-/// Audit: parent step → child ensemble with timeout_secs 0.3 — E5's local
+/// Parent step → child ensemble with timeout_secs 0.3 — a local
 /// timeout wrap must bound the CHILD run (nested execution is the step's
 /// execution), not just direct worker calls.
 const ENS_E5_NESTED_TIMEOUT_YAML: &str = r#"ensemble:
@@ -3816,11 +3840,11 @@ class DriftAPI(LitAPI):
     }
 }
 
-// ---------------------------------------------------------------------------
-// Batch 3: E1 nesting / E2 output / E3 params / E4 snapshot / D35 timeout
-// ---------------------------------------------------------------------------
+//
+// Nesting / output / params / snapshot / timeout
+//
 
-/// E1: two-level nesting — parent pre → child ensemble (echo) → the child's
+/// Two-level nesting — parent pre → child ensemble (echo) → the child's
 /// output becomes the parent step's value.
 #[serial]
 #[tokio::test]
@@ -3853,7 +3877,7 @@ async fn test_audit_stream_e1_nested_happy() {
     );
 }
 
-/// R17 (MIMO × E1): a parent step's group object maps directly onto the
+/// MIMO: a parent step's group object maps directly onto the
 /// child ensemble's declared named inputs — the child runs with them.
 #[serial]
 #[tokio::test]
@@ -3881,7 +3905,7 @@ async fn test_audit_r17_nested_named_inputs_mapping() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::OK,
-        "R17 nested mapping must succeed"
+        "nested mapping must succeed"
     );
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
@@ -3891,7 +3915,7 @@ async fn test_audit_r17_nested_named_inputs_mapping() {
     );
 }
 
-/// R17 negative: an unknown key for the child's declared inputs → 400
+/// Negative: an unknown key for the child's declared inputs → 400
 /// (the child's entry error surfaces as the parent step's error).
 #[serial]
 #[tokio::test]
@@ -3919,12 +3943,12 @@ async fn test_audit_r17_nested_unknown_key_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "an unknown named-input key must be a 400 (R17), got {}",
+        "an unknown named-input key must be a 400, got {}",
         resp.status()
     );
 }
 
-/// E1: a DAG whose step references ITSELF — the runtime ancestor guard
+/// A DAG whose step references ITSELF — the runtime ancestor guard
 /// rejects it (parse-time Kahn cannot see across configs).
 #[serial]
 #[tokio::test]
@@ -3952,7 +3976,7 @@ async fn test_audit_stream_e1_self_loop_400() {
     );
 }
 
-/// E1: cross-model mutual recursion (A→B→A) — the ancestor chain catches it
+/// Cross-model mutual recursion (A→B→A) — the ancestor chain catches it
 /// instead of running to the depth limit.
 #[serial]
 #[tokio::test]
@@ -3980,7 +4004,7 @@ async fn test_audit_stream_e1_mutual_recursion_400() {
     );
 }
 
-/// E1 × D4: a parent step pointing at a STREAMING child DAG is rejected
+/// A parent step pointing at a STREAMING child DAG is rejected
 /// (nested ensembles are unary-only).
 #[serial]
 #[tokio::test]
@@ -4000,7 +4024,7 @@ async fn test_audit_stream_e1_child_streaming_d4_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "D4 must be 400"
+        "a streaming child hit via the unary endpoint must be 400"
     );
     let body = resp.text().await.unwrap();
     assert!(
@@ -4009,7 +4033,7 @@ async fn test_audit_stream_e1_child_streaming_d4_400() {
     );
 }
 
-/// E2: explicit output — mid-DAG step selection and field projection.
+/// Explicit output — mid-DAG step selection and field projection.
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_e2_output_mid_and_field() {
@@ -4047,7 +4071,7 @@ async fn test_audit_stream_e2_output_mid_and_field() {
     assert_eq!(body, json!("hello"), "field projection mismatch: {body}");
 }
 
-/// E2: output field missing from the model's actual output → 400 (the DAG
+/// Output field missing from the model's actual output → 400 (the DAG
 /// contract does not match the model's shape).
 #[serial]
 #[tokio::test]
@@ -4070,7 +4094,7 @@ async fn test_audit_stream_e2_output_missing_field_400() {
     );
 }
 
-/// E3: params merge into the assembled payload (the reflect worker echoes
+/// Params merge into the assembled payload (the reflect worker echoes
 /// the whole request, so both the input and the param are observable).
 #[serial]
 #[tokio::test]
@@ -4100,7 +4124,7 @@ async fn test_audit_stream_e3_params_merged() {
     );
 }
 
-/// E3: params × Binary input → 400 (assembly-time rejection).
+/// Params × Binary input → 400 (assembly-time rejection).
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_e3_params_binary_400() {
@@ -4122,7 +4146,7 @@ async fn test_audit_stream_e3_params_binary_400() {
     );
 }
 
-/// E4/D15: two steps of the same model (version omitted) share the FIRST
+/// Two steps of the same model (version omitted) share the FIRST
 /// resolution — activating v2 mid-request must not split the DAG.
 #[serial]
 #[tokio::test]
@@ -4217,7 +4241,7 @@ async fn test_audit_stream_e4_snapshot_active_drift() {
     assert_eq!(
         got["b_ver"],
         json!("v1"),
-        "step b must share step a's snapshot (same-request consistency, D15): {body}"
+        "step b must share step a's snapshot (same-request consistency): {body}"
     );
     // Both steps ran drift v1 (2s predict each) — a wall-clock check proves
     // step a really used the slow v1, not the fast v2.
@@ -4243,7 +4267,7 @@ async fn test_audit_stream_e4_snapshot_active_drift() {
     );
 }
 
-/// E4/D36 nested variant: the CHILD DAG resolves the same model through the
+/// Nested variant: the CHILD DAG resolves the same model through the
 /// PARENT's snapshot — a child building its own table would see the drift.
 #[serial]
 #[tokio::test]
@@ -4330,11 +4354,11 @@ async fn test_audit_stream_e4_snapshot_nested_d36() {
     assert_eq!(
         got["c_ver"],
         json!("v1"),
-        "the nested child must share the parent's snapshot (D36): {body}"
+        "the nested child must share the parent's snapshot: {body}"
     );
 }
 
-/// D35: a streaming step's timeout_secs cap fires mid-stream → Error frame +
+/// A streaming step's timeout_secs cap fires mid-stream → Error frame +
 /// close (reason=deadline), chunks before the cap still flow.
 #[serial]
 #[tokio::test]
@@ -4359,9 +4383,9 @@ async fn test_audit_stream_e5_stream_timeout_error_frame() {
     );
 }
 
-/// D35 pre-open exhaustion: the tail model is not preloaded (autoload at
+/// Pre-open exhaustion: the tail model is not preloaded (autoload at
 /// request) and its 0.01s step budget cannot survive the autoload → 504
-/// (§4.4 deadline row, the status-code window is still open).
+/// (deadline row, the status-code window is still open).
 #[serial]
 #[tokio::test]
 async fn test_audit_stream_e5_autoload_timeout_504() {
@@ -4382,7 +4406,7 @@ async fn test_audit_stream_e5_autoload_timeout_504() {
     );
 }
 
-/// D35 transport parity (gRPC server-streaming): the tail step's timeout
+/// Transport parity (gRPC server-streaming): the tail step's timeout
 /// fires mid-stream — chunks flow first, then the tonic stream ends with
 /// DEADLINE_EXCEEDED (the same terminal shape as a client overall deadline).
 #[cfg(unix)]
@@ -4434,9 +4458,9 @@ async fn test_audit_stream_e5_stream_timeout_grpc_deadline_exceeded() {
     assert!(saw_token, "chunks must flow before the step cap fires");
 }
 
-/// D35 transport parity (WS): the tail step's timeout fires mid-stream —
-/// chunks flow first, then the error message + close (§4.4: 开流后失败 →
-/// Error 收口; the ws sink drop ends the session).
+/// Transport parity (WS): the tail step's timeout fires mid-stream —
+/// chunks flow first, then the error message + close (failure after stream open →
+/// Error settlement; the ws sink drop ends the session).
 #[tokio::test]
 #[serial]
 async fn test_audit_stream_e5_stream_timeout_ws_error_close() {
@@ -4495,8 +4519,8 @@ async fn test_audit_stream_e5_stream_timeout_ws_error_close() {
     );
 }
 
-/// D35 transport parity (h2 bidi): the tail step's timeout fires mid-stream
-/// — LPM Data chunks flow first, then an Error frame + close (§4.4).
+/// Transport parity (h2 bidi): the tail step's timeout fires mid-stream
+/// — LPM Data chunks flow first, then an Error frame + close.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -4508,8 +4532,8 @@ async fn test_audit_stream_e5_stream_timeout_h2_bidi_error_frame() {
     let (base, _guard, _repo) = boot_server(&["ens_e5_stream", "pre", "tail_slow"], "").await;
     wait_ready_all(&base, &["ens_e5_stream"]).await;
 
-    // Single Open frame (single frame = the original value, D17) + body EOF
-    // half-close → trigger (D33) → the tail stream flows down.
+    // Single Open frame (single frame = the original value) + body EOF
+    // half-close → trigger → the tail stream flows down.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, reqwest::Error>>(16);
     tx.send(Ok(lpm::encode_frame(&pb::BidiChunk {
         stream_id: "t".into(),
@@ -4520,7 +4544,7 @@ async fn test_audit_stream_e5_stream_timeout_h2_bidi_error_frame() {
     })))
     .await
     .unwrap();
-    drop(tx); // body EOF → half-close → trigger (D33)
+    drop(tx); // body EOF → half-close → trigger
     let body_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let body = reqwest::Body::wrap_stream(body_stream);
 
@@ -4579,15 +4603,15 @@ async fn test_audit_stream_e5_stream_timeout_h2_bidi_error_frame() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Audit (batch 3) defect reproductions — these FAIL on the current code and
+//
+// Defect reproductions — these FAIL on the current code and
 // pin the fixes.
-// ---------------------------------------------------------------------------
+//
 
-/// E1: same-layer sibling steps calling the SAME child ensemble is legal
+/// Same-layer sibling steps calling the SAME child ensemble is legal
 /// fan-out, not recursion. The shared flat ancestor chain flags the second
 /// sibling while the first's child run (~2s) is still in flight — a spurious
-/// "recursion detected" 400 on a valid DAG (same shape as D30 batch elements
+/// "recursion detected" 400 on a valid DAG (same shape as batch elements
 /// sharing one snapshot).
 #[serial]
 #[tokio::test]
@@ -4618,8 +4642,8 @@ async fn test_audit_stream_e1_sibling_same_child_not_recursion() {
     }
 }
 
-/// E5 × E1: a nested-ensemble step's timeout_secs must bound the CHILD run
-/// (the local timeout wrap, §5-E5 — nested execution IS the step's
+/// A nested-ensemble step's timeout_secs must bound the CHILD run
+/// (the local timeout wrap, — nested execution IS the step's
 /// execution). The child's sub-model sleeps 2s; the 0.3s step cap must fire
 /// 504. Running the full 2s and returning 200 silently drops the cap.
 #[serial]
@@ -4659,7 +4683,7 @@ async fn test_audit_stream_e5_nested_step_timeout_enforced() {
 #[tokio::test]
 async fn test_audit_stream_e4_metric_version_label_normalized_to_latest() {
     let (base, _guard, _repo) = boot_server(&["drift", "ens_drift"], "").await;
-    wait_ready_all(&base, &["ens_drift"]).await;
+    wait_ready_all(&base, &["drift", "ens_drift"]).await;
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4701,11 +4725,11 @@ async fn test_audit_stream_e4_metric_version_label_normalized_to_latest() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Batch 4 (E6): on_error skip + retries
-// ---------------------------------------------------------------------------
+//
+// on_error skip + retries
+//
 
-/// E6 (D5): a skip step that fails leaves the DAG intact — the sibling
+/// A skip step that fails leaves the DAG intact — the sibling
 /// still produces the output (the skip step is absent from the context).
 #[serial]
 #[tokio::test]
@@ -4733,7 +4757,7 @@ async fn test_audit_e6_skip_step_sibling_continues() {
     );
 }
 
-/// E6: a flaky unary step (500 on first call) recovers with retries.
+/// A flaky unary step (500 on first call) recovers with retries.
 #[serial]
 #[tokio::test]
 async fn test_audit_e6_unary_retry_recovers() {
@@ -4757,7 +4781,7 @@ async fn test_audit_e6_unary_retry_recovers() {
     assert!(body.contains("recovered"), "second attempt output: {body}");
 }
 
-/// E6: retries default off — the same flaky model without retries is 500.
+/// Retries default off — the same flaky model without retries is 500.
 #[serial]
 #[tokio::test]
 async fn test_audit_e6_retry_default_off_is_500() {
@@ -4779,7 +4803,7 @@ async fn test_audit_e6_retry_default_off_is_500() {
     );
 }
 
-/// E6: retry exhaustion — an always-500 model with retries: 2 still ends 500.
+/// Retry exhaustion — an always-500 model with retries: 2 still ends 500.
 #[serial]
 #[tokio::test]
 async fn test_audit_e6_retry_exhausted_is_500() {
@@ -4801,7 +4825,7 @@ async fn test_audit_e6_retry_exhausted_is_500() {
     );
 }
 
-/// E6 (D35): a streaming step whose first build attempt errors on the first
+/// A streaming step whose first build attempt errors on the first
 /// frame rebuilds the stream — chunks arrive on the second attempt.
 #[serial]
 #[tokio::test]
@@ -4825,7 +4849,7 @@ async fn test_audit_e6_stream_build_retry_recovers() {
     assert!(!body.contains("error"), "no error frame expected: {body}");
 }
 
-/// E6 (D35): build-window retry exhaustion — an always-failing first frame
+/// Build-window retry exhaustion — an always-failing first frame
 /// surfaces as an Error frame + close (no [DONE]).
 #[serial]
 #[tokio::test]
@@ -4847,7 +4871,7 @@ async fn test_audit_e6_stream_retry_exhausted_error_frame() {
     );
 }
 
-/// E6 (D35): once a chunk commits the stream, retries close — a mid-stream
+/// Once a chunk commits the stream, retries close — a mid-stream
 /// failure is NOT replayed (no doubled chunks, Error frame after the
 /// committed prefix).
 #[serial]
@@ -4875,10 +4899,10 @@ async fn test_audit_e6_stream_committed_no_replay() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Batch 4 (MIMO①): KServe envelope wire (D31), LSBE-1 (D32), D8 binary
-// passthrough chain, R18/R19, D33 bidi single-envelope-frame trigger
-// ---------------------------------------------------------------------------
+//
+// MIMO cases: KServe envelope wire, LSBE-1, binary
+// passthrough chain, bidi single-envelope-frame trigger
+//
 
 /// MIMO happy path: a KServe envelope with named inputs (defaults filled)
 /// runs the DAG — HTTP unary.
@@ -4908,7 +4932,7 @@ async fn test_audit_mimo_envelope_happy_http_unary() {
     );
 }
 
-/// R18: a missing required input → 400 (named-input contract).
+/// A missing required input → 400 (named-input contract).
 #[serial]
 #[tokio::test]
 async fn test_audit_mimo_missing_required_400() {
@@ -4926,11 +4950,11 @@ async fn test_audit_mimo_missing_required_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "missing required input must be 400 (R18)"
+        "missing required input must be 400"
     );
 }
 
-/// R18: an unknown input name → 400.
+/// An unknown input name → 400.
 #[serial]
 #[tokio::test]
 async fn test_audit_mimo_unknown_input_400() {
@@ -4951,11 +4975,11 @@ async fn test_audit_mimo_unknown_input_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "unknown input must be 400 (R18)"
+        "unknown input must be 400"
     );
 }
 
-/// D8: the binary passthrough chain — a TritonBinary envelope (JSON head +
+/// The binary passthrough chain — a TritonBinary envelope (JSON head +
 /// binary tail) flows image → vis_enc → cropper → classifier whole-value
 /// along declared binary aliases.
 #[serial]
@@ -5014,7 +5038,7 @@ async fn test_audit_mimo_binary_passthrough_chain() {
     );
 }
 
-/// R4/D13: the optional input absent → the conditional step (which would
+/// The optional input absent → the conditional step (which would
 /// 500) is skipped; the sibling still produces the output.
 #[serial]
 #[tokio::test]
@@ -5039,7 +5063,7 @@ async fn test_audit_mimo_conditional_skip() {
     assert!(body.contains("no opt today"), "sibling output: {body}");
 }
 
-/// R19/D14: a legacy ensemble receiving a top-level `$inputs` key → 400
+/// A legacy ensemble receiving a top-level `$inputs` key → 400
 /// (reserved namespace).
 #[serial]
 #[tokio::test]
@@ -5058,11 +5082,11 @@ async fn test_audit_mimo_r19_reserved_namespace_400() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "'$inputs' on a legacy ensemble must be 400 (R19/D14)"
+        "'$inputs' on a legacy ensemble must be 400"
     );
 }
 
-/// D32: gRPC unary with an LSBE-1 container (binary envelope) runs the DAG;
+/// gRPC unary with an LSBE-1 container (binary envelope) runs the DAG;
 /// a malformed container is InvalidArgument.
 #[cfg(unix)]
 #[tokio::test]
@@ -5119,7 +5143,7 @@ async fn test_audit_mimo_grpc_lsbe1_container() {
     }
 }
 
-/// D33: a declared-inputs ensemble executes on the FIRST WS envelope frame
+/// A declared-inputs ensemble executes on the FIRST WS envelope frame
 /// — no close frame needed; chunks stream back immediately.
 #[tokio::test]
 #[serial]
@@ -5138,7 +5162,7 @@ async fn test_audit_mimo_ws_bidi_envelope_frame_immediate() {
         .await
         .expect("WS connect");
 
-    // Single envelope text frame — D33: executes immediately, no close frame.
+    // Single envelope text frame — executes immediately, no close frame.
     let envelope = json!({"inputs": [{"name": "text", "data": "hi ws"}]});
     ws.send(Message::Text(envelope.to_string())).await.unwrap();
 
@@ -5173,7 +5197,7 @@ async fn test_audit_mimo_ws_bidi_envelope_frame_immediate() {
     );
 }
 
-/// MIMO② (D10): json alias projection — the declared alias projects
+/// MIMO: json alias projection — the declared alias projects
 /// `$.pre` out of the step response and feeds the downstream step.
 #[serial]
 #[tokio::test]
@@ -5201,7 +5225,7 @@ async fn test_audit_mimo2_json_alias_projection() {
     );
 }
 
-/// E7 (D31/D5): multi-sink response — the KServe envelope: JSON head
+/// Multi-sink response — the KServe envelope: JSON head
 /// outputs[] (answer json, thumb binary with binary_data_size, score null
 /// after the skip) + binary tail split via
 /// Inference-Header-Content-Length.
@@ -5268,11 +5292,11 @@ async fn test_audit_e7_multisink_envelope_response() {
     assert_eq!(
         outs[2],
         json!({"name": "score", "data": null}),
-        "skip alias → null (D5)"
+        "skip alias → null"
     );
 }
 
-/// E7 (D32): gRPC unary multi-sink — the LSBE-1 container carries the
+/// gRPC unary multi-sink — the LSBE-1 container carries the
 /// envelope head + binary tail (InferResponse has no headers map).
 #[cfg(unix)]
 #[tokio::test]
@@ -5324,11 +5348,11 @@ async fn test_audit_e7_multisink_grpc_lsbe1_response() {
     assert_eq!(
         outs[2],
         json!({"name": "score", "data": null}),
-        "skip alias → null (D5)"
+        "skip alias → null"
     );
 }
 
-/// E8-1 (D38/D22): x-lite-dag selects the DAG set over HTTP — no header =
+/// X-lite-dag selects the DAG set over HTTP — no header =
 /// "default", a named set switches the output, an unknown name or malformed
 /// value is 400 (no silent default fallback).
 #[serial]
@@ -5366,7 +5390,7 @@ async fn test_audit_e8_dag_selection_http_header() {
     let body = resp.text().await.unwrap();
     assert!(body.contains(r#""echo""#), "fast set must run echo: {body}");
 
-    // Unknown dag → 400 (D22: never a silent default fallback).
+    // Unknown dag → 400 (never a silent default fallback).
     let resp = client
         .post(format!("{}/v2/models/ens_dags/infer", base))
         .header("Content-Type", "application/json")
@@ -5393,11 +5417,11 @@ async fn test_audit_e8_dag_selection_http_header() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "malformed selector must be 400 (D22)"
+        "malformed selector must be 400"
     );
 }
 
-/// E8-1 (D38): the gRPC metadata channel carries the same `x-lite-dag` key.
+/// The gRPC metadata channel carries the same `x-lite-dag` key.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -5430,8 +5454,8 @@ async fn test_audit_e8_dag_selection_grpc_metadata() {
     );
 }
 
-/// D41: the body field selects the set when no header/metadata is present —
-/// missing/null field → default; unknown name → 400 (D22, message names the
+/// The body field selects the set when no header/metadata is present —
+/// missing/null field → default; unknown name → 400 (message names the
 /// source ref); invalid charset → 400; non-string → 400; an explicit header
 /// still wins over the body field.
 #[serial]
@@ -5484,8 +5508,8 @@ async fn test_audit_d41_body_routing() {
         "null field must fall to default: {body}"
     );
 
-    // Unknown name → 400, and the message names the unknown set (D22) and
-    // the body source ref (D41 debuggability).
+    // Unknown name → 400, and the message names the unknown set and
+    // the body source ref (debuggability).
     let resp = post(json!({"modelName": "nope", "text": "x"}), None)
         .send()
         .await
@@ -5498,14 +5522,14 @@ async fn test_audit_d41_body_routing() {
         "must name the source ref: {body}"
     );
 
-    // Invalid charset → 400 (D22 validation reused).
+    // Invalid charset → 400 (validation reused).
     let resp = post(json!({"modelName": "bad!", "text": "x"}), None)
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // Non-string → 400 (D41), message names the source ref.
+    // Non-string → 400, message names the source ref.
     let resp = post(json!({"modelName": 123, "text": "x"}), None)
         .send()
         .await
@@ -5517,7 +5541,7 @@ async fn test_audit_d41_body_routing() {
         "must name the source ref: {body}"
     );
 
-    // Header wins over the body field (D38 precedence).
+    // Header wins over the body field (precedence).
     let resp = post(json!({"modelName": "fast", "text": "x"}), Some("default"))
         .send()
         .await
@@ -5530,7 +5554,7 @@ async fn test_audit_d41_body_routing() {
     );
 }
 
-/// D41: `$request.dag` mirrors the BODY-RESOLVED set name — the guard step's
+/// `$request.dag` mirrors the BODY-RESOLVED set name — the guard step's
 /// when condition sees "fast" only when the body selected the fast set.
 #[serial]
 #[tokio::test]
@@ -5546,7 +5570,7 @@ async fn test_audit_d41_request_dag_visibility() {
             .json(&body)
     };
 
-    // Default set: guard's when is false → dag_seen alias is null (D5).
+    // Default set: guard's when is false → dag_seen alias is null.
     let resp = post(json!({"text": "x"})).send().await.unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let v: Value = resp.json().await.unwrap();
@@ -5575,7 +5599,7 @@ async fn test_audit_d41_request_dag_visibility() {
     );
 }
 
-/// D41: a nested selector-configured child selects its set from the
+/// A nested selector-configured child selects its set from the
 /// assembled step payload (nested calls carry no x-lite-dag header).
 #[serial]
 #[tokio::test]
@@ -5620,7 +5644,7 @@ async fn test_audit_d41_nested_child() {
     );
 }
 
-/// D41 debuggability parity: a body-resolved UNKNOWN set name at a NESTED
+/// Debuggability parity: a body-resolved UNKNOWN set name at a NESTED
 /// selector-configured child must 400 naming BOTH the unknown set and the
 /// body source ref — the top-level funnel annotates the source
 /// (exec.rs select_dag_set map_err); the nested path must too.
@@ -5644,11 +5668,11 @@ async fn test_audit_d41_nested_unknown_set_names_ref() {
     assert!(body.contains("nope"), "must name the unknown set: {body}");
     assert!(
         body.contains("$request.modelName"),
-        "must name the child's body source ref (D41 parity with the top-level funnel): {body}"
+        "must name the child's body source ref (parity with the top-level funnel): {body}"
     );
 }
 
-/// D41: the gRPC path resolves the body selector when the metadata channel
+/// The gRPC path resolves the body selector when the metadata channel
 /// carries no x-lite-dag value.
 #[cfg(unix)]
 #[tokio::test]
@@ -5681,7 +5705,7 @@ async fn test_audit_d41_grpc_body_selection() {
     );
 }
 
-/// D41/D30: gRPC batch × dags-form ensemble — the streaming pre-check must
+/// gRPC batch × dags-form ensemble — the streaming pre-check must
 /// consult a SELECTED set, never the (empty) container plan. With a body
 /// selector configured, each element routes by its own payload.
 #[cfg(unix)]
@@ -5699,7 +5723,7 @@ async fn test_audit_d41_batch_dags_form() {
     let mut client = LiteServerClient::new(channel);
 
     // Regression: dags-form ensemble without a selector ran into the
-    // container plan's empty steps (index panic) before the D41 fix.
+    // container plan's empty steps (index panic) before the fix.
     let req = tonic::Request::new(BatchInferRequest {
         model_name: "ens_dags".into(),
         version: "1".into(),
@@ -5749,7 +5773,7 @@ async fn test_audit_d41_batch_dags_form() {
     );
 
     // Array-root element: a JSON array can never carry the named selector
-    // field → element-level 400 naming the source ref (D41), never a
+    // field → element-level 400 naming the source ref, never a
     // silent default. Sibling elements still succeed.
     let req = tonic::Request::new(BatchInferRequest {
         model_name: "ens_dags_sel".into(),
@@ -5777,7 +5801,7 @@ async fn test_audit_d41_batch_dags_form() {
     assert!(String::from_utf8_lossy(&items[1].data).contains(r#""pre""#));
 }
 
-/// D41: WS body routing — a single text frame carrying the selector field
+/// WS body routing — a single text frame carrying the selector field
 /// selects the set before the close-frame trigger; the streaming fast set
 /// answers with tokens.
 #[tokio::test]
@@ -5802,7 +5826,7 @@ async fn test_audit_d41_ws_body_routing() {
     ))
     .await
     .unwrap();
-    // App-level close frame → aggregation trigger (D33).
+    // App-level close frame → aggregation trigger.
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
         r#"{"type":"close"}"#.into(),
     ))
@@ -5846,7 +5870,7 @@ async fn test_audit_d41_ws_body_routing() {
     );
 }
 
-/// D41: WS multi-frame JSON aggregation builds an ARRAY root — a named
+/// WS multi-frame JSON aggregation builds an ARRAY root — a named
 /// selector field is unreachable there, so the request must fail fast
 /// naming the source ref (never silently default).
 #[tokio::test]
@@ -5903,7 +5927,7 @@ async fn test_audit_d41_ws_multi_frame_array_root_rejected() {
     }
     assert!(
         saw_selector_error,
-        "multi-frame WS upload must fail naming the selector ref (D41)"
+        "multi-frame WS upload must fail naming the selector ref"
     );
     assert_eq!(
         close_code,
@@ -5912,7 +5936,7 @@ async fn test_audit_d41_ws_multi_frame_array_root_rejected() {
     );
 }
 
-/// D41: gRPC bidi body routing — the Open frame's initial_data carries the
+/// gRPC bidi body routing — the Open frame's initial_data carries the
 /// selector field; half-close triggers execution on the streaming fast set.
 #[cfg(unix)]
 #[tokio::test]
@@ -5939,7 +5963,7 @@ async fn test_audit_d41_grpc_bidi_body_routing() {
     })
     .await
     .unwrap();
-    // Half-close → trigger (D33).
+    // Half-close → trigger.
     drop(tx);
 
     let resp = client
@@ -5975,7 +5999,7 @@ async fn test_audit_d41_grpc_bidi_body_routing() {
     );
 }
 
-/// D41: gRPC bidi multi-frame JSON aggregation builds an ARRAY root — the
+/// gRPC bidi multi-frame JSON aggregation builds an ARRAY root — the
 /// RPC must fail naming the selector source ref (never silently default).
 #[cfg(unix)]
 #[tokio::test]
@@ -6017,7 +6041,7 @@ async fn test_audit_d41_grpc_bidi_multi_frame_array_root_rejected() {
             tokio_stream::wrappers::ReceiverStream::new(rx),
         ))
         .await
-        .expect_err("multi-frame bidi upload with a selector must fail (D41)");
+        .expect_err("multi-frame bidi upload with a selector must fail");
     assert!(
         err.message().contains("$request.modelName"),
         "error must name the selector source ref: {}",
@@ -6025,8 +6049,8 @@ async fn test_audit_d41_grpc_bidi_multi_frame_array_root_rejected() {
     );
 }
 
-/// E8-2 (R16): when conditions — a when-false step is skipped (its outputs
-/// alias → null, D5); a when-true step RUNS (observable as the sub-model's
+/// When conditions — a when-false step is skipped (its outputs
+/// alias → null); a when-true step RUNS (observable as the sub-model's
 /// 500); $request.dag mirrors the selected set name.
 #[serial]
 #[tokio::test]
@@ -6039,8 +6063,8 @@ async fn test_audit_e8_when_skip_and_dag_condition() {
 
     // Default set, no header: `$request.dag` sees the RESOLVED set name
     // ("default"), so dag_path RUNS and its alias carries data; maybe is
-    // skipped via the R4 conditional channel (it references the absent
-    // optional input — absence always skips, D13, its when never sees it).
+    // skipped via the conditional channel (it references the absent
+    // optional input — absence always skips, its when never sees it).
     let resp = client
         .post(format!("{}/v2/models/ens_when/infer", base))
         .header("Content-Type", "application/json")
@@ -6062,7 +6086,7 @@ async fn test_audit_e8_when_skip_and_dag_condition() {
     assert_eq!(
         outs[1],
         json!({"name": "maybe_score", "data": null}),
-        "when-false alias → null (D5)"
+        "when-false alias → null"
     );
     assert_eq!(
         outs[2],
@@ -6106,11 +6130,11 @@ async fn test_audit_e8_when_skip_and_dag_condition() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Audit (batch 4/5 review): defect reproduction fixtures + tests
-// ---------------------------------------------------------------------------
+//
+// Defect reproduction fixtures + tests
+//
 
-/// Audit: a parent whose child is a DAGS-FORM ensemble — the E1/D4
+/// A parent whose child is a DAGS-FORM ensemble — the
 /// streaming check must consult the child's SELECTED set, not index an
 /// empty outer plan.
 const ENS_NESTED_DAGS_PARENT_YAML: &str = r#"ensemble:
@@ -6122,9 +6146,9 @@ const ENS_NESTED_DAGS_PARENT_YAML: &str = r#"ensemble:
         text: "$request.text"
 "#;
 
-/// Audit: per-set inputs declarations (R15) — a shared client sends the
+/// Per-set inputs declarations — a shared client sends the
 /// SUPERSET envelope; the selected set uses its own name and must tolerate
-/// the rest (§5.5.8: ignore + debug log, never 400).
+/// the rest (ignore + debug log, never 400).
 const ENS_DAGS_INPUTS_YAML: &str = r#"ensemble:
   dags:
     default:
@@ -6147,7 +6171,7 @@ const ENS_DAGS_INPUTS_YAML: &str = r#"ensemble:
             data: "$inputs.b"
 "#;
 
-/// Audit: an OBSERVABLE `$request.dag` condition in the default set — the
+/// An OBSERVABLE `$request.dag` condition in the default set — the
 /// when target must see the RESOLVED set name ("default" with no header),
 /// or the guard step silently never runs for headerless requests.
 const ENS_WHEN_DAG_OBS_YAML: &str = r#"ensemble:
@@ -6172,7 +6196,7 @@ const ENS_WHEN_DAG_OBS_YAML: &str = r#"ensemble:
             data: "$inputs.mode"
 "#;
 
-/// Audit (batch 4/5 review): E1 nesting × E8-1 dags form — the child's D4
+/// Nesting × dags form — the child's
 /// streaming check indexes the OUTER dags plan (empty steps) and panics
 /// inside the step task; the request 500s instead of executing the child's
 /// default set.
@@ -6204,7 +6228,7 @@ async fn test_audit_nested_dags_child_executes_default_set() {
     );
 }
 
-/// Audit (batch 4/5 review): §5.5.8 R15 superset tolerance — a shared
+/// Superset tolerance — a shared
 /// client sending the union of the sets' inputs must not 400; the selected
 /// set ignores names it does not declare.
 #[serial]
@@ -6228,7 +6252,7 @@ async fn test_audit_dags_superset_envelope_tolerated() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::OK,
-        "names not declared by the SELECTED set must be tolerated (superset client, §5.5.8)"
+        "names not declared by the SELECTED set must be tolerated (superset client)"
     );
     let v: Value = resp.json().await.unwrap();
     assert_eq!(
@@ -6238,12 +6262,12 @@ async fn test_audit_dags_superset_envelope_tolerated() {
     );
 }
 
-/// Audit (batch 4/5 review): `$request.dag` in a when condition must see
+/// `$request.dag` in a when condition must see
 /// the RESOLVED set name — with no header the default set runs, so
 /// `$request.dag == 'default'` must be true (the existing ens_when fixture
 /// documents exactly this); the implementation evaluates the raw header
 /// (None) and silently skips the guard step, its alias degrading to null
-/// through the D5 channel.
+/// through the channel.
 #[serial]
 #[tokio::test]
 async fn test_audit_when_dag_sees_resolved_default() {
@@ -6268,11 +6292,11 @@ async fn test_audit_when_dag_sees_resolved_default() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// D42/R23 (2026-10-15): request-header forwarding — the allowlist IS the
+//
+// request-header forwarding — the allowlist IS the
 // security boundary, and only an end-to-end run proves it holds across the
 // server → worker boundary.
-// ---------------------------------------------------------------------------
+//
 
 /// Reports the headers its sub-model actually received (`ctx.meta.headers` is
 /// the worker-side view of the step's `RequestMeta`).
@@ -6294,14 +6318,14 @@ class HeaderEchoAPI(LitAPI):
         return {"headers": {str(k): str(v) for k, v in ctx.meta.headers.items()}}
 
     async def encode_response(self, output, ctx=None):
-        # D44: a worker-supplied response header the client must see.
+        # A worker-supplied response header the client must see.
         ctx.response_headers["x-model-hdr"] = "yes"
         return output
 "#,
     );
 }
 
-/// D43: base64-echoes the RAW bytes it received — with a non-JSON
+/// Base64-echoes the RAW bytes it received — with a non-JSON
 /// content-type the worker keeps the payload opaque, so the echo is a
 /// byte-exact witness of what the step actually sent.
 fn write_echo_raw(repo: &std::path::Path) {
@@ -6330,7 +6354,7 @@ class EchoRawAPI(LitAPI):
     );
 }
 
-/// D42: the step names ONE header to forward.
+/// The step names ONE header to forward.
 const ENS_FWD_YAML: &str = r#"ensemble:
   steps:
     - name: hdr
@@ -6340,7 +6364,7 @@ const ENS_FWD_YAML: &str = r#"ensemble:
       forward_headers: ["x-tenant-id"]
 "#;
 
-/// D43: the step ships the request body verbatim.
+/// The step ships the request body verbatim.
 const ENS_RELAY_YAML: &str = r#"ensemble:
   steps:
     - name: relay
@@ -6358,7 +6382,7 @@ const ENS_NOFWD_YAML: &str = r#"ensemble:
       inputs: {data: "$request"}
 "#;
 
-/// D42 (R23): a listed header reaches the sub-model; an UNLISTED one
+/// A listed header reaches the sub-model; an UNLISTED one
 /// (`authorization`) never does, even though the client sent it. The second
 /// half is the load-bearing assertion — it is what makes "the allowlist is the
 /// security boundary" a tested claim rather than a design intention.
@@ -6409,7 +6433,7 @@ async fn test_audit_d42_forward_headers_allowlist_is_the_boundary() {
     );
 }
 
-/// D44: the OUTPUT step's worker response header reaches the client, while the
+/// The OUTPUT step's worker response header reaches the client, while the
 /// server-owned `content-type` stays the server's own.
 #[serial]
 #[tokio::test]
@@ -6442,7 +6466,7 @@ async fn test_audit_d44_output_step_response_header_reaches_the_client() {
     assert_eq!(
         model_hdr.as_deref(),
         Some("yes"),
-        "the output step's worker header must reach the client (D44)"
+        "the output step's worker header must reach the client"
     );
     assert!(
         content_type.starts_with("application/json"),
@@ -6450,7 +6474,7 @@ async fn test_audit_d44_output_step_response_header_reaches_the_client() {
     );
 }
 
-/// D43 (R24): `passthrough: true` ships the request body BYTE-EXACT — the
+/// `passthrough: true` ships the request body BYTE-EXACT — the
 /// sub-model receives the very bytes the client sent. The body below is
 /// deliberately JSON-shaped but sent as `application/octet-stream`, so the
 /// worker keeps it opaque and the echo is an exact witness: any
@@ -6480,6 +6504,6 @@ async fn test_audit_d43_passthrough_keeps_the_body_byte_exact() {
     assert_eq!(
         resp["b64"].as_str(),
         Some(expected.as_str()),
-        "the sub-model must receive the request bytes verbatim (D43): {resp}"
+        "the sub-model must receive the request bytes verbatim: {resp}"
     );
 }

@@ -1,0 +1,8 @@
+error[E0639]: cannot create non-exhaustive struct using struct expression
+ --> tests/ui/canonical_error_fields_are_private.rs:4:13
+  |
+4 |       let _ = lite_server::protocol::CanonicalError {
+  |  _____________^
+5 | |         status: lite_server::protocol::ErrorStatus::BAD_REQUEST,
+6 | |     };
+  | |_____^

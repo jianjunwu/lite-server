@@ -1,4 +1,4 @@
-# Proxy & browser security (P-XFF / P-CORS): the local peer is a trusted
+# Proxy & browser security: the local peer is a trusted
 # proxy, so forwarded client IPs are honored (and cleansed); per-model CORS
 # governs cross-origin browser access and WebSocket handshake Origins.
 server:

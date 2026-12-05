@@ -1,0 +1,14 @@
+---
+source: crates/client-protocol/tests/error_bodies.rs
+expression: pretty(openai_error_value(&error))
+---
+{
+  "error": {
+    "actual_size": 2048,
+    "code": "payload_too_large",
+    "max_size": 1024,
+    "message": "bad request",
+    "param": null,
+    "type": "invalid_request_error"
+  }
+}

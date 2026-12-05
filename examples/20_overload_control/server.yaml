@@ -1,4 +1,4 @@
-# Overload control (P-FLOW / P-DEADLINE): a global in-flight cap rejects
+# Overload control: a global in-flight cap rejects
 # excess inference with 503 + Retry-After; per-model queue timeout rejects
 # long-waited requests; clients can bound their wait with x-lite-timeout.
 server:

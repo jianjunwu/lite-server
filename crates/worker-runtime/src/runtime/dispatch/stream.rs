@@ -1,0 +1,869 @@
+//! Streaming dispatch: SSE/decoupled/bidi frames and stream commands.
+
+use super::*;
+
+impl<B: Backend> RuntimeState<B> {
+    pub(super) async fn handle_stream(
+        self: &Arc<Self>,
+        stream: pb::StreamRequest,
+        outbound: &Outbound,
+    ) -> Outcome {
+        let stream_id = stream.stream_id.clone();
+        match stream.action {
+            Some(pb::stream_request::Action::Open(open)) => {
+                self.open_stream(stream_id, open, outbound).await;
+                Outcome::Consumed
+            }
+            Some(pb::stream_request::Action::Cancel(cancel)) => {
+                // grace_ms (proto3 optional presence): a value > 0 asks the
+                // worker to let the model wrap up and end the stream itself
+                // within the window; absent or 0 keeps the legacy immediate
+                // cancel.
+                match cancel.grace_ms.filter(|grace| *grace > 0) {
+                    Some(grace_ms) => self.grace_cancel_stream(&stream_id, grace_ms),
+                    None => self.cancel_stream(&stream_id),
+                }
+                Outcome::Consumed
+            }
+            Some(pb::stream_request::Action::Close(_)) => {
+                // The socket thread already queued this close in stream order.
+                // A bidi session consumes it; while the open is still in
+                // flight the queue keeps the close for it. Every other active
+                // stream shape treats close as a cancel, and a close for an
+                // unknown stream is a quiet no-op (Python parity).
+                match self.frame_target(&stream_id) {
+                    StreamFrameTarget::Bidi | StreamFrameTarget::Opening => {
+                        self.flush_pending_commands(&stream_id);
+                    }
+                    StreamFrameTarget::Active => self.cancel_stream(&stream_id),
+                    StreamFrameTarget::Unknown => {
+                        self.take_pending_commands(&stream_id);
+                    }
+                }
+                Outcome::Consumed
+            }
+            Some(pb::stream_request::Action::Chunk(_)) => {
+                // Queued in receive order by the socket thread; deliver it to
+                // a live session now, or let a still-opening session drain it.
+                // A chunk for a stream that is not (or no longer) a bidi
+                // session is an explicit error, never a silent buffer
+                // (Python `_handle_stream_chunk_async` parity).
+                match self.frame_target(&stream_id) {
+                    StreamFrameTarget::Bidi | StreamFrameTarget::Opening => {
+                        self.flush_pending_commands(&stream_id);
+                    }
+                    StreamFrameTarget::Active | StreamFrameTarget::Unknown => {
+                        self.take_pending_commands(&stream_id);
+                        outbound.send(bidi_stream_not_found_frame(&stream_id).encode_to_vec());
+                    }
+                }
+                Outcome::Consumed
+            }
+            None => Outcome::Reply(stream_error_response(
+                stream_id,
+                &BackendError::invalid_request("empty stream frame"),
+            )),
+        }
+    }
+
+    pub(super) fn cancel_stream(&self, stream_id: &str) {
+        if let Some(stream) = self
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id)
+        {
+            stream.cancellation().cancel();
+        }
+        self.pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id);
+        self.remove_opening(stream_id);
+    }
+
+    /// Where a chunk/close frame goes. The streams map and the opening set
+    /// are read under one lock hold (streams first, the consistent order) so
+    /// a session registering concurrently cannot be misclassified.
+    fn frame_target(&self, stream_id: &str) -> StreamFrameTarget {
+        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        match streams.get(stream_id) {
+            Some(ActiveStream::Bidi { .. }) => StreamFrameTarget::Bidi,
+            Some(_) => StreamFrameTarget::Active,
+            None => {
+                let opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+                if opening.contains(stream_id) {
+                    StreamFrameTarget::Opening
+                } else {
+                    StreamFrameTarget::Unknown
+                }
+            }
+        }
+    }
+
+    /// Forget an in-flight open mark: the open resolved to a non-bidi shape,
+    /// failed before registering, or its session registered (the stream
+    /// table is the liveness signal from then on).
+    pub(super) fn remove_opening(&self, stream_id: &str) {
+        self.opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id);
+    }
+
+    /// Defer the hard cancel of a stream by `grace_ms` (rolling-recycle
+    /// eviction): the stream keeps running so the model can finish and close
+    /// itself — the client then sees a normal Done. The expiry runs the
+    /// regular cancel path, which is a no-op once the stream is gone, so a
+    /// clean close inside the window disarms the eviction and a repeated
+    /// grace cancel cannot fire the teardown twice.
+    pub(super) fn grace_cancel_stream(self: &Arc<Self>, stream_id: &str, grace_ms: u32) {
+        {
+            let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            // Python parity: a grace cancel never touches a bidi session; the
+            // core evicts those client-side after the window.
+            if matches!(streams.get(stream_id), Some(ActiveStream::Bidi { .. })) {
+                return;
+            }
+        }
+        let state = Arc::clone(self);
+        let stream_id = stream_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(u64::from(grace_ms))).await;
+            {
+                let streams = state.streams.lock().unwrap_or_else(|e| e.into_inner());
+                // The kind check repeats at expiry: the open may have
+                // registered after the cancel frame (each frame runs in its
+                // own task), and a bidi session that appeared meanwhile keeps
+                // the same exemption.
+                if !matches!(
+                    streams.get(&stream_id),
+                    Some(ActiveStream::Uni { .. } | ActiveStream::Decoupled { .. })
+                ) {
+                    return;
+                }
+            }
+            state.cancel_stream(&stream_id);
+        });
+    }
+
+    /// Append one chunk/close frame to a stream's ordered queue.
+    ///
+    /// This runs on the socket thread, before any per-frame task is spawned,
+    /// so frames keep the order the worker received them in. A bidi open is
+    /// marked in flight here too — the only in-order point — so a chunk that
+    /// overtakes the open queues behind it instead of failing as unknown.
+    /// The open drains the queue once its session exists; later frames are
+    /// flushed by their own handler.
+    pub(crate) fn enqueue_stream_action(&self, request: &pb::Request) {
+        let Some(pb::request::Payload::Stream(stream)) = &request.payload else {
+            return;
+        };
+        if let Some(pb::stream_request::Action::Open(open)) = &stream.action {
+            if open.bidi.unwrap_or(false) {
+                self.opening
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(stream.stream_id.clone());
+            }
+            return;
+        }
+        let command = match &stream.action {
+            Some(pb::stream_request::Action::Chunk(chunk)) => {
+                BidiCommand::Chunk(BidiChunk::raw(chunk.data.clone()))
+            }
+            Some(pb::stream_request::Action::Close(_)) => BidiCommand::Close,
+            _ => return,
+        };
+        let mut pending = self
+            .pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let queue = pending.entry(stream.stream_id.clone()).or_default();
+        // A buffered frame is only a reordering artifact; cap the queue so a
+        // malformed client cannot grow it without bound.
+        if queue.len() < 64 {
+            queue.push(command);
+        }
+    }
+
+    /// Deliver buffered frames to a session that registered after they were
+    /// queued (no-op while no session exists yet).
+    pub(super) fn flush_pending_commands(&self, stream_id: &str) {
+        let commands = {
+            let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            match streams.get(stream_id) {
+                Some(ActiveStream::Bidi { commands, .. }) => Some(commands.clone()),
+                _ => None,
+            }
+        };
+        let Some(commands) = commands else {
+            return;
+        };
+        for command in self.take_pending_commands(stream_id) {
+            let _ = commands.try_send(command);
+        }
+    }
+
+    pub(super) fn take_pending_commands(&self, stream_id: &str) -> Vec<BidiCommand> {
+        self.pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn remove_stream(&self, stream_id: &str) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id);
+    }
+
+    pub(super) async fn open_stream(
+        self: &Arc<Self>,
+        stream_id: String,
+        open: pb::StreamOpen,
+        outbound: &Outbound,
+    ) {
+        let meta = request_meta(&self.config, open.meta.as_ref());
+        if let Some(operation) = meta.operation.clone() {
+            if matches!(operation.as_str(), "chat" | "completions") {
+                // A typed operation never becomes a bidi session: drop any
+                // frames and the in-flight mark queued under this id.
+                self.take_pending_commands(&stream_id);
+                self.remove_opening(&stream_id);
+                self.open_openai_stream(stream_id, operation, open.data, meta, outbound)
+                    .await;
+                return;
+            }
+        }
+        let payload = match stream_open_payload(open.data, &meta.headers) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.take_pending_commands(&stream_id);
+                self.remove_opening(&stream_id);
+                // The predict fallback ships its only chunk with is_final set
+                // (Python run_single's return path); every other shape ships
+                // an override through `_send_stream_early` (a plain chunk).
+                let predict_fallback = !open.decoupled.unwrap_or(false)
+                    && !open.bidi.unwrap_or(false)
+                    && !B::CAPABILITIES.stream;
+                self.fail_stream_open(&stream_id, meta, &error, predict_fallback, outbound)
+                    .await;
+                return;
+            }
+        };
+        let request = InboundRequest { payload, meta };
+
+        if !open.bidi.unwrap_or(false) {
+            // Chunk frames are only meaningful for a bidi session; anything
+            // buffered for a uni or decoupled open is dropped.
+            self.take_pending_commands(&stream_id);
+            self.remove_opening(&stream_id);
+        }
+        if open.decoupled.unwrap_or(false) {
+            self.open_decoupled(stream_id, request, outbound).await;
+            return;
+        }
+        if open.bidi.unwrap_or(false) {
+            self.open_bidi(stream_id, request, outbound).await;
+            return;
+        }
+
+        if !B::CAPABILITIES.stream {
+            // Python parity (`not pipe.has_stream_predict`): a backend that
+            // does not declare streaming serves the open through the
+            // predict-once fallback instead of `Backend::stream`. A backend
+            // that declares streaming but ships the unsupported default is
+            // advertised-but-broken — that error must surface, not fall
+            // back.
+            self.open_predict_fallback(stream_id, request, outbound)
+                .await;
+            return;
+        }
+
+        let cancellation = Cancellation::default();
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                stream_id.clone(),
+                ActiveStream::Uni {
+                    cancellation: cancellation.clone(),
+                },
+            );
+
+        let mut ctx = self.request_context(request.meta.clone());
+        ctx.mode = RequestMode::Stream;
+        ctx.cancellation = cancellation.clone();
+
+        // The stream borrows the backend for its lifetime, so it holds the
+        // read guard until the last chunk is emitted.
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+        let out = outbound.clone();
+        let sid = stream_id.clone();
+        let result = pipeline
+            .run_stream(request, &mut ctx, |response| {
+                out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+            })
+            .await;
+        drop(backend);
+
+        match result {
+            Ok(outcome) => match outcome.termination {
+                StreamTermination::Done if cancellation.is_cancelled() => {}
+                StreamTermination::Done => {
+                    let metrics = pb_stream_metrics(&self.metrics, outcome.tokens_generated);
+                    outbound.send(stream_done_frame(&stream_id, metrics).encode_to_vec());
+                }
+                // A cancelled stream ends without a terminal frame: the server
+                // already closed its side (python parity).
+                StreamTermination::Cancelled => {}
+                StreamTermination::Deadline => {
+                    outbound.send(stream_deadline_error_frame(&stream_id).encode_to_vec());
+                }
+            },
+            Err(error) => {
+                outbound.send(stream_error_response(stream_id.clone(), &error).encode_to_vec());
+            }
+        }
+        self.remove_stream(&stream_id);
+    }
+
+    /// Terminal handling for a stream open whose body failed to parse
+    /// (Python `_handle_stream_open_async` parity): the parse sits inside
+    /// the open handler's try, so a malformed payload still drives the
+    /// on_error hooks — a `map_error` replacement ships as the final chunk
+    /// followed by Done with zero tokens, otherwise the structured stream
+    /// error frame goes out — and close hooks observe Error. No session
+    /// ever registers for a failed open, so no bidi `on_close` runs (Python
+    /// calls the quiet close only to balance a completed `on_open`). The
+    /// bidi factory rejection reuses this tail for the same reason.
+    pub(super) async fn fail_stream_open(
+        &self,
+        stream_id: &str,
+        meta: RequestMeta,
+        error: &BackendError,
+        predict_fallback: bool,
+        outbound: &Outbound,
+    ) {
+        let mut ctx = self.request_context(meta);
+        ctx.mode = RequestMode::Stream;
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+        match pipeline.notify_error(&ctx, error).await {
+            Some(replacement) => {
+                let frame = if predict_fallback {
+                    stream_final_chunk_frame(stream_id, replacement)
+                } else {
+                    stream_chunk_frame(stream_id, replacement)
+                };
+                outbound.send(frame.encode_to_vec());
+                outbound.send(
+                    stream_done_frame(stream_id, pb_stream_metrics(&self.metrics, 0))
+                        .encode_to_vec(),
+                );
+            }
+            None => {
+                outbound.send(stream_error_response(stream_id.to_string(), error).encode_to_vec());
+            }
+        }
+        pipeline
+            .notify_stream_close(&ctx, StreamCloseReason::Error)
+            .await;
+    }
+
+    /// Predict-once fallback for a backend without the stream capability
+    /// (Python `stream_predict` fallback parity): the full unary pipeline
+    /// runs once, the response ships as a single `is_final` chunk, and Done
+    /// follows. The stream never registers as active — Python runs the
+    /// fallback inline in the open handler, so a cancel finds nothing to
+    /// reclaim and no mid-predict cancellation or deadline cut applies. A
+    /// `map_error`-overridden response still ships chunk + Done, but close
+    /// hooks observe `Error` (Python `ctx.error_overridden`).
+    pub(super) async fn open_predict_fallback(
+        &self,
+        stream_id: String,
+        request: InboundRequest,
+        outbound: &Outbound,
+    ) {
+        let mut ctx = self.request_context(request.meta.clone());
+        // Python parity: the predict fallback tags its ctx `mode="stream"`,
+        // so per-chunk output hooks treat it like any other stream.
+        ctx.mode = RequestMode::Stream;
+        let backend = self.backend.read().await;
+        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+        match pipeline.run_unary_tracked(request, &mut ctx).await {
+            Ok(outcome) => {
+                let (response, reason) = match outcome {
+                    UnaryOutcome::Clean(response) => (response, StreamCloseReason::Done),
+                    UnaryOutcome::Overridden(response) => (response, StreamCloseReason::Error),
+                };
+                outbound.send(stream_final_chunk_frame(&stream_id, response).encode_to_vec());
+                // Python passes the unary metrics straight through: custom
+                // metrics ride the Done, the token count stays zero.
+                outbound.send(
+                    stream_done_frame(&stream_id, pb_stream_metrics(&self.metrics, 0))
+                        .encode_to_vec(),
+                );
+                pipeline.notify_stream_close(&ctx, reason).await;
+            }
+            Err(error) => {
+                outbound.send(stream_error_response(stream_id.clone(), &error).encode_to_vec());
+                pipeline
+                    .notify_stream_close(&ctx, StreamCloseReason::Error)
+                    .await;
+            }
+        }
+    }
+
+    /// Open a typed OpenAI stream (`chat_stream` or `completion_stream`).
+    pub(super) async fn open_openai_stream(
+        self: &Arc<Self>,
+        stream_id: String,
+        operation: String,
+        data: Bytes,
+        meta: RequestMeta,
+        outbound: &Outbound,
+    ) {
+        let Some(adapter) = self.openai.clone() else {
+            outbound.send(
+                stream_error_response(stream_id, &BackendError::unsupported("the OpenAI surface"))
+                    .encode_to_vec(),
+            );
+            return;
+        };
+        let cancellation = Cancellation::default();
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                stream_id.clone(),
+                ActiveStream::Uni {
+                    cancellation: cancellation.clone(),
+                },
+            );
+        let mut ctx = self.request_context(meta);
+        ctx.mode = RequestMode::Stream;
+        ctx.cancellation = cancellation.clone();
+
+        let end = match operation.as_str() {
+            "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
+                Ok(request) => {
+                    let stream = adapter.chat_stream(request, &ctx);
+                    drive_openai_stream(stream, &ctx, &stream_id, outbound, "chat chunk").await
+                }
+                Err(error) => {
+                    outbound.send(
+                        stream_error_response(
+                            stream_id.clone(),
+                            &BackendError::invalid_request(format!(
+                                "invalid chat request: {error}"
+                            )),
+                        )
+                        .encode_to_vec(),
+                    );
+                    OpenAiStreamEnd::Failed
+                }
+            },
+            "completions" => match serde_json::from_slice::<CompletionRequest>(&data) {
+                Ok(request) => {
+                    let stream = adapter.completion_stream(request, &ctx);
+                    drive_openai_stream(stream, &ctx, &stream_id, outbound, "completion chunk")
+                        .await
+                }
+                Err(error) => {
+                    outbound.send(
+                        stream_error_response(
+                            stream_id.clone(),
+                            &BackendError::invalid_request(format!(
+                                "invalid completion request: {error}"
+                            )),
+                        )
+                        .encode_to_vec(),
+                    );
+                    OpenAiStreamEnd::Failed
+                }
+            },
+            other => {
+                outbound.send(
+                    stream_error_response(stream_id.clone(), &BackendError::unsupported(other))
+                        .encode_to_vec(),
+                );
+                OpenAiStreamEnd::Failed
+            }
+        };
+
+        // Python parity for the typed loops: a chunk error is followed by
+        // Done, while a cancelled or deadline-cut stream emits nothing more.
+        // The typed Done carries no metrics (Python sends a bare
+        // `_make_stream_done`), so custom metrics stay buffered for the next
+        // inference response.
+        if matches!(end, OpenAiStreamEnd::Completed | OpenAiStreamEnd::Failed)
+            && !cancellation.is_cancelled()
+        {
+            outbound.send(stream_done_frame(&stream_id, None).encode_to_vec());
+        }
+        self.remove_stream(&stream_id);
+    }
+
+    /// Open a model-controlled 1:N stream (`predict_decoupled`).
+    ///
+    /// The model pushes through [`DecoupledSender`]; the runtime encodes every
+    /// pushed output and emits it as a chunk. `close()` ends the stream with
+    /// Done; returning without closing leaves it open for background pushing
+    /// until the server reclaims it.
+    pub(super) async fn open_decoupled(
+        self: &Arc<Self>,
+        stream_id: String,
+        request: InboundRequest,
+        outbound: &Outbound,
+    ) {
+        let cancellation = Cancellation::default();
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                stream_id.clone(),
+                ActiveStream::Decoupled {
+                    cancellation: cancellation.clone(),
+                },
+            );
+
+        let state = Arc::clone(self);
+        let out = outbound.clone();
+        tokio::spawn(async move {
+            let sid = stream_id.clone();
+            let mut ctx = state.request_context(request.meta.clone());
+            ctx.mode = RequestMode::Decoupled;
+            ctx.cancellation = cancellation.clone();
+
+            let decoded = {
+                let backend = state.backend.read().await;
+                let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
+                pipeline.decode_stream(request, &mut ctx).await
+            };
+            let input = match decoded {
+                Ok(DecodedStream::Input(input)) => input,
+                Ok(DecodedStream::Early(response)) => {
+                    out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                    // Python counts the preprocess-early response as the
+                    // stream's only chunk.
+                    out.send(
+                        stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 1))
+                            .encode_to_vec(),
+                    );
+                    notify_stream_close(&state, &ctx, StreamCloseReason::Done).await;
+                    state.remove_stream(&sid);
+                    return;
+                }
+                Ok(DecodedStream::Recovered(response)) => {
+                    out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                    // The recovered-error path passes no tokens (Python parity).
+                    out.send(
+                        stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 0))
+                            .encode_to_vec(),
+                    );
+                    notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
+                    state.remove_stream(&sid);
+                    return;
+                }
+                Err(error) => {
+                    out.send(stream_error_response(sid.clone(), &error).encode_to_vec());
+                    notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
+                    state.remove_stream(&sid);
+                    return;
+                }
+            };
+
+            let (tx, mut rx) = mpsc::channel::<DecoupledEvent<B::Output>>(16);
+            let sender = DecoupledSender::new(tx, cancellation.clone());
+
+            let predict_state = Arc::clone(&state);
+            let predict_ctx = ctx.clone();
+            let mut predict = tokio::spawn(async move {
+                let backend = predict_state.backend.read().await;
+                backend.predict_decoupled(input, &predict_ctx, sender).await
+            });
+
+            let mut reason = StreamCloseReason::Done;
+            let mut error: Option<BackendError> = None;
+            let mut predict_done = false;
+            // Per-stream emitted-chunk count for the Done metrics (never the
+            // shared handle — concurrent streams must not misattribute).
+            let mut tokens_generated = 0u64;
+            // # Cancel Safety
+            //
+            // Every arm wakes on the cancellation token, so a cancel reclaims
+            // the session even when the model holds a sender clone and stops
+            // pushing. A cancelled stream emits no terminal frame; `predict`
+            // is aborted after the loop, which releases the model's own
+            // sender clones. Chunks queued behind a terminal decision are
+            // dropped.
+            loop {
+                if cancellation.is_cancelled() {
+                    reason = StreamCloseReason::Cancel;
+                    break;
+                }
+                tokio::select! {
+                    _ = cancellation.cancelled() => {
+                        reason = StreamCloseReason::Cancel;
+                        break;
+                    }
+                    result = &mut predict, if !predict_done => {
+                        predict_done = true;
+                        match result {
+                            Ok(Err(predict_error)) => {
+                                error = Some(predict_error);
+                                reason = StreamCloseReason::Error;
+                                break;
+                            }
+                            Ok(Ok(())) => {
+                                // Keep draining: the model may still hold a
+                                // clone of the sender for background pushing.
+                            }
+                            Err(join_error) => {
+                                error = Some(BackendError::internal(format!(
+                                    "predict_decoupled task failed: {join_error}"
+                                )));
+                                reason = StreamCloseReason::Error;
+                                break;
+                            }
+                        }
+                    }
+                    event = rx.recv() => {
+                        match event {
+                            Some(DecoupledEvent::Item(output)) => {
+                                if cancellation.is_cancelled() {
+                                    reason = StreamCloseReason::Cancel;
+                                    break;
+                                }
+                                match process_stream_output(&state, output, &mut ctx).await {
+                                    Ok(ChunkOutcome::Emit(response)) => {
+                                        out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                        tokens_generated += 1;
+                                    }
+                                    Ok(ChunkOutcome::Early(response)) => {
+                                        // The early response is the final
+                                        // chunk: the stream ends cleanly with
+                                        // one Done; chunks queued behind it
+                                        // (including model-held sender
+                                        // clones) never ship. An early frame
+                                        // counts as one chunk (Python parity).
+                                        out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                        tokens_generated += 1;
+                                        break;
+                                    }
+                                    Ok(ChunkOutcome::Recovered(response)) => {
+                                        out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                        // The recovered-error path passes no
+                                        // tokens (Python parity).
+                                        tokens_generated = 0;
+                                        reason = StreamCloseReason::Error;
+                                        break;
+                                    }
+                                    Err(encode_error) => {
+                                        error = Some(encode_error);
+                                        reason = StreamCloseReason::Error;
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(DecoupledEvent::Close) => break,
+                            Some(DecoupledEvent::Error(event_error)) => {
+                                error = Some(event_error);
+                                reason = StreamCloseReason::Error;
+                                break;
+                            }
+                            None => {
+                                // Every sender clone is gone. When the token
+                                // flipped first this is the reclaim (the
+                                // model's failing send/close dropped its
+                                // sender), not a clean end — a cancelled
+                                // stream emits no terminal frame.
+                                if cancellation.is_cancelled() {
+                                    reason = StreamCloseReason::Cancel;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // The model must not keep streaming after a terminal decision.
+            predict.abort();
+            if reason == StreamCloseReason::Cancel {
+                // A cancelled stream emits no terminal frame.
+            } else if let Some(error) = &error {
+                out.send(stream_error_response(sid.clone(), error).encode_to_vec());
+            } else {
+                out.send(
+                    stream_done_frame(&sid, pb_stream_metrics(&state.metrics, tokens_generated))
+                        .encode_to_vec(),
+                );
+            }
+            notify_stream_close(&state, &ctx, reason).await;
+            state.remove_stream(&sid);
+        });
+    }
+}
+
+/// Where a chunk/close frame goes: a live bidi session, an active non-bidi
+/// stream, an open still in flight, or nowhere.
+enum StreamFrameTarget {
+    Bidi,
+    /// Uni/decoupled: chunks are a protocol error, close cancels.
+    Active,
+    /// The open frame arrived but its session has not registered yet;
+    /// queued frames wait for the open to drain them.
+    Opening,
+    Unknown,
+}
+
+/// Python `_make_stream_error(stream_id, "bidi stream not found")` parity:
+/// the message rides the StreamError verbatim (no structured JSON body).
+fn bidi_stream_not_found_frame(stream_id: &str) -> pb::Response {
+    pb::Response {
+        uid: format!("stream-error-{stream_id}"),
+        metrics: None,
+        payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+            stream_id: stream_id.to_string(),
+            payload: Some(pb::stream_response::Payload::Error(pb::StreamError {
+                message: "bidi stream not found".to_string(),
+            })),
+        })),
+    }
+}
+
+const BIDI_FRAMING_CONTENT_TYPE: &str = "application/x-lite-bidi";
+
+/// Python `_payload_content_type` parity: the bidi framing content type
+/// names the LPM transport wrapper, not the payload, so payload dispatch
+/// treats it as absent — the JSON default applies. Any other value (or a
+/// missing header) is the payload's own content type.
+pub(super) fn stream_payload_content_type(headers: &Headers) -> &str {
+    match headers.get("content-type") {
+        Some(value)
+            if value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(BIDI_FRAMING_CONTENT_TYPE) =>
+        {
+            "application/json"
+        }
+        Some(value) => value,
+        None => "application/json",
+    }
+}
+
+/// Stream-open payload decoding: identical to [`inbound_payload`] except the
+/// bidi framing content type keeps the JSON default (Python
+/// `_handle_stream_open_async` applies `_payload_content_type` on every
+/// stream open).
+fn stream_open_payload(data: Bytes, headers: &Headers) -> Result<InboundPayload, BackendError> {
+    let Some(declared) = headers.get("content-type") else {
+        return inbound_payload(data, headers);
+    };
+    if stream_payload_content_type(headers) == declared {
+        return inbound_payload(data, headers);
+    }
+    // The framing type mapped to the JSON default; Headers::get returns the
+    // first match, so the mapped value must replace the entry, not shadow it.
+    let mapped = Headers::from_pairs(headers.iter().map(|(name, value)| {
+        if name.eq_ignore_ascii_case("content-type") {
+            (name.to_string(), "application/json".to_string())
+        } else {
+            (name.to_string(), value.to_string())
+        }
+    }));
+    inbound_payload(data, &mapped)
+}
+
+/// Terminal state of a typed OpenAI stream loop.
+enum OpenAiStreamEnd {
+    /// The backend stream ran to exhaustion; Done still goes out.
+    Completed,
+    /// A terminal error frame is already on the wire; Python follows a
+    /// chunk error with Done, so the caller still sends it.
+    Failed,
+    /// A cancel flipped mid-stream; the wire stays silent.
+    Cancelled,
+    /// The deadline error frame is already on the wire and is terminal.
+    DeadlineCut,
+}
+
+/// Drive one typed OpenAI chunk stream (`chat`/`completions`).
+///
+/// Cancellation and the deadline are checked between chunks, and the wait
+/// for the next chunk is interruptible so a parked backend stream cannot
+/// outlive either. `biased` keeps the outcome deterministic when a chunk and
+/// a terminal condition are ready together: the chunk is taken first, then
+/// the checks decide whether it may ship (a cancelled stream never ships;
+/// the chunk that crosses the deadline ships before the cut).
+async fn drive_openai_stream<T: serde::Serialize>(
+    mut stream: futures::stream::BoxStream<'_, Result<T, BackendError>>,
+    ctx: &RequestContext,
+    stream_id: &str,
+    out: &Outbound,
+    chunk_label: &str,
+) -> OpenAiStreamEnd {
+    loop {
+        let item = tokio::select! {
+            biased;
+            item = stream.next() => item,
+            _ = ctx.cancellation.cancelled() => return OpenAiStreamEnd::Cancelled,
+            _ = wait_for_deadline(&ctx.meta) => {
+                out.send(stream_deadline_error_frame(stream_id).encode_to_vec());
+                return OpenAiStreamEnd::DeadlineCut;
+            }
+        };
+        let Some(item) = item else {
+            return OpenAiStreamEnd::Completed;
+        };
+        // A cancel that raced the chunk suppresses it.
+        if ctx.is_cancelled() {
+            return OpenAiStreamEnd::Cancelled;
+        }
+        match item {
+            Ok(chunk) => match serde_json::to_vec(&chunk) {
+                Ok(bytes) => out.send(stream_chunk_bytes(stream_id, bytes).encode_to_vec()),
+                Err(error) => {
+                    out.send(
+                        stream_error_response(
+                            stream_id.to_string(),
+                            &BackendError::internal(format!("serialize {chunk_label}: {error}")),
+                        )
+                        .encode_to_vec(),
+                    );
+                    return OpenAiStreamEnd::Failed;
+                }
+            },
+            Err(error) => {
+                out.send(stream_error_response(stream_id.to_string(), &error).encode_to_vec());
+                return OpenAiStreamEnd::Failed;
+            }
+        }
+        // Python parity: the chunk that crosses the deadline still ships;
+        // the cut lands between chunks.
+        if deadline_passed(&ctx.meta) {
+            out.send(stream_deadline_error_frame(stream_id).encode_to_vec());
+            return OpenAiStreamEnd::DeadlineCut;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    include!("stream_tests.rs");
+    include!("stream_callback_tests.rs");
+    include!("stream_metrics_tests.rs");
+    include!("stream_fallback_tests.rs");
+    include!("stream_bidi_tests.rs");
+    include!("stream_open_parse_tests.rs");
+    include!("stream_bidi_open_tests.rs");
+}

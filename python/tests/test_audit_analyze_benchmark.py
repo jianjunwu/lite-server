@@ -1,10 +1,7 @@
-"""Audit tests for analyze/benchmark P0–P2 implementation (commits 7100943..02b8ece).
+"""Regression tests for analyze/benchmark implementation.
 
 Each test demonstrates a confirmed defect by FAILING against the current code.
-These tests do NOT modify any implementation code. Findings are numbered A1..A10
-and cross-referenced with the audit report.
-
-Plan reference: .claude/analyze-benchmark-optimization.research.md
+These tests do NOT modify any implementation code.
 """
 
 import asyncio
@@ -73,11 +70,11 @@ def _fake_httpx(status_code=200):
 
 
 # ---------------------------------------------------------------------------
-# A1 — version-directory symlink escapes the path whitelist (P0, security)
+# Version-directory symlink escapes the path whitelist
 # ---------------------------------------------------------------------------
 
 class TestAuditA1_VersionDirSymlinkEscape:
-    """A1 (P0): docs promise '..'/symlink escapes are rejected with exit 2, but
+    """Docs promise '..'/symlink escapes are rejected with exit 2, but
     only the MODEL dir is resolve()+checked.  A symlinked VERSION dir
     (model/1 -> /outside) is followed silently, and the outside config.yaml
     content ends up embedded in the JSON report (report.config)."""
@@ -101,11 +98,11 @@ class TestAuditA1_VersionDirSymlinkEscape:
 
 
 # ---------------------------------------------------------------------------
-# A2 — missing model.py (non-ensemble) yields no error finding (P1)
+# Missing model.py (non-ensemble) yields no error finding
 # ---------------------------------------------------------------------------
 
 class TestAuditA2_MissingModelPyPasses:
-    """A2 (P1): the server scanner SKIPS version dirs without model.py (unless
+    """The server scanner SKIPS version dirs without model.py (unless
     the config has an `ensemble` key) — such a model can never be served.
     analyze however records only files.has_model_py=False and emits no
     error-severity finding, so the CI gate passes an unloadable model."""
@@ -125,11 +122,11 @@ class TestAuditA2_MissingModelPyPasses:
 
 
 # ---------------------------------------------------------------------------
-# A3 — open-loop (--rate) + fixed count (--requests) sends zero requests (P1)
+# Open-loop (--rate) + fixed count (--requests) sends zero requests
 # ---------------------------------------------------------------------------
 
 class TestAuditA3_OpenLoopFixedCount:
-    """A3 (P1): engine.run(rate=R, total_requests=N, duration=None) routes to
+    """Engine.run(rate=R, total_requests=N, duration=None) routes to
     _run_open_loop(duration or 0.0) — the deadline is 'now', the dispatch loop
     never runs, and zero requests are sent.  The CLI accepts this flag combo
     (--rate is outside the --duration/--requests mutex group) and then reports
@@ -151,14 +148,14 @@ class TestAuditA3_OpenLoopFixedCount:
 
 
 # ---------------------------------------------------------------------------
-# A4 — sweep mode bypasses the threshold gate (and --export) (P1)
+# Sweep mode bypasses the threshold gate (and --export)
 # ---------------------------------------------------------------------------
 
 class TestAuditA4_SweepSkipsGate:
-    """A4 (P1): _cmd_benchmark returns early for sweep mode, so the
+    """_cmd_benchmark returns early for sweep mode, so the
     --max-error-rate/--max-p99 gate (exit 99) and the --export writer are never
     reached.  A CI gate combined with a concurrency sweep is silently
-    meaningless — the exact anti-pattern the plan cites k6 for."""
+    meaningless — the exact anti-pattern k6 warns about."""
 
     def test_control_sweep_skips_threshold_gate(self, capsys):
         async def run_one(c):
@@ -173,11 +170,11 @@ class TestAuditA4_SweepSkipsGate:
 
 
 # ---------------------------------------------------------------------------
-# A5 — sweep where every level completes zero requests exits 0 (P1)
+# Sweep where every level completes zero requests exits 0
 # ---------------------------------------------------------------------------
 
 class TestAuditA5_SweepAllFailExit0:
-    """A5 (P1): single-run mode treats 'no requests completed' as exit 1, but
+    """Single-run mode treats 'no requests completed' as exit 1, but
     sweep mode breaks out of the level loop and falls through to `return 0`
     when every level completed zero requests (e.g. server down)."""
 
@@ -190,12 +187,12 @@ class TestAuditA5_SweepAllFailExit0:
 
 
 # ---------------------------------------------------------------------------
-# A6 — CLI lets engine ValueError escape as a traceback instead of exit 2 (P2)
+# CLI lets engine ValueError escape as a traceback instead of exit 2
 # ---------------------------------------------------------------------------
 
 class TestAuditA6_CliArgValidationCrash:
-    """A6 (P2): the engine validates concurrency/rate and raises ValueError
-    (regression-covered by test_audit_analyzer B1/B2), but _cmd_benchmark never
+    """The engine validates concurrency/rate and raises ValueError
+    (regression-covered by test_audit_analyzer), but _cmd_benchmark never
     translates it — the user gets an unhandled traceback instead of the
     documented exit code 2 ('argument/payload error')."""
 
@@ -211,16 +208,16 @@ class TestAuditA6_CliArgValidationCrash:
 
 
 # ---------------------------------------------------------------------------
-# A7 — open-loop with unsustainable target rate stays silent (P1)
+# Open-loop with unsustainable target rate stays silent
 # ---------------------------------------------------------------------------
 
 class TestAuditA7_OpenLoopSilentOverload:
-    """A7 (P1): when the client cannot sustain --rate (semaphore saturated /
-    dispatch behind schedule), requests queue at the generator and the
-    measured latencies silently re-introduce coordinated omission.  The
-    plan's honesty principle ('测量不充分必须显式 warning') and its
-    '计划 vs 实际发出数' requirement produce no warning and no achieved-rate
-    field in the report."""
+    """When the client cannot sustain --rate (semaphore saturated / dispatch
+    behind schedule), requests queue at the generator and the measured
+    latencies silently re-introduce coordinated omission.  The honesty
+    principle ('insufficient measurement must warn explicitly') and its
+    'planned vs actually emitted count' requirement produce no warning and no
+    achieved-rate field in the report."""
 
     @pytest.mark.asyncio
     async def test_pure_open_loop_unsustainable_rate_no_warning(self):
@@ -240,20 +237,20 @@ class TestAuditA7_OpenLoopSilentOverload:
 
 
 # ---------------------------------------------------------------------------
-# A8 — --deep is doubly broken: generated script is a SyntaxError, and the
-#      runtime introspection (if it ever ran) suppresses LS001 (P1)
+# --deep is doubly broken: generated script is a SyntaxError, and the
+#      runtime introspection (if it ever ran) suppresses LS001
 # ---------------------------------------------------------------------------
 
 class TestAuditA8_DeepBroken:
-    """A8 (P1): two stacked defects make --deep (commit f308e7a) unusable.
+    """Two stacked defects make --deep unusable.
 
-    A8a: _DEEP_IMPORT_SCRIPT embeds json.dumps(sys.path) — which contains
+    _DEEP_IMPORT_SCRIPT embeds json.dumps(sys.path) — which contains
     double quotes — inside a double-quoted Python string literal.  The
     generated script is ALWAYS a SyntaxError, so every --deep run ends in
     LS203 'deep import failed' (and the report still claims
     executed_user_code=true although model code never ran).
 
-    A8b: behind that, the introspection collects methods via
+    Behind that, the introspection collects methods via
     getattr(_obj, name) and only filters __isabstractmethod__ — but
     LitAPI.predict is NOT abstract (it raises NotImplementedError when
     called).  The faithful subprocess output for a class overriding only
@@ -262,7 +259,7 @@ class TestAuditA8_DeepBroken:
     """
 
     def test_data_deep_generated_script_is_syntax_error(self):
-        """The script _deep_import_analysis spawns must compile (A8a: fixed by
+        """The script _deep_import_analysis spawns must compile (fixed by
         passing sys.path JSON via argv instead of string interpolation)."""
         from lite_server.analyzer.static import _DEEP_IMPORT_SCRIPT
 
@@ -276,7 +273,7 @@ class TestAuditA8_DeepBroken:
         compile(code, "<deep>", "exec")  # must succeed after fix
 
     def test_data_deep_inherited_predict_false_implemented(self, tmp_path):
-        """A8b fixed: deep import only reports methods from the class's own
+        """Fixed: deep import only reports methods from the class's own
         __dict__ (plus repo-internal intermediate bases), not inherited
         LitAPI defaults.  A class overriding only setup must still raise
         LS001 because predict is not implemented."""
@@ -307,15 +304,15 @@ class TestAuditA8_DeepBroken:
 
 
 # ---------------------------------------------------------------------------
-# A9 — non-UTF-8 config.yaml / requirements.txt crash the analysis (P2)
+# non-UTF-8 config.yaml / requirements.txt crash the analysis
 # ---------------------------------------------------------------------------
 
 class TestAuditA9_NonUtf8FilesCrash:
-    """A9 (P2): read_text(encoding='utf-8') on config.yaml / requirements.txt
+    """read_text(encoding='utf-8') on config.yaml / requirements.txt
     is only guarded against yaml.YAMLError / InvalidRequirement — a non-UTF-8
     file raises UnicodeDecodeError out of analyze_model, so the CLI dies with
     a traceback instead of an LS004/LS104 finding or a clean exit 2
-    ('文件不可解析' per the exit-code protocol)."""
+    ('file not parseable' per the exit-code protocol)."""
 
     def test_data_config_non_utf8_crashes(self, tmp_path):
         vdir = tmp_path / "m" / "1"
@@ -345,11 +342,11 @@ class TestAuditA9_NonUtf8FilesCrash:
 
 
 # ---------------------------------------------------------------------------
-# A10 — benchmark export misses plan-mandated contract fields (P2)
+# Benchmark export misses contract fields
 # ---------------------------------------------------------------------------
 
 class TestAuditA10_ExportContractGaps:
-    """A10 (P2): plan §4.2.2 defines the JSON export as the authoritative
+    """Defines the JSON export as the authoritative
     record containing a timestamp, stddev in the latency stats, and the
     payload source in the config metadata.  None of the three are written."""
 
@@ -374,12 +371,12 @@ class TestAuditA10_ExportContractGaps:
 
 
 # ---------------------------------------------------------------------------
-# D1 — docs lag the CLI: P2 flags and rule IDs undocumented (P1, docs sync)
+# Docs lag the CLI: flags and rule IDs undocumented
 # ---------------------------------------------------------------------------
 
 class TestAuditD1_DocsCliSync:
-    """D1 (P1): docs/cli.md and docs/zh/cli.md (commit d8181b7) predate the
-    P2 feature commits (f308e7a, 02b8ece) and were never updated — the
+    """docs/cli.md and docs/zh/cli.md predate the
+    feature commits and were never updated — the
     following shipped flags/rules are absent from both language versions."""
 
     @pytest.mark.parametrize("flag", [

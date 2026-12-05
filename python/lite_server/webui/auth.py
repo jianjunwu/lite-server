@@ -486,7 +486,7 @@ class UserStore:
         _logger.info("action=%s actor=%s target=%s ip=%s detail=%s",
                      action, actor, target, ip, detail)
 
-    # ---- ownership records (M2, see ownership.py) ----
+    # ---- ownership records ----
 
     def version_owner(self, instance_id: str, model: str, version: str) -> str | None:
         row = self._db.query_one(
@@ -545,7 +545,7 @@ class UserStore:
         self._db.execute(
             "DELETE FROM model_grants WHERE instance_id = ?", (instance_id,))
 
-    # ---- per-instance role grants (M2) ----
+    # ---- per-instance role grants ----
 
     def effective_role(self, username: str, global_role: str, instance_id: str) -> str:
         """Grant overrides the global role on one instance; no row = global."""
@@ -576,7 +576,7 @@ class UserStore:
             "DELETE FROM instance_grants WHERE username = ? AND instance_id = ?",
             (username, instance_id))
 
-    # ---- per-model ACL (M3) ----
+    # ---- per-model ACL ----
 
     def model_grant(self, username: str, instance_id: str, model: str) -> str | None:
         row = self._db.query_one(

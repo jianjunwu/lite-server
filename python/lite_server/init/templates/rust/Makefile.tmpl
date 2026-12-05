@@ -1,0 +1,19 @@
+BIN := {{BIN}}
+VERSION_DIR := model_repo/{{MODEL}}/1
+
+.PHONY: build run clean
+
+# build compiles the worker, then deploy.py copies it into the version
+# directory under a content-addressed name and switches config.yaml's
+# backend_executable line. A running server picks up the config change via
+# its file watcher and reloads the model; a stopped server just reads the
+# new config on the next start.
+build:
+	cargo build --release
+	python deploy.py --binary target/release/$(BIN) --version-dir $(VERSION_DIR)
+
+run: build
+	lite-server serve --config server.yaml
+
+clean:
+	cargo clean

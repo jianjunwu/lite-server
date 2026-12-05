@@ -1,10 +1,13 @@
-//! Defect pin (2026-10-16 bug hunt): the readiness surfaces and the
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
+//! Defect pin: the readiness surfaces and the
 //! request-path gate must never disagree about whether a version serves.
 //!
-//! The original defect: `reconcile_version_status` (`src/worker/health.rs`)
+//! The original defect: `reconcile_version_status` (`crates/engine/src/worker/health.rs`)
 //! flipped a version to `Degraded` as soon as ONE worker was ejected — the
 //! ordinary outcome of the outlier breaker, whose default budget is 3
-//! consecutive errors (`src/config.rs`, `ejection_error_threshold`), reconciled
+//! consecutive errors (`crates/engine/src/config.rs`, `ejection_error_threshold`), reconciled
 //! every 15s. Four places documented `Degraded` as "still takes traffic"
 //! (`VersionStatus::Degraded`'s own doc, `sync_grpc_health`, `has_serving`,
 //! `active_version_is_ready`), while every request gate asked the strict
@@ -14,7 +17,7 @@
 //! request re-warms the slot lazily" — could not run either, because no request
 //! could get past the gate to re-warm.
 //!
-//! The agreed resolution (user decision) was to SPLIT the state rather than
+//! The agreed resolution was to SPLIT the state rather than
 //! widen the gate:
 //!   - `Impaired` (new) = some workers ejected, the rest still serving. What a
 //!     partially-impaired version now becomes. Request gates accept it.
@@ -77,7 +80,7 @@ fn readiness_and_the_request_gate_agree_on_every_state() {
         let entry = status_report
             .entries
             .iter()
-            .find(|e| e.name == "m" && e.version == "1")
+            .find(|e| e.name.as_str() == "m" && e.version.as_str() == "1")
             .expect("the registered version must appear in server_status");
         assert_eq!(
             entry.status, status,

@@ -1,4 +1,7 @@
-//! §6.4 / §7.5 acceptance bench for the tensor/bytes v2 change:
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
+//! Acceptance bench for the tensor/bytes v2 change:
 //! the "extractor + payload preparation" segment (body already aggregated →
 //! `meta.payload` ready), v1 (`from_slice::<Value>` + `to_vec`) vs v2
 //! (`&RawValue` zero-copy validation + `Bytes` refcount clone).
@@ -20,10 +23,10 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
-        System.alloc(l)
+        unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
+        unsafe { System.dealloc(p, l) }
     }
 }
 #[global_allocator]
@@ -70,8 +73,8 @@ fn v2_validate_forward(body: &Bytes) -> Bytes {
     black_box(body.clone())
 }
 
-/// Triton Binary body(阶段 1):JSON 头(单 input 声明 size == target)+
-/// target 字节二进制尾。
+/// Triton Binary body (stage 1): JSON header (a single input declares
+/// size == target) + target bytes as the binary tail.
 fn triton_binary_body(target: usize) -> (Bytes, usize) {
     let head = format!(
         r#"{{"inputs":[{{"name":"x","shape":[1],"datatype":"FP32","parameters":{{"binary_data_size":{target}}}}}]}}"#,
@@ -81,8 +84,8 @@ fn triton_binary_body(target: usize) -> (Bytes, usize) {
     (Bytes::from(v), head.len())
 }
 
-/// 阶段 1 切分路径:`&RawValue` 校验 JSON 头 + `Bytes::slice` 视图切分
-/// (零拷贝)。与 extractor 的 TritonBinary 分支同一成本形态。
+/// Stage 1 split path: `&RawValue` validates the JSON header + `Bytes::slice`
+/// view split (zero-copy). Same cost shape as the extractor's TritonBinary branch.
 fn triton_binary_split(body: &Bytes, head_len: usize) -> (Bytes, Bytes) {
     serde_json::from_slice::<&serde_json::value::RawValue>(black_box(&body[..head_len])).unwrap();
     let head = body.slice(..head_len);
@@ -90,21 +93,24 @@ fn triton_binary_split(body: &Bytes, head_len: usize) -> (Bytes, Bytes) {
     (black_box(head), black_box(tail))
 }
 
-/// 信封形状 body(阶段 2,P2.1):`{"inputs":[{"name","shape","datatype","data"}]}`
-/// ——T2 判定命中路径的成本形态。
+/// Envelope-shaped body (stage 2):
+/// `{"inputs":[{"name","shape","datatype","data"}]}` — the cost shape of the T2
+/// detection hit path.
 fn envelope_payload(target: usize) -> Bytes {
     let inner = json_payload(target); // {"data":[0,1,...]}
     let inner_str = String::from_utf8(inner).unwrap();
-    // 去掉外层 {} 后作为 input 对象的成员嵌入
+    // Strip the outer {} and embed the members as an input object
     let inner_members = &inner_str[1..inner_str.len() - 1];
     Bytes::from(format!(
         r#"{{"inputs":[{{"name":"a","shape":[1],"datatype":"FP32",{inner_members}}}]}}"#
     ))
 }
 
-/// T2 信封双条件探针(复刻 src/protocol/detect.rs 的部分反序列化结构;
-/// bench 为独立 crate,无法引用 pub(crate) 项)。门禁:< 2× 既有 &RawValue
-/// 校验(全 DOM 物化是新成本;部分反序列化近零分配)。
+/// Envelope two-condition probe (replicates the partial-deserialization
+/// structure in crates/transport-http/src/protocol/detect.rs; benches are a separate crate and cannot
+/// reference pub(crate) items). Gate: < 2x the existing &RawValue validation
+/// (full DOM materialization is the new cost; partial deserialization is nearly
+/// allocation-free).
 #[derive(serde::Deserialize)]
 struct BenchEnvelopeProbe<'a> {
     #[serde(borrow, default)]
@@ -164,7 +170,8 @@ fn bench_extractor(c: &mut Criterion) {
     }
     group.finish();
 
-    // 阶段 1(批次 1):Triton Binary 切分——8MB 档无退化 + 零拷贝断言。
+    // Stage 1: Triton Binary split — no regression at the 8 MB tier
+    // plus the zero-copy assertion.
     let mut triton = c.benchmark_group("triton_binary");
     triton
         .sample_size(20)
@@ -183,7 +190,8 @@ fn bench_extractor(c: &mut Criterion) {
     }
     triton.finish();
 
-    // 阶段 2(批次 2):T2 信封判定成本门禁——< 2× 既有 &RawValue 校验。
+    // Stage 2: envelope detection cost gate — < 2x the existing
+    // &RawValue validation.
     let mut t2 = c.benchmark_group("t2_envelope");
     t2.sample_size(20)
         .warm_up_time(std::time::Duration::from_secs(1))
@@ -211,7 +219,8 @@ fn bench_extractor(c: &mut Criterion) {
     }
     t2.finish();
 
-    // 零拷贝断言(结构性,一次):8MB 档切片视图必须与原始缓冲同一指针。
+    // Zero-copy assertion (structural, once): the 8 MB slice views must share
+    // the original buffer pointer.
     {
         let (body, head_len) = triton_binary_body(8usize << 20);
         let (head, tail) = triton_binary_split(&body, head_len);

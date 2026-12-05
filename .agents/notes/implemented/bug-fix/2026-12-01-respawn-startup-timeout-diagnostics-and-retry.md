@@ -31,7 +31,7 @@ its stderr pipe reaches EOF instead of waiting out the drain deadline), retain
 the bounded stderr tail with the existing `drain_worker_stderr`, and attach it
 — plus any partial ready line — to the `InferenceTimeout` error.
 Implementation: `startup_timeout_message` and the timeout branch of
-`respawn_worker_inner` in [process.rs](../../../../src/worker/process.rs).
+`respawn_worker_inner` in [process.rs](../../../../crates/engine/src/worker/process.rs).
 
 **Bounded self-heal.** A failed respawn on the serial listener schedules up to
 `respawn_max_retries` retries (a per-model config field, default 2, `0`
@@ -92,7 +92,7 @@ nothing for a genuinely failed replacement, and leaves the diagnostics gap
 
 ## Verification
 
-Unit tests in `src/worker/process.rs`:
+Unit tests in `crates/engine/src/worker/process.rs`:
 
 - `startup_timeout_surfaces_replacement_stderr` — the hung replacement's
   stderr marker must appear in the timeout error.

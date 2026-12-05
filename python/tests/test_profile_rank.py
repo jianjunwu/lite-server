@@ -1,5 +1,5 @@
 """rank: constraint filtering per scenario face, objective legality matrix,
-objective ranking, improvement percentages, config diff (plan §2.7/§2.8)."""
+objective ranking, improvement percentages, config diff."""
 
 import pytest
 

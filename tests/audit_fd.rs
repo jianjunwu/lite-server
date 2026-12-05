@@ -1,33 +1,35 @@
-//! Audit evidence tests — .claude/functional-defects-plan.md P1/P2 deep audit
-//! (2026-08-14). Each test was a failing repro at audit time; all confirmed
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
+//! Evidence tests. Each test was a failing repro originally; all confirmed
 //! defects are now fixed and the tests pin the fixed behavior. The passing
-//! F-10(a)/F-15 tests document NOT-REPRODUCED verdicts (evidence or
+//! tests document NOT-REPRODUCED verdicts (evidence or
 //! discriminative probe).
 //!
-//! Defect summary (plan IDs; in-crate repros live next to the code):
-//! - F-01 (lib, src/grpc/mod.rs)  keepalive interval/timeout 0 reach hyper
-//! - F-02 (fd_b)                  invalid JSON worker response silently 200 + {}
-//! - F-03 (fd_b)                  auth/rate-limit after model existence check
-//! - F-04 (fd_c)                  ka=0 middleware rewrites the 101 WS upgrade
-//! - F-06 (fd_c)                  over-limit body -> 500, not 413 / 404
-//! - F-09 (lib, src/http/handlers/bidi.rs)  bad frame skips D4 Close
-//! - F-10(b) (fd_d)               per-chunk lossy UTF-8 -> U+FFFD across chunks
-//! - F-10(a) (fd_d)               NOT-REPRODUCED: axum 0.7.9 Event::data splits \n
-//! - B16 (fd_d, adjacent)         chunk with bare \r panics the SSE forward task
-//! - F-11 (lib, src/grpc/rpc/decoupled.rs)  deadline/idle reclaim silent EOF
-//! - F-12 (fd_a)                  http2_max_frame_size out of range unvalidated
-//! - F-13 (lib, src/grpc/admin.rs) download open failure -> OK + zero chunks
-//! - F-14 (fd_e)                  ZMQ bind failure not surfaced to the caller
-//! - F-15 (fd_e)                  NOT-REPRODUCED: libzmq discards stale PAIR frames
-//! - F-17 (fd_e)                  KServe fallback always renders Legacy error body
-//! - F-18 (fd_b)                  channel closed: HTTP 504 vs gRPC Internal
+//! Defect summary (in-crate repros live next to the code):
+//! - (lib, crates/transport-grpc/src/grpc/mod.rs) keepalive interval/timeout 0 reach hyper
+//! - invalid JSON worker response silently 200 + {}
+//! - auth/rate-limit after model existence check
+//! - ka=0 middleware rewrites the 101 WS upgrade
+//! - over-limit body -> 500, not 413 / 404
+//! - (lib, crates/transport-http/src/http/handlers/bidi.rs) bad frame skips Close
+//! - per-chunk lossy UTF-8 -> U+FFFD across chunks
+//! - NOT-REPRODUCED: axum 0.7.9 Event::data splits \n
+//! - (fd_d, adjacent) chunk with bare \r panics the SSE forward task
+//! - (lib, crates/transport-grpc/src/grpc/rpc/decoupled.rs) deadline/idle reclaim silent EOF
+//! - http2_max_frame_size out of range unvalidated
+//! - (lib, crates/transport-grpc/src/grpc/admin.rs) download open failure -> OK + zero chunks
+//! - ZMQ bind failure not surfaced to the caller
+//! - NOT-REPRODUCED: libzmq discards stale PAIR frames
+//! - KServe fallback always renders Legacy error body
+//! - channel closed: HTTP 504 vs gRPC Internal
 //!
-//! The in-crate repros (F-01/F-09/F-11/F-13) need private access and live in
+//! The in-crate repros need private access and live in
 //! the corresponding `#[cfg(test)] mod tests` blocks.
 
 mod fd_a {
-    //! F-12: `grpc.http2_max_frame_size` is forwarded to the h2 builder without
-    //! any range check (src/grpc/mod.rs make_builder). h2 0.4.14 hard-asserts
+    //! `grpc.http2_max_frame_size` is forwarded to the h2 builder without
+    //! any range check (crates/transport-grpc/src/grpc/mod.rs make_builder). h2 0.4.14 hard-asserts
     //! `16_384 <= val <= 16_777_215` (`Settings::set_max_frame_size`,
     //! frame/settings.rs:91 — a plain `assert!`, active in release builds) when
     //! the first connection initializes, so an out-of-range config value (e.g.
@@ -38,7 +40,7 @@ mod fd_a {
 
     #[test]
     fn test_f12_http2_max_frame_size_out_of_range_must_fail_validate() {
-        // F-12: h2's legal range is [16384, 16777215]; anything outside panics on
+        // h2's legal range is [16384, 16777215]; anything outside panics on
         // the first connection (h2 assert). Config must reject it at startup.
         for bad in ["20000000", "0"] {
             let cfg: Config =
@@ -53,7 +55,7 @@ mod fd_a {
 }
 
 mod fd_b {
-    //! F-02 / F-03 / F-18 (inference handler surface). FAIL on current code.
+    //! (inference handler surface). Regression lock: it failed before the fix.
     //! Harness mirrors tests/audit_middleware.rs and the handler tests.
 
     use bytes::Bytes;
@@ -91,12 +93,11 @@ mod fd_b {
 
     fn test_cx(request_id: &str, client_ip: &str) -> RequestContext {
         RequestContext {
-            request_id: request_id.to_string(),
+            request_id: lite_server::request_context::RequestId::try_new(request_id).unwrap(),
             client_ip: client_ip.to_string(),
             trace_cx: opentelemetry::Context::new(),
             protocol: lite_server::callback::Protocol::Http,
             principal: None,
-            api_protocol: None,
         }
     }
 
@@ -191,7 +192,7 @@ mod fd_b {
         );
     }
 
-    /// Queue config for the audit tests: single-request batches, no health
+    /// Queue config for these tests: single-request batches, no health
     /// checker, no queue-timeout rejection (deterministic collector behavior).
     fn audit_queue_config() -> ModelConfig {
         ModelConfig {
@@ -201,7 +202,7 @@ mod fd_b {
         }
     }
 
-    // ===== F-02: invalid JSON from a worker declaring application/json is
+    // ===== invalid JSON from a worker declaring application/json is
     // silently replaced with 200 + {} =====
 
     /// Fake worker: replies to every request with invalid JSON bytes while
@@ -239,9 +240,9 @@ mod fd_b {
         })
     }
 
-    /// F-02 (functional-defects-plan.md:24): a parse failure is not an error
+    /// A parse failure is not an error
     /// path but a "tolerant" one — `serde_json::from_slice(&single.data)
-    /// .unwrap_or(json!({}))` (inference.rs:431) fabricates 200 + empty object
+    /// .unwrap_or(json!({}))` (crates/transport-http/src/http/handlers/inference.rs) fabricates 200 + empty object
     /// from corrupt worker output. A response declaring application/json must
     /// be parsed strictly; failure should surface as 502. Expect 502, got 200.
     #[tokio::test]
@@ -256,7 +257,7 @@ mod fd_b {
                 "m",
                 "1",
                 vec![WorkerInfo {
-                    worker_id: 0,
+                    worker_id: 0.into(),
                     device: "cpu".to_string(),
                     endpoint: endpoint.clone(),
                     pid: None,
@@ -278,7 +279,7 @@ mod fd_b {
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         // run_infer surfaces handler errors via Err(ProtocolError) — the
-        // wire status is what matters (same Result handling as the F-03 test).
+        // wire status is what matters (same Result handling as the test).
         let result = run_infer(
             state,
             "m".to_string(),
@@ -287,6 +288,7 @@ mod fd_b {
             axum::http::HeaderMap::new(),
             RequestBody::Json(Bytes::from_static(b"{\"input\": 1}")),
             test_cx("f02", "10.0.0.1"),
+            lite_server::request_context::ProtocolHint::default(),
         )
         .await;
         let status = match result {
@@ -297,17 +299,17 @@ mod fd_b {
         assert_eq!(
             status,
             axum::http::StatusCode::BAD_GATEWAY,
-            "F-02: a worker response declaring application/json but containing invalid JSON \
+            "a worker response declaring application/json but containing invalid JSON \
              must surface as 502 Bad Gateway, not a silent 200 + empty object"
         );
     }
 
-    // ===== F-03: auth/rate-limit run after the model-existence check
+    // ===== auth/rate-limit run after the model-existence check
     // (existence probe + rate-limit bypass) =====
 
-    /// F-03 (functional-defects-plan.md:30): on the HTTP side the registry
-    /// check (inference.rs:201-210) runs BEFORE enforce_auth /
-    /// enforce_rate_limit (:213-214), and the middleware layer has no auth — an
+    /// On the HTTP side the registry
+    /// check (crates/transport-http/src/http/handlers/inference.rs) runs BEFORE enforce_auth
+    /// enforce_rate_limit (213-214), and the middleware layer has no auth — an
     /// unauthenticated request for a nonexistent model gets 404 (ModelNotFound)
     /// instead of 401, exposing whether a model exists / is loaded. Expect 401,
     /// got 404.
@@ -326,6 +328,7 @@ mod fd_b {
             axum::http::HeaderMap::new(),
             RequestBody::Json(Bytes::from_static(b"{}")),
             test_cx("f03", "10.0.0.1"),
+            lite_server::request_context::ProtocolHint::default(),
         )
         .await;
 
@@ -336,15 +339,15 @@ mod fd_b {
         assert_eq!(
             status,
             axum::http::StatusCode::UNAUTHORIZED,
-            "F-03: unauthenticated request for an unknown model must be 401 (auth must \
+            "unauthenticated request for an unknown model must be 401 (auth must \
              precede model existence lookup), not 404 — the 404-vs-401 differential \
              leaks model existence"
         );
     }
 
-    /// F-03 (functional-defects-plan.md:30): the gRPC side also passes
-    /// is_ready/get (infer.rs:77-84) before enforce_auth_grpc (:85); an unknown
-    /// model is rejected with NotFound at version resolution (:71), so the
+    /// The gRPC side also passes
+    /// is_ready/get (crates/transport-grpc/src/grpc/rpc/infer.rs) before enforce_auth_grpc (85); an unknown
+    /// model is rejected with NotFound at version resolution (71), so the
     /// NotFound-vs-Unauthenticated differential exposes model existence. Expect
     /// Unauthenticated, got NotFound.
     #[tokio::test]
@@ -366,15 +369,15 @@ mod fd_b {
         assert_eq!(
             err.code(),
             tonic::Code::Unauthenticated,
-            "F-03: gRPC auth must precede model resolution — expect Unauthenticated for an \
+            "gRPC auth must precede model resolution — expect Unauthenticated for an \
              unknown model, not NotFound"
         );
     }
 
-    // ===== F-18: the same "response channel closed" event is HTTP 504 vs
+    // ===== the same "response channel closed" event is HTTP 504 vs
     // gRPC Internal =====
 
-    /// F-18 (functional-defects-plan.md:106): when a worker crash/recycle
+    /// When a worker crash/recycle
     /// closes the response channel, HTTP mapped 504 InferenceTimeout while
     /// gRPC mapped Status::internal — the same upstream-death event drove
     /// opposite client retry policies. Fixed mapping: HTTP 502 Bad Gateway +
@@ -414,18 +417,18 @@ mod fd_b {
         assert_eq!(
             err.code(),
             tonic::Code::Unavailable,
-            "F-18: response channel closed (worker crash/recycle) must map to Unavailable \
+            "response channel closed (worker crash/recycle) must map to Unavailable \
              (upstream unavailable, HTTP 502/504 family parity), not Internal"
         );
     }
 }
 
-/// F-04 / F-06: drive the real server in-process over a unix socket
+/// Drive the real server in-process over a unix socket
 /// (lite_server::http::start_http_server) with keepalive_timeout = 0.
 ///
-/// F-07 (accept-error tolerance) has no test seam: serve_unix's accept error
+/// (accept-error tolerance) has no test seam: serve_unix's accept error
 /// cannot be injected without a failpoint and no error-classification logic
-/// exists to unit-test — see the audit report.
+/// exists to unit-test.
 #[cfg(unix)]
 mod fd_c {
     use lite_server::callback::CallbackRunner;
@@ -445,7 +448,7 @@ mod fd_c {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    /// route_fallback's body cap (ROUTE_BODY_LIMIT, src/http/mod.rs) + 1 byte.
+    /// route_fallback's body cap (ROUTE_BODY_LIMIT, crates/transport-http/src/http/mod.rs) + 1 byte.
     const OVER_LIMIT_BODY: usize = 10 * 1024 * 1024 + 1;
 
     struct TestDeps {
@@ -464,7 +467,7 @@ mod fd_c {
 
     fn build_deps(sock: &Path, registry: Option<Arc<ModelRegistry>>) -> TestDeps {
         let mut config = Config::default();
-        // ka=0 enables disable_keepalive_middleware (src/http/mod.rs:389) — F-04.
+        // Ka=0 enables disable_keepalive_middleware (crates/transport-http/src/http/mod.rs).
         config.server.keepalive_timeout = 0.0;
         config.server.host = format!("unix:{}", sock.display());
         let registry = registry.unwrap_or_else(|| Arc::new(ModelRegistry::new()));
@@ -492,8 +495,12 @@ mod fd_c {
         tokio::task::JoinHandle<()>,
     ) {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let listener = lite_server::http::HttpListener::bind(&deps.config.server)
+            .await
+            .expect("bind test listener");
         let options = HttpServerOptions {
             config: deps.config,
+            listener,
             registry: deps.registry,
             worker_manager: deps.worker_manager,
             inference_queue: deps.inference_queue,
@@ -523,7 +530,7 @@ mod fd_c {
     /// Send one raw HTTP/1.1 request over the unix socket and return
     /// (status code, response head). Read stops at the end of the head.
     ///
-    /// The server may legitimately reject early (F-06: 404/413 decided before
+    /// The server may legitimately reject early (404/413 decided before
     /// the body is read) and close while the client is still writing a large
     /// body — a broken pipe on write is the expected signature of that
     /// correct behavior, and the already-sent response head stays readable.
@@ -563,7 +570,7 @@ mod fd_c {
         (status, head)
     }
 
-    /// F-04: with keepalive_timeout=0 the keepalive-disable middleware rewrites
+    /// With keepalive_timeout=0 the keepalive-disable middleware rewrites
     /// `Connection: close` onto EVERY response — including the 101 WS upgrade
     /// handshake. RFC 6455 §4.2.2 requires the Upgrade token in the 101
     /// response's Connection header; `Connection: close` fails the handshake.
@@ -604,9 +611,9 @@ mod fd_c {
         );
     }
 
-    /// F-06: a body over ROUTE_BODY_LIMIT (10 MiB) on a MATCHED custom @route is
-    /// mapped to `AppError::Internal` -> 500 in route_fallback (src/http/mod.rs
-    /// lines 87-92) instead of 413 Payload Too Large.
+    /// A body over ROUTE_BODY_LIMIT (10 MiB) on a MATCHED custom @route is
+    /// mapped to `AppError::Internal` -> 500 in route_fallback
+    /// (crates/transport-http/src/http/mod.rs) instead of 413 Payload Too Large.
     /// Currently FAILS: the request returns 500.
     #[tokio::test]
     async fn test_f06_oversized_body_on_matched_custom_route_should_be_413() {
@@ -654,8 +661,8 @@ mod fd_c {
         );
     }
 
-    /// F-06: route_fallback reads the body (src/http/mod.rs line 87) BEFORE
-    /// checking whether a custom route exists (dispatch_custom_route, line 94),
+    /// route_fallback reads the body (crates/transport-http/src/http/mod.rs) BEFORE
+    /// checking whether a custom route exists (dispatch_custom_route),
     /// so an oversized body on an UNMATCHED @route path returns 500 instead of
     /// 404 (the route check must precede the body read).
     /// Currently FAILS: the request returns 500.
@@ -697,9 +704,9 @@ mod fd_c {
 }
 
 mod fd_d {
-    //! F-10 (SSE encoding surface).
+    //! (SSE encoding surface).
     //!
-    //! - F-10(a) NOT-REPRODUCED — the plan claims a worker chunk with an
+    //! - NOT-REPRODUCED — the report claims a worker chunk with an
     //!   embedded `\n` is written raw into `Event::data` and axum emits
     //!   `data: {text}\n\n`, splitting the event into an unprefixed line. On the
     //!   locked axum 0.7.9, `Event::data` itself splits `\n` into per-line
@@ -707,11 +714,11 @@ mod fd_d {
     //!   `memchr_split(b'\n', ...)` + `field("data", line)`), so the wire stays
     //!   well-formed — `test_f10_embedded_newline_does_not_corrupt_sse_wire`
     //!   below documents this and PASSES on current code.
-    //! - B16 ADJACENT (not in the plan): a chunk containing a bare `\r` PANICS
+    //! - ADJACENT: a chunk containing a bare `\r` PANICS
     //!   the SSE forward task — axum's `field()` asserts no CR/LF in a field
     //!   value (sse.rs:361-367) while `Event::data` only splits on `\n`.
-    //! - F-10(b) CONFIRMED — the non-ensemble SSE assembly
-    //!   (src/http/handlers/stream.rs) ran `String::from_utf8_lossy` per
+    //! - CONFIRMED — the non-ensemble SSE assembly
+    //!   (crates/transport-http/src/http/handlers/stream.rs) ran `String::from_utf8_lossy` per
     //!   chunk, so a multi-byte codepoint split across chunk boundaries became
     //!   U+FFFD twice; the ensemble path (`ensemble_chunk_utf8`) buffers the
     //!   incomplete tail and decodes one logical sequence. The fix extracted
@@ -723,9 +730,9 @@ mod fd_d {
     use futures::stream::once;
     use std::convert::Infallible;
 
-    /// F-10(b): a multi-byte UTF-8 codepoint split across two worker chunks must
+    /// A multi-byte UTF-8 codepoint split across two worker chunks must
     /// survive the chunk→SSE assembly. The old assembly
-    /// (src/http/handlers/stream.rs:591) ran `String::from_utf8_lossy` per
+    /// (crates/transport-http/src/http/handlers/stream.rs) ran `String::from_utf8_lossy` per
     /// chunk, so each half of a split codepoint was replaced with U+FFFD —
     /// proven by the pre-fix version of this test, which pinned that exact
     /// transform inline. The fix extracted a public seam
@@ -748,14 +755,14 @@ mod fd_d {
 
         assert!(
             assembled.contains('\u{00E9}'),
-            "F-10(b): per-chunk from_utf8_lossy replaced the split multi-byte \
+            "per-chunk from_utf8_lossy replaced the split multi-byte \
              codepoint with U+FFFD (got {assembled:?}); the assembly must buffer \
              the incomplete tail and decode one logical UTF-8 sequence (ensemble \
              parity, stream.rs ensemble_chunk_utf8)"
         );
     }
 
-    /// B16 (F-10(a) adjacent, not in the plan): axum 0.7.9's `Event::data`
+    /// Adjacent case: axum 0.7.9's `Event::data`
     /// splits on `\n` (sse.rs:180-191) but NOT on `\r`, and `field()`
     /// hard-asserts no CR/LF in a field value (sse.rs:361-367). A worker chunk
     /// containing a bare `\r` therefore PANICKED the SSE forward task (the
@@ -781,9 +788,9 @@ mod fd_d {
         );
     }
 
-    /// F-10(a) evidence: axum 0.7.9 `Event::data` splits embedded `\n` into
+    /// Evidence: axum 0.7.9 `Event::data` splits embedded `\n` into
     /// per-line `data:` fields itself, so a chunk containing `line1\nline2`
-    /// still produces a well-formed SSE wire — the plan's claim of a bare
+    /// still produces a well-formed SSE wire — the claimed bare
     /// unprefixed line does NOT reproduce. PASSES on current code (documents the
     /// verdict; the wire contract is pinned either way).
     #[tokio::test]
@@ -810,7 +817,7 @@ mod fd_d {
 }
 
 mod fd_e {
-    //! F-14 / F-15 / F-17 (F-13 lives in src/grpc/admin.rs mod tests — it
+    //! (lives in crates/transport-grpc/src/grpc/admin.rs mod tests — it
     //! needs the private gRPC admin harness).
 
     use axum::body::Body;
@@ -859,7 +866,7 @@ mod fd_e {
         ))
     }
 
-    /// F-14 (functional-defects-plan.md): a ZMQ bind failure (occupied
+    /// A ZMQ bind failure (occupied
     /// endpoint / path) only logs inside the actor thread —
     /// `WorkerZmqClient::new` still returns Ok, so the caller can never learn
     /// the worker socket is dead. Requests fail with a generic "ZMQ send:
@@ -910,14 +917,14 @@ mod fd_e {
         );
     }
 
-    /// F-15 (functional-defects-plan.md): the plan claims ZMQ PAIR retains
+    /// The report claims ZMQ PAIR retains
     /// frames queued on the bound socket after the peer dies and delivers
     /// them to a reconnecting peer (a stale-request replay hazard for
-    /// respawned workers, currently documented in worker/process.rs:441-449).
+    /// respawned workers, currently documented in crates/engine/src/worker/process.rs).
     /// Per libzmq 4.3.4 source and RFC 31 the bound PAIR socket destroys its
     /// queue when the peer disconnects and a fresh peer receives only new
     /// frames. This probe pins that contract at the socket seam. If it FAILS
-    /// at runtime, the F-15 replay hazard is real and this test is its repro.
+    /// at runtime, the replay hazard is real and this test is its repro.
     #[test]
     fn test_f15_pair_stale_frames_not_replayed_to_replacing_peer() {
         let ctx = zmq::Context::new();
@@ -968,16 +975,16 @@ mod fd_e {
         assert!(
             peer2.recv_bytes(zmq::DONTWAIT).is_err(),
             "bound PAIR must discard frames queued for the dead peer; the \
-             replacement received a stale frame (F-15 replay confirmed)"
+             replacement received a stale frame (replay confirmed)"
         );
     }
 
-    /// F-17 (functional-defects-plan.md): `route_fallback` /
+    /// `route_fallback`
     /// `method_not_allowed_fallback` have no request context, so every 404/405
     /// renders the Legacy error body `{"error": {"type":..., "message":...}}`
     /// — even for KServe V2 dataplane URLs, whose contract is the flat
-    /// `{"error": "<message>"}` body (src/protocol/kserve.rs). Red: the
-    /// fallbacks emit the nested Legacy shape on /v2/ paths.
+    /// `{"error": "<message>"}` body (crates/codec-kserve/src/render.rs). Red: the
+    /// fallbacks emit the nested Legacy shape on /v2 paths.
     #[tokio::test]
     async fn test_f17_kserve_prefix_fallback_uses_flat_error_body() {
         let tmp = unique_tmp("f17-fallback");

@@ -1,4 +1,7 @@
-//! Decisive test: `LitAPI.teardown()` (and the `before_teardown` /
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
+//! Decisive test: `LitAPI.teardown()` (and the `before_teardown`
 //! `after_teardown` callbacks) must run on graceful server shutdown.
 //!
 //! Regression guard for the teardown dead zone: workers were terminated with
@@ -26,9 +29,12 @@ fn lite_server_bin() -> std::path::PathBuf {
         .join("lite-server-core")
 }
 
+/// Port block 20100-20199 (model_repository_test owns 20000-20099).
 fn next_test_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(20000);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    static NEXT: AtomicU16 = AtomicU16::new(20100);
+    let p = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(p < 20200, "teardown port range 20100-20199 exhausted");
+    p
 }
 
 /// A model whose `teardown()` + callbacks append ordered lines to the marker

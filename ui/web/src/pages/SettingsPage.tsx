@@ -13,7 +13,7 @@ import type { InstanceInfo } from '../api/types';
 import { PageHeader } from '../components/PageHeader';
 import { MONO_FONT, STATUS_COLORS, dataTextStyle, TYPE } from '../theme';
 
-/** Instance management moved to /instances (hierarchy plan §6); this tab is
+/** Instance management moved to /instances; this tab is
  * an entry card so the form is not maintained twice. The tab slot stays to
  * keep old /settings?tab=instances bookmarks working. */
 function InstancesTab() {
@@ -747,7 +747,7 @@ function InvitesTab() {
   const invitesQuery = useQuery({ queryKey: ['bff', 'invites'], queryFn: invitesApi.list });
 
   const create = async (values: InviteFormValues) => {
-    // Coerce at the form boundary: the BFF parses raw JSON and calls int() /
+    // Coerce at the form boundary: the BFF parses raw JSON and calls int()
     // timedelta() on these, so a string (or a non-integer like "1.5") must
     // never be forwarded.
     const maxUses = Number(values.maxUses);

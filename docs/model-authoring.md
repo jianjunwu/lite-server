@@ -185,6 +185,10 @@ def encode_response(self, output):
     return {"prediction": output.tolist(), "confidence": float(output.max())}
 ```
 
+Rust backends get the same control through `WorkerResponse::text`/`html`/
+`redirect` and `encode_tensor` (see
+[Rust Worker Backends](rust-worker.md#response-helpers-and-raw-tensors)).
+
 ### Optional Methods
 
 #### `stream_predict(self, request)`
@@ -262,6 +266,10 @@ Notes:
   falls back to restarting the whole version.
 - Hot reloads of the same model/version are rate-limited by a 3-second
   cooldown (`tunables.hot_reload_cooldown_secs`).
+- Python source changes (`.py`) are **restart-only**: a live interpreter
+  cannot replace loaded code, so the worker reports `handled=false` even when
+  the hook returns a value and the server restarts the version. Weight and
+  config hot-swap through `on_file_changed` is unaffected.
 
 #### `teardown(self)`
 
@@ -447,6 +455,11 @@ callbacks:
   before the route handler, so `input_schema` rejects an invalid route body
   the same way, and `output_schema` validates the route's (complete)
   response payload.
+
+Rust backends get the same validation through
+`lite_server_worker::JsonSchemaValidator` (opt-in `json-schema` Cargo
+feature), registered statically on the builder instead of by class path —
+see [Rust Worker Backends](rust-worker.md#json-schema-validation).
 
 ### Policies
 
@@ -1016,6 +1029,10 @@ class MyModel(LitAPI):
 - **A/B testing**: different configs for different versions
 
 See [examples/07_custom_params](../examples/07_custom_params/) for a runnable demo.
+
+Rust workers read the same mapping through `ctx.config.settings` in `setup`
+(see [Rust Worker Backends](rust-worker.md#model-config)); unlike Python,
+Rust does not fall back to an empty config when the named file is missing.
 
 ## Logging
 

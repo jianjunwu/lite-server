@@ -1,0 +1,4 @@
+# Tests assert on fixtures and invariants; production paths are linted by the
+# workspace `unwrap_used`/`expect_used` deny (see Cargo.toml [workspace.lints]).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

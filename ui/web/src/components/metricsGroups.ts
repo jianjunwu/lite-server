@@ -4,7 +4,7 @@ import type { MetricKey } from './timelineChart';
 export interface ChartSpec {
   key: MetricKey;
   titleKey: string;
-  /** Draws alert threshold lines on this chart (plan §5 — migrated from
+  /** Draws alert threshold lines on this chart (migrated from
    * MetricsPage's thresholdsFor). */
   rule?: 'p99_ms' | 'queue_depth';
   yAxisName?: string;
@@ -12,10 +12,10 @@ export interface ChartSpec {
 
 export type MetricGroupKey = 'throughput' | 'latency' | 'queue' | 'resources' | 'health';
 
-/** Model-layer metric groups (plan §5): the single data source for the
+/** Model-layer metric groups: the single data source for the
  * model detail metrics tab, merged from MetricsPage's GROUP_CHARTS and the
  * old flat catalog. cpu_percent is deliberately absent — process-level, it
- * lives on the instance layer only (P1, one metric one home). */
+ * lives on the instance layer only (one metric one home). */
 export const METRIC_GROUPS: Record<MetricGroupKey, ChartSpec[]> = {
   throughput: [
     { key: 'qps', titleKey: 'metrics.qps' },

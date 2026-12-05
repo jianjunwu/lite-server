@@ -1,0 +1,23 @@
+{
+  "id": "error_status",
+  "kind": "http",
+  "capability": "error_status",
+  "request": {
+    "method": "POST",
+    "path": "/v2/models/echo/infer",
+    "headers": {"content-type": "application/json"},
+    "body": {"input": "reject"}
+  },
+  "expect": {
+    "status": 400,
+    "body": {
+      "error": {
+        "type": "invalid_request_error",
+        "code": "invalid_input",
+        "message": "input rejected by the model",
+        "param": "input"
+      }
+    }
+  },
+  "normalize": ["request_id", "created", "trace_id", "worker_id"]
+}

@@ -1,4 +1,4 @@
-//! Regression tests for bugs found in the 2026-10-15 bug hunt.
+//! Regression tests for previously reported bugs.
 //!
 //! Every test here is written against the *intended* behaviour and currently
 //! FAILS, demonstrating a real defect. Each one names the defect it pins.
@@ -48,7 +48,7 @@ describe('upload conflict detection', () => {
 describe('model status mapping', () => {
   it('should_map_warming_up_to_a_non_ready_kind', () => {
     // The server serialises the warming-up phase as `warming_up`
-    // (VersionStatus::WarmingUp, snake_case): worker handshaked but NOT
+    // VersionStatus::WarmingUp, snake_case: worker handshaked but NOT
     // serving. `statusKind` has no case for it, so it falls through to
     // 'offline' while `mergeModelList` promotes a model with no
     // error/loading versions to 'ready' — the model list shows a green

@@ -1,12 +1,12 @@
-"""Scenario wrappers for streaming targets (批次 3 Part B, plan §7.2).
+"""Scenario wrappers for streaming targets.
 
 Transport-agnostic decorators over the ``AsyncIterator[StreamChunk]``
-contract (D1 dividend — one implementation covers sse/ws/grpc):
+contract (one implementation covers sse/ws/grpc):
 
-- ``with_cancel_after`` — client-cancel injection (E2): consume N chunks,
+- ``with_cancel_after`` — client-cancel injection: consume N chunks,
   then abort; the inner generator's ``aclose()`` tears down the connection,
   which is what makes the server cancel the worker promptly.
-- ``with_read_delay`` — slow-consumer injection (E3): sleep after each
+- ``with_read_delay`` — slow-consumer injection: sleep after each
   chunk, so the socket is not read during the delay (true slow drain).
 """
 

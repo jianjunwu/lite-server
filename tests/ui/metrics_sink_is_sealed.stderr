@@ -1,0 +1,45 @@
+error[E0277]: the trait bound `MySink: engine::sealed::Sealed` is not satisfied
+ --> tests/ui/metrics_sink_is_sealed.rs:6:55
+  |
+6 | impl lite_server::application::ports::MetricsSink for MySink {
+  |                                                       ^^^^^^ unsatisfied trait bound
+  |
+help: the trait `engine::sealed::Sealed` is not implemented for `MySink`
+ --> tests/ui/metrics_sink_is_sealed.rs:4:1
+  |
+4 | struct MySink;
+  | ^^^^^^^^^^^^^
+  = note: `MySink` implements similarly named trait `tonic::service::layered::sealed::Sealed`, but not `engine::sealed::Sealed`
+help: the following other types implement trait `engine::sealed::Sealed`
+ --> crates/engine/src/application/ports.rs
+  |
+  | impl crate::sealed::Sealed for PrometheusMetrics {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `PrometheusMetrics`
+  |
+ ::: crates/engine/src/application/model_repository.rs
+  |
+  | impl crate::sealed::Sealed for FilesystemModelRepository {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `FilesystemModelRepository`
+  |
+ ::: crates/engine/src/worker/stream_port.rs
+  |
+  | impl crate::sealed::Sealed for DirectWorkerStreamPort {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `DirectWorkerStreamPort`
+  |
+ ::: crates/engine/src/transport/zmq.rs
+  |
+  | impl crate::sealed::Sealed for WorkerZmqClient {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WorkerZmqClient`
+note: required by a bound in `MetricsSink`
+ --> crates/engine/src/application/ports.rs
+  |
+  | pub trait MetricsSink: crate::sealed::Sealed + Send + Sync {
+  |                        ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `MetricsSink`
+  = note: `MetricsSink` is a "sealed trait", because to implement it you also need to implement `engine::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = help: the following types implement the trait:
+            lite_server::application::model_repository::FilesystemModelRepository
+            lite_server::application::PrometheusMetrics
+            lite_server::transport::zmq::WorkerZmqClient
+            lite_server::worker::stream_port::DirectWorkerStreamPort
+            lite_server::worker::stream_port::DirectStreamSession
+            lite_server::worker::stream_port::DirectStreamHandle

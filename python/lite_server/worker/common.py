@@ -1,7 +1,7 @@
 """Shared helpers for the worker request path: protobuf frame builders,
 JSON payload parsing, error formatting, and pipeline lookup.
 
-Split out of ``inference.py`` (0.7.7 debt-free phase 1) as the leaf module
+Split out of ``inference.py`` as the leaf module
 of the worker package — ``inference`` / ``dispatch`` / ``streaming`` /
 ``cb_loop`` all import from here, so there are no import cycles.
 """
@@ -15,7 +15,7 @@ from lite_server.context import Headers, RequestContext, RequestMeta
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import Pipeline, extract_response_meta
 
-# Single implementation lives in pipeline (P1 merge); re-exported under the
+# Single implementation lives in pipeline; re-exported under the
 # historical worker-side name so dispatch/streaming/inference imports are
 # unchanged.
 from lite_server.pipeline import _parse_request_json as _parse_json_payload  # noqa: F401
@@ -48,7 +48,7 @@ def _make_status(ok: bool, message: str = "") -> Status:
     return Status(code="Ok" if ok else "Error", message=message)
 
 
-# N5: health probes are identified by this explicit meta marker (set by the
+# Health probes are identified by this explicit meta marker (set by the
 # Rust health checker), NOT inferred from an empty body — an empty-body real
 # request (e.g. gRPC Infer with no data) runs the pipeline like any other.
 PROBE_HEADER = "x-lite-probe"
@@ -85,7 +85,7 @@ def _make_error_response(uid: str, message: str,
     }
     data = _json.dumps({"error": error_dict})
     status = Status(code="Error", message=str(status_code))
-    # Unary parity with the batch path (_make_batch_item_error, B3): the
+    # Unary parity with the batch path (_make_batch_item_error): the
     # numeric HTTP status code also goes in the ``status_code`` field. The
     # Rust classifier keys on that field to forward a 4xx verbatim (no retry,
     # not counted as a worker error); ``Status.message`` alone left it at 0.
@@ -175,7 +175,7 @@ def _meta_from_proto(meta_pb) -> RequestMeta:
     # and the body is already decoded once from item data.  (Proto field
     # stays on the wire; Rust may stop sending it in a later release.)
     # method defaults to POST when unset (inference never sets it; routes do).
-    # P-DEADLINE: deadline_unix_ns is an optional field — present only when the
+    # deadline_unix_ns is an optional field — present only when the
     # Rust server resolved a deadline (client x-lite-timeout / grpc-timeout, or
     # the server.timeout fallback).
     deadline_unix_ns = (

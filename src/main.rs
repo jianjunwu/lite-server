@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use lite_server::config::{CliOverrides, Config};
+use lite_server::config::CliOverrides;
 use lite_server::server::LiteServer;
 use tracing::{debug, error, info, warn};
 
@@ -215,18 +215,6 @@ fn main() {
             keepalive_timeout,
             shutdown_stream_grace_ms,
         } => {
-            let mut cfg = if let Some(config_path) = config {
-                match lite_server::config::load_config(&config_path) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("Failed to load config: {}", e);
-                        std::process::exit(1);
-                    }
-                }
-            } else {
-                Config::default()
-            };
-
             // CLI overrides
             let cli_overrides = CliOverrides {
                 port,
@@ -271,22 +259,29 @@ fn main() {
                     hook_http_timeout,
                 },
             };
-            cfg.apply_overrides(&cli_overrides);
-
-            // Validate after CLI overrides so a negative --<tunable> fails fast
-            // with a clear message instead of panicking at model load.
-            if let Err(e) = cfg.validate() {
-                eprintln!("Invalid configuration: {}", e);
-                std::process::exit(1);
-            }
+            // One resolver owns precedence and validation: a negative
+            // --<tunable> fails fast with a clear message instead of
+            // panicking at model load.
+            let resolved = match lite_server::config::ResolvedConfig::load(
+                config.as_deref(),
+                &cli_overrides,
+            ) {
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    eprintln!("Invalid configuration: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let cfg = resolved.config();
 
             // Initialize logging (level from config, overridable via --log-level CLI).
-            // P-TRACE: build the OTel layer first (no-op unless telemetry.enabled +
+            // Build the OTel layer first (no-op unless telemetry.enabled +
             // feature) so it rides the same subscriber; the 0.30 BatchSpanProcessor
             // uses its own dedicated thread (no runtime context required).
-            // 对账修复：OTLP exporter 构造会经 tonic connect_lazy 向当前 reactor
-            // spawn 后台任务——init 必须在 runtime 上下文中执行（enter 借用，
-            // 不 block_on；spawn 的任务随后面 block_on 泵动）。
+            // Reconciliation fix: constructing the OTLP exporter spawns
+            // background tasks on the current reactor via tonic connect_lazy —
+            // init must run inside the runtime context (enter, not block_on;
+            // spawned tasks are later pumped by block_on).
             let rt = build_runtime(cfg.server.threads);
             let otel_layer = {
                 let _rt_guard = rt.enter();
@@ -304,8 +299,9 @@ fn main() {
             );
 
             info!("Starting lite-server v{}", env!("CARGO_PKG_VERSION"));
-            // B7（蓝图 §6.2，D30 配套）：旧配置形态迁移告警，点名 migration.md 条目。
-            for w in lite_server::preflight::startup_preflight(&cfg) {
+            // Warn about legacy config shapes, naming the migration.md
+            // entry for each.
+            for w in lite_server::preflight::startup_preflight(cfg) {
                 warn!("config preflight: {w}");
             }
             debug!("Configuration loaded, log level: {}", cfg.logging.level);
@@ -318,9 +314,9 @@ fn main() {
             }
             info!("Model repo: {}", cfg.model_repository.path);
 
-            // Build tokio runtime with configured thread count（已在上方
-            // telemetry init 前构建——OTLP exporter 构造需要 reactor 上下文）。
-            let server = LiteServer::new(cfg).with_cli_overrides(cli_overrides);
+            // The runtime is built before telemetry init above because OTLP
+            // exporter construction needs a reactor context.
+            let server = LiteServer::from_resolved(resolved).with_cli_overrides(cli_overrides);
             if let Err(e) = rt.block_on(server.run(None)) {
                 error!("Server error: {}", e);
                 std::process::exit(1);
@@ -335,7 +331,8 @@ fn main() {
                     println!("  gRPC port: {}", cfg.server.grpc_port);
                     println!("  Metrics port: {}", cfg.server.metrics_port);
                     println!("  Model repo: {}", cfg.model_repository.path);
-                    // B7: 配置体检顺带输出迁移预检告警（点名 migration.md 条目）。
+                    // config-check also reports migration preflight warnings,
+                    // naming the migration.md entry.
                     for w in lite_server::preflight::startup_preflight(&cfg) {
                         println!("  preflight warning: {w}");
                     }
@@ -349,6 +346,9 @@ fn main() {
     }
 }
 
+// Runtime construction happens once at startup; failure means the CLI cannot
+// serve and must exit rather than continue.
+#[allow(clippy::expect_used)]
 fn build_runtime(threads: Option<usize>) -> tokio::runtime::Runtime {
     match threads {
         Some(1) => tokio::runtime::Builder::new_current_thread()

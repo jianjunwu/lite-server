@@ -66,7 +66,7 @@ export function ModelDetailPage() {
   const [loadVersion, setLoadVersion] = useState('');
   const [tab, setTab] = useState('metrics');
   const [uploadOpen, setUploadOpen] = useState(false);
-  // Metrics-tab controls (migrated from MetricsPage, plan §5): group tabs,
+  // Metrics-tab controls (migrated from MetricsPage): group tabs,
   // time range with coverage negotiation, version overlay, refresh/pause.
   const [group, setGroup] = useState<MetricGroupKey>('throughput');
   const [range, setRange] = useState<RangeKey>('all');
@@ -97,13 +97,13 @@ export function ModelDetailPage() {
   }, [effectiveRange, coverageSeconds, intervalSeconds]);
 
   // Single timelineAll poll feeds the KPI strip, the version cards and the
-  // metrics tab (plan §5) — the old model-level useTimeline is gone.
+  // metrics tab — the old model-level useTimeline is gone.
   const timelineAllQuery = useTimelineAll(instanceId, merged.hasLoaded && !paused ? refreshMs : false, step);
   const alertsQuery = useAlerts(instanceId, paused ? false : 10_000);
 
   // Coverage arrives with the first response; a picked range that exceeds it
   // falls back to 'all' (never disabled). Reset on instance change — a
-  // pre-M3 instance (no headers) must not inherit the previous coverage.
+  // older instance (no headers) must not inherit the previous coverage.
   const dataCoverage = timelineAllQuery.data?.coverageSeconds;
   const dataInterval = timelineAllQuery.data?.intervalSeconds;
   useEffect(() => {
@@ -112,7 +112,7 @@ export function ModelDetailPage() {
   }, [instanceId, dataCoverage, dataInterval]);
 
   // Latest point per version — drives the version cards' current data and
-  // the KPI strip (sum/max across versions, plan §4).
+  // the KPI strip (sum/max across versions).
   const latestByVersion = useMemo(() => {
     const map = new Map<string, TimelineEntry>();
     (timelineAllQuery.data?.snapshots ?? [])
@@ -158,7 +158,7 @@ export function ModelDetailPage() {
   const isEmpty = snapshots.every((s) => s.entries.length === 0);
 
   // Comparison conclusion as a statement line inside the metrics tab
-  // (plan §5): "v1 answers 12ms faster than v2" — PageHero stays unique to
+  // "v1 answers 12ms faster than v2" — PageHero stays unique to
   // the overview, so this is plain text, not a hero.
   const metricsStatement = useMemo(() => {
     if (latest.length === 0) return t('metrics.stmtWaiting');
@@ -183,7 +183,7 @@ export function ModelDetailPage() {
     });
   }, [latest, t]);
 
-  // Alert threshold lines for the p99/queue charts (plan §5 — migrated).
+  // Alert threshold lines for the p99/queue charts (migrated).
   const thresholdsFor = (rule: 'p99_ms' | 'queue_depth'): ThresholdLine[] => {
     const seen = new Map<string, ThresholdLine>();
     (alertsQuery.data?.alerts ?? [])
@@ -253,7 +253,7 @@ export function ModelDetailPage() {
   // one version, so its total undercounts multi-version models.
   const workerTotal = loadedVersions.reduce((sum, v) => sum + v.workers.total, 0);
   const readyWorkers = loadedVersions.reduce((sum, v) => sum + v.workers.ready, 0);
-  // Hero-layer statement under the title (plan §4.3), composed from atomic
+  // Hero-layer statement under the title, composed from atomic
   // plural-aware parts ("1 of 1 version ready · v2 active · 2 workers").
   const statement = !merged.hasLoaded
     ? instanceId
@@ -316,7 +316,7 @@ export function ModelDetailPage() {
         <Reveal order={1}>
           <div style={{ display: 'flex', gap: SPACE[5], flexWrap: 'wrap' }}>
             {/* KPI strip = latest points summed across versions, p99 maxed
-                (plan §4 — same 口径 as the version cards). */}
+                (same definition as the version cards). */}
             <StatNum
               label={t('metrics.currentQps')}
               value={kpi.hasData ? formatNumber(kpi.qps) : '-'}
@@ -415,7 +415,7 @@ export function ModelDetailPage() {
             label: tabLabel(<LineChartOutlined aria-hidden />, t('models.tabs.metrics')),
             children: merged.hasLoaded ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                {/* Comparison conclusion (plan §5): "v1 answers 12ms faster
+                {/* Comparison conclusion: "v1 answers 12ms faster
                     than v2" as a statement line, not a hero — the model
                     detail header already owns the page title. */}
                 <Typography.Text style={{ fontSize: TYPE.lead, color: neutrals.textSecondary }}>

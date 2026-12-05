@@ -1,4 +1,4 @@
-"""Constraint filtering, objective ranking, and recommendations (plan §2.7).
+"""Constraint filtering, objective ranking, and recommendations.
 
 Constraints follow the existing benchmark vocabulary (--max-p99 /
 --max-error-rate are the same flags); new ones are only the scenario faces:
@@ -55,7 +55,7 @@ def validate_objective(
     local: bool,
     goodput_given: bool,
 ) -> None:
-    """Objective legality matrix (§2.7); any violation → RankError."""
+    """Objective legality matrix; any violation → RankError."""
     if objective == "goodput" and not goodput_given:
         raise RankError(
             "--objective goodput requires --goodput 'EXPR' (SLO params — "
@@ -100,7 +100,7 @@ def objective_value(trial: TrialRecord, objective: str) -> float | None:
 
 
 def passes_constraints(trial: TrialRecord, constraints: Constraints, scenario: dict) -> tuple[bool, list[str]]:
-    """Constraint check per scenario face (§2.7). Returns (ok, violations)."""
+    """Constraint check per scenario face. Returns (ok, violations)."""
     if trial.status != "ok" or trial.metrics is None:
         return False, ["trial not ok"]
     m = trial.metrics

@@ -1,6 +1,6 @@
-"""Audit repro tests for commit 23ee783 (parent watchpoint PID-1 fix).
+"""Repro tests for the parent watchpoint fix.
 
-B1 — 测试缺陷 (FIXED): ``_start_parent_watchpoint_sync`` originally returned
+Test defect (fixed): ``_start_parent_watchpoint_sync`` originally returned
 an unstoppable daemon thread armed with ``os._exit``.  Tests installing it
 under monkeypatched ``os.getppid``/``os._exit`` leaked the thread past
 fixture teardown; the next 1 Hz tick then saw the *real* ppid and fired the
@@ -9,7 +9,7 @@ demonstrated end-to-end with the project's own xdist addopts).  The fix adds
 a ``stop_event`` test hook so the thread can be joined before teardown.
 The test below pins the new contract.
 
-B2 — 功能缺陷/可观测性 (FIXED): the sync variant claimed "Same semantics" as
+Functional/observability defect (fixed): the sync variant claimed "Same semantics" as
 the async ``_start_parent_watchpoint`` but took no logger and emitted nothing
 when suiciding on a server-pid mismatch — the async twin logs a warning in
 that exact path.  The fix gives the sync variant the same ``log`` parameter
@@ -27,7 +27,7 @@ from lite_server.worker import inference
 
 
 class TestSyncWatcherStopEventContract:
-    """B1: with ``stop_event`` the watcher thread joins cleanly before
+    """With ``stop_event`` the watcher thread joins cleanly before
     monkeypatch teardown and never fires ``os._exit`` afterwards."""
 
     def test_watcher_thread_stops_on_event_and_never_exits_after_teardown(self, monkeypatch):
@@ -75,7 +75,7 @@ class TestSyncWatcherStopEventContract:
 
 
 class TestSyncWatcherMismatchObservability:
-    """B2: the sync watcher must log the same warning as its async twin
+    """The sync watcher must log the same warning as its async twin
     before suiciding on a server-pid mismatch."""
 
     def test_mismatch_exit_logs_warning_like_async_twin(self, monkeypatch, caplog):

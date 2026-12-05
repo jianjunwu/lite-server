@@ -1,0 +1,174 @@
+//! Callback and file-change lifecycle frames.
+
+use super::*;
+
+impl<B: Backend> RuntimeState<B> {
+    /// Continuous-batching add: decode + prefill, then leave the sequence to
+    /// the step loop. Only an early response or a decode/prefill failure emits
+    /// a frame now; the completion frame arrives from the step loop.
+    pub(super) async fn handle_cb_add(
+        &self,
+        uid: String,
+        meta: Option<&pb::RequestMeta>,
+        single: pb::SingleRequest,
+    ) -> Outcome {
+        let meta = request_meta(&self.config, meta);
+        // An already-expired request is dropped without a frame: the server's
+        // own deadline wait produces the client-facing timeout.
+        if deadline_passed(&meta) {
+            return Outcome::Consumed;
+        }
+        if meta.is_health_probe() {
+            let response = worker_sdk::wire::WorkerResponse::json(&serde_json::json!({}))
+                .unwrap_or_else(|_| {
+                    worker_sdk::wire::WorkerResponse::new(Bytes::from_static(b"{}"), 200)
+                });
+            return Outcome::Reply(ok_response(uid, response, None));
+        }
+        // The ctx exists before the body parse so a malformed body can still
+        // drive on_error with its own context (Python `_handle_add` parity).
+        let mut ctx = self.request_context(meta.clone());
+        ctx.mode = RequestMode::ContinuousBatching;
+        let payload = match inbound_payload(single.data, &meta.headers) {
+            Ok(payload) => payload,
+            Err(error) => {
+                // Python CB parity: the on_error hooks run for observation
+                // only — `run_on_error`'s replacement is discarded and the
+                // add fails with the original error, its ctx-accumulated
+                // headers riding the frame.
+                let backend = self.backend.read().await;
+                let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+                let _ = pipeline.notify_error(&ctx, &error).await;
+                return Outcome::Reply(error_response_with_ctx(uid, &error, &ctx));
+            }
+        };
+        let request = InboundRequest { payload, meta };
+
+        let decoded = {
+            let backend = self.backend.read().await;
+            let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+            pipeline.decode_stream_observe_only(request, &mut ctx).await
+        };
+        let input = match decoded {
+            Ok(DecodedStream::Input(input)) => input,
+            Ok(DecodedStream::Early(response) | DecodedStream::Recovered(response)) => {
+                return Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
+            }
+            Err(error) => return Outcome::Reply(error_response_with_ctx(uid, &error, &ctx)),
+        };
+
+        let mut guard = self.cb.lock().await;
+        let Some(cb) = guard.as_mut() else {
+            return Outcome::Reply(error_response(
+                uid,
+                &BackendError::unsupported("continuous batching"),
+            ));
+        };
+        let seq = SequenceId::new(cb.next_seq);
+        cb.next_seq += 1;
+        cb.active.insert(
+            uid.clone(),
+            CbSequence {
+                seq,
+                // The ActiveSequence gets its own clone of the context; the
+                // Arc-backed state bag is shared, so state written during
+                // prefill/step is visible at has_finished/encode time
+                // (Python: CBSequence.ctx IS the request context).
+                ctx: ctx.clone(),
+                prefilled: false,
+                active: Some(ActiveSequence::new(seq, input, ctx)),
+            },
+        );
+
+        let prefill = {
+            let Some(sequence) = cb.active.get(&uid) else {
+                return Outcome::Reply(error_response(
+                    uid,
+                    &BackendError::unsupported("sequence state"),
+                ));
+            };
+            let Some(active) = sequence.active.as_ref() else {
+                return Outcome::Reply(error_response(
+                    uid,
+                    &BackendError::unsupported("sequence input"),
+                ));
+            };
+            let input = &active.input;
+            let mut backend = self.backend.write().await;
+            backend.prefill(sequence.seq, input, &sequence.ctx).await
+        };
+        match prefill {
+            Ok(()) => {
+                if let Some(sequence) = cb.active.get_mut(&uid) {
+                    sequence.prefilled = true;
+                }
+                Outcome::Consumed
+            }
+            Err(error) => {
+                cb.active.remove(&uid);
+                Outcome::Reply(error_response(uid, &error))
+            }
+        }
+    }
+
+    pub(super) async fn handle_cb_remove(&self, uid: &str) {
+        let mut guard = self.cb.lock().await;
+        if let Some(cb) = guard.as_mut() {
+            cb.active.remove(uid);
+        }
+    }
+
+    /// Continuous-batching workers do not serve streams; answer the open with
+    /// an explicit terminal error so the client does not wait for its deadline.
+    pub(super) fn handle_cb_stream(&self, stream: pb::StreamRequest) -> Outcome {
+        if matches!(stream.action, Some(pb::stream_request::Action::Open(_))) {
+            // The socket thread queued frames and the in-flight mark for this
+            // id before the rejection; nothing will drain them now.
+            self.take_pending_commands(&stream.stream_id);
+            self.remove_opening(&stream.stream_id);
+            return Outcome::Reply(stream_error_response(
+                stream.stream_id,
+                &BackendError::unsupported("streaming on a continuous-batching model"),
+            ));
+        }
+        Outcome::Consumed
+    }
+
+    pub(super) async fn handle_file_changed(
+        &self,
+        uid: String,
+        changed: pb::FileChangedRequest,
+    ) -> pb::Response {
+        // The backend owns weight/config hot-swap; source changes restart the
+        // worker (the core falls back to a restart unless every worker replies
+        // handled=true). A hook failure is `handled=false`, never an error
+        // status: the restart fallback is the error handling.
+        let paths: Vec<std::path::PathBuf> = changed.paths.into_iter().map(Into::into).collect();
+        let cancellation = Cancellation::default();
+        let ctx = ChangeContext {
+            changed: &paths,
+            metrics: &self.metrics,
+            cancellation: &cancellation,
+        };
+        let mut backend = self.backend.write().await;
+        let reloaded = matches!(
+            backend.on_file_changed(&paths, &ctx).await,
+            Ok(ChangeOutcome::Reloaded)
+        );
+        // Compiled code cannot be replaced in a running process: a source
+        // change is restart-only even when the backend claims a reload.
+        let source_changed = paths
+            .iter()
+            .any(|path| path.extension().and_then(|ext| ext.to_str()) == Some("py"));
+        let handled = reloaded && !source_changed;
+        let body = serde_json::json!({ "handled": handled });
+        let response = worker_sdk::wire::WorkerResponse::json(&body)
+            .unwrap_or_else(|_| worker_sdk::wire::WorkerResponse::new(Bytes::new(), 200));
+        ok_response(uid, response, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    include!("lifecycle_tests.rs");
+}

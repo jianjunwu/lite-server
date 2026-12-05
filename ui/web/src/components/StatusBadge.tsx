@@ -7,7 +7,7 @@ type StatusKind = 'ready' | 'loading' | 'warning' | 'error' | 'offline';
 export function statusKind(status: string | null | undefined): StatusKind {
   const s = (status ?? '').toLowerCase();
   if (['ready', 'loaded', 'ok', 'healthy', 'running', 'active'].includes(s)) return 'ready';
-  // `warming_up` is the server's P-WARM phase (VersionStatus::WarmingUp):
+  // `warming_up` is the server's phase (VersionStatus::WarmingUp):
   // workers handshaked but explicitly NOT serving yet. It must not fall
   // through to 'offline', which the model list then promotes to a green
   // "Ready" badge for a version that is not serving.

@@ -1,0 +1,34 @@
+[package]
+name = "lite-server-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Rust worker runtime and SDK for lite-server backends"
+
+[dependencies]
+worker-protocol = { workspace = true }
+worker-sdk = { workspace = true }
+worker-backend = { workspace = true }
+# Inherits default-features = false from the workspace declaration, keeping
+# the internal echo-worker's json-schema default out of the published
+# facade; the facade's own `json-schema` feature below is the opt-in.
+worker-runtime = { workspace = true }
+
+[features]
+default = []
+# Opt-in built-in JSON Schema validator callback (Python
+# `lite_server.callbacks.JsonSchemaValidator` parity).
+json-schema = ["worker-backend/json-schema", "worker-runtime/json-schema"]
+# Opt-in ndarray BatchOps impls (Python `numpy.stack` / `list(output)`
+# parity); the default dependency tree stays array-crate-free.
+ndarray = ["worker-backend/ndarray"]
+
+[dev-dependencies]
+# The crate-level Backend example uses serde_json in its doctest.
+serde_json = { workspace = true }
+# The public-API test builds a Triton binary input map.
+bytes = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,96 @@
+{
+  "id": "json_schema",
+  "kind": "callback",
+  "capability": "json_schema_validation",
+  "comment": "Built-in JSON Schema validator parity (Python JsonSchemaValidator / Rust worker_backend::JsonSchemaValidator). Both echo runtimes register the same conditional schemas below after their audit callback; the schemas constrain only requests that opt in via schema_probe (or carry the probed property names), so the other parity probes on the shared echo models pass through unvalidated. The C4 e2e posts each case to both echo models and compares status plus the stable error fields exactly; error.message is runtime-specific wording (Python jsonschema vs the Rust jsonschema crate) and is normalized per the normalize list, with message_contains pinning shared substrings instead. model_response records what the echo model produces for the case so the Python contract test can drive after_encode_response directly; the C4 driver ignores it. The invalid_output case deliberately leaves x-callback-events outside the parity assertions: Python threads all four audit events onto a post-encode error while Rust threads only the pre-encode ones — a pre-existing pipeline asymmetry the validator merely surfaces.",
+  "normalize": ["error.message"],
+  "schemas": {
+    "input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "dependentRequired": {"schema_probe": ["prompt"]},
+      "properties": {
+        "prompt": {"type": "string", "minLength": 1},
+        "probe_nested": {
+          "type": "object",
+          "properties": {
+            "tags": {"type": "array", "items": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "output": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "probe_result": {"type": "string"}
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "valid_input",
+      "request": {"body": {"schema_probe": true, "prompt": "ok"}},
+      "model_response": {"output": {"schema_probe": true, "prompt": "ok"}},
+      "expect": {
+        "status": 200,
+        "body": {"output": {"schema_probe": true, "prompt": "ok"}},
+        "headers": {
+          "x-callback-events": "before_decode_request,after_decode_request,after_predict,after_encode_response"
+        }
+      }
+    },
+    {
+      "name": "invalid_input_required",
+      "violates": "input",
+      "request": {"body": {"schema_probe": true}},
+      "expect": {
+        "status": 400,
+        "error": {"type": "invalid_request_error", "code": null, "param": "body"},
+        "message_contains": ["prompt"],
+        "headers": {"x-callback-events": "before_decode_request"}
+      }
+    },
+    {
+      "name": "invalid_input_min_length",
+      "violates": "input",
+      "request": {"body": {"schema_probe": true, "prompt": ""}},
+      "expect": {
+        "status": 400,
+        "error": {"type": "invalid_request_error", "code": null, "param": "body/prompt"}
+      }
+    },
+    {
+      "name": "invalid_input_nested_array",
+      "violates": "input",
+      "request": {
+        "body": {"schema_probe": true, "prompt": "ok", "probe_nested": {"tags": ["a", 7]}}
+      },
+      "expect": {
+        "status": 400,
+        "error": {
+          "type": "invalid_request_error",
+          "code": null,
+          "param": "body/probe_nested/tags/1"
+        },
+        "message_contains": ["7"]
+      }
+    },
+    {
+      "name": "invalid_output",
+      "violates": "output",
+      "request": {"body": {"schema_probe": true, "prompt": "ok", "probe_invalid_output": true}},
+      "model_response": {"probe_result": 42},
+      "expect": {
+        "status": 400,
+        "error": {"type": "invalid_request_error", "code": null, "param": "body/probe_result"},
+        "message_contains": ["42"]
+      }
+    },
+    {
+      "name": "non_json_passthrough",
+      "request": {"body": {"respond": "text", "content": "plain text"}},
+      "model_response": "plain text",
+      "expect": {"status": 200, "body_text": "plain text"}
+    }
+  ]
+}

@@ -1,3 +1,6 @@
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
 use serde_json::json;
 use std::process::{Command, Stdio};
 use std::time::Duration;

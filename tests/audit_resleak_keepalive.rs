@@ -1,33 +1,36 @@
-//! Audit evidence tests — .claude/resource-leak-plan.md K1/K2 (server
-//! keepalive family) + L3 (request_timeout) probe (2026-08-15). K1 and K2
-//! FAIL on current code; L3 is a passing probe documenting the default.
+// Test and benchmark code may use unwrap/expect freely.
+#![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
+
+//! Evidence tests — server keepalive family plus a request_timeout probe.
+//! The keepalive tests pin defects that were present before the fix; the
+//! request_timeout test is a passing probe that documents the default.
 //!
-//! Defect summary (plan IDs; in-crate locations):
-//! - K1  a positive `server.keepalive_timeout` never takes effect. The
-//!   keepalive middleware (src/http/mod.rs:442) only consumes the `<= 0.0`
+//! Defect summary (in-crate locations):
+//! - a positive `server.keepalive_timeout` never takes effect. The
+//!   keepalive middleware (crates/transport-http/src/http/mod.rs) only consumes the `<= 0.0`
 //!   branch (adds `Connection: close`); none of the three serve paths
-//!   configures a hyper idle timer — `serve_unix` (src/http/mod.rs:590-625)
+//!   configures a hyper idle timer — `serve_unix` (crates/transport-http/src/http/mod.rs)
 //!   builds a bare `hyper_util::server::conn::auto::Builder` with no
 //!   `http1().timer()`, the TCP path uses `axum::serve` (no builder
 //!   surface), and the TLS path uses axum-server without `http_builder()`.
-//!   The default `keepalive_timeout: 5.0` (src/config.rs:238) therefore
+//!   The default `keepalive_timeout: 5.0` (crates/engine/src/config.rs) therefore
 //!   never reaps idle connections.
-//! - K2  with `keepalive_timeout = 0` the server only appends `Connection:
+//! - with `keepalive_timeout = 0` the server only appends `Connection:
 //!   close` to responses — an h1-only semantic — but no serve path sets
 //!   `http1_only()`. hyper-util's auto builder starts as H2 and only falls
 //!   back to H1 when the first bytes fail to match the h2 preface
 //!   (hyper-util-0.1.20 auto/mod.rs `read_version`), so the UDS path accepts
 //!   h2c prior-knowledge connections and answers with an HTTP/2 SETTINGS
 //!   frame.
-//! - L3  (passing probe) `request_timeout: 0.0` is the model-level default
-//!   (src/config.rs:1113) and `WarmupPolicy::effective_timeout(0.0)` returns
-//!   None — an unbounded wait is the DEFAULT, which is the premise of the L3
+//! - passing probe: `request_timeout: 0.0` is the model-level default
+//!   (crates/engine/src/config.rs) and `WarmupPolicy::effective_timeout(0.0)` returns
+//!   None — an unbounded wait is the DEFAULT, which is the premise of the
 //!   defect (an explicit 0 cannot be distinguished from unset).
 //!
 //! Harness mirrors tests/audit_fd.rs `fd_c`: an in-process
 //! `start_http_server` on a unix socket, driven with raw socket bytes.
 
-/// K1 / K2: drive the real server in-process over a unix socket
+/// Drive the real server in-process over a unix socket
 /// (lite_server::http::start_http_server).
 #[cfg(unix)]
 mod keepalive_server {
@@ -46,13 +49,13 @@ mod keepalive_server {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    /// K1: keepalive_timeout is 1.0 s, so 1.6 s of idle must already have
+    /// keepalive_timeout is 1.0 s, so 1.6 s of idle must already have
     /// reaped the connection.
     const K1_IDLE: Duration = Duration::from_millis(1600);
-    /// K1: how long the post-idle read waits for EOF. 2.5 s clears the idle
+    /// How long the post-idle read waits for EOF. 2.5 s clears the idle
     /// budget with margin, so only a missing server-side timer can exhaust it.
     const K1_READ_TIMEOUT: Duration = Duration::from_millis(2500);
-    /// K2: how long the server may stay silent after the h2c preface before
+    /// How long the server may stay silent after the h2c preface before
     /// the "rejected" verdict.
     const K2_SILENCE_BUDGET: Duration = Duration::from_secs(2);
 
@@ -74,8 +77,8 @@ mod keepalive_server {
 
     fn build_deps(sock: &Path, ka: f32) -> TestDeps {
         let mut config = Config::default();
-        // K1 exercises the positive branch (ka = 1.0), K2 the ka = 0 branch
-        // (disable_keepalive_middleware, src/http/mod.rs:442).
+        // Exercises the positive branch (ka = 1.0), the ka = 0 branch
+        // (disable_keepalive_middleware, crates/transport-http/src/http/mod.rs).
         config.server.keepalive_timeout = ka;
         config.server.host = format!("unix:{}", sock.display());
         let registry = Arc::new(ModelRegistry::new());
@@ -95,7 +98,7 @@ mod keepalive_server {
         }
     }
 
-    /// K1 TCP-path deps: plaintext TCP on an ephemeral port (host is not
+    /// TCP-path deps: plaintext TCP on an ephemeral port (host is not
     /// unix:… so start_http_server takes the serve_tcp branch).
     fn build_deps_tcp(ka: f32, port: u16) -> TestDeps {
         let mut deps = build_deps(Path::new("/unused.sock"), ka);
@@ -119,8 +122,12 @@ mod keepalive_server {
         tokio::task::JoinHandle<()>,
     ) {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let listener = lite_server::http::HttpListener::bind(&deps.config.server)
+            .await
+            .expect("bind test listener");
         let options = HttpServerOptions {
             config: deps.config,
+            listener,
             registry: deps.registry,
             worker_manager: deps.worker_manager,
             inference_queue: deps.inference_queue,
@@ -147,8 +154,8 @@ mod keepalive_server {
         (shutdown_tx, handle)
     }
 
-    /// Spawn the test server on plaintext TCP. The bind happens inside
-    /// start_http_server, so readiness is probed by connecting.
+    /// Spawn the test server on plaintext TCP. The listener is pre-bound, so
+    /// the port is already owned; readiness is probed by connecting.
     async fn spawn_test_server_tcp(
         port: u16,
         deps: TestDeps,
@@ -157,8 +164,12 @@ mod keepalive_server {
         tokio::task::JoinHandle<()>,
     ) {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let listener = lite_server::http::HttpListener::bind(&deps.config.server)
+            .await
+            .expect("bind test listener");
         let options = HttpServerOptions {
             config: deps.config,
+            listener,
             registry: deps.registry,
             worker_manager: deps.worker_manager,
             inference_queue: deps.inference_queue,
@@ -176,7 +187,7 @@ mod keepalive_server {
         // Readiness probe: complete one full /health request (not just a
         // connect — a bare connect can race the connection task's gauge
         // increment, so a later "gauge back to baseline" settle would pass
-        // vacuously while the probe connection is still open; D7's cap=1
+        // vacuously while the probe connection is still open; cap=1
         // test depends on the probe connection being fully done).
         let mut ready = false;
         for _ in 0..200 {
@@ -259,7 +270,7 @@ mod keepalive_server {
         (status, body)
     }
 
-    /// K1 (resource-leak-plan.md): a positive `server.keepalive_timeout` must
+    /// A positive `server.keepalive_timeout` must
     /// arm a server-side idle reaper — an idle connection is closed (read
     /// returns EOF) once the window elapses. The keepalive middleware only
     /// consumes the `<= 0.0` branch and no serve path configures a hyper
@@ -268,7 +279,7 @@ mod keepalive_server {
     #[tokio::test]
     async fn test_k1_idle_keepalive_connection_must_be_reaped() {
         let sock = sock_path("k1");
-        // K1: a positive keepalive window must be honored.
+        // A positive keepalive window must be honored.
         let (shutdown_tx, server) = spawn_test_server(&sock, build_deps(&sock, 1.0)).await;
 
         let mut stream = UnixStream::connect(&sock)
@@ -303,10 +314,10 @@ mod keepalive_server {
 
         let n = match outcome {
             Ok(Ok(n)) => n,
-            Ok(Err(e)) => panic!("K1: post-idle read failed: {e}"),
+            Ok(Err(e)) => panic!("post-idle read failed: {e}"),
             Err(_) => {
                 panic!(
-                    "K1 (resource-leak-plan.md): after {K1_IDLE:?} idle the read did not \
+                    "after {K1_IDLE:?} idle the read did not \
                      reach EOF within {K1_READ_TIMEOUT:?} — keepalive_timeout = 1.0 s must \
                      arm a hyper idle timer, but no serve path configures one (the \
                      keepalive middleware consumes only the <=0.0 branch; serve_unix has no \
@@ -316,18 +327,18 @@ mod keepalive_server {
         };
         assert_eq!(
             n, 0,
-            "K1 (resource-leak-plan.md): after {K1_IDLE:?} idle (keepalive_timeout = 1.0 s) \
+            "after {K1_IDLE:?} idle (keepalive_timeout = 1.0 s) \
              the server must close the connection — the post-idle read must return EOF (0 \
              bytes), got {n} bytes; no hyper idle timer arms on the UDS path"
         );
     }
 
-    /// K1 on the plaintext TCP path: same idle-reap assertion as the UDS
+    /// On the plaintext TCP path: same idle-reap assertion as the UDS
     /// test, but driven over 127.0.0.1 so the custom serve_tcp loop (which
     /// replaced axum::serve for builder access) is the code under test.
-    /// Also pins the L4 linkage: the `liteserver_http_connections{transport=
+    /// Also pins the linkage: the `liteserver_http_connections{transport=
     /// "tcp"}` gauge must track the connection — +1 while open, back to
-    /// baseline once the K1 reaper closes it.
+    /// baseline once the reaper closes it.
     #[tokio::test]
     #[serial_test::serial]
     async fn test_k1_idle_keepalive_connection_must_be_reaped_tcp() {
@@ -368,10 +379,10 @@ mod keepalive_server {
 
         let n = match outcome {
             Ok(Ok(n)) => n,
-            Ok(Err(e)) => panic!("K1/TCP: post-idle read failed: {e}"),
+            Ok(Err(e)) => panic!("post-idle read failed: {e}"),
             Err(_) => {
                 panic!(
-                    "K1/TCP (resource-leak-plan.md): after {K1_IDLE:?} idle the read did not \
+                    "after {K1_IDLE:?} idle the read did not \
                      reach EOF within {K1_READ_TIMEOUT:?} — serve_tcp must arm the hyper idle \
                      timer (TokioTimer + header_read_timeout)"
                 );
@@ -379,12 +390,12 @@ mod keepalive_server {
         };
         assert_eq!(
             n, 0,
-            "K1/TCP (resource-leak-plan.md): after {K1_IDLE:?} idle (keepalive_timeout = 1.0 s) \
+            "after {K1_IDLE:?} idle (keepalive_timeout = 1.0 s) \
              the server must close the connection — the post-idle read must return EOF (0 \
              bytes), got {n} bytes; no hyper idle timer arms on the TCP path"
         );
 
-        // L4 linkage: the reaped connection must drop the tcp gauge back to
+        // Linkage: the reaped connection must drop the tcp gauge back to
         // its baseline (poll: the decrement rides the connection task end).
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while gauge() != gauge_baseline && std::time::Instant::now() < deadline {
@@ -393,12 +404,12 @@ mod keepalive_server {
         assert_eq!(
             gauge(),
             gauge_baseline,
-            "L4: liteserver_http_connections{{transport=\"tcp\"}} must return to baseline \
-             after the K1 reaper closes the idle connection"
+            "liteserver_http_connections{{transport=\"tcp\"}} must return to baseline \
+             after the keepalive reaper closes the idle connection"
         );
     }
 
-    /// K2 (resource-leak-plan.md): with `keepalive_timeout = 0` the server
+    /// With `keepalive_timeout = 0` the server
     /// only expresses its keep-alive policy through `Connection: close`
     /// response headers (h1 semantics) — but no serve path calls
     /// `http1_only()`, and hyper-util's auto builder treats an h2c
@@ -409,7 +420,7 @@ mod keepalive_server {
     #[tokio::test]
     async fn test_k2_keepalive_zero_must_reject_h2_prior_knowledge() {
         let sock = sock_path("k2");
-        // K2: ka = 0 is the `Connection: close` middleware branch.
+        // Ka = 0 is the `Connection: close` middleware branch.
         let (shutdown_tx, server) = spawn_test_server(&sock, build_deps(&sock, 0.0)).await;
 
         let mut stream = UnixStream::connect(&sock)
@@ -454,11 +465,11 @@ mod keepalive_server {
             // No bytes within the budget, or EOF without a single frame: the
             // server never spoke HTTP/2 — the required behavior.
             Err(_) => {}
-            Ok(Err(e)) => panic!("K2: read from the test connection failed: {e}"),
+            Ok(Err(e)) => panic!("read from the test connection failed: {e}"),
             Ok(Ok(got)) => {
                 assert!(
                     !(got.len() >= 4 && got[3] == 0x04),
-                    "K2 (resource-leak-plan.md): with keepalive_timeout = 0 the server must \
+                    "with keepalive_timeout = 0 the server must \
                      not accept h2c prior-knowledge (its keep-alive handling is h1-only via \
                      the `Connection: close` middleware and no serve path sets http1_only()); \
                      the hyper auto builder answered with an HTTP/2 SETTINGS frame — frame \
@@ -468,7 +479,7 @@ mod keepalive_server {
             }
         }
     }
-    /// D7 (resource-leak-plan.md): `server.max_connections` is a hard cap on
+    /// `server.max_connections` is a hard cap on
     /// open connections — with the cap at 1 and one keep-alive connection
     /// held open, a second connection must be closed at accept (EOF/reset on
     /// first read), while the first keeps serving.
@@ -515,13 +526,13 @@ mod keepalive_server {
             Ok(Ok(n)) => n,
             Ok(Err(_)) => 0, // reset counts as closed
             Err(_) => panic!(
-                "D7: with max_connections=1 and one connection held, the second connection \
+                "with max_connections=1 and one connection held, the second connection \
                  must be closed at accept — the read timed out (connection left open)"
             ),
         };
         assert_eq!(
             n, 0,
-            "D7: over-cap connection must be closed at accept, got {n} bytes"
+            "over-cap connection must be closed at accept, got {n} bytes"
         );
 
         // Connection 1 is unaffected.
@@ -535,7 +546,7 @@ mod keepalive_server {
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 
-    /// L2 (resource-leak-plan.md): `server.request_body_timeout_secs` arms an
+    /// `server.request_body_timeout_secs` arms an
     /// idle timeout on the request BODY (tower-http TimeoutBody semantics —
     /// per-frame, resets as bytes flow). A slowloris body (headers complete,
     /// then 2 bytes of a 100-byte body, then silence) must be cut loose:
@@ -571,10 +582,10 @@ mod keepalive_server {
 
         match outcome {
             Ok(Ok(_n)) => {} // got an error response or EOF — reclaimed
-            Ok(Err(e)) => panic!("L2: probe read failed: {e}"),
+            Ok(Err(e)) => panic!("probe read failed: {e}"),
             Err(_) => {
                 panic!(
-                    "L2 (resource-leak-plan.md): a stalled request body must be reclaimed by \
+                    "a stalled request body must be reclaimed by \
                      request_body_timeout_secs = 1.0, but 3.5s passed with no response and no \
                      close — nothing bounds the body read (no RequestBodyTimeoutLayer anywhere)"
                 );
@@ -583,10 +594,10 @@ mod keepalive_server {
     }
 }
 
-/// L3 (resource-leak-plan.md): the model-level `request_timeout` defaults to
+/// The model-level `request_timeout` defaults to
 /// 0.0 and `WarmupPolicy::effective_timeout(0.0)` resolves to None — an
 /// unbounded wait. PASSES on current code: this probe documents that the
-/// default request timeout is unbounded (the premise of the L3 defect: an
+/// default request timeout is unbounded (the premise of the defect: an
 /// explicit 0.0 is indistinguishable from unset).
 mod l3_probe {
     use lite_server::config::{ModelConfig, WarmupPolicy};
@@ -596,14 +607,14 @@ mod l3_probe {
         let model = ModelConfig::default();
         assert_eq!(
             model.request_timeout, 0.0,
-            "L3: the default model request_timeout must be 0.0 (unset = unbounded)"
+            "the default model request_timeout must be 0.0 (unset = unbounded)"
         );
 
         let warmup = WarmupPolicy::default();
         assert_eq!(
             warmup.effective_timeout(0.0),
             None,
-            "L3: effective_timeout(0.0) must be None — a zero request_timeout means an \
+            "effective_timeout(0.0) must be None — a zero request_timeout means an \
              unbounded wait"
         );
     }

@@ -1,4 +1,4 @@
-"""gRPC bidi transport target for benchmark engine (批次 3 Part A, plan §7.1).
+"""gRPC bidi transport target for benchmark engine.
 
 Maps the ``BidiStream`` RPC onto the ``bidi_session`` IO contract:
 ``BidiChunk{open/data/close}`` outbound; inbound ``data`` → ``Data``,

@@ -1,0 +1,9 @@
+error[E0639]: cannot create non-exhaustive variant using struct expression
+ --> tests/ui/config_error_invalid_variant_is_sealed.rs:4:13
+  |
+4 |       let _ = lite_server::config::ConfigError::Invalid {
+  |  _____________^
+5 | |         field: None,
+6 | |         message: String::new(),
+7 | |     };
+  | |_____^

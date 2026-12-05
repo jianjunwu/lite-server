@@ -30,7 +30,7 @@ export interface ChunkedUploadOptions {
  * The server's overwrite guard answers 409 with a canonical conflict body;
  * only the "already exists" variant may trigger the overwrite-confirm flow —
  * other 409s (missing chunks, session already completing, too many sessions)
- * are plain errors. Couples to the M1 server message on purpose.
+ * Are plain errors. Couples to the server message on purpose.
  */
 export function isVersionExistsConflict(err: unknown): boolean {
   if (!(err instanceof ApiError) || err.status !== 409) return false;
@@ -51,7 +51,7 @@ export interface OwnershipDenial {
   owner?: string;
 }
 
-/** BFF ownership gate (M2): 403 {error:'forbidden', reason, owner?}. */
+/** BFF ownership gate: 403 {error:'forbidden', reason, owner?}. */
 export function ownershipDenial(err: unknown): OwnershipDenial | null {
   if (!(err instanceof ApiError) || err.status !== 403) return null;
   const body = err.body as { error?: unknown; reason?: unknown; owner?: unknown } | null;

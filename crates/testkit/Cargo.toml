@@ -1,0 +1,24 @@
+[package]
+name = "testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Fixture loader, normalizer, and scripted OpenAI backend for the worker parity suite."
+publish = false
+
+[dependencies]
+lite-server-worker = { workspace = true }
+worker-protocol = { workspace = true }
+client-protocol = { workspace = true }
+base64 = "0.22"
+bytes = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

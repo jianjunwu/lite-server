@@ -199,7 +199,7 @@ function EditRow({
 export interface ConfigFormProps {
   config: Record<string, unknown>;
   hasFile: boolean;
-  /** Edit mode (M2): controls replace values, draft edits flow through
+  /** Edit mode: controls replace values, draft edits flow through
    * onChange (undefined removes the key from the draft). */
   editing?: boolean;
   draft?: Record<string, unknown>;
@@ -208,7 +208,7 @@ export interface ConfigFormProps {
   onValidityChange?: (valid: boolean) => void;
 }
 
-/** Schema-driven grouped model config — read-only (M1) and edit (M2) modes.
+/** Schema-driven grouped model config — read-only and edit modes.
  * Secrets arrive already redacted ("***") from the server — no reveal
  * affordance; redacted subtrees are excluded from the patch on save. */
 export function ConfigForm({

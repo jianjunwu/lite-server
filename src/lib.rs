@@ -1,36 +1,68 @@
-pub mod access_control;
-pub mod admission;
-pub mod audit;
-pub mod callback;
-pub mod client_ip;
-pub mod config;
-pub mod deadline;
-pub mod ensemble;
-pub mod error;
-pub mod grpc;
-pub mod http;
-pub mod inference_queue;
+// Inline tests drive real processes and signals; production FFI sites carry
+// their own `#[allow(unsafe_code)]` with a safety argument.
+#![cfg_attr(test, allow(unsafe_code))]
+
+pub use engine::access_control;
+pub use transport_http::admission;
+pub mod app;
+pub use engine::application;
+pub use engine::audit;
+pub use engine::callback;
+pub use engine::client_ip;
+pub use engine::config;
+pub use engine::deadline;
+pub use engine::domain;
+pub use ids;
+/// Ensemble orchestration plus the gRPC metadata adapters that lived here
+/// before the workspace split.
+pub mod ensemble {
+    pub use engine::ensemble::*;
+    pub use transport_grpc::grpc::ensemble_meta::{dag_selector_from_grpc, header_pool_from_grpc};
+}
+/// Application errors plus the protocol-aware boundary type that moved to the
+/// HTTP adapter in the workspace split.
+pub mod error {
+    pub use engine::error::*;
+    pub use transport_http::http::api_error::ProtocolError;
+}
+/// Crate-root alias for the application error type; `lite_server::error::AppError`
+/// stays the canonical path.
+pub use engine::error::AppError;
+pub use engine::inference_queue;
+pub use engine::metrics;
+pub use transport_grpc::grpc;
+pub use transport_http::http;
 pub mod logging;
-pub mod metrics;
+pub use engine::net;
 pub mod preflight;
-pub mod proto;
-pub mod protocol;
-pub mod python;
-pub mod rate_limit;
-pub mod registry;
-pub mod request_context;
-pub mod sequence;
+/// Python interpreter resolution moved to `engine::worker::interpreter`; the
+/// module remains so pre-split `lite_server::python` imports keep compiling.
+pub mod python {}
+pub use engine::registry;
+/// Request-context types plus the HTTP middleware that moved to the HTTP
+/// adapter in the workspace split.
+pub mod request_context {
+    pub use engine::request_context::*;
+    pub use transport_http::http::context::context_middleware;
+}
+pub use engine::sequence;
+pub use transport_common::rate_limit;
+pub use transport_grpc::proto;
+pub use transport_http::protocol;
 pub mod server;
-pub mod streaming;
-pub mod telemetry;
+pub use engine::streaming;
+/// Telemetry helpers plus the gRPC metadata extraction entry point that moved
+/// to the gRPC adapter in the workspace split.
+pub mod telemetry {
+    pub use engine::telemetry::*;
+    pub use transport_grpc::grpc::metadata::extract_grpc;
+}
 #[cfg(feature = "python")]
 pub mod test_support;
-#[cfg(test)]
-mod test_tracing;
+pub use engine::transport;
 pub mod tls;
-pub mod transport;
-pub mod validation;
-pub mod worker;
+pub use engine::validation;
+pub use engine::worker;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
@@ -78,10 +110,21 @@ pub struct ServerOptions {
     pub hook_http_timeout: Option<f32>,
 }
 
+/// Run the server to completion on a dedicated tokio runtime.
+///
+/// Returns the concrete [`error::AppError`]: configuration failures arrive as
+/// `AppError::Config`, runtime failures keep the `Server error: ...` message
+/// the Python CLI surfaces. `anyhow`/boxed errors are a CLI-boundary choice,
+/// not part of this library signature.
+///
+/// # Errors
+/// Returns `AppError::Config` when the merged configuration is invalid,
+/// `AppError::Io` when a listener cannot bind, and the startup/serve errors
+/// of the HTTP, gRPC, and metrics servers (see [`server::LiteServer::run`]).
 pub fn run_server(
     opts: ServerOptions,
     shutdown_rx: Option<oneshot::Receiver<()>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), error::AppError> {
     let ServerOptions {
         config,
         port,
@@ -118,13 +161,7 @@ pub fn run_server(
         respawn_max_retries,
         hook_http_timeout,
     } = opts;
-    let mut cfg = if let Some(config_path) = config {
-        config::load_config(&config_path)?
-    } else {
-        config::Config::default()
-    };
-
-    cfg.apply_overrides(&config::CliOverrides {
+    let cli_overrides = config::CliOverrides {
         port,
         host,
         model_repo,
@@ -166,18 +203,20 @@ pub fn run_server(
             respawn_max_retries,
             hook_http_timeout,
         },
-    });
+    };
+    // One resolver owns precedence and validation; a bad float tunable fails
+    // here instead of panicking at Duration::from_secs_f* during model load.
+    let resolved = config::ResolvedConfig::load(config.as_deref(), &cli_overrides)
+        .map_err(|error| error::AppError::Startup(error.to_string()))?;
+    let cfg = resolved.config();
 
-    // Validate after overrides so a bad float tunable fails fast here instead
-    // of panicking at Duration::from_secs_f* during model load.
-    cfg.validate()?;
-
-    // P-TRACE: build the OTel layer (if enabled + feature) BEFORE logging::init so
+    // Build the OTel layer (if enabled + feature) BEFORE logging::init so
     // it is attached in the same subscriber. No runtime context needed — the 0.30
     // BatchSpanProcessor runs on its own dedicated thread (opentelemetry-rust #2715
     // decoupled). Returns None (zero overhead) when telemetry is off.
-    // 对账修复：OTLP exporter 构造经 tonic connect_lazy 向当前 reactor spawn
-    // 后台任务——先建 runtime 并在其上下文中 init(enter 借用,非 block_on)。
+    // The OTLP exporter is built with tonic connect_lazy, which spawns a
+    // background task on the current reactor: build the runtime first and call
+    // init inside its context (enter, not block_on).
     let rt = build_runtime(cfg.server.threads);
     let otel_layer = {
         let _rt_guard = rt.enter();
@@ -202,15 +241,20 @@ pub fn run_server(
     }
     info!("Model repo: {}", cfg.model_repository.path);
 
-    let server = server::LiteServer::new(cfg);
+    let server = server::LiteServer::from_resolved(resolved).with_cli_overrides(cli_overrides);
 
     rt.block_on(async {
         server.run(shutdown_rx).await.map_err(|e| {
-            Box::<dyn std::error::Error + Send + Sync>::from(format!("Server error: {}", e))
+            // Keep the "Server error:" prefix the Python CLI surfaces verbatim
+            // on startup failure (asserted by the serve lifecycle tests).
+            error::AppError::Startup(format!("Server error: {}", e))
         })
     })
 }
 
+// Runtime construction happens once at startup; an OS thread/IO-driver failure
+// means the process cannot serve and must abort rather than return half-built.
+#[allow(clippy::expect_used)]
 fn build_runtime(threads: Option<usize>) -> tokio::runtime::Runtime {
     match threads {
         Some(1) => tokio::runtime::Builder::new_current_thread()

@@ -1,5 +1,5 @@
 ensemble:
-  # MIMO (D8/D9): named request inputs — the KServe-envelope wire.
+  # MIMO: named request inputs — the KServe-envelope wire.
   inputs:
     text:
       type: json
@@ -8,7 +8,7 @@ ensemble:
       required: false
       default: "You are helpful."
 
-  # MIMO (D10): step.outputs — a JSON projection against the step's single
+  # MIMO: step.outputs — a JSON projection against the step's single
   # worker response (path = the $.a.b dot subset).
   steps:
     - name: pre
@@ -27,7 +27,7 @@ ensemble:
       inputs:
         input: "$pre.output"
 
-  # E7 multi-sink: the response is a KServe envelope
+  # Multi-sink: the response is a KServe envelope
   # {"outputs": [{"name": "answer", ...}, {"name": "echo_text", ...}]}.
   outputs:
     answer: "$post.answer"
