@@ -386,12 +386,13 @@ binary tensor data.
 - Data callbacks run for every stream chunk, and custom routes run through
   the same callback and error pipeline as inference, including callback
   response headers on errors.
-- During setup, fd 1 is redirected to stderr so native inference libraries
+- During setup, stdout is redirected to stderr so native inference libraries
   cannot corrupt the ready handshake; a setup failure is reported as a
   structured handshake error.
 - A parent-death watchpoint exits the worker when the core process
-  disappears, covering SIGKILL. The worker captures its parent pid before
-  setup; the watcher is Unix-only and currently a no-op elsewhere.
+  disappears, covering SIGKILL and forced termination. Unix captures the
+  parent pid before setup and polls for reparenting; Windows opens a parent
+  process handle and waits for the kernel to signal its exit.
 
 ## Deliberate differences from the Python worker
 
@@ -399,7 +400,6 @@ Rust backends are compiled and registered at startup: there is no dynamic
 loading of Python callbacks or route handlers, no `model.py` compatibility,
 and no adapter for arbitrary Python objects. The analyzer, artifact,
 benchmark, and web tooling stay Python-side and are not worker capabilities.
-The parent-death watchpoint above is currently Unix-only.
 
 ## Errors
 

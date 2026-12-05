@@ -358,18 +358,17 @@ Python 侧的等价物是 `lite_server.ChatAPI`；能力对照矩阵见
 - 出站背压是有界的，但绝不静默丢弃终止流帧。
 - 数据回调对每一个流式 chunk 都会运行；自定义路由与推理走同一套回调与
   错误管线，包括错误响应上的回调响应头。
-- setup 期间 fd 1 被重定向到 stderr，原生推理库不会污染 ready 握手；
+- setup 期间 stdout 被重定向到 stderr，原生推理库不会污染 ready 握手；
   setup 失败会以结构化握手错误上报。
-- 父进程死亡监视点在内核进程消失时退出 worker，覆盖 SIGKILL 场景。
-  worker 在 setup 前记录父进程 pid；监视器仅支持 Unix，目前在其他平台
-  是 no-op。
+- 父进程死亡监视点在内核进程消失时退出 worker，覆盖 SIGKILL 和强制终止。
+  Unix 在 setup 前记录父进程 pid 并检测重托管；Windows 打开父进程句柄，
+  等待内核发出进程退出信号。
 
 ## 与 Python worker 的刻意差异
 
 Rust 后端在编译期注册：不支持动态加载 Python 回调或路由处理器，不兼容
 `model.py`，也没有任意 Python 对象的适配层。analyzer、artifact、
-benchmark、web 工具留在 Python 侧，不属于 worker 能力。上述父进程死亡
-监视点目前仅支持 Unix。
+benchmark、web 工具留在 Python 侧，不属于 worker 能力。
 
 ## 错误
 

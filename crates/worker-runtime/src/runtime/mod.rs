@@ -60,10 +60,11 @@ pub struct WorkerBuilder<B: Backend> {
     callbacks: Vec<Arc<dyn Callback<B>>>,
     metadata: Option<WorkerMetadata>,
     openai: Option<Arc<dyn worker_backend::chat::ChatBackend>>,
-    /// Parent (core) pid captured before argument parsing / model setup, used
-    /// by the parent-death watchpoint. `run` captures it before parsing argv;
-    /// `run_with_args` falls back to capturing it at entry for embedders.
-    parent_pid: Option<i32>,
+    /// Parent (core) identity captured before argument parsing / model setup,
+    /// used by the parent-death watchpoint. `run` captures it before parsing
+    /// argv; `run_with_args` falls back to capturing it at entry for
+    /// embedders.
+    parent: Option<startup::ParentIdentity>,
 }
 
 impl<B: Backend> WorkerBuilder<B> {
@@ -73,7 +74,7 @@ impl<B: Backend> WorkerBuilder<B> {
             callbacks: Vec::new(),
             metadata: None,
             openai: None,
-            parent_pid: None,
+            parent: None,
         }
     }
 
@@ -105,10 +106,10 @@ impl<B: Backend> WorkerBuilder<B> {
     /// Returns `WorkerError::Args` when the launch argv violates the launch
     /// contract; otherwise the same errors as [`Self::run_with_args`].
     pub fn run(mut self) -> Result<(), WorkerError> {
-        // Capture the parent pid before argument parsing so a core that dies
-        // during argv handling or the (potentially slow) model setup is still
-        // detected by the watchpoint.
-        self.parent_pid = startup::capture_parent_pid();
+        // Capture the parent identity before argument parsing so a core that
+        // dies during argv handling or the (potentially slow) model setup is
+        // still detected by the watchpoint.
+        self.parent = startup::capture_parent();
         let args = args::WorkerArgs::parse(std::env::args_os())?;
         self.run_with_args(args)
     }
@@ -125,7 +126,7 @@ impl<B: Backend> WorkerBuilder<B> {
     pub fn run_with_args(mut self, args: args::WorkerArgs) -> Result<(), WorkerError> {
         // Embedders calling `run_with_args` directly still get the watchpoint:
         // capture at entry if `run` did not already (before any model setup).
-        let parent_pid = self.parent_pid.take().or_else(startup::capture_parent_pid);
+        let parent = self.parent.take().or_else(startup::capture_parent);
         init_logging(&args.config.log_level);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -139,9 +140,9 @@ impl<B: Backend> WorkerBuilder<B> {
         let callbacks = std::mem::take(&mut self.callbacks);
 
         // Lifecycle setup runs before the handshake: a backend that fails
-        // setup never reports ready. fd 1 is redirected to stderr for the
+        // setup never reports ready. stdout is redirected to stderr for the
         // duration so native-library init logs cannot corrupt the first stdout
-        // line; the guard restores fd 1 on drop (success or failure). The
+        // line; the guard restores stdout on drop (success or failure). The
         // model config is parsed first, still inside the guarded window, so a
         // broken `--config` takes the same structured error path as a setup
         // failure instead of surfacing as an opaque crash.
@@ -170,9 +171,10 @@ impl<B: Backend> WorkerBuilder<B> {
         }
 
         // Parent-death watchpoint: exit now if the core died during setup,
-        // else install a 1 Hz watcher. Runs before the ready handshake so an
-        // orphaned worker never prints ready to a dead core.
-        startup::install_parent_watchpoint(parent_pid);
+        // else install the watcher (a 1 Hz ppid poll on Unix, a blocking wait
+        // on the parent process handle on Windows). Runs before the ready
+        // handshake so an orphaned worker never prints ready to a dead core.
+        startup::install_parent_watchpoint(parent);
 
         let metadata = self.metadata.unwrap_or_else(B::metadata);
         let handshake = build_handshake(
