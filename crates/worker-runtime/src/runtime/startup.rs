@@ -215,9 +215,11 @@ impl HandshakeOutput {
     pub(crate) fn capture() -> Self {
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::Foundation::{
+                DuplicateHandle, DUPLICATE_SAME_ACCESS, INVALID_HANDLE_VALUE,
+            };
             use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
-            use windows_sys::Win32::System::Threading::{DuplicateHandle, GetCurrentProcess};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
             // SAFETY: GetStdHandle only reads the process standard-handle table.
             #[allow(unsafe_code)]
             let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
