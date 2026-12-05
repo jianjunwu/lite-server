@@ -189,6 +189,46 @@ changes nothing. The helpers only remove boilerplate from backends that do
 declare `BATCH`; they never upgrade a unary-only backend to a stacked
 predict.
 
+## Continuous batching
+
+A backend that declares `continuous_batching: true` implements
+`prefill`/`step`/`has_finished`/`encode_sequence`. The step loop hands
+`step` one `ActiveSequence` per in-flight sequence:
+
+```rust
+async fn step(
+    &mut self,
+    active: &mut [ActiveSequence<Self::Input>],
+) -> Result<Vec<Bytes>, BackendError> {
+    // One token per sequence, in order.
+    Ok(active.iter().map(|seq| next_token(seq)).collect())
+}
+```
+
+Each `ActiveSequence` is the counterpart of Python's `CBSequence` and
+carries everything the step loop knows about *that* sequence:
+
+- `id: SequenceId` and `input` (the decoded request, kept by the runtime),
+- `ctx: RequestContext` — the sequence's own request context,
+- `meta()` / `state()` — convenience accessors for `ctx.meta` and
+  `ctx.state` (Python `CBSequence.meta` / `CBSequence.state`). The state
+  bag is shared with the context `prefill`/`has_finished`/`encode_sequence`
+  receive, so state written during `prefill` or `step` is visible at encode
+  time,
+- `generated: Vec<Bytes>` — the tokens produced so far (Python
+  `CBSequence.output`). The runtime moves the history into the active view
+  for each step and back out afterwards, so reading it costs no copy.
+
+`step` takes no batch-level context — Python validates that `step` declares
+no `ctx` parameter for the same reason: a batch-wide context would silently
+attribute one sequence's metadata and state to every sequence in the batch.
+Read per-sequence data from the sequence itself.
+
+`has_finished(seq, token, generated, ctx)` runs per sequence after its
+token is appended, and `encode_sequence(tokens, ctx)` receives the whole
+generated list once the sequence completes (the counterpart of Python's
+`encode_response` on the accumulated output).
+
 ## Model config
 
 The runtime reads the version's `config.yaml` (the `--config` path the core

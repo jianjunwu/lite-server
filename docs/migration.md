@@ -34,6 +34,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M21 | 0.9.0 | Rust public API: accessor renames drop the `get_` prefix (`InferenceQueue::get_outlier_state` → `outlier_state`, `ModelRegistry::get_active_version` → `active_version`, `ModelRegistry::get_strategy` → `strategy`; `WorkerManager::get_outlier_state` → `outlier_state` likewise); common types are re-exported at the `engine` crate root and `AppError` at the `lite_server` root; `Headers::get`/`get_all` keep their names to mirror `http::HeaderMap`; no HTTP/gRPC wire change |
 | M22 | 0.9.0 | Rust API documentation: every public fallible item documents `# Errors`, public panic paths document `# Panics`, and `clippy::missing_errors_doc`/`missing_panics_doc` are denied workspace-wide; generated tonic stubs are the only lint exception; no runtime or wire change |
 | M23 | 0.9.0 | Rust worker authoring API: `WorkerConfig` gains `settings: ModelConfig` and `RequestContext` gains `mode: RequestMode` (update struct literals); response/tensor helpers, `BatchOps`, and opt-in `json-schema`/`ndarray` features are added; no HTTP/gRPC/worker wire change |
+| M24 | 0.9.0 | Rust worker authoring API: `Backend::step` loses its batch-level `_ctx: &RequestContext` parameter (Python parity: `step` takes no ctx); `ActiveSequence` gains per-sequence `ctx`, `meta()`/`state()` accessors, and the `generated` token history; no HTTP/gRPC/worker wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -867,3 +868,39 @@ protocol or configuration migration is required.
 
 **Wire impact:** none — SDK/runtime authoring surface only; HTTP, gRPC, and
 the worker protobuf contract are unchanged.
+
+## M24 — Rust worker continuous-batching per-sequence context (0.9.0)
+
+**What changed:** `Backend::step` no longer takes the batch-level
+`_ctx: &RequestContext` parameter. The value the runtime passed there was
+synthesized from the first active sequence, which silently attributed one
+sequence's metadata and state to the whole batch. Python has the same rule:
+`LitAPI.step(active_sequences)` takes no ctx and the loader rejects a `ctx`
+parameter. Instead, `ActiveSequence` now carries the per-sequence view —
+`ctx: RequestContext`, `meta()`/`state()` convenience accessors (Python
+`CBSequence.meta` / `CBSequence.state`), and `generated: Vec<Bytes>`, the
+tokens produced so far (Python `CBSequence.output`). The runtime moves the
+generated history into the active view for each step instead of cloning it.
+
+**Who is affected:** Rust worker authors who implement `Backend::step` must
+drop the `_ctx` parameter (a compile error points at the exact signature),
+and authors who construct `ActiveSequence` literals must use
+`ActiveSequence::new(id, input, ctx)` or add the new fields. Backends that
+ignore per-sequence context compile unchanged apart from the signature.
+`has_finished` and `encode_sequence` keep their signatures and behavior.
+
+**Migrate:** remove the `_ctx: &RequestContext` parameter from `step` and
+read per-sequence data from the sequence itself:
+
+```rust
+// old
+async fn step(&mut self, active: &mut [ActiveSequence<Input>], _ctx: &RequestContext)
+    -> Result<Vec<Bytes>, BackendError>
+// new
+async fn step(&mut self, active: &mut [ActiveSequence<Input>])
+    -> Result<Vec<Bytes>, BackendError>
+```
+
+**Wire impact:** none — the worker protobuf contract and the client-facing
+HTTP/gRPC surfaces are unchanged; only the Rust `Backend` trait signature
+and the `ActiveSequence` struct changed.

@@ -177,6 +177,43 @@ async fn batch(
 只声明 unary 的后端行为完全不变。这些辅助只消除声明了 `BATCH` 的后端的
 样板代码，绝不会把 unary-only 后端升级为堆叠式 predict。
 
+## 连续批处理
+
+声明 `continuous_batching: true` 的后端实现
+`prefill`/`step`/`has_finished`/`encode_sequence`。step 循环为每条在途
+序列向 `step` 传入一个 `ActiveSequence`：
+
+```rust
+async fn step(
+    &mut self,
+    active: &mut [ActiveSequence<Self::Input>],
+) -> Result<Vec<Bytes>, BackendError> {
+    // 每条序列一个 token，顺序一一对应。
+    Ok(active.iter().map(|seq| next_token(seq)).collect())
+}
+```
+
+每个 `ActiveSequence` 对应 Python 的 `CBSequence`，携带 step 循环关于
+*该序列* 的全部信息：
+
+- `id: SequenceId` 与 `input`（decode 后的请求，由运行时持有），
+- `ctx: RequestContext`——该序列自己的请求上下文，
+- `meta()` / `state()`——`ctx.meta` 与 `ctx.state` 的便捷访问器
+  （对应 Python `CBSequence.meta` / `CBSequence.state`）。state 与
+  `prefill`/`has_finished`/`encode_sequence` 收到的上下文共享同一存储，
+  因此在 `prefill` 或 `step` 中写入的状态在 encode 时可见，
+- `generated: Vec<Bytes>`——已生成的 token（对应 Python
+  `CBSequence.output`）。运行时每一步把历史移入活动视图、步后再移回，
+  读取它不产生任何拷贝。
+
+`step` 不接收 batch 级上下文——Python 侧同样校验 `step` 不得声明 `ctx`
+参数，原因相同：batch 级上下文会把某一条序列的元数据与状态静默归属到
+整个 batch。逐序列数据请从序列对象本身读取。
+
+`has_finished(seq, token, generated, ctx)` 在每条序列追加 token 后运行；
+`encode_sequence(tokens, ctx)` 在序列完成时收到完整的生成列表（对应
+Python 在累计输出上调用 `encode_response`）。
+
 ## 模型配置
 
 运行时会在 setup 之前把版本目录的 `config.yaml`（内核传入的 `--config`

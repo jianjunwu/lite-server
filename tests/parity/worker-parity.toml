@@ -67,6 +67,19 @@ levels = ["C1", "C2", "C3", "C4"]
 exceptions = []
 
 [[capability]]
+id = "cb_sequence_context"
+# Per-sequence CB context: each active sequence carries its own request
+# context (meta/state) and generated-token history; step takes no
+# batch-level context in either runtime, so one sequence's data can never
+# be attributed to the whole batch.
+python = "CBSequence ctx / meta / state / output"
+rust = "ActiveSequence ctx / meta() / state() / generated"
+flag = "NONE"
+fixtures = ["cb_sequence_context"]
+levels = ["C0", "C4"]
+exceptions = []
+
+[[capability]]
 id = "custom_routes"
 python = "@route handlers + ctx.server"
 rust = "Backend::routes / handle_route + ServerProxy"

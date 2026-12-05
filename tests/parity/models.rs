@@ -20,10 +20,7 @@ async fn assert_custom_config_parity(client: &reqwest::Client, base: &str) {
             request.clone(),
         )
         .await;
-        assert_eq!(
-            body, fixture["expect"],
-            "{model} custom config diverged"
-        );
+        assert_eq!(body, fixture["expect"], "{model} custom config diverged");
     }
 }
 
@@ -82,7 +79,11 @@ async fn assert_raw_cases(base: &str, fixture: &Value) {
                     "{model}/{name} header {header}"
                 );
             }
-            assert_eq!(bytes.as_ref(), expected_body.as_slice(), "{model}/{name} body");
+            assert_eq!(
+                bytes.as_ref(),
+                expected_body.as_slice(),
+                "{model}/{name} body"
+            );
         }
     }
 }
@@ -238,6 +239,42 @@ async fn assert_context_stage_stats_parity(client: &reqwest::Client, base: &str,
             stats, stream_case["expect_stats"],
             "{model} stream stats diverged"
         );
+    }
+}
+
+/// CB per-sequence context parity: the fixture's sequences run concurrently
+/// against each CB model with different labels, `x-cb-probe` metadata
+/// headers, and generation limits, so they share steps in the CB loop while
+/// each must observe only its own state label, request metadata, and
+/// generated-token history (Python `CBSequence` vs Rust `ActiveSequence`).
+async fn assert_cb_sequence_context_parity(client: &reqwest::Client, base: &str) {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/cb_sequence_context.json"))
+        .expect("cb_sequence_context fixture is valid JSON");
+    let sequences = fixture["sequences"].as_array().expect("fixture sequences");
+    for model in ["py_cb", "rust_cb"] {
+        let requests = sequences.iter().map(|case| {
+            let mut request = client
+                .post(format!("{base}/v2/models/{model}/infer"))
+                .json(&case["request"]["body"]);
+            for (name, value) in case["request"]["headers"]
+                .as_object()
+                .expect("fixture request headers")
+            {
+                request = request.header(name, value.as_str().expect("header value"));
+            }
+            request.send()
+        });
+        let responses = futures::future::join_all(requests).await;
+        for (case, response) in sequences.iter().zip(responses) {
+            let name = case["name"].as_str().unwrap_or("<unnamed>");
+            let response = response.expect("cb sequence request");
+            assert_eq!(response.status(), 200, "{model}/{name} cb sequence");
+            let body: Value = response.json().await.expect("cb sequence JSON");
+            assert_eq!(
+                body, case["expect"],
+                "{model}/{name} cb sequence context diverged"
+            );
+        }
     }
 }
 
@@ -623,17 +660,37 @@ class Model(LitAPI):
     def predict(self, x):
         return {"output": x}
 
-    def prefill(self, uid, decoded_input):
+    def prefill(self, uid, decoded_input, ctx=None):
         self.limits[uid] = decoded_input.get("max_tokens", 3)
+        if decoded_input.get("probe_sequence"):
+            # Per-sequence parity probe (Rust echo-worker: CbProbe in
+            # ctx.state). The label lives only in this sequence's state bag,
+            # so step reading it back proves per-sequence attribution.
+            ctx.state["cb_probe_label"] = decoded_input.get("label", "")
+            ctx.state["cb_probe_rows"] = []
 
     def step(self, active_sequences):
-        return ["tok" for _ in active_sequences]
+        tokens = []
+        for seq in active_sequences:
+            label = seq.state.get("cb_probe_label")
+            if label is not None:
+                # One row per step: the sequence's own state label, its own
+                # request metadata, and its own generated-token count.
+                seq.state["cb_probe_rows"].append(
+                    [label, seq.meta.headers.get("x-cb-probe"), len(seq.output)]
+                )
+            tokens.append("tok")
+        return tokens
 
     def has_finished(self, uid, token, generated):
         return len(generated) >= self.limits.get(uid, 3)
 
     async def encode_response(self, output, ctx=None):
-        return {"count": len(output), "text": " ".join(output), "tokens": output}
+        body = {"count": len(output), "text": " ".join(output), "tokens": output}
+        rows = ctx.state.get("cb_probe_rows") if ctx else None
+        if rows is not None:
+            body["probe"] = rows
+        return body
 "#;
 
 const MODEL_ROUTE_PY: &str = r#"

@@ -166,10 +166,17 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Generate one token per active sequence. Tokens are raw bytes because
     /// continuous batching appends them to the sequence's generated list.
+    ///
+    /// Python parity: `LitAPI.step(active_sequences)` takes no context, and
+    /// neither does this method — a batch-level context would silently
+    /// attribute one sequence's metadata and state to the whole batch.
+    /// Every [`ActiveSequence`] carries its own `ctx` (plus `meta()` /
+    /// `state()` accessors) and its `generated` token history, so per-
+    /// sequence data is read from the sequence, never from a batch-wide
+    /// value.
     fn step(
         &mut self,
         _active: &mut [ActiveSequence<Self::Input>],
-        _ctx: &RequestContext,
     ) -> impl Future<Output = Result<Vec<Bytes>, BackendError>> + Send {
         async { Err(BackendError::unsupported("step")) }
     }

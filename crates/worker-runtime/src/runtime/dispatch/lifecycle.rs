@@ -70,10 +70,13 @@ impl<B: Backend> RuntimeState<B> {
             uid.clone(),
             CbSequence {
                 seq,
-                ctx,
-                output: Vec::new(),
+                // The ActiveSequence gets its own clone of the context; the
+                // Arc-backed state bag is shared, so state written during
+                // prefill/step is visible at has_finished/encode time
+                // (Python: CBSequence.ctx IS the request context).
+                ctx: ctx.clone(),
                 prefilled: false,
-                active: Some(ActiveSequence { id: seq, input }),
+                active: Some(ActiveSequence::new(seq, input, ctx)),
             },
         );
 

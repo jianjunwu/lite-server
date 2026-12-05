@@ -64,10 +64,14 @@ impl ActiveStream {
 }
 
 /// One active continuous-batching sequence.
+///
+/// The generated-token history lives inside `active` (the SDK
+/// [`ActiveSequence`]): the step loop moves it into the backend's view and
+/// back out around every step, so observing the history never clones it
+/// (Python `CBSequence.output` parity, O(tokens produced) total).
 pub(crate) struct CbSequence<Input> {
     pub(crate) seq: worker_sdk::sender::SequenceId,
     pub(crate) ctx: RequestContext,
-    pub(crate) output: Vec<Bytes>,
     pub(crate) prefilled: bool,
     pub(crate) active: Option<worker_sdk::sender::ActiveSequence<Input>>,
 }
@@ -254,14 +258,13 @@ pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outboun
             .iter_mut()
             .filter_map(|(_, sequence)| sequence.active.take())
             .collect();
-        let step_ctx = taken
-            .first()
-            .map(|(_, sequence)| sequence.ctx.clone())
-            .unwrap_or_default();
 
+        // No batch-level context: each ActiveSequence carries its own ctx,
+        // so one sequence's metadata/state can never be attributed to the
+        // whole batch (Python parity: `step` is validated to take no ctx).
         let step_result = {
             let mut backend = state.backend.write().await;
-            backend.step(&mut active, &step_ctx).await
+            backend.step(&mut active).await
         };
         let tokens = match step_result {
             Ok(tokens) if tokens.len() == active.len() => tokens,
@@ -282,12 +285,11 @@ pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outboun
 
         let mut tokens = tokens.into_iter();
         let mut completed: Vec<(String, CbSequence<B::Input>)> = Vec::new();
-        for ((uid, mut sequence), active_sequence) in taken.into_iter().zip(active) {
+        for ((uid, mut sequence), mut active_sequence) in taken.into_iter().zip(active) {
             let Some(token) = tokens.next() else {
                 continue;
             };
-            sequence.output.push(token.clone());
-            sequence.active = Some(active_sequence);
+            active_sequence.generated.push(token.clone());
 
             let finished = {
                 let backend = state.backend.read().await;
@@ -295,11 +297,12 @@ pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outboun
                     backend.has_finished(
                         &sequence.seq,
                         Some(&token),
-                        &sequence.output,
+                        &active_sequence.generated,
                         &sequence.ctx,
                     )
                 }))
             };
+            sequence.active = Some(active_sequence);
             match finished {
                 Ok(true) => completed.push((uid, sequence)),
                 Ok(false) => {
@@ -313,12 +316,18 @@ pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outboun
             }
         }
 
-        for (uid, sequence) in completed {
+        for (uid, mut sequence) in completed {
+            // The history moves out of the active view into the encoder —
+            // no clone of the accumulated tokens (they are O(request
+            // length) and this is the sequence's terminal step anyway).
+            let generated = sequence
+                .active
+                .take()
+                .map(|active| active.generated)
+                .unwrap_or_default();
             let encoded = {
                 let backend = state.backend.read().await;
-                backend
-                    .encode_sequence(sequence.output.clone(), &sequence.ctx)
-                    .await
+                backend.encode_sequence(generated, &sequence.ctx).await
             };
             match encoded {
                 Ok(response) => {
@@ -990,6 +999,8 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Result<pb::Request, BackendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("cb_loop_tests.rs");
 
     #[test]
     fn request_meta_projects_every_wire_field() {

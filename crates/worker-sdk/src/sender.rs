@@ -5,17 +5,63 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use crate::context::Cancellation;
+use crate::context::{Cancellation, RequestContext, RequestState};
 use crate::error::BackendError;
 use crate::wire::{InboundPayload, RequestMeta};
 
 pub use ids::SequenceId;
 
 /// One in-flight sequence handed back to `Backend::step`.
+///
+/// Python parity: `lite_server.context.CBSequence`. Every per-sequence view
+/// the Python step loop exposes is reachable here: `input` is the decoded
+/// request, `ctx` is the sequence's own request context, `meta()` and
+/// `state()` are the convenience accessors for `ctx.meta` and `ctx.state`
+/// (Python `CBSequence.meta` / `CBSequence.state`), and `generated` is the
+/// token history (Python `CBSequence.output`).
 #[derive(Debug)]
 pub struct ActiveSequence<Input> {
     pub id: SequenceId,
     pub input: Input,
+    /// The sequence's own request context (Python `CBSequence.ctx`).
+    ///
+    /// The runtime clones it once when the sequence registers; the `state`
+    /// bag is `Arc`-backed, so state a backend writes through this handle
+    /// during `step` is the same bag `prefill`, `has_finished`, and
+    /// `encode_sequence` observe for this sequence — and only this
+    /// sequence.
+    pub ctx: RequestContext,
+    /// Tokens generated so far, in step order (Python `CBSequence.output`).
+    ///
+    /// The runtime moves the history into the active view for each step and
+    /// back out afterwards instead of cloning it, so reading it costs the
+    /// backend nothing beyond the tokens actually produced.
+    pub generated: Vec<Bytes>,
+}
+
+impl<Input> ActiveSequence<Input> {
+    /// Register a fresh sequence: no tokens generated yet.
+    #[must_use]
+    pub fn new(id: SequenceId, input: Input, ctx: RequestContext) -> Self {
+        Self {
+            id,
+            input,
+            ctx,
+            generated: Vec::new(),
+        }
+    }
+
+    /// Immutable request metadata (Python `CBSequence.meta`; the same value
+    /// as `ctx.meta`).
+    pub fn meta(&self) -> &RequestMeta {
+        &self.ctx.meta
+    }
+
+    /// The sequence's per-request user state bag (Python
+    /// `CBSequence.state`; the same bag as `ctx.state`).
+    pub fn state(&self) -> &RequestState {
+        &self.ctx.state
+    }
 }
 
 /// One event from a decoupled model to the runtime.
@@ -308,6 +354,46 @@ pub trait BidiSession<O: Send + 'static>: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_sequence_starts_with_an_empty_generated_history() {
+        let sequence = ActiveSequence::new(
+            SequenceId::new(7),
+            "input",
+            RequestContext::new(RequestMeta::default()),
+        );
+        assert_eq!(sequence.id, SequenceId::new(7));
+        assert_eq!(sequence.input, "input");
+        assert!(sequence.generated.is_empty());
+    }
+
+    #[test]
+    fn active_sequence_meta_and_state_are_the_ctx_views() {
+        let meta = RequestMeta {
+            request_id: "req-cb".to_string(),
+            ..RequestMeta::default()
+        };
+        let ctx = RequestContext::new(meta);
+        ctx.state.insert(String::from("label"));
+        let sequence = ActiveSequence::new(SequenceId::new(1), (), ctx);
+
+        assert_eq!(sequence.meta().request_id, "req-cb");
+        assert_eq!(
+            sequence
+                .state()
+                .get::<String>()
+                .map(|value| (*value).clone()),
+            Some("label".to_string()),
+            "the accessor reads the same bag as ctx.state"
+        );
+
+        // State written through the sequence handle is visible on the ctx
+        // clone the runtime keeps for has_finished/encode_sequence — the
+        // Python `CBSequence.state is ctx.state` parity.
+        let runtime_ctx = sequence.ctx.clone();
+        sequence.state().insert(42u32);
+        assert_eq!(runtime_ctx.state.get::<u32>().map(|value| *value), Some(42));
+    }
 
     #[tokio::test]
     async fn bidi_send_wraps_items_and_close_sends_the_close_signal() {

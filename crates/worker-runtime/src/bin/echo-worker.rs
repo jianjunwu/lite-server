@@ -4,6 +4,11 @@
 //! `{"output": 42}`); every other JSON value is echoed under `output`. Raw
 //! payloads are JSON-encoded as a byte array so they round-trip losslessly.
 
+// The `#[path]` keeps the probe out of Cargo's src/bin autodiscovery (a
+// sibling `cb_probe.rs` would be built as its own bin).
+#[path = "echo-worker/cb_probe.rs"]
+mod cb_probe;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -430,22 +435,19 @@ impl Backend for Echo {
         &mut self,
         seq: SequenceId,
         input: &Self::Input,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<(), BackendError> {
         let limit = input.get("max_tokens").and_then(Value::as_u64).unwrap_or(3) as usize;
         self.cb_limits.insert(seq, limit);
+        cb_probe::record_prefill(input, ctx);
         Ok(())
     }
 
     async fn step(
         &mut self,
         active: &mut [ActiveSequence<Self::Input>],
-        _ctx: &RequestContext,
     ) -> Result<Vec<bytes::Bytes>, BackendError> {
-        Ok(active
-            .iter()
-            .map(|_| bytes::Bytes::from_static(b"tok"))
-            .collect())
+        Ok(active.iter().map(cb_probe::step_token).collect())
     }
 
     fn has_finished(
@@ -461,18 +463,21 @@ impl Backend for Echo {
     async fn encode_sequence(
         &self,
         tokens: Vec<bytes::Bytes>,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<WorkerResponse, BackendError> {
         let tokens: Vec<String> = tokens
             .iter()
             .map(|token| String::from_utf8_lossy(token).into_owned())
             .collect();
-        WorkerResponse::json(&json!({
+        let mut body = json!({
             "count": tokens.len(),
             "text": tokens.join(" "),
             "tokens": tokens,
-        }))
-        .map_err(|error| BackendError::internal(error.to_string()))
+        });
+        if let Some(rows) = cb_probe::rows(ctx) {
+            body["probe"] = rows;
+        }
+        WorkerResponse::json(&body).map_err(|error| BackendError::internal(error.to_string()))
     }
 
     fn routes(&self) -> Vec<RouteSpec> {

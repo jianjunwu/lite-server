@@ -32,6 +32,7 @@
 | M21 | 0.9.0 | Rust 公共 API：访问器更名去掉 `get_` 前缀（`InferenceQueue::get_outlier_state` → `outlier_state`，`ModelRegistry::get_active_version` → `active_version`，`ModelRegistry::get_strategy` → `strategy`；`WorkerManager::get_outlier_state` 同步更名为 `outlier_state`）；常用类型在 `engine` crate 根部再导出，`AppError` 在 `lite_server` 根部再导出；`Headers::get`/`get_all` 为对齐 `http::HeaderMap` 保留原名；HTTP/gRPC wire 不变 |
 | M22 | 0.9.0 | Rust API 文档：所有公开可失败项均有 `# Errors`，公开 panic 路径均有 `# Panics`；工作区全面拒绝 `clippy::missing_errors_doc`/`missing_panics_doc`，仅生成的 tonic stub 豁免 lint；运行时行为与 wire 不变 |
 | M23 | 0.9.0 | Rust worker 作者 API：`WorkerConfig` 新增 `settings: ModelConfig`，`RequestContext` 新增 `mode: RequestMode`（需更新结构体字面量）；新增 Response/tensor helpers、`BatchOps` 与可选 `json-schema`/`ndarray` feature；HTTP/gRPC/worker wire 均不变 |
+| M24 | 0.9.0 | Rust worker 作者 API：`Backend::step` 移除 batch 级 `_ctx: &RequestContext` 参数（对齐 Python：`step` 不接收 ctx）；`ActiveSequence` 新增逐序列 `ctx`、`meta()`/`state()` 访问器与 `generated` token 历史；HTTP/gRPC/worker wire 均不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -753,3 +754,36 @@ clippy。
 
 **Wire 影响：** 无——仅 SDK/runtime 作者面变化；HTTP、gRPC 与 worker
 protobuf 契约均不变。
+
+## M24 — Rust worker 连续批处理逐序列上下文（0.9.0）
+
+**变更内容：** `Backend::step` 不再接收 batch 级
+`_ctx: &RequestContext` 参数。此前运行时传入的值取自第一条活动序列，
+会把该序列的元数据与状态静默归属到整个 batch。Python 侧规则相同：
+`LitAPI.step(active_sequences)` 不接收 ctx，加载器会拒绝声明 `ctx`
+参数的实现。取而代之，`ActiveSequence` 现在携带逐序列视图：
+`ctx: RequestContext`、`meta()`/`state()` 便捷访问器（对应 Python
+`CBSequence.meta` / `CBSequence.state`），以及 `generated: Vec<Bytes>`
+——已生成的 token 列表（对应 Python `CBSequence.output`）。运行时每一步
+把生成历史移入活动视图，而不是克隆。
+
+**影响人群：** 实现 `Backend::step` 的 Rust worker 作者必须删除
+`_ctx` 参数（编译错误会指向该签名）；以结构体字面量构造
+`ActiveSequence` 的作者需改用 `ActiveSequence::new(id, input, ctx)`
+或补齐新字段。不使用逐序列上下文的后端除签名外无需改动；
+`has_finished` 与 `encode_sequence` 签名与行为不变。
+
+**迁移方式：** 删除 `step` 的 `_ctx: &RequestContext` 参数，改从序列
+对象本身读取逐序列数据：
+
+```rust
+// old
+async fn step(&mut self, active: &mut [ActiveSequence<Input>], _ctx: &RequestContext)
+    -> Result<Vec<Bytes>, BackendError>
+// new
+async fn step(&mut self, active: &mut [ActiveSequence<Input>])
+    -> Result<Vec<Bytes>, BackendError>
+```
+
+**Wire 影响：** 无——worker protobuf 契约与客户端侧 HTTP/gRPC 接口均
+不变；仅 Rust `Backend` trait 签名与 `ActiveSequence` 结构体变化。

@@ -106,6 +106,10 @@ fn unique_repo() -> PathBuf {
 
     // Continuous-batching models are separate: enabling CB changes the whole
     // request pipeline for a version and would hide the unary/OpenAI paths.
+    // max_batch_size stays 1 (py_cb's default too): with a larger value the
+    // core's scheduler would merge concurrent requests into one Batch frame,
+    // which a CB worker serves through the per-item predict fallback instead
+    // of the CB add path the cb_sequence_context probe exercises.
     let python_cb = repo.join("py_cb").join("1");
     std::fs::create_dir_all(&python_cb).unwrap();
     std::fs::write(python_cb.join("model.py"), MODEL_CB_PY).unwrap();
@@ -113,7 +117,7 @@ fn unique_repo() -> PathBuf {
     write_rust_model(
         &repo,
         "rust_cb",
-        "max_batch_size: 2\nbatch_timeout: 0.0\ncontinuous_batching: true\n",
+        "max_batch_size: 1\nbatch_timeout: 0.0\ncontinuous_batching: true\n",
     );
 
     // Custom routes get their own models: the route pipeline validates the
@@ -923,6 +927,9 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     assert_eq!(python, rust, "continuous-batching wire diverged");
     assert_eq!(python["count"], 3);
     assert_eq!(python["text"], "tok tok tok");
+
+    // CB per-sequence ctx/meta/state/generated attribution (shared fixture).
+    assert_cb_sequence_context_parity(&client, &base).await;
 
     // gRPC batch: one request, per-item typed results.
     let python = grpc_batch(grpc_port, "py_echo").await;
