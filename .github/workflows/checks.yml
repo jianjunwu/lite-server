@@ -424,6 +424,14 @@ jobs:
           INSTA_UPDATE: no
         run: cargo test -p worker-runtime --test worker_protocol_contract --test worker_startup_contract -- --test-threads=1
 
+      - name: Run Windows process supervision tests
+        run: |
+          cargo test -p engine --lib worker::win_job -- --test-threads=1
+          cargo test -p engine --lib worker::hooks -- --test-threads=1
+
+      - name: Run real-core Rust worker smoke tests
+        run: cargo test --test rust_worker_smoke_e2e -- --test-threads=1
+
   # lite-ui (ui/ workspace): SPA tests and build. Independent of the
   # Rust/Python toolchain — the UI talks to lite-server over HTTP only.
   # The BFF is Python (lite_server.webui) and tested by build-wheels.yml's

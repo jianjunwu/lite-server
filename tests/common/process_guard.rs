@@ -47,6 +47,22 @@ impl TestServer {
             }
         }
     }
+
+    /// Forcibly terminate the core (SIGKILL on Unix, TerminateProcess on
+    /// Windows) and reap it, simulating a crash: no shutdown signal, no
+    /// supervisor teardown. The workers' own parent-death supervision is then
+    /// the only thing that can reap them — which is exactly what a crash test
+    /// asserts. Drop will not signal the reaped pid afterwards; its
+    /// repository-scoped sweep stays as the backstop cleanup. Used only by
+    /// the smoke target, so sibling targets compiling this shared module see
+    /// it as dead code.
+    #[allow(dead_code)]
+    pub fn force_kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl Drop for TestServer {
@@ -61,6 +77,7 @@ impl Drop for TestServer {
     }
 }
 
+#[cfg(unix)]
 fn stop_server(mut child: Child, repo: &Path) {
     let pid = child.id() as i32;
     // Give the supervisor a bounded window to stop workers that may have
@@ -86,6 +103,19 @@ fn stop_server(mut child: Child, repo: &Path) {
     kill_repo_processes(repo);
 }
 
+/// Windows has no SIGTERM deliverable to a console-less child, so the
+/// graceful window the Unix path gives the supervisor does not exist here:
+/// termination is TerminateProcess via `Child::kill`. Tests that need
+/// graceful worker teardown exercise it over HTTP (model unload) before the
+/// guard drops; the repository sweep below remains the backstop.
+#[cfg(windows)]
+fn stop_server(mut child: Child, repo: &Path) {
+    let _ = child.kill();
+    let _ = child.wait();
+    kill_repo_processes(repo);
+}
+
+#[cfg(unix)]
 fn kill_repo_processes(repo: &Path) {
     let repo = repo.to_string_lossy();
     let output = Command::new("ps")
@@ -106,7 +136,24 @@ fn kill_repo_processes(repo: &Path) {
     }
 }
 
-fn repo_processes(repo: &Path) -> Vec<String> {
+#[cfg(windows)]
+fn kill_repo_processes(repo: &Path) {
+    for line in repo_processes(repo) {
+        if let Some(pid) = line.split_whitespace().next() {
+            // /T reaches worker descendants, /F forces the kill.
+            let _ = Command::new("taskkill")
+                .args(["/PID", pid, "/T", "/F"])
+                .output();
+        }
+    }
+}
+
+/// Command lines of live processes that reference `repo`, one entry per
+/// process. The unique per-test repository path is the ownership key: only
+/// the core (via `--model-repo`) and its workers (via executable and config
+/// paths inside the repo) can match.
+#[cfg(unix)]
+pub fn repo_processes(repo: &Path) -> Vec<String> {
     let repo = repo.to_string_lossy();
     let output = Command::new("ps")
         .args(["-axo", "args="])
@@ -115,6 +162,30 @@ fn repo_processes(repo: &Path) -> Vec<String> {
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| line.contains(repo.as_ref()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Windows equivalent of the `ps` scan: Win32_Process command lines. The
+/// querying PowerShell's own command line contains the repo string, so it
+/// excludes itself by pid.
+#[cfg(windows)]
+pub fn repo_processes(repo: &Path) -> Vec<String> {
+    let repo_literal = repo.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Get-CimInstance Win32_Process | \
+         Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{repo_literal}') \
+         -and $_.ProcessId -ne $PID }} | \
+         ForEach-Object {{ \"$($_.ProcessId) $($_.CommandLine)\" }}"
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .expect("list processes");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect()
 }
