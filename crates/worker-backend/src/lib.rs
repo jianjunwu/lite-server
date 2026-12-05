@@ -4,13 +4,19 @@
 //! typed OpenAI adapters implement [`ChatBackend`].
 
 pub mod backend;
+pub mod batch;
 pub mod callback;
 pub mod chat;
 #[cfg(feature = "json-schema")]
 mod json_schema;
 
 pub use backend::Backend;
+pub use batch::BatchOps;
 pub use callback::{Callback, CallbackFlow, StreamCloseReason};
 pub use chat::ChatBackend;
 #[cfg(feature = "json-schema")]
 pub use json_schema::{JsonSchemaError, JsonSchemaValidator};
+// Re-exported so downstream `BatchOps` impls and call sites pin the same
+// ndarray version the feature was built with.
+#[cfg(feature = "ndarray")]
+pub use ndarray;

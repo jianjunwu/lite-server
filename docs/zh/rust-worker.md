@@ -116,6 +116,67 @@ impl Backend for MyModel {
 `CapabilitySet::none()` 保持其余开关全部关闭。先窄后宽：随着方法逐步实现
 再逐项打开。
 
+## 批处理
+
+声明 `batch: true` 的后端走原生链路：运行时先解码每个 item，调用一次
+`batch(inputs)`，对堆叠后的值执行 `predict_batch`，再用 `unbatch` 把结果
+拆回每个输入一个输出（`unbatch` 长度不符会被运行时以 batch 级错误拒绝，
+对应 Python 的 arity 校验）。`BatchOps` trait 对齐 Python `LitAPI` 的默认
+实现，让 `batch`/`unbatch` 保持一行调用：
+
+- `Vec<T>`：保序直通——对应 Python 非 tensor 的 list fallback（`batch`
+  原样返回列表，`unbatch` 即 `list(output)`）。
+- `ndarray::ArrayD<T>`（可选 `ndarray` Cargo feature）：沿首轴堆叠/拆分，
+  即 `numpy.stack(inputs)` / `list(output)`。
+
+```toml
+[dependencies]
+lite-server-worker = { version = "0.9", features = ["ndarray"] }
+```
+
+```rust
+use lite_server_worker::{Backend, BackendError, BatchOps, BatchContext};
+
+// Vec：Python 默认的 list fallback。
+async fn batch(
+    &self,
+    inputs: Vec<Self::Input>,
+    _ctx: &BatchContext<'_>,
+) -> Result<Self::BatchedInput, BackendError> {
+    Vec::stack(inputs)
+}
+
+async fn unbatch(
+    &self,
+    output: Self::BatchedOutput,
+    _ctx: &BatchContext<'_>,
+) -> Result<Vec<Self::Output>, BackendError> {
+    output.unbatch()
+}
+```
+
+启用 `ndarray` feature 时，`batch` 方法体改为如下形式（`BatchedInput` 和
+`BatchedOutput` 为 `ArrayD<T>`，通过 facade 的 `ndarray` 重导出锁定版本）：
+
+```rust
+async fn batch(
+    &self,
+    inputs: Vec<Self::Input>,
+    _ctx: &BatchContext<'_>,
+) -> Result<Self::BatchedInput, BackendError> {
+    lite_server_worker::ndarray::ArrayD::stack(inputs)
+}
+```
+
+堆叠/拆分失败（shape 不一致、空 item 列表、对 0-d 数组 unbatch）返回结构化
+`BackendError`——绝不 panic——并沿用 Python `numpy.stack` 抛 `ValueError`
+时的 batch 级 500 映射。`predict_batch` 本身仍由模型实现：在堆叠后的值上
+跑模型并返回堆叠输出。
+
+未声明 `batch` 的后端保持既有 fallback：批量请求由逐条 `predict` 完成，
+只声明 unary 的后端行为完全不变。这些辅助只消除声明了 `BATCH` 的后端的
+样板代码，绝不会把 unary-only 后端升级为堆叠式 predict。
+
 ## 模型配置
 
 运行时会在 setup 之前把版本目录的 `config.yaml`（内核传入的 `--config`

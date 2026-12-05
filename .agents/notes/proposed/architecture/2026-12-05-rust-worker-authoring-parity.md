@@ -1,4 +1,4 @@
-# Agent Note: Rust worker authoring parity, parsed config, response helpers, and schema validation
+# Agent Note: Rust worker authoring parity: parsed config, response helpers, schema validation, and batch helpers
 
 Status: proposed
 
@@ -29,8 +29,15 @@ validates complete responses after `encode_response`. A Rust backend had no
 counterpart, so the same model served from both runtimes enforced different
 contracts.
 
-The remaining authoring gaps (tensor declarations, batch ergonomics) are
-follow-up slices and out of scope here.
+The fourth gap is batch ergonomics: Python's default `LitAPI.batch` is
+already useful — it stacks numpy arrays with `numpy.stack` (torch tensors
+with `torch.stack`) and otherwise passes the list through, and the default
+`unbatch` is `list(output)` — so a Python model that declares batching often
+implements none of the three methods itself. A Rust backend had to hand-write
+the identity passthrough or the `Axis(0)` stacking loop for every model.
+
+The remaining authoring gap (tensor declarations) is a follow-up slice and
+out of scope here.
 
 ## Proposal
 
@@ -40,21 +47,25 @@ Goals:
 
 - A Rust backend can do everything a Python `LitAPI` author can do at the
   authoring surface: read the parsed model config, control the response,
-  declare tensor metadata, and use the full pipeline. Each slice lands with
-  a `tests/parity/worker-parity.toml` row and C4 coverage in
-  `tests/worker_parity_e2e.rs`.
+  batch with the same defaults, and use the full pipeline. Config/response/
+  schema slices land with a `tests/parity/worker-parity.toml` row and C4
+  coverage in `tests/worker_parity_e2e.rs`; the batch-helper slice extends
+  the existing `batch` row to C2 (the helpers are authoring sugar over an
+  already C4-covered wire behavior, so no new fixture is needed).
 - The parity matrix stays the single source of truth; new authoring rows use
   `flag = "NONE"` (they are not handshake capabilities).
 
 Non-goals for this slice:
 
-- Tensor/schema declarations and batch authoring surfaces (tracked
-  separately).
+- Tensor/schema declarations (tracked separately).
 - Same-`model.py` compatibility, dynamic Python loading, and any change to
   the wire protocol, proto, or pb2.
 - Python-side features with no worker wiring: `FileResponse`,
   `BackgroundTask`, cookie auto-merge, and `flush_metrics` are deliberately
   not mirrored.
+- Torch parity for the batch helper: there is no Rust torch binding in the
+  dependency tree, and pulling one in is a model-level decision, not an SDK
+  one.
 
 ### Parsed model config injection
 
@@ -195,6 +206,56 @@ fields (`type`/`code`/`param`) exactly and records `error.message` in its
 normalize list (wording differs between the two jsonschema implementations;
 shared substrings are still asserted via `message_contains`).
 
+### Batch stack/unbatch helpers
+
+`worker-backend` gains a `BatchOps` trait — the compile-time counterpart of
+Python's runtime-duck-typed default `batch`/`unbatch`:
+
+```rust
+pub trait BatchOps: Sized {
+    type Item;
+    fn stack(items: Vec<Self::Item>) -> Result<Self, BackendError>;
+    fn unbatch(self) -> Result<Vec<Self::Item>, BackendError>;
+}
+```
+
+- `Vec<T>` implements it as an ordered passthrough — Python's non-tensor
+  list fallback (`batch` returns the list, `unbatch` is `list(output)`),
+  including the empty list.
+- `ndarray::ArrayD<T>` (T: Clone) implements it behind an opt-in `ndarray`
+  Cargo feature: `stack` is `numpy.stack(items)` along `Axis(0)`, `unbatch`
+  is `list(array)` via `outer_iter`. Failure semantics mirror Python's
+  default pipeline: an empty item list or mismatched shapes (`numpy.stack`
+  `ValueError`) and unbatching a 0-d array (`list()` `TypeError`) become
+  structured `BackendError::internal` — never a panic — which is the
+  batch-level 500 Python produces for the same failures. A zero-length
+  leading axis unbatches to `[]` exactly like Python; the mismatch against
+  the batch size is the runtime's existing arity check (`unbatch returned N
+  outputs for M inputs`), not the helper's.
+- The crate re-exports `ndarray` under the feature so downstream `BatchOps`
+  call sites and impls pin the same ndarray version; the facade
+  (`lite-server-worker`) re-exposes both the trait (always) and the crate
+  (behind its own opt-in `ndarray` feature). The default dependency trees of
+  `worker-backend`, the facade, and `worker-runtime` stay array-crate-free;
+  `worker-runtime`'s feature design is untouched.
+- A backend reuses the trait inside its existing methods
+  (`Vec::stack(inputs)` in `batch`, `output.unbatch()` in `unbatch`);
+  `predict_batch` stays model-specific. Nothing changes for unary-only
+  backends: the runtime's per-item `predict` fallback is untouched, and the
+  helpers never upgrade a backend to a stacked predict — that still requires
+  declaring `BATCH` and implementing the three methods.
+
+Coverage: unit tests in `worker-backend` (C0: Vec order/empty/round-trip;
+ndarray stacking order, single-item stack, empty batch, shape mismatch,
+leading-axis split, 1-d → 0-d items, zero-length leading axis, 0-d
+rejection, round-trip, non-numeric `Clone` items), facade `public_api`
+compile tests for the default and `ndarray` feature builds, and a new C2
+tier for the `batch` parity row: `worker_protocol_contract.rs` drives the
+real echo-worker with a two-item `BatchRequest` (native chain, result
+order, `batch_size`, per-item wire shape) plus a malformed-item regression
+(per-item `invalid_json` 400 while the valid sibling still batches), so the
+row becomes C0–C4 with no new exceptions.
+
 ## Alternatives considered
 
 **Keep `config_path` only; backends parse YAML themselves.** Rejected: every
@@ -256,6 +317,33 @@ delivery to the compiled echo-worker (env/config plumbing that does not
 exist), while a probe-conditional schema rides the existing shared binary
 and leaves every other parity probe untouched.
 
+**Detect tensor vs list inputs implicitly, like Python's default `batch`.**
+Rejected: Python inspects `inputs[0]` at runtime (`__torch_function__`, the
+class name `ndarray`) because it is dynamically typed; Rust's equivalent
+would be downcasting through `Any`, which erases the type safety that makes
+`BatchedInput` an associated type in the first place and hides stacking
+failures until runtime. The trait bound moves the same dispatch to compile
+time — the author picks `Vec` or `ArrayD` once, in the type declaration.
+
+**Make ndarray a default (or workspace-wide) dependency.** Rejected: the
+SDK/facade default trees deliberately carry no array crate (the same rule
+that kept `encode_tensor` byte-based), and most backends batch JSON values,
+not dense arrays. The opt-in feature keeps `cargo tree -p
+lite-server-worker` ndarray-free unless the author asks for it; the crate
+re-export prevents version skew when they do.
+
+**Map stack/unbatch failures to `invalid_request` (400).** Rejected for the
+default impls: Python's `numpy.stack` `ValueError` inside `batch()` is a
+batch-level failure rendered as 500 for every item, so `internal` is the
+parity-aligned kind. A backend that wants to blame the client can still
+return `invalid_request` from its own `batch` override; the helper is a
+default, not a policy.
+
+**Return per-item errors from `unbatch` on arity mismatch.** Rejected: the
+runtime already owns the arity check after `unbatch` (batch-level internal
+error, Python `batch_predict` parity), and duplicating it inside the helper
+would fork the error message and the failure scope.
+
 ## Acceptance criteria
 
 - `ModelConfig` is exported from `worker-sdk` and the `lite-server-worker`
@@ -288,6 +376,23 @@ and leaves every other parity probe untouched.
   `setup`, the `json-schema` feature flag with the `WorkerBuilder`
   registration, and the static-registration difference;
   `python tools/verify_agent_notes.py` passes.
+- `BatchOps` is exported from `worker-backend` and the `lite-server-worker`
+  facade root, with the `Vec<T>` passthrough always available and the
+  `ArrayD<T>` impl behind the opt-in `ndarray` feature (re-exported crate,
+  no ndarray in `cargo tree -p lite-server-worker` without the feature).
+- Stack/unbatch failures are structured `BackendError`s (no panics): empty
+  batch, shape mismatch, and 0-d unbatch map to `internal`; a zero-length
+  leading axis unbatches to an empty list and arity stays the runtime's
+  check.
+- The `batch` row in `tests/parity/worker-parity.toml` gains C2 (levels
+  C0–C4, no new exceptions): the protocol contract suite drives a two-item
+  native batch (order, `batch_size`, per-item wire shape) and a
+  malformed-item isolation regression against the real echo-worker, and
+  `docs/worker-parity.md` is regenerated.
+- `docs/rust-worker.md` (and the zh mirror) show the Vec and ndarray
+  `batch`/`unbatch` one-liners and state that the unary-only per-item
+  fallback is unchanged and stacked predict still requires declaring
+  `BATCH`.
 
 ## Risks
 
@@ -332,3 +437,17 @@ and leaves every other parity probe untouched.
 - **Public struct growth (again)**: `RequestContext::mode` breaks downstream
   struct literals without `..Default::default()`, same trade as the
   `WorkerConfig` field above.
+- **ndarray version coupling**: the `BatchOps` impl is only usable with the
+  ndarray version the feature resolved. Mitigated by re-exporting the crate
+  from both `worker-backend` and the facade, so downstream code can name
+  `lite_server_worker::ndarray::ArrayD` and never depend on ndarray
+  directly.
+- **ndarray MSRV drift**: an ndarray upgrade could raise its
+  `rust-version` above the workspace floor (1.95). The dependency is
+  optional, so the MSRV job's default build is unaffected; the all-features
+  build pins what CI resolved.
+- **500-vs-400 semantics for shape errors**: mismatched shapes are often
+  client-caused, yet the helper mirrors Python and reports `internal`
+  (batch-level 500). Accepted for parity and documented; the trait returns
+  `BackendError`, so an author who disagrees overrides `batch`/`unbatch`
+  with their own mapping.

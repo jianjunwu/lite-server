@@ -123,6 +123,72 @@ instead of failing as a runtime 500.
 `CapabilitySet::none()` keeps every other flag off. Start narrow and add flags
 as the methods are implemented.
 
+## Batching
+
+A backend that declares `batch: true` runs the native chain: the runtime
+decodes every item, calls `batch(inputs)` once, `predict_batch` on the
+stacked value, and `unbatch` to split the result back into one output per
+input (the runtime rejects a wrong-length `unbatch` with a batch-level
+error, Python's arity check parity). The `BatchOps` trait mirrors the Python
+`LitAPI` defaults so `batch`/`unbatch` stay one-liners:
+
+- `Vec<T>`: ordered passthrough — Python's non-tensor list fallback
+  (`batch` returns the list, `unbatch` is `list(output)`).
+- `ndarray::ArrayD<T>` (opt-in `ndarray` Cargo feature): stacks and splits
+  along the leading axis — `numpy.stack(inputs)` / `list(output)`.
+
+```toml
+[dependencies]
+lite-server-worker = { version = "0.9", features = ["ndarray"] }
+```
+
+```rust
+use lite_server_worker::{Backend, BackendError, BatchOps, BatchContext};
+
+// Vec: Python's default list fallback.
+async fn batch(
+    &self,
+    inputs: Vec<Self::Input>,
+    _ctx: &BatchContext<'_>,
+) -> Result<Self::BatchedInput, BackendError> {
+    Vec::stack(inputs)
+}
+
+async fn unbatch(
+    &self,
+    output: Self::BatchedOutput,
+    _ctx: &BatchContext<'_>,
+) -> Result<Vec<Self::Output>, BackendError> {
+    output.unbatch()
+}
+```
+
+With the `ndarray` feature, the batch body instead becomes (`BatchedInput`
+and `BatchedOutput` are `ArrayD<T>`; use the facade's `ndarray` re-export to
+pin the version):
+
+```rust
+async fn batch(
+    &self,
+    inputs: Vec<Self::Input>,
+    _ctx: &BatchContext<'_>,
+) -> Result<Self::BatchedInput, BackendError> {
+    lite_server_worker::ndarray::ArrayD::stack(inputs)
+}
+```
+
+Stack/split failures (mismatched shapes, an empty item list, unbatching a
+0-d array) return a structured `BackendError` — never a panic — with the
+same batch-level 500 mapping Python's `numpy.stack` `ValueError` gets.
+`predict_batch` itself stays model-specific: run the model on the stacked
+value and return the stacked output.
+
+A backend that does *not* declare `batch` keeps the existing fallback: batch
+requests are served by per-item `predict` calls, and declaring only unary
+changes nothing. The helpers only remove boilerplate from backends that do
+declare `BATCH`; they never upgrade a unary-only backend to a stacked
+predict.
+
 ## Model config
 
 The runtime reads the version's `config.yaml` (the `--config` path the core

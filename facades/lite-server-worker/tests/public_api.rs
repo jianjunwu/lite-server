@@ -148,6 +148,53 @@ fn response_helpers_are_reachable() {
 }
 
 #[test]
+fn batch_ops_are_reachable() {
+    // The Vec impl mirrors Python's non-tensor list fallback: an ordered
+    // passthrough in both directions, reusable from `Backend::batch` /
+    // `Backend::unbatch`.
+    use lite_server_worker::BatchOps;
+
+    let batched = Vec::<u32>::stack(vec![1, 2]).expect("stack");
+    assert_eq!(batched, vec![1, 2]);
+    assert_eq!(batched.unbatch().expect("unbatch"), vec![1, 2]);
+
+    let empty = Vec::<u32>::stack(Vec::new()).expect("empty stack");
+    assert!(empty.unbatch().expect("unbatch").is_empty());
+
+    // The trait path is also stable under the `batch` module.
+    fn _stack<T: lite_server_worker::batch::BatchOps<Item = u32>>(items: Vec<u32>) {
+        let _ = T::stack(items);
+    }
+}
+
+/// The `ndarray` opt-in feature adds `numpy.stack` / `list(output)` parity
+/// for `ArrayD` and re-exports the crate so downstream impls pin the same
+/// version.
+#[cfg(feature = "ndarray")]
+#[test]
+fn ndarray_batch_ops_are_reachable() {
+    use lite_server_worker::ndarray::{ArrayD, IxDyn};
+    use lite_server_worker::BatchOps;
+
+    let items = vec![
+        ArrayD::from_elem(IxDyn(&[2]), 1.0f32),
+        ArrayD::from_elem(IxDyn(&[2]), 2.0f32),
+    ];
+    let batched = ArrayD::stack(items.clone()).expect("stack");
+    assert_eq!(batched.shape(), &[2, 2]);
+    assert_eq!(batched.unbatch().expect("unbatch"), items);
+
+    // Structured errors, never a panic: shape mismatch on stack and a 0-d
+    // unbatch both fail with an internal BackendError.
+    let mismatched = vec![
+        ArrayD::from_elem(IxDyn(&[2]), 1.0f32),
+        ArrayD::from_elem(IxDyn(&[3]), 2.0f32),
+    ];
+    assert!(ArrayD::stack(mismatched).is_err());
+    assert!(ArrayD::from_elem(IxDyn(&[]), 1.0f32).unbatch().is_err());
+}
+
+#[test]
 fn kserve_tensor_helpers_are_reachable() {
     // Type and function paths, both flat and under `kserve`.
     let _datatype: Option<lite_server_worker::TensorDatatype> = None;

@@ -346,6 +346,113 @@ fn fake_core_drives_typed_openai_unary_and_stream() {
     let _ = std::fs::remove_file(socket_path);
 }
 
+/// Send a native-batch request and return the decoded batch response.
+fn drive_batch(socket: &zmq::Socket, uid: &str, items: Vec<pb::BatchItem>) -> pb::BatchResponse {
+    send(
+        socket,
+        pb::Request {
+            uid: uid.to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Batch(pb::BatchRequest { items })),
+        },
+    );
+    let response = recv(socket);
+    assert_eq!(response.uid, uid, "the batch reply keeps the request uid");
+    match response.payload {
+        Some(pb::response::Payload::Batch(batch)) => batch,
+        other => panic!("expected a batch response, got {other:?}"),
+    }
+}
+
+fn batch_item(uid: &str, data: &'static [u8]) -> pb::BatchItem {
+    pb::BatchItem {
+        uid: uid.to_string(),
+        data: Bytes::from_static(data),
+    }
+}
+
+#[test]
+fn fake_core_drives_native_batch() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let worker = spawn_worker(&endpoint, &socket);
+    assert_eq!(worker.handshake["capabilities"]["batch"], true);
+
+    // Two items in one BatchRequest run through the native batch →
+    // predict_batch → unbatch chain; per-item results keep the wire order.
+    let batch = drive_batch(
+        &socket,
+        "batch-1",
+        vec![
+            batch_item("item-a", br#"{"input":21}"#),
+            batch_item("item-b", br#"{"input":5}"#),
+        ],
+    );
+    assert_eq!(batch.items.len(), 2, "one response per request item");
+    assert_eq!(batch.items[0].uid, "item-a");
+    assert_eq!(batch.items[1].uid, "item-b");
+    for item in &batch.items {
+        assert_eq!(item.status.as_ref().map(|s| s.code.as_str()), Some("Ok"));
+        // Python parity: a 200 leaves the proto3 status_code at zero.
+        assert_eq!(item.status_code, 0);
+        let body: serde_json::Value = serde_json::from_slice(&item.data).expect("item JSON");
+        assert_eq!(body["batch_size"], 2, "both items reached predict_batch");
+    }
+    let first: serde_json::Value = serde_json::from_slice(&batch.items[0].data).expect("item JSON");
+    let second: serde_json::Value =
+        serde_json::from_slice(&batch.items[1].data).expect("item JSON");
+    assert_eq!(first["output"], 42, "item order maps back to item uids");
+    assert_eq!(second["output"], 10);
+
+    drop(worker);
+    let _ = std::fs::remove_file(socket_path);
+}
+
+#[test]
+fn fake_core_batch_isolates_a_malformed_item() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let _worker = spawn_worker(&endpoint, &socket);
+
+    // A malformed item body is a per-item error, not a batch-wide one: the
+    // valid sibling still runs the native chain (Python `_handle_batch`
+    // parity), and the response keeps the request order.
+    let batch = drive_batch(
+        &socket,
+        "batch-2",
+        vec![
+            batch_item("good", br#"{"input":3}"#),
+            batch_item("bad", b"{not json"),
+        ],
+    );
+    assert_eq!(batch.items.len(), 2);
+    assert_eq!(batch.items[0].uid, "good");
+    assert_eq!(batch.items[1].uid, "bad");
+
+    let good: serde_json::Value =
+        serde_json::from_slice(&batch.items[0].data).expect("good item JSON");
+    assert_eq!(good["output"], 6);
+    assert_eq!(
+        good["batch_size"], 1,
+        "only the decodable item reaches predict_batch"
+    );
+
+    let bad = &batch.items[1];
+    assert_eq!(bad.status.as_ref().map(|s| s.code.as_str()), Some("Error"));
+    assert_eq!(bad.status_code, 400);
+    let body: serde_json::Value = serde_json::from_slice(&bad.data).expect("error JSON");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "invalid_json");
+
+    let _ = std::fs::remove_file(socket_path);
+}
+
 #[test]
 fn fake_core_drives_bidi_frames() {
     let (endpoint, socket_path) = endpoint();

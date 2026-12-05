@@ -1002,6 +1002,10 @@
       "worker_sdk"
     ],
     [
+      "worker_backend::batch",
+      "worker_sdk"
+    ],
+    [
       "worker_backend::callback",
       "worker_backend::backend"
     ],

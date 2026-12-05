@@ -59,13 +59,19 @@
 //! `worker-backend`, and `worker-runtime` crates; this crate is the public
 //! facade that keeps the `lite_server_worker::...` paths stable.
 
-pub use worker_backend::{backend, callback, chat};
+pub use worker_backend::{backend, batch, callback, chat};
 pub use worker_runtime::{pb, runtime};
 pub use worker_sdk::{context, error, kserve, metrics, routes, scrape, sender, wire};
 
-pub use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend, StreamCloseReason};
+pub use worker_backend::{
+    Backend, BatchOps, Callback, CallbackFlow, ChatBackend, StreamCloseReason,
+};
 #[cfg(feature = "json-schema")]
 pub use worker_backend::{JsonSchemaError, JsonSchemaValidator};
+// Re-exported so downstream `BatchOps` impls pin the same ndarray version
+// the `ndarray` feature was built with.
+#[cfg(feature = "ndarray")]
+pub use worker_backend::ndarray;
 pub use worker_protocol::{
     CapabilitySet, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest,
     ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,

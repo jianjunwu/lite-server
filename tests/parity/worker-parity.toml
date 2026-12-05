@@ -27,7 +27,7 @@ python = "LitAPI.batch / predict / unbatch"
 rust = "Backend::batch / predict_batch / unbatch"
 flag = "BATCH"
 fixtures = ["unary_json"]
-levels = ["C0", "C1", "C3", "C4"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
 exceptions = []
 
 [[capability]]
