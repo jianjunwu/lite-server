@@ -62,7 +62,7 @@ fn spawn_worker_opts(
             "--endpoint",
             endpoint,
             "--log-level",
-            "warn",
+            "debug",
         ])
         .args(extra_args)
         .stdout(Stdio::piped())

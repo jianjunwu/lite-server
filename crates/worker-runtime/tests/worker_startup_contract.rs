@@ -37,7 +37,7 @@ fn base_command(endpoint: &str) -> Command {
         "--endpoint",
         endpoint,
         "--log-level",
-        "warn",
+        "debug",
     ]);
     command
 }

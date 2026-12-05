@@ -134,6 +134,11 @@ impl StdoutGuard {
                     "could not fully redirect stdout during setup; handshake may be polluted"
                 );
             }
+            tracing::debug!(
+                saved_fd,
+                win32 = saved_handle.is_some(),
+                "worker setup stdout redirected"
+            );
             Self {
                 saved_fd,
                 saved_handle,
@@ -192,6 +197,7 @@ impl Drop for StdoutGuard {
                 );
             }
         }
+        tracing::debug!("worker setup stdout restored");
     }
 }
 

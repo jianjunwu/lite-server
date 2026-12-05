@@ -184,6 +184,7 @@ impl<B: Backend> WorkerBuilder<B> {
             metadata,
             &metrics,
         );
+        tracing::debug!(worker_id = args.worker_id, "emitting ready handshake");
         println!("{}", serde_json::to_string(&handshake)?);
         std::io::stdout().flush()?;
 
