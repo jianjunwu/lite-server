@@ -4,10 +4,11 @@
 //! `{"output": 42}`); every other JSON value is echoed under `output`. Raw
 //! payloads are JSON-encoded as a byte array so they round-trip losslessly.
 
-// The `#[path]` keeps the probe out of Cargo's src/bin autodiscovery (a
-// sibling `cb_probe.rs` would be built as its own bin).
+// `#[path]` keeps test probes out of Cargo's src/bin autodiscovery.
 #[path = "echo-worker/cb_probe.rs"]
 mod cb_probe;
+#[path = "echo-worker/stdout_probe.rs"]
+mod stdout_probe;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -104,7 +105,7 @@ impl Backend for Echo {
         // - ECHO_SETUP_FAIL fails setup with the given message, to prove the
         //   structured error handshake.
         if let Ok(noise) = std::env::var("ECHO_SETUP_FD1_NOISE") {
-            write_fd1(&noise);
+            stdout_probe::write_fd1(&noise);
         }
         if let Ok(release) = std::env::var("ECHO_SETUP_BLOCK_FILE") {
             block_setup_until_release(&release);
@@ -1037,43 +1038,6 @@ fn json_u64_list(value: Option<&Value>, name: &str) -> Result<Vec<u64>, BackendE
                 .ok_or_else(|| BackendError::invalid_request(format!("{name} must be unsigned")))
         })
         .collect()
-}
-
-/// Write `text` straight to fd 1, bypassing Rust's buffered stdout — the way a
-/// native inference library emits init logs during setup. Only reached when
-/// `ECHO_SETUP_FD1_NOISE` is set.
-#[allow(unsafe_code)]
-fn write_fd1(text: &str) {
-    #[cfg(unix)]
-    {
-        let bytes = text.as_bytes();
-        // SAFETY: fd 1 is the process stdout; the pointer and length describe a
-        // live slice for the duration of the call. Short writes and errors are
-        // ignored — this is a best-effort test probe.
-        unsafe {
-            libc::write(1, bytes.as_ptr().cast(), bytes.len());
-        }
-    }
-    #[cfg(windows)]
-    {
-        let bytes = text.as_bytes();
-        extern "C" {
-            fn _write(fd: i32, buffer: *const core::ffi::c_void, count: u32) -> i32;
-        }
-        // SAFETY: CRT fd 1 is process stdout and the byte slice outlives the
-        // call. Short writes and errors are ignored by this test probe.
-        unsafe {
-            _write(
-                1,
-                bytes.as_ptr().cast(),
-                u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-            );
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = text;
-    }
 }
 
 /// Block setup until `release` exists, first dropping a sibling
