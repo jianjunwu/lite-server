@@ -67,6 +67,7 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
 
     def setup(self, device):
         self._hits = self.register_metric("parity_hits", "counter")
+        self._custom = self.config.get("custom")
 
     def metadata(self):
         return {
@@ -94,6 +95,8 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
         if x.get("reject"):
             raise HTTPException(400, "rejected", error_type="invalid_request_error")
         output = {"output": x["input"] * 2}
+        if x.get("include_config"):
+            output["config"] = self._custom
         if x.get("include_meta"):
             output["sequence_id"] = ctx.meta.headers.get("x-sequence-id")
             output["header"] = ctx.meta.headers.get("x-parity-meta")
@@ -281,14 +284,7 @@ fn unique_repo() -> PathBuf {
     let repo =
         std::env::temp_dir().join(format!("lite-server-parity-{}-{nanos}", std::process::id()));
 
-    let python_version = repo.join("py_echo").join("1");
-    std::fs::create_dir_all(&python_version).unwrap();
-    std::fs::write(python_version.join("model.py"), MODEL_PY).unwrap();
-    write_rust_model(
-        &repo,
-        "rust_echo",
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: true\n",
-    );
+    write_echo_models(&repo);
 
     // Continuous-batching models are separate: enabling CB changes the whole
     // request pipeline for a version and would hide the unary/OpenAI paths.
@@ -673,6 +669,11 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     .await;
     assert_eq!(python, rust, "native unary wire diverged");
     assert_eq!(python["output"], 42);
+
+    // Parsed model config: both runtimes read the same custom keys from
+    // their version config.yaml (Python `self.config`, Rust
+    // `WorkerConfig::settings`).
+    assert_custom_config_parity(&client, &base).await;
 
     // Handshake tensor metadata flows into the KServe model-metadata
     // endpoints for both runtimes (py_echo declares via LitAPI.metadata(),

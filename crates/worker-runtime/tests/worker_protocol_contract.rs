@@ -152,6 +152,54 @@ fn handshake_advertises_the_openai_surface() {
 }
 
 #[test]
+fn custom_config_flows_from_launch_into_predict() {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+
+    // The `--config` YAML is parsed once before setup; setup captures the
+    // `custom` subtree and predict echoes it back on request.
+    let config_path = socket_path.with_extension("yaml");
+    std::fs::write(
+        &config_path,
+        "custom:\n  label: contract\n  nested:\n    threshold: 7\n    enabled: true\n  \
+         tags: [alpha, beta]\n",
+    )
+    .expect("write model config");
+    let config_arg = config_path.to_string_lossy().into_owned();
+    let worker = spawn_worker_opts(&endpoint, &socket, &["--config", &config_arg], &[]);
+    assert_eq!(worker.handshake["status"], "ready");
+
+    send(
+        &socket,
+        pb::Request {
+            uid: "cfg-1".to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Single(pb::SingleRequest {
+                data: Bytes::from_static(br#"{"input":1,"include_config":true}"#),
+            })),
+        },
+    );
+    let response = recv(&socket);
+    let single = match response.payload {
+        Some(pb::response::Payload::Single(single)) => single,
+        other => panic!("expected a single response, got {other:?}"),
+    };
+    let body: serde_json::Value = serde_json::from_slice(&single.data).expect("unary JSON");
+    assert_eq!(body["output"], 2);
+    assert_eq!(body["config"]["label"], "contract");
+    assert_eq!(body["config"]["nested"]["threshold"], 7);
+    assert_eq!(body["config"]["nested"]["enabled"], true);
+    assert_eq!(body["config"]["tags"], json!(["alpha", "beta"]));
+
+    drop(worker);
+    let _ = std::fs::remove_file(socket_path);
+    let _ = std::fs::remove_file(config_path);
+}
+
+#[test]
 fn fake_core_drives_typed_openai_unary_and_stream() {
     let (endpoint, socket_path) = endpoint();
     let context = zmq::Context::new();

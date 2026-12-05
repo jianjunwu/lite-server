@@ -14,6 +14,53 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::metrics::MetricsHandle;
 use crate::wire::RequestMeta;
 
+/// Read-only view of the model version's parsed `config.yaml`.
+///
+/// Python parity: `LitAPI.config` — the whole YAML mapping with custom keys
+/// preserved verbatim, so a backend reads its own settings the same way the
+/// core does. The runtime parses the `--config` file once before setup;
+/// backends only ever see this immutable, cheap-to-clone view.
+#[derive(Clone, Debug)]
+pub struct ModelConfig {
+    values: Arc<serde_json::Value>,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self::new(serde_json::Value::Object(serde_json::Map::new()))
+    }
+}
+
+impl ModelConfig {
+    /// Wrap an already-parsed config document.
+    pub fn new(values: serde_json::Value) -> Self {
+        Self {
+            values: Arc::new(values),
+        }
+    }
+
+    /// The whole parsed document.
+    pub fn as_value(&self) -> &serde_json::Value {
+        &self.values
+    }
+
+    /// A top-level key lookup; `None` unless the document is a mapping and
+    /// carries `key`. Nested access stays on `serde_json::Value` (`get`,
+    /// `pointer`), keeping every custom key reachable.
+    pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.values.get(key)
+    }
+
+    /// Number of top-level keys; `0` unless the document is a mapping.
+    pub fn len(&self) -> usize {
+        self.values.as_object().map_or(0, serde_json::Map::len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Worker-level configuration parsed from the launch argv.
 #[derive(Clone, Debug, Default)]
 pub struct WorkerConfig {
@@ -21,6 +68,9 @@ pub struct WorkerConfig {
     pub version: Option<String>,
     pub device: String,
     pub config_path: Option<PathBuf>,
+    /// Parsed contents of `config_path`, filled by the runtime before setup
+    /// (Python parity: `LitAPI.config`). Empty when no `--config` was given.
+    pub settings: ModelConfig,
     pub manifest_path: Option<PathBuf>,
     pub continuous_batching: bool,
     pub server_http_base: Option<String>,
@@ -231,6 +281,61 @@ mod tests {
         assert!(!clone.is_cancelled());
         cancellation.cancel();
         assert!(clone.is_cancelled());
+    }
+
+    #[test]
+    fn model_config_exposes_nested_values_and_custom_keys() {
+        let config = ModelConfig::new(serde_json::json!({
+            "max_batch_size": 1,
+            "custom": {
+                "label": "parity",
+                "nested": {"threshold": 7, "enabled": true},
+                "tags": ["alpha", "beta"],
+            },
+        }));
+
+        assert_eq!(config.len(), 2);
+        assert!(!config.is_empty());
+        assert_eq!(config.get("max_batch_size"), Some(&serde_json::json!(1)));
+        let custom = config.get("custom").expect("custom key is preserved");
+        assert_eq!(custom["label"], "parity");
+        assert_eq!(custom["nested"]["threshold"], 7);
+        assert_eq!(custom["nested"]["enabled"], true);
+        assert_eq!(custom["tags"], serde_json::json!(["alpha", "beta"]));
+        assert!(config.get("absent").is_none());
+        assert_eq!(
+            config.as_value().pointer("/custom/nested/threshold"),
+            Some(&serde_json::json!(7)),
+            "the whole document stays reachable"
+        );
+    }
+
+    #[test]
+    fn model_config_default_is_an_empty_view() {
+        let config = ModelConfig::default();
+        assert!(config.is_empty());
+        assert_eq!(config.len(), 0);
+        assert!(config.get("anything").is_none());
+        assert_eq!(config.as_value(), &serde_json::json!({}));
+    }
+
+    #[test]
+    fn model_config_non_mapping_views_have_no_keys() {
+        let config = ModelConfig::new(serde_json::json!(["a", "b"]));
+        assert!(config.is_empty());
+        assert!(config.get("0").is_none());
+        assert_eq!(config.as_value(), &serde_json::json!(["a", "b"]));
+    }
+
+    #[test]
+    fn model_config_clones_share_the_parsed_document() {
+        let config = ModelConfig::new(serde_json::json!({"custom": {"n": 1}}));
+        let clone = config.clone();
+        assert!(
+            std::sync::Arc::ptr_eq(&config.values, &clone.values),
+            "clones share the Arc instead of re-parsing"
+        );
+        assert_eq!(clone.get("custom"), Some(&serde_json::json!({"n": 1})));
     }
 
     #[test]

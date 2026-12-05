@@ -200,6 +200,70 @@ fn send_stop(socket: &zmq::Socket) {
         .expect("send stop frame");
 }
 
+// ===== model config loading: structured error handshake =====
+
+/// Spawn the worker with `--config` and assert the launch fails with one
+/// structured error handshake naming `expect_in_message`, then exits nonzero.
+fn assert_config_launch_fails(config_path: &Path, expect_in_message: &str) {
+    let (endpoint, socket_path) = endpoint();
+    let context = zmq::Context::new();
+    let socket = context.socket(zmq::PAIR).expect("PAIR socket");
+    socket.bind(&endpoint).expect("bind endpoint");
+
+    let mut child = base_command(&endpoint)
+        .args(["--config", &config_path.to_string_lossy()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn echo-worker");
+    let stdout = child.stdout.take().expect("worker stdout");
+
+    let line = first_line(stdout, Duration::from_secs(15));
+    let handshake: serde_json::Value =
+        serde_json::from_str(line.trim()).expect("error handshake is one JSON line");
+    assert_eq!(handshake["protocol_version"], 2);
+    assert_eq!(handshake["status"], "error");
+    let message = handshake["message"]
+        .as_str()
+        .expect("error handshake carries a message");
+    assert!(
+        message.contains(expect_in_message),
+        "message must name the config cause ({expect_in_message}), got: {message}"
+    );
+
+    let status = child
+        .wait_timeout(Duration::from_secs(10))
+        .expect("worker must exit after a config failure");
+    assert!(
+        !status.success(),
+        "a config failure must exit nonzero, got {status:?}"
+    );
+    let _ = std::fs::remove_file(socket_path);
+}
+
+#[test]
+fn missing_config_file_fails_with_structured_error_handshake() {
+    let path = temp_file("missing-config.yaml");
+    let _ = std::fs::remove_file(&path);
+    assert_config_launch_fails(&path, "read model config");
+}
+
+#[test]
+fn invalid_config_yaml_fails_with_structured_error_handshake() {
+    let path = temp_file("invalid-config.yaml");
+    std::fs::write(&path, "custom: [unclosed\n  : : :\n").expect("write invalid config");
+    assert_config_launch_fails(&path, "parse model config");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn non_mapping_config_fails_with_structured_error_handshake() {
+    let path = temp_file("sequence-config.yaml");
+    std::fs::write(&path, "- a\n- b\n").expect("write sequence config");
+    assert_config_launch_fails(&path, "must be a YAML mapping");
+    let _ = std::fs::remove_file(&path);
+}
+
 // ===== parent-death watchpoint =====
 
 /// Message from the pipe-reader thread that owns a launched worker's stdout.

@@ -7,6 +7,7 @@
 //! immediately instead of waiting for the next backstop tick.
 
 pub mod args;
+mod config;
 mod dispatch;
 mod outbound;
 mod pipeline;
@@ -134,21 +135,30 @@ impl<B: Backend> WorkerBuilder<B> {
         let handle = runtime.handle().clone();
 
         let metrics = MetricsHandle::new();
-        let config = args.config.clone();
+        let mut config = args.config.clone();
         let callbacks = std::mem::take(&mut self.callbacks);
 
         // Lifecycle setup runs before the handshake: a backend that fails
         // setup never reports ready. fd 1 is redirected to stderr for the
         // duration so native-library init logs cannot corrupt the first stdout
-        // line; the guard restores fd 1 on drop (success or failure).
+        // line; the guard restores fd 1 on drop (success or failure). The
+        // model config is parsed first, still inside the guarded window, so a
+        // broken `--config` takes the same structured error path as a setup
+        // failure instead of surfacing as an opaque crash.
         let setup_result = {
             let _stdout_guard = startup::StdoutGuard::new();
-            handle.block_on(setup_backend(
-                &mut self.backend,
-                &callbacks,
-                &config,
-                &metrics,
-            ))
+            match config::load_model_config(config.config_path.as_deref()) {
+                Ok(settings) => {
+                    config.settings = settings;
+                    handle.block_on(setup_backend(
+                        &mut self.backend,
+                        &callbacks,
+                        &config,
+                        &metrics,
+                    ))
+                }
+                Err(message) => Err(message),
+            }
         };
         if let Err(message) = setup_result {
             // Emit one structured error handshake on the clean stdout so the

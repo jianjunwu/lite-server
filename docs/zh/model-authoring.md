@@ -1006,6 +1006,10 @@ class MyModel(LitAPI):
 
 参见 [examples/07_custom_params](../../examples/07_custom_params/) 获取可运行的示例。
 
+Rust worker 在 `setup` 中通过 `ctx.config.settings` 读取同一份映射（参见
+[Rust Worker 后端](rust-worker.md#模型配置)）；与 Python 不同的是，指定的配置
+文件缺失时 Rust worker 不会回退为空配置，而是启动失败。
+
 ## 日志
 
 每个 `LitAPI` 实例都有一个 `self.logger` 属性（标准的 Python `logging.Logger`），绑定到模型类名。在推理生命周期的任何阶段都可以使用它来输出结构化日志。

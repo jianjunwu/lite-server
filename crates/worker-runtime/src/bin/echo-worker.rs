@@ -35,6 +35,9 @@ struct Echo {
     hits: Option<MetricId>,
     /// Set by `setup`; exposed on the lifecycle route.
     ready: bool,
+    /// The `custom` subtree of the parsed model config, captured in setup so
+    /// requests can echo it (Python parity: `self.config.get("custom")`).
+    custom_config: Value,
     /// Incremented by the stream-close callback; exposed on the lifecycle
     /// route so tests can observe that a cancelled stream was reaped.
     stream_closes: Arc<std::sync::atomic::AtomicUsize>,
@@ -102,6 +105,12 @@ impl Backend for Echo {
             )));
         }
         self.hits = Some(ctx.metrics.register("parity_hits", MetricKind::Counter));
+        self.custom_config = ctx
+            .config
+            .settings
+            .get("custom")
+            .cloned()
+            .unwrap_or(Value::Null);
         self.ready = true;
         Ok(())
     }
@@ -172,6 +181,17 @@ impl Backend for Echo {
         {
             if let Some(object) = output.as_object_mut() {
                 object.insert("generation".to_string(), json!(self.generation));
+            }
+        }
+        if input
+            .get("include_config")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            // Parsed-model-config probe: echo the `custom` subtree captured
+            // in setup so the parity suite can compare both runtimes.
+            if let Some(object) = output.as_object_mut() {
+                object.insert("config".to_string(), self.custom_config.clone());
             }
         }
         if input

@@ -220,6 +220,17 @@ levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
 
 [[capability]]
+id = "custom_config"
+# Parsed config.yaml injection: Python reads `self.config`; Rust reads the
+# read-only `WorkerConfig::settings` view filled before setup.
+python = "LitAPI.config (parsed config.yaml)"
+rust = "WorkerConfig::settings (ModelConfig)"
+flag = "NONE"
+fixtures = ["custom_config"]
+levels = ["C0", "C2", "C4"]
+exceptions = []
+
+[[capability]]
 id = "sequence_tracing"
 python = "ctx.meta sequence_id / traceparent"
 rust = "RequestMeta sequence_id / traceparent"

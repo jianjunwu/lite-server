@@ -1021,6 +1021,10 @@ class MyModel(LitAPI):
 
 See [examples/07_custom_params](../examples/07_custom_params/) for a runnable demo.
 
+Rust workers read the same mapping through `ctx.config.settings` in `setup`
+(see [Rust Worker Backends](rust-worker.md#model-config)); unlike Python,
+Rust does not fall back to an empty config when the named file is missing.
+
 ## Logging
 
 Every `LitAPI` instance has a `self.logger` property (a standard Python `logging.Logger`) that is bound to the model class name. Use it to emit structured logs at any stage of the inference lifecycle.

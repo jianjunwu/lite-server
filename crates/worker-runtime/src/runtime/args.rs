@@ -116,6 +116,9 @@ impl WorkerArgs {
                 version,
                 device,
                 config_path,
+                // Filled by the runtime from `config_path` before setup;
+                // argument parsing stays free of file I/O.
+                settings: worker_sdk::context::ModelConfig::default(),
                 manifest_path,
                 continuous_batching,
                 server_http_base: server_http,
@@ -167,6 +170,14 @@ mod tests {
 
         assert_eq!(parsed.config.model, "echo");
         assert_eq!(parsed.config.version.as_deref(), Some("1"));
+        assert_eq!(
+            parsed.config.config_path.as_deref(),
+            Some(std::path::Path::new("/models/echo/1/config.yaml"))
+        );
+        assert!(
+            parsed.config.settings.is_empty(),
+            "parsing argv never reads the config file"
+        );
         assert_eq!(parsed.worker_id, 2);
         assert_eq!(parsed.endpoint, "ipc:///tmp/echo.sock");
         assert!(parsed.config.continuous_batching);

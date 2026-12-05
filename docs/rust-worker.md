@@ -123,6 +123,45 @@ instead of failing as a runtime 500.
 `CapabilitySet::none()` keeps every other flag off. Start narrow and add flags
 as the methods are implemented.
 
+## Model config
+
+The runtime reads the version's `config.yaml` (the `--config` path the core
+passes) once before setup and exposes the parsed mapping as
+`ctx.config.settings`, a read-only `ModelConfig` view over the whole document
+— the counterpart of Python's `self.config`. Custom keys are preserved
+verbatim, so a model can tune behavior without code changes:
+
+```yaml
+# model_repo/my_model/1/config.yaml
+backend: rust
+backend_manifest: worker.toml
+backend_executable: bin/my_model
+
+# Custom parameters
+custom:
+  threshold: 7
+  enabled: true
+  tags: [alpha, beta]
+```
+
+```rust
+async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
+    let custom = ctx.config.settings.get("custom").cloned().unwrap_or_default();
+    self.threshold = custom["threshold"].as_i64().unwrap_or(0);
+    self.enabled = custom["enabled"].as_bool().unwrap_or(false);
+    Ok(())
+}
+```
+
+The view also exposes `as_value()` for the whole document and `get`/`len`/
+`is_empty` for top-level keys; `config_path` stays available on
+`WorkerConfig`. Launching without `--config` yields an empty mapping. Unlike
+Python's missing-file fallback to `{}`, a named but missing file fails the
+launch: the core always passes a config path for Rust backends, so silently
+serving empty settings would hide a broken launch. Invalid YAML and
+non-mapping documents fail through the same structured error handshake and
+nonzero exit, with the path included in the message.
+
 ## Typed OpenAI: ChatBackend
 
 Models that serve OpenAI chat can implement `ChatBackend` instead of hand-

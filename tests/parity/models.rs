@@ -1,6 +1,46 @@
 // Fixture sources for worker_parity_e2e.rs, moved out of the test file to
 // keep it under the size ratchet. Compiled via include! — not a test target.
 
+/// Custom config keys both echo models read in setup and echo back on
+/// `include_config`; written to each version's config.yaml so the Python
+/// (`self.config`) and Rust (`WorkerConfig::settings`) views must agree.
+const CUSTOM_CONFIG_YAML: &str = "custom:\n  label: parity\n  nested:\n    threshold: 7\n    enabled: true\n  tags: [alpha, beta]\n";
+
+/// Both runtimes must echo the same nested string/number/bool/list values
+/// parsed from their version config.yaml.
+async fn assert_custom_config_parity(client: &reqwest::Client, base: &str) {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/custom_config.json"))
+        .expect("custom_config fixture is valid JSON");
+    let request = fixture["request"]["body"].clone();
+    for model in ["py_echo", "rust_echo"] {
+        let body = unary(
+            client,
+            base,
+            &format!("/v2/models/{model}/infer"),
+            request.clone(),
+        )
+        .await;
+        assert_eq!(
+            body, fixture["expect"],
+            "{model} custom config diverged"
+        );
+    }
+}
+
+/// Write the main echo model pair (Python + Rust), including the shared
+/// custom-config block each runtime parses from its version config.yaml.
+fn write_echo_models(repo: &std::path::Path) {
+    let python_version = repo.join("py_echo").join("1");
+    std::fs::create_dir_all(&python_version).unwrap();
+    std::fs::write(python_version.join("model.py"), MODEL_PY).unwrap();
+    std::fs::write(python_version.join("config.yaml"), CUSTOM_CONFIG_YAML).unwrap();
+    write_rust_model(
+        repo,
+        "rust_echo",
+        &format!("max_batch_size: 1\nbatch_timeout: 0.0\nstream: true\n{CUSTOM_CONFIG_YAML}"),
+    );
+}
+
 const MODEL_BIDI_PY: &str = r#"
 from lite_server import BidiStreamHandler, LitAPI
 

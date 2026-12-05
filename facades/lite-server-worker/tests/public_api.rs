@@ -24,6 +24,18 @@ fn public_paths_are_stable() {
     // `SequenceId` and `ErrorKind` are also reachable at the facade root.
     let _sequence: Option<lite_server_worker::SequenceId> = None;
     let _kind = lite_server_worker::ErrorKind::Unavailable;
+
+    // The parsed model-config view rides `WorkerConfig::settings` and is
+    // reachable at the facade root.
+    let config = lite_server_worker::ModelConfig::new(serde_json::json!({
+        "custom": {"threshold": 7},
+    }));
+    assert_eq!(
+        config.get("custom").map(|value| value["threshold"].clone()),
+        Some(serde_json::json!(7))
+    );
+    let worker_config = lite_server_worker::WorkerConfig::default();
+    assert!(worker_config.settings.is_empty());
 }
 
 #[test]

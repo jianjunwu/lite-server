@@ -116,6 +116,41 @@ impl Backend for MyModel {
 `CapabilitySet::none()` 保持其余开关全部关闭。先窄后宽：随着方法逐步实现
 再逐项打开。
 
+## 模型配置
+
+运行时会在 setup 之前把版本目录的 `config.yaml`（内核传入的 `--config`
+路径）解析一次，并把解析结果以只读的 `ModelConfig` 视图通过
+`ctx.config.settings` 暴露——对应 Python 的 `self.config`。自定义键会原样
+保留，模型无需改代码即可调整行为：
+
+```yaml
+# model_repo/my_model/1/config.yaml
+backend: rust
+backend_manifest: worker.toml
+backend_executable: bin/my_model
+
+# 自定义参数
+custom:
+  threshold: 7
+  enabled: true
+  tags: [alpha, beta]
+```
+
+```rust
+async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
+    let custom = ctx.config.settings.get("custom").cloned().unwrap_or_default();
+    self.threshold = custom["threshold"].as_i64().unwrap_or(0);
+    self.enabled = custom["enabled"].as_bool().unwrap_or(false);
+    Ok(())
+}
+```
+
+视图还提供 `as_value()`（完整文档）和顶层键的 `get`/`len`/`is_empty`；
+`WorkerConfig` 上仍保留 `config_path`。未传 `--config` 时视图为空映射。与
+Python 在文件缺失时回退为 `{}` 不同，Rust 对指定但缺失的文件会直接启动失败：
+内核总会为 Rust 后端传入配置路径，静默使用空配置会掩盖损坏的启动。YAML
+非法或顶层不是映射时也走相同的结构化错误握手和非零退出，错误信息会指明路径。
+
 ## Typed OpenAI：ChatBackend
 
 提供 OpenAI chat 的模型可以实现 `ChatBackend`，而不必手工拼装线路上

@@ -4776,6 +4776,7 @@ dependencies = [
  "prost-build",
  "serde",
  "serde_json",
+ "serde_yaml",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

@@ -23,6 +23,9 @@ mime = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Parse the model version's config.yaml once before setup; same parser the
+# core uses, direct dep like the other crates that read YAML.
+serde_yaml = "0.9"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
