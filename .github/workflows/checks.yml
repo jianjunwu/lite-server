@@ -229,9 +229,10 @@ jobs:
             --out target/semver-facade-merged.json
       - name: Run cargo-semver-checks
         run: |
-          # A 0.x minor release accepts the documented public Rust API break.
+          # A 0.x minor series may contain the documented public Rust API
+          # break, so the cross-series comparison allows major-level changes.
           cargo semver-checks check-release \
-            --release-type minor \
+            --release-type major \
             --current-rustdoc target/semver-facade-merged.json \
             --baseline-rustdoc "${{ runner.temp }}/semver-baseline/target/doc/lite_server.json"
 
@@ -419,7 +420,7 @@ jobs:
       - name: Run worker contract suites
         env:
           INSTA_UPDATE: no
-        run: cargo test -p worker-runtime --test worker_protocol_contract --test worker_startup_contract -- --test-threads=1
+        run: cargo test -p worker-runtime --test worker_startup_contract --test worker_protocol_contract -- --test-threads=1
 
       - name: Run Windows process supervision tests
         run: |
