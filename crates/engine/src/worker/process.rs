@@ -6,6 +6,7 @@ use super::launch::{
     ensure_supported_backend, python_launch_spec, rust_launch_spec, PythonWorkerParams,
     RustWorkerParams,
 };
+use super::win_job::{close_job, terminate_tree, SupervisedChild};
 use super::{HookTasks, WorkerManager, WorkerProcess};
 use crate::registry::types::*;
 use crate::worker::protocol::*;
@@ -33,7 +34,6 @@ pub(super) async fn stop_worker_gracefully(
             false
         }
         Some(rx) => {
-            let rx = rx;
             tokio::pin!(rx);
             let mut escalated = false;
             loop {
@@ -84,7 +84,6 @@ fn worker_already_reaped(proc: &mut WorkerProcess) -> bool {
 }
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
-use tokio::process::Child;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
@@ -479,7 +478,11 @@ pub(super) fn slot_occupied_by(
 // draining and other heterogeneous parts), assembled at one lifecycle site.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_worker_monitor(
-    mut child: Child,
+    // The child arrives bundled with its Windows process-tree guard: the
+    // monitor owns both so the Job Object is released only after the reap
+    // (a graceful stop's ZMQ teardown always completes first), and the kill
+    // arm below terminates the whole tree through it.
+    SupervisedChild { mut child, job }: SupervisedChild,
     model_name: &str,
     version: &str,
     worker_id: u32,
@@ -557,10 +560,17 @@ pub(super) fn spawn_worker_monitor(
                     model = %model, version = %ver, worker_id,
                     "Shutting down worker process"
                 );
+                // Windows: kill the whole job (worker + descendants) first;
+                // no-op on Unix and when job assignment failed. The direct
+                // child kill below stays as the universal fallback.
+                terminate_tree(job.as_ref());
                 let _ = child.kill().await;
                 WorkerExitKind::Killed
             }
         };
+        // Closing the job terminates any remaining descendants. Waiters must
+        // not observe the reap or the exit callback before the tree is gone.
+        close_job(job);
         on_exit(kind);
 
         // Signal that the child has been reaped (kill confirmed or natural
@@ -1041,7 +1051,7 @@ impl WorkerManager {
             }),
         }?;
 
-        let mut child = self
+        let child = self
             .launcher
             .command(&spec)
             .stdout(Stdio::piped())
@@ -1053,17 +1063,21 @@ impl WorkerManager {
                 self.set_version_status(model_name, version, status);
             })?;
 
+        // Tree supervision attaches before the worker can spawn descendants;
+        // every early return below (pipe/handshake/timeout failures) drops
+        // the bundle, and kill-on-job-close then terminates the whole tree
+        // instead of just the direct child.
+        let mut child = SupervisedChild::supervise(child, model_name, version, worker_id);
+
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| AppError::Internal("worker stdout not piped".to_string()))
             .inspect_err(|_| {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
                 self.set_version_status(model_name, version, status);
             })?;
         let stderr = child
-            .stderr
-            .take()
+            .take_stderr()
             .ok_or_else(|| AppError::Internal("worker stderr not piped".to_string()))
             .inspect_err(|_| {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
@@ -1287,7 +1301,6 @@ impl WorkerManager {
             outliers.get(&key).cloned()
         };
         let hooks_arc = Arc::new(model_config.hooks.clone());
-        let worker_pid = child.id();
         let done_rx = spawn_worker_monitor(
             child,
             model_name,
@@ -1301,7 +1314,7 @@ impl WorkerManager {
                 model_name.to_string(),
                 version.to_string(),
                 worker_id,
-                worker_pid,
+                pid,
                 // A Clean exit moments after a respawn means the
                 // replacement consumed a stale stop replayed on the reused
                 // PAIR socket — treat it as a crash, never ignore it.
@@ -1412,7 +1425,7 @@ impl WorkerManager {
                 // If a reload swapped the generation while this task was
                 // queued, its warmup would run against the NEW workers with
                 // the OLD generation's sample payloads — exit instead.
-                if !slot_occupied_by(&wm.registry, &model, &ver, worker_id, worker_pid) {
+                if !slot_occupied_by(&wm.registry, &model, &ver, worker_id, pid) {
                     info!(
                         model = %model, version = %ver, worker_id,
                         "Dropping re-warm for a superseded generation"
@@ -1441,7 +1454,7 @@ impl WorkerManager {
                     // Only touch the version when the slot still belongs to
                     // this generation — a reload must not inherit the old
                     // generation's failure.
-                    if slot_occupied_by(&wm.registry, &model, &ver, worker_id, worker_pid) {
+                    if slot_occupied_by(&wm.registry, &model, &ver, worker_id, pid) {
                         // Event-driven re-derivation: there may be no periodic
                         // coordinator at all (health_check_interval == 0). The
                         // force-eject above already left the outlier state
@@ -1586,7 +1599,7 @@ mod tests {
 
         let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let done_rx = spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test_model",
             "1",
             0,
@@ -1730,7 +1743,7 @@ mod tests {
 
         let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test_model",
             "1",
             0,
@@ -1851,7 +1864,7 @@ mod tests {
             .unwrap();
         let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let done_rx = spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test_model",
             "1",
             0,
@@ -1932,7 +1945,7 @@ mod tests {
         let observed_c = observed.clone();
         let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let done_rx = spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test_model",
             "1",
             0,
@@ -1969,7 +1982,7 @@ mod tests {
         let observed_c = observed.clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let done_rx = spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test_model",
             "1",
             0,
@@ -2024,7 +2037,7 @@ mod tests {
         };
 
         let done_rx = spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test_model",
             "1",
             0,
@@ -2087,7 +2100,7 @@ mod tests {
         };
 
         let done_rx = spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test_model",
             "1",
             0,
@@ -3527,7 +3540,7 @@ class TestAPI(LitAPI):
         let done_c = done.clone();
 
         spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test",
             "1",
             0,
@@ -3568,7 +3581,7 @@ class TestAPI(LitAPI):
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let done_rx = spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test",
             "1",
             0,
@@ -3619,7 +3632,7 @@ class TestAPI(LitAPI):
 
         let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let done_rx = spawn_worker_monitor(
-            child,
+            SupervisedChild::unsupervised(child),
             "test",
             "1",
             0,

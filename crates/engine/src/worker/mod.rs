@@ -10,6 +10,7 @@ mod lifecycle;
 mod process;
 mod routing;
 pub mod stream_port;
+mod win_job;
 
 pub use hooks::execute_hook;
 pub use routing::{pick_streaming_worker, PickError};

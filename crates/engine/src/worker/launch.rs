@@ -51,6 +51,21 @@ impl WorkerLaunchSpec {
             // protection is intact.
             cmd.process_group(0);
         }
+        #[cfg(windows)]
+        {
+            // Windows mirror of the process-group detach above: without its
+            // own group the worker receives the console's Ctrl+C alongside
+            // the core and starts its own teardown, racing the core-owned
+            // graceful shutdown. Tree/orphan supervision is the Job Object's
+            // job (win_job.rs), not the process group's.
+            // Protocol workers need no console: stdout/stderr still use the
+            // inherited pipes, while CREATE_NO_WINDOW keeps console Ctrl+C
+            // and close broadcasts from racing the core-owned graceful stop.
+            cmd.creation_flags(
+                windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+                    | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+            );
+        }
         cmd.kill_on_drop(true);
         cmd
     }

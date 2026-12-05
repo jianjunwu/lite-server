@@ -978,6 +978,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
  "worker-protocol",
  "zmq",
 ]

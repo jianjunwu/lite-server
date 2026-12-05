@@ -10,6 +10,7 @@ use super::process::{
     classify_stderr_line, drain_worker_stderr, emit_stderr_line, spawn_worker_monitor,
     strip_level_prefix,
 };
+use super::win_job::SupervisedChild;
 use super::{WorkerManager, WorkerProcess};
 use crate::callback::ModelLifecycleContext;
 use crate::config::ModelConfig;
@@ -191,7 +192,9 @@ struct WorkerReady {
     worker_id: usize,
     device: String,
     endpoint: String,
-    child: tokio::process::Child,
+    /// Bundled with its Windows tree guard, which rides to the phase-2
+    /// monitor; dropping the slot on any load error kills the whole tree.
+    child: SupervisedChild,
     startup: WorkerHandshake,
     /// Transport bound before the spawn (Windows wildcard bind): the socket
     /// had to exist first so the worker could be handed the OS-assigned
@@ -266,7 +269,7 @@ impl WorkerManager {
             }),
         }?;
 
-        let mut child = self.launcher.command(&spec)
+        let child = self.launcher.command(&spec)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -275,17 +278,21 @@ impl WorkerManager {
                 AppError::Backend(format!("failed to spawn worker: {}", e))
             })?;
 
+        // Tree supervision attaches before the worker can spawn descendants;
+        // every error return below (and the load-error funnel dropping
+        // unregistered WorkerReadys) releases the job, and kill-on-job-close
+        // terminates the whole tree instead of just the direct child.
+        let mut child = SupervisedChild::supervise(child, model_name, version, worker_id as u32);
+
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| AppError::Internal("worker stdout not piped".to_string()))?;
         // Option: the n==0 diagnostic below takes the pipe out for the
         // stderr drain; the logger spawn takes it back. A bare binding
         // moved on one branch defeats the async capture analysis.
         let mut stderr = Some(
             child
-                .stderr
-                .take()
+                .take_stderr()
                 .ok_or_else(|| AppError::Internal("worker stderr not piped".to_string()))?,
         );
 
@@ -919,7 +926,6 @@ impl WorkerManager {
                 // requests fast when the worker is gone: ZMQ PAIR has no
                 // peer-disconnect event, so waiters would otherwise hang until
                 // their caller-side timeouts (request_timeout, else 300s).
-                let hooks_arc = Arc::new(model_config.hooks.clone());
                 let done_rx = spawn_worker_monitor(
                     child,
                     model_name,
@@ -935,7 +941,7 @@ impl WorkerManager {
                         worker_id as u32,
                         pid,
                     ),
-                    Some(hooks_arc),
+                    Some(Arc::new(model_config.hooks.clone())),
                     self.hook_tasks.clone(),
                     self.draining.clone(),
                 );

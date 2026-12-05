@@ -84,6 +84,16 @@ reqwest = { version = "0.12", default-features = false, features = ["json"] }
 gethostname = "1.1.0"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 
+# Windows worker supervision: per-worker Job Objects (process-tree kill) and
+# CREATE_NEW_PROCESS_GROUP on the worker launch command.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [features]
 default = []
 telemetry = ["dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry", "dep:tonic"]
