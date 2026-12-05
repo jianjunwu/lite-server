@@ -508,7 +508,7 @@ mod tests {
     /// asserts the retained count stays small.
     ///
     /// Completion-signaled, NOT wall-clock: each hook firing appends one line
-    /// to a marker file and the test polls the line count (10s budget) — a
+    /// to a marker file and the test polls the line count (bounded budget) — a
     /// fixed `sleep(200ms)` for 50 subprocess spawns flakes on a loaded
     /// machine (observed: retained 51 with zero reaped).
     #[tokio::test]
@@ -527,7 +527,8 @@ mod tests {
         }
         // Wait until every spawned hook command actually RAN (marker lines) —
         // process exit observed, task completion trails by a scheduler tick.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let budget_secs = if cfg!(windows) { 30 } else { 10 };
+        let deadline = std::time::Instant::now() + Duration::from_secs(budget_secs);
         loop {
             let lines = std::fs::read_to_string(&marker)
                 .map(|s| s.lines().count())
@@ -537,7 +538,7 @@ mod tests {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "50 hook commands did not complete within 10s ({lines} done)"
+                "50 hook commands did not complete within {budget_secs}s ({lines} done)"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

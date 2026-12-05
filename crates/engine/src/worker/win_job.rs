@@ -347,7 +347,7 @@ mod tests {
                 "-Command",
                 &format!(
                     "$p = Start-Process -PassThru -NoNewWindow ping -ArgumentList '-n','60','127.0.0.1'; \
-                     $p.Id | Out-File -FilePath '{}'; Wait-Process -Id $p.Id",
+                     $p.Id | Out-File -FilePath '{}' -Encoding ascii; Wait-Process -Id $p.Id",
                     pid_file.display()
                 ),
             ])
