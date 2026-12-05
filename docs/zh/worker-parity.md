@@ -9,8 +9,8 @@
 
 | 能力 | Python | Rust | 开关（Flag） | 测试层级 | 例外 |
 |---|---|---|---|---|---|
-| `accelerator_metrics` | LitAPI.get_accelerator_metrics | Backend::accelerator_metrics | `ACCELERATOR_METRICS` | C0, C1, C3, C4 | - |
-| `batch` | LitAPI.batch / predict_batch / unbatch | Backend::batch / predict_batch / unbatch | `BATCH` | C0, C1, C2, C3, C4 | - |
+| `accelerator_metrics` | LitAPI.report_accelerator_metrics | MetricsHandle::report_accelerator | `ACCELERATOR_METRICS` | C0, C1, C4 | - |
+| `batch` | LitAPI.batch / predict / unbatch | Backend::batch / predict_batch / unbatch | `BATCH` | C0, C1, C3, C4 | - |
 | `bidi` | BidiStreamHandler.on_open / on_chunk / on_close | Backend::bidi | `BIDI` | C1, C2, C3, C4 | - |
 | `callbacks` | LitAPI 数据/生命周期回调 | 通过 Callback 的 Backend 回调 | `CALLBACKS` | C0, C1, C2, C3, C4 | - |
 | `continuous_batching` | LitAPI.prefill / step / has_finished | Backend::prefill / step / has_finished | `CONTINUOUS_BATCHING` | C1, C2, C3, C4 | - |

@@ -96,9 +96,15 @@ impl Backend for MyModel {
 
 该 trait 还为 batch（`batch`/`predict_batch`/`unbatch`）、流式（`stream`）、
 解耦流式（`predict_decoupled`）、双向流（`bidi`）、连续批处理
-（`prefill`/`step`/`has_finished`）、自定义路由（`routes`/`route`）、
-回调、指标和生命周期（`setup`/`teardown`/`on_file_changed`）提供了带默认
-实现的方法。默认实现在你覆写之前返回 `BackendError::unsupported`。
+（`prefill`/`step`/`has_finished`/`encode_sequence`）、自定义路由
+（`routes`/`handle_route`）、回调、指标和生命周期
+（`setup`/`teardown`/`on_file_changed`）提供了带默认实现的方法。
+默认实现在你覆写之前返回 `BackendError::unsupported`。
+
+只实现 unary 的后端同样可以服务 batch 和流式请求：运行时会为 batch
+回退到逐项 `predict`，为流式回退到 predict-once（单个 final chunk），
+与 Python worker 行为一致。运行时只代为实现这两个开关的宣告；其余能力
+必须显式声明并实现。
 
 ### Capabilities
 
@@ -137,16 +143,60 @@ impl ChatBackend for MyModel {
 解析 tools 的适配器无法对外宣告 tools。用
 `WorkerBuilder::new(backend).openai(Arc::new(adapter))` 注册。
 
+`ChatRequest` 把校验过的顶层字段类型化：`max_tokens` 是规范的 token
+上限（线路上接受 `max_completion_tokens` 作为别名，但不会重复序列化），
+`stop` 类型化为单条序列或序列列表；其余字段原样保留在 `extra` 中。
+
 Python 侧的等价物是 `lite_server.ChatAPI`；能力对照矩阵见
 [worker-parity.md](./worker-parity.md)。
+
+## 请求上下文与辅助工具
+
+`RequestContext` 对应 Python 的 `ctx`：`is_cancelled()` 与
+`deadline_remaining_ms()` 用于在 chunk 之间协作式取消，`elapsed_ms()`
+给出请求耗时，`state` 是克隆间共享的类型化请求级存储
+（`RequestState`）。回调通过 `ctx.response_headers` 累积响应头。
+
+`ctx.metrics` 是 `MetricsHandle`：用 `register`/`report` 注册自定义指标，
+用 `report_tokens` 统计生成的 token，用 `report_accelerator` 上报按设备
+的加速器读数（每台设备保留最新一条，随响应指标一起上报）。
+
+自定义路由处理器会拿到 `ServerProxy`，经 loopback 调用内核，包括读取
+服务器自身 Prometheus 样本的 `scrape_metrics()` 与 `query_metric()`。
+`kserve` 模块提供张量辅助（请求侧 `parse_inputs`/`TensorView`，响应侧
+`TensorOutput`/`build_response`），KServe 原生后端不必手工解码二进制
+张量数据。
+
+## 运行时保证
+
+- 所有流式适配器都在 chunk 之间强制执行取消与截止时间；
+  `StreamCancel.grace_ms` 让符合条件的流在 Python 相同的宽限窗口内完成。
+- 出站背压是有界的，但绝不静默丢弃终止流帧。
+- 数据回调对每一个流式 chunk 都会运行；自定义路由与推理走同一套回调与
+  错误管线，包括错误响应上的回调响应头。
+- setup 期间 fd 1 被重定向到 stderr，原生推理库不会污染 ready 握手；
+  setup 失败会以结构化握手错误上报。
+- 父进程死亡监视点在内核进程消失时退出 worker，覆盖 SIGKILL 场景。
+  worker 在 setup 前记录父进程 pid；监视器仅支持 Unix，目前在其他平台
+  是 no-op。
+
+## 与 Python worker 的刻意差异
+
+Rust 后端在编译期注册：不支持动态加载 Python 回调或路由处理器，不兼容
+`model.py`，也没有任意 Python 对象的适配层。analyzer、artifact、
+benchmark、web 工具留在 Python 侧，不属于 worker 能力。上述父进程死亡
+监视点目前仅支持 Unix。
 
 ## 错误
 
 返回 `BackendError`；运行时把它映射为 protobuf 响应状态。使用构造器
 （`invalid_request`、`not_found`、`unavailable`、`internal`、
 `unsupported`、`model_error`）而不是自由文本消息，这样内核才能把错误类别
-映射到 HTTP/gRPC。panic 会在请求边界被拦截并表现为 internal 错误，但
-panic 不是控制流机制。
+映射到 HTTP/gRPC。结构化字段会完整传递：`with_code`/`with_param`/
+`with_headers` 附加 OpenAI 风格的错误码、参数与响应头，
+`Callback::map_error` 可以整体替换错误响应（Python 对应行为：`on_error`
+钩子返回 `Response`）。panic 会在请求边界被拦截并表现为 internal 错误，
+但 panic 不是控制流机制。
 
 ## 另请参阅
 

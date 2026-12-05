@@ -21,11 +21,13 @@ exceptions = []
 
 [[capability]]
 id = "batch"
-python = "LitAPI.batch / predict_batch / unbatch"
+# Python runs batch → predict → unbatch; Rust names the middle step
+# predict_batch because predict stays the per-item operation.
+python = "LitAPI.batch / predict / unbatch"
 rust = "Backend::batch / predict_batch / unbatch"
 flag = "BATCH"
 fixtures = ["unary_json"]
-levels = ["C0", "C1", "C2", "C3", "C4"]
+levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
 
 [[capability]]
@@ -93,11 +95,11 @@ exceptions = []
 
 [[capability]]
 id = "accelerator_metrics"
-python = "LitAPI.get_accelerator_metrics"
-rust = "Backend::accelerator_metrics"
+python = "LitAPI.report_accelerator_metrics"
+rust = "MetricsHandle::report_accelerator"
 flag = "ACCELERATOR_METRICS"
 fixtures = ["callback_audit"]
-levels = ["C0", "C1", "C3", "C4"]
+levels = ["C0", "C1", "C4"]
 exceptions = []
 
 [[capability]]

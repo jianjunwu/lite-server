@@ -101,9 +101,16 @@ impl Backend for MyModel {
 The trait also has defaulted methods for batch (`batch`/`predict_batch`/
 `unbatch`), streaming (`stream`), decoupled streaming
 (`predict_decoupled`), bidi (`bidi`), continuous batching
-(`prefill`/`step`/`has_finished`), custom routes (`routes`/`route`),
-callbacks, metrics, and lifecycle (`setup`/`teardown`/`on_file_changed`).
+(`prefill`/`step`/`has_finished`/`encode_sequence`), custom routes
+(`routes`/`handle_route`), callbacks, metrics, and lifecycle
+(`setup`/`teardown`/`on_file_changed`).
 A defaulted method returns `BackendError::unsupported` until you implement it.
+
+A backend that implements only unary still serves batch and streaming
+requests: the runtime falls back to per-item `predict` for batch and to
+predict-once (one final chunk) for streaming, mirroring the Python worker.
+Only those two flags are advertised on the backend's behalf; every other
+capability must be declared and implemented.
 
 ### Capabilities
 
@@ -143,15 +150,69 @@ impl ChatBackend for MyModel {
 into the handshake, so an adapter that does not parse tools cannot advertise
 them. Register it with `WorkerBuilder::new(backend).openai(Arc::new(adapter))`.
 
+`ChatRequest` types the validated top-level fields: `max_tokens` is the
+canonical token limit (`max_completion_tokens` is accepted as a wire alias
+but never duplicated), and `stop` is typed as one sequence or a list.
+Everything else arrives in `extra` untouched.
+
 The Python equivalent is `lite_server.ChatAPI`; the parity matrix is in
 [worker-parity.md](worker-parity.md).
+
+## Request context and helpers
+
+`RequestContext` carries what Python's `ctx` does: `is_cancelled()` and
+`deadline_remaining_ms()` for cooperative cancellation between chunks,
+`elapsed_ms()` for request age, and `state`, a typed per-request store
+shared by clones (`RequestState`). Callbacks accumulate response headers on
+`ctx.response_headers`.
+
+`ctx.metrics` is a `MetricsHandle`: register custom metrics with
+`register`/`report`, count generated tokens with `report_tokens`, and record
+per-device accelerator readings with `report_accelerator` (one latest
+reading per device, drained into the response metrics).
+
+Custom route handlers receive a `ServerProxy` for loopback calls into the
+core, including `scrape_metrics()` and `query_metric()` for reading the
+server's own Prometheus samples. The `kserve` module provides tensor
+helpers (`parse_inputs`/`TensorView` for requests, `TensorOutput`/
+`build_response` for replies) so KServe-native backends do not hand-decode
+binary tensor data.
+
+## Runtime guarantees
+
+- Stream cancellation and deadlines are enforced between chunks on every
+  streaming adapter; `StreamCancel.grace_ms` lets eligible streams finish
+  within the same grace window as Python.
+- Outbound backpressure is bounded but never silently discards a terminal
+  stream frame.
+- Data callbacks run for every stream chunk, and custom routes run through
+  the same callback and error pipeline as inference, including callback
+  response headers on errors.
+- During setup, fd 1 is redirected to stderr so native inference libraries
+  cannot corrupt the ready handshake; a setup failure is reported as a
+  structured handshake error.
+- A parent-death watchpoint exits the worker when the core process
+  disappears, covering SIGKILL. The worker captures its parent pid before
+  setup; the watcher is Unix-only and currently a no-op elsewhere.
+
+## Deliberate differences from the Python worker
+
+Rust backends are compiled and registered at startup: there is no dynamic
+loading of Python callbacks or route handlers, no `model.py` compatibility,
+and no adapter for arbitrary Python objects. The analyzer, artifact,
+benchmark, and web tooling stay Python-side and are not worker capabilities.
+The parent-death watchpoint above is currently Unix-only.
 
 ## Errors
 
 Return `BackendError`; the runtime maps it to the protobuf response status. Use
 the constructors (`invalid_request`, `not_found`, `unavailable`, `internal`,
 `unsupported`, `model_error`) rather than free-form messages so the core can
-map the kind to HTTP/gRPC. Panics are contained at the request boundary and
+map the kind to HTTP/gRPC. Structured fields survive the trip:
+`with_code`/`with_param`/`with_headers` attach the OpenAI-style error code,
+parameter, and response headers, and `Callback::map_error` can replace the
+error response entirely (Python parity: an `on_error` hook returning a
+`Response`). Panics are contained at the request boundary and
 surface as an internal error, but they are not a control-flow mechanism.
 
 ## See also
