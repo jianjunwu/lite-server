@@ -1,6 +1,6 @@
 # Agent Note: Rust worker authoring parity: parsed config, response helpers, schema validation, and batch helpers
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -36,10 +36,11 @@ with `torch.stack`) and otherwise passes the list through, and the default
 implements none of the three methods itself. A Rust backend had to hand-write
 the identity passthrough or the `Axis(0)` stacking loop for every model.
 
-The remaining authoring gap (tensor declarations) is a follow-up slice and
-out of scope here.
+The remaining differences are deliberate: no dynamic Python loading or
+same-`model.py` compatibility, and Python-only tooling stays outside the
+worker runtime.
 
-## Proposal
+## Decision
 
 ### Authoring parity goals and non-goals
 
@@ -55,9 +56,8 @@ Goals:
 - The parity matrix stays the single source of truth; new authoring rows use
   `flag = "NONE"` (they are not handshake capabilities).
 
-Non-goals for this slice:
+Non-goals:
 
-- Tensor/schema declarations (tracked separately).
 - Same-`model.py` compatibility, dynamic Python loading, and any change to
   the wire protocol, proto, or pb2.
 - Python-side features with no worker wiring: `FileResponse`,
@@ -344,7 +344,7 @@ runtime already owns the arity check after `unbatch` (batch-level internal
 error, Python `batch_predict` parity), and duplicating it inside the helper
 would fork the error message and the failure scope.
 
-## Acceptance criteria
+## Verification
 
 - `ModelConfig` is exported from `worker-sdk` and the `lite-server-worker`
   facade; `WorkerConfig::settings` is populated before `Backend::setup` runs
@@ -394,7 +394,13 @@ would fork the error message and the failure scope.
   fallback is unchanged and stacked predict still requires declaring
   `BATCH`.
 
-## Risks
+Focused validation passed: 35 worker-backend all-feature tests plus its
+doctest, 6 facade public-API tests, 12 protocol and 8 startup contract
+tests, the Python/Rust C4 e2e, and 75 targeted Python tests. Formatting,
+all-feature clippy, structural gates, and the cached-advisory cargo audit
+also passed.
+
+## Consequences
 
 - **Strictness divergence from Python** (a missing file errors instead of
   `{}`): a model repository that relies on the Python fallback cannot be

@@ -33,6 +33,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M20 | 0.9.0 | Rust public API: `RetryClass` moved to the dependency-free `ids` crate and is re-exported unchanged at `client_protocol::RetryClass`; `BackendError` gains `retry_class()` with `retryable()` kept as a shim; the ensemble step retry policy is named `ensemble_step_retry_class`; no retry behavior or HTTP/gRPC wire change |
 | M21 | 0.9.0 | Rust public API: accessor renames drop the `get_` prefix (`InferenceQueue::get_outlier_state` → `outlier_state`, `ModelRegistry::get_active_version` → `active_version`, `ModelRegistry::get_strategy` → `strategy`; `WorkerManager::get_outlier_state` → `outlier_state` likewise); common types are re-exported at the `engine` crate root and `AppError` at the `lite_server` root; `Headers::get`/`get_all` keep their names to mirror `http::HeaderMap`; no HTTP/gRPC wire change |
 | M22 | 0.9.0 | Rust API documentation: every public fallible item documents `# Errors`, public panic paths document `# Panics`, and `clippy::missing_errors_doc`/`missing_panics_doc` are denied workspace-wide; generated tonic stubs are the only lint exception; no runtime or wire change |
+| M23 | 0.9.0 | Rust worker authoring API: `WorkerConfig` gains `settings: ModelConfig` and `RequestContext` gains `mode: RequestMode` (update struct literals); response/tensor helpers, `BatchOps`, and opt-in `json-schema`/`ndarray` features are added; no HTTP/gRPC/worker wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -842,3 +843,27 @@ contracts in rustdoc. No API signature or runtime behavior changed.
 panic conditions to pass clippy.
 
 **Wire impact:** none — documentation and lint policy only.
+
+## M23 — Rust worker authoring parity (0.9.0)
+
+**What changed:** the worker runtime now parses the model `config.yaml`
+before setup and exposes it as `WorkerConfig.settings: ModelConfig`.
+`RequestContext` also carries a typed `mode: RequestMode` so callbacks can
+distinguish unary, batch, route, and streaming payloads. Response/tensor
+helpers and `BatchOps` reduce model boilerplate; the built-in JSON Schema
+validator and ndarray batching are available through the opt-in
+`json-schema` and `ndarray` Cargo features.
+
+**Who is affected:** Rust worker authors who construct `WorkerConfig` or
+`RequestContext` with exhaustive struct literals will get a missing-field
+compile error. Authors using `Default` or the runtime-provided contexts are
+unaffected. Both optional features stay out of the facade's default
+dependency tree.
+
+**Migrate:** add `..Default::default()` to existing struct literals, or set
+`settings: ModelConfig::default()` and `mode: RequestMode::Unary`
+explicitly. See `docs/rust-worker.md` for the new helper APIs. No model
+protocol or configuration migration is required.
+
+**Wire impact:** none — SDK/runtime authoring surface only; HTTP, gRPC, and
+the worker protobuf contract are unchanged.
