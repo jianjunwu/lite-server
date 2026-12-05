@@ -259,7 +259,7 @@ jobs:
         with:
           python-version: '3.10'
       - name: Install Python dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,validation]"
       - uses: taiki-e/install-action@cargo-mutants
       - name: Mutate only the changed lines
         run: |
@@ -375,7 +375,7 @@ jobs:
         with:
           python-version: '3.10'
       - name: Install Python dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,validation]"
       - name: Run lib tests with telemetry feature
         run: cargo test --features telemetry --lib -- --test-threads=1
       - name: Run telemetry e2e integration tests

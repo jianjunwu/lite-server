@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: '3.10'
       - name: Install Python dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,validation]"
       - uses: taiki-e/install-action@cargo-mutants
       - name: Run mutation testing
         # No fixed --timeout: it would also bound the baseline, which runs
