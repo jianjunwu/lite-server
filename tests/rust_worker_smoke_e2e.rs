@@ -27,9 +27,19 @@ fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+fn cargo_target_dir() -> PathBuf {
+    let configured = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"));
+    if configured.is_absolute() {
+        configured
+    } else {
+        project_root().join(configured)
+    }
+}
+
 fn lite_server_bin() -> PathBuf {
-    project_root()
-        .join("target")
+    cargo_target_dir()
         .join("debug")
         .join(format!("lite-server-core{}", std::env::consts::EXE_SUFFIX))
 }
@@ -37,8 +47,7 @@ fn lite_server_bin() -> PathBuf {
 /// `cargo test` builds the workspace default members, including the reference
 /// backend. Locate it next to the core binary.
 fn echo_worker_bin() -> PathBuf {
-    let candidate = project_root()
-        .join("target")
+    let candidate = cargo_target_dir()
         .join("debug")
         .join(format!("echo-worker{}", std::env::consts::EXE_SUFFIX));
     if !candidate.is_file() {
