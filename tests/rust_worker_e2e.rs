@@ -555,7 +555,12 @@ async fn rust_worker_serves_bidi_sessions_over_grpc() {
             version: "1".to_string(),
             initial_data: bytes::Bytes::from_static(br#"{"hello":1}"#),
             sequence_id: None,
-            headers: Default::default(),
+            // Raw chunks require an explicit non-JSON payload type; an absent
+            // content type defaults to JSON on both worker implementations.
+            headers: std::collections::HashMap::from([(
+                "content-type".to_string(),
+                "application/octet-stream".to_string(),
+            )]),
         })),
     })
     .await
