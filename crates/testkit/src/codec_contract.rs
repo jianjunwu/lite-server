@@ -51,7 +51,7 @@ impl ContractReport {
 /// dropped.
 fn skip_reason(fixture: &Fixture) -> Option<&'static str> {
     match fixture.kind.as_str() {
-        "callback" | "lifecycle" | "route" => Some("worker-contract fixture"),
+        "callback" | "lifecycle" | "route" | "worker" => Some("worker-contract fixture"),
         _ => match fixture.capability.as_str() {
             "STREAM" => Some("transport streaming-frame fixture"),
             "CUSTOM_ROUTES" | "CALLBACKS" | "FILE_CHANGED" | "lifecycle" => {

@@ -1,6 +1,6 @@
 {
   "id": "cb_sequence_context",
-  "kind": "http",
+  "kind": "worker",
   "capability": "CONTINUOUS_BATCHING",
   "sequences": [
     {
