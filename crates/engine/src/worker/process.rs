@@ -570,44 +570,6 @@ pub(super) fn spawn_worker_monitor(
     done_rx
 }
 
-/// Build a platform-appropriate ZMQ endpoint for a worker.
-/// - Unix: IPC socket in the system temp directory
-/// - Windows: TCP on localhost (IPC not supported)
-///
-/// Per-process-unique worker endpoint: `{model}_{version}_{worker_id}_{pid}`,
-/// where `pid` is the SERVER process. The endpoint is therefore stable across
-/// a worker's kill+respawn within one server run, so `respawn_worker` reuses
-/// the already-bound PAIR socket (the replacement worker connects to the same
-/// path) and never re-binds. The pid component only prevents cross-run
-/// collisions (parallel server processes / orphaned `.sock` files); within a
-/// run no second `bind` ever occurs, so the EEXIST-on-rebind hazard does not
-/// apply.
-pub(super) fn worker_endpoint(model_name: &str, version: &str, worker_id: usize) -> String {
-    #[cfg(unix)]
-    {
-        let sock_path = std::env::temp_dir().join("lite-server").join(format!(
-            "{}_{}_{}_{}.sock",
-            model_name,
-            version,
-            worker_id,
-            std::process::id()
-        ));
-        format!("ipc://{}", sock_path.display())
-    }
-    #[cfg(windows)]
-    {
-        let key = format!(
-            "{}_{}_{}_{}",
-            model_name,
-            version,
-            worker_id,
-            std::process::id()
-        );
-        let port = crate::transport::derive_port_from_path(&key);
-        format!("tcp://127.0.0.1:{}", port)
-    }
-}
-
 impl WorkerManager {
     /// Start the respawn listener. Must be called once after construction.
     pub async fn start_respawn_listener(self: &Arc<Self>) {
@@ -989,15 +951,19 @@ impl WorkerManager {
             }
         }
 
-        // The ZMQ client is REUSED across respawn: the endpoint embeds the
-        // server pid (see `worker_endpoint`), so it is stable across this
-        // worker's kill+respawn and the already-bound PAIR socket accepts the
-        // replacement worker's reconnect. Do NOT create a new client or re-bind
-        // (a second `bind` hits EEXIST), and do NOT unlink the `.sock` here —
-        // the bound socket still owns it, and removing it breaks the new
-        // worker's connect. The `.sock` is cleaned only at genuine teardown
-        // (unload_version / load pre-bind), where the client is actually dropped.
-        let endpoint = worker_endpoint(model_name, version, worker_id as usize);
+        // The ZMQ client is REUSED across respawn: the endpoint is stable
+        // across this worker's kill+respawn (on Unix it embeds the server
+        // pid; on Windows the wildcard-resolved address is read back from
+        // the bound client), so the already-bound PAIR socket accepts the
+        // replacement worker's reconnect. Do NOT create a new client or
+        // re-bind (a second `bind` hits EEXIST), and do NOT unlink the
+        // `.sock` here — the bound socket still owns it, and removing it
+        // breaks the new worker's connect. The `.sock` is cleaned only at
+        // genuine teardown (unload_version / load pre-bind), where the
+        // client is actually dropped.
+        let endpoint = self
+            .respawn_endpoint(&key, model_name, version, worker_id)
+            .await?;
 
         // Spawn new worker
         //
@@ -1735,29 +1701,6 @@ mod tests {
             metric.get(),
             before,
             "a respawn signal sent after shutdown must be dropped, not processed"
-        );
-    }
-
-    /// Parallel server processes must never collide on worker IPC paths: the
-    /// endpoint embeds the server pid, and stays stable within one process
-    /// across a worker's kill+respawn (the bound PAIR socket is reused, not
-    /// re-bound).
-    #[test]
-    fn worker_endpoint_is_pid_scoped_and_stable() {
-        let ep = worker_endpoint("m", "1", 0);
-        assert!(
-            ep.contains(&std::process::id().to_string()),
-            "endpoint {ep} must embed the pid for cross-process uniqueness"
-        );
-        assert_eq!(
-            ep,
-            worker_endpoint("m", "1", 0),
-            "same process → stable path"
-        );
-        assert_ne!(
-            ep,
-            worker_endpoint("m", "1", 1),
-            "worker_id still distinguishes"
         );
     }
 

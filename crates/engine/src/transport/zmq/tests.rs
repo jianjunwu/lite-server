@@ -1130,3 +1130,118 @@ async fn stop_request_send_raw_tolerates_missing_peer() {
     // Clean up (will shut down the transport thread)
     drop(client);
 }
+
+// ===== Wildcard TCP bind + ZMQ_LAST_ENDPOINT resolution =====
+//
+// The Windows worker-endpoint mechanism, exercised on every host: the actor
+// binds `tcp://127.0.0.1:*`, the OS assigns the port, and
+// `resolved_endpoint` reports the concrete address the socket owns. The
+// replaced design derived a port from an FNV-1a hash of the worker key —
+// connectable only by recomputing the same hash, collision-prone across
+// parallel servers, and raced by any foreign process grabbing the port.
+
+/// The resolved endpoint must be the address the actor's socket actually
+/// owns: a PAIR peer connects to it and a request round-trips. On the old
+/// hash design no wildcard bind existed, so this exact flow (wildcard in,
+/// concrete connectable endpoint out) could not even be expressed.
+#[tokio::test]
+async fn wildcard_bind_resolves_a_connectable_endpoint() {
+    let client = WorkerZmqClient::new("tcp://127.0.0.1:*".to_string());
+    let endpoint = client
+        .resolved_endpoint()
+        .await
+        .expect("wildcard bind must resolve");
+    let port: u16 = endpoint
+        .strip_prefix("tcp://127.0.0.1:")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("expected a concrete localhost endpoint, got {endpoint}"));
+    assert!(port > 0, "wildcard must resolve to a real port");
+
+    let ep = endpoint.clone();
+    let worker = std::thread::spawn(move || {
+        let ctx = zmq::Context::new();
+        let s = ctx.socket(zmq::PAIR).unwrap();
+        s.connect(&ep).unwrap();
+        s.set_rcvtimeo(5000).unwrap();
+        let req = s.recv_bytes(0).expect("peer receives the request");
+        let req = pb::Request::decode(req.as_slice()).unwrap();
+        let resp = pb::Response {
+            uid: req.uid,
+            payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                data: bytes::Bytes::from_static(b"ok"),
+                ..Default::default()
+            })),
+            metrics: None,
+        };
+        s.send(resp.encode_to_vec(), 0).unwrap();
+    });
+
+    let request = pb::Request {
+        uid: "wildcard-roundtrip".to_string(),
+        meta: None,
+        payload: Some(pb::request::Payload::Single(pb::SingleRequest {
+            data: bytes::Bytes::from_static(b"{}"),
+        })),
+    };
+    let resp = client
+        .send_with_timeout(request, Duration::from_secs(5))
+        .await
+        .expect("round trip over the resolved endpoint");
+    match resp.payload {
+        Some(pb::response::Payload::Single(s)) => assert_eq!(s.data.as_ref(), b"ok"),
+        other => panic!("expected Single, got {other:?}"),
+    }
+    drop(client);
+    let _ = worker.join();
+}
+
+/// The hash design could hand two server processes (or two keys colliding
+/// mod 30000) the SAME port; wildcard binds never collide because the OS
+/// assigns each socket its own free port.
+#[tokio::test]
+async fn wildcard_binds_resolve_distinct_ports() {
+    let a = WorkerZmqClient::new("tcp://127.0.0.1:*".to_string());
+    let b = WorkerZmqClient::new("tcp://127.0.0.1:*".to_string());
+    let (ep_a, ep_b) = (
+        a.resolved_endpoint().await.unwrap(),
+        b.resolved_endpoint().await.unwrap(),
+    );
+    assert_ne!(ep_a, ep_b, "two wildcard binds must own distinct ports");
+}
+
+/// A bind failure must surface through `resolved_endpoint` so the Windows
+/// load path fails fast BEFORE spawning the worker, instead of spawning a
+/// child that connects to an address nobody owns and times out.
+#[tokio::test]
+async fn resolved_endpoint_reports_bind_failure() {
+    // Occupy a concrete localhost port with a raw socket.
+    let ctx = zmq::Context::new();
+    let occupier = ctx.socket(zmq::PAIR).unwrap();
+    occupier.bind("tcp://127.0.0.1:*").unwrap();
+    let taken = match occupier.get_last_endpoint().unwrap() {
+        Ok(ep) => ep,
+        Err(bytes) => String::from_utf8(bytes).unwrap(),
+    };
+
+    let client = WorkerZmqClient::new(taken.clone());
+    let err = client
+        .resolved_endpoint()
+        .await
+        .expect_err("binding an occupied endpoint must fail");
+    assert!(
+        matches!(err, AppError::Transport(ref m) if m.contains("Failed to bind")),
+        "the real bind error must surface, got {err:?}"
+    );
+}
+
+/// Unix parity: the endpoint reported for an ipc bind is the requested path
+/// verbatim — wildcard resolution must not perturb the ipc contract.
+#[cfg(unix)]
+#[tokio::test]
+async fn resolved_endpoint_echoes_ipc_path() {
+    let sock = std::env::temp_dir().join(format!("lite-zmq-resolved-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let endpoint = format!("ipc://{}", sock.display());
+    let client = WorkerZmqClient::new(endpoint.clone());
+    assert_eq!(client.resolved_endpoint().await.unwrap(), endpoint);
+}

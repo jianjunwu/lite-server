@@ -5,6 +5,7 @@ mod hooks;
 pub mod interpreter;
 mod launch;
 use launch::{ProcessLauncher, WorkerLauncher};
+mod endpoint;
 mod lifecycle;
 mod process;
 mod routing;

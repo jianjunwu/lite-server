@@ -8,7 +8,7 @@ use super::launch::{
 };
 use super::process::{
     classify_stderr_line, drain_worker_stderr, emit_stderr_line, spawn_worker_monitor,
-    strip_level_prefix, worker_endpoint,
+    strip_level_prefix,
 };
 use super::{WorkerManager, WorkerProcess};
 use crate::callback::ModelLifecycleContext;
@@ -193,6 +193,10 @@ struct WorkerReady {
     endpoint: String,
     child: tokio::process::Child,
     startup: WorkerHandshake,
+    /// Transport bound before the spawn (Windows wildcard bind): the socket
+    /// had to exist first so the worker could be handed the OS-assigned
+    /// address. `None` on Unix, where phase 2 creates the client as before.
+    prebound_client: Option<Arc<WorkerZmqClient>>,
 }
 
 impl WorkerManager {
@@ -219,18 +223,13 @@ impl WorkerManager {
         accelerator: &str,
     ) -> Result<WorkerReady, AppError> {
         let device = format!("{}:{}", accelerator, device_index);
-        let endpoint = worker_endpoint(model_name, version, worker_id);
-
-        // Remove stale socket (Unix only — TCP ports are released on process exit)
-        #[cfg(unix)]
-        {
-            let socket_str = endpoint.strip_prefix("ipc://").unwrap_or(&endpoint);
-            let socket_path = std::path::Path::new(socket_str);
-            let _ = tokio::fs::remove_file(socket_path).await;
-            if let Some(parent) = socket_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-        }
+        // Unix resolves the stable ipc path (stale socket removed inside)
+        // and binds in phase 2 as before; Windows binds the wildcard NOW so
+        // the launch spec carries the OS-assigned address, and the bound
+        // client rides WorkerReady into phase-2 registration.
+        let (endpoint, prebound_client) = self
+            .spawn_endpoint(model_name, version, worker_id, model_config)
+            .await?;
 
         ensure_supported_backend(model_config.backend, model_name, version)?;
         let spec = match model_config.backend {
@@ -446,6 +445,7 @@ impl WorkerManager {
             endpoint,
             child,
             startup,
+            prebound_client,
         })
     }
 
@@ -861,6 +861,7 @@ impl WorkerManager {
                     endpoint,
                     child,
                     startup,
+                    prebound_client,
                     ..
                 } = slot.take().unwrap_or_else(|| unreachable!());
 
@@ -897,12 +898,15 @@ impl WorkerManager {
 
                 // Create ZMQ client (binds the socket, worker connects). CB
                 // workers get cb_remove notifications when a reply slot dies
-                // (stops wasted generation on client disconnect/timeout).
-                let zmq_client = Arc::new(WorkerZmqClient::new_with_channel_size(
-                    endpoint.clone(),
-                    model_config.continuous_batching,
+                // (stops wasted generation on client disconnect/timeout). A
+                // pre-bound client (Windows wildcard bind) is registered
+                // unchanged — binding it again would hit EADDRINUSE.
+                let zmq_client = super::endpoint::into_worker_client(
+                    prebound_client,
+                    &endpoint,
+                    &model_config,
                     self.stream_channel_size,
-                ));
+                );
                 zmq_clients_for_model.push(zmq_client.clone());
 
                 let pid = child.id();

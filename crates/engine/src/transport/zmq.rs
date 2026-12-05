@@ -112,6 +112,13 @@ pub struct WorkerZmqClient {
     /// returns. `shutdown()` waits on it so unload never deletes/rebinds the
     /// socket file while the old actor is still inside a blocking send.
     actor_exit: std::sync::Arc<ActorExit>,
+    /// Bound-endpoint report: the actor publishes the concrete address it
+    /// bound (wildcard ports resolved via ZMQ_LAST_ENDPOINT) or its
+    /// construction failure. The Windows launch path binds
+    /// `tcp://127.0.0.1:*` and awaits this before spawning the worker, so
+    /// the child receives the OS-assigned address — no derived port, no
+    /// reserve-and-close race.
+    bound_endpoint: tokio::sync::watch::Receiver<Option<Result<String, String>>>,
 }
 
 /// See WorkerZmqClient::actor_exit.
@@ -213,6 +220,8 @@ impl WorkerZmqClient {
             notify: tokio::sync::Notify::new(),
         });
         let actor_exit_in_actor = actor_exit.clone();
+        let (bound_tx, bound_rx) =
+            tokio::sync::watch::channel::<Option<Result<String, String>>>(None);
 
         tokio::task::spawn_blocking(move || {
             // Signal actor exit on ANY return path (fatal_return
@@ -225,6 +234,7 @@ impl WorkerZmqClient {
                 ($($arg:tt)*) => {{
                     let msg = format!($($arg)*);
                     error!("{}", msg);
+                    let _ = bound_tx.send(Some(Err(msg.clone())));
                     *fatal_in_actor.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
                     return;
                 }};
@@ -289,7 +299,24 @@ impl WorkerZmqClient {
                 fatal_return!("Failed to bind ZMQ PAIR to {}: {}", endpoint, e);
             }
 
-            info!("ZMQ PAIR worker socket bound to {}", endpoint);
+            // Publish the concrete bound address. With a wildcard port
+            // (tcp://127.0.0.1:*) the OS assigns the port at bind time and
+            // ZMQ_LAST_ENDPOINT is the only way to learn it; for ipc and
+            // concrete TCP endpoints this echoes the requested address.
+            let bound = match socket.get_last_endpoint() {
+                Ok(Ok(ep)) => ep,
+                Ok(Err(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => {
+                    fatal_return!(
+                        "Failed to read ZMQ_LAST_ENDPOINT after binding {}: {}",
+                        endpoint,
+                        e
+                    );
+                }
+            };
+            let _ = bound_tx.send(Some(Ok(bound.clone())));
+
+            info!("ZMQ PAIR worker socket bound to {}", bound);
 
             let mut pending: HashMap<String, oneshot::Sender<pb::Response>> = HashMap::new();
             let mut stream_routes: HashMap<String, mpsc::Sender<pb::StreamResponse>> =
@@ -501,7 +528,31 @@ impl WorkerZmqClient {
             fatal,
             stream_channel_size,
             actor_exit,
+            bound_endpoint: bound_rx,
         }
+    }
+
+    /// The concrete endpoint the actor bound, with ZMQ wildcards
+    /// (`tcp://127.0.0.1:*`) resolved via ZMQ_LAST_ENDPOINT. The Windows
+    /// launch path awaits this before spawning the worker so the child
+    /// connects to the address the OS actually assigned. Returns the
+    /// actor's recorded construction failure when the bind never happened.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Transport`] when the socket/options/bind failed
+    /// or the actor exited before reporting.
+    pub async fn resolved_endpoint(&self) -> Result<String, AppError> {
+        let mut rx = self.bound_endpoint.clone();
+        let result = match rx.wait_for(|v| v.is_some()).await {
+            // wait_for yields only populated values; the None arm is
+            // defensive, not expected.
+            Ok(v) => v
+                .clone()
+                .unwrap_or_else(|| Err("ZMQ actor reported no bound endpoint".to_string())),
+            Err(_) => Err("ZMQ actor exited before reporting its bound endpoint".to_string()),
+        };
+        result.map_err(AppError::Transport)
     }
 
     /// The actor's recorded construction failure, if any.
