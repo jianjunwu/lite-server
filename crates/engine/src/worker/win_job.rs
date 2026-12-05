@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Per-worker process-tree supervision.
 //!
 //! Unix detaches each worker into its own process group and relies on

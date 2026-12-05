@@ -131,6 +131,9 @@ pub struct WorkerManager {
 
 struct WorkerProcess {
     worker_id: u32,
+    // Unix cleanup reads the ipc path; Windows respawn resolves the concrete
+    // TCP endpoint from the bound client instead.
+    #[cfg_attr(windows, allow(dead_code))]
     endpoint: String,
     shutdown_tx: Option<oneshot::Sender<()>>,
     /// Resolves once the worker process has been reaped. unload/shutdown must

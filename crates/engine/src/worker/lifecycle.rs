@@ -1928,16 +1928,14 @@ impl WorkerManager {
             }
 
             // Phase 3 — clean up ZMQ socket files (Unix only).
+            #[cfg(unix)]
             for proc in procs {
-                #[cfg(unix)]
-                {
-                    let socket_str = proc
-                        .endpoint
-                        .strip_prefix("ipc://")
-                        .unwrap_or(&proc.endpoint);
-                    let socket_path = std::path::Path::new(socket_str);
-                    let _ = tokio::fs::remove_file(socket_path).await;
-                }
+                let socket_str = proc
+                    .endpoint
+                    .strip_prefix("ipc://")
+                    .unwrap_or(&proc.endpoint);
+                let socket_path = std::path::Path::new(socket_str);
+                let _ = tokio::fs::remove_file(socket_path).await;
             }
         }
 
