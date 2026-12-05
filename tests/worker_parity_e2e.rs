@@ -857,6 +857,9 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
         "before_decode_request,after_decode_request,after_predict,after_encode_response"
     );
 
+    // ctx.stage / ctx.stream_stats probes: identical tags and totals.
+    assert_context_stage_stats_parity(&client, &base, grpc_port).await;
+
     // Lifecycle: both runtimes completed setup.
     let python = lifecycle_state(&client, &base, "py_routes").await;
     let rust = lifecycle_state(&client, &base, "rust_routes").await;

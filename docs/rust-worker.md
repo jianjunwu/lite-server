@@ -364,6 +364,16 @@ scenario (`Unary`/`Batch`/`Stream`/`Bidi`/`Decoupled`/`ContinuousBatching`/
 shared by clones (`RequestState`). Callbacks accumulate response headers on
 `ctx.response_headers`.
 
+`stage` tags the pipeline stage currently driving the request
+(`PipelineStage::DecodeRequest`/`Predict`/`BatchPredict`/`EncodeResponse`,
+set before the stage runs — Python `ctx.stage`), so `on_error`/`map_error`
+can see which stage raised; it stays `None` on custom routes.
+`stream_stats` is the uni-stream chunk/byte totals (`StreamStats`,
+Python `ctx.stream_stats`): the runtime installs it when a model-streamed
+run starts consuming and every `on_stream_close` path reads it. Only
+emitted chunks count — an early frame or a `map_error` replacement ships
+outside the stats — and non-uni-stream shapes leave it `None`.
+
 `ctx.metrics` is a `MetricsHandle`: register custom metrics with
 `register`/`report`, count generated tokens with `report_tokens`, and record
 per-device accelerator readings with `report_accelerator` (one latest

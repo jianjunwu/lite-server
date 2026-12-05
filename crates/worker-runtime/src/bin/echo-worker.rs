@@ -22,7 +22,7 @@ use worker_sdk::{
     encode_tensor, AcceleratorReading, ActiveSequence, BackendError, BidiChunk, BidiOpen,
     BidiSender, BidiSession, DecoupledSender, InboundPayload, InboundRequest, Method, MetricId,
     MetricKind, RequestContext, RouteContext, RouteRequest, RouteResponse, RouteSpec, SequenceId,
-    SetupContext, WorkerResponse,
+    SetupContext, StreamStatsSnapshot, WorkerResponse,
 };
 
 #[derive(Default)]
@@ -42,6 +42,10 @@ struct Echo {
     /// Incremented by the stream-close callback; exposed on the lifecycle
     /// route so tests can observe that a cancelled stream was reaped.
     stream_closes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Stats of the last closed uni-stream, recorded by the stream-close
+    /// callback and echoed by the `include_stream_stats` probe (Python
+    /// parity: the echo model's `Audit.last_stream_stats`).
+    last_stream_stats: Arc<std::sync::Mutex<Option<StreamStatsSnapshot>>>,
 }
 
 impl Backend for Echo {
@@ -226,6 +230,37 @@ impl Backend for Echo {
                 );
             }
         }
+        if input
+            .get("include_stage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            // Stage probe (Python parity: the echo model echoes `ctx.stage`):
+            // `encode_response` adds its own tag when it sees this one.
+            if let Some(object) = output.as_object_mut() {
+                object.insert(
+                    "predict_stage".to_string(),
+                    json!(ctx.stage.map(|stage| stage.as_str())),
+                );
+            }
+        }
+        if input
+            .get("include_stream_stats")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let stats = self
+                .last_stream_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let value = match stats.as_ref() {
+                Some(snapshot) => json!({"chunks": snapshot.chunks, "bytes": snapshot.bytes}),
+                None => Value::Null,
+            };
+            if let Some(object) = output.as_object_mut() {
+                object.insert("stream_stats".to_string(), value);
+            }
+        }
         Ok(output)
     }
 
@@ -243,8 +278,19 @@ impl Backend for Echo {
     async fn encode_response(
         &self,
         output: Self::Output,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<WorkerResponse, BackendError> {
+        // Stage probe (Python parity): an output carrying `predict_stage`
+        // opted in via `include_stage`, so the encode stage tag rides along.
+        let mut output = output;
+        if output.get("predict_stage").is_some() {
+            if let Some(object) = output.as_object_mut() {
+                object.insert(
+                    "encode_stage".to_string(),
+                    json!(ctx.stage.map(|stage| stage.as_str())),
+                );
+            }
+        }
         // Opt-in response-helper branches driven by the parity fixtures; the
         // default JSON path below is unchanged.
         if let Some(kind) = output.get("respond").and_then(Value::as_str) {
@@ -889,6 +935,9 @@ struct EchoCallbacks {
     /// Shared with `Echo`: counts `on_stream_close` so tests can observe
     /// that a cancelled stream was reaped.
     stream_closes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Shared with `Echo`: remembers the last closed uni-stream's stats for
+    /// the `include_stream_stats` probe.
+    last_stream_stats: Arc<std::sync::Mutex<Option<StreamStatsSnapshot>>>,
 }
 
 fn mark(ctx: &mut RequestContext, name: &str) {
@@ -956,11 +1005,19 @@ impl Callback<Echo> for EchoCallbacks {
 
     async fn on_stream_close(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         _reason: worker_backend::callback::StreamCloseReason,
     ) {
         self.stream_closes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Python parity: the echo model's Audit callback stores
+        // `dict(ctx.stream_stats)` for the `include_stream_stats` probe.
+        if let Some(stats) = &ctx.stream_stats {
+            *self
+                .last_stream_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(stats.snapshot());
+        }
     }
 }
 
@@ -1025,14 +1082,18 @@ fn main() {
         return;
     }
     let stream_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let last_stream_stats = Arc::new(std::sync::Mutex::new(None));
     let backend = Echo {
         stream_closes: Arc::clone(&stream_closes),
+        last_stream_stats: Arc::clone(&last_stream_stats),
         ..Echo::default()
     };
     // Only the json-schema registration below mutates the list.
     #[cfg_attr(not(feature = "json-schema"), allow(unused_mut))]
-    let mut callbacks: Vec<Arc<dyn Callback<Echo>>> =
-        vec![Arc::new(EchoCallbacks { stream_closes })];
+    let mut callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![Arc::new(EchoCallbacks {
+        stream_closes,
+        last_stream_stats,
+    })];
     #[cfg(feature = "json-schema")]
     {
         // Python parity: the echo model registers the same conditional

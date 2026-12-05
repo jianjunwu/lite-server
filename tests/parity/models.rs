@@ -173,6 +173,128 @@ async fn assert_json_schema_parity(client: &reqwest::Client, base: &str) {
     }
 }
 
+/// ctx.stage / ctx.stream_stats parity: both echo models expose the stage
+/// tags (`include_stage`) and the last closed uni-stream's stats
+/// (`include_stream_stats`) through opt-in probes, so the fixture pins the
+/// exact values each runtime must produce.
+async fn assert_context_stage_stats_parity(client: &reqwest::Client, base: &str, grpc_port: u16) {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/context_stage_stats.json"))
+        .expect("context_stage_stats fixture is valid JSON");
+
+    // Unary: predict and encode_response observe their own stage tags.
+    let unary_case = &fixture["unary"];
+    for model in ["py_echo", "rust_echo"] {
+        let body = unary(
+            client,
+            base,
+            &format!("/v2/models/{model}/infer"),
+            unary_case["request"].clone(),
+        )
+        .await;
+        assert_eq!(
+            body, unary_case["expect"],
+            "{model} unary stage probe diverged"
+        );
+    }
+
+    // Batch: the native batch stage tags every item through predict and
+    // encode.
+    let batch_case = &fixture["batch"];
+    let items: Vec<bytes::Bytes> = batch_case["items"]
+        .as_array()
+        .expect("batch items")
+        .iter()
+        .map(|item| bytes::Bytes::from(serde_json::to_vec(item).expect("batch item JSON")))
+        .collect();
+    let python = grpc_batch_items(grpc_port, "py_echo", items.clone()).await;
+    let rust = grpc_batch_items(grpc_port, "rust_echo", items).await;
+    assert_eq!(python, rust, "batch stage wire diverged");
+    for item in &python {
+        assert_eq!(
+            item["predict_stage"], batch_case["expect_predict_stage"],
+            "batch predict stage diverged: {item}"
+        );
+        assert_eq!(
+            item["encode_stage"], batch_case["expect_encode_stage"],
+            "batch encode stage diverged: {item}"
+        );
+    }
+
+    // Uni-stream: on_stream_close observes the chunk/byte totals. The close
+    // hook runs after the terminal frame, so poll the probe until the stats
+    // land instead of assuming an ordering the wire does not guarantee.
+    let stream_case = &fixture["stream"];
+    for model in ["py_echo", "rust_echo"] {
+        let chunks = stream(
+            client,
+            base,
+            &format!("/v2/models/{model}/events"),
+            stream_case["request"].clone(),
+        )
+        .await;
+        assert_eq!(chunks.len(), 3, "{model} probe stream chunk count");
+        let stats = poll_stream_stats(client, base, model).await;
+        assert_eq!(
+            stats, stream_case["expect_stats"],
+            "{model} stream stats diverged"
+        );
+    }
+}
+
+/// Poll the `include_stream_stats` probe until the close hook has recorded
+/// the last uni-stream's stats.
+async fn poll_stream_stats(client: &reqwest::Client, base: &str, model: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let body = unary(
+            client,
+            base,
+            &format!("/v2/models/{model}/infer"),
+            json!({"include_stream_stats": true}),
+        )
+        .await;
+        if !body["stream_stats"].is_null() {
+            return body["stream_stats"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{model} stream stats did not land: {body}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `grpc_batch` with caller-supplied items (the stage probe needs its own).
+async fn grpc_batch_items(port: u16, model: &str, items: Vec<bytes::Bytes>) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match LiteServerClient::connect(format!("http://127.0.0.1:{port}")).await {
+            Ok(client) => break client,
+            Err(error) if tokio::time::Instant::now() < deadline => {
+                let _ = error;
+                sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("connect gRPC: {error}"),
+        }
+    };
+    let request = tonic::Request::new(BatchInferRequest {
+        model_name: model.to_string(),
+        version: "1".to_string(),
+        items,
+        headers: Default::default(),
+    });
+    let response = client
+        .batch_infer(request)
+        .await
+        .expect("batch infer")
+        .into_inner();
+    response
+        .items
+        .into_iter()
+        .map(|item| serde_json::from_slice(&item.data).expect("batch item JSON"))
+        .collect()
+}
+
 /// Write the main echo model pair (Python + Rust), including the shared
 /// custom-config block each runtime parses from its version config.yaml.
 fn write_echo_models(repo: &std::path::Path) {
@@ -227,6 +349,11 @@ SCHEMA_OUTPUT = {
 
 
 class Audit(Callback):
+    # Stats of the last closed uni-stream, echoed by the
+    # include_stream_stats probe (parity: the Rust echo-worker's
+    # EchoCallbacks records the same into shared state).
+    last_stream_stats = None
+
     def _mark(self, ctx, name):
         events = ctx.state.setdefault("audit", [])
         events.append(name)
@@ -243,6 +370,10 @@ class Audit(Callback):
 
     def after_encode_response(self, ctx):
         self._mark(ctx, "after_encode_response")
+
+    def on_stream_close(self, ctx, reason):
+        if ctx.stream_stats is not None:
+            type(self).last_stream_stats = dict(ctx.stream_stats)
 
 
 class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
@@ -279,10 +410,16 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
     def predict(self, x, ctx=None):
         self._report()
         if isinstance(x, list):
-            return [
-                {"output": item["input"] * 2, "batch_size": len(x)}
-                for item in x
-            ]
+            outputs = []
+            for index, item in enumerate(x):
+                out = {"output": item["input"] * 2, "batch_size": len(x)}
+                if item.get("include_stage"):
+                    # Batch stage probe: batch_predict injects the per-item
+                    # ctx list; the fallback injects a single ctx.
+                    item_ctx = ctx[index] if isinstance(ctx, list) else ctx
+                    out["predict_stage"] = item_ctx.stage if item_ctx else None
+                outputs.append(out)
+            return outputs
         if x.get("reject"):
             raise HTTPException(400, "rejected", error_type="invalid_request_error")
         if x.get("probe_invalid_output"):
@@ -306,6 +443,12 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
         if x.get("include_meta"):
             output["sequence_id"] = ctx.meta.headers.get("x-sequence-id")
             output["header"] = ctx.meta.headers.get("x-parity-meta")
+        if x.get("include_stage"):
+            # Stage probe (parity: the Rust echo backend echoes ctx.stage);
+            # encode_response adds its own tag when it sees this one.
+            output["predict_stage"] = ctx.stage
+        if x.get("include_stream_stats"):
+            output["stream_stats"] = Audit.last_stream_stats
         return output
 
     def encode_response(self, output, ctx=None):
@@ -327,6 +470,10 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
                     bytes(spec["bytes"]), dtype=np.dtype(spec["dtype"])
                 ).reshape(spec["shape"])
                 return encode_tensor(arr)
+        if isinstance(output, dict) and "predict_stage" in output:
+            # Stage probe: an output carrying predict_stage opted in via
+            # include_stage, so the encode stage tag rides along.
+            output["encode_stage"] = ctx.stage
         return output
 
     def batch(self, inputs):

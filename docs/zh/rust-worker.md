@@ -341,6 +341,16 @@ Python 侧的等价物是 `lite_server.ChatAPI`；能力对照矩阵见
 给出请求耗时，`state` 是克隆间共享的类型化请求级存储
 （`RequestState`）。回调通过 `ctx.response_headers` 累积响应头。
 
+`stage` 标记当前驱动请求的流水线阶段
+（`PipelineStage::DecodeRequest`/`Predict`/`BatchPredict`/`EncodeResponse`，
+在阶段运行前设置——即 Python 的 `ctx.stage`），因此
+`on_error`/`map_error` 能看到是哪个阶段抛出的错误；自定义路由上保持
+`None`。`stream_stats` 是单发流（uni-stream）的 chunk/字节统计
+（`StreamStats`，Python 的 `ctx.stream_stats`）：运行时在模型流开始消费时
+安装，所有 `on_stream_close` 路径都能读到。只有真正发出的 chunk 才计数——
+提前响应帧和被 `map_error` 替换的响应都不计入——非单发流的场景保持
+`None`。
+
 `ctx.metrics` 是 `MetricsHandle`：用 `register`/`report` 注册自定义指标，
 用 `report_tokens` 统计生成的 token，用 `report_accelerator` 上报按设备
 的加速器读数（每台设备保留最新一条，随响应指标一起上报）。

@@ -9,6 +9,7 @@ Generated from `tests/parity/worker-parity.toml` by
 | `batch` | LitAPI.batch / predict / unbatch | Backend::batch / predict_batch / unbatch | `BATCH` | C0, C1, C2, C3, C4 | - |
 | `bidi` | BidiStreamHandler.on_open / on_chunk / on_close | Backend::bidi | `BIDI` | C1, C2, C3, C4 | - |
 | `callbacks` | LitAPI data/lifecycle callbacks | Backend callbacks through Callback | `CALLBACKS` | C0, C1, C2, C3, C4 | - |
+| `context_stage_stats` | ctx.stage / ctx.stream_stats | RequestContext::stage / stream_stats | `NONE` | C0, C1, C4 | - |
 | `continuous_batching` | LitAPI.prefill / step / has_finished | Backend::prefill / step / has_finished | `CONTINUOUS_BATCHING` | C1, C2, C3, C4 | - |
 | `custom_config` | LitAPI.config (parsed config.yaml) | WorkerConfig::settings (ModelConfig) | `NONE` | C0, C2, C4 | - |
 | `custom_metrics` | LitAPI.metrics / custom metric specs | MetricsHandle custom metrics | `CUSTOM_METRICS` | C0, C1, C3, C4 | - |

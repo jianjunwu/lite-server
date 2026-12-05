@@ -1,0 +1,19 @@
+{
+  "id": "context_stage_stats",
+  "kind": "callback",
+  "capability": "context_stage_stats",
+  "unary": {
+    "request": {"input": 1, "include_stage": true},
+    "expect": {"output": 2, "predict_stage": "predict", "encode_stage": "encode_response"}
+  },
+  "batch": {
+    "items": [{"input": 1, "include_stage": true}, {"input": 2, "include_stage": true}],
+    "expect_predict_stage": "batch_predict",
+    "expect_encode_stage": "encode_response"
+  },
+  "stream": {
+    "request": {"input": 1},
+    "expect_stats": {"chunks": 3, "bytes": 33}
+  },
+  "normalize": []
+}

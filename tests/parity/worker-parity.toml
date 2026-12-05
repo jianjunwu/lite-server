@@ -274,3 +274,15 @@ flag = "NONE"
 fixtures = ["unary_json"]
 levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
+
+[[capability]]
+id = "context_stage_stats"
+# ctx.stage / ctx.stream_stats: the pipeline stage tag is set before each
+# stage runs (error hooks read it), and a uni-stream's chunk/byte totals are
+# installed when the run starts consuming and read at on_stream_close.
+python = "ctx.stage / ctx.stream_stats"
+rust = "RequestContext::stage / stream_stats"
+flag = "NONE"
+fixtures = ["context_stage_stats"]
+levels = ["C0", "C1", "C4"]
+exceptions = []

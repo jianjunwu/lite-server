@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use worker_backend::backend::Backend;
 use worker_backend::callback::{Callback, CallbackFlow, StreamCloseReason};
-use worker_sdk::context::{BatchContext, RequestContext};
+use worker_sdk::context::{BatchContext, PipelineStage, RequestContext, StreamStats};
 use worker_sdk::error::BackendError;
 use worker_sdk::metrics::MetricsHandle;
 use worker_sdk::wire::{InboundRequest, RequestMeta, WorkerResponse};
@@ -188,7 +188,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             match callback.before_decode_request(&mut request, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
                 Ok(CallbackFlow::Respond(response)) => {
-                    return Ok(RouteDecoded::Early(merge_ctx_headers(response, ctx)))
+                    return Ok(RouteDecoded::Early(merge_ctx_headers(response, ctx)));
                 }
                 Err(error) => {
                     return match self.notify_error(ctx, &error).await {
@@ -257,11 +257,14 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         mut output: B::Output,
         ctx: &mut RequestContext,
     ) -> Result<ChunkOutcome, BackendError> {
+        // Python `postprocess` parity: the encode stage tag lands before the
+        // `after_predict` chain, so an error hook sees which stage raised.
+        ctx.stage = Some(PipelineStage::EncodeResponse);
         for callback in self.callbacks {
             match callback.after_predict(&mut output, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
                 Ok(CallbackFlow::Respond(response)) => {
-                    return Ok(ChunkOutcome::Early(merge_ctx_headers(response, ctx)))
+                    return Ok(ChunkOutcome::Early(merge_ctx_headers(response, ctx)));
                 }
                 Err(error) => {
                     return match self.notify_error(ctx, &error).await {
@@ -302,11 +305,14 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         ctx: &mut RequestContext,
         allow_override: bool,
     ) -> Result<DecodedStream<B>, BackendError> {
+        // Python `preprocess` parity: the decode stage tag lands before the
+        // `before_decode_request` chain.
+        ctx.stage = Some(PipelineStage::DecodeRequest);
         for callback in self.callbacks {
             match callback.before_decode_request(&mut request, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
                 Ok(CallbackFlow::Respond(response)) => {
-                    return Ok(DecodedStream::Early(merge_ctx_headers(response, ctx)))
+                    return Ok(DecodedStream::Early(merge_ctx_headers(response, ctx)));
                 }
                 Err(error) => {
                     return self.decode_error(ctx, error, allow_override).await;
@@ -321,7 +327,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             match callback.after_decode_request(&mut input, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
                 Ok(CallbackFlow::Respond(response)) => {
-                    return Ok(DecodedStream::Early(merge_ctx_headers(response, ctx)))
+                    return Ok(DecodedStream::Early(merge_ctx_headers(response, ctx)));
                 }
                 Err(error) => {
                     return self.decode_error(ctx, error, allow_override).await;
@@ -365,11 +371,14 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         mut request: InboundRequest,
         ctx: &mut RequestContext,
     ) -> Result<UnaryOutcome, BackendError> {
+        // Python `preprocess` parity: the decode stage tag lands before the
+        // `before_decode_request` chain.
+        ctx.stage = Some(PipelineStage::DecodeRequest);
         for callback in self.callbacks {
             match callback.before_decode_request(&mut request, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
                 Ok(CallbackFlow::Respond(response)) => {
-                    return Ok(UnaryOutcome::Clean(merge_ctx_headers(response, ctx)))
+                    return Ok(UnaryOutcome::Clean(merge_ctx_headers(response, ctx)));
                 }
                 Err(error) => {
                     return match self.notify_error(ctx, &error).await {
@@ -393,7 +402,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             match callback.after_decode_request(&mut input, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
                 Ok(CallbackFlow::Respond(response)) => {
-                    return Ok(UnaryOutcome::Clean(merge_ctx_headers(response, ctx)))
+                    return Ok(UnaryOutcome::Clean(merge_ctx_headers(response, ctx)));
                 }
                 Err(error) => {
                     return match self.notify_error(ctx, &error).await {
@@ -404,6 +413,9 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
         }
 
+        // Python `predict_value` parity: the predict stage tag lands before
+        // the backend call so `on_error`/`map_error` see it on a failure.
+        ctx.stage = Some(PipelineStage::Predict);
         let output = match self.backend.predict(input, ctx).await {
             Ok(output) => output,
             Err(error) => {
@@ -444,6 +456,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         // Emitted-chunk count for the Done metrics; the early/recovered
         // arms below override it to match the Python call sites.
         let mut tokens_generated = 0u64;
+        // Python `preprocess` parity: the decode stage tag lands before the
+        // `before_decode_request` chain. A uni-stream never tags `Predict`
+        // (Python drives the generator outside `predict_value`).
+        ctx.stage = Some(PipelineStage::DecodeRequest);
         for callback in self.callbacks {
             match callback.before_decode_request(&mut request, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
@@ -478,6 +494,14 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
         }
 
+        // Python `_consume_stream` parity: the stats handle is installed
+        // when the run starts consuming — after decode, before the backend
+        // stream is created — so the stream snapshot and the close hooks
+        // share the counters. The early/error paths above leave
+        // `ctx.stream_stats` unset, exactly like Python (the stats dict
+        // only exists once `_consume_stream` runs).
+        let stats = StreamStats::default();
+        ctx.stream_stats = Some(stats.clone());
         // The backend stream borrows its context for its whole lifetime, so
         // it gets a snapshot; the callback chain keeps the live context —
         // `after_predict` takes it by `&mut` between chunks.
@@ -533,6 +557,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             };
             match self.process_chunk(output, ctx).await {
                 Ok(ChunkOutcome::Emit(response)) => {
+                    // Python increments the stats before the send; only an
+                    // emitted chunk counts — an early frame or a recovered
+                    // replacement ships outside the stats.
+                    stats.record_chunk(response.data.len() as u64);
                     emit(response);
                     tokens_generated += 1;
                 }
@@ -642,6 +670,9 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         let mut inputs: Vec<B::Input> = Vec::with_capacity(requests.len());
 
         for (index, (mut request, ctx)) in requests.into_iter().zip(ctxs.iter_mut()).enumerate() {
+            // Python `_handle_batch` parity: each item's decode runs through
+            // `preprocess`, which tags the decode stage first.
+            ctx.stage = Some(PipelineStage::DecodeRequest);
             let mut short_circuit = None;
             for callback in self.callbacks {
                 match callback.before_decode_request(&mut request, ctx).await {
@@ -707,7 +738,12 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         } else {
             // Per-item fallback (Python `asyncio.gather` parity): every
             // decoded item predicts concurrently, results keep the request
-            // order, and a failed item notifies its own ctx only.
+            // order, and a failed item notifies its own ctx only. Python
+            // drives the fallback through `predict_value`, which tags the
+            // single-item predict stage on each ctx.
+            for index in &indices {
+                ctxs[*index].stage = Some(PipelineStage::Predict);
+            }
             let predictions = futures::future::join_all(indices.iter().copied().zip(inputs).map(
                 |(index, input)| {
                     let ctx = &ctxs[index];
@@ -745,6 +781,12 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         inputs: Vec<B::Input>,
         ctxs: &mut [RequestContext],
     ) -> Result<Vec<(usize, B::Output)>, BackendError> {
+        // Python `batch_predict` parity: every item that reached the batch
+        // stage is tagged before `batch` runs, so a batch-level failure
+        // reports `batch_predict` to each item's error hooks.
+        for index in indices {
+            ctxs[*index].stage = Some(PipelineStage::BatchPredict);
+        }
         let fallback_cancellation = ctxs
             .first()
             .map(|ctx| ctx.cancellation.clone())
@@ -808,6 +850,9 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         mut output: B::Output,
         ctx: &mut RequestContext,
     ) -> Result<WorkerResponse, BackendError> {
+        // Python `postprocess` parity: the encode stage tag lands before the
+        // `after_predict` chain.
+        ctx.stage = Some(PipelineStage::EncodeResponse);
         for callback in self.callbacks {
             match callback.after_predict(&mut output, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
@@ -883,4 +928,5 @@ fn merge_ctx_headers(mut response: WorkerResponse, ctx: &RequestContext) -> Work
 mod tests {
     include!("pipeline_tests.rs");
     include!("pipeline_batch_tests.rs");
+    include!("pipeline_stage_stats_tests.rs");
 }

@@ -7,7 +7,7 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -217,6 +217,104 @@ pub enum RequestMode {
     Route,
 }
 
+/// Pipeline stage currently driving a request (Python `ctx.stage` parity).
+///
+/// The runtime tags the context before each stage runs, so `on_error` /
+/// `map_error` observe which stage raised, exactly like the Python pipeline
+/// (`preprocess` → `DecodeRequest`, `predict_value` → `Predict`,
+/// `batch_predict` → `BatchPredict`, `postprocess` → `EncodeResponse`).
+/// Python defines no hook-level stage values, so neither does this enum.
+/// `None` before the first stage runs and on custom routes (Python leaves
+/// `ctx.stage` unset there too).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PipelineStage {
+    /// `before_decode_request` hooks → `decode_request` →
+    /// `after_decode_request` hooks (Python `"decode_request"`).
+    DecodeRequest,
+    /// Single-item `predict`, including the per-item batch fallback
+    /// (Python `"predict"`).
+    Predict,
+    /// The declared-batch stage: `batch` → `predict_batch` → `unbatch`
+    /// (Python `"batch_predict"`).
+    BatchPredict,
+    /// `after_predict` hooks → `encode_response` → `after_encode_response`
+    /// hooks, per response or per streamed chunk (Python
+    /// `"encode_response"`).
+    EncodeResponse,
+}
+
+impl PipelineStage {
+    /// The Python `ctx.stage` string, so logs and probes compare directly.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DecodeRequest => "decode_request",
+            Self::Predict => "predict",
+            Self::BatchPredict => "batch_predict",
+            Self::EncodeResponse => "encode_response",
+        }
+    }
+}
+
+impl std::fmt::Display for PipelineStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Chunk/byte totals of one uni-stream run (Python `ctx.stream_stats`
+/// parity).
+///
+/// The runtime installs a fresh handle on the context when a model-streamed
+/// run starts consuming and records every emitted chunk; `on_stream_close`
+/// reads the totals through the same context on every terminal path (done,
+/// error, cancel, deadline). Only successfully emitted chunks count: an
+/// early frame and a `map_error` replacement ship outside the stats,
+/// matching Python's `_process_stream_chunk` / `_handle_stream_error`. The
+/// counters sit behind an `Arc`, so the stream snapshot the backend holds
+/// and the live context the close hooks observe never diverge.
+#[derive(Clone, Debug, Default)]
+pub struct StreamStats {
+    chunks: Arc<AtomicU64>,
+    bytes: Arc<AtomicU64>,
+}
+
+impl StreamStats {
+    /// Record one emitted chunk with a `len`-byte serialized payload.
+    pub fn record_chunk(&self, len: u64) {
+        // The runtime joins production before the close hook reads a snapshot;
+        // the counters do not need cross-request total ordering.
+        self.chunks.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(len, Ordering::Relaxed);
+    }
+
+    /// Emitted chunk count so far.
+    pub fn chunks(&self) -> u64 {
+        self.chunks.load(Ordering::Relaxed)
+    }
+
+    /// Total serialized payload bytes of the emitted chunks so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// A consistent-enough `{chunks, bytes}` copy for reporting (Python
+    /// reads the dict at close, after the last update).
+    pub fn snapshot(&self) -> StreamStatsSnapshot {
+        StreamStatsSnapshot {
+            chunks: self.chunks(),
+            bytes: self.bytes(),
+        }
+    }
+}
+
+/// Point-in-time copy of [`StreamStats`] (Python `ctx.stream_stats` dict
+/// parity: `{"chunks": ..., "bytes": ...}`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamStatsSnapshot {
+    pub chunks: u64,
+    pub bytes: u64,
+}
+
 /// Per-request context.
 #[derive(Clone, Debug, Default)]
 pub struct RequestContext {
@@ -224,6 +322,14 @@ pub struct RequestContext {
     /// Which pipeline shape drives this request; the runtime sets it at
     /// every dispatch entry point (Python `ctx.mode` parity).
     pub mode: RequestMode,
+    /// The stage currently driving this request, set before the stage runs
+    /// so error hooks see which stage raised (Python `ctx.stage` parity).
+    /// `None` before the first stage and on custom routes.
+    pub stage: Option<PipelineStage>,
+    /// Uni-stream chunk/byte totals, installed by the runtime when a
+    /// model-streamed run starts consuming and read at `on_stream_close`
+    /// (Python `ctx.stream_stats` parity). `None` for every other shape.
+    pub stream_stats: Option<StreamStats>,
     pub path: String,
     pub query: BTreeMap<String, String>,
     pub metrics: MetricsHandle,
@@ -364,6 +470,70 @@ mod tests {
             "clones share the Arc instead of re-parsing"
         );
         assert_eq!(clone.get("custom"), Some(&serde_json::json!({"n": 1})));
+    }
+
+    #[test]
+    fn stage_defaults_to_none_and_uses_the_python_strings() {
+        let ctx = RequestContext::new(RequestMeta::default());
+        assert_eq!(ctx.stage, None, "no stage before the pipeline starts");
+        assert_eq!(PipelineStage::DecodeRequest.as_str(), "decode_request");
+        assert_eq!(PipelineStage::Predict.as_str(), "predict");
+        assert_eq!(PipelineStage::BatchPredict.as_str(), "batch_predict");
+        assert_eq!(PipelineStage::EncodeResponse.as_str(), "encode_response");
+        assert_eq!(
+            PipelineStage::Predict.to_string(),
+            "predict",
+            "Display matches the Python ctx.stage string"
+        );
+    }
+
+    #[test]
+    fn stream_stats_default_to_none_and_accumulate_across_clones() {
+        let mut ctx = RequestContext::new(RequestMeta::default());
+        assert!(
+            ctx.stream_stats.is_none(),
+            "only a uni-stream run installs stats (Python parity)"
+        );
+
+        let stats = StreamStats::default();
+        ctx.stream_stats = Some(stats.clone());
+        let clone = ctx.clone();
+        clone
+            .stream_stats
+            .as_ref()
+            .expect("stats installed")
+            .record_chunk(11);
+        stats.record_chunk(7);
+        let snapshot = ctx
+            .stream_stats
+            .as_ref()
+            .expect("stats installed")
+            .snapshot();
+        assert_eq!(
+            snapshot,
+            StreamStatsSnapshot {
+                chunks: 2,
+                bytes: 18
+            },
+            "the handle is shared, so every clone sees the same totals"
+        );
+    }
+
+    #[test]
+    fn stream_stats_snapshot_is_a_plain_copy() {
+        let stats = StreamStats::default();
+        assert_eq!(stats.snapshot(), StreamStatsSnapshot::default());
+        stats.record_chunk(3);
+        let snapshot = stats.snapshot();
+        stats.record_chunk(4);
+        assert_eq!(snapshot.chunks, 1, "a snapshot does not track later chunks");
+        assert_eq!(
+            stats.snapshot(),
+            StreamStatsSnapshot {
+                chunks: 2,
+                bytes: 7
+            }
+        );
     }
 
     #[test]
