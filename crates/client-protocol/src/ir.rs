@@ -133,7 +133,8 @@ pub struct KserveEnvelope {
 pub use worker_protocol::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
     ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse,
-    EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, StreamOptions,
+    EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, StopSequences,
+    StreamOptions,
 };
 
 /// OpenAI endpoint carried by one request.

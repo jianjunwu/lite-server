@@ -103,6 +103,31 @@ mod tests {
     }
 
     #[test]
+    fn request_keeps_max_completion_tokens_in_extra() {
+        // The completions contract has no alias: Python's CompletionRequest
+        // only reads max_tokens, so the newer spelling rides extra untouched.
+        let body = json!({"model": "m", "prompt": "hi", "max_completion_tokens": 4});
+        let request: CompletionRequest = serde_json::from_value(body).unwrap();
+        assert_eq!(request.max_tokens, None);
+        assert_eq!(request.extra["max_completion_tokens"], 4);
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["max_completion_tokens"], 4);
+        assert!(wire.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn request_stop_passes_through_any_json() {
+        // Python types the completions stop as Any, so the Rust field stays a
+        // raw value rather than narrowing to the chat string-or-list shape.
+        let body = json!({"model": "m", "prompt": "hi", "stop": ["a", "b"]});
+        let request: CompletionRequest = serde_json::from_value(body).unwrap();
+        assert_eq!(request.stop, Some(json!(["a", "b"])));
+        assert!(!request.extra.contains_key("stop"));
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["stop"], json!(["a", "b"]));
+    }
+
+    #[test]
     fn response_and_chunk_use_the_text_completion_object() {
         let response = CompletionResponse {
             id: "cmpl-1".to_string(),

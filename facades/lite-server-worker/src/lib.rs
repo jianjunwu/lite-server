@@ -68,7 +68,7 @@ pub use worker_protocol::{
     CapabilitySet, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest,
     ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
     CompletionResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
-    ProtocolCapabilities, StreamOptions,
+    ProtocolCapabilities, StopSequences, StreamOptions,
 };
 pub use worker_runtime::{run, WorkerBuilder, WorkerError};
 pub use worker_sdk::{build_response, parse_inputs, parse_payload};

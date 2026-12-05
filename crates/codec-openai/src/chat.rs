@@ -22,18 +22,11 @@ pub fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, CanonicalError> {
         .as_object()
         .ok_or_else(|| invalid_param(None, "request body must be a JSON object".to_string()))?;
     validate_request(object)?;
-    // `max_completion_tokens` is the current spelling; the typed IR keeps the
-    // older field name. Prefer the newer one when both are present.
-    let max_completion_tokens = object
-        .get("max_completion_tokens")
-        .and_then(Value::as_u64)
-        .and_then(|tokens| u32::try_from(tokens).ok());
-    let mut request: ChatRequest = serde_json::from_value(value)
-        .map_err(|error| invalid_param(None, format!("invalid chat request: {error}")))?;
-    if max_completion_tokens.is_some() {
-        request.max_tokens = max_completion_tokens;
-    }
-    Ok(request)
+    // ChatRequest owns alias normalization so direct worker decoding and the
+    // core boundary use the same Python precedence: a present max_tokens key
+    // wins, including when its value is null.
+    serde_json::from_value(value)
+        .map_err(|error| invalid_param(None, format!("invalid chat request: {error}")))
 }
 
 fn validate_request(object: &Map<String, Value>) -> Result<(), CanonicalError> {
@@ -97,6 +90,9 @@ fn validate_request(object: &Map<String, Value>) -> Result<(), CanonicalError> {
 
     for field in ["max_tokens", "max_completion_tokens"] {
         if let Some(tokens) = object.get(field) {
+            if tokens.is_null() {
+                continue;
+            }
             match tokens
                 .as_u64()
                 .and_then(|tokens| u32::try_from(tokens).ok())

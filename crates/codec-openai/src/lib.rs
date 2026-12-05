@@ -464,11 +464,14 @@ mod tests {
     }
 
     #[test]
-    fn max_completion_tokens_wins_over_max_tokens() {
+    fn max_tokens_wins_over_max_completion_tokens() {
         let mut body = valid_body();
         body["max_tokens"] = json!(10);
         body["max_completion_tokens"] = json!(20);
-        assert_eq!(parse(body).unwrap().max_tokens, Some(20));
+        assert_eq!(parse(body.clone()).unwrap().max_tokens, Some(10));
+
+        body["max_tokens"] = Value::Null;
+        assert_eq!(parse(body).unwrap().max_tokens, None);
     }
 
     #[test]

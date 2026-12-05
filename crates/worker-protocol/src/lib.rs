@@ -16,7 +16,7 @@ pub use backend::BackendKind;
 pub use capability::{CapabilitySet, OpenAiCapabilities, ProtocolCapabilities};
 pub use chat::{
     ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest, ChatResponse,
-    ChatUsage, StreamOptions,
+    ChatUsage, StopSequences, StreamOptions,
 };
 pub use completion::{CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse};
 pub use embedding::{EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage};

@@ -31,12 +31,23 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
+/// `stop` as accepted on a chat request: one sequence or a list of them.
+///
+/// The untagged shape preserves the wire form, so a single string serializes
+/// back as a string and a list as a list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StopSequences {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
 /// A validated chat completion request.
 ///
 /// The top-level fields the server validates are typed; everything else is
 /// passed through in `extra` so a backend still receives non-semantic fields
 /// (tools, response_format, logprobs, ...).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ChatRequest {
     #[serde(default)]
     pub model: Option<String>,
@@ -50,12 +61,102 @@ pub struct ChatRequest {
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
+    /// The canonical token limit. `max_completion_tokens` is accepted as an
+    /// alias on the wire (see the manual `Deserialize` impl) but is never
+    /// serialized, so the two spellings cannot duplicate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<StopSequences>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Deserialization shadow for [`ChatRequest`].
+///
+/// `max_tokens` and `max_completion_tokens` are captured as raw values so the
+/// merge below can follow the Python contract exactly: key presence, not the
+/// value, decides which spelling wins, and the alias never reaches `extra`.
+#[derive(Deserialize)]
+struct ChatRequestWire {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    // `Option<Value>` alone collapses JSON null into None, losing key
+    // presence; the custom hook keeps a present null distinguishable from an
+    // absent key so the merge below can mirror Python's dict.get semantics.
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    max_tokens: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    max_completion_tokens: Option<Value>,
+    #[serde(default)]
+    stop: Option<StopSequences>,
+    #[serde(default)]
+    seed: Option<i64>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+fn parse_token_limit<E: serde::de::Error>(field: &str, value: &Value) -> Result<Option<u32>, E> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|tokens| u32::try_from(tokens).ok())
+            .map(Some)
+            .ok_or_else(|| E::custom(format!("{field} must be a non-negative integer"))),
+        _ => Err(E::custom(format!("{field} must be a non-negative integer"))),
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ChatRequestWire::deserialize(deserializer)?;
+        // Mirrors `ChatRequest.from_wire` in python/lite_server/chat.py:
+        // `value.get("max_tokens", value.get("max_completion_tokens"))`. A
+        // present `max_tokens` key wins even when its value is null; the alias
+        // only applies when the older key is absent.
+        let max_tokens = match wire.max_tokens {
+            Some(value) => parse_token_limit("max_tokens", &value)?,
+            None => match wire.max_completion_tokens {
+                Some(value) => parse_token_limit("max_completion_tokens", &value)?,
+                None => None,
+            },
+        };
+        Ok(ChatRequest {
+            model: wire.model,
+            messages: wire.messages,
+            stream: wire.stream,
+            stream_options: wire.stream_options,
+            temperature: wire.temperature,
+            top_p: wire.top_p,
+            max_tokens,
+            stop: wire.stop,
+            seed: wire.seed,
+            extra: wire.extra,
+        })
+    }
 }
 
 /// Token accounting reported by the backend; the server never fabricates it.
@@ -174,6 +275,89 @@ mod tests {
         assert_eq!(roundtrip["tools"], body["tools"]);
         assert_eq!(roundtrip["messages"][0]["content"], "hi");
         assert_eq!(roundtrip["temperature"], 0.2);
+    }
+
+    #[test]
+    fn request_accepts_stop_as_string_or_list() {
+        let single: ChatRequest = serde_json::from_value(json!({
+            "model": "echo",
+            "messages": [],
+            "stop": "\n"
+        }))
+        .unwrap();
+        assert_eq!(single.stop, Some(StopSequences::Single("\n".to_string())));
+        assert!(
+            !single.extra.contains_key("stop"),
+            "stop is typed, not passthrough"
+        );
+        assert_eq!(serde_json::to_value(&single).unwrap()["stop"], json!("\n"));
+
+        let many: ChatRequest = serde_json::from_value(json!({
+            "model": "echo",
+            "messages": [],
+            "stop": ["\n", "END"]
+        }))
+        .unwrap();
+        assert_eq!(
+            many.stop,
+            Some(StopSequences::Multiple(vec![
+                "\n".to_string(),
+                "END".to_string()
+            ]))
+        );
+        assert_eq!(
+            serde_json::to_value(&many).unwrap()["stop"],
+            json!(["\n", "END"])
+        );
+    }
+
+    #[test]
+    fn max_completion_tokens_is_an_alias_for_max_tokens() {
+        let alias_only: ChatRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_completion_tokens": 16
+        }))
+        .unwrap();
+        assert_eq!(alias_only.max_tokens, Some(16));
+
+        // The Python contract resolves the pair with dict.get default
+        // semantics: a present `max_tokens` key wins over the newer alias.
+        let both: ChatRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 4,
+            "max_completion_tokens": 16
+        }))
+        .unwrap();
+        assert_eq!(both.max_tokens, Some(4));
+
+        // Key presence, not value, decides: an explicit null still wins.
+        let null_wins: ChatRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": null,
+            "max_completion_tokens": 16
+        }))
+        .unwrap();
+        assert_eq!(null_wins.max_tokens, None);
+
+        for request in [&alias_only, &both, &null_wins] {
+            assert!(!request.extra.contains_key("max_tokens"));
+            assert!(!request.extra.contains_key("max_completion_tokens"));
+        }
+
+        // Serialization canonicalizes to the older spelling exactly once.
+        let wire = serde_json::to_value(&alias_only).unwrap();
+        assert_eq!(wire["max_tokens"], 16);
+        assert!(wire.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn absent_token_limits_stay_absent() {
+        let request: ChatRequest =
+            serde_json::from_value(json!({"model": "m", "messages": []})).unwrap();
+        assert_eq!(request.max_tokens, None);
+        let wire = serde_json::to_value(&request).unwrap();
+        assert!(wire.get("max_tokens").is_none());
+        assert!(wire.get("max_completion_tokens").is_none());
     }
 
     #[test]
