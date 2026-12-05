@@ -499,6 +499,10 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     // Raw tensor responses: identical octet-stream body and dtype/shape headers.
     assert_tensor_raw_parity(&base).await;
 
+    // Built-in JSON Schema validator: identical statuses and stable error
+    // fields for valid/invalid input, invalid output, and non-JSON passthrough.
+    assert_json_schema_parity(&client, &base).await;
+
     // Handshake tensor metadata flows into the KServe model-metadata
     // endpoints for both runtimes (py_echo declares via LitAPI.metadata(),
     // rust_echo via the Backend::metadata fixture declaration).

@@ -28,6 +28,7 @@ impl<B: Backend> RuntimeState<B> {
         // The ctx exists before the body parse so a malformed body can still
         // drive on_error with its own context (Python `_handle_add` parity).
         let mut ctx = self.request_context(meta.clone());
+        ctx.mode = RequestMode::ContinuousBatching;
         let payload = match inbound_payload(single.data, &meta.headers) {
             Ok(payload) => payload,
             Err(error) => {

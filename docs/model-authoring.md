@@ -456,6 +456,11 @@ callbacks:
   the same way, and `output_schema` validates the route's (complete)
   response payload.
 
+Rust backends get the same validation through
+`lite_server_worker::JsonSchemaValidator` (opt-in `json-schema` Cargo
+feature), registered statically on the builder instead of by class path —
+see [Rust Worker Backends](rust-worker.md#json-schema-validation).
+
 ### Policies
 
 Auth, rate limiting, CORS, and access logging are HTTP-layer concerns. They

@@ -295,6 +295,7 @@ impl<B: Backend> RuntimeState<B> {
             );
 
         let mut ctx = self.request_context(request.meta.clone());
+        ctx.mode = RequestMode::Stream;
         ctx.cancellation = cancellation.clone();
 
         // The stream borrows the backend for its lifetime, so it holds the
@@ -348,7 +349,8 @@ impl<B: Backend> RuntimeState<B> {
         predict_fallback: bool,
         outbound: &Outbound,
     ) {
-        let ctx = self.request_context(meta);
+        let mut ctx = self.request_context(meta);
+        ctx.mode = RequestMode::Stream;
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         match pipeline.notify_error(&ctx, error).await {
@@ -388,6 +390,9 @@ impl<B: Backend> RuntimeState<B> {
         outbound: &Outbound,
     ) {
         let mut ctx = self.request_context(request.meta.clone());
+        // Python parity: the predict fallback tags its ctx `mode="stream"`,
+        // so per-chunk output hooks treat it like any other stream.
+        ctx.mode = RequestMode::Stream;
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         match pipeline.run_unary_tracked(request, &mut ctx).await {
@@ -441,6 +446,7 @@ impl<B: Backend> RuntimeState<B> {
                 },
             );
         let mut ctx = self.request_context(meta);
+        ctx.mode = RequestMode::Stream;
         ctx.cancellation = cancellation.clone();
 
         let end = match operation.as_str() {
@@ -531,6 +537,7 @@ impl<B: Backend> RuntimeState<B> {
         tokio::spawn(async move {
             let sid = stream_id.clone();
             let mut ctx = state.request_context(request.meta.clone());
+            ctx.mode = RequestMode::Decoupled;
             ctx.cancellation = cancellation.clone();
 
             let decoded = {

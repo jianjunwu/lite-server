@@ -45,6 +45,7 @@ impl<B: Backend> RuntimeState<B> {
     ) {
         let cancellation = Cancellation::default();
         let mut ctx = self.request_context(request.meta.clone());
+        ctx.mode = RequestMode::Bidi;
         ctx.cancellation = cancellation.clone();
 
         // Register before awaiting the backend so chunk/close frames that

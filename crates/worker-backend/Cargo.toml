@@ -14,6 +14,15 @@ worker-sdk = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+# Opt-in JSON Schema validation (Python `JsonSchemaValidator` parity). The
+# default features (remote $ref resolution over HTTP/file) are off: they pull
+# reqwest + rustls, and the Python worker resolves no remote refs either.
+jsonschema = { version = "0.64.1", default-features = false, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[features]
+default = []
+json-schema = ["dep:jsonschema", "dep:serde_json"]
 
 [lints]
 workspace = true

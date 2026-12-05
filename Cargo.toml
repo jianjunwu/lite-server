@@ -61,7 +61,10 @@ testkit = { path = "crates/testkit" }
 worker-protocol = { path = "crates/worker-protocol", version = "0.9.0-rc0" }
 worker-sdk = { path = "crates/worker-sdk", version = "0.9.0-rc0" }
 worker-backend = { path = "crates/worker-backend", version = "0.9.0-rc0" }
-worker-runtime = { path = "crates/worker-runtime", version = "0.9.0-rc0" }
+# default-features = false keeps the internal echo-worker's json-schema
+# default out of the published facade; building worker-runtime as a workspace
+# member still uses its own defaults.
+worker-runtime = { path = "crates/worker-runtime", version = "0.9.0-rc0", default-features = false }
 client-protocol = { path = "crates/client-protocol", version = "0.9.0-rc0" }
 liteserver-proto = { path = "crates/liteserver-proto", version = "0.9.0-rc0" }
 engine = { path = "crates/engine", version = "0.9.0-rc0" }

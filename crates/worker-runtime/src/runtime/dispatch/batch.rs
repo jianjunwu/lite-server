@@ -34,7 +34,8 @@ impl<B: Backend> RuntimeState<B> {
             // The item ctx exists before the body parse so a malformed item
             // can still drive on_error with its own context (Python
             // `_handle_batch` parity).
-            let ctx = self.request_context(meta.clone());
+            let mut ctx = self.request_context(meta.clone());
+            ctx.mode = RequestMode::Batch;
             match inbound_payload(item.data.clone(), &meta.headers) {
                 Ok(payload) => {
                     valid_indices.push(index);

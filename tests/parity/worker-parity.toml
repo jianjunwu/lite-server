@@ -253,6 +253,20 @@ levels = ["C0", "C4"]
 exceptions = []
 
 [[capability]]
+id = "json_schema_validation"
+# Built-in JSON Schema validator callback: schemas compile once at
+# construction, the request body is validated before decode, and complete
+# (unary/batch/route) responses after encode; streaming chunks and non-JSON
+# passthrough are skipped. error.message wording is runtime-specific and
+# normalized in the fixture; type/code/param/status compare exactly.
+python = "lite_server.callbacks.JsonSchemaValidator"
+rust = "worker_backend::JsonSchemaValidator (json-schema feature)"
+flag = "NONE"
+fixtures = ["json_schema"]
+levels = ["C0", "C4"]
+exceptions = []
+
+[[capability]]
 id = "sequence_tracing"
 python = "ctx.meta sequence_id / traceparent"
 rust = "RequestMeta sequence_id / traceparent"

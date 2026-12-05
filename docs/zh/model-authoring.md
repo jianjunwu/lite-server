@@ -444,6 +444,11 @@ callbacks:
   handler 之前执行，`input_schema` 以同样方式拒绝非法路由请求体；
   `output_schema` 校验路由的（完整）响应载荷。
 
+Rust 后端通过 `lite_server_worker::JsonSchemaValidator`（可选
+`json-schema` Cargo feature）获得同样的校验能力，以静态方式注册在
+builder 上而非按类路径加载——见
+[Rust Worker Backends](rust-worker.md#json-schema-校验)。
+
 ### 策略（Policies）
 
 鉴权、限流、跨域、访问日志属于 HTTP 层关注点，在模型 config.yaml 中声明，

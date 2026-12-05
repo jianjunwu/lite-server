@@ -197,6 +197,62 @@ A non-JSON media type on any unary response switches the core to binary
 passthrough: the body is forwarded verbatim (no JSON parse/re-encode), and
 `status_code` plus custom headers reach the client on both HTTP and gRPC.
 
+## JSON Schema validation
+
+The built-in `JsonSchemaValidator` callback mirrors Python's
+`lite_server.callbacks.JsonSchemaValidator`. It is opt-in through the
+facade's `json-schema` Cargo feature (the default build pulls no
+`jsonschema` dependency):
+
+```toml
+[dependencies]
+lite-server-worker = { version = "0.9", features = ["json-schema"] }
+```
+
+```rust
+use std::sync::Arc;
+
+let input_schema = serde_json::json!({
+    "type": "object",
+    "required": ["prompt"],
+    "properties": {"prompt": {"type": "string", "minLength": 1}},
+});
+let output_schema = serde_json::json!({
+    "type": "object",
+    "required": ["text"],
+});
+let validator =
+    lite_server_worker::JsonSchemaValidator::new(Some(&input_schema), Some(&output_schema))?;
+WorkerBuilder::new(backend).callbacks(vec![Arc::new(validator)]);
+```
+
+Both schemas describe the wire payload. The input schema validates the
+parsed request body in `before_decode_request` (a Triton binary request
+validates its JSON head), so an invalid request is rejected with a
+structured 400 (`invalid_request_error`) before `decode_request` runs; the
+output schema validates the encoded unary/batch/route response. On failure
+`param` is the JSON Pointer to the failing location prefixed `body/` (for
+example `body/items/1`), and `message` is the validator error text.
+
+Semantics match the Python callback:
+
+- Schemas compile once in `new`; a malformed schema (or an unknown
+  `$schema`) fails construction, so a broken validator can never ship
+  silently. The draft is detected from `$schema` and defaults to Draft 7.
+  An empty-object schema means "no validation", like Python's truthiness
+  check.
+- Streaming chunks (stream/bidi/decoupled/continuous batching) are partial
+  JSON and are never validated — the callback reads `ctx.mode`, the same
+  dispatch marker Python exposes.
+- A non-JSON passthrough body (text or raw bytes) is skipped by an
+  object/array output schema; a string-typed schema validates a UTF-8 text
+  body as a string.
+
+Unlike Python, there is no `callbacks:` class-path loading from
+`config.yaml`: registration is static and compile-time. A model that wants
+config-driven schemas can read them from its own files at startup and pass
+the parsed values to `JsonSchemaValidator::new`.
+
 ## Typed OpenAI: ChatBackend
 
 Models that serve OpenAI chat can implement `ChatBackend` instead of hand-
@@ -234,7 +290,9 @@ The Python equivalent is `lite_server.ChatAPI`; the parity matrix is in
 
 ## Request context and helpers
 
-`RequestContext` carries what Python's `ctx` does: `is_cancelled()` and
+`RequestContext` carries what Python's `ctx` does: `mode` names the dispatch
+scenario (`Unary`/`Batch`/`Stream`/`Bidi`/`Decoupled`/`ContinuousBatching`/
+`Route`, Python `ctx.mode`), `is_cancelled()` and
 `deadline_remaining_ms()` for cooperative cancellation between chunks,
 `elapsed_ms()` for request age, and `state`, a typed per-request store
 shared by clones (`RequestState`). Callbacks accumulate response headers on

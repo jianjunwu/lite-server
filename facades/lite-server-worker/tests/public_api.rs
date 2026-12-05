@@ -36,6 +36,78 @@ fn public_paths_are_stable() {
     );
     let worker_config = lite_server_worker::WorkerConfig::default();
     assert!(worker_config.settings.is_empty());
+
+    // The dispatch-scenario marker (Python `ctx.mode`) is reachable at the
+    // facade root and defaults to the unary pipeline.
+    let context = lite_server_worker::RequestContext::default();
+    assert_eq!(context.mode, lite_server_worker::RequestMode::Unary);
+    assert_eq!(
+        lite_server_worker::RequestMode::Route,
+        lite_server_worker::RequestMode::Route
+    );
+}
+
+/// The `json-schema` opt-in feature exposes the built-in validator callback
+/// (Python `lite_server.callbacks.JsonSchemaValidator` parity).
+#[cfg(feature = "json-schema")]
+#[test]
+fn json_schema_validator_is_reachable() {
+    let input = serde_json::json!({
+        "type": "object",
+        "required": ["prompt"],
+        "properties": {"prompt": {"type": "string"}},
+    });
+    let validator = lite_server_worker::JsonSchemaValidator::new(Some(&input), None)
+        .expect("a valid schema compiles");
+    // The validator is a plain Callback: it registers through the builder's
+    // callback list like any other.
+    let _callback: std::sync::Arc<dyn lite_server_worker::Callback<PublicApiBackend>> =
+        std::sync::Arc::new(validator);
+
+    let bad = serde_json::json!({"type": "not-a-real-type"});
+    let error = lite_server_worker::JsonSchemaValidator::new(Some(&bad), None)
+        .expect_err("a malformed schema fails at construction");
+    assert!(error.to_string().contains("input schema"), "{error}");
+}
+
+#[cfg(feature = "json-schema")]
+struct PublicApiBackend;
+
+#[cfg(feature = "json-schema")]
+impl lite_server_worker::Backend for PublicApiBackend {
+    type Input = serde_json::Value;
+    type Output = serde_json::Value;
+    type BatchedInput = ();
+    type BatchedOutput = ();
+    const CAPABILITIES: lite_server_worker::CapabilitySet =
+        lite_server_worker::CapabilitySet::none();
+
+    async fn decode_request(
+        &self,
+        _request: lite_server_worker::InboundRequest,
+        _ctx: &lite_server_worker::RequestContext,
+    ) -> Result<Self::Input, lite_server_worker::BackendError> {
+        Ok(serde_json::Value::Null)
+    }
+
+    async fn predict(
+        &self,
+        _input: Self::Input,
+        _ctx: &lite_server_worker::RequestContext,
+    ) -> Result<Self::Output, lite_server_worker::BackendError> {
+        Ok(serde_json::Value::Null)
+    }
+
+    async fn encode_response(
+        &self,
+        _output: Self::Output,
+        _ctx: &lite_server_worker::RequestContext,
+    ) -> Result<lite_server_worker::WorkerResponse, lite_server_worker::BackendError> {
+        Ok(lite_server_worker::WorkerResponse::new(
+            bytes::Bytes::new(),
+            200,
+        ))
+    }
 }
 
 #[test]

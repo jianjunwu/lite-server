@@ -184,6 +184,59 @@ KServe 原生后端继续使用 `kserve` 模块的辅助函数。
 转发（不做 JSON 解析/重编码），`status_code` 和自定义响应头在 HTTP 与
 gRPC 上都会送达客户端。
 
+## JSON Schema 校验
+
+内置的 `JsonSchemaValidator` 回调与 Python 的
+`lite_server.callbacks.JsonSchemaValidator` 一一对应。它通过 facade 的
+`json-schema` Cargo feature 选择性启用（默认构建不引入 `jsonschema`
+依赖）：
+
+```toml
+[dependencies]
+lite-server-worker = { version = "0.9", features = ["json-schema"] }
+```
+
+```rust
+use std::sync::Arc;
+
+let input_schema = serde_json::json!({
+    "type": "object",
+    "required": ["prompt"],
+    "properties": {"prompt": {"type": "string", "minLength": 1}},
+});
+let output_schema = serde_json::json!({
+    "type": "object",
+    "required": ["text"],
+});
+let validator =
+    lite_server_worker::JsonSchemaValidator::new(Some(&input_schema), Some(&output_schema))?;
+WorkerBuilder::new(backend).callbacks(vec![Arc::new(validator)]);
+```
+
+两个 schema 描述的都是线路 payload。input schema 在
+`before_decode_request` 校验解析后的请求体（Triton 二进制请求校验其
+JSON 头），非法请求在 `decode_request` 运行前就被结构化的 400
+（`invalid_request_error`）拒绝；output schema 在编码之后校验
+unary/batch/自定义路由的响应。校验失败时 `param` 是失败位置的 JSON
+Pointer 加上 `body/` 前缀（例如 `body/items/1`），`message` 是校验器
+的错误文本。
+
+语义与 Python 回调一致：
+
+- schema 在 `new` 中只编译一次；畸形 schema（或未知的 `$schema`）在
+  构造时即失败，坏掉的校验器不会悄悄上线。draft 由 `$schema` 识别，
+  缺省为 Draft 7。空对象 schema 表示"不校验"，与 Python 的真值判断
+  一致。
+- 流式 chunk（stream/bidi/decoupled/continuous batching）是部分 JSON，
+  永不校验——回调读取 `ctx.mode`，即 Python 暴露的同一个派发标记。
+- 非 JSON 透传 body（文本或原始字节）遇到 object/array 输出 schema 时
+  跳过；string 类型的 schema 会把 UTF-8 文本 body 当作字符串校验。
+
+与 Python 不同的是，不支持从 `config.yaml` 按类路径动态加载
+`callbacks:`：注册是静态的、编译期的。需要配置驱动 schema 的模型可以
+在启动时读取自己的文件，把解析出的值传给
+`JsonSchemaValidator::new`。
+
 ## Typed OpenAI：ChatBackend
 
 提供 OpenAI chat 的模型可以实现 `ChatBackend`，而不必手工拼装线路上
@@ -220,7 +273,9 @@ Python 侧的等价物是 `lite_server.ChatAPI`；能力对照矩阵见
 
 ## 请求上下文与辅助工具
 
-`RequestContext` 对应 Python 的 `ctx`：`is_cancelled()` 与
+`RequestContext` 对应 Python 的 `ctx`：`mode` 标明派发场景
+（`Unary`/`Batch`/`Stream`/`Bidi`/`Decoupled`/`ContinuousBatching`/
+`Route`，即 Python 的 `ctx.mode`），`is_cancelled()` 与
 `deadline_remaining_ms()` 用于在 chunk 之间协作式取消，`elapsed_ms()`
 给出请求耗时，`state` 是克隆间共享的类型化请求级存储
 （`RequestState`）。回调通过 `ctx.response_headers` 累积响应头。

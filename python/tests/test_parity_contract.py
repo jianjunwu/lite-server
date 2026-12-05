@@ -231,3 +231,72 @@ def test_python_response_helpers_match_the_fixture(fixture):
         else:
             expected_body = bytes(expect["body_bytes"])
         assert body == expected_body, f"{case['name']} body"
+
+
+# ---------------------------------------------------------------------------
+# JSON Schema validator fixture: the Python JsonSchemaValidator (registered on
+# the parity echo model with the fixture schemas) must produce the expected
+# status and stable error fields for every case — the same fixture the C4 e2e
+# compares both runtimes against.
+# ---------------------------------------------------------------------------
+
+
+def _schema_ctx(request=None, response=None, mode="unary"):
+    from lite_server.context import Headers, RequestContext, RequestMeta
+
+    ctx = RequestContext(
+        meta=RequestMeta(
+            route="/p", headers=Headers({}), client_ip="",
+            request_id="r", timestamp_ns=0,
+        ),
+        mode=mode,
+    )
+    ctx.request = request
+    ctx.response = response
+    return ctx
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [fixture for fixture in _fixtures() if fixture["capability"] == "json_schema_validation"],
+    ids=lambda fixture: fixture["id"],
+)
+def test_python_json_schema_validator_matches_the_fixture(fixture):
+    from lite_server.callbacks import JsonSchemaValidator
+    from lite_server.exceptions import BadRequestError
+
+    validator = JsonSchemaValidator(
+        input_schema=fixture["schemas"]["input"],
+        output_schema=fixture["schemas"]["output"],
+    )
+    for case in fixture["cases"]:
+        name = case["name"]
+        expect = case["expect"]
+        violates = case.get("violates")
+        ctx = _schema_ctx(request=case["request"]["body"])
+        if violates == "input":
+            with pytest.raises(BadRequestError) as excinfo:
+                validator.before_decode_request(ctx)
+            error = excinfo.value
+            assert error.status_code == expect["status"], name
+            assert error.error_type == expect["error"]["type"], name
+            assert error.code == expect["error"]["code"], name
+            assert error.param == expect["error"]["param"], name
+            for needle in expect.get("message_contains", []):
+                assert needle in error.detail, f"{name}: {error.detail!r} misses {needle!r}"
+            continue
+        validator.before_decode_request(ctx)  # valid input passes unchanged
+        if "model_response" in case:
+            ctx.response = case["model_response"]
+            if expect["status"] == 200:
+                validator.after_encode_response(ctx)  # no raise
+            else:
+                with pytest.raises(BadRequestError) as excinfo:
+                    validator.after_encode_response(ctx)
+                error = excinfo.value
+                assert error.status_code == expect["status"], name
+                assert error.error_type == expect["error"]["type"], name
+                assert error.code == expect["error"]["code"], name
+                assert error.param == expect["error"]["param"], name
+                for needle in expect.get("message_contains", []):
+                    assert needle in error.detail, f"{name}: {error.detail!r} misses {needle!r}"

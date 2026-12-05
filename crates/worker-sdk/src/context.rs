@@ -192,10 +192,38 @@ impl std::fmt::Debug for RequestState {
     }
 }
 
+/// Dispatch scenario of one request (Python `ctx.mode` parity).
+///
+/// The runtime tags every context with the pipeline shape that drives it so
+/// a callback can branch on it — e.g. a response validator skips streaming
+/// chunks (partial payloads) while validating complete unary/batch/route
+/// responses, exactly like the Python `JsonSchemaValidator` reads `ctx.mode`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RequestMode {
+    /// Single-request pipeline (Python `"unary"`).
+    #[default]
+    Unary,
+    /// One item of a server-side batch (Python `"batch"`).
+    Batch,
+    /// Model- or runtime-streamed chunks (Python `"stream"`).
+    Stream,
+    /// Bidirectional session (Python `"bidi"`).
+    Bidi,
+    /// Model-controlled decoupled push (Python `"decoupled"`).
+    Decoupled,
+    /// Continuous-batching sequence (Python `"cb"`).
+    ContinuousBatching,
+    /// Custom route handler (Python `mode=None` on `@route` contexts).
+    Route,
+}
+
 /// Per-request context.
 #[derive(Clone, Debug, Default)]
 pub struct RequestContext {
     pub meta: RequestMeta,
+    /// Which pipeline shape drives this request; the runtime sets it at
+    /// every dispatch entry point (Python `ctx.mode` parity).
+    pub mode: RequestMode,
     pub path: String,
     pub query: BTreeMap<String, String>,
     pub metrics: MetricsHandle,
@@ -336,6 +364,20 @@ mod tests {
             "clones share the Arc instead of re-parsing"
         );
         assert_eq!(clone.get("custom"), Some(&serde_json::json!({"n": 1})));
+    }
+
+    #[test]
+    fn request_mode_defaults_to_unary_and_survives_clones() {
+        let ctx = RequestContext::new(RequestMeta::default());
+        assert_eq!(ctx.mode, RequestMode::Unary);
+        let mut clone = ctx.clone();
+        clone.mode = RequestMode::Stream;
+        assert_eq!(clone.mode, RequestMode::Stream);
+        assert_eq!(
+            ctx.mode,
+            RequestMode::Unary,
+            "the mode is a per-context value, not shared state"
+        );
     }
 
     #[test]

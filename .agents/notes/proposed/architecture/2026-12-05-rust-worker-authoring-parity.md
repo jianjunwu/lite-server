@@ -1,4 +1,4 @@
-# Agent Note: Rust worker authoring parity, parsed config, and response helpers
+# Agent Note: Rust worker authoring parity, parsed config, response helpers, and schema validation
 
 Status: proposed
 
@@ -22,8 +22,15 @@ The second gap is response control: a Python model can return
 hand-assemble the status/media-type/header triple on `WorkerResponse` and
 had no sanctioned raw-tensor convention at all.
 
-The remaining authoring gaps (tensor/schema declarations, batch ergonomics)
-are follow-up slices and out of scope here.
+The third gap is request/response validation: Python ships a built-in
+`JsonSchemaValidator` callback (`lite_server[validation]`) that rejects an
+invalid request with a structured 400 before `decode_request` runs and
+validates complete responses after `encode_response`. A Rust backend had no
+counterpart, so the same model served from both runtimes enforced different
+contracts.
+
+The remaining authoring gaps (tensor declarations, batch ergonomics) are
+follow-up slices and out of scope here.
 
 ## Proposal
 
@@ -121,6 +128,73 @@ comparison of body bytes, status, content-type, location, and the tensor
 headers for both runtimes (opt-in `respond`/`tensor` request keys on the
 paired echo models; default behavior is unchanged).
 
+### Built-in JSON Schema validator
+
+`worker-backend` gains an opt-in `json-schema` Cargo feature exposing
+`JsonSchemaValidator`, the Rust counterpart of Python's
+`lite_server.callbacks.JsonSchemaValidator`:
+
+- The validator implements the existing `Callback<B>` trait
+  (`before_decode_request` / `after_encode_response`) and registers through
+  `WorkerBuilder::new(backend).callbacks(vec![Arc::new(validator)])` — the
+  same static, compile-time registration style as every other Rust
+  callback. Python's `callbacks:` class-path loading from `config.yaml` is
+  deliberately not mirrored (dynamic loading is a documented Rust-worker
+  non-goal).
+- Schemas compile once in `JsonSchemaValidator::new` (the `jsonschema`
+  crate, `default-features = false` so no reqwest/rustls/aws-lc-rs enters
+  the tree — remote `$ref` resolution stays off, matching the Python
+  worker). A malformed schema fails construction, mirroring Python's
+  `check_schema`; the draft is detected from `$schema` with Draft 7 as the
+  default, exactly like Python's `validator_for(schema,
+  default=Draft7Validator)` (the crate would default to 2020-12, so Draft 7
+  is pinned explicitly). Python truthiness is preserved: an empty-object or
+  `false` schema means "no validation".
+- A violation raises the Python wire shape: 400 / `invalid_request_error` /
+  `code: null` / `param` = `body` or `body/<pointer>`. The pointer unescapes
+  the crate's RFC 6901 segments (`~1` → `/`, `~0` → `~`) before joining,
+  because Python joins raw path segments without escaping. Error selection
+  mimics `best_match` (shallowest error wins, then lexicographically last
+  sibling path); the error *message* text is runtime-specific and is the
+  one normalized field in the parity fixture.
+- Input validates the parsed JSON body (a Triton binary request validates
+  its JSON head, like Python's `ctx.request`); a raw non-JSON body is bytes,
+  which fail any schema with a top-level `type` and pass an untyped one
+  (type-scoped keywords do not apply to bytes). Output validates only
+  complete payloads — unary, batch, and route responses — keyed on the new
+  `RequestContext::mode` (below); streaming chunks skip, and a non-JSON
+  passthrough body is skipped by object/array schemas while a UTF-8 text
+  body validates as a string against other schemas (Python `str`
+  passthrough parity).
+- `RequestContext` gains `mode: RequestMode`
+  (`Unary`/`Batch`/`Stream`/`Bidi`/`Decoupled`/`ContinuousBatching`/`Route`),
+  the typed counterpart of Python's `ctx.mode`, set by the runtime at every
+  dispatch entry point (the stream predict-fallback is `Stream`, matching
+  Python's `mode="stream"`). Without it no callback could distinguish a
+  complete response from a partial chunk.
+- Feature plumbing: `worker-backend/json-schema` is the leaf;
+  `worker-runtime` enables it by default so the internal (publish = false)
+  echo-worker can register the validator for the parity suite;
+  `lite-server-worker` depends on `worker-runtime` with
+  `default-features = false` (declared on the workspace dependency) and
+  re-exposes the validator behind its own opt-in `json-schema` feature, so
+  the published facade's default dependency tree stays jsonschema-free.
+
+Coverage: feature-gated unit tests (C0: valid/invalid input, invalid
+output, nested/array/escaped pointers, streaming-mode skips, non-JSON
+passthrough both directions, schema-compile failure, draft selection,
+best-match mimicry, header preservation), a facade `public_api` test under
+the feature, a Python contract test driving the fixture through the real
+`JsonSchemaValidator`, and the `json_schema_validation` parity row whose
+`json_schema` fixture drives the C4 e2e. Both echo runtimes register the
+validator in their real callback chains (after the audit callback) with
+identical *conditional* schemas — they constrain only requests that opt in
+via a `schema_probe` key, so the shared echo models' other probes pass
+through unvalidated. The fixture compares status and the stable error
+fields (`type`/`code`/`param`) exactly and records `error.message` in its
+normalize list (wording differs between the two jsonschema implementations;
+shared substrings are still asserted via `message_contains`).
+
 ## Alternatives considered
 
 **Keep `config_path` only; backends parse YAML themselves.** Rejected: every
@@ -154,6 +228,34 @@ Taking `(bytes, dtype, shape)` keeps the SDK dependency-free; authors with
 an array crate pass its contiguous byte view and its dtype string
 themselves.
 
+**Load validator schemas from `config.yaml` at launch.** Rejected for this
+slice: callbacks register in `main` before the runtime parses `--config`,
+so config-driven construction needs either a new builder hook or deferred
+(interior-mutability) compilation whose failure could no longer fail the
+launch loudly. Compile-time schemas keep the "invalid schema fails at
+construction" guarantee; an author who wants config-driven schemas can read
+the file themselves before building the validator.
+
+**Validate responses without a `ctx.mode` signal (e.g. by media type).** Rejected:
+no response-side property distinguishes a complete unary payload from a
+stream chunk — both are JSON frames. Adding the typed `RequestMode` to
+`RequestContext` is the faithful port of the Python check and benefits any
+future mode-aware callback.
+
+**Re-render validator messages to Python's exact wording.** Rejected: the
+two jsonschema implementations phrase every keyword differently (quoting,
+`required` vs `dependentRequired` attribution, length messages), so message
+parity would mean re-implementing Python's message templates keyword by
+keyword. The stable wire fields (status, `type`, `code`, `param`) match
+exactly; the fixture normalizes only `error.message` and still asserts
+shared substrings.
+
+**Strict schemas on dedicated paired models instead of conditional ones.**
+Rejected as the larger change: a strict schema needs per-model schema
+delivery to the compiled echo-worker (env/config plumbing that does not
+exist), while a probe-conditional schema rides the existing shared binary
+and leaves every other parity probe untouched.
+
 ## Acceptance criteria
 
 - `ModelConfig` is exported from `worker-sdk` and the `lite-server-worker`
@@ -172,8 +274,20 @@ themselves.
 - The `response_helpers` and `tensor_raw` rows exist with shared fixtures
   and C0/C4 coverage (plus the Python contract test), with no new parity
   exceptions.
+- `JsonSchemaValidator` and `JsonSchemaError` are exported from
+  `worker-backend` and (behind the opt-in `json-schema` feature) the
+  `lite-server-worker` facade; `cargo tree -p lite-server-worker` without
+  the feature contains no `jsonschema`.
+- `RequestContext::mode` is populated by every runtime dispatch entry point
+  and matches Python's `ctx.mode` per pipeline shape.
+- The `json_schema_validation` row exists with the shared `json_schema`
+  fixture and C0/C4 coverage; both echo runtimes register the validator in
+  their real callback chains, and the C4 e2e compares status plus
+  `type`/`code`/`param` exactly with only `error.message` normalized.
 - `docs/rust-worker.md` (and the zh mirror) show reading custom config in
-  `setup`; `python tools/verify_agent_notes.py` passes.
+  `setup`, the `json-schema` feature flag with the `WorkerBuilder`
+  registration, and the static-registration difference;
+  `python tools/verify_agent_notes.py` passes.
 
 ## Risks
 
@@ -193,3 +307,28 @@ themselves.
   duplicates, so `redirect(url).with_header("location", other)` emits both
   (first wins on `get`). Accepted: appending is the documented `with_header`
   semantic, and the constructors themselves never create duplicates.
+- **Validator error-selection heuristic**: Python's `best_match` is a
+  versioned heuristic (its own docstring warns it may change). The Rust port
+  mimics the observed rule (shallowest path, then lexicographically last
+  sibling) and matches on every fixture case, but exotic multi-error
+  payloads (combinator context descent, mixed-type sibling paths) can pick
+  a different error — and therefore a different `param` — than a future
+  Python release. Accepted: single-violation requests, the overwhelming
+  case, are exact.
+- **Non-JSON bodies against untyped combinator schemas**: Python rejects a
+  raw (bytes) body that fails a root-level `enum`/`const`/combinator even
+  without a top-level `type`; the Rust port only rejects on a top-level
+  `type` (the case real schemas use) and passes otherwise. Accepted and
+  documented: raw-body validation against type-less combinator schemas is a
+  pathological configuration.
+- **Post-encode error headers**: when `after_encode_response` rejects, the
+  Python error response threads every audit event accumulated on
+  `ctx.response_headers`, while the Rust runtime can only thread the
+  pre-encode ones (`Callback::after_encode_response` takes `&RequestContext`,
+  so the Rust audit callback records into the response being built, which
+  the rejection discards). Pre-existing pipeline asymmetry surfaced — not
+  introduced — by the validator; the fixture documents it and deliberately
+  leaves that header outside the parity assertions for the invalid-output case.
+- **Public struct growth (again)**: `RequestContext::mode` breaks downstream
+  struct literals without `..Default::default()`, same trade as the
+  `WorkerConfig` field above.

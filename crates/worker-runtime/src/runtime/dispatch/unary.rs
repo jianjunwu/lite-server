@@ -176,6 +176,9 @@ impl<B: Backend> RuntimeState<B> {
             meta: meta.clone(),
         };
         let mut ctx = self.request_context(meta.clone());
+        // Python parity: `@route` contexts carry `mode=None`, so callbacks
+        // that skip streaming chunks still validate complete route responses.
+        ctx.mode = RequestMode::Route;
 
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);

@@ -103,6 +103,76 @@ async fn assert_tensor_raw_parity(base: &str) {
     assert_raw_cases(base, &fixture).await;
 }
 
+/// Built-in JSON Schema validator parity: both echo runtimes register the
+/// same conditional schemas (Python `JsonSchemaValidator` on the model,
+/// `worker_backend::JsonSchemaValidator` compiled into the echo-worker), so
+/// every fixture case must produce the same status and the same stable error
+/// fields (`type`/`code`/`param`) on both. `error.message` is runtime-
+/// specific wording — the fixture's normalize list records that — so the
+/// shared `message_contains` substrings pin it instead of ignoring it.
+async fn assert_json_schema_parity(client: &reqwest::Client, base: &str) {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/json_schema.json"))
+        .expect("json_schema fixture is valid JSON");
+    for case in fixture["cases"].as_array().expect("fixture cases") {
+        let name = case["name"].as_str().unwrap_or("<unnamed>");
+        let body = &case["request"]["body"];
+        let expect = &case["expect"];
+        let expected_status = expect["status"].as_u64().expect("expect status") as u16;
+        for model in ["py_echo", "rust_echo"] {
+            let response = client
+                .post(format!("{base}/v2/models/{model}/infer"))
+                .json(body)
+                .send()
+                .await
+                .expect("json schema request");
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let text = response.text().await.expect("json schema response body");
+            assert_eq!(status, expected_status, "{model}/{name} status: {text}");
+            if let Some(expected_headers) = expect["headers"].as_object() {
+                for (header, expected) in expected_headers {
+                    assert_eq!(
+                        headers.get(header).and_then(|value| value.to_str().ok()),
+                        expected.as_str(),
+                        "{model}/{name} header {header}"
+                    );
+                }
+            }
+            if let Some(expected_body) = expect.get("body") {
+                let wire: Value = serde_json::from_str(&text).expect("JSON response body");
+                assert_eq!(&wire, expected_body, "{model}/{name} body");
+            }
+            if let Some(expected_text) = expect["body_text"].as_str() {
+                assert_eq!(text, expected_text, "{model}/{name} body");
+            }
+            if let Some(expected_error) = expect.get("error") {
+                let wire: Value = serde_json::from_str(&text).expect("error JSON body");
+                let error = &wire["error"];
+                for field in ["type", "code", "param"] {
+                    assert_eq!(
+                        error[field], expected_error[field],
+                        "{model}/{name} error.{field}: {text}"
+                    );
+                }
+                let message = error["message"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{model}/{name} error.message missing: {text}"));
+                for needle in expect["message_contains"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    assert!(
+                        message.contains(needle),
+                        "{model}/{name} error.message {message:?} misses {needle:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Write the main echo model pair (Python + Rust), including the shared
 /// custom-config block each runtime parses from its version config.yaml.
 fn write_echo_models(repo: &std::path::Path) {
@@ -121,6 +191,7 @@ const MODEL_PY: &str = r#"
 import numpy as np
 
 from lite_server import Callback, ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI
+from lite_server.callbacks import JsonSchemaValidator
 from lite_server.exceptions import HTTPException
 from lite_server.response import (
     HTMLResponse, PlainTextResponse, RedirectResponse, encode_tensor,
@@ -130,6 +201,29 @@ from lite_server.chat import (
     ChatUsage, CompletionChoice, CompletionChunk, CompletionResponse,
     EmbeddingObject, EmbeddingResponse, EmbeddingUsage,
 )
+
+# Conditional probe schemas shared verbatim with the Rust echo-worker
+# (parity_schemas) and tests/parity/fixtures/json_schema.json: they
+# constrain only requests that opt in via schema_probe (or carry the probed
+# property names), so the other parity probes pass through unvalidated.
+SCHEMA_INPUT = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "dependentRequired": {"schema_probe": ["prompt"]},
+    "properties": {
+        "prompt": {"type": "string", "minLength": 1},
+        "probe_nested": {
+            "type": "object",
+            "properties": {
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+        },
+    },
+}
+SCHEMA_OUTPUT = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {"probe_result": {"type": "string"}},
+}
 
 
 class Audit(Callback):
@@ -152,7 +246,10 @@ class Audit(Callback):
 
 
 class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
-    callbacks = (Audit(),)
+    callbacks = (
+        Audit(),
+        JsonSchemaValidator(input_schema=SCHEMA_INPUT, output_schema=SCHEMA_OUTPUT),
+    )
     CHAT_CAPABILITIES = {
         "tools": True,
         "structured_outputs": True,
@@ -188,12 +285,22 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
             ]
         if x.get("reject"):
             raise HTTPException(400, "rejected", error_type="invalid_request_error")
+        if x.get("probe_invalid_output"):
+            # json_schema parity probe: deliberately violates the compiled
+            # output schema (the Rust echo backend returns the same).
+            return {"probe_result": 42}
         if x.get("respond") or x.get("tensor") is not None:
             # Response-helper probes pass through untouched so
             # encode_response can build the helper response (parity: the
             # Rust echo backend does the same).
             return x
-        output = {"output": x["input"] * 2}
+        value = x.get("input")
+        if isinstance(value, bool) or not isinstance(value, int):
+            # Mirror the Rust echo backend: a non-integer (or missing)
+            # `input` echoes the whole request under `output`.
+            output = {"output": x}
+        else:
+            output = {"output": value * 2}
         if x.get("include_config"):
             output["config"] = self._custom
         if x.get("include_meta"):

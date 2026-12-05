@@ -10,7 +10,16 @@ description = "Rust worker runtime and SDK for lite-server backends"
 worker-protocol = { workspace = true }
 worker-sdk = { workspace = true }
 worker-backend = { workspace = true }
+# Inherits default-features = false from the workspace declaration, keeping
+# the internal echo-worker's json-schema default out of the published
+# facade; the facade's own `json-schema` feature below is the opt-in.
 worker-runtime = { workspace = true }
+
+[features]
+default = []
+# Opt-in built-in JSON Schema validator callback (Python
+# `lite_server.callbacks.JsonSchemaValidator` parity).
+json-schema = ["worker-backend/json-schema", "worker-runtime/json-schema"]
 
 [dev-dependencies]
 # The crate-level Backend example uses serde_json in its doctest.

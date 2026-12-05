@@ -18,7 +18,7 @@ use crate::pb::liteserver as pb;
 use worker_backend::backend::Backend;
 use worker_backend::callback::{Callback, StreamCloseReason};
 use worker_sdk::context::{
-    Cancellation, ChangeContext, ChangeOutcome, RequestContext, TeardownContext,
+    Cancellation, ChangeContext, ChangeOutcome, RequestContext, RequestMode, TeardownContext,
 };
 use worker_sdk::error::BackendError;
 use worker_sdk::metrics::{AcceleratorReading, MetricsHandle};

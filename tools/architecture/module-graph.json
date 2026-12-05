@@ -1018,6 +1018,18 @@
       "worker_sdk"
     ],
     [
+      "worker_backend::json_schema",
+      "worker_backend::backend"
+    ],
+    [
+      "worker_backend::json_schema",
+      "worker_backend::callback"
+    ],
+    [
+      "worker_backend::json_schema",
+      "worker_sdk"
+    ],
+    [
       "worker_protocol::completion",
       "worker_protocol::chat"
     ],

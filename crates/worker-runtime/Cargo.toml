@@ -7,6 +7,14 @@ rust-version.workspace = true
 description = "ZMQ worker runtime: handshake, dispatch, pipeline, and the echo reference backend"
 publish = false
 
+[features]
+# The reference echo-worker registers the built-in JSON Schema validator so
+# the parity suite exercises it end to end. This crate is internal
+# (publish = false); the published lite-server-worker facade keeps the
+# feature opt-in by depending on worker-runtime with default-features = false.
+default = ["json-schema"]
+json-schema = ["worker-backend/json-schema"]
+
 [dependencies]
 worker-protocol = { workspace = true }
 worker-sdk = { workspace = true }

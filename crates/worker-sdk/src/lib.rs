@@ -15,7 +15,7 @@ pub mod wire;
 
 pub use context::{
     BatchContext, Cancellation, ChangeContext, ChangeOutcome, ModelConfig, RequestContext,
-    RequestState, SetupContext, TeardownContext, WorkerConfig,
+    RequestMode, RequestState, SetupContext, TeardownContext, WorkerConfig,
 };
 pub use error::{BackendError, ErrorKind, RetryClass};
 pub use kserve::{

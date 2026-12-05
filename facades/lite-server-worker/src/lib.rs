@@ -64,6 +64,8 @@ pub use worker_runtime::{pb, runtime};
 pub use worker_sdk::{context, error, kserve, metrics, routes, scrape, sender, wire};
 
 pub use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend, StreamCloseReason};
+#[cfg(feature = "json-schema")]
+pub use worker_backend::{JsonSchemaError, JsonSchemaValidator};
 pub use worker_protocol::{
     CapabilitySet, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest,
     ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
@@ -77,7 +79,7 @@ pub use worker_sdk::{
     BidiChunk, BidiOpen, BidiSender, BidiSession, Cancellation, ChangeContext, ChangeOutcome,
     DecoupledSender, ErrorKind, Headers, InboundPayload, InboundRequest, Method, MetricId,
     MetricKind, MetricSample, MetricsHandle, MetricsSnapshot, ModelConfig, ModelInfo,
-    RequestContext, RequestMeta, RequestState, RetryClass, RouteContext, RouteRequest,
+    RequestContext, RequestMeta, RequestMode, RequestState, RetryClass, RouteContext, RouteRequest,
     RouteResponse, RouteSpec, SequenceId, ServerProxy, SetupContext, TeardownContext,
     TensorDatatype, TensorElement, TensorIter, TensorOutput, TensorOutputElement, TensorView,
     WorkerConfig, WorkerResponse, INVALID_ENVELOPE, INVALID_TRITON_BINARY_HEAD,

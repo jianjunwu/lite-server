@@ -6,13 +6,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One shared parity fixture.
+///
+/// Two shapes coexist: single-request fixtures carry top-level `request` /
+/// `expect`, while case-table fixtures (`response_helpers`, `tensor_raw`,
+/// `json_schema`, ...) carry a `cases` array their drivers iterate. Both
+/// load through this struct; the absent side defaults to `null`/`[]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fixture {
     pub id: String,
     pub kind: String,
     pub capability: String,
+    #[serde(default)]
     pub request: Value,
+    #[serde(default)]
     pub expect: Value,
+    #[serde(default)]
+    pub cases: Vec<Value>,
     #[serde(default)]
     pub normalize: Vec<String>,
 }
@@ -156,5 +165,34 @@ mod tests {
         ids.sort();
         let loaded: Vec<_> = fixtures.iter().map(|fixture| fixture.id.clone()).collect();
         assert_eq!(ids, loaded);
+    }
+
+    #[test]
+    fn case_table_fixtures_load_without_a_top_level_request() {
+        // Regression: `response_helpers`/`tensor_raw`/`json_schema` carry a
+        // `cases` array instead of top-level request/expect; the loader must
+        // accept both shapes.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("parity")
+            .join("fixtures");
+        let fixtures = load_dir(dir).unwrap();
+        let case_tables: Vec<_> = fixtures
+            .iter()
+            .filter(|fixture| !fixture.cases.is_empty())
+            .collect();
+        assert!(
+            case_tables.len() >= 3,
+            "the case-table fixtures are discovered: {:?}",
+            case_tables
+                .iter()
+                .map(|fixture| &fixture.id)
+                .collect::<Vec<_>>()
+        );
+        for fixture in case_tables {
+            assert!(fixture.request.is_null(), "{}", fixture.id);
+        }
     }
 }

@@ -171,6 +171,15 @@ impl Backend for Echo {
             memory_total_bytes: Some(2048.0),
             temperature_celsius: None,
         });
+        if input
+            .get("probe_invalid_output")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            // json_schema parity probe: deliberately violates the compiled
+            // output schema (Python parity: the echo model returns the same).
+            return Ok(json!({ "probe_result": 42 }));
+        }
         // Response-helper probes pass through untouched so encode_response
         // can build the helper response (parity: the Python model returns
         // PlainTextResponse/HTMLResponse/RedirectResponse/encode_tensor).
@@ -1020,11 +1029,58 @@ fn main() {
         stream_closes: Arc::clone(&stream_closes),
         ..Echo::default()
     };
+    // Only the json-schema registration below mutates the list.
+    #[cfg_attr(not(feature = "json-schema"), allow(unused_mut))]
+    let mut callbacks: Vec<Arc<dyn Callback<Echo>>> =
+        vec![Arc::new(EchoCallbacks { stream_closes })];
+    #[cfg(feature = "json-schema")]
+    {
+        // Python parity: the echo model registers the same conditional
+        // validator after its audit callback.
+        let (input_schema, output_schema) = parity_schemas();
+        let validator = match worker_backend::JsonSchemaValidator::new(
+            Some(&input_schema),
+            Some(&output_schema),
+        ) {
+            Ok(validator) => validator,
+            Err(error) => {
+                eprintln!("[ERROR] echo worker schema validator failed: {error}");
+                std::process::exit(1);
+            }
+        };
+        callbacks.push(Arc::new(validator));
+    }
     let builder = worker_runtime::WorkerBuilder::new(backend)
-        .callbacks(vec![Arc::new(EchoCallbacks { stream_closes })])
+        .callbacks(callbacks)
         .openai(Arc::new(EchoOpenAi));
     if let Err(error) = builder.run() {
         eprintln!("[ERROR] echo worker failed: {error}");
         std::process::exit(1);
     }
+}
+
+/// Conditional probe schemas shared verbatim with the Python parity model
+/// and `tests/parity/fixtures/json_schema.json`. They constrain only
+/// requests that opt in via the `schema_probe` key (or carry the probed
+/// property names), so the other parity probes on this shared binary pass
+/// through unvalidated.
+#[cfg(feature = "json-schema")]
+fn parity_schemas() -> (serde_json::Value, serde_json::Value) {
+    let input = serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "dependentRequired": {"schema_probe": ["prompt"]},
+        "properties": {
+            "prompt": {"type": "string", "minLength": 1},
+            "probe_nested": {
+                "type": "object",
+                "properties": {"tags": {"type": "array", "items": {"type": "string"}}}
+            }
+        }
+    });
+    let output = serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"probe_result": {"type": "string"}}
+    });
+    (input, output)
 }
