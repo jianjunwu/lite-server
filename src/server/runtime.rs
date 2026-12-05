@@ -17,7 +17,9 @@ use crate::metrics::prometheus;
 use crate::registry::ModelRegistry;
 use crate::worker::WorkerManager;
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::signal;
@@ -139,9 +141,10 @@ impl LiteServer {
         })
     }
 
-    // The force-quit signal watcher installs Unix signal handlers at startup;
-    // a failure there is unrecoverable and must abort the process. The one FFI
-    // call reads the parent pid for the opt-in die-with-parent watchdog.
+    // The force-quit signal watcher installs shutdown-signal handlers at
+    // startup (signals on unix, console control events on Windows); a failure
+    // there is unrecoverable and must abort the process. The one FFI call
+    // reads the parent pid for the opt-in die-with-parent watchdog.
     ///
     /// # Errors
     /// Returns `AppError::Config` for an invalid configuration (metrics
@@ -150,10 +153,11 @@ impl LiteServer {
     /// metrics servers.
     ///
     /// # Panics
-    /// Panics when a shutdown signal handler (Ctrl+C, and SIGTERM on unix)
-    /// cannot be installed — at startup or in the second-signal force-quit
-    /// watcher. The server could not be stopped gracefully in that state, so
-    /// aborting is the deliberate fail-safe.
+    /// Panics when a shutdown signal handler (SIGINT/SIGTERM on unix, the
+    /// console control events on Windows) cannot be installed — at startup or
+    /// in the second-signal force-quit watcher. The server could not be
+    /// stopped gracefully in that state, so aborting is the deliberate
+    /// fail-safe.
     #[allow(clippy::expect_used, unsafe_code)]
     pub async fn run(
         &self,
@@ -665,26 +669,13 @@ impl LiteServer {
 
         info!("{} received, starting graceful shutdown", shutdown_reason);
 
-        // A second signal during teardown
-        // force-quits. The first signal future has already resolved (tokio's
-        // registry swallows repeats into a resolved future — a wedged
-        // teardown would otherwise leave SIGKILL as the only way out, e.g.
-        // a hung on_model_unload before workers ever get the stop message).
-        #[cfg(unix)]
+        // A second shutdown event during teardown force-quits. The first
+        // signal future has already resolved (tokio's registry swallows
+        // repeats into a resolved future — a wedged teardown would otherwise
+        // leave SIGKILL / taskkill as the only way out, e.g. a hung
+        // on_model_unload before workers ever get the stop message).
         tokio::spawn(async {
-            let ctrl_c = async {
-                let _ = signal::ctrl_c().await;
-            };
-            let terminate = async {
-                let _ = signal::unix::signal(signal::unix::SignalKind::terminate())
-                    .expect("failed to install signal handler")
-                    .recv()
-                    .await;
-            };
-            tokio::select! {
-                _ = ctrl_c => {},
-                _ = terminate => {},
-            }
+            first_event(shutdown_events()).await;
             warn!("second signal received during shutdown; forcing exit");
             std::process::exit(130);
         });
@@ -970,30 +961,73 @@ async fn close_streams_for_shutdown(queue: Arc<InferenceQueue>, window: Duration
     }
 }
 
-// Signal handler installation is startup-only; failing to install one means
-// the server cannot be stopped gracefully, so aborting is the safe outcome.
+async fn shutdown_signal() {
+    first_event(shutdown_events()).await;
+    info!("signal received, starting graceful shutdown");
+}
+
+/// Resolve when the first of the given one-shot event futures completes.
+/// Shared by the initial shutdown listener and the second-signal force-quit
+/// watcher so each platform defines its event set exactly once and every
+/// waiter subscribes to each event exactly once.
+async fn first_event(events: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>) {
+    // The event set is never empty (each platform defines at least one), so
+    // select_all's empty-input panic cannot trigger.
+    futures::future::select_all(events).await;
+}
+
+/// The events that request a graceful shutdown on this platform. Defined
+/// once so the startup listener and the force-quit watcher cannot drift.
+/// Failing to install a handler means the process cannot be stopped
+/// gracefully, so aborting is the deliberate fail-safe at either call site.
 #[allow(clippy::expect_used)]
 #[cfg(unix)]
-async fn shutdown_signal() {
+fn shutdown_events() -> Vec<Pin<Box<dyn Future<Output = ()> + Send>>> {
     let ctrl_c = async {
         signal::ctrl_c()
             .await
             .expect("failed to install Ctrl+C handler");
     };
-
     let terminate = async {
         signal::unix::signal(signal::unix::SignalKind::terminate())
             .expect("failed to install signal handler")
             .recv()
             .await;
     };
+    vec![Box::pin(ctrl_c), Box::pin(terminate)]
+}
 
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
-
-    info!("signal received, starting graceful shutdown");
+// Windows has no SIGTERM; the console control events that request process
+// teardown are CTRL_C, CTRL_CLOSE (console window closing) and CTRL_SHUTDOWN
+// (system shutdown, delivered to services). Without the latter two the
+// default handler terminates the process without running the graceful drain.
+// Not executed by the host test suite (compiled on Windows only).
+#[allow(clippy::expect_used)]
+#[cfg(windows)]
+fn shutdown_events() -> Vec<Pin<Box<dyn Future<Output = ()> + Send>>> {
+    let ctrl_c = async {
+        signal::windows::ctrl_c()
+            .expect("failed to install Ctrl+C handler")
+            .recv()
+            .await;
+    };
+    let ctrl_close = async {
+        signal::windows::ctrl_close()
+            .expect("failed to install Ctrl+Close handler")
+            .recv()
+            .await;
+    };
+    let ctrl_shutdown = async {
+        signal::windows::ctrl_shutdown()
+            .expect("failed to install Ctrl+Shutdown handler")
+            .recv()
+            .await;
+    };
+    vec![
+        Box::pin(ctrl_c),
+        Box::pin(ctrl_close),
+        Box::pin(ctrl_shutdown),
+    ]
 }
 
 /// Resolve once this process is reparented — i.e. its original parent died.
@@ -1031,11 +1065,34 @@ async fn parent_died(parent_pid: i32) {
     }
 }
 
-#[allow(clippy::expect_used)]
-#[cfg(windows)]
-async fn shutdown_signal() {
-    signal::ctrl_c()
-        .await
-        .expect("failed to install Ctrl+C handler");
-    info!("signal received, starting graceful shutdown");
+#[cfg(test)]
+mod tests {
+    use super::first_event;
+    use std::time::Duration;
+
+    // The platform event sets (signal::unix / signal::windows) exist only on
+    // their own OS, so the Windows runtime path is not executed by these
+    // host tests; what is shared — and tested here — is the fan-in.
+
+    #[tokio::test]
+    async fn first_event_resolves_when_a_later_future_completes() {
+        let never = std::future::pending::<()>();
+        let done = std::future::ready(());
+        first_event(vec![Box::pin(never), Box::pin(done)]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_event_resolves_on_the_earliest_completion() {
+        let slow = async { tokio::time::sleep(Duration::from_secs(60)).await };
+        let fast = async { tokio::time::sleep(Duration::from_millis(1)).await };
+        first_event(vec![Box::pin(slow), Box::pin(fast)]).await;
+    }
+
+    #[tokio::test]
+    async fn first_event_stays_pending_while_no_event_fires() {
+        let all_pending = first_event(vec![Box::pin(std::future::pending::<()>())]);
+        assert!(tokio::time::timeout(Duration::from_millis(20), all_pending)
+            .await
+            .is_err());
+    }
 }
