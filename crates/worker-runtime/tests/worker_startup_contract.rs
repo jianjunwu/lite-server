@@ -159,17 +159,10 @@ fn setup_fd1_writes_do_not_corrupt_ready_handshake() {
     let stderr = stderr_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("stderr drain");
-    // The echo-worker's fd-1 noise probe writes through libc and is a no-op
-    // off Unix, so only Unix can assert the noise landed on stderr. The clean
-    // handshake above still exercises the guard's redirect/restore paths on
-    // every platform.
-    #[cfg(unix)]
     assert!(
         stderr.contains(noise),
         "fd-1 setup noise must be redirected to stderr, stderr was: {stderr:?}"
     );
-    #[cfg(not(unix))]
-    let _ = stderr;
 
     remove_ipc(pair.ipc_path);
 }
