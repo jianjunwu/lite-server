@@ -13,7 +13,7 @@ state to the whole batch. Python explicitly forbids this shape: the loader
 rejects a `ctx` parameter on `LitAPI.step` because the call operates across
 sequences and has no single per-request context. This was the last confirmed
 authoring gap from the umbrella note
-[Worker cross-platform and authoring parity](../../proposed/architecture/2026-12-05-worker-cross-platform-parity.md).
+[Worker cross-platform and authoring parity](../../implemented/architecture/2026-12-05-worker-cross-platform-parity.md).
 
 ## Decision
 

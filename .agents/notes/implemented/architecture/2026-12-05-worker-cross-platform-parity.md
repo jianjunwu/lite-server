@@ -1,6 +1,6 @@
 # Agent Note: Worker cross-platform and authoring parity
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -17,7 +17,7 @@ Python's remote model load/unload proxy methods are stubs and are not a Rust
 parity gap. Dynamic Python loading, `model.py` compatibility, and Python-side
 analysis and web tooling remain non-goals.
 
-## Proposal
+## Decision
 
 Treat Windows x86_64 MSVC as the non-Unix target. Keep the existing Unix
 behavior unchanged and put process-tree ownership in the core so Python and
@@ -85,19 +85,37 @@ window inside the core.
   claiming orphan protection, and CI must exercise the hosted-runner policy.
 - Changing shared launch and endpoint code affects both worker runtimes. Unix
   IPC behavior and existing startup timeouts must remain unchanged.
+- crates.io publication is a separate boundary issue: the public worker
+  facade depends on internal `publish = false` crates, so `cargo package`
+  cannot resolve those dependencies from a registry. A release automation
+  change requires a separate public-crate boundary decision; this work does
+  not claim to make the facade publishable.
 
-## Acceptance criteria
+## Consequences
 
-- Existing worker C0-C2 and Linux/macOS C3-C4 suites remain green.
-- New unit tests cover stage attribution, stream statistics, and independent
-  per-sequence state/generated tokens.
-- Windows-only code is type-checked where the local toolchain permits; CI owns
-  native Windows execution and process-tree termination tests.
-- A setup helper that writes directly to stdout cannot corrupt the ready
-  handshake on any supported platform.
-- Multiple Windows workers obtain distinct OS-assigned endpoints and survive
-  restart cycles without orphaning descendants.
-- Rust model update documentation and templates never require overwriting a
-  running executable.
-- `python tools/verify_agent_notes.py`, architecture checks, formatting, and
-  focused clippy pass for each integrated change.
+- Windows workers now use OS-assigned ZMQ endpoints, CRT/Win32 setup stdout
+  protection, parent-handle death detection, per-worker Job Objects with
+  ordered tree reaping, console-free process groups, and console close/system
+  shutdown handling. Lifecycle hooks use `cmd /C`. Unix behavior is covered by
+  the existing unit and e2e suites.
+- `RequestContext` exposes typed pipeline stages and shared uni-stream
+  statistics. `ActiveSequence` exposes per-sequence context and generated
+  tokens without cloning the history; the synthetic first-sequence `step_ctx`
+  is removed and recorded as migration M24.
+- Rust deployment uses content-addressed executables and atomic config
+  switching. Cargo `target/` is excluded from artifacts, backend selection is
+  documented, and `config-check` reports the backend and executable.
+- Windows CI runs worker C0-C2, process supervision tests, and real-core C3
+  smoke. The parity matrix has shared stage/statistics and CB fixtures with
+  Python/Rust C4 comparisons.
+- Verification passed on macOS: all-feature workspace clippy, formatting and
+  structural gates, 421 focused Python tests, all library tests (including
+  1127 engine and 188 worker-runtime tests), C2/C3/C4 worker suites, template
+  e2e, and cached-advisory cargo audit. A clean Linux Docker run with Rust
+  1.97.1 also passed all worker library tests, engine transport tests, and
+  both real-core smoke cases.
+- Native Windows execution was not available in this session. Windows-only
+  modules were type-checked where the cross toolchain allowed, but Job
+  Objects, console events, and TCP respawn still require the new
+  `windows-latest` CI job to run after the branch is pushed. crates.io
+  publication remains the separate boundary issue recorded above.
