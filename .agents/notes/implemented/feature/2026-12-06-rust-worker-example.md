@@ -52,8 +52,9 @@ released.
 ## Verification
 
 The example passes `cargo fmt --check`, `cargo clippy --all-targets -- -D
-warnings`, and four focused unit tests. A real lite-server process loaded the
-compiled worker and returned `42` for input `21`; malformed input and i64
-overflow both returned HTTP 400. Repository workspace, file-size,
-comment-language, and Agent Note gates pass, and generated binaries remain
-ignored.
+warnings`, and five focused unit tests. A real lite-server process loaded the
+compiled worker and returned `42` for input `21`; the default multiplier is `1`,
+so this result also proves that `setup` loaded the configured value `2`.
+Malformed input and i64 overflow both returned HTTP 400. Repository workspace,
+file-size, comment-language, and Agent Note gates pass, and generated binaries
+remain ignored.

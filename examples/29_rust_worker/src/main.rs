@@ -15,7 +15,7 @@ struct RustEcho {
 
 impl Default for RustEcho {
     fn default() -> Self {
-        Self { multiplier: 2 }
+        Self { multiplier: 1 }
     }
 }
 
@@ -101,6 +101,12 @@ fn main() -> Result<(), lite_server_worker::WorkerError> {
 #[cfg(test)]
 mod tests {
     use super::RustEcho;
+
+    #[test]
+    fn default_is_identity_until_setup_loads_config() {
+        let model = RustEcho::default();
+        assert_eq!(model.evaluate(21).expect("identity result fits"), 21);
+    }
 
     #[test]
     fn reads_an_integer_input() {
