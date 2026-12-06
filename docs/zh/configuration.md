@@ -372,11 +372,12 @@ backend: python                # 执行该版本的运行时：python（默认�
                                # 与模型类型（普通模型 vs ensemble）正交。
 backend_manifest: null         # 仅 backend=rust：版本目录内的 manifest 文件
                                #（通常为 worker.toml），经 --manifest 传给 worker。
-                               # rust 必填；python 忽略。
+                               # 可选；缺省则不发出 --manifest。python 忽略。
 backend_executable: null       # 仅 backend=rust：supervisor 拉起/重启的 worker 二进制，
-                               # 相对版本目录（如 bin/my_model）。rust 必填；python 忽略。
-                               # 两个路径都必须是版本目录内的相对路径——绝对路径与
-                               # ".." 段会被拒绝（见下文「Backend 选择」）。
+                               # 相对版本目录（如 bin/my_model）。可选；缺省为
+                               # bin/<model_name> 并带平台可执行后缀（Windows 为 .exe）。
+                               # python 忽略。两个路径都必须是版本目录内的相对路径——
+                               # 绝对路径与 ".." 段会被拒绝（见下文「Backend 选择」）。
 
 # 动态 Batching
 max_batch_size: 1              # 每批最大请求数（1 = 不批处理）
@@ -533,22 +534,25 @@ callbacks:                     # Worker 启动时加载的 callback 类路径列
 ### Backend 选择（Python vs Rust）
 
 `backend` 指定执行该版本的运行时。省略时默认为 `python`，经 Python worker
-运行 `model.py`；`rust` 则拉起 `backend_executable` 指定的编译产物
-（编写指南见 [rust-worker.md](rust-worker.md)）。`external` 为保留值，
-校验时拒绝。
+运行 `model.py`；`rust` 则拉起 `backend_executable` 指定的编译产物，缺省为
+`bin/<model_name>`（编写指南见 [rust-worker.md](rust-worker.md)）。
+`external` 为保留值，校验时拒绝。
 
 加载与每次 reload 都会执行以下校验：
 
-- `backend: rust` 要求 `backend_manifest` 与 `backend_executable` 同时
-  存在，且都必须是**版本目录内的相对路径**——绝对路径与 `..` 段会被
-  拒绝，过期或手工改坏的配置无法执行模型仓库之外的文件。
+- `backend: rust` 下两个字段均为可选。`backend_executable` 缺省为
+  `bin/<model_name>` 并带平台可执行后缀；`backend_manifest` 设置时经
+  `--manifest` 转发（缺省则不发出）。无论是否显式设置，路径都必须是
+  **版本目录内的相对路径**——绝对路径与 `..` 段会被拒绝，过期或手工
+  改坏的配置无法执行模型仓库之外的文件。
 - `backend: python` 忽略这两个字段；程序就是 `model.py`。
 - 仓库发现遵循同样的划分：声明非 Python backend 的版本凭其可执行文件
   被发现，因此 Rust 版本目录不需要 `model.py`。不可读或格式错误的
   `config.yaml` 在发现阶段按 Python 默认处理，随后由加载器拒绝。
 
-核心按配置原样拉起可执行文件，**不做平台后缀改写**：Windows 上配置
-必须写 `.exe` 文件名（如 `bin/my_model.exe`）。
+核心按配置原样拉起显式声明的可执行文件路径，**不做平台后缀改写**：
+Windows 上显式值必须写 `.exe` 文件名（如 `bin/my_model.exe`）。只有
+缺省值（省略 `backend_executable`）才会自动补后缀。
 
 **内容寻址的二进制部署。** `lite-server init --template rust` 生成的
 项目从不覆盖运行中的二进制：`make build` 调用 `deploy.py`，把可执行
@@ -725,10 +729,16 @@ request_timeout: 120.0
 
 ```yaml
 # model_repo/my_model/1/config.yaml
+backend: rust                     # worker 二进制缺省为 bin/my_model（Windows 为 bin/my_model.exe）
+```
+
+`lite-server init --template rust` 的 content-addressed 部署流程则显式
+写出 `backend_executable`，并配合 hot reload 让每次部署转化为一次 reload：
+
+```yaml
+# model_repo/my_model/1/config.yaml
 backend: rust
-backend_manifest: worker.toml
-backend_executable: bin/my_model  # Windows 上为 bin/my_model.exe；每次 deploy.py
-                                  # 会把该行改写为 bin/my_model-<hash12>
+backend_executable: bin/my_model  # 每次 deploy.py 会把该行改写为 bin/my_model-<hash12>
 hot_reload: true                  # 文件监听器把每次部署的配置修改转化为 reload
 hot_reload_patterns:
   - config.yaml

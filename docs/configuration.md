@@ -425,12 +425,14 @@ backend: python                # Runtime that executes this version: python (def
                                # Orthogonal to the model type (plain model vs ensemble).
 backend_manifest: null         # backend=rust only: manifest file inside the version directory
                                # (typically worker.toml), passed to the worker via --manifest.
-                               # Required for rust; ignored for python.
+                               # Optional; when omitted no --manifest is emitted. Ignored for python.
 backend_executable: null       # backend=rust only: worker binary the supervisor spawns and
                                # respawns, relative to the version directory (e.g. bin/my_model).
-                               # Required for rust; ignored for python. Both paths must be
-                               # relative and stay inside the version directory — absolute
-                               # paths and ".." segments are rejected (see "Backend Selection").
+                               # Optional; defaults to bin/<model_name> with the platform
+                               # executable suffix (.exe on Windows). Ignored for python. Both
+                               # paths must be relative and stay inside the version directory —
+                               # absolute paths and ".." segments are rejected (see
+                               # "Backend Selection").
 
 # Batching
 max_batch_size: 1              # Max requests per batch (1 = no batching)
@@ -618,25 +620,30 @@ callbacks:                     # Callback class paths loaded at worker startup
 
 `backend` names the runtime that executes the version. `python` (the default
 when omitted) runs `model.py` through the Python worker; `rust` spawns the
-compiled worker binary named by `backend_executable` (authoring guide:
+compiled worker binary named by `backend_executable`, defaulting to
+`bin/<model_name>` (authoring guide:
 [rust-worker.md](rust-worker.md)). `external` is reserved and rejected at
 validation.
 
 Rules enforced on load and on every reload:
 
-- `backend: rust` requires both `backend_manifest` and `backend_executable`,
-  each a **relative path inside the version directory**. Absolute paths and
-  `..` segments are rejected, so a stale or hand-edited config cannot execute
-  a file outside the model repository.
+- `backend: rust` treats both fields as optional. `backend_executable`
+  defaults to `bin/<model_name>` with the platform executable suffix;
+  `backend_manifest`, when set, is forwarded as `--manifest` (omitted
+  otherwise). Either way each path must be a **relative path inside the
+  version directory**. Absolute paths and `..` segments are rejected, so a
+  stale or hand-edited config cannot execute a file outside the model
+  repository.
 - `backend: python` ignores both fields; `model.py` is the program.
 - Repository discovery follows the same split: a version declaring a
   non-Python backend is discovered from its executable, so a Rust version
   directory needs no `model.py`. An unreadable or malformed `config.yaml`
   probes as the Python default and is then rejected by the loader.
 
-The core launches the declared executable path **verbatim** — there is no
-platform suffix rewriting, so on Windows the value must name the `.exe` file
-(e.g. `bin/my_model.exe`).
+The core launches an explicitly declared executable path **verbatim** — there
+is no platform suffix rewriting, so on Windows an explicit value must name the
+`.exe` file (e.g. `bin/my_model.exe`). Only the default (`backend_executable`
+omitted) adds the suffix automatically.
 
 **Content-addressed binary deploys.** Projects from
 `lite-server init --template rust` never overwrite a running binary:
@@ -879,10 +886,17 @@ request_timeout: 120.0
 
 ```yaml
 # model_repo/my_model/1/config.yaml
+backend: rust                     # worker binary defaults to bin/my_model (bin/my_model.exe on Windows)
+```
+
+The content-addressed deploy flow from `lite-server init --template rust`
+writes an explicit `backend_executable` instead, and pairs it with hot reload
+so each deploy becomes a reload:
+
+```yaml
+# model_repo/my_model/1/config.yaml
 backend: rust
-backend_manifest: worker.toml
-backend_executable: bin/my_model  # bin/my_model.exe on Windows; each deploy.py run
-                                  # rewrites this line to bin/my_model-<hash12>
+backend_executable: bin/my_model  # each deploy.py run rewrites this line to bin/my_model-<hash12>
 hot_reload: true                  # the watcher turns each deploy's config edit into a reload
 hot_reload_patterns:
   - config.yaml

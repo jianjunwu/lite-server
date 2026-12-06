@@ -868,14 +868,14 @@ class ProjectGenerator:
 
         model_dir = root / "model_repo" / self.model_name / "1"
         model_dir.mkdir(parents=True)
-        (model_dir / "worker.toml").write_text(f'name = "{self.model_name}"\n')
         # deploy.py switches backend_executable to a content-addressed name
         # under bin/; the file watcher turns that config edit into a worker
         # reload. Scoping hot_reload_patterns to config.yaml keeps the binary
-        # copies themselves from triggering a reload before the switch.
+        # copies themselves from triggering a reload before the switch. The
+        # executable must stay explicit here because the content-addressed
+        # name never matches the bin/<model_name> default.
         (model_dir / "config.yaml").write_text(
             "backend: rust\n"
-            "backend_manifest: worker.toml\n"
             f"backend_executable: bin/{self.model_name}\n"
             "accelerator: cpu\n"
             "devices: 1\n"

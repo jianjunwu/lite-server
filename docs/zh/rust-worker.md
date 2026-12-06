@@ -16,14 +16,29 @@ lite-server serve --config server.yaml
 ```
 
 `make build` 编译 worker 并把二进制复制到
-`model_repo/<model>/1/bin/`。`backend_executable` 必须位于版本目录内：
+`model_repo/<model>/1/bin/`。可执行文件必须位于版本目录内：
 内核拒绝绝对路径和 `..` 片段，防止过期的模型配置执行任意路径。
 
-生成的版本配置：
+最简版本配置只需一行：
 
 ```yaml
 backend: rust
-backend_manifest: worker.toml
+```
+
+`backend_executable` 是可选的：缺省为 `bin/<model_name>` 并带宿主平台的
+可执行后缀（macOS/Linux 为 `bin/my_model`，Windows 为 `bin/my_model.exe`）。
+只有二进制放在其他位置时才需要显式设置——例如下文的 content-addressed
+部署流程。`backend_manifest` 同样可选：设置时它指向版本目录内的元数据文件
+（通常是 `worker.toml`），内核会把它作为 `--manifest` 传给 worker；
+缺省则不发出 manifest 参数。
+
+`lite-server init --template rust` 生成的配置会显式写出
+`backend_executable`，因为其 `deploy.py` 流程是 content-addressed 的——
+每次构建产出 `bin/<name>-<hash12>` 并把 `backend_executable` 改写为指向
+新文件，因此该路径永远不会匹配 `bin/<model_name>` 缺省值：
+
+```yaml
+backend: rust
 backend_executable: bin/my_model
 accelerator: cpu
 devices: 1
@@ -32,9 +47,6 @@ max_batch_size: 1
 batch_timeout: 0.0
 stream: false
 ```
-
-`backend_manifest` 指向版本目录内的元数据文件（通常是 `worker.toml`）；
-`backend_executable` 是 supervisor 启动并负责重启的二进制。
 
 ## Backend trait
 
@@ -224,8 +236,6 @@ Python 在累计输出上调用 `encode_response`）。
 ```yaml
 # model_repo/my_model/1/config.yaml
 backend: rust
-backend_manifest: worker.toml
-backend_executable: bin/my_model
 
 # 自定义参数
 custom:

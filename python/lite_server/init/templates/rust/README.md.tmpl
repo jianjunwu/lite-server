@@ -5,8 +5,8 @@ A lite-server project with a Rust inference backend.
 ## Layout
 
 - `src/main.rs` — the `Backend` implementation (echo by default).
-- `model_repo/{{MODEL}}/1/` — version config, worker manifest, and the built
-  binaries deployed into `bin/`.
+- `model_repo/{{MODEL}}/1/` — version config and the built binaries deployed
+  into `bin/`.
 - `deploy.py` — safe deploy helper invoked by `make build` (stdlib-only).
 - `server.yaml` — server configuration.
 

@@ -83,8 +83,10 @@ class TestInitialDeploy:
         assert _run_deploy(root).returncode == 0
 
         text = (_version_dir(root) / "config.yaml").read_text()
-        for line in ("backend: rust", "backend_manifest: worker.toml", "hot_reload: true"):
+        for line in ("backend: rust", "hot_reload: true"):
             assert line in text
+        # The generated scaffold carries no worker manifest.
+        assert "backend_manifest" not in text
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX executable bit")
     def test_deployed_binary_keeps_executable_bit(self, tmp_path):

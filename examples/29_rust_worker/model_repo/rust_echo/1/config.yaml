@@ -1,6 +1,4 @@
 backend: rust
-backend_manifest: worker.toml
-backend_executable: bin/rust_echo_worker
 accelerator: cpu
 devices: 1
 workers_per_device: 1

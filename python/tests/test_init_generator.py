@@ -530,9 +530,11 @@ class TestRustTemplate:
 
         config = (root / "model_repo" / "my_model" / "1" / "config.yaml").read_text()
         assert "backend: rust" in config
-        assert "backend_manifest: worker.toml" in config
         assert "backend_executable: bin/my_model" in config
-        assert (root / "model_repo" / "my_model" / "1" / "worker.toml").exists()
+        # The content-addressed deploy flow only needs an explicit executable;
+        # no worker manifest is generated.
+        assert "backend_manifest" not in config
+        assert not (root / "model_repo" / "my_model" / "1" / "worker.toml").exists()
 
         readme = (root / "README.md").read_text()
         assert "make build" in readme
