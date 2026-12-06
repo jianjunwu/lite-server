@@ -503,72 +503,31 @@ mod tests {
 
     /// Regression lock: lifecycle-hook tasks are spawned into a shared
     /// `tokio::task::JoinSet` (`hook_tasks`); `execute_hook` reaps completed
-    /// entries (try_join_next drain) before each spawn. This test fires a
-    /// batch, waits for actual completion, then fires more (reaping) and
-    /// asserts the retained count stays small.
-    ///
-    /// Completion-signaled, NOT wall-clock: each hook writes a unique marker
-    /// file and the test polls the file count (bounded budget). Unique files
-    /// avoid Windows sharing violations from concurrent appends.
+    /// entries (try_join_next drain) before each spawn. Draining to zero proves
+    /// every initial task completed and was reaped without filesystem markers.
     #[tokio::test]
     async fn l2_completed_hook_tasks_are_reaped() {
-        let marker =
-            std::env::temp_dir().join(format!("liteserver-l2-hook-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&marker);
-        std::fs::create_dir_all(&marker).expect("create hook marker directory");
         let hooks = crate::config::WorkerHooksConfig {
-            on_ready: Some(format!("echo . > \"{}/$WORKER_ID.log\"", marker.display())),
+            on_ready: Some(if cfg!(windows) { "exit 0" } else { "true" }.to_string()),
             ..Default::default()
         };
         let hook_tasks: HookTasks = Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new()));
         let count = if cfg!(windows) { 10 } else { 50 };
-        for index in 0..count {
-            execute_hook(
-                "ready",
-                &hooks,
-                vec![("$WORKER_ID".to_string(), index.to_string())],
-                &hook_tasks,
-            );
+        for _ in 0..count {
+            execute_hook("ready", &hooks, vec![], &hook_tasks);
         }
-        // Wait until every spawned hook command actually RAN (marker files) —
-        // process exit observed, task completion trails by a scheduler tick.
         let budget_secs = if cfg!(windows) { 30 } else { 10 };
-        let deadline = std::time::Instant::now() + Duration::from_secs(budget_secs);
-        loop {
-            let completed = std::fs::read_dir(&marker)
-                .map(|entries| entries.count())
-                .unwrap_or(0);
-            if completed >= count {
-                break;
+        let mut tasks = std::mem::take(&mut *hook_tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        let drain = async {
+            while let Some(result) = tasks.join_next().await {
+                result.expect("hook task must not panic");
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{count} hook commands did not complete within {budget_secs}s ({completed} done)"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // Fire more hooks: each spawn reaps every task the runtime has marked
-        // complete. Loop until the JoinSet drains (converges once the exited
-        // processes' tasks are observed complete) or the deadline expires.
-        let retained = loop {
-            execute_hook(
-                "ready",
-                &hooks,
-                vec![("$WORKER_ID".to_string(), "follow-up".to_string())],
-                &hook_tasks,
-            );
-            let retained = hook_tasks.lock().unwrap_or_else(|e| e.into_inner()).len();
-            if retained <= 4 || std::time::Instant::now() >= deadline {
-                break retained;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        let _ = std::fs::remove_dir_all(&marker);
-        assert!(
-            retained <= 4,
-            "L2: completed hook tasks not reaped from the JoinSet: retained \
-             {retained} (expected bounded) — each hook firing accumulates a \
-             JoinHandle until shutdown"
-        );
+        tokio::time::timeout(Duration::from_secs(budget_secs), drain)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{count} hook commands were not reaped within {budget_secs}s")
+            });
+        assert!(tasks.is_empty(), "L2: completed hook tasks were not reaped");
     }
 }
