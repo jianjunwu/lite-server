@@ -237,8 +237,8 @@ jobs:
             --baseline-rustdoc "${{ runner.temp }}/semver-baseline/target/doc/lite_server.json"
 
   # Test-effectiveness signal: run mutation testing only over the PR's changed
-  # lines. In-diff keeps the PR feedback bounded; the full run lives in the
-  # nightly workflow. Full-suite baseline correctness is owned by build-wheels.
+  # lines. Small diffs get fast mutation feedback; large diffs use the nightly
+  # full run. Full-suite baseline correctness is owned by build-wheels.
   mutants-in-diff:
     name: mutation testing (in-diff)
     if: github.event_name == 'pull_request'
@@ -258,7 +258,9 @@ jobs:
           # `origin/<base>...HEAD` without a merge base to diff against.
           git fetch origin "${{ github.event.pull_request.base.ref }}"
           git diff "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/pr.diff
-          if grep -E '^diff --git a/(crates|src|facades)/.*\.rs$' /tmp/pr.diff; then
+          changes=$(git diff --numstat "origin/${{ github.event.pull_request.base.ref }}...HEAD" -- crates src facades | awk '$3 ~ /\.rs$/ { n += $1 + $2 } END { print n + 0 }')
+          echo "Rust source lines changed: $changes (PR mutation budget: 100)"
+          if [ "$changes" -gt 0 ] && [ "$changes" -le 100 ]; then
             echo "has_rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_rust=false" >> "$GITHUB_OUTPUT"
