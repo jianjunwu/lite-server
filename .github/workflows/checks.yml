@@ -263,8 +263,9 @@ jobs:
           else
             echo "has_rust=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the pinned toolchain
         if: steps.diff.outputs.has_rust == 'true'
+        run: rustup show
       - name: Install system dependencies (Linux)
         if: steps.diff.outputs.has_rust == 'true'
         run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
