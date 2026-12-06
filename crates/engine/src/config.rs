@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tracing::warn;
@@ -12,7 +12,7 @@ mod tunables;
 
 pub use error::{ConfigError, ConfigResult};
 pub use resolve::{ConfigSource, ResolvedConfig};
-pub use support::{content_etag, resolve_grpc_host, unix_socket_path};
+pub use support::{content_etag, default_backend_executable, resolve_grpc_host, unix_socket_path};
 pub use tunables::ModelTunables;
 
 macro_rules! config_error {
@@ -1191,11 +1191,14 @@ pub struct ModelConfig {
     /// [`ModelType`](crate::registry::types::ModelType), which describes model
     /// shape (model vs ensemble).
     pub backend: crate::domain::BackendKind,
-    /// Backend manifest path, relative to the version directory. Required for
-    /// non-Python backends; ignored for Python.
+    /// Backend manifest path, relative to the version directory. Optional for
+    /// the Rust backend: when present it is passed to the worker as
+    /// `--manifest`; when absent no manifest argument is emitted. Ignored for
+    /// Python.
     pub backend_manifest: Option<String>,
-    /// Worker executable path, relative to the version directory. Required for
-    /// the Rust backend; ignored for Python.
+    /// Worker executable path, relative to the version directory. Optional
+    /// for the Rust backend: defaults to `bin/<model_name>` with the platform
+    /// executable suffix. Ignored for Python.
     pub backend_executable: Option<String>,
     pub max_batch_size: usize,
     pub batch_timeout: f32,
@@ -1403,8 +1406,11 @@ impl ModelConfig {
     }
 
     /// Reject backend combinations the core cannot honor: the external runtime
-    /// is reserved, and a Rust backend must name both a manifest and an
-    /// executable inside the version directory.
+    /// is reserved, and any Rust backend path that IS configured must stay
+    /// inside the version directory. Both keys are optional — omitting
+    /// `backend_executable` selects the conventional default (see
+    /// [`ModelConfig::rust_backend_executable`]) and omitting
+    /// `backend_manifest` simply launches the worker without `--manifest`.
     fn validate_backend(&self) -> ConfigResult<()> {
         match self.backend {
             crate::domain::BackendKind::Python => Ok(()),
@@ -1413,11 +1419,12 @@ impl ModelConfig {
                  use \"python\" or \"rust\""
             ),
             crate::domain::BackendKind::Rust => {
-                check_backend_relative_path("backend_manifest", self.backend_manifest.as_deref())?;
-                check_backend_relative_path(
-                    "backend_executable",
-                    self.backend_executable.as_deref(),
-                )?;
+                if let Some(manifest) = self.backend_manifest.as_deref() {
+                    check_backend_relative_path("backend_manifest", manifest)?;
+                }
+                if let Some(executable) = self.backend_executable.as_deref() {
+                    check_backend_relative_path("backend_executable", executable)?;
+                }
                 Ok(())
             }
         }
@@ -1743,21 +1750,20 @@ pub fn probe_model_backend(content: &str) -> ModelBackendProbe {
 
 /// Require a backend path to stay inside the version directory. Absolute paths
 /// and `..` traversal would escape the repository root that the model loader
-/// is allowed to read.
-fn check_backend_relative_path(field: &str, value: Option<&str>) -> ConfigResult<()> {
-    let value = value.unwrap_or("").trim();
+/// is allowed to read. An explicitly empty value is rejected rather than
+/// treated as absent: omitting the key selects the documented default.
+fn check_backend_relative_path(field: &str, value: &str) -> ConfigResult<()> {
+    let value = value.trim();
     if value.is_empty() {
         return Err(ConfigError::invalid_field(
             field,
-            format!("config field `{field}` is required when `backend` is \"rust\""),
+            format!("config field `{field}` must not be empty when configured"),
         ));
     }
     let path = Path::new(value);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    let escapes =
+        path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir));
+    if escapes {
         return Err(ConfigError::invalid_field(
             field,
             format!(

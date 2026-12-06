@@ -224,14 +224,17 @@ pub(crate) fn python_launch_spec(
 
 /// Inputs of the Rust backend factory.
 ///
-/// `executable` and `manifest` are the config-declared paths relative to the
-/// version directory; `config::validate_backend` has already confined them.
+/// `executable` is the config-declared or default-resolved path relative to
+/// the version directory (`ModelConfig::rust_backend_executable` is the single
+/// resolver); `manifest` is the optional config-declared path, passed through
+/// as `--manifest` only when present. `config::validate_backend` has already
+/// confined both to the version directory.
 pub(crate) struct RustWorkerParams<'a> {
     pub model_name: &'a str,
     pub version: &'a str,
     pub model_dir: &'a Path,
     pub executable: &'a str,
-    pub manifest: &'a str,
+    pub manifest: Option<&'a str>,
     pub device: &'a str,
     pub worker_id: usize,
     pub endpoint: &'a str,
@@ -244,8 +247,10 @@ pub(crate) struct RustWorkerParams<'a> {
 /// Build the Rust worker launch spec.
 ///
 /// The argv contract is implemented by `lite-server-worker`; the executable is
-/// user-built and lives inside the version directory. The manifest is passed
-/// through for the worker's own configuration loading.
+/// user-built and lives inside the version directory. The manifest, when
+/// configured, is passed through for the worker's own configuration loading;
+/// without one the `--manifest` flag is omitted entirely (the worker's
+/// `manifest_path` stays `None`).
 pub(crate) fn rust_launch_spec(
     params: &RustWorkerParams<'_>,
 ) -> Result<WorkerLaunchSpec, AppError> {
@@ -267,8 +272,12 @@ fn rust_worker_args(params: &RustWorkerParams<'_>) -> Vec<OsString> {
         OsString::from(params.version),
         OsString::from("--config"),
         params.model_dir.join("config.yaml").into_os_string(),
-        OsString::from("--manifest"),
-        params.model_dir.join(params.manifest).into_os_string(),
+    ];
+    if let Some(manifest) = params.manifest {
+        args.push(OsString::from("--manifest"));
+        args.push(params.model_dir.join(manifest).into_os_string());
+    }
+    args.extend([
         OsString::from("--device"),
         OsString::from(params.device),
         OsString::from("--worker-id"),
@@ -277,7 +286,7 @@ fn rust_worker_args(params: &RustWorkerParams<'_>) -> Vec<OsString> {
         OsString::from(params.endpoint),
         OsString::from("--log-level"),
         OsString::from(params.log_level),
-    ];
+    ]);
     if params.continuous_batching {
         args.push(OsString::from("--continuous-batching"));
     }
@@ -463,7 +472,7 @@ mod tests {
             version: "1",
             model_dir,
             executable: "bin/echo-worker",
-            manifest: "worker.toml",
+            manifest: Some("worker.toml"),
             device: "cpu:0",
             worker_id: 2,
             endpoint: "ipc://echo.sock",
@@ -510,6 +519,39 @@ mod tests {
             OsString::from("--continuous-batching"),
             OsString::from("--server-http"),
             OsString::from("http://127.0.0.1:8000"),
+        ];
+        assert_eq!(spec.args, expected);
+    }
+
+    #[test]
+    fn rust_launch_omits_the_manifest_flag_when_unconfigured() {
+        let model_dir = PathBuf::from("models").join("echo");
+        let mut params = rust_params(&model_dir);
+        params.manifest = None;
+        let spec = rust_launch_spec(&params).unwrap();
+
+        assert!(
+            !spec.args.iter().any(|arg| arg == "--manifest"),
+            "no --manifest argument may be emitted without a configured manifest: {:?}",
+            spec.args
+        );
+        // The surrounding flags keep their relative order (the worker argv
+        // contract is order-stable for operators reading process listings).
+        let expected = vec![
+            OsString::from("--model-name"),
+            OsString::from("echo"),
+            OsString::from("--version"),
+            OsString::from("1"),
+            OsString::from("--config"),
+            model_dir.join("config.yaml").into_os_string(),
+            OsString::from("--device"),
+            OsString::from("cpu:0"),
+            OsString::from("--worker-id"),
+            OsString::from("2"),
+            OsString::from("--endpoint"),
+            OsString::from("ipc://echo.sock"),
+            OsString::from("--log-level"),
+            OsString::from("info"),
         ];
         assert_eq!(spec.args, expected);
     }

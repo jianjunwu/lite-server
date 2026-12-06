@@ -1018,23 +1018,25 @@ impl WorkerManager {
         ensure_supported_backend(model_config.backend, model_name, version)
             .map_err(|error| AppError::Config(error.to_string()))?;
         let spec = match model_config.backend {
-            crate::domain::BackendKind::Rust => rust_launch_spec(&RustWorkerParams {
-                model_name,
-                version,
-                model_dir: &model_dir,
-                executable: model_config
-                    .backend_executable
-                    .as_deref()
-                    .unwrap_or_default(),
-                manifest: model_config.backend_manifest.as_deref().unwrap_or_default(),
-                device: &device,
-                worker_id: worker_id as usize,
-                endpoint: &endpoint,
-                log_level: &self.log_level,
-                continuous_batching: model_config.continuous_batching,
-                server_http: self.server_http().as_deref(),
-                startup_timeout: model_config.startup_timeout,
-            }),
+            crate::domain::BackendKind::Rust => {
+                // Same resolver as the initial spawn and repository discovery,
+                // so a respawned/recycled worker launches the identical binary.
+                let executable = model_config.rust_backend_executable(model_name);
+                rust_launch_spec(&RustWorkerParams {
+                    model_name,
+                    version,
+                    model_dir: &model_dir,
+                    executable: &executable,
+                    manifest: model_config.backend_manifest.as_deref(),
+                    device: &device,
+                    worker_id: worker_id as usize,
+                    endpoint: &endpoint,
+                    log_level: &self.log_level,
+                    continuous_batching: model_config.continuous_batching,
+                    server_http: self.server_http().as_deref(),
+                    startup_timeout: model_config.startup_timeout,
+                })
+            }
             _ => python_launch_spec(&PythonWorkerParams {
                 model_name,
                 version,

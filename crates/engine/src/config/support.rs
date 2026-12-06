@@ -2,6 +2,21 @@
 //! adapters. Kept out of `config.rs` so the config module does not grow past
 //! the file-size ratchet.
 
+/// Default Rust worker executable relative to the version directory. The
+/// suffix follows the host that launches the binary.
+pub fn default_backend_executable(model_name: &str) -> String {
+    format!("bin/{model_name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+impl super::ModelConfig {
+    /// Resolve the configured Rust executable or the conventional model binary.
+    pub fn rust_backend_executable(&self, model_name: &str) -> String {
+        self.backend_executable
+            .clone()
+            .unwrap_or_else(|| default_backend_executable(model_name))
+    }
+}
+
 /// Returns the Unix socket path if `host` starts with `unix:`, otherwise `None`.
 pub fn unix_socket_path(host: &str) -> Option<&str> {
     host.strip_prefix("unix:")

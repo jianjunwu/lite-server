@@ -351,10 +351,20 @@ pub(super) async fn scan_repo_models(repo_path: &Path) -> Vec<RepoModel> {
 
                 // `model.py` is a Python-adapter detail. A declared non-Python
                 // backend is discovered from its executable instead, so a
-                // Rust model directory without model.py is still a model.
+                // Rust model directory without model.py is still a model. The
+                // Rust executable comes from the same engine resolver the
+                // spawn paths use (configured value, else the conventional
+                // `bin/<model_name>` default), so discovery and launch cannot
+                // disagree on what binary a version runs.
                 let has_backend_program = match backend {
                     crate::domain::BackendKind::Python => model_py.exists(),
-                    _ => backend_executable
+                    crate::domain::BackendKind::Rust => {
+                        let executable = backend_executable.unwrap_or_else(|| {
+                            crate::config::default_backend_executable(&model_name)
+                        });
+                        version_dir.join(executable).is_file()
+                    }
+                    crate::domain::BackendKind::External => backend_executable
                         .as_deref()
                         .map(|rel| version_dir.join(rel).is_file())
                         .unwrap_or(false),
@@ -684,6 +694,77 @@ max_batch_size: 4
         assert!(
             result.is_empty(),
             "a missing backend executable is not a model"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    /// With no `backend_executable` configured, discovery resolves the
+    /// conventional default `bin/<model_name>` (+ the platform executable
+    /// suffix) through the same engine resolver the spawn paths use.
+    #[tokio::test]
+    async fn test_scan_repo_models_discovers_rust_backend_via_default_executable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lite-server-scan-rust-default-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        let version_dir = tmp.join("default_rust").join("1");
+        tokio::fs::create_dir_all(version_dir.join("bin"))
+            .await
+            .unwrap();
+
+        tokio::fs::write(version_dir.join("config.yaml"), "backend: rust\n")
+            .await
+            .unwrap();
+        let default_bin = crate::config::default_backend_executable("default_rust");
+        tokio::fs::write(version_dir.join(&default_bin), "#!/bin/sh\n")
+            .await
+            .unwrap();
+
+        let result = scan_repo_models(&tmp).await;
+        assert_eq!(
+            result.len(),
+            1,
+            "a Rust version relying on the default executable must be discovered"
+        );
+        assert_eq!(result[0].name, "default_rust");
+        assert_eq!(result[0].version, "1");
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    /// The default resolves to exactly one path — a binary named anything
+    /// else in `bin/` must NOT be picked up (no auto-scan of newest binaries).
+    #[tokio::test]
+    async fn test_scan_repo_models_skips_rust_backend_when_default_executable_missing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lite-server-scan-rust-default-missing-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        let version_dir = tmp.join("ghost_rust").join("1");
+        tokio::fs::create_dir_all(version_dir.join("bin"))
+            .await
+            .unwrap();
+
+        tokio::fs::write(version_dir.join("config.yaml"), "backend: rust\n")
+            .await
+            .unwrap();
+        // A differently-named binary sits in bin/: the default name is
+        // `bin/ghost_rust`, so this version is not discoverable.
+        tokio::fs::write(version_dir.join("bin/other-worker"), "#!/bin/sh\n")
+            .await
+            .unwrap();
+
+        let result = scan_repo_models(&tmp).await;
+        assert!(
+            result.is_empty(),
+            "only the exact default executable path counts; got {:?}",
+            result
+                .iter()
+                .map(|m| format!("{}:{}", m.name, m.version))
+                .collect::<Vec<_>>()
         );
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
