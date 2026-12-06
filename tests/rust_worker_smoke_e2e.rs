@@ -80,15 +80,12 @@ fn next_test_port() -> u16 {
     p
 }
 
-/// The worker executable file name as declared in `backend_executable`:
-/// Windows resolves the path verbatim (no PATHEXT lookup on an explicit
-/// relative path), so the config must spell the `.exe` suffix.
-fn worker_exe_name() -> String {
-    format!("echo-worker{}", std::env::consts::EXE_SUFFIX)
+/// Default worker executable name derived from the model directory.
+fn worker_exe_name(model: &str) -> String {
+    format!("{model}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// Minimal unique repository: one `backend: rust` model version whose
-/// executable is a copy of the echo-worker reference binary.
+/// Minimal unique repository using only `backend: rust` and the default path.
 fn unique_repo(model: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -100,21 +97,18 @@ fn unique_repo(model: &str) -> PathBuf {
     ));
     let version_dir = repo.join(model).join("1");
     std::fs::create_dir_all(version_dir.join("bin")).unwrap();
-    std::fs::write(version_dir.join("worker.toml"), "name = \"echo\"\n").unwrap();
-    let config = format!(
+    std::fs::write(
+        version_dir.join("config.yaml"),
         "backend: rust\n\
-         backend_manifest: worker.toml\n\
-         backend_executable: bin/{}\n\
          accelerator: cpu\n\
          devices: 1\n\
          workers_per_device: 1\n\
          max_batch_size: 1\n\
          batch_timeout: 0.0\n\
          stream: false\n",
-        worker_exe_name()
-    );
-    std::fs::write(version_dir.join("config.yaml"), config).unwrap();
-    let destination = version_dir.join("bin").join(worker_exe_name());
+    )
+    .unwrap();
+    let destination = version_dir.join("bin").join(worker_exe_name(model));
     std::fs::copy(echo_worker_bin(), &destination).unwrap();
     // Windows has no execute bit; PATHEXT/extension is the runnable gate.
     #[cfg(unix)]
@@ -225,12 +219,11 @@ async fn boot(model: &str) -> (TestServer, String, PathBuf) {
     (server, base, repo)
 }
 
-/// Worker processes are the repo-referencing processes whose command line
-/// names the worker binary; the core itself only carries `--model-repo`.
+/// Worker processes carry --model-name; the core only carries --model-repo.
 fn worker_processes(repo: &Path) -> Vec<String> {
     repo_processes(repo)
         .into_iter()
-        .filter(|line| line.contains("echo-worker"))
+        .filter(|line| line.contains("--model-name"))
         .collect()
 }
 

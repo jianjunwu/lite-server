@@ -599,20 +599,7 @@ impl WorkerManager {
             )));
         }
         if config.backend == crate::domain::BackendKind::Rust {
-            let executable = model_dir.join(
-                config
-                    .backend_executable
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim(),
-            );
-            let manifest = model_dir.join(
-                config
-                    .backend_manifest
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim(),
-            );
+            let executable = model_dir.join(config.rust_backend_executable(model_name));
             if !executable.is_file() {
                 return Err(AppError::Config(format!(
                     "backend executable {} not found for {} version {}",
@@ -621,13 +608,16 @@ impl WorkerManager {
                     version
                 )));
             }
-            if !manifest.is_file() {
-                return Err(AppError::Config(format!(
-                    "backend manifest {} not found for {} version {}",
-                    manifest.display(),
-                    model_name,
-                    version
-                )));
+            if let Some(manifest) = config.backend_manifest.as_deref() {
+                let manifest = model_dir.join(manifest);
+                if !manifest.is_file() {
+                    return Err(AppError::Config(format!(
+                        "backend manifest {} not found for {} version {}",
+                        manifest.display(),
+                        model_name,
+                        version
+                    )));
+                }
             }
         }
 
