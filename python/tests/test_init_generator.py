@@ -1,5 +1,6 @@
 """Tests for lite_server.init.generator — ProjectGenerator."""
 
+import glob
 from pathlib import Path
 
 import pytest
@@ -559,3 +560,39 @@ class TestRustTemplate:
     def test_unknown_template_is_rejected(self, tmp_path):
         with pytest.raises(ValueError, match="unknown template"):
             ProjectGenerator("p", tmp_path, template="go")
+
+
+class TestRustTemplatesShipInWheel:
+    """Every rust template source must be matched by a [tool.maturin].include
+    pattern; otherwise a non-editable wheel ships without them and
+    `lite-server init --template rust` fails for installed users."""
+
+    def test_every_rust_tmpl_file_is_included(self):
+        try:  # Python 3.11+
+            import tomllib
+        except ModuleNotFoundError:  # pragma: no cover - Python 3.10 (CI)
+            import tomli as tomllib  # type: ignore[no-redef]
+
+        repo_root = Path(__file__).resolve().parents[2]
+        with open(repo_root / "pyproject.toml", "rb") as handle:
+            include_patterns = tomllib.load(handle)["tool"]["maturin"]["include"]
+
+        templates_dir = (
+            repo_root / "python" / "lite_server" / "init" / "templates" / "rust"
+        )
+        tmpl_files = sorted(templates_dir.glob("*.tmpl"))
+        assert tmpl_files, "expected rust template sources to exist"
+
+        # Expand each include pattern against the real tree (maturin include
+        # patterns are gitignore-style globs rooted at the project root) and
+        # require every template file to be covered by at least one of them.
+        covered = set()
+        for pattern in include_patterns:
+            for match in glob.glob(pattern, root_dir=repo_root, recursive=True):
+                covered.add(Path(match).as_posix())
+        for tmpl in tmpl_files:
+            rel = tmpl.relative_to(repo_root).as_posix()
+            assert rel in covered, (
+                f"{rel} is not matched by any [tool.maturin].include pattern; "
+                "non-editable wheels would ship without it"
+            )

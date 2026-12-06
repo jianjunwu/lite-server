@@ -70,7 +70,7 @@ python-source = "python"
 module-name = "_lite_server"
 bindings = "pyo3"
 features = ["python"]
-include = ["python/**/*.py", "python/**/*.yaml", "python/**/*.j2", "python/lite_server/webui/static/**/*"]
+include = ["python/**/*.py", "python/**/*.yaml", "python/**/*.j2", "python/**/*.tmpl", "python/lite_server/webui/static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]
