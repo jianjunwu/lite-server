@@ -245,7 +245,7 @@ jobs:
     # Pin 24.04: ubuntu-26.04's libzmq SIGSEGVs the Rust test process in ZMQ
     # paths (see rust-lint).
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -285,7 +285,7 @@ jobs:
         run: |
           # Do not repeat the full baseline suite: build-wheels already owns
           # it. Mutants run only their owning package's library tests.
-          cargo mutants --in-diff /tmp/pr.diff --baseline=skip --jobs 2 --timeout-multiplier 2 -- --lib
+          cargo mutants --in-diff /tmp/pr.diff --baseline=skip --jobs 4 --timeout-multiplier 2 -- --lib
 
   # Worker parity matrix: every reference capability has a row, every fixture
   # exists and is referenced, the exception set is closed, and the generated
