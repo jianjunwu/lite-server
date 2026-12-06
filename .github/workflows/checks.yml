@@ -238,41 +238,53 @@ jobs:
 
   # Test-effectiveness signal: run mutation testing only over the PR's changed
   # lines. In-diff keeps the PR feedback bounded; the full run lives in the
-  # nightly workflow. Mutation is a signal, not a per-commit gate.
+  # nightly workflow. Full-suite baseline correctness is owned by build-wheels.
   mutants-in-diff:
     name: mutation testing (in-diff)
     if: github.event_name == 'pull_request'
     # Pin 24.04: ubuntu-26.04's libzmq SIGSEGVs the Rust test process in ZMQ
-    # paths (see rust-lint), and the baseline runs the full lib suite.
+    # paths (see rust-lint).
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install system dependencies (Linux)
-        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
-      # The baseline's scanner/watcher tests shell out to `python3 -m
-      # lite_server...`, so the package must be importable or the unmutated
-      # baseline fails before any mutant runs.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-      - name: Install Python dependencies
-        run: pip install -e ".[dev,validation]"
-      - uses: taiki-e/install-action@cargo-mutants
-      - name: Mutate only the changed lines
+      - name: Select changed Rust sources
+        id: diff
         run: |
           # Full fetch: after a history rewrite the merge-base with the base
           # branch is not the base tip, and a shallow fetch can leave
           # `origin/<base>...HEAD` without a merge base to diff against.
           git fetch origin "${{ github.event.pull_request.base.ref }}"
           git diff "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/pr.diff
-          # No fixed --timeout: the baseline runs the full lib + e2e suite
-          # (far beyond any small fixed cap, and --timeout bounds the
-          # baseline too). With only a multiplier the baseline is unbounded
-          # and each mutant is capped at 2x the baseline test time.
-          cargo mutants --in-diff /tmp/pr.diff --jobs 2 --timeout-multiplier 2
+          if grep -E '^diff --git a/(crates|src|facades)/.*\.rs$' /tmp/pr.diff; then
+            echo "has_rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_rust=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.diff.outputs.has_rust == 'true'
+      - name: Install system dependencies (Linux)
+        if: steps.diff.outputs.has_rust == 'true'
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      # Some library tests spawn a Python shim, so the package must be
+      # importable. Full e2e baselines stay out of this diff-scoped job.
+      - uses: actions/setup-python@v5
+        if: steps.diff.outputs.has_rust == 'true'
+        with:
+          python-version: '3.10'
+      - name: Install Python dependencies
+        if: steps.diff.outputs.has_rust == 'true'
+        run: pip install -e ".[dev,validation]"
+      - uses: taiki-e/install-action@cargo-mutants
+        if: steps.diff.outputs.has_rust == 'true'
+      - name: Mutate only the changed lines
+        if: steps.diff.outputs.has_rust == 'true'
+        run: |
+          # Do not repeat the full baseline suite: build-wheels already owns
+          # it. Mutants run only their owning package's library tests.
+          cargo mutants --in-diff /tmp/pr.diff --baseline=skip --jobs 2 --timeout-multiplier 2 -- --lib
 
   # Worker parity matrix: every reference capability has a row, every fixture
   # exists and is referenced, the exception set is closed, and the generated
