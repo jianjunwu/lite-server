@@ -171,10 +171,12 @@ pub fn repo_processes(repo: &Path) -> Vec<String> {
 /// excludes itself by pid.
 #[cfg(windows)]
 pub fn repo_processes(repo: &Path) -> Vec<String> {
-    let repo_literal = repo.to_string_lossy().replace('\'', "''");
+    let repo = repo.to_string_lossy();
+    let repo = repo.strip_prefix(r"\\?\").unwrap_or(&repo);
+    let repo_literal = repo.replace('\'', "''");
     let script = format!(
         "Get-CimInstance Win32_Process | \
-         Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{repo_literal}') \
+         Where-Object {{ $_.CommandLine -and $_.CommandLine.Replace('\\?\', '').Contains('{repo_literal}') \
          -and $_.ProcessId -ne $PID }} | \
          ForEach-Object {{ \"$($_.ProcessId) $($_.CommandLine)\" }}"
     );

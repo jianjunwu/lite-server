@@ -124,7 +124,7 @@ fn unique_repo(model: &str) -> PathBuf {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&destination, permissions).unwrap();
     }
-    repo
+    repo.canonicalize().unwrap_or(repo)
 }
 
 fn start_server(port: u16, repo: &Path) -> TestServer {
