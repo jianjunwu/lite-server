@@ -23,7 +23,7 @@ use crate::stream::{StreamRecord, StreamTarget};
 use crate::targets::TargetError;
 
 /// Control message decoded from a Text frame.
-enum Control {
+pub(crate) enum Control {
     /// Terminal `{"done": true}` frame.
     Done,
     /// Terminal `{"error": ...}` frame.
@@ -260,7 +260,7 @@ fn decode_binary_meta(payload: &[u8]) -> Option<serde_json::Map<String, Value>> 
 }
 
 /// Parse a Text control frame; non-JSON or unrecognized frames are ignored.
-fn parse_control(text: &str) -> Option<Control> {
+pub(crate) fn parse_control(text: &str) -> Option<Control> {
     let Ok(Value::Object(object)) = serde_json::from_str::<Value>(text) else {
         return None;
     };
@@ -278,7 +278,7 @@ fn parse_control(text: &str) -> Option<Control> {
 }
 
 /// Map a handshake failure, keeping HTTP rejections in the status bucket.
-fn map_connect_error(error: tokio_tungstenite::tungstenite::Error) -> RequestError {
+pub(crate) fn map_connect_error(error: tokio_tungstenite::tungstenite::Error) -> RequestError {
     match error {
         tokio_tungstenite::tungstenite::Error::Http(response) => {
             RequestError::Status(response.status().as_u16())
@@ -288,7 +288,7 @@ fn map_connect_error(error: tokio_tungstenite::tungstenite::Error) -> RequestErr
 }
 
 /// Map a read failure after the handshake completed.
-fn map_read_error(error: tokio_tungstenite::tungstenite::Error) -> RequestError {
+pub(crate) fn map_read_error(error: tokio_tungstenite::tungstenite::Error) -> RequestError {
     match error {
         tokio_tungstenite::tungstenite::Error::ConnectionClosed
         | tokio_tungstenite::tungstenite::Error::AlreadyClosed => {

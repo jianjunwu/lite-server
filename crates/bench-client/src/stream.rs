@@ -70,7 +70,7 @@ pub async fn run_spec_stream(
             records: &records,
             warmup_left: &warmup_left,
         };
-        let mut result = runner::run_one(spec, run, &wrapper).await;
+        let mut result = runner::run_one(spec, run, &wrapper, None).await;
         let collected = {
             let mut guard = records.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard)

@@ -9,9 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use bench_client::spec::{BenchSpec, TargetKind};
+use bench_client::spec::{BenchSpec, GrpcMethod, TargetKind};
 use bench_client::{
-    build_stream_target, build_unary_target, run_spec, run_spec_stream, BenchReport,
+    build_bidi_target, build_stream_target, build_unary_target, run_spec, run_spec_bidi,
+    run_spec_stream, BenchReport,
 };
 use clap::Parser;
 use thiserror::Error;
@@ -77,11 +78,35 @@ async fn run() -> Result<(), CliError> {
     spec.validate()?;
 
     let results = match spec.target.kind {
-        TargetKind::Sse | TargetKind::Ws => {
+        TargetKind::Sse => {
             let target = build_stream_target(&spec)?;
             run_spec_stream(&spec, target.as_ref()).await?
         }
-        _ => {
+        TargetKind::Ws if spec.target.bidi.enabled => {
+            let target = build_bidi_target(&spec).await?;
+            run_spec_bidi(&spec, target.as_ref()).await?
+        }
+        TargetKind::Ws => {
+            let target = build_stream_target(&spec)?;
+            run_spec_stream(&spec, target.as_ref()).await?
+        }
+        TargetKind::Grpc => match spec.target.grpc.method {
+            GrpcMethod::BidiStream => {
+                let target = build_bidi_target(&spec).await?;
+                run_spec_bidi(&spec, target.as_ref()).await?
+            }
+            // StreamInfer is rejected by build_unary_target as unsupported.
+            GrpcMethod::Infer | GrpcMethod::StreamInfer => {
+                let target = build_unary_target(&spec).await?;
+                run_spec(&spec, target.as_ref()).await?
+            }
+        },
+        // build_bidi_target reports h2 bidi as unsupported until it lands.
+        TargetKind::H2Bidi => {
+            let target = build_bidi_target(&spec).await?;
+            run_spec_bidi(&spec, target.as_ref()).await?
+        }
+        TargetKind::Http => {
             let target = build_unary_target(&spec).await?;
             run_spec(&spec, target.as_ref()).await?
         }

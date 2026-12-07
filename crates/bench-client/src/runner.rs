@@ -117,15 +117,21 @@ pub async fn run_spec(
     spec.validate()?;
     let mut results = Vec::with_capacity(spec.runs.len());
     for run in &spec.runs {
-        results.push(run_one(spec, run, target).await);
+        results.push(run_one(spec, run, target, None).await);
     }
     Ok(results)
 }
 
+/// Run one load profile and build its result.
+///
+/// `min_samples` overrides the default sample-size warning threshold
+/// (`max(300, 10*concurrency)`); session-oriented runners pass the run's
+/// minimum session count so the warning basis reads `min_samples=N`.
 pub(crate) async fn run_one(
     spec: &BenchSpec,
     run: &RunSpec,
     target: &dyn UnaryTarget,
+    min_samples: Option<u64>,
 ) -> BenchResult {
     let cpu_before = process_cpu_ms();
     let wall_start = Instant::now();
@@ -157,7 +163,12 @@ pub(crate) async fn run_one(
     };
 
     let mut warnings = warnings;
-    append_sample_size_warning(&mut warnings, state.successful, run.concurrency);
+    append_sample_size_warning(
+        &mut warnings,
+        state.successful,
+        run.concurrency,
+        min_samples,
+    );
     let cpu_after = process_cpu_ms();
     append_cpu_warning(
         &mut warnings,
@@ -424,11 +435,22 @@ fn open_loop_warnings(
     warnings
 }
 
-fn append_sample_size_warning(warnings: &mut Vec<String>, successful: u64, concurrency: u32) {
-    let threshold = 300_u64.max(10 * u64::from(concurrency));
+fn append_sample_size_warning(
+    warnings: &mut Vec<String>,
+    successful: u64,
+    concurrency: u32,
+    min_samples: Option<u64>,
+) {
+    let (threshold, basis) = match min_samples {
+        Some(min) => (min, format!("min_samples={min}")),
+        None => (
+            300_u64.max(10 * u64::from(concurrency)),
+            String::from("max(300, 10*concurrency)"),
+        ),
+    };
     if successful < threshold {
         warnings.push(format!(
-            "Sample size {successful} < {threshold} (max(300, 10*concurrency)); latency \
+            "Sample size {successful} < {threshold} ({basis}); latency \
              percentiles (esp. p99) may be unreliable — increase duration/requests"
         ));
     }

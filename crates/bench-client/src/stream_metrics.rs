@@ -108,7 +108,10 @@ fn mode_name(model: StreamModelType) -> &'static str {
 }
 
 /// Mean and linear percentiles rounded to two decimals.
-fn percentile_object(values: &[f64]) -> Value {
+///
+/// Shared with the bidi metrics so both session and stream documents round and
+/// interpolate identically (numpy linear rule, two decimal places).
+pub(crate) fn percentile_object(values: &[f64]) -> Value {
     if values.is_empty() {
         return json!({
             "mean": 0.0,
@@ -332,7 +335,7 @@ fn record_tpot(record: &StreamRecord) -> Option<f64> {
     })
 }
 
-fn round_to(value: f64, places: i32) -> f64 {
+pub(crate) fn round_to(value: f64, places: i32) -> f64 {
     let factor = 10_f64.powi(places);
     (value * factor).round() / factor
 }

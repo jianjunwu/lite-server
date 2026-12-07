@@ -6,6 +6,70 @@
       "transport_common"
     ],
     [
+      "bench_client::bidi",
+      "bench_client::bidi_metrics"
+    ],
+    [
+      "bench_client::bidi",
+      "bench_client::result"
+    ],
+    [
+      "bench_client::bidi",
+      "bench_client::runner"
+    ],
+    [
+      "bench_client::bidi",
+      "bench_client::spec"
+    ],
+    [
+      "bench_client::bidi_grpc",
+      "bench_client::bidi"
+    ],
+    [
+      "bench_client::bidi_grpc",
+      "bench_client::runner"
+    ],
+    [
+      "bench_client::bidi_grpc",
+      "bench_client::spec"
+    ],
+    [
+      "bench_client::bidi_grpc",
+      "bench_client::targets"
+    ],
+    [
+      "bench_client::bidi_grpc",
+      "liteserver_proto"
+    ],
+    [
+      "bench_client::bidi_metrics",
+      "bench_client::bidi"
+    ],
+    [
+      "bench_client::bidi_metrics",
+      "bench_client::stream_metrics"
+    ],
+    [
+      "bench_client::bidi_ws",
+      "bench_client::bidi"
+    ],
+    [
+      "bench_client::bidi_ws",
+      "bench_client::runner"
+    ],
+    [
+      "bench_client::bidi_ws",
+      "bench_client::spec"
+    ],
+    [
+      "bench_client::bidi_ws",
+      "bench_client::targets"
+    ],
+    [
+      "bench_client::bidi_ws",
+      "bench_client::ws"
+    ],
+    [
       "bench_client::runner",
       "bench_client::result"
     ],
@@ -64,6 +128,18 @@
     [
       "bench_client::stream_metrics",
       "bench_client::stream"
+    ],
+    [
+      "bench_client::targets",
+      "bench_client::bidi"
+    ],
+    [
+      "bench_client::targets",
+      "bench_client::bidi_grpc"
+    ],
+    [
+      "bench_client::targets",
+      "bench_client::bidi_ws"
     ],
     [
       "bench_client::targets",

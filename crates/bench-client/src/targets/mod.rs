@@ -1,14 +1,18 @@
-//! Transport adapters that drive the unary and streaming runners.
+//! Transport adapters that drive the unary, streaming, and bidi runners.
 //!
 //! [`build_unary_target`] selects a unary adapter from a [`BenchSpec`];
-//! [`build_stream_target`] selects a streaming one. The gRPC streaming RPCs
-//! and HTTP/2 bidi targets still report [`TargetError::Unsupported`].
+//! [`build_stream_target`] selects a streaming one; [`build_bidi_target`]
+//! selects a session-oriented bidi transport. HTTP/2 bidi targets still report
+//! [`TargetError::Unsupported`] until that transport lands.
 
 pub mod grpc;
 pub mod http;
 
 use thiserror::Error;
 
+use crate::bidi::BidiTransport;
+use crate::bidi_grpc::BidiGrpcTransport;
+use crate::bidi_ws::BidiWsTransport;
 use crate::runner::UnaryTarget;
 use crate::spec::{BenchSpec, GrpcMethod, TargetKind};
 use crate::sse::SseTarget;
@@ -78,6 +82,37 @@ pub fn build_stream_target(spec: &BenchSpec) -> Result<Box<dyn StreamTarget>, Ta
         ))),
         TargetKind::H2Bidi => Err(TargetError::Unsupported(String::from(
             "h2_bidi is not yet supported by the Rust client",
+        ))),
+    }
+}
+
+/// Build the bidi transport selected by `spec`.
+///
+/// A WS target always yields a WebSocket transport; a gRPC target only when
+/// its method is `BidiStream`.
+///
+/// # Errors
+///
+/// Returns [`TargetError::Unsupported`] for non-bidi target kinds and gRPC
+/// methods, and [`TargetError::Build`] when the transport cannot be built or
+/// its channel cannot connect.
+pub async fn build_bidi_target(spec: &BenchSpec) -> Result<Box<dyn BidiTransport>, TargetError> {
+    match spec.target.kind {
+        TargetKind::Ws => Ok(Box::new(BidiWsTransport::new(
+            &spec.target,
+            &spec.target.bidi,
+        )?)),
+        TargetKind::Grpc => match spec.target.grpc.method {
+            GrpcMethod::BidiStream => Ok(Box::new(BidiGrpcTransport::new(&spec.target).await?)),
+            GrpcMethod::Infer | GrpcMethod::StreamInfer => Err(TargetError::Unsupported(
+                String::from("grpc bidi requires grpc.method = bidi_stream"),
+            )),
+        },
+        TargetKind::H2Bidi => Err(TargetError::Unsupported(String::from(
+            "h2_bidi is not yet supported by the Rust client",
+        ))),
+        TargetKind::Http | TargetKind::Sse => Err(TargetError::Unsupported(String::from(
+            "target kind does not support bidi sessions",
         ))),
     }
 }
