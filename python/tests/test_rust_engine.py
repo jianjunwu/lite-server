@@ -11,12 +11,18 @@ from pathlib import Path
 
 import pytest
 
-from lite_server.benchmark.benchmark import BenchmarkResult, StreamMetrics
+from lite_server.benchmark.benchmark import (
+    BenchmarkResult,
+    BidiSessionMetrics,
+    StreamMetrics,
+)
 from lite_server.benchmark.rust_engine import (
     RustBenchError,
+    build_bidi_spec,
     build_stream_spec,
     build_unary_spec,
     find_binary,
+    run_bidi,
     run_spec_sync,
     run_stream,
     run_unary,
@@ -134,6 +140,60 @@ STREAM_DOC = {
         "goodput_req_per_sec": 4.0,
         "evaluated": 5,
     },
+}
+
+
+BIDI_DOC = {
+    "transport": "ws",
+    "pacing_mode": "lock_step",
+    "sessions": 5,
+    "failed_sessions": 1,
+    "open_latency_ms": {
+        "mean": 10.0,
+        "p50": 9.0,
+        "p90": 12.0,
+        "p95": 13.0,
+        "p99": 14.0,
+        "min": 8.0,
+        "max": 14.0,
+    },
+    "chunk_roundtrip_ms": {
+        "mean": 2.5,
+        "p50": 2.0,
+        "p90": 3.0,
+        "p95": 3.5,
+        "p99": 4.0,
+        "min": 1.0,
+        "max": 4.0,
+    },
+    "close_to_final_ms": {
+        "mean": 5.0,
+        "p50": 5.0,
+        "p90": 6.0,
+        "p95": 6.0,
+        "p99": 6.0,
+        "min": 4.0,
+        "max": 6.0,
+    },
+    "session_duration_ms": {
+        "mean": 100.0,
+        "p50": 98.0,
+        "p90": 110.0,
+        "p95": 115.0,
+        "p99": 120.0,
+        "min": 90.0,
+        "max": 120.0,
+    },
+    "chunks_per_session": {
+        "mean": 3.0,
+        "p50": 3.0,
+        "p90": 4.0,
+        "p95": 4.0,
+        "p99": 4.0,
+        "min": 2.0,
+        "max": 4.0,
+    },
+    "sessions_per_sec": 1.25,
 }
 
 
@@ -261,6 +321,60 @@ with open(out_path, "w", encoding="utf-8") as report_file:
     json.dump(report, report_file)
 """
     return _write_executable(tmp_path / "fake-stream-bench", script)
+
+
+def _fake_bidi_report_binary(tmp_path) -> str:
+    """Write a fake binary whose result embeds a bidi metrics document."""
+    result = {
+        "engine": "rust",
+        "load_mode": "closed-loop",
+        "latency_basis": "service-time",
+        "percentile_method": "linear",
+        "total_requests": 6,
+        "successful": 5,
+        "failed": 1,
+        "error_kinds": {"stream": 1},
+        "throughput": 1.0,
+        "achieved_rate": 1.0,
+        "duration": 5.0,
+        "window": 5.0,
+        "warmup_requests": 0,
+        "drained_in_grace": 0,
+        "dropped_inflight": 0,
+        "latency_ms": {
+            "mean": 100.0,
+            "stddev": 5.0,
+            "p50": 98.0,
+            "p90": 110.0,
+            "p95": 115.0,
+            "p99": 120.0,
+            "min": 90.0,
+            "max": 120.0,
+        },
+        "latency_co_corrected_ms": {
+            "p50": 99.0,
+            "p90": 111.0,
+            "p95": 116.0,
+            "p99": 121.0,
+            "max": 121.0,
+        },
+        "warnings": [],
+        "errors": ["stream closed early"],
+        "stream": None,
+        "bidi": BIDI_DOC,
+    }
+    report = {"engine": "rust", "results": [result]}
+    script = f"""#!{sys.executable}
+import json
+import sys
+
+argv = sys.argv[1:]
+out_path = argv[argv.index("--output") + 1]
+report = {report!r}
+with open(out_path, "w", encoding="utf-8") as report_file:
+    json.dump(report, report_file)
+"""
+    return _write_executable(tmp_path / "fake-bidi-bench", script)
 
 
 class TestBuildUnarySpec:
@@ -395,6 +509,30 @@ class TestBuildStreamSpec:
         assert spec["stream"]["slo_attainment"] == 0.9
         assert "tokenizer_path" not in spec["stream"]
 
+    def test_ws_transport_switches_target_kind(self):
+        spec = build_stream_spec(
+            url="ws://127.0.0.1:8000/v2/models/demo/stream",
+            headers={},
+            payloads=[{"prompt": "hi"}],
+            concurrency=1,
+            requests=3,
+            transport="ws",
+        )
+
+        assert spec["target"]["kind"] == "ws"
+        assert spec["target"]["url"] == "ws://127.0.0.1:8000/v2/models/demo/stream"
+
+    def test_rejects_unknown_transport(self):
+        with pytest.raises(ValueError, match="unsupported stream transport"):
+            build_stream_spec(
+                url="http://127.0.0.1:8000/generate_stream",
+                headers={},
+                payloads=[{}],
+                concurrency=1,
+                requests=1,
+                transport="grpc",
+            )
+
     @pytest.mark.parametrize(
         ("duration", "requests"),
         [(None, None), (1.0, 10)],
@@ -408,6 +546,174 @@ class TestBuildStreamSpec:
                 concurrency=1,
                 duration=duration,
                 requests=requests,
+            )
+
+
+class TestBuildBidiSpec:
+    SCRIPTS = [[{"open": True}, {"chunk": 1}, {"chunk": 2}]]
+
+    def test_ws_shape(self):
+        spec = build_bidi_spec(
+            url="ws://127.0.0.1:8000/v2/models/demo/stream",
+            headers={"authorization": "Bearer x"},
+            scripts=self.SCRIPTS,
+            concurrency=4,
+            requests=10,
+            warmup=2,
+            grace=5.0,
+        )
+
+        assert spec["engine"] == "rust"
+        assert spec["target"] == {
+            "kind": "ws",
+            "url": "ws://127.0.0.1:8000/v2/models/demo/stream",
+            "headers": {"authorization": "Bearer x"},
+            "connect_timeout_ms": 5000,
+            "read_timeout_ms": 300000,
+            "bidi": {
+                "enabled": True,
+                "pacing": "lock_step",
+                "min_sessions": 30,
+            },
+        }
+        assert spec["payloads"] == self.SCRIPTS
+        assert spec["payload_mode"] == "round_robin"
+        assert spec["randomize_fields"] is False
+        assert spec["runs"] == [
+            {
+                "concurrency": 4,
+                "mode": "closed",
+                "warmup": 2,
+                "grace": 5.0,
+                "requests": 10,
+            }
+        ]
+        assert "stream" not in spec
+        assert "grpc" not in spec["target"]
+
+    def test_grpc_shape_sets_method_and_identity(self):
+        spec = build_bidi_spec(
+            url="http://127.0.0.1:8000",
+            headers={},
+            scripts=self.SCRIPTS,
+            concurrency=2,
+            duration=3.0,
+            transport="grpc",
+            model_name="demo",
+            version="7",
+        )
+
+        target = spec["target"]
+        assert target["kind"] == "grpc"
+        assert target["grpc"] == {
+            "model_name": "demo",
+            "version": "7",
+            "method": "bidi_stream",
+        }
+        run = spec["runs"][0]
+        assert run["mode"] == "closed"
+        assert run["duration"] == 3.0
+        assert "requests" not in run
+
+    def test_h2_shape_uses_h2_bidi_kind(self):
+        spec = build_bidi_spec(
+            url="http://127.0.0.1:8000/v2/models/demo/bidi",
+            headers={},
+            scripts=self.SCRIPTS,
+            concurrency=1,
+            requests=3,
+            transport="h2",
+        )
+
+        assert spec["target"]["kind"] == "h2_bidi"
+        assert "grpc" not in spec["target"]
+
+    def test_real_time_pacing_uses_pace_ms(self):
+        spec = build_bidi_spec(
+            url="ws://127.0.0.1:1/stream",
+            headers={},
+            scripts=self.SCRIPTS,
+            concurrency=1,
+            requests=1,
+            pacing="real_time",
+            pace=0.05,
+        )
+
+        bidi = spec["target"]["bidi"]
+        assert bidi["pacing"] == "real_time"
+        assert bidi["pace_ms"] == 50
+        assert "speedup" not in bidi
+
+    def test_speedup_pacing_sets_factor(self):
+        spec = build_bidi_spec(
+            url="ws://127.0.0.1:1/stream",
+            headers={},
+            scripts=self.SCRIPTS,
+            concurrency=1,
+            requests=1,
+            pacing="speedup",
+            pace=0.1,
+            rt_factor=4.0,
+            min_sessions=5,
+        )
+
+        bidi = spec["target"]["bidi"]
+        assert bidi["pacing"] == "speedup"
+        assert bidi["pace_ms"] == 100
+        assert bidi["speedup"] == 4.0
+        assert bidi["min_sessions"] == 5
+
+    def test_lock_step_omits_pace_and_speedup(self):
+        spec = build_bidi_spec(
+            url="ws://127.0.0.1:1/stream",
+            headers={},
+            scripts=self.SCRIPTS,
+            concurrency=1,
+            requests=1,
+        )
+
+        bidi = spec["target"]["bidi"]
+        assert "pace_ms" not in bidi
+        assert "speedup" not in bidi
+
+    def test_open_loop_includes_rate(self):
+        spec = build_bidi_spec(
+            url="ws://127.0.0.1:1/stream",
+            headers={},
+            scripts=self.SCRIPTS,
+            concurrency=2,
+            rate=10.0,
+            duration=1.0,
+        )
+
+        run = spec["runs"][0]
+        assert run["mode"] == "open"
+        assert run["rate"] == 10.0
+
+    @pytest.mark.parametrize(
+        ("duration", "requests"),
+        [(None, None), (1.0, 10)],
+    )
+    def test_requires_exactly_one_limit(self, duration, requests):
+        with pytest.raises(ValueError):
+            build_bidi_spec(
+                url="ws://127.0.0.1:1/stream",
+                headers={},
+                scripts=self.SCRIPTS,
+                concurrency=1,
+                duration=duration,
+                requests=requests,
+            )
+
+    def test_rejects_unknown_transport(self):
+        with pytest.raises(ValueError, match="unsupported bidi transport"):
+            build_bidi_spec(
+                url="ws://127.0.0.1:1/stream",
+                headers={},
+                scripts=self.SCRIPTS,
+                concurrency=1,
+                requests=1,
+                transport="quic",
             )
 
 
@@ -488,6 +794,71 @@ class TestRunStream:
 
         d = result.to_dict()
         assert d["stream"] == STREAM_DOC
+
+
+class TestRunBidi:
+    def test_maps_bidi_document_and_round_trips(self, tmp_path):
+        binary = _fake_bidi_report_binary(tmp_path)
+        spec = build_bidi_spec(
+            url="ws://127.0.0.1:1/v2/models/demo/stream",
+            headers={},
+            scripts=[[{"open": True}, {"chunk": 1}]],
+            concurrency=1,
+            requests=5,
+        )
+
+        result = asyncio.run(run_bidi(spec, binary=binary))
+
+        assert result.engine == "rust"
+        assert result.bidi_metrics is not None
+        assert result.bidi_metrics.sessions == 5
+        assert result.bidi_metrics.failed_sessions == 1
+        assert result.bidi_metrics.sessions_per_sec == 1.25
+
+        d = result.to_dict()
+        assert d["bidi"] == BIDI_DOC
+
+
+class TestBidiSessionMetricsFromDict:
+    def test_maps_rust_bidi_document(self):
+        m = BidiSessionMetrics.from_dict(BIDI_DOC)
+
+        assert m.transport == "ws"
+        assert m.pacing_mode == "lock_step"
+        assert m.sessions == 5
+        assert m.failed_sessions == 1
+        assert m.open_latency_ms == BIDI_DOC["open_latency_ms"]
+        assert m.chunk_roundtrip_ms == BIDI_DOC["chunk_roundtrip_ms"]
+        assert m.close_to_final_ms == BIDI_DOC["close_to_final_ms"]
+        assert m.session_duration_ms == BIDI_DOC["session_duration_ms"]
+        assert m.chunks_per_session == BIDI_DOC["chunks_per_session"]
+        assert m.sessions_per_sec == 1.25
+
+    def test_absent_optional_sections_stay_none(self):
+        m = BidiSessionMetrics.from_dict({
+            "transport": "grpc",
+            "pacing_mode": "real_time",
+            "sessions": 0,
+            "failed_sessions": 3,
+            "open_latency_ms": {"mean": 0.0},
+            "close_to_final_ms": {"mean": 0.0},
+            "session_duration_ms": {"mean": 0.0},
+            "chunks_per_session": {"mean": 0.0},
+        })
+
+        assert m.chunk_roundtrip_ms is None
+        assert m.sessions_per_sec is None
+
+    def test_result_from_dict_attaches_metrics_and_preserves_document(self):
+        result = BenchmarkResult.from_dict({**REPORT_RESULT, "bidi": BIDI_DOC})
+
+        assert result.bidi_metrics is not None
+        assert result.bidi_metrics.transport == "ws"
+        assert result.bidi_metrics.sessions == 5
+        assert result.bidi_metrics.chunk_roundtrip_ms["p99"] == 4.0
+        assert result._bidi_dict == BIDI_DOC
+        # to_dict emits the Rust document verbatim so it round-trips.
+        assert result.to_dict()["bidi"] == BIDI_DOC
 
 
 class TestStreamMetricsFromDict:
@@ -670,3 +1041,54 @@ class TestRunBenchmarkLevelRustStream:
         assert result.engine == "rust"
         assert result.stream_metrics is not None
         assert result.stream_metrics.ttft_ms["mean"] == 12.5
+
+
+class TestRunBenchmarkLevelRustBidi:
+    def test_uses_rust_binary_for_ws_bidi(self, tmp_path, monkeypatch):
+        from lite_server.benchmark.bidi_session import Pacing
+        from lite_server.cli import _run_benchmark_level
+
+        binary = _fake_bidi_report_binary(tmp_path)
+        monkeypatch.setenv("LITESERVER_BENCH_BIN", binary)
+
+        args = argparse.Namespace(
+            model="demo",
+            url="http://127.0.0.1:1",
+            version=None,
+            stream=False,
+            bidi=True,
+            engine="rust",
+            rate=None,
+            requests=5,
+            warmup_requests=0,
+            grace_period=1.0,
+            model_type="llm",
+            endpoint="events",
+            transport="ws",
+            processes=1,
+            headers={},
+            header=None,
+            pace=None,
+            rt_factor=None,
+            min_sessions=5,
+            stream_read_timeout=30.0,
+        )
+
+        result = asyncio.run(
+            _run_benchmark_level(
+                args,
+                1,
+                url="ws://127.0.0.1:1/v2/models/demo/stream",
+                payload_factory=None,
+                payloads=[[{"open": True}, {"chunk": 1}]],
+                pacing=Pacing(mode="lock_step"),
+                duration=None,
+                goodput_slo=None,
+                token_counter=None,
+            )
+        )
+
+        assert result.engine == "rust"
+        assert result.bidi_metrics is not None
+        assert result.bidi_metrics.sessions == 5
+        assert result.bidi_metrics.transport == "ws"

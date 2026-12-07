@@ -211,6 +211,36 @@ class BidiSessionMetrics:
             d["sessions_per_sec"] = round(self.sessions_per_sec, 2)
         return d
 
+    @classmethod
+    def from_dict(cls, data: dict) -> BidiSessionMetrics:
+        """Build bidi session metrics from a Rust client ``bidi`` document.
+
+        The Rust benchmark client omits optional metric sections that have no
+        data, so absent ``chunk_roundtrip_ms``/``sessions_per_sec`` keys map
+        to ``None`` rather than zero.
+        """
+
+        def optional_dict(key: str) -> dict | None:
+            value = data.get(key)
+            return dict(value) if value is not None else None
+
+        def optional_float(key: str) -> float | None:
+            value = data.get(key)
+            return float(value) if value is not None else None
+
+        return cls(
+            transport=str(data.get("transport", "")),
+            pacing_mode=str(data.get("pacing_mode", "lock_step")),
+            sessions=int(data.get("sessions", 0)),
+            failed_sessions=int(data.get("failed_sessions", 0)),
+            open_latency_ms=dict(data.get("open_latency_ms") or {}),
+            close_to_final_ms=dict(data.get("close_to_final_ms") or {}),
+            session_duration_ms=dict(data.get("session_duration_ms") or {}),
+            chunks_per_session=dict(data.get("chunks_per_session") or {}),
+            chunk_roundtrip_ms=optional_dict("chunk_roundtrip_ms"),
+            sessions_per_sec=optional_float("sessions_per_sec"),
+        )
+
 
 Payload = Union[dict, Callable[[], dict]]
 
@@ -493,6 +523,7 @@ class BenchmarkResult:
         latency = data.get("latency_ms")
         co_corrected = data.get("latency_co_corrected_ms")
         stream = data.get("stream")
+        bidi = data.get("bidi")
         return cls(
             total_requests=int(data.get("total_requests", 0)),
             successful=int(data.get("successful", 0)),
@@ -514,7 +545,12 @@ class BenchmarkResult:
                 StreamMetrics.from_dict(stream) if isinstance(stream, dict) else None
             ),
             _stream_dict=stream,
-            _bidi_dict=data.get("bidi"),
+            bidi_metrics=(
+                BidiSessionMetrics.from_dict(bidi)
+                if isinstance(bidi, dict)
+                else None
+            ),
+            _bidi_dict=bidi,
         )
 
 

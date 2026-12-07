@@ -93,8 +93,9 @@ def main(argv=None):
     bench_parser.add_argument("--engine", choices=["auto", "python", "rust"],
                               default="python",
                               help="Benchmark engine: auto uses the Rust binary when "
-                                   "available for unary HTTP or SSE streaming and "
-                                   "falls back to Python (default: python)")
+                                   "available for unary HTTP, SSE/WS streaming, or "
+                                   "bidi over ws/grpc/h2 and falls back to Python "
+                                   "(default: python)")
     bench_parser.add_argument("--latency-threshold", type=float, default=None,
                               help="During concurrency sweep, stop early when p99 "
                                    "exceeds MS milliseconds (perf_analyzer convention)")
@@ -1071,14 +1072,18 @@ def _cmd_benchmark(args):
         _logger.error("--processes is not supported with --engine rust")
         return 2
     if args.engine == "rust":
-        # Rust covers unary HTTP and SSE streaming; bidi and ws/grpc
-        # streaming remain on the Python engine.
-        if args.bidi or args.payload_random is not None or (
-            args.stream and args.transport != "sse"
-        ):
+        # Rust covers unary HTTP, SSE/WS streaming, and bidi over ws/grpc/h2;
+        # h2/grpc streaming and payload randomization stay on the Python engine.
+        unsupported = args.payload_random is not None
+        if not unsupported and args.bidi:
+            unsupported = args.transport not in ("ws", "grpc", "h2")
+        elif not unsupported and args.stream:
+            unsupported = args.transport not in ("sse", "ws")
+        if unsupported:
             _logger.error(
-                "--engine rust supports unary HTTP and SSE streaming only "
-                "(no bidi, ws/grpc streaming, or --payload-random)"
+                "--engine rust supports unary HTTP, SSE/WS streaming, and "
+                "bidi over ws/grpc/h2 (no h2/grpc streaming or "
+                "--payload-random)"
             )
             return 2
         if args.tokenizer is not None and not os.path.isfile(args.tokenizer):
@@ -1385,14 +1390,19 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
 
     engine_name = getattr(args, "engine", "python")
     if engine_name == "rust":
-        if args.bidi or processes > 1 or payload_factory is not None:
+        if processes > 1 or payload_factory is not None:
             raise ValueError(
-                "--engine rust supports unary HTTP and SSE streaming with one "
-                "process and a fixed payload list only"
+                "--engine rust supports unary HTTP, SSE/WS streaming, and "
+                "bidi over ws/grpc/h2 with one process and a fixed payload "
+                "list only"
             )
-        if args.stream and args.transport != "sse":
+        if args.bidi and args.transport not in ("ws", "grpc", "h2"):
             raise ValueError(
-                "--engine rust supports SSE streaming only (not ws/grpc)"
+                "--engine rust bidi supports --transport ws, grpc, or h2"
+            )
+        if args.stream and args.transport not in ("sse", "ws"):
+            raise ValueError(
+                "--engine rust streaming supports --transport sse or ws"
             )
         tokenizer = getattr(args, "tokenizer", None)
         if tokenizer is not None and not os.path.isfile(tokenizer):
@@ -1414,10 +1424,10 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
     # None when empty so the targets keep their no-kwarg call shape.
     grpc_metadata = tuple((k, v) for k, v in headers.items()) or None
 
-    # Rust engine covers unary HTTP and SSE streaming; bidi, ws/grpc
-    # streaming, multi-process trials, and remote tokenizer names stay on
-    # Python. ``auto`` silently falls back when the binary is absent or the
-    # run is outside the Rust surface.
+    # Rust engine covers unary HTTP, SSE/WS streaming, and bidi over
+    # ws/grpc/h2; h2/grpc streaming, multi-process trials, and remote
+    # tokenizer names stay on Python. ``auto`` silently falls back when the
+    # binary is absent or the run is outside the Rust surface.
     tokenizer_local = (
         getattr(args, "tokenizer", None) is None
         or os.path.isfile(args.tokenizer)
@@ -1425,11 +1435,19 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
     rust_stream_candidate = (
         args.stream
         and not args.bidi
-        and args.transport == "sse"
+        and args.transport in ("sse", "ws")
         and tokenizer_local
     )
+    rust_bidi_candidate = (
+        args.bidi
+        and args.transport in ("ws", "grpc", "h2")
+    )
     rust_candidate = (
-        (not args.stream and not args.bidi or rust_stream_candidate)
+        (
+            (not args.stream and not args.bidi)
+            or rust_stream_candidate
+            or rust_bidi_candidate
+        )
         and engine_name in ("auto", "rust")
         and payload_factory is None
         and processes == 1
@@ -1458,13 +1476,42 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
     if binary is not None:
         from lite_server.benchmark.rust_engine import (
             RustBenchError,
+            build_bidi_spec,
             build_stream_spec,
             build_unary_spec,
+            run_bidi,
             run_stream,
             run_unary,
         )
 
-        if args.stream:
+        if args.bidi:
+            # gRPC dials the --url host:port as its channel address; ws/h2
+            # use the transport-specific URL computed above.
+            if args.transport == "grpc":
+                bidi_url = "http://" + args.url.split("://", 1)[-1].rstrip("/")
+            else:
+                bidi_url = url
+            spec = build_bidi_spec(
+                url=bidi_url,
+                headers=headers,
+                scripts=payloads,
+                concurrency=concurrency,
+                rate=args.rate,
+                duration=duration,
+                requests=args.requests,
+                warmup=args.warmup_requests,
+                grace=args.grace_period,
+                transport=args.transport,
+                model_name=args.model,
+                version=args.version or "",
+                pacing=_bidi_pacing_label(args),
+                pace=args.pace,
+                rt_factor=args.rt_factor,
+                min_sessions=args.min_sessions,
+                idle_timeout_ms=int(args.stream_read_timeout * 1000),
+            )
+            runner = run_bidi
+        elif args.stream:
             spec = build_stream_spec(
                 url=url,
                 headers=headers,
@@ -1486,7 +1533,9 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
                     if args.slo_attainment is not None else 0.95
                 ),
                 read_timeout_ms=int(args.stream_read_timeout * 1000),
+                transport=args.transport,
             )
+            runner = run_stream
         else:
             spec = build_unary_spec(
                 url=url,
@@ -1499,6 +1548,7 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
                 warmup=args.warmup_requests,
                 grace=args.grace_period,
             )
+            runner = run_unary
         if duration is not None:
             rust_timeout = duration + args.grace_period + 60.0
         elif args.requests is not None and args.rate:
@@ -1506,7 +1556,6 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
         else:
             rust_timeout = None
         try:
-            runner = run_stream if args.stream else run_unary
             return await runner(spec, binary=binary, timeout=rust_timeout)
         except RustBenchError as e:
             raise ValueError(str(e)) from e

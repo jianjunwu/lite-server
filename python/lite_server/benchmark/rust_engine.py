@@ -6,9 +6,9 @@ and writes a JSON ``BenchReport`` (``--output``)::
     {"engine": "rust", "results": [<BenchResult>, ...]}
 
 ``BenchResult`` mirrors :meth:`BenchmarkResult.to_dict`, including precomputed
-latency and coordinated-omission percentiles. This module covers unary HTTP
-and SSE streaming; bidi and ws/grpc streaming stay on the Python engine, and
-callers fall back to Python when the binary is unavailable (``--engine auto``).
+latency and coordinated-omission percentiles. This module covers unary HTTP,
+SSE/WS streaming, and bidi sessions over ws/grpc/h2; callers fall back to
+Python when the binary is unavailable (``--engine auto``).
 """
 
 from __future__ import annotations
@@ -126,17 +126,22 @@ def build_stream_spec(
     done_marker: str = "[DONE]",
     connect_timeout_ms: int = 5000,
     read_timeout_ms: int = 300000,
+    transport: str = "sse",
     engine: str = "rust",
 ) -> dict:
-    """Build an SSE streaming ``BenchSpec`` document.
+    """Build a streaming ``BenchSpec`` document.
 
-    ``rate`` selects open-loop mode; otherwise the run is closed-loop.
-    Exactly one of ``duration`` or ``requests`` must be provided. The
-    ``tokenizer_path`` must be a local file: the Rust target loads it
-    directly rather than resolving a remote tokenizer name.
+    ``transport`` selects the wire protocol: ``sse`` for HTTP server-sent
+    events or ``ws`` for a WebSocket stream (``url`` then carries the
+    ``ws://`` endpoint). ``rate`` selects open-loop mode; otherwise the run
+    is closed-loop. Exactly one of ``duration`` or ``requests`` must be
+    provided. The ``tokenizer_path`` must be a local file: the Rust target
+    loads it directly rather than resolving a remote tokenizer name.
     """
     if (duration is None) == (requests is None):
         raise ValueError("set exactly one of duration or requests")
+    if transport not in ("sse", "ws"):
+        raise ValueError(f"unsupported stream transport: {transport!r}")
 
     run: dict = {
         "concurrency": int(concurrency),
@@ -165,7 +170,7 @@ def build_stream_spec(
     return {
         "engine": engine,
         "target": {
-            "kind": "sse",
+            "kind": transport,
             "url": url,
             "headers": dict(headers or {}),
             "connect_timeout_ms": int(connect_timeout_ms),
@@ -177,6 +182,90 @@ def build_stream_spec(
         "randomize_fields": False,
         "runs": [run],
         "stream": stream,
+    }
+
+
+def build_bidi_spec(
+    *,
+    url: str,
+    headers: dict,
+    scripts: list,
+    concurrency: int,
+    rate: float | None = None,
+    duration: float | None = None,
+    requests: int | None = None,
+    warmup: int = 0,
+    grace: float = 30.0,
+    transport: str = "ws",
+    model_name: str = "",
+    version: str = "",
+    pacing: str = "lock_step",
+    pace: float | None = None,
+    rt_factor: float | None = None,
+    min_sessions: int = 30,
+    idle_timeout_ms: int = 300000,
+    connect_timeout_ms: int = 5000,
+    engine: str = "rust",
+) -> dict:
+    """Build a bidi session ``BenchSpec`` document.
+
+    ``transport`` selects the wire protocol: ``ws`` (WebSocket ``/stream``),
+    ``grpc`` (``BidiStream`` RPC), or ``h2`` (HTTP/2 ``/bidi``). ``url`` is the
+    endpoint the target dials: a ``ws://`` URL for ws, ``http://host:port`` for
+    grpc, and an ``http://`` URL for h2. ``pace`` is in seconds and only
+    applies to real-time or speedup pacing. Exactly one of ``duration`` or
+    ``requests`` must be provided.
+    """
+    if (duration is None) == (requests is None):
+        raise ValueError("set exactly one of duration or requests")
+    if transport not in ("ws", "grpc", "h2"):
+        raise ValueError(f"unsupported bidi transport: {transport!r}")
+
+    target: dict = {
+        "kind": "h2_bidi" if transport == "h2" else transport,
+        "url": url,
+        "headers": dict(headers or {}),
+        "connect_timeout_ms": int(connect_timeout_ms),
+        "read_timeout_ms": int(idle_timeout_ms),
+    }
+    if transport == "grpc":
+        target["grpc"] = {
+            "model_name": model_name,
+            "version": version,
+            "method": "bidi_stream",
+        }
+
+    bidi: dict = {
+        "enabled": True,
+        "pacing": pacing,
+        "min_sessions": int(min_sessions),
+    }
+    if pace is not None:
+        bidi["pace_ms"] = int(pace * 1000)
+    if pacing == "speedup":
+        bidi["speedup"] = float(rt_factor)
+    target["bidi"] = bidi
+
+    run: dict = {
+        "concurrency": int(concurrency),
+        "mode": "open" if rate is not None else "closed",
+        "warmup": int(warmup),
+        "grace": float(grace),
+    }
+    if rate is not None:
+        run["rate"] = float(rate)
+    if duration is not None:
+        run["duration"] = float(duration)
+    if requests is not None:
+        run["requests"] = int(requests)
+
+    return {
+        "engine": engine,
+        "target": target,
+        "payloads": list(scripts),
+        "payload_mode": "round_robin",
+        "randomize_fields": False,
+        "runs": [run],
     }
 
 
@@ -261,5 +350,14 @@ async def run_stream(
     binary: str | None = None,
     timeout: float | None = None,
 ) -> BenchmarkResult:
-    """Run an SSE streaming spec on the Rust binary and return the first result."""
+    """Run a streaming spec on the Rust binary and return the first result."""
+    return BenchmarkResult.from_dict(await _run_report(spec, binary, timeout))
+
+
+async def run_bidi(
+    spec: dict,
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> BenchmarkResult:
+    """Run a bidi session spec on the Rust binary and return the first result."""
     return BenchmarkResult.from_dict(await _run_report(spec, binary, timeout))
