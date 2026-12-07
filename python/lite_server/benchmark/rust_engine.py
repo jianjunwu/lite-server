@@ -6,9 +6,9 @@ and writes a JSON ``BenchReport`` (``--output``)::
     {"engine": "rust", "results": [<BenchResult>, ...]}
 
 ``BenchResult`` mirrors :meth:`BenchmarkResult.to_dict`, including precomputed
-latency and coordinated-omission percentiles. This module only covers unary
-HTTP: streaming and bidi transports stay on the Python engine, and callers
-fall back to Python when the binary is unavailable (``--engine auto``).
+latency and coordinated-omission percentiles. This module covers unary HTTP
+and SSE streaming; bidi and ws/grpc streaming stay on the Python engine, and
+callers fall back to Python when the binary is unavailable (``--engine auto``).
 """
 
 from __future__ import annotations
@@ -105,6 +105,81 @@ def build_unary_spec(
     }
 
 
+def build_stream_spec(
+    *,
+    url: str,
+    headers: dict,
+    payloads: list[dict],
+    concurrency: int,
+    rate: float | None = None,
+    duration: float | None = None,
+    requests: int | None = None,
+    warmup: int = 0,
+    grace: float = 30.0,
+    model_type: str = "llm",
+    slo: dict | None = None,
+    tokenizer_path: str | None = None,
+    text_field: str | None = None,
+    cancel_after: int | None = None,
+    read_delay_ms: int | None = None,
+    slo_attainment: float = 0.95,
+    done_marker: str = "[DONE]",
+    connect_timeout_ms: int = 5000,
+    read_timeout_ms: int = 300000,
+    engine: str = "rust",
+) -> dict:
+    """Build an SSE streaming ``BenchSpec`` document.
+
+    ``rate`` selects open-loop mode; otherwise the run is closed-loop.
+    Exactly one of ``duration`` or ``requests`` must be provided. The
+    ``tokenizer_path`` must be a local file: the Rust target loads it
+    directly rather than resolving a remote tokenizer name.
+    """
+    if (duration is None) == (requests is None):
+        raise ValueError("set exactly one of duration or requests")
+
+    run: dict = {
+        "concurrency": int(concurrency),
+        "mode": "open" if rate is not None else "closed",
+        "warmup": int(warmup),
+        "grace": float(grace),
+    }
+    if rate is not None:
+        run["rate"] = float(rate)
+    if duration is not None:
+        run["duration"] = float(duration)
+    if requests is not None:
+        run["requests"] = int(requests)
+
+    stream: dict = {
+        "model_type": model_type,
+        "slo": dict(slo or {}),
+        "text_field": text_field,
+        "cancel_after": cancel_after,
+        "read_delay_ms": read_delay_ms,
+        "slo_attainment": float(slo_attainment),
+    }
+    if tokenizer_path is not None:
+        stream["tokenizer_path"] = str(tokenizer_path)
+
+    return {
+        "engine": engine,
+        "target": {
+            "kind": "sse",
+            "url": url,
+            "headers": dict(headers or {}),
+            "connect_timeout_ms": int(connect_timeout_ms),
+            "read_timeout_ms": int(read_timeout_ms),
+            "sse": {"done_marker": done_marker, "chunk_meta": "json"},
+        },
+        "payloads": list(payloads),
+        "payload_mode": "round_robin",
+        "randomize_fields": False,
+        "runs": [run],
+        "stream": stream,
+    }
+
+
 def run_spec_sync(
     spec: dict,
     binary: str,
@@ -153,12 +228,12 @@ def run_spec_sync(
                 pass
 
 
-async def run_unary(
+async def _run_report(
     spec: dict,
-    binary: str | None = None,
-    timeout: float | None = None,
-) -> BenchmarkResult:
-    """Run a unary spec on the Rust binary and return the first result."""
+    binary: str | None,
+    timeout: float | None,
+) -> dict:
+    """Run a spec on the Rust binary and return its first result document."""
     resolved = binary or find_binary()
     if resolved is None:
         raise RustBenchError(
@@ -169,4 +244,22 @@ async def run_unary(
     results = report.get("results") or []
     if not results:
         raise RustBenchError("lite-server-bench report contains no results")
-    return BenchmarkResult.from_dict(results[0])
+    return results[0]
+
+
+async def run_unary(
+    spec: dict,
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> BenchmarkResult:
+    """Run a unary spec on the Rust binary and return the first result."""
+    return BenchmarkResult.from_dict(await _run_report(spec, binary, timeout))
+
+
+async def run_stream(
+    spec: dict,
+    binary: str | None = None,
+    timeout: float | None = None,
+) -> BenchmarkResult:
+    """Run an SSE streaming spec on the Rust binary and return the first result."""
+    return BenchmarkResult.from_dict(await _run_report(spec, binary, timeout))

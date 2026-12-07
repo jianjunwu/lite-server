@@ -115,6 +115,43 @@ class StreamMetrics:
             d["goodput"] = self.goodput
         return d
 
+    @classmethod
+    def from_dict(cls, data: dict) -> StreamMetrics:
+        """Build stream metrics from a Rust client ``stream`` document.
+
+        The Rust benchmark client stores the model type under ``"mode"`` and
+        omits metric sections that have no data, so absent optional keys map
+        to ``None`` rather than zero.
+        """
+
+        def optional_dict(key: str) -> dict | None:
+            value = data.get(key)
+            return dict(value) if value is not None else None
+
+        def optional_float(key: str) -> float | None:
+            value = data.get(key)
+            return float(value) if value is not None else None
+
+        return cls(
+            model_type=str(data.get("mode", "generic")),
+            requests=int(data.get("requests", 0)),
+            zero_chunk_requests=int(data.get("zero_chunk_requests", 0)),
+            total_chunks=int(data.get("total_chunks", 0)),
+            total_bytes=int(data.get("total_bytes", 0)),
+            chunks_per_request=dict(data.get("chunks_per_request") or {}),
+            ttft_ms=dict(data.get("ttft_ms") or {}),
+            total_ms=dict(data.get("total_ms") or {}),
+            itl_ms=optional_dict("itl_ms"),
+            tpot_ms=optional_dict("tpot_ms"),
+            tokens_per_sec=optional_float("tokens_per_sec"),
+            tokens_per_sec_e2e=optional_float("tokens_per_sec_e2e"),
+            tokens_per_sec_aggregate=optional_float("tokens_per_sec_aggregate"),
+            tokens_per_request=optional_dict("tokens_per_request"),
+            token_count_basis=data.get("token_count_basis"),
+            rtf=optional_dict("rtf"),
+            goodput=optional_dict("goodput"),
+        )
+
 
 def _round_percentiles(p: dict) -> dict:
     """Round all values in a percentile dict to 2 decimal places."""
@@ -455,6 +492,7 @@ class BenchmarkResult:
         """
         latency = data.get("latency_ms")
         co_corrected = data.get("latency_co_corrected_ms")
+        stream = data.get("stream")
         return cls(
             total_requests=int(data.get("total_requests", 0)),
             successful=int(data.get("successful", 0)),
@@ -472,7 +510,10 @@ class BenchmarkResult:
             engine=str(data.get("engine", "rust")),
             _latency_ms=dict(latency) if latency is not None else None,
             _co_corrected_ms=dict(co_corrected) if co_corrected is not None else None,
-            _stream_dict=data.get("stream"),
+            stream_metrics=(
+                StreamMetrics.from_dict(stream) if isinstance(stream, dict) else None
+            ),
+            _stream_dict=stream,
             _bidi_dict=data.get("bidi"),
         )
 
