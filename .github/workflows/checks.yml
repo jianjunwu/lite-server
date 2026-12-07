@@ -28,6 +28,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Lint bench client
+        run: cargo clippy -p bench-client --all-targets -- -D warnings
+      - name: Test bench client
+        run: cargo test -p bench-client
 
   # Public documentation contract: broken intra-doc links, unclosed HTML, and
   # private-item links fail the build. Run over the workspace so the published
