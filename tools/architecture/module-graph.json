@@ -6,6 +6,22 @@
       "transport_common"
     ],
     [
+      "bench_client::runner",
+      "bench_client::result"
+    ],
+    [
+      "bench_client::runner",
+      "bench_client::spec"
+    ],
+    [
+      "bench_client::runner",
+      "bench_client::stats"
+    ],
+    [
+      "bench_client::stats",
+      "bench_client::result"
+    ],
+    [
       "client_protocol",
       "worker_protocol"
     ],

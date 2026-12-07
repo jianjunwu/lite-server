@@ -6,14 +6,19 @@
 //! `BenchmarkResult.to_dict()` contract so results from either engine can be
 //! compared side by side.
 //!
-//! The execution engine is not part of this crate yet; the CLI validates a
-//! spec and reports that execution is pending.
+//! The unary execution engine lives in [`runner`]; transport adapters plug in
+//! by implementing [`UnaryTarget`]. Aggregation and coordinated-omission
+//! correction live in [`stats`].
 
 pub mod result;
+pub mod runner;
 pub mod spec;
+pub mod stats;
 
 pub use result::{BenchResult, CoCorrectedLatency, LatencyStats};
+pub use runner::{run_spec, RequestError, RunnerError, UnaryTarget};
 pub use spec::{
     BenchSpec, BidiOptions, ChunkMetaMode, GrpcMethod, GrpcOptions, PacingMode, PayloadMode,
     RunMode, RunSpec, SpecError, SseOptions, StreamModelType, StreamOptions, Target, TargetKind,
 };
+pub use stats::{percentile, LatencyAccumulator};
