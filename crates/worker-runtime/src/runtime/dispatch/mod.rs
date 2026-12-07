@@ -205,7 +205,11 @@ pub(crate) async fn teardown<B: Backend>(
     for callback in callbacks {
         callback.before_teardown(backend).await;
     }
-    let mut ctx = TeardownContext { config, metrics };
+    let mut ctx = TeardownContext {
+        config: &config.settings,
+        worker: config,
+        metrics,
+    };
     if let Err(error) = backend.teardown(&mut ctx).await {
         tracing::warn!(%error, "backend teardown failed");
     }
@@ -371,7 +375,7 @@ async fn fail_cb<B: Backend>(
 
 /// Fire `on_error` for a continuous-batching sequence. The CB wire contract
 /// has no error-response override (the sequence already streams tokens), so
-/// any `map_error` replacement is deliberately discarded here.
+/// any `on_error` replacement is deliberately discarded here.
 async fn notify_error<B: Backend>(
     state: &Arc<RuntimeState<B>>,
     ctx: &RequestContext,

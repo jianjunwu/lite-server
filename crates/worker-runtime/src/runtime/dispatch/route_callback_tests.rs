@@ -262,11 +262,16 @@ impl Callback<RouteProbe> for RouteHook {
         Ok(())
     }
 
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
+    async fn on_error(
+        &self,
+        _ctx: &RequestContext,
+        _error: &BackendError,
+    ) -> Result<Option<WorkerResponse>, BackendError> {
         self.events
             .lock()
             .unwrap()
             .push(format!("{}:on_error", self.label));
+        Ok(None)
     }
 
     async fn on_stream_close(&self, _ctx: &RequestContext, reason: StreamCloseReason) {
@@ -760,7 +765,7 @@ async fn batch_item_error_merges_the_item_ctx_headers() {
 /// Records every `on_error` with the ctx's request id (the batch item uid)
 /// so the tests can attribute notifications to item contexts. Can fail the
 /// `after_batch` batch hook on demand, and can replace any error with a
-/// canned response through `map_error`.
+/// canned response through `on_error`.
 struct ErrorProbe {
     events: Arc<Mutex<Vec<String>>>,
     fail_after_batch: bool,
@@ -780,27 +785,18 @@ impl Callback<RouteProbe> for ErrorProbe {
         Ok(())
     }
 
-    async fn on_error(&self, ctx: &RequestContext, _error: &BackendError) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("on_error:{}", ctx.meta.request_id));
-    }
-
-    async fn map_error(
+    async fn on_error(
         &self,
         ctx: &RequestContext,
         _error: &BackendError,
     ) -> Result<Option<WorkerResponse>, BackendError> {
-        let Some(body) = &self.override_body else {
-            return Ok(None);
-        };
-        // Only an armed override records, so the observation-only tests keep
-        // their exact event sequences.
         self.events
             .lock()
             .unwrap()
-            .push(format!("map_error:{}", ctx.meta.request_id));
+            .push(format!("on_error:{}", ctx.meta.request_id));
+        let Some(body) = &self.override_body else {
+            return Ok(None);
+        };
         WorkerResponse::json(body)
             .map(Some)
             .map_err(|error| BackendError::internal(error.to_string()))

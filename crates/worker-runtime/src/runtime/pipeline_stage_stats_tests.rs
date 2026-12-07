@@ -205,8 +205,13 @@ impl Callback<StageBackend> for StageProbe {
         Ok(())
     }
 
-    async fn on_error(&self, ctx: &RequestContext, _error: &BackendError) {
+    async fn on_error(
+        &self,
+        ctx: &RequestContext,
+        _error: &BackendError,
+    ) -> Result<Option<WorkerResponse>, BackendError> {
         self.push("on_error", ctx);
+        Ok(None)
     }
 
     async fn on_stream_close(&self, ctx: &RequestContext, reason: StreamCloseReason) {
@@ -402,12 +407,17 @@ struct FallbackStageProbe {
 
 #[async_trait::async_trait]
 impl Callback<FallbackBatch> for FallbackStageProbe {
-    async fn on_error(&self, ctx: &RequestContext, _error: &BackendError) {
+    async fn on_error(
+        &self,
+        ctx: &RequestContext,
+        _error: &BackendError,
+    ) -> Result<Option<WorkerResponse>, BackendError> {
         let stage = ctx.stage.map(PipelineStage::as_str).unwrap_or("none");
         self.events
             .lock()
             .unwrap()
             .push(format!("on_error:{stage}"));
+        Ok(None)
     }
 }
 
@@ -457,13 +467,13 @@ impl Callback<StageBackend> for StageChunkHook {
     }
 }
 
-/// `map_error` override probe for `StageBackend` (the shared `error_mapper`
+/// `on_error` override probe for `StageBackend` (the shared `error_mapper`
 /// is typed to `Echo`).
 struct StageErrorMapper;
 
 #[async_trait::async_trait]
 impl Callback<StageBackend> for StageErrorMapper {
-    async fn map_error(
+    async fn on_error(
         &self,
         _ctx: &RequestContext,
         _error: &BackendError,

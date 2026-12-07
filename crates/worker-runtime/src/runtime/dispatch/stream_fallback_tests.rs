@@ -141,19 +141,15 @@ impl Callback<UnaryOnlyProbe> for FallbackProbe {
         Ok(())
     }
 
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
-        self.events.lock().unwrap().push("on_error".to_string());
-    }
-
-    async fn map_error(
+    async fn on_error(
         &self,
         _ctx: &RequestContext,
         _error: &BackendError,
     ) -> Result<Option<WorkerResponse>, BackendError> {
+        self.events.lock().unwrap().push("on_error".to_string());
         let Some(body) = &self.override_body else {
             return Ok(None);
         };
-        self.events.lock().unwrap().push("map_error".to_string());
         WorkerResponse::json(body)
             .map(Some)
             .map_err(|error| BackendError::internal(error.to_string()))
@@ -363,7 +359,7 @@ async fn unary_only_predict_error_sends_a_stream_error_and_closes_error() {
 }
 
 #[tokio::test]
-async fn unary_only_map_error_override_ships_chunk_done_and_closes_error() {
+async fn unary_only_on_error_override_ships_chunk_done_and_closes_error() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let h = fallback_harness(
         UnaryOnlyProbe,
@@ -386,7 +382,6 @@ async fn unary_only_map_error_override_ships_chunk_done_and_closes_error() {
             "before_decode_request",
             "after_decode_request",
             "on_error",
-            "map_error",
             "close:Error",
         ],
         "Python parity: an overridden response still closes with reason Error"

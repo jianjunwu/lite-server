@@ -81,8 +81,13 @@ impl Callback<Probe> for WireHook {
         Ok(())
     }
 
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
+    async fn on_error(
+        &self,
+        _ctx: &RequestContext,
+        _error: &BackendError,
+    ) -> Result<Option<WorkerResponse>, BackendError> {
         self.events.lock().unwrap().push("on_error".to_string());
+        Ok(None)
     }
 }
 
@@ -265,7 +270,7 @@ async fn bidi_predict_respond_ends_the_session_with_one_done() {
 
 /// Error-override probe: can fail `before_decode_request` or
 /// `after_encode_response` at a chosen call index, and replaces errors with
-/// a canned response through `map_error`.
+/// a canned response through `on_error`.
 struct OverrideHook {
     events: Arc<Mutex<Vec<String>>>,
     override_body: Value,
@@ -322,16 +327,12 @@ impl Callback<Probe> for OverrideHook {
         Ok(())
     }
 
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
-        self.events.lock().unwrap().push("on_error".to_string());
-    }
-
-    async fn map_error(
+    async fn on_error(
         &self,
         _ctx: &RequestContext,
         _error: &BackendError,
     ) -> Result<Option<WorkerResponse>, BackendError> {
-        self.events.lock().unwrap().push("map_error".to_string());
+        self.events.lock().unwrap().push("on_error".to_string());
         WorkerResponse::json(&self.override_body)
             .map(Some)
             .map_err(|error| BackendError::internal(error.to_string()))
@@ -360,7 +361,7 @@ async fn uni_error_override_ships_the_replacement_then_one_done() {
     assert_no_frame(&mut h.frames).await;
     assert_eq!(
         recorded(&events),
-        vec!["after_encode:0", "on_error", "map_error"]
+        vec!["after_encode:0", "on_error"]
     );
 }
 
@@ -383,7 +384,7 @@ async fn uni_mid_stream_backend_error_override_closes_error() {
     assert_no_frame(&mut h.frames).await;
     assert_eq!(
         recorded(&events),
-        vec!["after_encode:0", "on_error", "map_error"],
+        vec!["after_encode:0", "on_error"],
         "chunk 0 encoded cleanly before the backend stream failed"
     );
 }
@@ -406,7 +407,7 @@ async fn decoupled_decode_error_override_ships_the_replacement_then_done() {
     assert_no_frame(&mut h.frames).await;
     assert_eq!(
         recorded(&events),
-        vec!["before_decode_fail", "on_error", "map_error"]
+        vec!["before_decode_fail", "on_error"]
     );
 }
 

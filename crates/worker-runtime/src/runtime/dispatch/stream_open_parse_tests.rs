@@ -1,6 +1,6 @@
 // Stream-open parse failure parity tests: a malformed body must drive
 // on_error and on_stream_close("error") on every open shape (uni, decoupled,
-// bidi, predict fallback), a map_error replacement ships as the final chunk
+// bidi, predict fallback), an on_error replacement ships as the final chunk
 // followed by Done with zero tokens, and no session ever registers for a
 // failed open. Python reference: `_handle_stream_open_async` /
 // `_handle_stream_error` (worker/streaming.py) and `Pipeline.run_single`
@@ -78,7 +78,7 @@ async fn uni_malformed_open_override_ships_replacement_then_done() {
         "the replacement reports zero tokens"
     );
     assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
-    assert_eq!(recorded(&events), vec!["on_error", "map_error"]);
+    assert_eq!(recorded(&events), vec!["on_error"]);
     assert!(!registered(&h, "s1"));
     assert_no_frame(&mut h.frames).await;
 }
@@ -115,7 +115,7 @@ async fn decoupled_malformed_open_override_ships_replacement_then_done() {
     let (_sid, metrics) = recv_done_metrics(&mut h.frames).await;
     assert_eq!(done_tokens(&metrics), 0);
     assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
-    assert_eq!(recorded(&events), vec!["on_error", "map_error"]);
+    assert_eq!(recorded(&events), vec!["on_error"]);
     assert!(!registered(&h, "s1"));
     assert_no_frame(&mut h.frames).await;
 }
@@ -175,7 +175,7 @@ async fn bidi_malformed_open_override_ships_replacement_then_done() {
     let (_sid, metrics) = recv_done_metrics(&mut h.frames).await;
     assert_eq!(done_tokens(&metrics), 0);
     assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
-    assert_eq!(recorded(&events), vec!["on_error", "map_error"]);
+    assert_eq!(recorded(&events), vec!["on_error"]);
     assert!(!registered(&h, "b1"));
     assert_eq!(
         *h.bidi_close_calls.lock().unwrap(),
@@ -249,7 +249,7 @@ async fn fallback_malformed_open_override_ships_the_final_chunk_then_done() {
     );
     assert_eq!(
         *events.lock().unwrap(),
-        vec!["on_error", "map_error", "close:Error"],
+        vec!["on_error", "close:Error"],
         "an overridden parse failure still closes with reason Error"
     );
     assert!(h.state.streams.lock().unwrap().is_empty());

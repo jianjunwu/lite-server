@@ -123,15 +123,24 @@ impl Cancellation {
 }
 
 /// Context for `Backend::setup`.
+///
+/// `config` is the parsed model YAML (Python `self.config`); launch metadata
+/// such as the model name, version, or config path stays on `worker`.
 pub struct SetupContext<'a> {
-    pub config: &'a WorkerConfig,
+    pub config: &'a ModelConfig,
+    pub worker: &'a WorkerConfig,
+    pub device: &'a str,
     pub metrics: &'a MetricsHandle,
     pub cancellation: &'a Cancellation,
 }
 
 /// Context for `Backend::teardown`.
+///
+/// `config` is the parsed model YAML (Python `self.config`); launch metadata
+/// stays on `worker`.
 pub struct TeardownContext<'a> {
-    pub config: &'a WorkerConfig,
+    pub config: &'a ModelConfig,
+    pub worker: &'a WorkerConfig,
     pub metrics: &'a MetricsHandle,
 }
 
@@ -236,7 +245,7 @@ impl RequestMode {
 /// Pipeline stage currently driving a request (Python `ctx.stage` parity).
 ///
 /// The runtime tags the context before each stage runs, so `on_error` /
-/// `map_error` observe which stage raised, exactly like the Python pipeline
+/// `on_error` observe which stage raised, exactly like the Python pipeline
 /// (`preprocess` → `DecodeRequest`, `predict_value` → `Predict`,
 /// `batch_predict` → `BatchPredict`, `postprocess` → `EncodeResponse`).
 /// Python defines no hook-level stage values, so neither does this enum.
@@ -284,7 +293,7 @@ impl std::fmt::Display for PipelineStage {
 /// run starts consuming and records every emitted chunk; `on_stream_close`
 /// reads the totals through the same context on every terminal path (done,
 /// error, cancel, deadline). Only successfully emitted chunks count: an
-/// early frame and a `map_error` replacement ship outside the stats,
+/// early frame and an `on_error` replacement ship outside the stats,
 /// matching Python's `_process_stream_chunk` / `_handle_stream_error`. The
 /// counters sit behind an `Arc`, so the stream snapshot the backend holds
 /// and the live context the close hooks observe never diverge.

@@ -275,7 +275,7 @@ async fn bidi_malformed_json_chunk_terminates_the_session() {
 }
 
 #[tokio::test]
-async fn bidi_malformed_json_chunk_map_error_override_ships_the_replacement() {
+async fn bidi_malformed_json_chunk_on_error_override_ships_the_replacement() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut h = harness_with(vec![override_hook(
         &events,
@@ -302,9 +302,9 @@ async fn bidi_malformed_json_chunk_map_error_override_ships_the_replacement() {
     assert_eq!(
         *h.bidi_close_calls.lock().unwrap(),
         1,
-        "on_close stays balanced behind a map_error override"
+        "on_close stays balanced behind an on_error override"
     );
-    assert_eq!(recorded(&events), vec!["on_error", "map_error"]);
+    assert_eq!(recorded(&events), vec!["on_error"]);
     wait_unregistered(&h, "b1").await;
     assert_no_frame(&mut h.frames).await;
 }
@@ -581,7 +581,7 @@ async fn bidi_on_chunk_failure_runs_quiet_close_and_on_error() {
 }
 
 #[tokio::test]
-async fn bidi_on_chunk_failure_map_error_override_ships_the_replacement() {
+async fn bidi_on_chunk_failure_on_error_override_ships_the_replacement() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut h = harness_with(vec![override_hook(
         &events,
@@ -605,7 +605,7 @@ async fn bidi_on_chunk_failure_map_error_override_ships_the_replacement() {
     assert_eq!(done_tokens(&metrics), 0);
     assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
     assert_eq!(*h.bidi_close_calls.lock().unwrap(), 1);
-    assert_eq!(recorded(&events), vec!["on_error", "map_error"]);
+    assert_eq!(recorded(&events), vec!["on_error"]);
     wait_unregistered(&h, "b1").await;
     assert_no_frame(&mut h.frames).await;
 }

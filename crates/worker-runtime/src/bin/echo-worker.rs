@@ -119,12 +119,7 @@ impl Backend for Echo {
             ctx.metrics
                 .register_metric("parity_hits", MetricKind::Counter),
         );
-        self.custom_config = ctx
-            .config
-            .settings
-            .get("custom")
-            .cloned()
-            .unwrap_or(Value::Null);
+        self.custom_config = ctx.config.get("custom").cloned().unwrap_or(Value::Null);
         self.ready = true;
         Ok(())
     }

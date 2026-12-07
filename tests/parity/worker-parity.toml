@@ -234,10 +234,11 @@ exceptions = []
 
 [[capability]]
 id = "custom_config"
-# Parsed config.yaml injection: Python reads `self.config`; Rust reads the
-# read-only `WorkerConfig::settings` view filled before setup.
-python = "LitAPI.config (parsed config.yaml)"
-rust = "WorkerConfig::settings (ModelConfig)"
+# Parsed config.yaml injection: Python reads `self.config`; Rust reads
+# `ctx.config: &ModelConfig` (the same parsed document), with launch metadata
+# on `ctx.worker`.
+python = "LitAPI.config / ctx.config (parsed config.yaml)"
+rust = "SetupContext::config (ModelConfig) / ctx.config"
 flag = "NONE"
 fixtures = ["custom_config"]
 levels = ["C0", "C2", "C4"]

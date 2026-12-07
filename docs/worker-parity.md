@@ -12,7 +12,7 @@ Generated from `tests/parity/worker-parity.toml` by
 | `cb_sequence_context` | CBSequence ctx / meta / state / output | CBSequence ctx / meta() / state() / output | `NONE` | C0, C4 | - |
 | `context_stage_stats` | ctx.stage / ctx.stream_stats | RequestContext::stage / stream_stats | `NONE` | C0, C1, C4 | - |
 | `continuous_batching` | LitAPI.prefill / step / has_finished | Backend::prefill / step / has_finished | `CONTINUOUS_BATCHING` | C1, C2, C3, C4 | - |
-| `custom_config` | LitAPI.config (parsed config.yaml) | WorkerConfig::settings (ModelConfig) | `NONE` | C0, C2, C4 | - |
+| `custom_config` | LitAPI.config / ctx.config (parsed config.yaml) | SetupContext::config (ModelConfig) / ctx.config | `NONE` | C0, C2, C4 | - |
 | `custom_metrics` | LitAPI.metrics / custom metric specs | MetricsHandle custom metrics | `CUSTOM_METRICS` | C0, C1, C3, C4 | - |
 | `custom_routes` | @route handlers + ctx.server | Backend::routes / handle_route + ServerProxy registry() / metrics() / inference() views | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
 | `decoupled` | LitAPI.predict_decoupled + ResponseSender | Backend::predict_decoupled + ResponseSender | `DECOUPLED` | C1, C2, C3, C4 | - |

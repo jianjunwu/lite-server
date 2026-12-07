@@ -335,7 +335,7 @@ impl<B: Backend> RuntimeState<B> {
     /// Terminal handling for a stream open whose body failed to parse
     /// (Python `_handle_stream_open_async` parity): the parse sits inside
     /// the open handler's try, so a malformed payload still drives the
-    /// on_error hooks — a `map_error` replacement ships as the final chunk
+    /// on_error hooks — an `on_error` replacement ships as the final chunk
     /// followed by Done with zero tokens, otherwise the structured stream
     /// error frame goes out — and close hooks observe Error. No session
     /// ever registers for a failed open, so no bidi `on_close` runs (Python
@@ -381,7 +381,7 @@ impl<B: Backend> RuntimeState<B> {
     /// follows. The stream never registers as active — Python runs the
     /// fallback inline in the open handler, so a cancel finds nothing to
     /// reclaim and no mid-predict cancellation or deadline cut applies. A
-    /// `map_error`-overridden response still ships chunk + Done, but close
+    /// `on_error`-overridden response still ships chunk + Done, but close
     /// hooks observe `Error` (Python `ctx.error_overridden`).
     pub(super) async fn open_predict_fallback(
         &self,

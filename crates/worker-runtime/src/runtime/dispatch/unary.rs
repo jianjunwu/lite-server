@@ -50,7 +50,7 @@ impl<B: Backend> RuntimeState<B> {
             Err(error) => {
                 // Python parity (`Pipeline.run_single`): the body parse sits
                 // inside the pipeline's try, so a malformed body still drives
-                // on_error before the error frame ships — and a `map_error`
+                // on_error before the error frame ships — and an `on_error`
                 // override replaces that frame with the hook's response.
                 let backend = self.backend.read().await;
                 let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(single_body(&single), serde_json::json!({"custom": "unary"}));
         assert_eq!(
             recorded_route(&events),
-            vec!["on_error:", "map_error:"],
+            vec!["on_error:"],
             "on_error still fires exactly once before the override"
         );
     }
@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(single_body(&single), serde_json::json!({"custom": "route"}));
         assert_eq!(
             recorded_route(&events),
-            vec!["handler:/probe/fail", "on_error:", "map_error:"]
+            vec!["handler:/probe/fail", "on_error:"]
         );
     }
 
@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(body["error"]["message"], "encode failed");
         assert_eq!(
             recorded_route(&events),
-            vec!["on_error:item-bad", "map_error:item-bad"],
+            vec!["on_error:item-bad"],
             "Python still runs the hook but discards its batch-item replacement"
         );
     }
@@ -592,13 +592,8 @@ mod tests {
         }
         assert_eq!(
             recorded_route(&events),
-            vec![
-                "on_error:item-a",
-                "map_error:item-a",
-                "on_error:item-b",
-                "map_error:item-b",
-            ],
-            "one notification and one discarded mapping per item, in item order"
+            vec!["on_error:item-a", "on_error:item-b"],
+            "one notification per item, in item order"
         );
     }
 }

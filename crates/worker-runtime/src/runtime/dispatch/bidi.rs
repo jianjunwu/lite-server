@@ -78,7 +78,7 @@ impl<B: Backend> RuntimeState<B> {
             Ok(session) => session,
             Err(error) => {
                 // Python `_handle_stream_error` parity for a rejected bidi
-                // factory: the on_error/map_error hooks run before the
+                // factory: the on_error hooks run before the
                 // terminal frame (an override ships as the final chunk +
                 // Done with zero tokens), and close hooks observe Error. No
                 // session ever opened, so no on_close runs.
@@ -113,16 +113,16 @@ impl<B: Backend> RuntimeState<B> {
             let sid = stream_id.clone();
             let mut reason = StreamCloseReason::Done;
             let mut error: Option<BackendError> = None;
-            // A `map_error` replacement ended the session: Done still goes
+            // An `on_error` replacement ended the session: Done still goes
             // out but reports zero tokens (Python parity).
             let mut recovered = false;
             // Chunk parse/handler failures use Python's full error sequence:
-            // quiet on_close, then on_error/map_error. Other terminal paths
+            // quiet on_close, then on_error. Other terminal paths
             // keep their established direct-frame behavior.
             let mut notify_failure = false;
             let mut quiet_close = false;
             // A malformed JSON chunk ended the session before `on_chunk`:
-            // the terminal frame goes through the map_error hook tail.
+            // the terminal frame goes through the on_error hook tail.
             let mut parse_failure: Option<BackendError> = None;
 
             let drain_state = Arc::clone(&state);
@@ -244,7 +244,7 @@ impl<B: Backend> RuntimeState<B> {
                 error = Some(open_error);
                 reason = StreamCloseReason::Error;
                 // Python `_handle_stream_error` parity: a failed on_open runs
-                // the on_error/map_error hooks like any other handler
+                // the on_error hooks like any other handler
                 // failure, but on_open never completed, so no quiet on_close
                 // balances it (Python passes no extra_cleanup here).
                 notify_failure = true;
@@ -389,7 +389,7 @@ impl<B: Backend> RuntimeState<B> {
                 // A cancelled session emits no terminal frame.
             } else if let Some(error) = &error {
                 // Python `_handle_stream_error` parity for a chunk parse or
-                // handler failure: `on_error`/`map_error` hooks run first,
+                // handler failure: `on_error`/`on_error` hooks run first,
                 // and an override ships as the final chunk + Done (zero
                 // tokens) instead of the error frame.
                 let replacement = if notify_failure {

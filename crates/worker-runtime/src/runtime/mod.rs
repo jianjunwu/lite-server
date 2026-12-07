@@ -248,10 +248,14 @@ async fn setup_backend<B: Backend>(
 ) -> Result<(), String> {
     let cancellation = Cancellation::default();
     for callback in callbacks {
-        callback.before_setup(config, &config.device).await;
+        callback
+            .before_setup(&config.settings, &config.device)
+            .await;
     }
     let mut ctx = SetupContext {
-        config,
+        config: &config.settings,
+        worker: config,
+        device: &config.device,
         metrics,
         cancellation: &cancellation,
     };

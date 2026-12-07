@@ -1,5 +1,5 @@
 // Continuous-batching add parse failure tests: a malformed body must drive
-// on_error on the request's own ctx, a map_error replacement is observed but
+// on_error on the request's own ctx, an on_error replacement is observed but
 // never applied (the add stays an error), and no sequence registers. Python
 // reference: `CBLoop._handle_add` (worker/cb_loop.py) — `run_on_error`'s
 // result is discarded and the error response ships. Included by `mod tests`
@@ -61,9 +61,9 @@ impl Backend for CbProbe {
     }
 }
 
-/// Error hook: records `on_error`, and an armed `override_body` answers
-/// `map_error` with a canned replacement so the tests can prove the CB add
-/// path observes but discards it.
+/// Error hook: records `on_error`, and an armed `override_body` returns a
+/// canned replacement so the tests can prove the CB add path observes but
+/// discards it.
 struct CbErrorHook {
     events: Arc<Mutex<Vec<String>>>,
     override_body: Option<Value>,
@@ -71,19 +71,15 @@ struct CbErrorHook {
 
 #[async_trait::async_trait]
 impl Callback<CbProbe> for CbErrorHook {
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
-        self.events.lock().unwrap().push("on_error".to_string());
-    }
-
-    async fn map_error(
+    async fn on_error(
         &self,
         _ctx: &RequestContext,
         _error: &BackendError,
     ) -> Result<Option<WorkerResponse>, BackendError> {
+        self.events.lock().unwrap().push("on_error".to_string());
         let Some(body) = &self.override_body else {
             return Ok(None);
         };
-        self.events.lock().unwrap().push("map_error".to_string());
         WorkerResponse::json(body)
             .map(Some)
             .map_err(|error| BackendError::internal(error.to_string()))
@@ -182,7 +178,7 @@ async fn cb_add_malformed_body_fires_on_error_and_stays_an_error() {
 }
 
 #[tokio::test]
-async fn cb_add_malformed_body_map_error_override_is_observed_but_not_applied() {
+async fn cb_add_malformed_body_on_error_override_is_observed_but_not_applied() {
     let h = cb_harness(Some(json!({"custom": "cb"})));
 
     let outcome = h
@@ -205,14 +201,14 @@ async fn cb_add_malformed_body_map_error_override_is_observed_but_not_applied() 
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(
         recorded_cb(&h.events),
-        vec!["on_error", "map_error"],
-        "the hooks still run for observation"
+        vec!["on_error"],
+        "the hook still runs for observation"
     );
     assert_eq!(cb_active_len(&h).await, 0);
 }
 
 #[tokio::test]
-async fn cb_add_decode_failure_map_error_override_is_observed_but_not_applied() {
+async fn cb_add_decode_failure_on_error_override_is_observed_but_not_applied() {
     let h = cb_harness(Some(json!({"custom": "cb"})));
 
     let outcome = h
@@ -230,7 +226,7 @@ async fn cb_add_decode_failure_map_error_override_is_observed_but_not_applied() 
     assert_eq!(single.status_code, 500);
     let body: Value = serde_json::from_slice(&single.data).expect("error body JSON");
     assert_eq!(body["error"]["message"], "decode failed");
-    assert_eq!(recorded_cb(&h.events), vec!["on_error", "map_error"]);
+    assert_eq!(recorded_cb(&h.events), vec!["on_error"]);
     assert_eq!(cb_active_len(&h).await, 0);
 }
 

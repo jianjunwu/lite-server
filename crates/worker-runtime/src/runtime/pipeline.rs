@@ -65,7 +65,7 @@ pub(crate) enum StreamTermination {
 /// metric channel — concurrent streams must not misattribute chunks to each
 /// other. Counting rules (Python parity, verified per call site):
 /// emitted chunks count; a mid-stream early frame counts as one more; an
-/// open-time early response and a `map_error` replacement report zero.
+/// open-time early response and an `on_error` replacement report zero.
 pub(crate) struct StreamOutcome {
     pub(crate) termination: StreamTermination,
     pub(crate) tokens_generated: u64,
@@ -101,7 +101,7 @@ pub(crate) enum RouteDecoded {
 pub(crate) enum UnaryOutcome {
     /// The pipeline produced the response without an error override.
     Clean(WorkerResponse),
-    /// A `map_error` hook replaced a failure with this response.
+    /// An `on_error` hook replaced a failure with this response.
     Overridden(WorkerResponse),
 }
 
@@ -125,10 +125,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         }
     }
 
-    /// Fire `on_error` on every callback (observation, unchanged signature),
-    /// then collect the `map_error` overrides (Python `run_on_error` parity:
-    /// registration order, the last returned response wins, and a failing
-    /// hook is logged without masking the original error).
+    /// Fire `on_error` on every callback and collect the response overrides
+    /// (Python `run_on_error` parity: registration order, the last `Some`
+    /// wins, and a failing hook is logged without masking the original
+    /// error).
     ///
     /// The returned replacement already carries the ctx-accumulated headers
     /// (explicit response headers win) — this is the single merge point, so
@@ -139,16 +139,13 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         ctx: &RequestContext,
         error: &BackendError,
     ) -> Option<WorkerResponse> {
-        for callback in self.callbacks {
-            callback.on_error(ctx, error).await;
-        }
         let mut replacement = None;
         for callback in self.callbacks {
-            match callback.map_error(ctx, error).await {
+            match callback.on_error(ctx, error).await {
                 Ok(Some(response)) => replacement = Some(response),
                 Ok(None) => {}
                 Err(hook_error) => {
-                    tracing::warn!(%hook_error, "map_error hook failed");
+                    tracing::warn!(%hook_error, "on_error hook failed");
                 }
             }
         }
@@ -158,7 +155,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     /// Encode one already-produced output through the same tail as unary
     /// (`encode_response` + `after_encode_response` + ctx headers). Model-
     /// controlled streams (bidi/decoupled) call this per pushed output.
-    /// An error overridden by a `map_error` hook comes back as
+    /// An error overridden by an `on_error` hook comes back as
     /// [`ChunkOutcome::Recovered`]: the replacement is the final chunk.
     pub(crate) async fn encode_output(
         &self,
@@ -205,7 +202,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     /// `after_encode_response` runs exactly once per unary route and never
     /// for a streaming one (the handler's `StreamingResponse` is an early
     /// return there). The handler already encoded the response, so this is
-    /// the shared post-encode tail. A `map_error` override collapses to the
+    /// the shared post-encode tail. An `on_error` override collapses to the
     /// replacement response, exactly like an early outcome.
     pub(crate) async fn route_after_encode(
         &self,
@@ -223,7 +220,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     /// Shared post-encode tail: ctx headers merge into the encoded
     /// response, then `after_encode_response` hooks run in registration
     /// order. A hook failure fires `on_error` and propagates, unless a
-    /// `map_error` override replaces it — the replacement ships as the final
+    /// `on_error` override replaces it — the replacement ships as the final
     /// chunk ([`ChunkOutcome::Recovered`]).
     async fn finish_encoded(
         &self,
@@ -249,7 +246,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     /// A hook failure fires `on_error` and returns the error; the caller
     /// owns the terminal frame and `on_stream_close`. An `after_predict`
     /// `Respond` comes back as [`ChunkOutcome::Early`] so the caller can
-    /// ship it as the final chunk and close with Done. A `map_error`
+    /// ship it as the final chunk and close with Done. An `on_error`
     /// replacement instead uses [`ChunkOutcome::Recovered`] so close hooks
     /// still observe the original error.
     pub(crate) async fn process_chunk(
@@ -279,7 +276,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
 
     /// Decode one inbound request for a model-controlled stream, running the
     /// same `before/after_decode_request` callbacks as `run_stream`. An early
-    /// `Respond` comes back as [`DecodedStream::Early`]; a `map_error`
+    /// `Respond` comes back as [`DecodedStream::Early`]; an `on_error`
     /// replacement comes back as [`DecodedStream::Recovered`].
     pub(crate) async fn decode_stream(
         &self,
@@ -350,7 +347,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         Err(error)
     }
 
-    /// Decode → predict → encode for one request. A `map_error` override of
+    /// Decode → predict → encode for one request. An `on_error` override of
     /// any failure replaces the error response with the hook's response
     /// (Python `run_single`'s `ctx.early = custom` parity).
     pub(crate) async fn run_unary(
@@ -414,7 +411,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         }
 
         // Python `predict_value` parity: the predict stage tag lands before
-        // the backend call so `on_error`/`map_error` see it on a failure.
+        // the backend call so `on_error` sees it on a failure.
         ctx.stage = Some(PipelineStage::Predict);
         let output = match self.backend.predict(input, ctx).await {
             Ok(output) => output,
@@ -442,7 +439,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     /// the stream is exhausted, `Cancel` when the cancellation token flips,
     /// and `Error` on a failure or a deadline cut. The termination tells the
     /// caller whether to emit Done, nothing, or the runtime deadline frame.
-    /// A `map_error` override of a failure ships as the final chunk followed
+    /// An `on_error` override of a failure ships as the final chunk followed
     /// by Done, while close hooks still observe Error (Python parity).
     pub(crate) async fn run_stream<F>(
         &self,
@@ -611,7 +608,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     }
 
     /// Terminal translation for a stream failure that fired `on_error`: a
-    /// `map_error` override ships as the final chunk followed by Done, and
+    /// `on_error` override ships as the final chunk followed by Done, and
     /// close hooks observe Error; otherwise the caller emits the error frame.
     async fn fail_stream<F>(
         &self,
@@ -842,7 +839,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     ///
     /// This deliberately does not reuse [`Self::process_chunk`]: Python
     /// batch items do not merge ctx-accumulated headers into a successful
-    /// response (those ride only the item's error frame), and a `map_error`
+    /// response (those ride only the item's error frame), and an `on_error`
     /// replacement is observed by the hooks but discarded — the item stays
     /// an error with the original failure.
     async fn process_batch_item(

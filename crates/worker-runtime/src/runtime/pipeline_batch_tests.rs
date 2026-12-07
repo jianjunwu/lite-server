@@ -228,7 +228,7 @@ impl Backend for BrokenBatch {
 }
 
 /// Records the per-item postprocess chain; can short-circuit or fail
-/// `after_predict` for one chosen output value, and can arm a `map_error`
+/// `after_predict` for one chosen output value, and can arm an `on_error`
 /// replacement to prove batch discards it.
 struct BatchHook<B: Backend<Output = Value>> {
     events: Arc<Mutex<Vec<String>>>,
@@ -283,19 +283,15 @@ impl<B: Backend<Output = Value>> Callback<B> for BatchHook<B> {
         Ok(())
     }
 
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
-        self.events.lock().unwrap().push("on_error".to_string());
-    }
-
-    async fn map_error(
+    async fn on_error(
         &self,
         _ctx: &RequestContext,
         _error: &BackendError,
     ) -> Result<Option<WorkerResponse>, BackendError> {
+        self.events.lock().unwrap().push("on_error".to_string());
         let Some(body) = &self.override_body else {
             return Ok(None);
         };
-        self.events.lock().unwrap().push("map_error".to_string());
         WorkerResponse::json(body)
             .map(Some)
             .map_err(|error| BackendError::internal(error.to_string()))
@@ -372,7 +368,7 @@ async fn fallback_runs_the_item_predicts_concurrently() {
 }
 
 #[tokio::test]
-async fn fallback_discards_map_error_replacements() {
+async fn fallback_discards_on_error_replacements() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let backend = FallbackBatch::ungated();
     let callbacks: Vec<Arc<dyn Callback<FallbackBatch>>> = vec![batch_hook(
@@ -393,9 +389,9 @@ async fn fallback_discards_map_error_replacements() {
     assert_eq!(
         error.status_code(),
         Some(422),
-        "Python parity: the map_error replacement is observed but discarded for batch items"
+        "Python parity: the on_error replacement is observed but discarded for batch items"
     );
-    assert_eq!(recorded(&events), vec!["on_error", "map_error"]);
+    assert_eq!(recorded(&events), vec!["on_error"]);
 }
 
 #[tokio::test]
@@ -514,7 +510,7 @@ async fn native_batch_after_predict_respond_ships_the_early_item() {
 }
 
 #[tokio::test]
-async fn native_batch_discards_map_error_replacements() {
+async fn native_batch_discards_on_error_replacements() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let backend = NativeBatch::new();
     let callbacks: Vec<Arc<dyn Callback<NativeBatch>>> = vec![batch_hook(
@@ -539,7 +535,7 @@ async fn native_batch_discards_map_error_replacements() {
     assert_eq!(
         error.detail(),
         "after_predict rejected the item",
-        "Python parity: the map_error replacement is observed but discarded for batch items"
+        "Python parity: the on_error replacement is observed but discarded for batch items"
     );
     assert_eq!(
         recorded(&events),
@@ -548,7 +544,6 @@ async fn native_batch_discards_map_error_replacements() {
             "after_encode_response",
             "after_predict:4",
             "on_error",
-            "map_error",
         ]
     );
 }

@@ -1,6 +1,6 @@
 // Bidi open-phase failure parity tests: a `Backend::bidi` rejection or a
 // failed `on_open` must run Python's full `_handle_stream_error` sequence —
-// on_error/map_error hooks, an override shipped as the final chunk followed
+// on_error hooks, an override shipped as the final chunk followed
 // by Done with zero tokens (otherwise the structured StreamError), and
 // on_stream_close("error"). Neither path completed an `on_open`, so no quiet
 // on_close balances the session (Python passes no extra_cleanup there).
@@ -56,7 +56,7 @@ async fn bidi_backend_rejection_runs_on_error_and_closes_error() {
 }
 
 #[tokio::test]
-async fn bidi_backend_rejection_map_error_override_ships_replacement_then_done() {
+async fn bidi_backend_rejection_on_error_override_ships_replacement_then_done() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut h = harness_with(vec![override_hook(
         &events,
@@ -82,7 +82,7 @@ async fn bidi_backend_rejection_map_error_override_ships_replacement_then_done()
         "the replacement reports zero tokens"
     );
     assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
-    assert_eq!(recorded(&events), vec!["on_error", "map_error"]);
+    assert_eq!(recorded(&events), vec!["on_error"]);
     assert!(!registered(&h, "b1"));
     assert_eq!(
         *h.bidi_close_calls.lock().unwrap(),
@@ -131,7 +131,7 @@ async fn bidi_on_open_failure_runs_on_error_and_closes_error() {
 }
 
 #[tokio::test]
-async fn bidi_on_open_failure_map_error_override_ships_replacement_then_done() {
+async fn bidi_on_open_failure_on_error_override_ships_replacement_then_done() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut h = harness_with(vec![override_hook(
         &events,
@@ -160,7 +160,7 @@ async fn bidi_on_open_failure_map_error_override_ships_replacement_then_done() {
         "the replacement reports zero tokens"
     );
     assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
-    assert_eq!(recorded(&events), vec!["on_error", "map_error"]);
+    assert_eq!(recorded(&events), vec!["on_error"]);
     assert_eq!(
         *h.bidi_close_calls.lock().unwrap(),
         0,

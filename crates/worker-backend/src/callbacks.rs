@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 
 use crate::backend::Backend;
-use worker_sdk::context::{RequestContext, SetupContext, WorkerConfig};
+use worker_sdk::context::{ModelConfig, RequestContext, SetupContext};
 use worker_sdk::error::BackendError;
 use worker_sdk::wire::{InboundRequest, WorkerResponse};
 
@@ -92,15 +92,15 @@ pub trait Callback<B: Backend>: Send + Sync {
         Ok(())
     }
 
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {}
-
-    /// Error-response override (Python parity: an `on_error` hook returning
-    /// a `Response`). A `Some` replaces unary, route, and stream errors;
-    /// batch responses observe but discard replacements, as Python does.
-    /// The runtime keeps the last `Some` in registration order. The original
-    /// error still reaches `on_error` first, and a failure here is logged
-    /// and ignored so it can never mask that error.
-    async fn map_error(
+    /// Observe a failure and optionally replace the response (Python parity:
+    /// `on_error(ctx, exc) -> Response | None`).
+    ///
+    /// Every hook sees the original error, in registration order. A
+    /// `Some(response)` replaces unary, route, and stream errors, and the
+    /// last `Some` wins; batch responses observe but discard replacements,
+    /// as Python does. A returned `Err` is logged and ignored, so a failing
+    /// hook can never mask the original error.
+    async fn on_error(
         &self,
         _ctx: &RequestContext,
         _error: &BackendError,
@@ -110,7 +110,7 @@ pub trait Callback<B: Backend>: Send + Sync {
 
     async fn on_stream_close(&self, _ctx: &RequestContext, _reason: StreamCloseReason) {}
 
-    async fn before_setup(&self, _config: &WorkerConfig, _device: &str) {}
+    async fn before_setup(&self, _config: &ModelConfig, _device: &str) {}
 
     async fn after_setup(&self, _backend: &B, _ctx: &SetupContext<'_>) {}
 

@@ -77,7 +77,6 @@ impl Backend for RegexScan {
     async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
         let source = ctx
             .config
-            .settings
             .get("pattern")
             .and_then(Value::as_str)
             .unwrap_or("ERROR");
@@ -87,7 +86,6 @@ impl Backend for RegexScan {
         );
         self.loops = ctx
             .config
-            .settings
             .get("loops")
             .and_then(Value::as_u64)
             .unwrap_or(1)

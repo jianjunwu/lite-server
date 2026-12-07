@@ -132,8 +132,13 @@ impl Callback<Echo> for Recorder {
         Ok(())
     }
 
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
+    async fn on_error(
+        &self,
+        _ctx: &RequestContext,
+        _error: &BackendError,
+    ) -> Result<Option<WorkerResponse>, BackendError> {
         self.events.lock().unwrap().push("on_error");
+        Ok(None)
     }
 
     async fn on_stream_close(&self, _ctx: &RequestContext, _reason: StreamCloseReason) {
@@ -343,11 +348,16 @@ impl Callback<Echo> for ChunkHook {
         Ok(())
     }
 
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
+    async fn on_error(
+        &self,
+        _ctx: &RequestContext,
+        _error: &BackendError,
+    ) -> Result<Option<WorkerResponse>, BackendError> {
         self.events
             .lock()
             .unwrap()
             .push(format!("{}:on_error", self.label));
+        Ok(None)
     }
 
     async fn on_stream_close(&self, _ctx: &RequestContext, reason: StreamCloseReason) {
@@ -537,7 +547,7 @@ async fn a_predict_hook_error_fails_the_stream_before_the_chunk() {
 /// Error-override probe (Python parity: an `on_error` hook returning a
 /// `Response`). Records the error hooks, tags ctx headers in
 /// `before_decode_request` so the merge into the replacement is observable,
-/// and can fail the request there or fail its own `map_error`.
+/// and can fail the request there or fail its own `on_error`.
 struct ErrorMapper {
     label: &'static str,
     events: Arc<Mutex<Vec<String>>>,
@@ -582,14 +592,7 @@ impl Callback<Echo> for ErrorMapper {
         Ok(CallbackFlow::Continue)
     }
 
-    async fn on_error(&self, _ctx: &RequestContext, _error: &BackendError) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("{}:on_error", self.label));
-    }
-
-    async fn map_error(
+    async fn on_error(
         &self,
         _ctx: &RequestContext,
         _error: &BackendError,
@@ -597,16 +600,16 @@ impl Callback<Echo> for ErrorMapper {
         self.events
             .lock()
             .unwrap()
-            .push(format!("{}:map_error", self.label));
+            .push(format!("{}:on_error", self.label));
         if self.fail_map {
-            return Err(BackendError::internal("map_error hook failed"));
+            return Err(BackendError::internal("on_error hook failed"));
         }
         Ok(self.override_response.clone())
     }
 }
 
 #[tokio::test]
-async fn a_map_error_override_replaces_the_unary_error() {
+async fn an_on_error_override_replaces_the_unary_error() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![
         chunk_hook("a", &events, None, None, None),
@@ -635,13 +638,13 @@ async fn a_map_error_override_replaces_the_unary_error() {
     );
     assert_eq!(
         recorded(&events),
-        vec!["a:on_error", "m:on_error", "m:map_error"],
-        "every on_error observes the failure before the mapping runs"
+        vec!["a:on_error", "m:on_error"],
+        "every on_error observes the failure before the override is collected"
     );
 }
 
 #[tokio::test]
-async fn a_map_error_override_replaces_a_hook_failure() {
+async fn an_on_error_override_replaces_a_hook_failure() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mapper = Arc::new(ErrorMapper {
         label: "m",
@@ -668,13 +671,13 @@ async fn a_map_error_override_replaces_a_hook_failure() {
     assert_eq!(body, json!({"custom": "hook"}));
     assert_eq!(
         *events.lock().unwrap(),
-        vec!["m:on_error", "m:map_error"],
+        vec!["m:on_error"],
         "decode/predict never ran, so the data hooks stayed silent"
     );
 }
 
 #[tokio::test]
-async fn the_last_map_error_override_in_registration_order_wins() {
+async fn the_last_on_error_override_in_registration_order_wins() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![
         error_mapper("a", &events, Some(json!({"who": "a"}))),
@@ -697,17 +700,12 @@ async fn the_last_map_error_override_in_registration_order_wins() {
     );
     assert_eq!(
         *events.lock().unwrap(),
-        vec![
-            "a:on_error",
-            "b:on_error",
-            "a:map_error",
-            "b:map_error"
-        ]
+        vec!["a:on_error", "b:on_error"]
     );
 }
 
 #[tokio::test]
-async fn a_failing_map_error_hook_never_masks_the_original_error() {
+async fn a_failing_on_error_hook_never_masks_the_original_error() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mapper = Arc::new(ErrorMapper {
         label: "m",
@@ -728,7 +726,7 @@ async fn a_failing_map_error_hook_never_masks_the_original_error() {
         .unwrap_err();
     assert_eq!(error.status_code(), Some(422));
     assert_eq!(error.detail(), "rejected by model");
-    assert_eq!(*events.lock().unwrap(), vec!["m:on_error", "m:map_error"]);
+    assert_eq!(*events.lock().unwrap(), vec!["m:on_error"]);
 }
 
 #[tokio::test]
@@ -776,7 +774,6 @@ async fn a_stream_hook_error_override_ships_as_the_final_chunk_then_done() {
             "a:after_predict:1",
             "a:on_error",
             "m:on_error",
-            "m:map_error",
             "a:close:Error",
         ],
         "one close reports Error even though the wire ends with Done"
@@ -828,7 +825,6 @@ async fn a_mid_stream_backend_error_override_closes_error() {
             "a:after_encode:0",
             "a:on_error",
             "m:on_error",
-            "m:map_error",
             "a:close:Error",
         ],
         "exactly one close reports Error; the wire still ends with Done"

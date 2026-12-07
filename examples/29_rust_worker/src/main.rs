@@ -48,7 +48,7 @@ impl Backend for RustEcho {
     };
 
     async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
-        if let Some(value) = ctx.config.settings.get("multiplier") {
+        if let Some(value) = ctx.config.get("multiplier") {
             self.multiplier = value.as_i64().ok_or_else(|| {
                 BackendError::internal("model config `multiplier` must be an integer")
             })?;
