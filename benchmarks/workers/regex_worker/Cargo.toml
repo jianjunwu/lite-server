@@ -1,0 +1,15 @@
+# Standalone benchmark worker: not a member of the root workspace (same
+# pattern as examples/29_rust_worker) so benchmark-only dependencies never
+# enter the server's dependency graph.
+[workspace]
+
+[package]
+name = "regex_worker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+lite-server-worker = { path = "../../../facades/lite-server-worker" }
+regex = "1"
+serde_json = "1"

@@ -66,6 +66,28 @@ Two bidi modes:
 - **Burst** (1000 ping-pong chunks) — pipeline latency floor
 - **Paced 40ms** (300 chunks, 25 fps ASR rhythm) — reports how many RTTs exceed the pace (real-time viability)
 
+## Regex worker backend comparison (CPU-bound Python vs Rust)
+
+Compares the Python worker (stdlib `re`) with the Rust worker (`regex` crate)
+behind the same release core. It also includes a same-engine control
+(`python_ffi`: the Python worker calls a Rust `regex` cdylib via ctypes) and a
+`loops` knob that repeats the scan so the worker, not the core, becomes the
+bottleneck.
+
+```bash
+cargo build --release
+cargo build --release --manifest-path benchmarks/workers/regex_worker/Cargo.toml
+cargo build --release --manifest-path benchmarks/workers/regex_ffi/Cargo.toml
+
+.venv/bin/python benchmarks/scripts/compare_regex_backends.py \
+  --pattern email --text-kb 128 --workers 1 2 --concurrency 8 32 --repeats 3
+```
+
+`--variants python python_ffi rust_single rust_default` selects the
+comparison; `--loops N` amplifies worker compute. Reports go to
+`benchmarks/results/regex-*.md` with raw runs in the sibling `.raw.json`.
+Use the project venv (`.venv/bin/python`), not `uv run`.
+
 ## Custom Model Repository
 
 Both `run_liteserver.py` and `run_litserve.py` support `--model-repo` to point to a custom model directory.

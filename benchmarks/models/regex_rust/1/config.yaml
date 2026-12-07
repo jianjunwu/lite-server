@@ -1,0 +1,11 @@
+backend: rust
+backend_executable: bin/regex_rust
+accelerator: cpu
+devices: 1
+workers_per_device: 1
+max_batch_size: 1
+batch_timeout: 0.0
+stream: false
+
+# Compiled once in setup; benchmark scenarios rewrite this key in a temp copy.
+pattern: '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'

@@ -1,0 +1,16 @@
+# Same-engine control for the regex benchmark: the Python model calls this
+# cdylib through ctypes so both workers run the Rust `regex` engine. The only
+# remaining differences are the worker runtime and the FFI call overhead.
+[workspace]
+
+[package]
+name = "regex_ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+regex = "=1.13.2"
