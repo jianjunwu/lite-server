@@ -17,6 +17,7 @@ members = [
     "crates/transport-common",
     "crates/transport-http",
     "crates/transport-grpc",
+    "crates/bench-client",
 ]
 # Test the worker crates alongside the core by default: the reference backend
 # binary is spawned by the core's Rust-backend e2e test, so `cargo test` must
