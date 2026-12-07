@@ -20,6 +20,7 @@ pub mod stats;
 pub mod stream;
 pub mod stream_metrics;
 pub mod targets;
+pub mod ws;
 
 pub use result::{BenchReport, BenchResult, CoCorrectedLatency, LatencyStats};
 pub use runner::{run_spec, RequestError, RunnerError, UnaryTarget};
@@ -31,3 +32,4 @@ pub use sse::SseTarget;
 pub use stats::{percentile, LatencyAccumulator};
 pub use stream::{run_spec_stream, StreamRecord, StreamTarget};
 pub use targets::{build_stream_target, build_unary_target, TargetError};
+pub use ws::WsTarget;

@@ -1,8 +1,8 @@
 //! Transport adapters that drive the unary and streaming runners.
 //!
 //! [`build_unary_target`] selects a unary adapter from a [`BenchSpec`];
-//! [`build_stream_target`] selects a streaming one. The gRPC streaming RPCs,
-//! WebSocket, and HTTP/2 bidi targets still report [`TargetError::Unsupported`].
+//! [`build_stream_target`] selects a streaming one. The gRPC streaming RPCs
+//! and HTTP/2 bidi targets still report [`TargetError::Unsupported`].
 
 pub mod grpc;
 pub mod http;
@@ -13,6 +13,7 @@ use crate::runner::UnaryTarget;
 use crate::spec::{BenchSpec, GrpcMethod, TargetKind};
 use crate::sse::SseTarget;
 use crate::stream::StreamTarget;
+use crate::ws::WsTarget;
 
 pub use grpc::GrpcTarget;
 pub use http::HttpTarget;
@@ -63,22 +64,20 @@ pub async fn build_unary_target(spec: &BenchSpec) -> Result<Box<dyn UnaryTarget>
 ///
 /// # Errors
 ///
-/// Returns [`TargetError::Unsupported`] for every non-SSE target, and
+/// Returns [`TargetError::Unsupported`] for unary target kinds, and
 /// [`TargetError::Build`] when the HTTP client or tokenizer cannot be built.
 pub fn build_stream_target(spec: &BenchSpec) -> Result<Box<dyn StreamTarget>, TargetError> {
     match spec.target.kind {
         TargetKind::Sse => Ok(Box::new(SseTarget::new(&spec.target, &spec.stream)?)),
+        TargetKind::Ws => Ok(Box::new(WsTarget::new(&spec.target, &spec.stream)?)),
         TargetKind::Http => Err(TargetError::Unsupported(String::from(
             "http is a unary target; use the unary runner",
         ))),
         TargetKind::Grpc => Err(TargetError::Unsupported(String::from(
             "grpc is a unary target; use the unary runner",
         ))),
-        TargetKind::Ws => Err(TargetError::Unsupported(String::from(
-            "websocket is a streaming target; only sse is supported by the Rust client",
-        ))),
         TargetKind::H2Bidi => Err(TargetError::Unsupported(String::from(
-            "h2_bidi is a streaming target; only sse is supported by the Rust client",
+            "h2_bidi is not yet supported by the Rust client",
         ))),
     }
 }

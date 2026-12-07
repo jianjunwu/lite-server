@@ -83,7 +83,27 @@
     ],
     [
       "bench_client::targets",
+      "bench_client::ws"
+    ],
+    [
+      "bench_client::targets",
       "liteserver_proto"
+    ],
+    [
+      "bench_client::ws",
+      "bench_client::runner"
+    ],
+    [
+      "bench_client::ws",
+      "bench_client::spec"
+    ],
+    [
+      "bench_client::ws",
+      "bench_client::stream"
+    ],
+    [
+      "bench_client::ws",
+      "bench_client::targets"
     ],
     [
       "client_protocol",

@@ -77,7 +77,7 @@ async fn run() -> Result<(), CliError> {
     spec.validate()?;
 
     let results = match spec.target.kind {
-        TargetKind::Sse => {
+        TargetKind::Sse | TargetKind::Ws => {
             let target = build_stream_target(&spec)?;
             run_spec_stream(&spec, target.as_ref()).await?
         }

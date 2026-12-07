@@ -255,6 +255,9 @@ pub enum ChunkMetaMode {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BidiOptions {
+    /// Run session-oriented bidi workloads instead of the unary stream shape.
+    #[serde(default)]
+    pub enabled: bool,
     /// How producer frames are paced relative to the consumer.
     #[serde(default)]
     pub pacing: PacingMode,
