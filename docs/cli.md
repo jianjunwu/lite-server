@@ -177,6 +177,7 @@ lite-server benchmark --model <MODEL> [OPTIONS]
 | `--grace-period` | float | 30.0 | After the deadline, wait at most N seconds for in-flight requests to drain |
 | `--rate` | float | — | Constant arrival rate in req/s (open-loop); eliminates coordinated omission at the load generator |
 | `--processes` | int | 1 | Split the client across N OS processes (each its own event loop + connection pool, one core per process). Concurrency/requests are split evenly; `--rate` is divided by N. Raw samples are merged exactly in the parent |
+| `--engine` | python\|rust\|auto | python | Measurement engine: `rust` runs the `lite-server-bench` binary, `auto` uses it when available and falls back to Python. The Rust surface is unary HTTP/gRPC, SSE/WS streams, and bidi over ws/grpc/h2; it always uses a single process |
 | `--latency-threshold` | float | — | During concurrency sweep, stop early when p99 exceeds MS |
 | `--payload` | string | `{"input": 1.0}` | Inline JSON request body |
 | `--payload-file` | path | — | JSON file with request body; repeatable, round-robin |
@@ -185,7 +186,7 @@ lite-server benchmark --model <MODEL> [OPTIONS]
 | `--max-error-rate` | float | — | Exit 99 if failed/total exceeds R (e.g. 0.01) |
 | `--max-p99` | float | — | Exit 99 if p99 latency exceeds MS milliseconds |
 | `--stream` | flag | off | Use SSE streaming endpoint `/v2/models/{m}/events` (mutually exclusive with `--bidi`) |
-| `--bidi` | flag | off | Bidi session benchmark over WS `/stream` bidi mode; payload must be a JSON array `[open, chunk1, ...]` |
+| `--bidi` | flag | off | Bidi session benchmark over WS `/stream`, gRPC `BidiStream`, or h2 `/bidi`; payload must be a JSON array `[open, chunk1, ...]` |
 | `--model-type` | llm\|tts\|stt\|generic | llm | Streaming metric interpretation semantics (`generic`: common section only) |
 | `--endpoint` | events\|decoupled | events | Streaming endpoint variant (`decoupled` → `/v2/models/{m}/decoupled`, requires `--stream`) |
 | `--transport` | sse\|ws\|grpc\|h2 | sse (ws for `--bidi`) | Streaming transport (requires `--stream` for ws/grpc). `ws` → `/stream`\|`/decoupled-stream`; `grpc` → StreamInfer\|DecoupledInfer over an insecure channel to the `--url` host:port; `h2` → `/bidi` (bidi only, h2c prior-knowledge) |
@@ -202,6 +203,14 @@ lite-server benchmark --model <MODEL> [OPTIONS]
 | `--max-ttft-ms` | float | — | Exit 99 if TTFT p99 exceeds MS (requires `--stream`) |
 | `--max-rtf` | float | — | Exit 99 if RTF p99 exceeds VAL (requires `--stream` + `--model-type tts/stt`) |
 | `--header` / `-H` | string | — | Extra request header, repeatable (`-H "Authorization: Bearer x"`); sent on every request of every transport. Names are lowercased (HTTP/2 requirement) — for `--transport grpc` headers become per-call gRPC metadata, for `ws` they become handshake `additional_headers`, for `h2` they are appended to the POST header block |
+
+**Rust benchmark client** (`--engine rust|auto`):
+
+The Rust engine lives in the internal `crates/bench-client` crate (binary `lite-server-bench`). It is not shipped in the Python wheel; build it with `cargo build -p bench-client --release`, put it on `PATH`, or set `LITESERVER_BENCH_BIN`. `--engine auto` falls back to Python when the binary is absent or the selected mode is outside its surface. `--engine rust` is a hard error instead.
+
+- Covered: unary HTTP, unary gRPC, SSE streams, WebSocket streams, and bidi sessions over WebSocket, gRPC, and h2 (including the h2 LPM framing).
+- Not covered by the Rust engine: `--payload-random`, `--processes > 1`, remote tokenizer ids (a local tokenizer file is required), h2/grpc *streaming* (StreamInfer), and `--transport grpc` unary benchmark paths exposed only through streaming flags.
+- Results use the same JSON schema; `engine` records which client produced them. The Rust client uses exact linear percentiles and the same coordinated-omission correction, so parity comparisons are meaningful; the generator is faster (single process, multi-core Tokio) and typically reports lower TTFT and higher throughput.
 
 **Measurement contract** (closed-loop: service-time; open-loop: `--rate`):
 
@@ -412,7 +421,8 @@ Resource metrics are generic (CPU/RAM, non-GPU) via the Prometheus
 | `--max-trials` | int | 64 | Cross-product cap (grid) / point-measurement cap (quick) |
 | `--duration` | float | 30.0 | Trial duration in seconds |
 | `--requests` | int | — | Run exactly N requests per trial (mutually exclusive with `--duration`) |
-| `--processes` | int | 1 | Split each trial's client across N OS processes; the worker pool is created once and reused across every trial (benchmark passthrough; see `benchmark --processes`) |
+| `--processes` | int | 1 | Split each trial's client across N OS processes; the worker pool is created once and reused across every trial (benchmark passthrough; see `benchmark --processes`). Requires the Python engine |
+| `--engine` | python\|rust\|auto | python | Measurement engine for each trial; `rust` uses the `lite-server-bench` binary for the covered transports and requires `--processes 1` |
 | `--export` | dir | — | Write per-trial JSON checkpoints + summary.json + report.md to DIR |
 | `--resume` | dir | — | Re-analyze a complete checkpoint with new constraints, or continue an interrupted run (campaign hash must match) |
 | `--reload-timeout` | float | 120.0 | Seconds to wait for Ready after ReloadModel |
@@ -434,7 +444,7 @@ Resource metrics are generic (CPU/RAM, non-GPU) via the Prometheus
 **Benchmark passthrough** (streaming/bidi scenarios, plan §2.11):
 `--stream`, `--bidi`, `--model-type`, `--endpoint`, `--transport`,
 `--payload` / `--payload-file` / `--payload-random`, `--rate`,
-`--warmup-requests`, `--header`, `--processes`, `--grace-period`, `--goodput`, `--slo-attainment`,
+`--warmup-requests`, `--header`, `--processes`, `--engine`, `--grace-period`, `--goodput`, `--slo-attainment`,
 `--tokenizer`, `--text-field`, `--pace`, `--rt-factor`, `--min-sessions`,
 `--cancel-after`, `--read-delay-ms`.
 
