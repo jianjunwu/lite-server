@@ -168,6 +168,22 @@ impl Backend for Echo {
             // Deterministic typed error used by the runtime parity suite.
             return Err(BackendError::bad_request("rejected"));
         }
+        if let Some(other) = input.get("error").and_then(Value::as_str) {
+            // Error vocabulary probe shared with the Python echo model and
+            // tests/parity/fixtures/error_matrix.json.
+            return Err(match other {
+                "bad_request" => BackendError::bad_request("bad request"),
+                "unauthorized" => BackendError::unauthorized("unauthorized"),
+                "forbidden" => BackendError::forbidden("forbidden"),
+                "not_found" => BackendError::not_found("not found"),
+                "internal" => BackendError::internal("internal"),
+                "unavailable" => BackendError::unavailable("unavailable"),
+                "not_implemented" => BackendError::not_implemented("capability"),
+                "deadline_exceeded" => BackendError::deadline_exceeded("deadline exceeded"),
+                "model_error" => BackendError::model_error(409, "conflict"),
+                _ => BackendError::bad_request(format!("unknown error probe {other}")),
+            });
+        }
         if let Some(hits) = self.hits {
             ctx.metrics.report_metric(hits, 1.0);
         }

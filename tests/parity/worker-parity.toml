@@ -219,7 +219,7 @@ id = "error_status"
 python = "HTTPException status/code/headers mapping"
 rust = "BackendError status/code/headers mapping"
 flag = "NONE"
-fixtures = ["error_status"]
+fixtures = ["error_status", "error_matrix"]
 levels = ["C0", "C1", "C2", "C3", "C4"]
 exceptions = []
 

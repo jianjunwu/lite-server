@@ -569,6 +569,37 @@ mod tests {
         let data = serde_json::json!({"other": "stuff"});
         assert!(try_parse_model_error(&data).is_none());
     }
+
+    /// The stream error face must agree with the shared error table
+    /// (`tests/parity/error-mapping.json`): every row's `error_type` maps to
+    /// the `grpc_code` recorded there. This pins the stream face only; the
+    /// unary 501 face deliberately maps to Unimplemented, a different mapping.
+    #[test]
+    fn stream_error_codes_match_the_shared_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../tests/parity/error-mapping.json"))
+                .expect("error-mapping.json is valid JSON");
+        for row in table["errors"].as_array().expect("error rows") {
+            let error_type = row["error_type"].as_str().expect("error_type");
+            let grpc_code = row["grpc_code"].as_str().expect("grpc_code");
+            let expected = match grpc_code {
+                "invalid_argument" => tonic::Code::InvalidArgument,
+                "unauthenticated" => tonic::Code::Unauthenticated,
+                "permission_denied" => tonic::Code::PermissionDenied,
+                "not_found" => tonic::Code::NotFound,
+                "internal" => tonic::Code::Internal,
+                "unavailable" => tonic::Code::Unavailable,
+                "failed_precondition" => tonic::Code::FailedPrecondition,
+                other => panic!("unmapped grpc_code {other:?}"),
+            };
+            assert_eq!(
+                error_type_to_grpc_code(error_type),
+                expected,
+                "{} must map to {grpc_code}",
+                row["id"].as_str().unwrap_or(error_type)
+            );
+        }
+    }
 }
 
 #[cfg(test)]

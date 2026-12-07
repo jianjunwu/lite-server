@@ -1,0 +1,98 @@
+{
+  "id": "error_matrix",
+  "kind": "http",
+  "capability": "error_status",
+  "comment": "C4 error vocabulary parity: each case carries an `error` selector that both echo models turn into the matching exception/constructor (lite_server.exceptions vs BackendError), and the e2e posts it to both workers and compares status plus error.type/code/message exactly. The status/type/code columns mirror tests/parity/error-mapping.json; model_error pins the caller-supplied 409 shape.",
+  "cases": [
+    {
+      "name": "bad_request",
+      "request": {"body": {"error": "bad_request"}},
+      "expect": {
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": null,
+        "message": "bad request"
+      }
+    },
+    {
+      "name": "unauthorized",
+      "request": {"body": {"error": "unauthorized"}},
+      "expect": {
+        "status": 401,
+        "error_type": "authentication_error",
+        "code": null,
+        "message": "unauthorized"
+      }
+    },
+    {
+      "name": "forbidden",
+      "request": {"body": {"error": "forbidden"}},
+      "expect": {
+        "status": 403,
+        "error_type": "permission_denied_error",
+        "code": null,
+        "message": "forbidden"
+      }
+    },
+    {
+      "name": "not_found",
+      "request": {"body": {"error": "not_found"}},
+      "expect": {
+        "status": 404,
+        "error_type": "not_found_error",
+        "code": null,
+        "message": "not found"
+      }
+    },
+    {
+      "name": "internal",
+      "request": {"body": {"error": "internal"}},
+      "expect": {
+        "status": 500,
+        "error_type": "server_error",
+        "code": null,
+        "message": "internal"
+      }
+    },
+    {
+      "name": "unavailable",
+      "request": {"body": {"error": "unavailable"}},
+      "expect": {
+        "status": 503,
+        "error_type": "service_unavailable",
+        "code": null,
+        "message": "unavailable"
+      }
+    },
+    {
+      "name": "not_implemented",
+      "request": {"body": {"error": "not_implemented"}},
+      "expect": {
+        "status": 501,
+        "error_type": "not_implemented",
+        "code": null,
+        "message": "capability is not implemented by this backend"
+      }
+    },
+    {
+      "name": "deadline_exceeded",
+      "request": {"body": {"error": "deadline_exceeded"}},
+      "expect": {
+        "status": 504,
+        "error_type": "server_error",
+        "code": "deadline_exceeded",
+        "message": "deadline exceeded"
+      }
+    },
+    {
+      "name": "model_error",
+      "request": {"body": {"error": "model_error"}},
+      "expect": {
+        "status": 409,
+        "error_type": "model_error",
+        "code": null,
+        "message": "conflict"
+      }
+    }
+  ]
+}

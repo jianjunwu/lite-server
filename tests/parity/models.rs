@@ -174,6 +174,46 @@ async fn assert_json_schema_parity(client: &reqwest::Client, base: &str) {
     }
 }
 
+/// Error vocabulary parity: each `error` selector in the fixture drives the
+/// matching Python exception or Rust constructor, and the wire status plus
+/// `error.type`/`code`/`message` must match exactly on both runtimes.
+async fn assert_error_matrix_parity(client: &reqwest::Client, base: &str) {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/error_matrix.json"))
+        .expect("error_matrix fixture is valid JSON");
+    for case in fixture["cases"].as_array().expect("fixture cases") {
+        let name = case["name"].as_str().unwrap_or("<unnamed>");
+        let body = &case["request"]["body"];
+        let expect = &case["expect"];
+        let expected_status = expect["status"].as_u64().expect("expect status") as u16;
+        for model in ["py_echo", "rust_echo"] {
+            let response = client
+                .post(format!("{base}/v2/models/{model}/infer"))
+                .json(body)
+                .send()
+                .await
+                .expect("error matrix request");
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("error matrix response body");
+            assert_eq!(status, expected_status, "{model}/{name} status: {text}");
+            let wire: Value = serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("{model}/{name} error JSON {error}: {text}"));
+            let error = &wire["error"];
+            assert_eq!(
+                error["type"], expect["error_type"],
+                "{model}/{name} error.type: {text}"
+            );
+            assert_eq!(
+                error["code"], expect["code"],
+                "{model}/{name} error.code: {text}"
+            );
+            assert_eq!(
+                error["message"], expect["message"],
+                "{model}/{name} error.message: {text}"
+            );
+        }
+    }
+}
+
 /// ctx.stage / ctx.stream_stats parity: both echo models expose the stage
 /// tags (`include_stage`) and the last closed uni-stream's stats
 /// (`include_stream_stats`) through opt-in probes, so the fixture pins the
@@ -351,7 +391,10 @@ import numpy as np
 
 from lite_server import Callback, ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI
 from lite_server.callbacks import JsonSchemaValidator
-from lite_server.exceptions import HTTPException
+from lite_server.exceptions import (
+    BadRequestError, ForbiddenError, HTTPException, InternalServerError,
+    NotFoundError, ServiceUnavailableError, UnauthorizedError,
+)
 from lite_server.response import (
     HTMLResponse, PlainTextResponse, RedirectResponse, encode_tensor,
 )
@@ -457,6 +500,40 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
                     out["predict_stage"] = item_ctx.stage if item_ctx else None
                 outputs.append(out)
             return outputs
+        err = x.get("error")
+        if isinstance(err, str) and err:
+            # Error vocabulary probe shared with the Rust echo-worker and
+            # tests/parity/fixtures/error_matrix.json.
+            if err == "bad_request":
+                raise BadRequestError("bad request")
+            if err == "unauthorized":
+                raise UnauthorizedError("unauthorized")
+            if err == "forbidden":
+                raise ForbiddenError("forbidden")
+            if err == "not_found":
+                raise NotFoundError("not found")
+            if err == "internal":
+                raise InternalServerError("internal")
+            if err == "unavailable":
+                raise ServiceUnavailableError("unavailable")
+            if err == "not_implemented":
+                raise HTTPException(
+                    501,
+                    "capability is not implemented by this backend",
+                    error_type="not_implemented",
+                )
+            if err == "deadline_exceeded":
+                raise HTTPException(
+                    504,
+                    "deadline exceeded",
+                    error_type="server_error",
+                    code="deadline_exceeded",
+                )
+            if err == "model_error":
+                raise HTTPException(409, "conflict")
+            raise HTTPException(
+                400, f"unknown error probe {err}", error_type="invalid_request_error"
+            )
         if x.get("reject"):
             raise HTTPException(400, "rejected", error_type="invalid_request_error")
         if x.get("probe_invalid_output"):
