@@ -145,7 +145,7 @@ impl ServerProxy {
     ///
     /// # Errors
     ///
-    /// - `invalid_request` when the target is this worker's own model version
+    /// - `bad_request` when the target is this worker's own model version
     ///   (rejected before sending to avoid a single-worker deadlock);
     /// - `unavailable` when the worker has no loopback base or the loopback
     ///   connection or request fails;
@@ -160,7 +160,7 @@ impl ServerProxy {
     ) -> Result<WorkerResponse, BackendError> {
         self.ensure_available("infer")?;
         if model == self.model && (version.is_none() || version == self.version.as_deref()) {
-            return Err(BackendError::invalid_request(
+            return Err(BackendError::bad_request(
                 "server_proxy.infer: a route handler must not infer its own model version \
                  (single-worker deadlock); call the backend method directly",
             ));
@@ -514,9 +514,9 @@ lite_queue_depth 4.5
         let error = proxy.list_models().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unavailable);
         assert!(
-            error.message().contains("--server-http"),
+            error.detail().contains("--server-http"),
             "{}",
-            error.message()
+            error.detail()
         );
 
         let error = proxy.get_model("m").await.unwrap_err();

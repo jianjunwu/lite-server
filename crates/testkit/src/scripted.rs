@@ -153,7 +153,7 @@ impl ChatBackend for ScriptedOpenAiBackend {
         _ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<CompletionChunk, BackendError>> {
         Box::pin(futures::stream::once(async {
-            Err(BackendError::unsupported("fixture completion stream"))
+            Err(BackendError::not_implemented("fixture completion stream"))
         }))
     }
 

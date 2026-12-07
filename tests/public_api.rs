@@ -33,11 +33,15 @@ fn public_paths_and_constructors_are_stable() {
 
     // Non-exhaustive error/status enums: a downstream match must carry a
     // wildcard arm, and a known variant must not fall through to it.
-    let wire = match worker_sdk::ErrorKind::Unavailable {
-        worker_sdk::ErrorKind::Unavailable => "server_error",
-        _ => "unexpected",
+    let matched = match worker_sdk::ErrorKind::Unavailable {
+        worker_sdk::ErrorKind::Unavailable => true,
+        _ => false,
     };
-    assert_eq!(wire, "server_error");
+    assert!(matched);
+    assert_eq!(
+        worker_sdk::ErrorKind::Unavailable.error_type(),
+        "service_unavailable"
+    );
     let routable = matches!(
         lite_server::registry::types::WorkerStatus::Ready,
         lite_server::registry::types::WorkerStatus::Ready

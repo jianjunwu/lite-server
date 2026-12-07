@@ -115,17 +115,17 @@ impl<O> DecoupledSender<O> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` when the stream was cancelled before the send, or
+    /// `bad_request` when the stream was cancelled before the send, or
     /// when the runtime already closed the channel (the stream is over and
     /// the item is dropped).
     pub async fn send(&self, output: O) -> Result<(), BackendError> {
         if self.cancellation.is_cancelled() {
-            return Err(BackendError::invalid_request("stream cancelled"));
+            return Err(BackendError::bad_request("stream cancelled"));
         }
         self.tx
             .send(DecoupledEvent::Item(output))
             .await
-            .map_err(|_| BackendError::invalid_request("stream closed by runtime"))
+            .map_err(|_| BackendError::bad_request("stream closed by runtime"))
     }
 
     /// End the stream: the runtime emits the terminal Done frame after the
@@ -133,17 +133,17 @@ impl<O> DecoupledSender<O> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` when the stream was cancelled before the close, or
+    /// `bad_request` when the stream was cancelled before the close, or
     /// when the runtime already closed the channel (the close signal is
     /// dropped; the stream is over either way).
     pub async fn close(&self) -> Result<(), BackendError> {
         if self.cancellation.is_cancelled() {
-            return Err(BackendError::invalid_request("stream cancelled"));
+            return Err(BackendError::bad_request("stream cancelled"));
         }
         self.tx
             .send(DecoupledEvent::Close)
             .await
-            .map_err(|_| BackendError::invalid_request("stream closed by runtime"))
+            .map_err(|_| BackendError::bad_request("stream closed by runtime"))
     }
 
     /// Fail the stream: the runtime emits an error frame and closes it.
@@ -285,12 +285,12 @@ impl<O> BidiSender<O> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` when the session was cancelled before the send, or
+    /// `bad_request` when the session was cancelled before the send, or
     /// when the runtime already closed the channel (the session is over and
     /// the item is dropped).
     pub async fn send(&self, output: O) -> Result<(), BackendError> {
         if self.cancellation.is_cancelled() {
-            return Err(BackendError::invalid_request("session cancelled"));
+            return Err(BackendError::bad_request("session cancelled"));
         }
         self.tx
             .send(BidiEvent::Item {
@@ -298,7 +298,7 @@ impl<O> BidiSender<O> {
                 counted: self.counted.load(Ordering::Relaxed),
             })
             .await
-            .map_err(|_| BackendError::invalid_request("session closed by runtime"))
+            .map_err(|_| BackendError::bad_request("session closed by runtime"))
     }
 
     /// End the session: the runtime runs `on_close` once more and then emits
@@ -306,17 +306,17 @@ impl<O> BidiSender<O> {
     ///
     /// # Errors
     ///
-    /// `invalid_request` when the session was cancelled before the close, or
+    /// `bad_request` when the session was cancelled before the close, or
     /// when the runtime already closed the channel (the close signal is
     /// dropped; the session is over either way).
     pub async fn close(&self) -> Result<(), BackendError> {
         if self.cancellation.is_cancelled() {
-            return Err(BackendError::invalid_request("session cancelled"));
+            return Err(BackendError::bad_request("session cancelled"));
         }
         self.tx
             .send(BidiEvent::Close)
             .await
-            .map_err(|_| BackendError::invalid_request("session closed by runtime"))
+            .map_err(|_| BackendError::bad_request("session closed by runtime"))
     }
 
     /// Fail the session: the runtime emits an error frame and closes it.
@@ -441,11 +441,11 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let sender = BidiSender::<u8>::new(tx, Cancellation::default());
         sender
-            .error(BackendError::invalid_request("boom"))
+            .error(BackendError::bad_request("boom"))
             .await
             .expect("error() reports delivery, not the session failure");
         match rx.recv().await {
-            Some(BidiEvent::Error(error)) => assert_eq!(error.message(), "boom"),
+            Some(BidiEvent::Error(error)) => assert_eq!(error.detail(), "boom"),
             _ => panic!("expected an error event"),
         }
     }

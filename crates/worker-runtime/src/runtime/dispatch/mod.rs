@@ -185,11 +185,11 @@ impl<B: Backend> RuntimeState<B> {
             }
             Some(pb::request::Payload::CbAdd(_)) => Outcome::Reply(error_response(
                 uid,
-                &BackendError::unsupported("continuous batching"),
+                &BackendError::not_implemented("continuous batching"),
             )),
             None => Outcome::Reply(error_response(
                 uid,
-                &BackendError::invalid_request("request has no payload"),
+                &BackendError::bad_request("request has no payload"),
             )),
         }
     }
@@ -440,7 +440,7 @@ fn inbound_payload(data: Bytes, headers: &Headers) -> Result<InboundPayload, Bac
             if header_len > 0 && header_len <= data.len() {
                 let head: serde_json::Value =
                     serde_json::from_slice(&data[..header_len]).map_err(|e| {
-                        BackendError::invalid_request(format!(
+                        BackendError::bad_request(format!(
                             "invalid JSON in Triton binary head: {e}"
                         ))
                     })?;
@@ -459,7 +459,7 @@ fn inbound_payload(data: Bytes, headers: &Headers) -> Result<InboundPayload, Bac
             serde_json::Value::Object(Default::default())
         } else {
             serde_json::from_slice(&data).map_err(|e| {
-                BackendError::invalid_request(format!("invalid JSON in request body: {e}"))
+                BackendError::bad_request(format!("invalid JSON in request body: {e}"))
                     .with_code("invalid_json")
             })?
         };
@@ -488,9 +488,8 @@ fn route_payload(data: &Bytes, headers: &Headers) -> Result<InboundPayload, Back
     let value = if data.is_empty() {
         serde_json::Value::Object(Default::default())
     } else {
-        serde_json::from_slice(data).map_err(|e| {
-            BackendError::invalid_request(format!("invalid JSON in request body: {e}"))
-        })?
+        serde_json::from_slice(data)
+            .map_err(|e| BackendError::bad_request(format!("invalid JSON in request body: {e}")))?
     };
     Ok(InboundPayload::Json(value))
 }
@@ -549,7 +548,7 @@ fn split_binary_inputs(
         Vec::new()
     } else {
         serde_json::from_value(head["inputs"].clone()).map_err(|_| {
-            BackendError::invalid_request("Triton Binary request head must contain an inputs array")
+            BackendError::bad_request("Triton Binary request head must contain an inputs array")
         })?
     };
 
@@ -564,28 +563,28 @@ fn split_binary_inputs(
             continue;
         };
         if size < 0 {
-            return Err(BackendError::invalid_request(format!(
+            return Err(BackendError::bad_request(format!(
                 "invalid binary_data_size: {size}"
             )));
         }
         let Some(name) = input.name.filter(|name| !name.is_empty()) else {
-            return Err(BackendError::invalid_request(
+            return Err(BackendError::bad_request(
                 "input with binary_data_size must declare a name",
             ));
         };
         if !seen.insert(name.clone()) {
-            return Err(BackendError::invalid_request(format!(
+            return Err(BackendError::bad_request(format!(
                 "duplicate binary input name {name:?}"
             )));
         }
         total = total
             .checked_add(size as usize)
-            .ok_or_else(|| BackendError::invalid_request("binary_data_size sum overflow"))?;
+            .ok_or_else(|| BackendError::bad_request("binary_data_size sum overflow"))?;
         sizes.push((name, size as usize));
     }
 
     if total != tail.len() {
-        return Err(BackendError::invalid_request(format!(
+        return Err(BackendError::bad_request(format!(
             "binary_data_size sum {total} does not match binary tail length {}",
             tail.len()
         )));
@@ -673,8 +672,8 @@ fn error_frame(uid: String, error: &BackendError, headers: Headers) -> pb::Respo
     let status_code = error.status_code().unwrap_or(500);
     let body = serde_json::json!({
         "error": {
-            "type": error.kind().wire_type(),
-            "message": error.message(),
+            "type": error.error_type(),
+            "message": error.detail(),
             "code": error.code(),
             "param": error.param(),
         }
@@ -748,8 +747,8 @@ fn batch_item_error(
     let status_code = error.status_code().unwrap_or(500);
     let body = serde_json::json!({
         "error": {
-            "type": error.kind().wire_type(),
-            "message": error.message(),
+            "type": error.error_type(),
+            "message": error.detail(),
             "code": error.code(),
             "param": error.param(),
         }
@@ -890,8 +889,8 @@ fn stream_done_frame(stream_id: &str, metrics: Option<pb::Metrics>) -> pb::Respo
 pub(crate) fn stream_error_response(stream_id: String, error: &BackendError) -> pb::Response {
     let body = serde_json::json!({
         "error": {
-            "type": error.kind().wire_type(),
-            "message": error.message(),
+            "type": error.error_type(),
+            "message": error.detail(),
             "code": error.code(),
             "param": error.param(),
         }
@@ -903,7 +902,7 @@ pub(crate) fn stream_error_response(stream_id: String, error: &BackendError) -> 
             stream_id,
             payload: Some(pb::stream_response::Payload::Error(pb::StreamError {
                 message: serde_json::to_string(&body)
-                    .unwrap_or_else(|_| error.message().to_string()),
+                    .unwrap_or_else(|_| error.detail().to_string()),
             })),
         })),
     }
@@ -993,7 +992,7 @@ fn snapshot_metrics(snapshot: worker_sdk::metrics::MetricsSnapshot) -> pb::Metri
 /// Decode one frame. Exposed for the socket loop.
 pub(crate) fn decode_frame(bytes: &[u8]) -> Result<pb::Request, BackendError> {
     pb::Request::decode(bytes)
-        .map_err(|e| BackendError::invalid_request(format!("protobuf parse: {e}")))
+        .map_err(|e| BackendError::bad_request(format!("protobuf parse: {e}")))
 }
 
 #[cfg(test)]
@@ -1084,7 +1083,7 @@ mod tests {
         });
         let error = split_binary_inputs(&head, b"hi").unwrap_err();
         assert_eq!(error.status_code(), Some(400));
-        assert!(error.message().contains("does not match"), "{error}");
+        assert!(error.detail().contains("does not match"), "{error}");
     }
 
     #[test]
@@ -1103,14 +1102,14 @@ mod tests {
         let headers = Headers::new();
         let error = inbound_payload(Bytes::from_static(b"{oops"), &headers).unwrap_err();
         assert_eq!(error.status_code(), Some(400));
-        assert!(error.message().contains("invalid JSON"), "{error}");
+        assert!(error.detail().contains("invalid JSON"), "{error}");
     }
 
     #[test]
     fn error_frame_matches_python_shape() {
         let response = error_response(
             "u".to_string(),
-            &BackendError::model_error(422, "too_long", "nope", Headers::new()),
+            &BackendError::model_error(422, "nope").with_code("too_long"),
         );
         let Some(pb::response::Payload::Single(single)) = response.payload else {
             panic!("expected single");
@@ -1125,7 +1124,7 @@ mod tests {
 
     #[test]
     fn error_frames_emit_the_optional_param() {
-        let error = BackendError::invalid_request("bad shape").with_param("inputs[0].shape");
+        let error = BackendError::bad_request("bad shape").with_param("inputs[0].shape");
 
         let response = error_response("u".to_string(), &error);
         let Some(pb::response::Payload::Single(single)) = response.payload else {

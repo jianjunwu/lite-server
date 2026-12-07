@@ -32,11 +32,11 @@ pub const INVALID_TRITON_BINARY_HEAD: &str = "invalid_triton_binary_head";
 pub const INVALID_ENVELOPE: &str = "invalid_envelope";
 
 fn invalid_head(message: String) -> BackendError {
-    BackendError::invalid_request(message).with_code(INVALID_TRITON_BINARY_HEAD)
+    BackendError::bad_request(message).with_code(INVALID_TRITON_BINARY_HEAD)
 }
 
 fn invalid_envelope(message: String) -> BackendError {
-    BackendError::invalid_request(message).with_code(INVALID_ENVELOPE)
+    BackendError::bad_request(message).with_code(INVALID_ENVELOPE)
 }
 
 /// KServe V2 tensor datatype (the Python `_NP_DTYPE` key set).
@@ -396,7 +396,7 @@ pub fn parse_payload(
 ///
 /// # Errors
 ///
-/// Returns `BackendError::invalid_request` (400) with code
+/// Returns `BackendError::bad_request` (400) with code
 /// [`INVALID_TRITON_BINARY_HEAD`] when an input is missing its datatype, the
 /// datatype is unknown, the shape is not an array of non-negative integers,
 /// the byte length is not a multiple of the itemsize, the shape product
@@ -578,7 +578,7 @@ impl TensorOutput {
     ///
     /// # Errors
     ///
-    /// Returns `BackendError::invalid_request` (400) with code
+    /// Returns `BackendError::bad_request` (400) with code
     /// [`INVALID_ENVELOPE`] when the shape product overflows or does not
     /// match the flat data length, or a `BYTES` element is not a JSON string
     /// (the core's binary encoder accepts only strings for `BYTES`).

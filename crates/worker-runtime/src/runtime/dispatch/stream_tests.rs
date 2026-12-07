@@ -325,7 +325,7 @@ impl worker_backend::chat::ChatBackend for OpenAiProbe {
         _request: ChatRequest,
         _ctx: &'a RequestContext,
     ) -> worker_backend::chat::OpenAiFuture<'a, worker_protocol::ChatResponse> {
-        async { Err(BackendError::unsupported("chat")) }.boxed()
+        async { Err(BackendError::not_implemented("chat")) }.boxed()
     }
 
     fn chat_stream<'a>(

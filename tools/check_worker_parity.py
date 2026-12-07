@@ -24,6 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX_PATH = ROOT / "tests" / "parity" / "worker-parity.toml"
+ERROR_MAPPING_PATH = ROOT / "tests" / "parity" / "error-mapping.json"
 FIXTURE_DIR = ROOT / "tests" / "parity" / "fixtures"
 DOCS_PATH = ROOT / "docs" / "worker-parity.md"
 
@@ -106,6 +107,40 @@ SKIP_SCAN_GLOBS = (
 )
 SKIP_MARKERS = ("#[ignore", "@pytest.mark.skip", "pytest.mark.skipif")
 PARITY_EXCEPTION_MARKER = "parity-exception:"
+
+# The shared error-class table. Rust constructors and Python exception classes
+# both read this file; the closed id set here is the vocabulary contract.
+ERROR_FIELDS = {
+    "id",
+    "python_class",
+    "rust_constructor",
+    "status",
+    "error_type",
+    "code",
+    "grpc_code",
+}
+ERROR_IDS = {
+    "bad_request",
+    "unauthorized",
+    "forbidden",
+    "not_found",
+    "internal",
+    "unavailable",
+    "not_implemented",
+    "deadline_exceeded",
+    "model_error",
+}
+# Rows whose host language has no native class of its own.
+NULL_PYTHON_CLASS_IDS = {"not_implemented", "deadline_exceeded"}
+GRPC_CODES = {
+    "invalid_argument",
+    "unauthenticated",
+    "permission_denied",
+    "not_found",
+    "internal",
+    "unavailable",
+    "failed_precondition",
+}
 
 
 def load_matrix(path: Path = MATRIX_PATH) -> dict:
@@ -232,7 +267,100 @@ def scan_unregistered_skips(root: Path = ROOT) -> list[str]:
     return errors
 
 
-def render_docs(matrix: dict) -> str:
+def load_errors(path: Path = ERROR_MAPPING_PATH) -> dict:
+    with path.open(encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def validate_errors(document: dict) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(document, dict):
+        return ["error table is not a JSON object"]
+    if document.get("version") != 1:
+        errors.append("error table version must be 1")
+    rows = document.get("errors")
+    if not isinstance(rows, list) or not rows:
+        return errors + ["error table has no errors"]
+
+    ids: list[str] = []
+    by_id: dict[str, dict] = {}
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            errors.append(f"error row {index}: row is not an object")
+            continue
+        where = f"error row {index} ({row.get('id', '<missing>')})"
+
+        unknown = set(row) - ERROR_FIELDS
+        for field in sorted(unknown):
+            errors.append(f"{where}: unknown field {field!r}")
+        for field in sorted(ERROR_FIELDS - set(row)):
+            errors.append(f"{where}: missing field {field!r}")
+
+        row_id = row.get("id")
+        if not isinstance(row_id, str) or not row_id:
+            errors.append(f"{where}: id must be a non-empty string")
+        elif row_id in ids:
+            errors.append(f"{where}: duplicate id")
+        else:
+            ids.append(row_id)
+            by_id[row_id] = row
+
+        python_class = row.get("python_class")
+        if row_id in NULL_PYTHON_CLASS_IDS:
+            if python_class is not None:
+                errors.append(
+                    f"{where}: python_class must be null for a host-specific row"
+                )
+        elif not isinstance(python_class, str) or not python_class:
+            errors.append(f"{where}: python_class must be a non-empty string")
+
+        rust_constructor = row.get("rust_constructor")
+        if not isinstance(rust_constructor, str) or not rust_constructor:
+            errors.append(f"{where}: rust_constructor must be a non-empty string")
+
+        error_type = row.get("error_type")
+        if not isinstance(error_type, str) or not error_type:
+            errors.append(f"{where}: error_type must be a non-empty string")
+
+        status = row.get("status")
+        if row_id == "model_error":
+            if status is not None:
+                errors.append(f"{where}: status must be null for a caller-supplied row")
+        elif not isinstance(status, int) or isinstance(status, bool):
+            errors.append(f"{where}: status must be an integer")
+
+        code = row.get("code")
+        if code is not None and (not isinstance(code, str) or not code):
+            errors.append(f"{where}: code must be null or a non-empty string")
+
+        grpc_code = row.get("grpc_code")
+        if grpc_code not in GRPC_CODES:
+            errors.append(f"{where}: unknown grpc_code {grpc_code!r}")
+
+    missing = ERROR_IDS - set(ids)
+    if missing:
+        errors.append(f"error table misses ids: {sorted(missing)}")
+    extra = set(ids) - ERROR_IDS
+    if extra:
+        errors.append(f"error table has unknown ids: {sorted(extra)}")
+
+    # Pinned so a cleanup cannot "unify" the pre-dispatch 504 shape with the
+    # mid-stream deadline frame, which uses the bare `deadline_exceeded` type.
+    deadline = by_id.get("deadline_exceeded")
+    if deadline is not None:
+        if deadline.get("error_type") != "server_error":
+            errors.append("deadline_exceeded: error_type must remain server_error")
+        if deadline.get("code") != "deadline_exceeded":
+            errors.append("deadline_exceeded: code must remain deadline_exceeded")
+
+    return errors
+
+
+def _cell(value) -> str:
+    return "-" if value is None else str(value)
+
+
+def render_docs(matrix: dict, errors: dict | None = None) -> str:
     rows = sorted(matrix.get("capability", []), key=lambda row: row["id"])
     lines = [
         "# Worker Parity Matrix",
@@ -250,6 +378,26 @@ def render_docs(matrix: dict) -> str:
             f"| `{row['id']}` | {row['python']} | {row['rust']} | "
             f"`{row['flag']}` | {levels} | {exceptions} |"
         )
+    if errors is not None:
+        lines.append("")
+        lines.append("## Error Classes")
+        lines.append("")
+        lines.append(
+            "Generated from `tests/parity/error-mapping.json`; Python classes "
+            "and Rust constructors both read this table."
+        )
+        lines.append("")
+        lines.append(
+            "| ID | Python class | Rust constructor | Status | Wire type | Code | gRPC code |"
+        )
+        lines.append("|---|---|---|---|---|---|---|")
+        for row in errors.get("errors", []):
+            lines.append(
+                f"| `{row['id']}` | {_cell(row.get('python_class'))} | "
+                f"`{row['rust_constructor']}` | {_cell(row.get('status'))} | "
+                f"`{row['error_type']}` | {_cell(row.get('code'))} | "
+                f"`{row['grpc_code']}` |"
+            )
     lines.append("")
     return "\n".join(lines)
 
@@ -265,13 +413,14 @@ def main(argv: list[str] | None = None) -> int:
 
     matrix = load_matrix()
     fixtures = load_fixtures()
-    errors = validate(matrix, fixtures)
+    error_table = load_errors()
+    errors = validate(matrix, fixtures) + validate_errors(error_table)
     if errors:
         for error in errors:
             print(f"check-worker-parity: {error}", file=sys.stderr)
         return 1
 
-    table = render_docs(matrix)
+    table = render_docs(matrix, error_table)
     if args.write:
         DOCS_PATH.write_text(table, encoding="utf-8")
         print(f"check-worker-parity: wrote {DOCS_PATH.relative_to(ROOT)}")
@@ -294,7 +443,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"check-worker-parity: {len(matrix['capability'])} capabilities, "
-        f"{len(fixtures)} fixtures, matrix and docs fresh"
+        f"{len(fixtures)} fixtures, {len(error_table['errors'])} error classes, "
+        "matrix and docs fresh"
     )
     return 0
 

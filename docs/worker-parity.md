@@ -35,3 +35,19 @@ Generated from `tests/parity/worker-parity.toml` by
 | `stream` | LitAPI.stream_predict | Backend::stream | `STREAM` | C0, C1, C2, C3, C4 | - |
 | `tensor_raw` | encode_tensor | worker_sdk::encode_tensor | `NONE` | C0, C4 | - |
 | `unary` | LitAPI.decode_request / predict / encode_response | Backend::decode_request / predict / encode_response | `UNARY` | C0, C1, C2, C3, C4 | - |
+
+## Error Classes
+
+Generated from `tests/parity/error-mapping.json`; Python classes and Rust constructors both read this table.
+
+| ID | Python class | Rust constructor | Status | Wire type | Code | gRPC code |
+|---|---|---|---|---|---|---|
+| `bad_request` | BadRequestError | `bad_request` | 400 | `invalid_request_error` | - | `invalid_argument` |
+| `unauthorized` | UnauthorizedError | `unauthorized` | 401 | `authentication_error` | - | `unauthenticated` |
+| `forbidden` | ForbiddenError | `forbidden` | 403 | `permission_denied_error` | - | `permission_denied` |
+| `not_found` | NotFoundError | `not_found` | 404 | `not_found_error` | - | `not_found` |
+| `internal` | InternalServerError | `internal` | 500 | `server_error` | - | `internal` |
+| `unavailable` | ServiceUnavailableError | `unavailable` | 503 | `service_unavailable` | - | `unavailable` |
+| `not_implemented` | - | `not_implemented` | 501 | `not_implemented` | - | `failed_precondition` |
+| `deadline_exceeded` | - | `deadline_exceeded` | 504 | `server_error` | deadline_exceeded | `internal` |
+| `model_error` | HTTPException | `model_error` | - | `model_error` | - | `invalid_argument` |

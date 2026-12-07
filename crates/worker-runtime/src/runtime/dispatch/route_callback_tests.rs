@@ -55,12 +55,9 @@ impl Backend for RouteProbe {
         _ctx: &RequestContext,
     ) -> Result<Self::Output, BackendError> {
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
-            return Err(BackendError::model_error(
-                422,
-                "rejected",
-                "predict rejected",
-                Self::reject_headers(),
-            ));
+            return Err(BackendError::model_error(422, "predict rejected")
+                .with_code("rejected")
+                .with_headers(Self::reject_headers()));
         }
         Ok(input)
     }
@@ -132,12 +129,9 @@ impl Backend for RouteProbe {
                     .map_err(|error| BackendError::internal(error.to_string()))?;
                 Ok(RouteResponse::Unary(response))
             }
-            "/probe/fail" => Err(BackendError::model_error(
-                422,
-                "rejected",
-                "route rejected",
-                Self::reject_headers(),
-            )),
+            "/probe/fail" => Err(BackendError::model_error(422, "route rejected")
+                .with_code("rejected")
+                .with_headers(Self::reject_headers())),
             "/probe/stream" => {
                 let first = WorkerResponse::json(&json!({"chunk": 0}))
                     .map_err(|error| BackendError::internal(error.to_string()))?

@@ -57,7 +57,7 @@ impl Backend for StageBackend {
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            return Err(BackendError::invalid_request("decode rejected"));
+            return Err(BackendError::bad_request("decode rejected"));
         }
         Ok(value)
     }
@@ -69,12 +69,7 @@ impl Backend for StageBackend {
     ) -> Result<Self::Output, BackendError> {
         self.log("predict", ctx);
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
-            return Err(BackendError::model_error(
-                422,
-                "rejected",
-                "rejected by model",
-                Default::default(),
-            ));
+            return Err(BackendError::model_error(422, "rejected by model").with_code("rejected"));
         }
         Ok(input)
     }

@@ -79,11 +79,11 @@ impl<B: Backend> RuntimeState<B> {
         meta: RequestMeta,
     ) -> pb::Response {
         let Some(adapter) = self.openai.as_ref() else {
-            return error_response(uid, &BackendError::unsupported("the OpenAI surface"));
+            return error_response(uid, &BackendError::not_implemented("the OpenAI surface"));
         };
         let ctx = self.request_context(meta);
         let invalid = |error: serde_json::Error| {
-            BackendError::invalid_request(format!("invalid {operation} request: {error}"))
+            BackendError::bad_request(format!("invalid {operation} request: {error}"))
         };
         let response = match operation {
             "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
@@ -118,7 +118,7 @@ impl<B: Backend> RuntimeState<B> {
                     }),
                 Err(error) => Err(invalid(error)),
             },
-            other => Err(BackendError::unsupported(other)),
+            other => Err(BackendError::not_implemented(other)),
         };
         match response {
             Ok(bytes) => ok_response(

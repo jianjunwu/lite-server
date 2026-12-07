@@ -193,7 +193,7 @@ fn best_error(validator: &jsonschema::Validator, value: &Value) -> Option<(Strin
 /// raw segments without RFC 6901 escaping (a key `a/b` renders `body/a/b`),
 /// so the crate's escaped pointer is unescaped segment by segment.
 fn reject(message: &str, path: &str) -> BackendError {
-    BackendError::invalid_request(message).with_param(param_for(path))
+    BackendError::bad_request(message).with_param(param_for(path))
 }
 
 fn param_for(path: &str) -> String {
@@ -469,10 +469,10 @@ mod tests {
         let mut request = json_request(json!({"schema_probe": true}));
         let error = before(&validator, &mut request).unwrap_err();
         assert_eq!(error.status_code(), Some(400));
-        assert_eq!(error.kind(), worker_sdk::error::ErrorKind::InvalidRequest);
+        assert_eq!(error.kind(), worker_sdk::error::ErrorKind::BadRequest);
         assert_eq!(error.code(), None);
         assert_eq!(error.param(), Some("body"));
-        assert!(error.message().contains("prompt"), "{}", error.message());
+        assert!(error.detail().contains("prompt"), "{}", error.detail());
     }
 
     #[test]

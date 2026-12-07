@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "errors": [
+    {
+      "id": "bad_request",
+      "python_class": "BadRequestError",
+      "rust_constructor": "bad_request",
+      "status": 400,
+      "error_type": "invalid_request_error",
+      "code": null,
+      "grpc_code": "invalid_argument"
+    },
+    {
+      "id": "unauthorized",
+      "python_class": "UnauthorizedError",
+      "rust_constructor": "unauthorized",
+      "status": 401,
+      "error_type": "authentication_error",
+      "code": null,
+      "grpc_code": "unauthenticated"
+    },
+    {
+      "id": "forbidden",
+      "python_class": "ForbiddenError",
+      "rust_constructor": "forbidden",
+      "status": 403,
+      "error_type": "permission_denied_error",
+      "code": null,
+      "grpc_code": "permission_denied"
+    },
+    {
+      "id": "not_found",
+      "python_class": "NotFoundError",
+      "rust_constructor": "not_found",
+      "status": 404,
+      "error_type": "not_found_error",
+      "code": null,
+      "grpc_code": "not_found"
+    },
+    {
+      "id": "internal",
+      "python_class": "InternalServerError",
+      "rust_constructor": "internal",
+      "status": 500,
+      "error_type": "server_error",
+      "code": null,
+      "grpc_code": "internal"
+    },
+    {
+      "id": "unavailable",
+      "python_class": "ServiceUnavailableError",
+      "rust_constructor": "unavailable",
+      "status": 503,
+      "error_type": "service_unavailable",
+      "code": null,
+      "grpc_code": "unavailable"
+    },
+    {
+      "id": "not_implemented",
+      "python_class": null,
+      "rust_constructor": "not_implemented",
+      "status": 501,
+      "error_type": "not_implemented",
+      "code": null,
+      "grpc_code": "failed_precondition"
+    },
+    {
+      "id": "deadline_exceeded",
+      "python_class": null,
+      "rust_constructor": "deadline_exceeded",
+      "status": 504,
+      "error_type": "server_error",
+      "code": "deadline_exceeded",
+      "grpc_code": "internal"
+    },
+    {
+      "id": "model_error",
+      "python_class": "HTTPException",
+      "rust_constructor": "model_error",
+      "status": null,
+      "error_type": "model_error",
+      "code": null,
+      "grpc_code": "invalid_argument"
+    }
+  ]
+}

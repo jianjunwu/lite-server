@@ -91,7 +91,7 @@ pub trait Backend: Send + Sync + 'static {
         _inputs: Vec<Self::Input>,
         _ctx: &BatchContext<'_>,
     ) -> impl Future<Output = Result<Self::BatchedInput, BackendError>> + Send {
-        async { Err(BackendError::unsupported("batch")) }
+        async { Err(BackendError::not_implemented("batch")) }
     }
 
     fn predict_batch(
@@ -99,7 +99,7 @@ pub trait Backend: Send + Sync + 'static {
         _input: Self::BatchedInput,
         _ctx: &BatchContext<'_>,
     ) -> impl Future<Output = Result<Self::BatchedOutput, BackendError>> + Send {
-        async { Err(BackendError::unsupported("predict_batch")) }
+        async { Err(BackendError::not_implemented("predict_batch")) }
     }
 
     fn unbatch(
@@ -107,7 +107,7 @@ pub trait Backend: Send + Sync + 'static {
         _output: Self::BatchedOutput,
         _ctx: &BatchContext<'_>,
     ) -> impl Future<Output = Result<Vec<Self::Output>, BackendError>> + Send {
-        async { Err(BackendError::unsupported("unbatch")) }
+        async { Err(BackendError::not_implemented("unbatch")) }
     }
 
     // Regular streaming; the runtime encodes each yielded output.
@@ -118,7 +118,7 @@ pub trait Backend: Send + Sync + 'static {
         _ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
         Box::pin(futures::stream::once(async {
-            Err::<Self::Output, BackendError>(BackendError::unsupported("stream"))
+            Err::<Self::Output, BackendError>(BackendError::not_implemented("stream"))
         }))
     }
 
@@ -130,7 +130,7 @@ pub trait Backend: Send + Sync + 'static {
         _ctx: &RequestContext,
         _sender: DecoupledSender<Self::Output>,
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
-        async { Err(BackendError::unsupported("predict_decoupled")) }
+        async { Err(BackendError::not_implemented("predict_decoupled")) }
     }
 
     // Bidi streaming; one session per connection.
@@ -141,14 +141,14 @@ pub trait Backend: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Implementations return an error (typically `unsupported` or
-    /// `invalid_request`) when the connection cannot be served; the runtime
+    /// Implementations return an error (typically `not_implemented` or
+    /// `bad_request`) when the connection cannot be served; the runtime
     /// renders it as the session's terminal error frame.
     fn bidi(
         &self,
         _ctx: &RequestContext,
     ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
-        Err(BackendError::unsupported("bidi"))
+        Err(BackendError::not_implemented("bidi"))
     }
 
     // Continuous batching.
@@ -161,7 +161,7 @@ pub trait Backend: Send + Sync + 'static {
         _input: &Self::Input,
         _ctx: &RequestContext,
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
-        async { Err(BackendError::unsupported("prefill")) }
+        async { Err(BackendError::not_implemented("prefill")) }
     }
 
     /// Generate one token per active sequence. Tokens are raw bytes because
@@ -178,7 +178,7 @@ pub trait Backend: Send + Sync + 'static {
         &mut self,
         _active: &mut [ActiveSequence<Self::Input>],
     ) -> impl Future<Output = Result<Vec<Bytes>, BackendError>> + Send {
-        async { Err(BackendError::unsupported("step")) }
+        async { Err(BackendError::not_implemented("step")) }
     }
 
     fn has_finished(
@@ -199,7 +199,7 @@ pub trait Backend: Send + Sync + 'static {
         _tokens: Vec<Bytes>,
         _ctx: &RequestContext,
     ) -> impl Future<Output = Result<WorkerResponse, BackendError>> + Send {
-        async { Err(BackendError::unsupported("encode_sequence")) }
+        async { Err(BackendError::not_implemented("encode_sequence")) }
     }
 
     // Custom routes.
@@ -213,7 +213,7 @@ pub trait Backend: Send + Sync + 'static {
         _request: RouteRequest,
         _ctx: &RouteContext,
     ) -> impl Future<Output = Result<RouteResponse, BackendError>> + Send {
-        async { Err(BackendError::unsupported("route")) }
+        async { Err(BackendError::not_implemented("route")) }
     }
 
     // Hot reload.

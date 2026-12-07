@@ -17,20 +17,34 @@ pub use ids::RetryClass;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    InvalidRequest,
+    BadRequest,
+    Unauthorized,
+    Forbidden,
     NotFound,
-    Unavailable,
     Internal,
-    Unsupported,
+    Unavailable,
+    NotImplemented,
+    DeadlineExceeded,
     ModelError,
 }
 
 impl ErrorKind {
-    pub const fn wire_type(self) -> &'static str {
+    /// The wire `error.type` string for this class.
+    ///
+    /// The Python worker and the core's error table are the source of truth
+    /// (`tests/parity/error-mapping.json`). `DeadlineExceeded` deliberately
+    /// renders as `server_error`: a pre-dispatch 504 carries the code
+    /// `deadline_exceeded` instead, matching Python's dispatch path.
+    pub const fn error_type(self) -> &'static str {
         match self {
-            Self::InvalidRequest | Self::NotFound => "invalid_request_error",
-            Self::Unavailable | Self::Internal => "server_error",
-            Self::Unsupported => "not_implemented_error",
+            Self::BadRequest => "invalid_request_error",
+            Self::Unauthorized => "authentication_error",
+            Self::Forbidden => "permission_denied_error",
+            Self::NotFound => "not_found_error",
+            Self::Internal => "server_error",
+            Self::Unavailable => "service_unavailable",
+            Self::NotImplemented => "not_implemented",
+            Self::DeadlineExceeded => "server_error",
             Self::ModelError => "model_error",
         }
     }
@@ -46,90 +60,97 @@ impl ErrorKind {
 pub struct BackendError {
     kind: ErrorKind,
     status_code: Option<u16>,
-    code: Option<String>,
-    message: String,
+    /// Boxed so the value-carried error stays under clippy's
+    /// `result_large_err` threshold; `code()` and `with_code` are unchanged.
+    code: Option<Box<str>>,
+    detail: String,
     param: Option<String>,
     headers: Headers,
     retryable: bool,
+    /// Author-supplied `error_type` override (Python `HTTPException.error_type`
+    /// parity). The table covers built-in constructors only.
+    error_type: Option<String>,
 }
 
 impl BackendError {
     /// The request is malformed; maps to `400` / `INVALID_ARGUMENT`.
-    pub fn invalid_request(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::InvalidRequest, Some(400), None, message)
+    pub fn bad_request(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::BadRequest, Some(400), None, detail)
+    }
+
+    /// Authentication is missing or invalid; maps to `401` /
+    /// `UNAUTHENTICATED`.
+    pub fn unauthorized(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Unauthorized, Some(401), None, detail)
+    }
+
+    /// The caller is authenticated but not permitted; maps to `403` /
+    /// `PERMISSION_DENIED`.
+    pub fn forbidden(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Forbidden, Some(403), None, detail)
     }
 
     /// The requested model/route does not exist; maps to `404` / `NOT_FOUND`.
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::NotFound, Some(404), None, message)
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::NotFound, Some(404), None, detail)
+    }
+
+    /// Unexpected failure; maps to `500` / `INTERNAL`.
+    pub fn internal(detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Internal, Some(500), None, detail)
     }
 
     /// Transient failure; maps to `503` / `UNAVAILABLE` and is retryable.
-    pub fn unavailable(message: impl Into<String>) -> Self {
-        let mut error = Self::new(ErrorKind::Unavailable, Some(503), None, message);
+    pub fn unavailable(detail: impl Into<String>) -> Self {
+        let mut error = Self::new(ErrorKind::Unavailable, Some(503), None, detail);
         error.retryable = true;
         error
     }
 
-    /// Unexpected failure; maps to `500` / `INTERNAL`.
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Internal, Some(500), None, message)
-    }
-
-    /// The request deadline elapsed before the backend could run; maps to
-    /// `504` / `DEADLINE_EXCEEDED`. Not retryable: the caller's budget is gone.
-    pub fn deadline_exceeded(message: impl Into<String>) -> Self {
-        Self::new(
-            ErrorKind::Unavailable,
-            Some(504),
-            Some("deadline_exceeded".to_string()),
-            message,
-        )
-    }
-
     /// The backend does not implement the advertised surface; maps to `501` /
-    /// `UNIMPLEMENTED`.
-    pub fn unsupported(capability: &str) -> Self {
+    /// `FAILED_PRECONDITION` on the stream face.
+    pub fn not_implemented(capability: &str) -> Self {
         Self::new(
-            ErrorKind::Unsupported,
+            ErrorKind::NotImplemented,
             Some(501),
             None,
             format!("{capability} is not implemented by this backend"),
         )
     }
 
-    /// Model-defined error with an explicit status, code, and headers.
-    pub fn model_error(
-        status_code: u16,
-        code: impl Into<String>,
-        message: impl Into<String>,
-        headers: Headers,
-    ) -> Self {
-        Self {
-            kind: ErrorKind::ModelError,
-            status_code: Some(status_code),
-            code: Some(code.into()),
-            message: message.into(),
-            param: None,
-            headers,
-            retryable: false,
-        }
+    /// The request deadline elapsed before the backend could run; maps to
+    /// `504` with wire type `server_error` and code `deadline_exceeded`.
+    /// Not retryable: the caller's budget is gone.
+    pub fn deadline_exceeded(detail: impl Into<String>) -> Self {
+        Self::new(
+            ErrorKind::DeadlineExceeded,
+            Some(504),
+            Some("deadline_exceeded".into()),
+            detail,
+        )
+    }
+
+    /// Model-defined error with an explicit status. The wire type defaults to
+    /// `model_error`; code, param, and headers come from the builders.
+    pub fn model_error(status_code: u16, detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::ModelError, Some(status_code), None, detail)
     }
 
     fn new(
         kind: ErrorKind,
         status_code: Option<u16>,
-        code: Option<String>,
-        message: impl Into<String>,
+        code: Option<Box<str>>,
+        detail: impl Into<String>,
     ) -> Self {
         Self {
             kind,
             status_code,
             code,
-            message: message.into(),
+            detail: detail.into(),
             param: None,
             headers: Headers::default(),
             retryable: false,
+            error_type: None,
         }
     }
 
@@ -145,8 +166,18 @@ impl BackendError {
         self.code.as_deref()
     }
 
-    pub fn message(&self) -> &str {
-        &self.message
+    /// The human-readable error detail (Python `HTTPException.detail`
+    /// parity). The wire JSON key remains `"message"`.
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
+    /// The wire `error.type` string: an author override when set, otherwise
+    /// the class default.
+    pub fn error_type(&self) -> &str {
+        self.error_type
+            .as_deref()
+            .unwrap_or_else(|| self.kind.error_type())
     }
 
     /// The request parameter that caused the error, rendered as `"param"` in
@@ -206,7 +237,15 @@ impl BackendError {
     /// structured error body (for example `invalid_triton_binary_head`).
     #[must_use]
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
-        self.code = Some(code.into());
+        self.code = Some(code.into().into_boxed_str());
+        self
+    }
+
+    /// Override the wire `error.type` string (Python
+    /// `HTTPException.error_type` parity).
+    #[must_use]
+    pub fn with_error_type(mut self, error_type: impl Into<String>) -> Self {
+        self.error_type = Some(error_type.into());
         self
     }
 }
@@ -216,8 +255,8 @@ impl std::fmt::Display for BackendError {
         write!(
             f,
             "{}: {}",
-            self.code().unwrap_or(self.kind.wire_type()),
-            self.message
+            self.code().unwrap_or(self.error_type()),
+            self.detail
         )
     }
 }
@@ -228,9 +267,86 @@ impl std::error::Error for BackendError {}
 mod tests {
     use super::*;
 
+    /// Build the error the table row names. `model_error` takes a caller
+    /// status, so the parity test picks 418 and asserts it survives.
+    fn construct(rust_constructor: &str, detail: &str) -> BackendError {
+        match rust_constructor {
+            "bad_request" => BackendError::bad_request(detail),
+            "unauthorized" => BackendError::unauthorized(detail),
+            "forbidden" => BackendError::forbidden(detail),
+            "not_found" => BackendError::not_found(detail),
+            "internal" => BackendError::internal(detail),
+            "unavailable" => BackendError::unavailable(detail),
+            "not_implemented" => BackendError::not_implemented(detail),
+            "deadline_exceeded" => BackendError::deadline_exceeded(detail),
+            "model_error" => BackendError::model_error(418, detail),
+            other => panic!("unexpected rust_constructor {other:?}"),
+        }
+    }
+
+    fn expected_constructors() -> std::collections::BTreeSet<&'static str> {
+        [
+            "bad_request",
+            "unauthorized",
+            "forbidden",
+            "not_found",
+            "internal",
+            "unavailable",
+            "not_implemented",
+            "deadline_exceeded",
+            "model_error",
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn error_table_matches_every_constructor() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/parity/error-mapping.json"))
+                .expect("error-mapping.json must be valid JSON");
+        assert_eq!(table["version"], 1, "table version");
+        let rows = table["errors"]
+            .as_array()
+            .expect("error-mapping.json must carry an errors array");
+
+        let mut seen = std::collections::BTreeSet::new();
+        for row in rows {
+            let id = row["id"].as_str().expect("row id");
+            let rust_constructor = row["rust_constructor"].as_str().expect("row constructor");
+            seen.insert(rust_constructor);
+
+            let error = construct(rust_constructor, "detail");
+            let expected_status = if rust_constructor == "model_error" {
+                418
+            } else {
+                row["status"].as_u64().expect("row status") as u16
+            };
+            assert_eq!(
+                error.status_code(),
+                Some(expected_status),
+                "status for {id}"
+            );
+            assert_eq!(
+                error.error_type(),
+                row["error_type"].as_str().expect("row error_type"),
+                "error_type for {id}"
+            );
+            assert_eq!(error.code(), row["code"].as_str(), "code for {id}");
+        }
+
+        assert_eq!(
+            seen,
+            expected_constructors(),
+            "the table's constructor set must stay closed"
+        );
+    }
+
     #[test]
     fn param_defaults_to_none_and_with_param_sets_it() {
-        assert_eq!(BackendError::invalid_request("bad shape").param(), None);
+        assert_eq!(BackendError::bad_request("bad shape").param(), None);
+        assert_eq!(BackendError::unauthorized("who").param(), None);
+        assert_eq!(BackendError::forbidden("nope").param(), None);
         assert_eq!(BackendError::not_found("no such model").param(), None);
         assert_eq!(BackendError::unavailable("worker restarting").param(), None);
         assert_eq!(BackendError::internal("boom").param(), None);
@@ -238,13 +354,13 @@ mod tests {
             BackendError::deadline_exceeded("deadline elapsed").param(),
             None
         );
-        assert_eq!(BackendError::unsupported("bidi").param(), None);
+        assert_eq!(BackendError::not_implemented("bidi").param(), None);
         assert_eq!(
-            BackendError::model_error(422, "too_long", "input too long", Headers::new()).param(),
+            BackendError::model_error(422, "input too long").param(),
             None
         );
 
-        let err = BackendError::invalid_request("bad shape").with_param("inputs[0].shape");
+        let err = BackendError::bad_request("bad shape").with_param("inputs[0].shape");
         assert_eq!(err.param(), Some("inputs[0].shape"));
 
         // The builder composes with the other builders in any order.
@@ -259,13 +375,13 @@ mod tests {
 
     #[test]
     fn with_code_sets_a_stable_machine_readable_code() {
-        let err = BackendError::invalid_request("bad head").with_code("invalid_triton_binary_head");
+        let err = BackendError::bad_request("bad head").with_code("invalid_triton_binary_head");
         assert_eq!(err.code(), Some("invalid_triton_binary_head"));
         assert_eq!(err.status_code(), Some(400));
-        assert_eq!(err.kind(), ErrorKind::InvalidRequest);
+        assert_eq!(err.kind(), ErrorKind::BadRequest);
 
         // The builder composes with the other builders in any order.
-        let err = BackendError::invalid_request("bad head")
+        let err = BackendError::bad_request("bad head")
             .with_param("inputs[0]")
             .with_code("invalid_triton_binary_head");
         assert_eq!(err.code(), Some("invalid_triton_binary_head"));
@@ -273,32 +389,60 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_maps_to_501() {
-        let err = BackendError::unsupported("bidi");
+    fn with_error_type_overrides_the_wire_type() {
+        let err = BackendError::model_error(409, "conflict").with_error_type("conflict_error");
+        assert_eq!(err.error_type(), "conflict_error");
+        assert_eq!(err.kind(), ErrorKind::ModelError);
+        assert_eq!(err.to_string(), "conflict_error: conflict");
+
+        // A class default applies when no override is set.
+        assert_eq!(
+            BackendError::not_found("missing").error_type(),
+            "not_found_error"
+        );
+    }
+
+    #[test]
+    fn not_implemented_maps_to_501() {
+        let err = BackendError::not_implemented("bidi");
         assert_eq!(err.status_code(), Some(501));
-        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert_eq!(err.kind(), ErrorKind::NotImplemented);
+        assert_eq!(err.error_type(), "not_implemented");
         assert!(!err.retryable());
+        assert_eq!(err.detail(), "bidi is not implemented by this backend");
     }
 
     #[test]
-    fn unavailable_is_retryable() {
-        assert!(BackendError::unavailable("worker restarting").retryable());
+    fn unavailable_is_retryable_and_has_its_own_wire_type() {
+        let err = BackendError::unavailable("worker restarting");
+        assert!(err.retryable());
+        assert_eq!(err.error_type(), "service_unavailable");
     }
 
     #[test]
-    fn deadline_exceeded_is_504_and_not_retryable() {
+    fn deadline_exceeded_keeps_the_pre_dispatch_shape() {
         let err = BackendError::deadline_exceeded("deadline elapsed");
         assert_eq!(err.status_code(), Some(504));
+        assert_eq!(err.kind(), ErrorKind::DeadlineExceeded);
+        assert_eq!(err.error_type(), "server_error");
         assert_eq!(err.code(), Some("deadline_exceeded"));
         assert!(!err.retryable(), "a spent deadline must not be retried");
     }
 
     #[test]
-    fn model_error_carries_status_and_code() {
-        let err = BackendError::model_error(422, "too_long", "input too long", Headers::new());
+    fn model_error_carries_status_and_builders() {
+        let mut headers = Headers::new();
+        headers.insert("x-reason", "test");
+        let err = BackendError::model_error(422, "input too long")
+            .with_code("too_long")
+            .with_param("input")
+            .with_headers(headers);
         assert_eq!(err.status_code(), Some(422));
         assert_eq!(err.code(), Some("too_long"));
+        assert_eq!(err.param(), Some("input"));
+        assert_eq!(err.error_type(), "model_error");
         assert_eq!(err.kind(), ErrorKind::ModelError);
+        assert_eq!(err.headers().get("x-reason"), Some("test"));
     }
 
     #[test]
@@ -308,12 +452,14 @@ mod tests {
             RetryClass::Retryable
         );
         for err in [
-            BackendError::invalid_request("bad shape"),
+            BackendError::bad_request("bad shape"),
+            BackendError::unauthorized("who"),
+            BackendError::forbidden("nope"),
             BackendError::not_found("no such model"),
             BackendError::internal("boom"),
             BackendError::deadline_exceeded("deadline elapsed"),
-            BackendError::unsupported("bidi"),
-            BackendError::model_error(503, "overloaded", "try later", Headers::new()),
+            BackendError::not_implemented("bidi"),
+            BackendError::model_error(503, "try later"),
         ] {
             assert_eq!(err.retry_class(), RetryClass::NotRetryable, "{err}");
             assert!(!err.retryable(), "the shim agrees: {err}");

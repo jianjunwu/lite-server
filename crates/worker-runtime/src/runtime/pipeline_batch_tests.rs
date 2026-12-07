@@ -78,12 +78,7 @@ impl Backend for FallbackBatch {
             }
         }
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
-            return Err(BackendError::model_error(
-                422,
-                "rejected",
-                "item rejected",
-                Default::default(),
-            ));
+            return Err(BackendError::model_error(422, "item rejected").with_code("rejected"));
         }
         let value = input.get("input").and_then(Value::as_i64).unwrap_or(0);
         Ok(json!({ "output": value * 2 }))
@@ -340,7 +335,7 @@ async fn fallback_predicts_each_item_and_keeps_result_order() {
     assert_eq!(ok_body(&results[0]), json!({"output": 2}));
     let error = results[1].as_ref().unwrap_err();
     assert_eq!(error.status_code(), Some(422));
-    assert_eq!(error.message(), "item rejected");
+    assert_eq!(error.detail(), "item rejected");
     assert_eq!(ok_body(&results[2]), json!({"output": 6}));
     assert_eq!(
         recorded(&events),
@@ -421,7 +416,7 @@ async fn fallback_item_encode_error_fails_only_that_item() {
         .await;
 
     let error = results[0].as_ref().unwrap_err();
-    assert_eq!(error.message(), "encode rejected the item");
+    assert_eq!(error.detail(), "encode rejected the item");
     assert_eq!(ok_body(&results[1]), json!({"output": 2}));
     assert_eq!(
         recorded(&events),
@@ -542,7 +537,7 @@ async fn native_batch_discards_map_error_replacements() {
     assert_eq!(ok_body(&results[0]), json!({"output": 2, "batched": true}));
     let error = results[1].as_ref().unwrap_err();
     assert_eq!(
-        error.message(),
+        error.detail(),
         "after_predict rejected the item",
         "Python parity: the map_error replacement is observed but discarded for batch items"
     );
@@ -579,7 +574,7 @@ async fn advertised_but_broken_batch_never_falls_back() {
         let error = result.as_ref().unwrap_err();
         assert_eq!(error.status_code(), Some(501));
         assert!(
-            error.message().contains("batch"),
+            error.detail().contains("batch"),
             "the unsupported batch failure surfaces: {error}"
         );
     }

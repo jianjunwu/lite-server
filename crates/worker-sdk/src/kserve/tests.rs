@@ -34,7 +34,7 @@ fn inputs_of(pairs: Vec<(&str, Bytes)>) -> BTreeMap<String, Bytes> {
 }
 
 fn assert_invalid_head(error: &BackendError) {
-    assert_eq!(error.kind(), ErrorKind::InvalidRequest, "{error}");
+    assert_eq!(error.kind(), ErrorKind::BadRequest, "{error}");
     assert_eq!(error.status_code(), Some(400), "{error}");
     assert_eq!(error.code(), Some(INVALID_TRITON_BINARY_HEAD), "{error}");
 }
@@ -116,7 +116,7 @@ fn missing_datatype_is_invalid_triton_binary_head() {
     let inputs = inputs_of(vec![("a", Bytes::from_static(b"\x00\x00\x80\x3f"))]);
     let error = parse_inputs(&head, &inputs).unwrap_err();
     assert_invalid_head(&error);
-    assert!(error.message().contains("missing datatype"), "{error}");
+    assert!(error.detail().contains("missing datatype"), "{error}");
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn unknown_datatype_is_invalid_triton_binary_head() {
     let inputs = inputs_of(vec![("a", Bytes::from_static(b"\x00\x00\x80\x3f"))]);
     let error = parse_inputs(&head, &inputs).unwrap_err();
     assert_invalid_head(&error);
-    assert!(error.message().contains("unsupported datatype"), "{error}");
+    assert!(error.detail().contains("unsupported datatype"), "{error}");
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn non_integer_shape_dimensions_are_rejected() {
     let inputs = inputs_of(vec![("a", Bytes::from_static(&[0; 8]))]);
     let error = parse_inputs(&head, &inputs).unwrap_err();
     assert_invalid_head(&error);
-    assert!(error.message().contains("array of integers"), "{error}");
+    assert!(error.detail().contains("array of integers"), "{error}");
 
     // JSON bool dimensions: Python excludes `bool` even though it subclasses
     // `int`; serde_json rejects them via `as_u64`.
@@ -197,7 +197,7 @@ fn byte_length_not_multiple_of_itemsize_is_rejected() {
     assert_invalid_head(&error);
     assert!(
         error
-            .message()
+            .detail()
             .contains("does not match declared datatype/shape"),
         "{error}"
     );
@@ -425,7 +425,7 @@ fn bytes_truncated_length_prefix_is_rejected() {
     let error = parse_inputs(&head, &inputs).unwrap_err();
     assert_invalid_head(&error);
     assert!(
-        error.message().contains("truncated BYTES length prefix"),
+        error.detail().contains("truncated BYTES length prefix"),
         "{error}"
     );
 }
@@ -441,7 +441,7 @@ fn bytes_element_overrun_is_rejected() {
     let error = parse_inputs(&head, &inputs).unwrap_err();
     assert_invalid_head(&error);
     assert!(
-        error.message().contains("overruns the binary block"),
+        error.detail().contains("overruns the binary block"),
         "{error}"
     );
 }
@@ -547,7 +547,7 @@ fn bytes_output_helper_emits_strings() {
 #[test]
 fn output_shape_must_match_flat_data_length() {
     let error = TensorOutput::typed("o", vec![3], [1.0f32, 2.0]).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidRequest, "{error}");
+    assert_eq!(error.kind(), ErrorKind::BadRequest, "{error}");
     assert_eq!(error.code(), Some(INVALID_ENVELOPE), "{error}");
 
     let error = TensorOutput::new(
@@ -565,7 +565,7 @@ fn bytes_output_elements_must_be_strings() {
     let error =
         TensorOutput::new("o", TensorDatatype::Bytes, vec![1], vec![json!(42)]).unwrap_err();
     assert_eq!(error.code(), Some(INVALID_ENVELOPE), "{error}");
-    assert!(error.message().contains("JSON strings"), "{error}");
+    assert!(error.detail().contains("JSON strings"), "{error}");
 }
 
 #[test]

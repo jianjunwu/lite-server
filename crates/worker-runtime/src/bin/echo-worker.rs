@@ -168,7 +168,7 @@ impl Backend for Echo {
             .unwrap_or(false)
         {
             // Deterministic typed error used by the runtime parity suite.
-            return Err(BackendError::invalid_request("rejected"));
+            return Err(BackendError::bad_request("rejected"));
         }
         if let Some(hits) = self.hits {
             ctx.metrics.report(hits, 1.0);
@@ -309,17 +309,14 @@ impl Backend for Echo {
                 "text" => Ok(WorkerResponse::text(content)),
                 "html" => Ok(WorkerResponse::html(content)),
                 "redirect" => {
-                    let location =
-                        output
-                            .get("location")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| {
-                                BackendError::invalid_request("redirect requires a location")
-                            })?;
+                    let location = output
+                        .get("location")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| BackendError::bad_request("redirect requires a location"))?;
                     let status = output.get("status").and_then(Value::as_u64).unwrap_or(302) as u16;
                     Ok(WorkerResponse::redirect(location).with_status(status))
                 }
-                other => Err(BackendError::invalid_request(format!(
+                other => Err(BackendError::bad_request(format!(
                     "unknown respond kind: {other}"
                 ))),
             };
@@ -328,20 +325,19 @@ impl Backend for Echo {
             let dtype = spec
                 .get("dtype")
                 .and_then(Value::as_str)
-                .ok_or_else(|| BackendError::invalid_request("tensor requires a dtype"))?;
+                .ok_or_else(|| BackendError::bad_request("tensor requires a dtype"))?;
             let shape = json_u64_list(spec.get("shape"), "tensor shape")?
                 .into_iter()
                 .map(|dim| {
                     usize::try_from(dim)
-                        .map_err(|_| BackendError::invalid_request("tensor shape is too large"))
+                        .map_err(|_| BackendError::bad_request("tensor shape is too large"))
                 })
                 .collect::<Result<Vec<usize>, BackendError>>()?;
             let bytes = json_u64_list(spec.get("bytes"), "tensor bytes")?
                 .into_iter()
                 .map(|value| {
-                    u8::try_from(value).map_err(|_| {
-                        BackendError::invalid_request("tensor bytes must be in 0..=255")
-                    })
+                    u8::try_from(value)
+                        .map_err(|_| BackendError::bad_request("tensor bytes must be in 0..=255"))
                 })
                 .collect::<Result<Vec<u8>, BackendError>>()?;
             return encode_tensor(bytes, dtype, &shape);
@@ -543,11 +539,11 @@ impl Backend for Echo {
                 // Prove `ctx.server` reaches the hosting core: proxy the body
                 // to whatever model the caller names.
                 let body: Value = serde_json::from_slice(&request.body)
-                    .map_err(|error| BackendError::invalid_request(error.to_string()))?;
+                    .map_err(|error| BackendError::bad_request(error.to_string()))?;
                 let model = body
                     .get("model")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| BackendError::invalid_request("proxy requires a model"))?;
+                    .ok_or_else(|| BackendError::bad_request("proxy requires a model"))?;
                 let version = body.get("version").and_then(Value::as_str);
                 let payload = body.get("input").cloned().unwrap_or(Value::Null);
                 let payload = serde_json::to_vec(&payload)
@@ -657,7 +653,7 @@ impl BidiSession<Value> for EchoBidi {
         }
         if text == json!("__error__") {
             return out
-                .error(BackendError::invalid_request("bidi failed by model"))
+                .error(BackendError::bad_request("bidi failed by model"))
                 .await;
         }
         if text == json!("__close_error__") {
@@ -665,7 +661,7 @@ impl BidiSession<Value> for EchoBidi {
             // loop still consuming the first.
             out.close().await?;
             return out
-                .error(BackendError::invalid_request("bidi failed by model"))
+                .error(BackendError::bad_request("bidi failed by model"))
                 .await;
         }
         if text == json!("__hold__") {
@@ -1031,11 +1027,11 @@ impl Callback<Echo> for EchoCallbacks {
 fn json_u64_list(value: Option<&Value>, name: &str) -> Result<Vec<u64>, BackendError> {
     value
         .and_then(Value::as_array)
-        .ok_or_else(|| BackendError::invalid_request(format!("{name} must be an array")))?
+        .ok_or_else(|| BackendError::bad_request(format!("{name} must be an array")))?
         .iter()
         .map(|item| {
             item.as_u64()
-                .ok_or_else(|| BackendError::invalid_request(format!("{name} must be unsigned")))
+                .ok_or_else(|| BackendError::bad_request(format!("{name} must be unsigned")))
         })
         .collect()
 }

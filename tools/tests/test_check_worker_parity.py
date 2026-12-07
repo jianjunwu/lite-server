@@ -94,13 +94,131 @@ class ValidateTests(unittest.TestCase):
         self.assertTrue(any("declares no exceptions" in error for error in errors))
 
 
+def error_row(row_id: str, **overrides) -> dict:
+    base = {
+        "id": row_id,
+        "python_class": None if row_id in parity.NULL_PYTHON_CLASS_IDS else "SomeError",
+        "rust_constructor": row_id,
+        "status": None if row_id == "model_error" else 400,
+        "error_type": "model_error" if row_id == "model_error" else "server_error",
+        "code": None,
+        "grpc_code": "invalid_argument",
+    }
+    base.update(overrides)
+    return base
+
+
+def valid_errors() -> dict:
+    rows = [error_row(row_id) for row_id in sorted(parity.ERROR_IDS)]
+    deadline = next(row for row in rows if row["id"] == "deadline_exceeded")
+    deadline["status"] = 504
+    deadline["code"] = "deadline_exceeded"
+    return {"version": 1, "errors": rows}
+
+
+class ValidateErrorsTests(unittest.TestCase):
+    def test_valid_table_passes(self):
+        self.assertEqual(parity.validate_errors(valid_errors()), [])
+
+    def test_missing_and_unknown_ids_fail(self):
+        document = valid_errors()
+        document["errors"].pop()
+        document["errors"][0]["id"] = "made_up"
+        errors = parity.validate_errors(document)
+        self.assertTrue(any("misses ids" in error for error in errors))
+        self.assertTrue(any("unknown ids" in error for error in errors))
+
+    def test_duplicate_and_unknown_field_fail(self):
+        document = valid_errors()
+        document["errors"].append(dict(document["errors"][0]))
+        document["errors"][0]["extra"] = "nope"
+        errors = parity.validate_errors(document)
+        self.assertTrue(any("duplicate id" in error for error in errors))
+        self.assertTrue(any("unknown field" in error for error in errors))
+
+    def test_missing_field_and_empty_names_fail(self):
+        document = valid_errors()
+        bad_request = next(row for row in document["errors"] if row["id"] == "bad_request")
+        forbidden = next(row for row in document["errors"] if row["id"] == "forbidden")
+        del bad_request["grpc_code"]
+        bad_request["python_class"] = ""
+        forbidden["rust_constructor"] = ""
+        errors = parity.validate_errors(document)
+        self.assertTrue(any("missing field" in error for error in errors))
+        self.assertTrue(any("python_class must be a non-empty" in error for error in errors))
+        self.assertTrue(any("rust_constructor must be a non-empty" in error for error in errors))
+
+    def test_null_python_class_only_for_host_specific_rows(self):
+        document = valid_errors()
+        bad_request = next(row for row in document["errors"] if row["id"] == "bad_request")
+        bad_request["python_class"] = None
+        not_implemented = next(
+            row for row in document["errors"] if row["id"] == "not_implemented"
+        )
+        not_implemented["python_class"] = "NotImplementedError"
+        errors = parity.validate_errors(document)
+        self.assertTrue(any("python_class must be a non-empty" in error for error in errors))
+        self.assertTrue(any("must be null for a host-specific row" in error for error in errors))
+
+    def test_status_rules_follow_the_row_kind(self):
+        document = valid_errors()
+        model_error = next(row for row in document["errors"] if row["id"] == "model_error")
+        model_error["status"] = 418
+        bad_request = next(row for row in document["errors"] if row["id"] == "bad_request")
+        bad_request["status"] = "400"
+        errors = parity.validate_errors(document)
+        self.assertTrue(any("status must be null" in error for error in errors))
+        self.assertTrue(any("status must be an integer" in error for error in errors))
+
+    def test_grpc_code_must_be_closed(self):
+        document = valid_errors()
+        document["errors"][0]["grpc_code"] = "teapot"
+        errors = parity.validate_errors(document)
+        self.assertTrue(any("unknown grpc_code" in error for error in errors))
+
+    def test_deadline_special_case_is_pinned(self):
+        document = valid_errors()
+        deadline = next(row for row in document["errors"] if row["id"] == "deadline_exceeded")
+        deadline["error_type"] = "deadline_exceeded"
+        deadline["code"] = None
+        errors = parity.validate_errors(document)
+        self.assertTrue(any("error_type must remain server_error" in error for error in errors))
+        self.assertTrue(any("code must remain deadline_exceeded" in error for error in errors))
+
+    def test_empty_table_is_rejected(self):
+        self.assertIn("error table has no errors", parity.validate_errors({"version": 1, "errors": []}))
+        self.assertTrue(
+            any(
+                "version must be 1" in error
+                for error in parity.validate_errors({"version": 2, "errors": []})
+            )
+        )
+        self.assertEqual(
+            parity.validate_errors([]), ["error table is not a JSON object"]
+        )
+
+
 class RenderTests(unittest.TestCase):
     def test_table_is_sorted_and_deterministic(self):
         matrix = valid_matrix()
         table = parity.render_docs(matrix)
         self.assertIn("| `batch` |", table)
         self.assertIn("Generated from `tests/parity/worker-parity.toml`", table)
+        self.assertNotIn("## Error Classes", table)
         self.assertEqual(table, parity.render_docs(matrix))
+
+    def test_error_table_is_appended_when_supplied(self):
+        matrix = valid_matrix()
+        errors = valid_errors()
+        table = parity.render_docs(matrix, errors)
+        self.assertIn("## Error Classes", table)
+        self.assertIn("Generated from `tests/parity/error-mapping.json`", table)
+        self.assertIn("| `deadline_exceeded` |", table)
+        self.assertEqual(table, parity.render_docs(matrix, errors))
+        # The capability section is unchanged by the error table.
+        self.assertTrue(
+            table.startswith(parity.render_docs(matrix).rstrip("\n"))
+        )
 
 
 if __name__ == "__main__":

@@ -217,7 +217,7 @@ fn kserve_tensor_helpers_are_reachable() {
     assert_eq!(envelope["id"], "r1");
 
     // The additive error-code builder used by the helpers.
-    let err = lite_server_worker::BackendError::invalid_request("bad head")
+    let err = lite_server_worker::BackendError::bad_request("bad head")
         .with_code(lite_server_worker::kserve::INVALID_TRITON_BINARY_HEAD);
     assert_eq!(err.code(), Some("invalid_triton_binary_head"));
 }

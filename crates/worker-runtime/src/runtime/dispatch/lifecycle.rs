@@ -61,7 +61,7 @@ impl<B: Backend> RuntimeState<B> {
         let Some(cb) = guard.as_mut() else {
             return Outcome::Reply(error_response(
                 uid,
-                &BackendError::unsupported("continuous batching"),
+                &BackendError::not_implemented("continuous batching"),
             ));
         };
         let seq = SequenceId::new(cb.next_seq);
@@ -84,13 +84,13 @@ impl<B: Backend> RuntimeState<B> {
             let Some(sequence) = cb.active.get(&uid) else {
                 return Outcome::Reply(error_response(
                     uid,
-                    &BackendError::unsupported("sequence state"),
+                    &BackendError::not_implemented("sequence state"),
                 ));
             };
             let Some(active) = sequence.active.as_ref() else {
                 return Outcome::Reply(error_response(
                     uid,
-                    &BackendError::unsupported("sequence input"),
+                    &BackendError::not_implemented("sequence input"),
                 ));
             };
             let input = &active.input;
@@ -128,7 +128,7 @@ impl<B: Backend> RuntimeState<B> {
             self.remove_opening(&stream.stream_id);
             return Outcome::Reply(stream_error_response(
                 stream.stream_id,
-                &BackendError::unsupported("streaming on a continuous-batching model"),
+                &BackendError::not_implemented("streaming on a continuous-batching model"),
             ));
         }
         Outcome::Consumed

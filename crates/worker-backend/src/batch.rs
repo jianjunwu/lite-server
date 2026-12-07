@@ -164,7 +164,7 @@ mod tests {
         fn stack_rejects_an_empty_batch() {
             let error = ArrayD::<f32>::stack(Vec::new()).expect_err("empty batch");
             assert_eq!(error.kind(), ErrorKind::Internal);
-            assert!(error.message().contains("empty batch"), "{error}");
+            assert!(error.detail().contains("empty batch"), "{error}");
         }
 
         #[test]
@@ -173,7 +173,7 @@ mod tests {
                 .expect_err("shape mismatch");
             assert_eq!(error.kind(), ErrorKind::Internal);
             assert!(
-                error.message().contains("cannot stack batch items"),
+                error.detail().contains("cannot stack batch items"),
                 "{error}"
             );
         }
@@ -208,7 +208,7 @@ mod tests {
         fn unbatch_rejects_a_zero_d_array() {
             let error = owned(&[5.0], &[]).unbatch().expect_err("0-d unbatch");
             assert_eq!(error.kind(), ErrorKind::Internal);
-            assert!(error.message().contains("0-d array"), "{error}");
+            assert!(error.detail().contains("0-d array"), "{error}");
         }
 
         #[test]

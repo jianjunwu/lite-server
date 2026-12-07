@@ -60,7 +60,7 @@ impl Backend for ServerProxyProbe {
                     .list_models()
                     .await
                     .err()
-                    .map(|error| error.message().to_string()),
+                    .map(|error| error.detail().to_string()),
             }),
             // Echo the typed state entry a callback inserted, proving the
             // handler shares the request's state bag with the callback chain.

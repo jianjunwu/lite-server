@@ -37,12 +37,7 @@ impl Backend for UnaryOnlyProbe {
         _ctx: &RequestContext,
     ) -> Result<Self::Output, BackendError> {
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
-            return Err(BackendError::model_error(
-                422,
-                "rejected",
-                "predict rejected",
-                Default::default(),
-            ));
+            return Err(BackendError::model_error(422, "predict rejected").with_code("rejected"));
         }
         let value = input.get("input").and_then(Value::as_i64).unwrap_or(0);
         Ok(json!({ "output": value * 2 }))

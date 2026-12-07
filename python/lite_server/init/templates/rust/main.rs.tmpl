@@ -35,7 +35,7 @@ impl Backend for Model {
         match request.payload {
             InboundPayload::Json(value) => Ok(value),
             InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
-                .map_err(|e| BackendError::invalid_request(format!("payload must be JSON: {e}"))),
+                .map_err(|e| BackendError::bad_request(format!("payload must be JSON: {e}"))),
             InboundPayload::TritonBinary { head, .. } => Ok(head),
         }
     }

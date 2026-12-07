@@ -38,7 +38,7 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-from lite_server.api import BidiStreamHandler, LitAPI
+from lite_server.api import BidiStreamHandler, LitAPI, ResponseSender
 from lite_server.callbacks import Callback
 from lite_server.chat import (
     ChatAPI,
@@ -62,6 +62,15 @@ from lite_server.chat import (
     EmbeddingUsage,
 )
 from lite_server.context import CBSequence, Headers, RequestContext, RequestMeta
+from lite_server.exceptions import (
+    BadRequestError,
+    ForbiddenError,
+    HTTPException,
+    InternalServerError,
+    NotFoundError,
+    ServiceUnavailableError,
+    UnauthorizedError,
+)
 from lite_server.route import RouteRequest, route
 from lite_server.response import (
     BackgroundTask,
@@ -90,7 +99,15 @@ __all__ = [
     "validate_model_config",
     "LitAPI",
     "BidiStreamHandler",
+    "ResponseSender",
     "Callback",
+    "HTTPException",
+    "BadRequestError",
+    "UnauthorizedError",
+    "ForbiddenError",
+    "NotFoundError",
+    "InternalServerError",
+    "ServiceUnavailableError",
     "ChatAPI",
     "ChatRequest",
     "ChatResponse",

@@ -41,12 +41,7 @@ impl Backend for Echo {
         _ctx: &RequestContext,
     ) -> Result<Self::Output, BackendError> {
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
-            return Err(BackendError::model_error(
-                422,
-                "rejected",
-                "rejected by model",
-                Default::default(),
-            ));
+            return Err(BackendError::model_error(422, "rejected by model").with_code("rejected"));
         }
         Ok(input)
     }
@@ -487,7 +482,7 @@ async fn an_encode_hook_error_suppresses_the_chunk_and_fails_the_stream() {
         Ok(_) => panic!("expected the encode hook error to fail the stream"),
     };
 
-    assert_eq!(error.message(), "encode hook rejected the chunk");
+    assert_eq!(error.detail(), "encode hook rejected the chunk");
     let bodies: Vec<Value> = chunks
         .iter()
         .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
@@ -531,7 +526,7 @@ async fn a_predict_hook_error_fails_the_stream_before_the_chunk() {
         Ok(_) => panic!("expected the predict hook error to fail the stream"),
     };
 
-    assert_eq!(error.message(), "predict hook rejected the chunk");
+    assert_eq!(error.detail(), "predict hook rejected the chunk");
     assert!(chunks.is_empty(), "no chunk may ship after a hook error");
     assert_eq!(
         recorded(&events),
@@ -582,7 +577,7 @@ impl Callback<Echo> for ErrorMapper {
         ctx.response_headers
             .insert("x-mapper".to_string(), "ctx".to_string());
         if self.fail_before_decode {
-            return Err(BackendError::invalid_request("before_decode rejected"));
+            return Err(BackendError::bad_request("before_decode rejected"));
         }
         Ok(CallbackFlow::Continue)
     }
@@ -732,7 +727,7 @@ async fn a_failing_map_error_hook_never_masks_the_original_error() {
         .await
         .unwrap_err();
     assert_eq!(error.status_code(), Some(422));
-    assert_eq!(error.message(), "rejected by model");
+    assert_eq!(error.detail(), "rejected by model");
     assert_eq!(*events.lock().unwrap(), vec!["m:on_error", "m:map_error"]);
 }
 

@@ -301,7 +301,7 @@ impl Callback<Probe> for OverrideHook {
                 .lock()
                 .unwrap()
                 .push("before_decode_fail".to_string());
-            return Err(BackendError::invalid_request("decode rejected"));
+            return Err(BackendError::bad_request("decode rejected"));
         }
         Ok(CallbackFlow::Continue)
     }

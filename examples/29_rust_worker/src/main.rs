@@ -24,13 +24,13 @@ impl RustEcho {
         value
             .get("input")
             .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| BackendError::invalid_request("`input` must be an integer"))
+            .ok_or_else(|| BackendError::bad_request("`input` must be an integer"))
     }
 
     fn evaluate(&self, input: i64) -> Result<i64, BackendError> {
         input
             .checked_mul(self.multiplier)
-            .ok_or_else(|| BackendError::invalid_request("multiplication exceeds the i64 range"))
+            .ok_or_else(|| BackendError::bad_request("multiplication exceeds the i64 range"))
     }
 }
 
@@ -68,7 +68,7 @@ impl Backend for RustEcho {
             InboundPayload::Json(value) => value,
             InboundPayload::Raw { bytes, .. } => {
                 serde_json::from_slice(&bytes).map_err(|error| {
-                    BackendError::invalid_request(format!("payload must be JSON: {error}"))
+                    BackendError::bad_request(format!("payload must be JSON: {error}"))
                 })?
             }
             InboundPayload::TritonBinary { head, .. } => head,
@@ -119,7 +119,7 @@ mod tests {
     fn rejects_a_non_integer_input() {
         let error = RustEcho::input_from_value(&serde_json::json!({ "input": 2.5 }))
             .expect_err("fractional input is invalid");
-        assert_eq!(error.message(), "`input` must be an integer");
+        assert_eq!(error.detail(), "`input` must be an integer");
     }
 
     #[test]
@@ -134,6 +134,6 @@ mod tests {
         let error = model
             .evaluate(i64::MAX)
             .expect_err("overflow is a request error");
-        assert_eq!(error.message(), "multiplication exceeds the i64 range");
+        assert_eq!(error.detail(), "multiplication exceeds the i64 range");
     }
 }

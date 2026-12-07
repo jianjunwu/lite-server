@@ -442,7 +442,7 @@ fn bidi_chunk_payload(data: &Bytes) -> Result<InboundPayload, BackendError> {
     serde_json::from_slice(data)
         .map(InboundPayload::Json)
         .map_err(|error| {
-            BackendError::invalid_request(format!("invalid JSON in request body: {error}"))
+            BackendError::bad_request(format!("invalid JSON in request body: {error}"))
                 .with_code("invalid_json")
         })
 }

@@ -56,7 +56,7 @@ pub trait ChatBackend: Send + Sync + 'static {
         _ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<ChatChunk, BackendError>> {
         Box::pin(futures::stream::once(async {
-            Err(BackendError::unsupported("chat_stream"))
+            Err(BackendError::not_implemented("chat_stream"))
         }))
     }
 
@@ -66,7 +66,7 @@ pub trait ChatBackend: Send + Sync + 'static {
         _request: CompletionRequest,
         _ctx: &'a RequestContext,
     ) -> OpenAiFuture<'a, CompletionResponse> {
-        async { Err(BackendError::unsupported("completion")) }.boxed()
+        async { Err(BackendError::not_implemented("completion")) }.boxed()
     }
 
     /// Streamed text completion.
@@ -76,7 +76,7 @@ pub trait ChatBackend: Send + Sync + 'static {
         _ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<CompletionChunk, BackendError>> {
         Box::pin(futures::stream::once(async {
-            Err(BackendError::unsupported("completion_stream"))
+            Err(BackendError::not_implemented("completion_stream"))
         }))
     }
 
@@ -86,7 +86,7 @@ pub trait ChatBackend: Send + Sync + 'static {
         _request: EmbeddingRequest,
         _ctx: &'a RequestContext,
     ) -> OpenAiFuture<'a, EmbeddingResponse> {
-        async { Err(BackendError::unsupported("embeddings")) }.boxed()
+        async { Err(BackendError::not_implemented("embeddings")) }.boxed()
     }
 }
 
@@ -110,7 +110,7 @@ mod tests {
             _request: ChatRequest,
             _ctx: &'a RequestContext,
         ) -> OpenAiFuture<'a, ChatResponse> {
-            async { Err(BackendError::unsupported("test")) }.boxed()
+            async { Err(BackendError::not_implemented("test")) }.boxed()
         }
     }
 

@@ -61,7 +61,7 @@ impl<B: Backend> RuntimeState<B> {
             }
             None => Outcome::Reply(stream_error_response(
                 stream_id,
-                &BackendError::invalid_request("empty stream frame"),
+                &BackendError::bad_request("empty stream frame"),
             )),
         }
     }
@@ -430,8 +430,11 @@ impl<B: Backend> RuntimeState<B> {
     ) {
         let Some(adapter) = self.openai.clone() else {
             outbound.send(
-                stream_error_response(stream_id, &BackendError::unsupported("the OpenAI surface"))
-                    .encode_to_vec(),
+                stream_error_response(
+                    stream_id,
+                    &BackendError::not_implemented("the OpenAI surface"),
+                )
+                .encode_to_vec(),
             );
             return;
         };
@@ -459,9 +462,7 @@ impl<B: Backend> RuntimeState<B> {
                     outbound.send(
                         stream_error_response(
                             stream_id.clone(),
-                            &BackendError::invalid_request(format!(
-                                "invalid chat request: {error}"
-                            )),
+                            &BackendError::bad_request(format!("invalid chat request: {error}")),
                         )
                         .encode_to_vec(),
                     );
@@ -478,7 +479,7 @@ impl<B: Backend> RuntimeState<B> {
                     outbound.send(
                         stream_error_response(
                             stream_id.clone(),
-                            &BackendError::invalid_request(format!(
+                            &BackendError::bad_request(format!(
                                 "invalid completion request: {error}"
                             )),
                         )
@@ -489,7 +490,7 @@ impl<B: Backend> RuntimeState<B> {
             },
             other => {
                 outbound.send(
-                    stream_error_response(stream_id.clone(), &BackendError::unsupported(other))
+                    stream_error_response(stream_id.clone(), &BackendError::not_implemented(other))
                         .encode_to_vec(),
                 );
                 OpenAiStreamEnd::Failed

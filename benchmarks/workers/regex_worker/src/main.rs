@@ -35,7 +35,7 @@ impl RegexScan {
             .get("text")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| BackendError::invalid_request("`text` must be a string"))
+            .ok_or_else(|| BackendError::bad_request("`text` must be a string"))
     }
 
     fn scan(&self, text: &str) -> Result<Value, BackendError> {
@@ -104,7 +104,7 @@ impl Backend for RegexScan {
             InboundPayload::Json(value) => Self::text_from_value(&value),
             InboundPayload::Raw { bytes, .. } => {
                 let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-                    BackendError::invalid_request(format!("payload must be JSON: {error}"))
+                    BackendError::bad_request(format!("payload must be JSON: {error}"))
                 })?;
                 Self::text_from_value(&value)
             }
@@ -157,6 +157,6 @@ mod tests {
     fn rejects_a_missing_text_field() {
         let error =
             RegexScan::text_from_value(&json!({"input": "no text"})).expect_err("text is required");
-        assert_eq!(error.message(), "`text` must be a string");
+        assert_eq!(error.detail(), "`text` must be a string");
     }
 }
