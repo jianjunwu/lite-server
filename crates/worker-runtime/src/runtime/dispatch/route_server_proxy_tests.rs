@@ -57,7 +57,8 @@ impl Backend for ServerProxyProbe {
                 "available": ctx.server.is_available(),
                 "error": ctx
                     .server
-                    .list_models()
+                    .registry()
+                    .list_loaded()
                     .await
                     .err()
                     .map(|error| error.detail().to_string()),

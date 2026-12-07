@@ -17,7 +17,7 @@ use worker_sdk::context::{
     BatchContext, ChangeContext, ChangeOutcome, RequestContext, SetupContext, TeardownContext,
 };
 use worker_sdk::error::BackendError;
-use worker_sdk::routes::{RouteContext, RouteDef, RouteRequest, RouteResponse};
+use worker_sdk::route::{RouteContext, RouteDef, RouteRequest, RouteResponse};
 use worker_sdk::sender::{BidiStreamHandler, CBSequence, ResponseSender, SequenceId};
 use worker_sdk::wire::{InboundRequest, WorkerResponse};
 

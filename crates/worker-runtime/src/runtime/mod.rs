@@ -28,7 +28,7 @@ use worker_protocol::{
 
 use crate::pb::liteserver as pb;
 use worker_backend::backend::Backend;
-use worker_backend::callback::Callback;
+use worker_backend::callbacks::Callback;
 use worker_sdk::context::{Cancellation, SetupContext, WorkerConfig};
 use worker_sdk::metrics::MetricsHandle;
 use worker_sdk::wire::Method;

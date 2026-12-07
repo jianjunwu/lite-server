@@ -1006,11 +1006,11 @@
       "worker_sdk"
     ],
     [
-      "worker_backend::callback",
+      "worker_backend::callbacks",
       "worker_backend::backend"
     ],
     [
-      "worker_backend::callback",
+      "worker_backend::callbacks",
       "worker_sdk"
     ],
     [
@@ -1027,7 +1027,7 @@
     ],
     [
       "worker_backend::json_schema",
-      "worker_backend::callback"
+      "worker_backend::callbacks"
     ],
     [
       "worker_backend::json_schema",
@@ -1098,23 +1098,23 @@
       "worker_sdk::wire"
     ],
     [
-      "worker_sdk::routes",
+      "worker_sdk::route",
       "worker_sdk::context"
     ],
     [
-      "worker_sdk::routes",
+      "worker_sdk::route",
       "worker_sdk::error"
     ],
     [
-      "worker_sdk::routes",
+      "worker_sdk::route",
       "worker_sdk::metrics"
     ],
     [
-      "worker_sdk::routes",
-      "worker_sdk::scrape"
+      "worker_sdk::route",
+      "worker_sdk::server_proxy"
     ],
     [
-      "worker_sdk::routes",
+      "worker_sdk::route",
       "worker_sdk::wire"
     ],
     [
@@ -1131,6 +1131,18 @@
     ],
     [
       "worker_sdk::sender",
+      "worker_sdk::wire"
+    ],
+    [
+      "worker_sdk::server_proxy",
+      "worker_sdk::error"
+    ],
+    [
+      "worker_sdk::server_proxy",
+      "worker_sdk::scrape"
+    ],
+    [
+      "worker_sdk::server_proxy",
       "worker_sdk::wire"
     ],
     [

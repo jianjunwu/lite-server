@@ -1943,6 +1943,7 @@ version = "0.9.0-rc0"
 dependencies = [
  "bytes",
  "serde_json",
+ "tracing",
  "worker-backend",
  "worker-protocol",
  "worker-runtime",

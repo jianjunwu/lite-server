@@ -2,7 +2,7 @@
 // bidi), split out of stream_tests.rs to keep both files under the line
 // ratchet. Included by `mod tests` in stream.rs.
 
-use worker_backend::callback::CallbackFlow;
+use worker_backend::callbacks::CallbackFlow;
 
 /// Mutating stream callback: tags every output in `after_predict`, adds a
 /// response header in `after_encode_response`, and can short-circuit

@@ -3,10 +3,7 @@
 //! The runtime owns argument parsing, the ZMQ/protobuf wire, and the ready
 //! handshake. The model implements only its request pipeline and configuration.
 
-use lite_server_worker::{
-    Backend, BackendError, CapabilitySet, InboundPayload, InboundRequest, ProtocolCapabilities,
-    RequestContext, SetupContext, WorkerBuilder, WorkerResponse,
-};
+use lite_server_worker::prelude::*;
 
 #[derive(Debug)]
 struct RustEcho {
@@ -94,7 +91,7 @@ impl Backend for RustEcho {
     }
 }
 
-fn main() -> Result<(), lite_server_worker::WorkerError> {
+fn main() -> Result<(), WorkerError> {
     WorkerBuilder::new(RustEcho::default()).run()
 }
 

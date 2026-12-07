@@ -82,7 +82,7 @@ exceptions = []
 [[capability]]
 id = "custom_routes"
 python = "@route handlers + ctx.server"
-rust = "Backend::routes / handle_route + ServerProxy"
+rust = "Backend::routes / handle_route + ServerProxy registry() / metrics() / inference() views"
 flag = "CUSTOM_ROUTES"
 fixtures = ["route_echo"]
 levels = ["C1", "C2", "C3", "C4"]

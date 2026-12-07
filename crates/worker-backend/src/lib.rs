@@ -5,14 +5,14 @@
 
 pub mod backend;
 pub mod batch;
-pub mod callback;
+pub mod callbacks;
 pub mod chat;
 #[cfg(feature = "json-schema")]
 mod json_schema;
 
 pub use backend::Backend;
 pub use batch::BatchOps;
-pub use callback::{Callback, CallbackFlow, StreamCloseReason};
+pub use callbacks::{Callback, CallbackFlow, StreamCloseReason};
 pub use chat::ChatBackend;
 #[cfg(feature = "json-schema")]
 pub use json_schema::{JsonSchemaError, JsonSchemaValidator};

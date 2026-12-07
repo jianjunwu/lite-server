@@ -14,7 +14,7 @@ Generated from `tests/parity/worker-parity.toml` by
 | `continuous_batching` | LitAPI.prefill / step / has_finished | Backend::prefill / step / has_finished | `CONTINUOUS_BATCHING` | C1, C2, C3, C4 | - |
 | `custom_config` | LitAPI.config (parsed config.yaml) | WorkerConfig::settings (ModelConfig) | `NONE` | C0, C2, C4 | - |
 | `custom_metrics` | LitAPI.metrics / custom metric specs | MetricsHandle custom metrics | `CUSTOM_METRICS` | C0, C1, C3, C4 | - |
-| `custom_routes` | @route handlers + ctx.server | Backend::routes / handle_route + ServerProxy | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
+| `custom_routes` | @route handlers + ctx.server | Backend::routes / handle_route + ServerProxy registry() / metrics() / inference() views | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
 | `decoupled` | LitAPI.predict_decoupled + ResponseSender | Backend::predict_decoupled + ResponseSender | `DECOUPLED` | C1, C2, C3, C4 | - |
 | `error_status` | HTTPException status/code/headers mapping | BackendError status/code/headers mapping | `NONE` | C0, C1, C2, C3, C4 | - |
 | `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3, C4 | file_changed_source_reload |

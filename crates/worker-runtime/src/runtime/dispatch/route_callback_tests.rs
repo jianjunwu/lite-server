@@ -5,8 +5,8 @@
 // `_merge_err_headers` (worker/common.py).
 
 use serde_json::{json, Value};
-use worker_backend::callback::CallbackFlow;
-use worker_sdk::routes::{RouteContext, RouteRequest, RouteResponse};
+use worker_backend::callbacks::CallbackFlow;
+use worker_sdk::route::{RouteContext, RouteRequest, RouteResponse};
 
 /// Route backend: echoes the exact body the handler received, fails on
 /// demand, and serves streaming routes so the tests can observe frame-level

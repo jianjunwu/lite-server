@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::backend::Backend;
-use crate::callback::{Callback, CallbackFlow};
+use crate::callbacks::{Callback, CallbackFlow};
 use worker_sdk::context::{RequestContext, RequestMode};
 use worker_sdk::error::BackendError;
 use worker_sdk::wire::{InboundPayload, InboundRequest, WorkerResponse};

@@ -1,65 +1,25 @@
-//! Custom route declarations and the loopback `ServerProxy`.
-
-use std::collections::BTreeMap;
+//! Loopback `ServerProxy` used by custom route handlers.
+//!
+//! The SDK does not import core types, so this is a plain HTTP-shaped API.
+//! Route handlers may only reach the server this way (the worker process has
+//! no other channel); the client speaks HTTP/1.1 over loopback.
+//!
+//! The operations are grouped by concern, matching Python's
+//! `ctx.server.registry` / `ctx.server.metrics` / `ctx.server.inference`
+//! views.
 
 use bytes::Bytes;
-use futures::stream::BoxStream;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
-use crate::context::{Cancellation, RequestState};
 use crate::error::BackendError;
-use crate::metrics::MetricsHandle;
 use crate::scrape::{parse_prometheus_text, MetricSample};
-use crate::wire::{Headers, Method, RequestMeta, WorkerResponse};
-
-/// A route declared after setup and advertised in the handshake.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RouteDef {
-    pub method: Method,
-    pub path: &'static str,
-}
-
-/// Inbound custom-route request.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RouteRequest {
-    pub method: Method,
-    pub path: String,
-    pub path_params: BTreeMap<String, String>,
-    pub query: BTreeMap<String, String>,
-    pub headers: Headers,
-    pub body: Bytes,
-    pub meta: RequestMeta,
-}
-
-/// Route result: one response or an owned stream of encoded responses.
-pub enum RouteResponse {
-    Unary(WorkerResponse),
-    Stream(BoxStream<'static, Result<WorkerResponse, BackendError>>),
-}
-
-/// Context for `Backend::handle_route`.
-pub struct RouteContext {
-    pub meta: RequestMeta,
-    pub path_params: BTreeMap<String, String>,
-    pub query: BTreeMap<String, String>,
-    pub headers: Headers,
-    pub server: ServerProxy,
-    pub metrics: MetricsHandle,
-    pub cancellation: Cancellation,
-    /// The request's typed state bag, shared with the callback chain that
-    /// ran before the handler (Python `ctx.state` parity for routes).
-    pub state: RequestState,
-}
+use crate::wire::{Headers, WorkerResponse};
 
 /// Loopback client over the core's `--server-http` base.
-///
-/// The SDK does not import core types, so this is a plain HTTP-shaped API.
-/// Route handlers may only reach the server this way (the worker process has
-/// no other channel); the client speaks HTTP/1.1 over loopback.
 #[derive(Clone, Debug)]
 pub struct ServerProxy {
     base: String,
@@ -79,6 +39,21 @@ pub struct ServerProxy {
 pub struct ModelInfo {
     pub name: String,
     pub version: Option<String>,
+}
+
+/// Registry view: the loaded-model listing the core reports.
+pub struct RegistryProxy<'a> {
+    proxy: &'a ServerProxy,
+}
+
+/// Metrics view: typed Prometheus samples from the core's `/metrics`.
+pub struct MetricsProxy<'a> {
+    proxy: &'a ServerProxy,
+}
+
+/// Inference view: call another model through the core's public HTTP surface.
+pub struct InferenceProxy<'a> {
+    proxy: &'a ServerProxy,
 }
 
 /// One raw loopback reply.
@@ -141,136 +116,22 @@ impl ServerProxy {
         &self.base
     }
 
-    /// Run inference on another model through the core's public HTTP surface.
-    ///
-    /// # Errors
-    ///
-    /// - `bad_request` when the target is this worker's own model version
-    ///   (rejected before sending to avoid a single-worker deadlock);
-    /// - `unavailable` when the worker has no loopback base or the loopback
-    ///   connection or request fails;
-    /// - `internal` for a non-http:// base, a request-build failure, or a
-    ///   non-2xx reply from the core (the message carries the status and a
-    ///   truncated body excerpt).
-    pub async fn infer(
-        &self,
-        model: &str,
-        version: Option<&str>,
-        body: Bytes,
-    ) -> Result<WorkerResponse, BackendError> {
-        self.ensure_available("infer")?;
-        if model == self.model && (version.is_none() || version == self.version.as_deref()) {
-            return Err(BackendError::bad_request(
-                "server_proxy.infer: a route handler must not infer its own model version \
-                 (single-worker deadlock); call the backend method directly",
-            ));
-        }
-        let path = match version {
-            Some(version) => format!("/v2/models/{model}/versions/{version}/infer"),
-            None => format!("/v2/models/{model}/infer"),
-        };
-        let mut reply = self
-            .request("POST", &path, Some(body), "application/json")
-            .await?;
-        let media_type = reply
-            .media_type
-            .take()
-            .or_else(|| Some("application/json".to_string()));
-        Ok(WorkerResponse {
-            content: reply.body,
-            status_code: reply.status,
-            headers: reply.headers,
-            media_type,
-        })
+    /// Registry operations: list loaded models and look one up by name.
+    #[must_use]
+    pub fn registry(&self) -> RegistryProxy<'_> {
+        RegistryProxy { proxy: self }
     }
 
-    /// List the models the core reports over the loopback API.
-    ///
-    /// # Errors
-    ///
-    /// `unavailable` when the worker has no loopback base or the loopback
-    /// connection or request fails; `internal` when the core replies with a
-    /// non-2xx status or a body that is not the expected `{"models": [...]}`
-    /// JSON shape.
-    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
-        self.ensure_available("list_models")?;
-        let reply = self.request("GET", "/v2/models", None, "").await?;
-        let value: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|error| {
-            BackendError::internal(format!("server_proxy.list_models: invalid JSON: {error}"))
-        })?;
-        let models = value
-            .get("models")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                BackendError::internal("server_proxy.list_models: missing models array")
-            })?;
-        Ok(models
-            .iter()
-            .filter_map(|model| {
-                Some(ModelInfo {
-                    name: model.get("name")?.as_str()?.to_string(),
-                    version: model
-                        .get("version")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
-                })
-            })
-            .collect())
+    /// Metrics operations: scrape and query the core's Prometheus surface.
+    #[must_use]
+    pub fn metrics(&self) -> MetricsProxy<'_> {
+        MetricsProxy { proxy: self }
     }
 
-    /// Look up one loaded model by name.
-    ///
-    /// # Errors
-    ///
-    /// `not_found` when no loaded model has the given name; otherwise the same
-    /// loopback and parsing errors as [`Self::list_models`].
-    pub async fn get_model(&self, model: &str) -> Result<ModelInfo, BackendError> {
-        self.list_models()
-            .await?
-            .into_iter()
-            .find(|candidate| candidate.name == model)
-            .ok_or_else(|| BackendError::not_found(format!("model {model:?} is not loaded")))
-    }
-
-    /// Scrape the core's `/metrics` endpoint into typed Prometheus samples.
-    ///
-    /// # Errors
-    ///
-    /// `unavailable` when the worker has no loopback base or the loopback
-    /// connection or request fails; `internal` when the core replies with a
-    /// non-2xx status.
-    pub async fn scrape_metrics(&self) -> Result<Vec<MetricSample>, BackendError> {
-        self.ensure_available("scrape_metrics")?;
-        let reply = self.request("GET", "/metrics", None, "").await?;
-        Ok(parse_prometheus_text(&String::from_utf8_lossy(&reply.body)))
-    }
-
-    /// Current value of metric `name`, or `None` when absent — Python
-    /// `MetricsProxy.query` parity.
-    ///
-    /// With `labels`, returns the first sample whose label set matches
-    /// (exact value equality on each given label). Suited to counters and
-    /// gauges; histograms appear as separate `<name>_bucket` / `_sum` /
-    /// `_count` samples. Scrapes are live — no caching.
-    ///
-    /// # Errors
-    ///
-    /// The same loopback errors as [`Self::scrape_metrics`].
-    pub async fn query_metric(
-        &self,
-        name: &str,
-        labels: &[(&str, &str)],
-    ) -> Result<Option<f64>, BackendError> {
-        let samples = self.scrape_metrics().await?;
-        Ok(samples
-            .into_iter()
-            .find(|sample| {
-                sample.name == name
-                    && labels.iter().all(|(key, value)| {
-                        sample.labels.get(*key).map(String::as_str) == Some(*value)
-                    })
-            })
-            .map(|sample| sample.value))
+    /// Inference operations: call another model through the core.
+    #[must_use]
+    pub fn inference(&self) -> InferenceProxy<'_> {
+        InferenceProxy { proxy: self }
     }
 
     /// One HTTP request over a fresh loopback connection.
@@ -353,6 +214,147 @@ impl ServerProxy {
     }
 }
 
+impl RegistryProxy<'_> {
+    /// List the models the core reports over the loopback API.
+    ///
+    /// # Errors
+    ///
+    /// `unavailable` when the worker has no loopback base or the loopback
+    /// connection or request fails; `internal` when the core replies with a
+    /// non-2xx status or a body that is not the expected `{"models": [...]}`
+    /// JSON shape.
+    pub async fn list_loaded(&self) -> Result<Vec<ModelInfo>, BackendError> {
+        self.proxy.ensure_available("registry.list_loaded")?;
+        let reply = self.proxy.request("GET", "/v2/models", None, "").await?;
+        let value: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|error| {
+            BackendError::internal(format!(
+                "server_proxy.registry.list_loaded: invalid JSON: {error}"
+            ))
+        })?;
+        let models = value
+            .get("models")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                BackendError::internal("server_proxy.registry.list_loaded: missing models array")
+            })?;
+        Ok(models
+            .iter()
+            .filter_map(|model| {
+                Some(ModelInfo {
+                    name: model.get("name")?.as_str()?.to_string(),
+                    version: model
+                        .get("version")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                })
+            })
+            .collect())
+    }
+
+    /// Look up one loaded model by name.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` when no loaded model has the given name; otherwise the same
+    /// loopback and parsing errors as [`Self::list_loaded`].
+    pub async fn get(&self, name: &str) -> Result<ModelInfo, BackendError> {
+        self.list_loaded()
+            .await?
+            .into_iter()
+            .find(|candidate| candidate.name == name)
+            .ok_or_else(|| BackendError::not_found(format!("model {name:?} is not loaded")))
+    }
+}
+
+impl MetricsProxy<'_> {
+    /// Scrape the core's `/metrics` endpoint into typed Prometheus samples.
+    ///
+    /// # Errors
+    ///
+    /// `unavailable` when the worker has no loopback base or the loopback
+    /// connection or request fails; `internal` when the core replies with a
+    /// non-2xx status.
+    pub async fn scrape(&self) -> Result<Vec<MetricSample>, BackendError> {
+        self.proxy.ensure_available("metrics.scrape")?;
+        let reply = self.proxy.request("GET", "/metrics", None, "").await?;
+        Ok(parse_prometheus_text(&String::from_utf8_lossy(&reply.body)))
+    }
+
+    /// Current value of metric `name`, or `None` when absent — Python
+    /// `MetricsProxy.query` parity.
+    ///
+    /// With `labels`, returns the first sample whose label set matches
+    /// (exact value equality on each given label). Suited to counters and
+    /// gauges; histograms appear as separate `<name>_bucket` / `_sum` /
+    /// `_count` samples. Scrapes are live — no caching.
+    ///
+    /// # Errors
+    ///
+    /// The same loopback errors as [`Self::scrape`].
+    pub async fn query(
+        &self,
+        name: &str,
+        labels: &[(&str, &str)],
+    ) -> Result<Option<f64>, BackendError> {
+        let samples = self.scrape().await?;
+        Ok(samples
+            .into_iter()
+            .find(|sample| {
+                sample.name == name
+                    && labels.iter().all(|(key, value)| {
+                        sample.labels.get(*key).map(String::as_str) == Some(*value)
+                    })
+            })
+            .map(|sample| sample.value))
+    }
+}
+
+impl InferenceProxy<'_> {
+    /// Run inference on another model through the core's public HTTP surface.
+    ///
+    /// # Errors
+    ///
+    /// - `bad_request` when the target is this worker's own model version
+    ///   (rejected before sending to avoid a single-worker deadlock);
+    /// - `unavailable` when the worker has no loopback base or the loopback
+    ///   connection or request fails;
+    /// - `internal` for a non-http:// base, a request-build failure, or a
+    ///   non-2xx reply from the core (the message carries the status and a
+    ///   truncated body excerpt).
+    pub async fn infer(
+        &self,
+        model: &str,
+        version: Option<&str>,
+        body: Bytes,
+    ) -> Result<WorkerResponse, BackendError> {
+        let proxy = self.proxy;
+        proxy.ensure_available("inference.infer")?;
+        if model == proxy.model && (version.is_none() || version == proxy.version.as_deref()) {
+            return Err(BackendError::bad_request(
+                "server_proxy.infer: a route handler must not infer its own model version \
+                 (single-worker deadlock); call the backend method directly",
+            ));
+        }
+        let path = match version {
+            Some(version) => format!("/v2/models/{model}/versions/{version}/infer"),
+            None => format!("/v2/models/{model}/infer"),
+        };
+        let mut reply = proxy
+            .request("POST", &path, Some(body), "application/json")
+            .await?;
+        let media_type = reply
+            .media_type
+            .take()
+            .or_else(|| Some("application/json".to_string()));
+        Ok(WorkerResponse {
+            content: reply.body,
+            status_code: reply.status,
+            headers: reply.headers,
+            media_type,
+        })
+    }
+}
+
 /// Split an `http://host[:port][/prefix]` base into `(authority, prefix)`.
 fn split_base(base: &str) -> Result<(String, String), BackendError> {
     let rest = base.strip_prefix("http://").ok_or_else(|| {
@@ -399,10 +401,18 @@ mod tests {
     #[tokio::test]
     async fn self_inference_is_rejected_before_the_request() {
         let proxy = ServerProxy::new("http://127.0.0.1:1").for_model("m", Some("1".into()));
-        let error = proxy.infer("m", Some("1"), Bytes::new()).await.unwrap_err();
+        let error = proxy
+            .inference()
+            .infer("m", Some("1"), Bytes::new())
+            .await
+            .unwrap_err();
         assert_eq!(error.status_code(), Some(400));
         // Another version is allowed through (and fails on connect here).
-        let error = proxy.infer("m", Some("2"), Bytes::new()).await.unwrap_err();
+        let error = proxy
+            .inference()
+            .infer("m", Some("2"), Bytes::new())
+            .await
+            .unwrap_err();
         assert_ne!(error.status_code(), Some(400));
     }
 
@@ -460,7 +470,8 @@ lite_queue_depth 4.5
         assert!(proxy.is_available());
 
         let value = proxy
-            .query_metric(
+            .metrics()
+            .query(
                 "lite_requests_total",
                 &[("model", "echo"), ("version", "1")],
             )
@@ -470,22 +481,28 @@ lite_queue_depth 4.5
 
         // Without labels the first sample of that name wins (Python parity).
         let value = proxy
-            .query_metric("lite_requests_total", &[])
+            .metrics()
+            .query("lite_requests_total", &[])
             .await
             .unwrap();
         assert_eq!(value, Some(12.0));
 
-        let value = proxy.query_metric("lite_queue_depth", &[]).await.unwrap();
+        let value = proxy
+            .metrics()
+            .query("lite_queue_depth", &[])
+            .await
+            .unwrap();
         assert_eq!(value, Some(4.5));
     }
 
     #[tokio::test]
     async fn query_metric_returns_none_when_absent() {
         let proxy = ServerProxy::new(serve_body(METRICS_BODY).await);
-        assert_eq!(proxy.query_metric("missing", &[]).await.unwrap(), None);
+        assert_eq!(proxy.metrics().query("missing", &[]).await.unwrap(), None);
         assert_eq!(
             proxy
-                .query_metric("lite_requests_total", &[("model", "nope")])
+                .metrics()
+                .query("lite_requests_total", &[("model", "nope")])
                 .await
                 .unwrap(),
             None
@@ -495,7 +512,7 @@ lite_queue_depth 4.5
     #[tokio::test]
     async fn scrape_metrics_returns_typed_samples() {
         let proxy = ServerProxy::new(serve_body(METRICS_BODY).await);
-        let samples = proxy.scrape_metrics().await.unwrap();
+        let samples = proxy.metrics().scrape().await.unwrap();
         assert_eq!(samples.len(), 3);
         assert_eq!(samples[0].name, "lite_requests_total");
         assert_eq!(
@@ -511,24 +528,33 @@ lite_queue_depth 4.5
         let proxy = ServerProxy::unavailable().for_model("m", Some("1".into()));
         assert!(!proxy.is_available());
 
-        let error = proxy.list_models().await.unwrap_err();
+        let error = proxy.registry().list_loaded().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unavailable);
         assert!(
             error.detail().contains("--server-http"),
             "{}",
             error.detail()
         );
+        assert!(
+            error.detail().contains("server_proxy.registry.list_loaded"),
+            "{}",
+            error.detail()
+        );
 
-        let error = proxy.get_model("m").await.unwrap_err();
+        let error = proxy.registry().get("m").await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unavailable);
 
-        let error = proxy.infer("other", None, Bytes::new()).await.unwrap_err();
+        let error = proxy
+            .inference()
+            .infer("other", None, Bytes::new())
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unavailable);
 
-        let error = proxy.scrape_metrics().await.unwrap_err();
+        let error = proxy.metrics().scrape().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unavailable);
 
-        let error = proxy.query_metric("anything", &[]).await.unwrap_err();
+        let error = proxy.metrics().query("anything", &[]).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unavailable);
     }
 }

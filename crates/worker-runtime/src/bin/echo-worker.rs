@@ -551,7 +551,11 @@ impl Backend for Echo {
                 let payload = body.get("input").cloned().unwrap_or(Value::Null);
                 let payload = serde_json::to_vec(&payload)
                     .map_err(|error| BackendError::internal(error.to_string()))?;
-                let response = ctx.server.infer(model, version, payload.into()).await?;
+                let response = ctx
+                    .server
+                    .inference()
+                    .infer(model, version, payload.into())
+                    .await?;
                 Ok(RouteResponse::Unary(response))
             }
             _ => Err(BackendError::not_found(format!(
@@ -1011,7 +1015,7 @@ impl Callback<Echo> for EchoCallbacks {
     async fn on_stream_close(
         &self,
         ctx: &RequestContext,
-        _reason: worker_backend::callback::StreamCloseReason,
+        _reason: worker_backend::callbacks::StreamCloseReason,
     ) {
         self.stream_closes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

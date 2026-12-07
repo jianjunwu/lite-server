@@ -3,10 +3,7 @@
 //! Implements the `Backend` trait; the runtime speaks the same protobuf/ZMQ
 //! wire as the Python worker. Replace `predict` with your model.
 
-use lite_server_worker::{
-    Backend, BackendError, CapabilitySet, InboundPayload, InboundRequest,
-    ProtocolCapabilities, RequestContext, WorkerBuilder, WorkerResponse,
-};
+use lite_server_worker::prelude::*;
 
 #[derive(Default)]
 struct Model;
@@ -58,6 +55,6 @@ impl Backend for Model {
     }
 }
 
-fn main() -> Result<(), lite_server_worker::WorkerError> {
+fn main() -> Result<(), WorkerError> {
     WorkerBuilder::new(Model).run()
 }

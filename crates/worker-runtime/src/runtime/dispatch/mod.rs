@@ -16,7 +16,7 @@ use worker_protocol::{ChatRequest, CompletionRequest, EmbeddingRequest};
 
 use crate::pb::liteserver as pb;
 use worker_backend::backend::Backend;
-use worker_backend::callback::{Callback, StreamCloseReason};
+use worker_backend::callbacks::{Callback, StreamCloseReason};
 use worker_sdk::context::{
     Cancellation, ChangeContext, ChangeOutcome, RequestContext, RequestMode, TeardownContext,
 };

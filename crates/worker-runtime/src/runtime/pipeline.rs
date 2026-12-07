@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use worker_backend::backend::Backend;
-use worker_backend::callback::{Callback, CallbackFlow, StreamCloseReason};
+use worker_backend::callbacks::{Callback, CallbackFlow, StreamCloseReason};
 use worker_sdk::context::{BatchContext, PipelineStage, RequestContext, StreamStats};
 use worker_sdk::error::BackendError;
 use worker_sdk::metrics::MetricsHandle;

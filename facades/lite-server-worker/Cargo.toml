@@ -14,6 +14,9 @@ worker-backend = { workspace = true }
 # the internal echo-worker's json-schema default out of the published
 # facade; the facade's own `json-schema` feature below is the opt-in.
 worker-runtime = { workspace = true }
+# Re-exported from the prelude so authors log through the runtime's installed
+# subscriber instead of adding a separate dependency.
+tracing = { workspace = true }
 
 [features]
 default = []

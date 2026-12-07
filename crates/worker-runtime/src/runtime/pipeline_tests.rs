@@ -9,7 +9,7 @@ use futures::stream::BoxStream;
 use serde_json::{json, Value};
 use worker_protocol::CapabilitySet;
 
-use worker_backend::callback::CallbackFlow;
+use worker_backend::callbacks::CallbackFlow;
 use worker_sdk::context::RequestContext;
 use worker_sdk::metrics::MetricsHandle;
 use worker_sdk::wire::{InboundPayload, InboundRequest, RequestMeta, WorkerResponse};

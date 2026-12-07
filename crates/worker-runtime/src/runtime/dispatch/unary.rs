@@ -215,7 +215,7 @@ impl<B: Backend> RuntimeState<B> {
         // Dispatch-relevant fields come from the pre-callback meta (Python:
         // the handler is looked up before the hooks run); only the body is
         // hook-mutable.
-        let route_request = worker_sdk::routes::RouteRequest {
+        let route_request = worker_sdk::route::RouteRequest {
             method: meta.method,
             path: meta.route.clone(),
             path_params: meta.path_params.clone(),
@@ -224,7 +224,7 @@ impl<B: Backend> RuntimeState<B> {
             body,
             meta: meta.clone(),
         };
-        let route_ctx = worker_sdk::routes::RouteContext {
+        let route_ctx = worker_sdk::route::RouteContext {
             meta,
             path_params: route_request.path_params.clone(),
             query: route_request.query.clone(),
@@ -236,7 +236,7 @@ impl<B: Backend> RuntimeState<B> {
         };
 
         match backend.handle_route(route_request, &route_ctx).await {
-            Ok(worker_sdk::routes::RouteResponse::Unary(response)) => {
+            Ok(worker_sdk::route::RouteResponse::Unary(response)) => {
                 match pipeline.route_after_encode(response, &ctx).await {
                     Ok(response) => {
                         Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
@@ -244,7 +244,7 @@ impl<B: Backend> RuntimeState<B> {
                     Err(error) => Outcome::Reply(error_response_with_ctx(uid, &error, &ctx)),
                 }
             }
-            Ok(worker_sdk::routes::RouteResponse::Stream(mut stream)) => {
+            Ok(worker_sdk::route::RouteResponse::Stream(mut stream)) => {
                 let mut started = false;
                 while let Some(item) = stream.next().await {
                     match item {
@@ -304,10 +304,12 @@ impl<B: Backend> RuntimeState<B> {
 /// Without `--server-http` there is no core address to dial: hand the handler
 /// an explicitly unavailable proxy that fails fast with an actionable error,
 /// not an empty base that only fails once a request is attempted.
-fn server_proxy(config: &worker_sdk::context::WorkerConfig) -> worker_sdk::routes::ServerProxy {
+fn server_proxy(
+    config: &worker_sdk::context::WorkerConfig,
+) -> worker_sdk::server_proxy::ServerProxy {
     let proxy = match config.server_http_base.as_deref() {
-        Some(base) => worker_sdk::routes::ServerProxy::new(base),
-        None => worker_sdk::routes::ServerProxy::unavailable(),
+        Some(base) => worker_sdk::server_proxy::ServerProxy::new(base),
+        None => worker_sdk::server_proxy::ServerProxy::unavailable(),
     };
     proxy.for_model(config.model.clone(), config.version.clone())
 }
