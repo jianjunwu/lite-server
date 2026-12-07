@@ -1940,6 +1940,26 @@ def _cmd_profile(args):
         validate_objective,
     )
 
+    engine = getattr(args, "engine", "python")
+    if engine == "rust":
+        transport = args.transport or ("ws" if args.bidi else "sse")
+        if args.processes > 1:
+            _logger.error("--processes is not supported with --engine rust")
+            return 2
+        if args.payload_random is not None:
+            _logger.error("--payload-random is not supported with --engine rust")
+            return 2
+        if args.stream and transport not in ("sse", "ws"):
+            _logger.error(
+                "--engine rust supports SSE/WS streaming only (not grpc/h2)"
+            )
+            return 2
+        if args.tokenizer is not None and not os.path.isfile(args.tokenizer):
+            _logger.error(
+                "--engine rust requires --tokenizer to be an existing local file"
+            )
+            return 2
+
     # --recover: byte-exact restore from a stale backup, then exit
     if args.recover:
         from lite_server.profile.config_writer import (
