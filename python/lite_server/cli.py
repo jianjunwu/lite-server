@@ -90,6 +90,11 @@ def main(argv=None):
                                    "own event loop + connection pool, one core per "
                                    "process); raw samples are merged exactly in the "
                                    "parent")
+    bench_parser.add_argument("--engine", choices=["auto", "python", "rust"],
+                              default="python",
+                              help="Benchmark engine: auto uses the Rust binary when "
+                                   "available for unary HTTP and falls back to Python "
+                                   "(default: python)")
     bench_parser.add_argument("--latency-threshold", type=float, default=None,
                               help="During concurrency sweep, stop early when p99 "
                                    "exceeds MS milliseconds (perf_analyzer convention)")
@@ -308,6 +313,11 @@ def main(argv=None):
     profile_parser.add_argument("--processes", type=int, default=1,
                                 help="Split each trial's client across N OS processes "
                                      "(benchmark passthrough)")
+    profile_parser.add_argument("--engine", choices=["auto", "python", "rust"],
+                                default="python",
+                                help="Benchmark engine: auto uses the Rust binary when "
+                                     "available for unary HTTP and falls back to Python "
+                                     "(default: python)")
     profile_parser.add_argument("--grace-period", type=float, default=30.0)
     profile_parser.add_argument("--goodput", default=None, metavar="EXPR",
                                 help="SLO expression, e.g. 'ttft:500 tpot:50 e2el:2000'")
@@ -985,7 +995,7 @@ def _print_benchmark_summary(result, args, duration, concurrency) -> None:
         print(f"  Target rate:     {args.rate} req/s")
     print(f"  Throughput:      {result.throughput:.2f} req/s")
     print(f"  Success/Failed:  {result.successful}/{result.failed}")
-    if result.latencies:
+    if result.has_latency:
         print(f"  p50/p90/p95/p99: {result.p50:.1f}/{result.p90:.1f}/"
               f"{result.p95:.1f}/{result.p99:.1f} ms (max {result.max_latency:.1f})")
     for w in result.warnings:
@@ -1039,6 +1049,8 @@ def _cmd_benchmark(args):
         args.text_field = None
     if not hasattr(args, "processes"):
         args.processes = 1
+    if not hasattr(args, "engine"):
+        args.engine = "python"
     if args.transport is None:
         args.transport = "ws" if args.bidi else "sse"
     if not hasattr(args, "header"):
@@ -1054,6 +1066,27 @@ def _cmd_benchmark(args):
     if args.processes < 1:
         _logger.error("--processes must be >= 1")
         return 2
+
+    if args.engine == "rust" and args.processes > 1:
+        _logger.error("--processes is not supported with --engine rust")
+        return 2
+    if args.engine == "rust" and (
+        args.stream or args.bidi or args.payload_random is not None
+    ):
+        _logger.error(
+            "--engine rust supports unary HTTP only "
+            "(no streaming, bidi, or --payload-random)"
+        )
+        return 2
+    if args.engine == "rust":
+        from lite_server.benchmark.rust_engine import find_binary
+
+        if find_binary() is None:
+            _logger.error(
+                "--engine rust requires the lite-server-bench binary; build it "
+                "with `cargo build --release` or set LITESERVER_BENCH_BIN"
+            )
+            return 2
 
     scenario_err = _validate_scenario_args(args)
     if scenario_err is not None:
@@ -1229,6 +1262,7 @@ def _cmd_benchmark(args):
     mode_label = "open-loop" if args.rate else "closed-loop"
     latency_label = "open-loop (realistic)" if args.rate else "closed-loop (service-time latencies)"
     print(f"  Mode:            {mode_label} ({latency_label})")
+    print(f"  Engine:          {result.engine}")
     if args.processes > 1:
         print(f"  Processes:       {args.processes}")
     if args.rate:
@@ -1248,7 +1282,7 @@ def _cmd_benchmark(args):
         print(f"  Drained/grace:   {result.drained_in_grace}  "
               f"Dropped in-flight: {result.dropped_inflight}")
 
-    if result.latencies:
+    if result.has_latency:
         print("  Latency (ms) [service-time, percentile method: linear]:")
         print(f"    mean: {result.mean_latency:.2f}")
         print(f"    p50:  {result.p50:.2f}")
@@ -1265,8 +1299,7 @@ def _cmd_benchmark(args):
             print(f"    p90:  {result._co_corrected_percentile(0.90):.2f}")
             print(f"    p95:  {result._co_corrected_percentile(0.95):.2f}")
             print(f"    p99:  {result._co_corrected_percentile(0.99):.2f}")
-            c_max = max(result.corrected_latencies) if result.corrected_latencies else 0.0
-            print(f"    max:  {c_max:.2f}")
+            print(f"    max:  {result.co_corrected_max:.2f}")
 
     for w in result.warnings:
         print(f"  WARNING: {w}")
@@ -1305,6 +1338,7 @@ def _cmd_benchmark(args):
                 "slo_attainment": args.slo_attainment,
                 "tokenizer": args.tokenizer if args.stream else None,
                 "text_field": args.text_field if args.stream else None,
+                "engine": getattr(args, "engine", "python"),
             },
             **result.to_dict(),
         }
@@ -1342,6 +1376,15 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
         RequestTransportError,
     )
 
+    engine_name = getattr(args, "engine", "python")
+    if engine_name == "rust" and (
+        args.stream or args.bidi or processes > 1 or payload_factory is not None
+    ):
+        raise ValueError(
+            "--engine rust supports unary HTTP with one process "
+            "and a fixed payload list only"
+        )
+
     if processes > 1:
         return await _run_benchmark_level_multiproc(
             args, concurrency, url=url, payloads=payloads, pacing=pacing,
@@ -1349,20 +1392,72 @@ async def _run_benchmark_level(args, concurrency, *, url, payload_factory, paylo
             processes=processes, pool=pool,
         )
 
-    mode = f"duration={duration}s" if duration is not None else f"requests={args.requests}"
-    if args.bidi:
-        stream_label = f", bidi/{pacing.mode}"
-    else:
-        stream_label = ", streaming" if args.stream else ""
-    print(f"Benchmarking {args.model} (concurrency={concurrency}, "
-          f"{mode}{stream_label}, warmup={args.warmup_requests})")
-
     # --header: the parsed dict rides the args namespace (multiproc children
     # pickled with the parent's args). Empty dict = no custom headers.
     headers = getattr(args, "headers", None) or {}
     # gRPC transport: headers become call metadata (tuple of (key, value));
     # None when empty so the targets keep their no-kwarg call shape.
     grpc_metadata = tuple((k, v) for k, v in headers.items()) or None
+
+    # Rust engine covers unary HTTP only; streaming and bidi stay on Python,
+    # and multi-process trials take the child-process path above. ``auto``
+    # silently falls back when the binary is absent.
+    rust_candidate = (
+        not args.stream
+        and not args.bidi
+        and engine_name in ("auto", "rust")
+        and payload_factory is None
+        and processes == 1
+    )
+    binary = None
+    if rust_candidate:
+        from lite_server.benchmark.rust_engine import find_binary
+
+        binary = find_binary()
+        if binary is None and engine_name == "rust":
+            raise ValueError(
+                "--engine rust requires the lite-server-bench binary; build it "
+                "with `cargo build --release` or set LITESERVER_BENCH_BIN"
+            )
+    engine_label = "rust" if binary is not None else "python"
+
+    mode = f"duration={duration}s" if duration is not None else f"requests={args.requests}"
+    if args.bidi:
+        stream_label = f", bidi/{pacing.mode}"
+    else:
+        stream_label = ", streaming" if args.stream else ""
+    print(f"Benchmarking {args.model} (concurrency={concurrency}, "
+          f"{mode}{stream_label}, warmup={args.warmup_requests}, "
+          f"engine={engine_label})")
+
+    if binary is not None:
+        from lite_server.benchmark.rust_engine import (
+            RustBenchError,
+            build_unary_spec,
+            run_unary,
+        )
+
+        spec = build_unary_spec(
+            url=url,
+            headers=headers,
+            payloads=payloads,
+            concurrency=concurrency,
+            rate=args.rate,
+            duration=duration,
+            requests=args.requests,
+            warmup=args.warmup_requests,
+            grace=args.grace_period,
+        )
+        if duration is not None:
+            rust_timeout = duration + args.grace_period + 60.0
+        elif args.requests is not None and args.rate:
+            rust_timeout = args.requests / args.rate + args.grace_period + 60.0
+        else:
+            rust_timeout = None
+        try:
+            return await run_unary(spec, binary=binary, timeout=rust_timeout)
+        except RustBenchError as e:
+            raise ValueError(str(e)) from e
 
     if payload_factory is not None:
         final_payload = payload_factory
@@ -2293,6 +2388,7 @@ def _profile_measure_fn(args, client, server_pid=None, trust_env=True, pool=None
         tokenizer=args.tokenizer,
         text_field=args.text_field,
         processes=args.processes,
+        engine=args.engine,
         header=args.header,
         headers=args.headers,
     )

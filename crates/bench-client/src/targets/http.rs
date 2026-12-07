@@ -64,7 +64,9 @@ impl UnaryTarget for HttpTarget {
         let status = response.status();
         let body = response.bytes().await;
 
-        if !status.is_success() {
+        // The Python engine classifies only 200 as success; match it so
+        // parity comparisons do not diverge on other 2xx statuses.
+        if status.as_u16() != 200 {
             return Err(RequestError::Status(status.as_u16()));
         }
         body.map_err(map_reqwest_error)?;

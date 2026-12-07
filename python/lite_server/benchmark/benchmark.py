@@ -182,6 +182,9 @@ Payload = Union[dict, Callable[[], dict]]
 #: 10x concurrency = rule of thumb for reaching steady state per slot.
 MIN_SAMPLES_BASE = 300
 
+#: Percentile fraction -> precomputed-aggregate key used by external engines.
+_PERCENTILE_KEYS = {0.5: "p50", 0.9: "p90", 0.95: "p95", 0.99: "p99"}
+
 
 class RequestError(Exception):
     """Base for classified request failures (see ``error_kinds``)."""
@@ -264,13 +267,31 @@ class BenchmarkResult:
     # cross-process merging; intentionally absent from to_dict().
     stream_records: list[StreamRequestRecord] | None = None
     bidi_records: list[BidiSessionRecord] | None = None
+    #: Driver that produced the result ("python" or "rust").
+    engine: str = "python"
+    # Precomputed aggregates from an external engine (the Rust benchmark
+    # client): raw samples are unavailable, so these carry the latency,
+    # coordinated-omission, stream, and bidi documents verbatim.
+    _latency_ms: dict | None = None
+    _co_corrected_ms: dict | None = None
+    _stream_dict: dict | None = None
+    _bidi_dict: dict | None = None
 
     @property
     def throughput(self) -> float:
         return self.successful / self.window if self.window > 0 else 0.0
 
     @property
+    def has_latency(self) -> bool:
+        """True when latency data exists, either raw or precomputed."""
+        if self._latency_ms is not None:
+            return self.successful > 0
+        return bool(self.latencies)
+
+    @property
     def mean_latency(self) -> float:
+        if self._latency_ms is not None:
+            return float(self._latency_ms.get("mean", 0.0))
         return statistics.mean(self.latencies) if self.latencies else 0.0
 
     @property
@@ -291,11 +312,23 @@ class BenchmarkResult:
 
     @property
     def min_latency(self) -> float:
+        if self._latency_ms is not None:
+            return float(self._latency_ms.get("min", 0.0))
         return min(self.latencies) if self.latencies else 0.0
 
     @property
     def max_latency(self) -> float:
+        if self._latency_ms is not None:
+            return float(self._latency_ms.get("max", 0.0))
         return max(self.latencies) if self.latencies else 0.0
+
+    @property
+    def co_corrected_max(self) -> float:
+        """Largest coordinated-omission-corrected latency in ms."""
+        if self._co_corrected_ms is not None:
+            return float(self._co_corrected_ms.get("max", 0.0))
+        corrected = self.corrected_latencies
+        return max(corrected) if corrected else 0.0
 
     @property
     def corrected_latencies(self) -> list[float]:
@@ -306,9 +339,12 @@ class BenchmarkResult:
         generator (coordinated omission) is added back so the corrected
         latency approximates what an open-loop client would observe.
 
-        Returns a copy of ``latencies`` when there are < 2 samples or
-        no send timestamps are stored.
+        Returns an empty list for results that only carry precomputed
+        aggregates (no raw samples), and a copy of ``latencies`` when
+        there are < 2 samples or no send timestamps are stored.
         """
+        if self._latency_ms is not None:
+            return []
         if len(self.latencies) < 2 or len(self.send_times_ns) != len(self.latencies):
             return list(self.latencies)
         pairs = sorted(zip(self.send_times_ns, self.latencies))
@@ -326,19 +362,63 @@ class BenchmarkResult:
         return corrected
 
     def _co_corrected_percentile(self, p: float) -> float:
+        if self._co_corrected_ms is not None:
+            key = _PERCENTILE_KEYS.get(p)
+            return float(self._co_corrected_ms.get(key, 0.0)) if key else 0.0
         corrected = self.corrected_latencies
         if not corrected:
             return 0.0
         return float(np.percentile(corrected, p * 100, method="linear"))
 
     def _percentile(self, p: float) -> float:
+        if self._latency_ms is not None:
+            key = _PERCENTILE_KEYS.get(p)
+            return float(self._latency_ms.get(key, 0.0)) if key else 0.0
         if not self.latencies:
             return 0.0
         return float(np.percentile(self.latencies, p * 100, method="linear"))
 
     def to_dict(self) -> dict:
         achieved_rate = self.total_requests / self.window if self.window > 0 else 0.0
+        if self._latency_ms is not None:
+            latency = {
+                key: round(float(self._latency_ms.get(key, 0.0)), 2)
+                for key in ("mean", "stddev", "p50", "p90", "p95", "p99", "min", "max")
+            }
+        else:
+            latency = {
+                "mean": round(self.mean_latency, 2),
+                "stddev": round(statistics.stdev(self.latencies) if len(self.latencies) >= 2 else 0.0, 2),
+                "p50": round(self.p50, 2),
+                "p90": round(self.p90, 2),
+                "p95": round(self.p95, 2),
+                "p99": round(self.p99, 2),
+                "min": round(self.min_latency, 2),
+                "max": round(self.max_latency, 2),
+            }
+        if self._co_corrected_ms is not None:
+            co_corrected = {
+                key: round(float(self._co_corrected_ms.get(key, 0.0)), 2)
+                for key in ("p50", "p90", "p95", "p99", "max")
+            }
+        else:
+            co_corrected = {
+                "p50": round(self._co_corrected_percentile(0.50), 2),
+                "p90": round(self._co_corrected_percentile(0.90), 2),
+                "p95": round(self._co_corrected_percentile(0.95), 2),
+                "p99": round(self._co_corrected_percentile(0.99), 2),
+                "max": round(self.co_corrected_max, 2),
+            }
+        if self._stream_dict is not None:
+            stream = self._stream_dict
+        else:
+            stream = self.stream_metrics.to_dict() if self.stream_metrics else None
+        if self._bidi_dict is not None:
+            bidi = self._bidi_dict
+        else:
+            bidi = self.bidi_metrics.to_dict() if self.bidi_metrics else None
         d: dict = {
+            "engine": self.engine,
             "load_mode": self.load_mode,
             "latency_basis": "service-time",
             "percentile_method": "linear",
@@ -353,31 +433,48 @@ class BenchmarkResult:
             "warmup_requests": self.warmup_requests,
             "drained_in_grace": self.drained_in_grace,
             "dropped_inflight": self.dropped_inflight,
-            "latency_ms": {
-                "mean": round(self.mean_latency, 2),
-                "stddev": round(statistics.stdev(self.latencies) if len(self.latencies) >= 2 else 0.0, 2),
-                "p50": round(self.p50, 2),
-                "p90": round(self.p90, 2),
-                "p95": round(self.p95, 2),
-                "p99": round(self.p99, 2),
-                "min": round(self.min_latency, 2),
-                "max": round(self.max_latency, 2),
-            },
-            "latency_co_corrected_ms": {
-                "p50": round(self._co_corrected_percentile(0.50), 2),
-                "p90": round(self._co_corrected_percentile(0.90), 2),
-                "p95": round(self._co_corrected_percentile(0.95), 2),
-                "p99": round(self._co_corrected_percentile(0.99), 2),
-                "max": round(max(self.corrected_latencies) if self.corrected_latencies else 0.0, 2),
-            },
+            "latency_ms": latency,
+            "latency_co_corrected_ms": co_corrected,
             "warnings": list(self.warnings),
             "errors": self.errors,
-            "stream": self.stream_metrics.to_dict() if self.stream_metrics else None,
-            "bidi": self.bidi_metrics.to_dict() if self.bidi_metrics else None,
+            "stream": stream,
+            "bidi": bidi,
         }
         if self.target_rate is not None:
             d["target_rate"] = self.target_rate
         return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> BenchmarkResult:
+        """Build a result from an external engine's JSON document.
+
+        The Rust benchmark client emits the same schema as :meth:`to_dict`
+        and reports precomputed aggregates instead of raw samples; those
+        ride on the private ``_*_dict`` fields so the property accessors
+        and rendering behave identically.
+        """
+        latency = data.get("latency_ms")
+        co_corrected = data.get("latency_co_corrected_ms")
+        return cls(
+            total_requests=int(data.get("total_requests", 0)),
+            successful=int(data.get("successful", 0)),
+            failed=int(data.get("failed", 0)),
+            duration=float(data.get("duration", 0.0)),
+            window=float(data.get("window", 0.0)),
+            warmup_requests=int(data.get("warmup_requests", 0)),
+            drained_in_grace=int(data.get("drained_in_grace", 0)),
+            dropped_inflight=int(data.get("dropped_inflight", 0)),
+            error_kinds=dict(data.get("error_kinds") or {}),
+            warnings=list(data.get("warnings") or []),
+            errors=list(data.get("errors") or []),
+            load_mode=str(data.get("load_mode", "closed-loop")),
+            target_rate=data.get("target_rate"),
+            engine=str(data.get("engine", "rust")),
+            _latency_ms=dict(latency) if latency is not None else None,
+            _co_corrected_ms=dict(co_corrected) if co_corrected is not None else None,
+            _stream_dict=data.get("stream"),
+            _bidi_dict=data.get("bidi"),
+        )
 
 
 class BenchmarkEngine:
