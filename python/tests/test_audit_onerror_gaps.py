@@ -1,12 +1,11 @@
-"""Audit verification tests (2026-08-04) — commit 69a0a98 on_error 自定义响应.
+"""Verification tests — on_error custom response.
 
-Covers the plan (.claude/on-error-custom-response.md §3) scenarios NOT covered
-by the committed tests:
+Covers the scenarios NOT covered by the committed tests:
   - scenario 5:  decoupled open error + on_error returns Response
-  - scenario 11: bidi on_open encode error → extra_cleanup (on_close balance)
-                 in BOTH the custom and the None branch (D1)
-  - scenario 17: _ResponseSender.send error + custom → closed=True, send no-op,
-                 on_error driven exactly once (B 类)
+  - scenario 11: bidi on_open encode error -> extra_cleanup (on_close balance)
+                 in BOTH the custom and the None branch
+  - scenario 17: _ResponseSender.send error + custom -> closed=True, send no-op,
+                 on_error driven exactly once (class B)
 Plus hypothesis probes:
   - unary custom response must still merge ctx.response_headers (finalize path)
   - on_error returning a non-Response value must be ignored (backward compat)
@@ -43,7 +42,7 @@ def _make_meta():
 
 
 class TestAuditScenario5Decoupled:
-    """Plan §3-5: decoupled — on_error 返回 Response → StreamChunk+StreamDone."""
+    """decoupled — on_error returns a Response -> StreamChunk+StreamDone."""
 
     @pytest.mark.asyncio
     async def test_decoupled_open_error_custom_response_sends_chunk_and_done(self):
@@ -75,7 +74,7 @@ class TestAuditScenario5Decoupled:
 
 
 class TestAuditScenario11D1:
-    """Plan §3-11 (D1): bidi on_open encode error → extra_cleanup runs in BOTH
+    """bidi on_open encode error → extra_cleanup runs in BOTH
     branches — on_close must be balanced exactly once, session must not leak."""
 
     @pytest.mark.asyncio
@@ -128,11 +127,11 @@ class TestAuditScenario11D1:
         assert json.loads(chunks[0].stream.chunk.data) == {"encode_err": True}
         assert len(dones) == 1
         assert len(errors) == 0
-        # D1: on_close balanced exactly once even though a custom response was sent
+        # on_close balanced exactly once even though a custom response was sent
         assert on_close_calls == ["close"]
-        # D1: no half-open session left behind
+        # No half-open session left behind
         assert "b-enc-custom" not in active
-        # S2: close reason stays "error"
+        # Close reason stays "error"
         assert close_reasons == ["error"]
 
     @pytest.mark.asyncio
@@ -177,8 +176,9 @@ class TestAuditScenario11D1:
 
 
 class TestAuditScenario17ResponseSender:
-    """Plan §3-17 (B 类): _ResponseSender.send 错误 + on_error 返回 Response →
-    closed=True 生效，后续 send 为 no-op；on_error 仅驱动一次。"""
+    """_ResponseSender.send error + on_error returns a Response ->
+    closed=True takes effect, later sends are no-ops; on_error is driven
+    exactly once."""
 
     async def _make_sender(self, callbacks, active, sock):
         """A decoupled session that reaches its first send() (open succeeded)."""
@@ -224,7 +224,7 @@ class TestAuditScenario17ResponseSender:
         assert json.loads(chunks[0].stream.chunk.data) == {"send_err": True}
         assert len(dones) == 1
         assert len(errors) == 0
-        # B 类状态位：closed=True, subsequent send is a no-op
+        # class B state: closed=True, subsequent send is a no-op
         assert sender.closed is True
         sent_before = len(sock.sent)
         await sender.send({"x": 2})
@@ -404,7 +404,7 @@ class TestAuditHypotheses:
         assert close_reasons == ["error"]
         # Terminal error reclaims the session up front…
         assert "b-dbl" not in active
-        # …and on_close stays balanced exactly once (D1-style extra_cleanup).
+        # …and on_close stays balanced exactly once.
         assert on_close_calls == ["close"]
 
         cancel_req = Request(stream=StreamRequest(

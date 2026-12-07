@@ -10,9 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  # Rust 格式与 lint 门禁（loomx 模式）：rust-toolchain.toml 固定 channel，
-  # `rustup show` 物化 pin（不重申版本）；单 ubuntu job，分钟级，先于编译
-  # 测试栈给出反馈。
+  # Rust format and lint gate: rust-toolchain.toml pins the channel and
+  # `rustup show` materializes it (no version restated here). One ubuntu job
+  # gives fast feedback before the compile-and-test matrix.
   rust-lint:
     name: cargo fmt + clippy (-D warnings)
     # Pin 24.04: ubuntu-latest moved to 26.04, whose amd64v3 libzmq3-dev
@@ -28,6 +28,21 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+  # Public documentation contract: broken intra-doc links, unclosed HTML, and
+  # private-item links fail the build. Run over the workspace so the published
+  # facades stay clean.
+  rustdoc:
+    name: rustdoc (-D warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Install protoc and libzmq (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - name: Document the workspace
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 
   # Agent Notes: path/format gate + frozen archive seals. Rules live in
   # .agents/notes/README.md; the gate checks structure and hashes, not prose.
@@ -51,7 +66,246 @@ jobs:
           AGENT_NOTES_ARCHIVE_BASE_REF: ${{ github.event.forced && '0' || github.event.pull_request.base.sha || github.event.before }}
         run: python tools/verify_agent_notes.py
 
-  # 蓝图 §6.7 评审 2.4：依赖安全公告扫描（RUSTSEC）。
+  # 0.9.0 layering gate: forbidden dependency edges + freshness of the checked-in
+  # module graph. Pure Python (no Rust toolchain), so new reverse dependencies
+  # fail early; rules and rationale are in
+  # .agents/notes/implemented/architecture/2026-11-10-layered-request-context-and-seams.md.
+  architecture:
+    name: architecture layers + module graph
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install TOML parser (Python 3.10)
+        run: python -m pip install tomli
+      - name: Self-tests
+        run: python -m unittest discover -s tools/tests -p 'test_*.py'
+      - name: Check layers and graph freshness
+        run: python tools/check_architecture.py
+
+  # File-parallel e2e relies on each integration binary owning disjoint
+  # dynamic ranges and fixed ports. This static gate does not run the servers.
+  e2e-ports:
+    name: e2e port ownership
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Check port allocation
+        run: python tools/check_e2e_ports.py
+
+  # Rust file-size ratchet: every file <= 1000 non-comment lines, existing
+  # offenders recorded in tools/file-size-baseline.json with owner and expiry.
+  file-size:
+    name: Rust file-size ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install TOML parser (Python 3.10)
+        run: python -m pip install tomli
+      - name: Check the ratchet
+        run: python tools/check_file_size.py
+
+  # Comment/doc language gate: tracked comments and non-Chinese docs stay
+  # English-only. The migration baseline was cleared and removed.
+  comment-language:
+    name: comment/doc language gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Check comments and docs
+        run: python tools/check_comment_language.py
+
+  # Workspace contract: one version/edition/license/MSRV, resolver 2, shared
+  # dependency versions, and publish=false for internal crates. The manifest
+  # is also resolved with --locked so a stale Cargo.lock fails here.
+  workspace-metadata:
+    name: workspace metadata + locked resolution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install TOML parser (Python 3.10)
+        run: python -m pip install tomli
+      - name: Check the workspace contract
+        run: python tools/check_workspace.py
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve with the lockfile
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+  # Declared MSRV: the highest dependency floor today is sysinfo 0.39 (1.95).
+  # `--locked` keeps the MSRV build on the committed dependency set.
+  msrv:
+    name: MSRV build (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - name: Check the workspace on the MSRV
+        run: cargo check --locked --workspace --all-targets
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.95"]
+
+  # Feature combinations: default, --no-default-features, --all-features, and
+  # each feature in isolation. The workspace has no per-codec/backend features.
+  feature-matrix:
+    name: feature matrix (cargo hack)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - name: Install cargo-hack
+        run: cargo install cargo-hack --locked
+      - name: Check every feature combination
+        run: cargo hack check --locked --workspace --all-targets --each-feature
+
+  # Public API compatibility against the PR base ref. Internal crates are
+  # publish=false and excluded; only the `lite-server` facade is checked.
+  #
+  # cargo-semver-checks cannot follow cross-crate `pub use` re-exports
+  # (obi1kenobi/cargo-semver-checks#638), so a plain run against the split
+  # workspace reports the entire re-exported API as missing. The job therefore
+  # generates rustdoc JSON for the whole workspace and splices the re-exported
+  # crates into the facade JSON with tools/semver_facade_rustdoc.py before
+  # running the check; the merged JSON is exactly the surface rustc resolves.
+  semver:
+    name: public API semver check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_BOOTSTRAP: "1"
+      RUSTDOCFLAGS: "-Z unstable-options --document-private-items --document-hidden-items --output-format=json --cap-lints=allow"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      - uses: taiki-e/install-action@cargo-semver-checks
+      # The baseline must live OUTSIDE the current workspace: a checkout
+      # nested under the repo root resolves the outer workspace and fails
+      # with "current package believes it's in a workspace when it's not".
+      - name: Check out the baseline ref
+        run: git worktree add --detach "$RUNNER_TEMP/semver-baseline" "${{ github.event.pull_request.base.sha }}"
+      - name: Generate the baseline rustdoc JSON
+        working-directory: ${{ runner.temp }}/semver-baseline
+        run: cargo doc -p lite-server --all-features
+      - name: Generate the current workspace rustdoc JSON
+        run: cargo doc --workspace --no-deps --all-features
+      - name: Splice workspace re-exports into the facade JSON
+        run: |
+          deps=()
+          for f in target/doc/*.json; do
+            case "$f" in
+              *lite_server.json|*lite_server_core.json) ;;
+              *) deps+=(--dep "$f") ;;
+            esac
+          done
+          python3 tools/semver_facade_rustdoc.py \
+            --facade target/doc/lite_server.json \
+            "${deps[@]}" \
+            --baseline "${{ runner.temp }}/semver-baseline/target/doc/lite_server.json" \
+            --out target/semver-facade-merged.json
+      - name: Run cargo-semver-checks
+        run: |
+          # A 0.x minor series may contain the documented public Rust API
+          # break, so the cross-series comparison allows major-level changes.
+          cargo semver-checks check-release \
+            --release-type major \
+            --current-rustdoc target/semver-facade-merged.json \
+            --baseline-rustdoc "${{ runner.temp }}/semver-baseline/target/doc/lite_server.json"
+
+  # Test-effectiveness signal: run mutation testing only over the PR's changed
+  # lines. Small diffs get fast mutation feedback; large diffs use the nightly
+  # full run. Full-suite baseline correctness is owned by build-wheels.
+  mutants-in-diff:
+    name: mutation testing (in-diff)
+    if: github.event_name == 'pull_request'
+    # Pin 24.04: ubuntu-26.04's libzmq SIGSEGVs the Rust test process in ZMQ
+    # paths (see rust-lint).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select changed Rust sources
+        id: diff
+        run: |
+          # Full fetch: after a history rewrite the merge-base with the base
+          # branch is not the base tip, and a shallow fetch can leave
+          # `origin/<base>...HEAD` without a merge base to diff against.
+          git fetch origin "${{ github.event.pull_request.base.ref }}"
+          git diff "origin/${{ github.event.pull_request.base.ref }}...HEAD" > /tmp/pr.diff
+          changes=$(git diff --numstat "origin/${{ github.event.pull_request.base.ref }}...HEAD" -- crates src facades | awk '$3 ~ /\.rs$/ { n += $1 + $2 } END { print n + 0 }')
+          echo "Rust source lines changed: $changes (PR mutation budget: 100)"
+          if [ "$changes" -gt 0 ] && [ "$changes" -le 100 ]; then
+            echo "has_rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_rust=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install the pinned toolchain
+        if: steps.diff.outputs.has_rust == 'true'
+        run: rustup show
+      - name: Install system dependencies (Linux)
+        if: steps.diff.outputs.has_rust == 'true'
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      # Some library tests spawn a Python shim, so the package must be
+      # importable. Full e2e baselines stay out of this diff-scoped job.
+      - uses: actions/setup-python@v5
+        if: steps.diff.outputs.has_rust == 'true'
+        with:
+          python-version: '3.10'
+      - name: Install Python dependencies
+        if: steps.diff.outputs.has_rust == 'true'
+        run: pip install -e ".[dev,validation]"
+      - uses: taiki-e/install-action@cargo-mutants
+        if: steps.diff.outputs.has_rust == 'true'
+      - name: Mutate only the changed lines
+        if: steps.diff.outputs.has_rust == 'true'
+        run: |
+          # Do not repeat the full baseline suite: build-wheels already owns
+          # it. Mutants run only their owning package's library tests.
+          cargo mutants --in-diff /tmp/pr.diff --baseline=skip --jobs 4 --timeout-multiplier 2 -- --lib
+
+  # Worker parity matrix: every reference capability has a row, every fixture
+  # exists and is referenced, the exception set is closed, and the generated
+  # docs table is current. Rules live in the parity contract note.
+  worker-parity:
+    name: worker parity matrix + docs freshness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install TOML parser (Python 3.10)
+        run: python -m pip install tomli
+      - name: Check the parity matrix
+        run: python tools/check_worker_parity.py
+
+  # Dependency security advisory scan (RUSTSEC).
   cargo-audit:
     name: cargo audit (RUSTSEC advisories)
     runs-on: ubuntu-24.04
@@ -79,8 +333,9 @@ jobs:
             --ignore RUSTSEC-2026-0176 \
             --ignore RUSTSEC-2026-0177
 
-  # 蓝图 §6.7 评审 2.4：rustls 唯一版本 + ring 唯一 provider——多版本共存致
-  # mTLS ServerConfig 类型不匹配；aws-lc-rs 混入致 rustls builder() 歧义 panic。
+  # Exactly one rustls version + one ring provider —
+  # multiple versions make mTLS ServerConfig types mismatch; aws-lc-rs in the
+  # tree makes rustls builder() ambiguous and panics.
   rustls-guard:
     name: rustls single-version + ring-only provider
     runs-on: ubuntu-24.04
@@ -104,8 +359,9 @@ jobs:
             exit 1
           fi
 
-  # 对账 A5（蓝图 §4.3 P-TRACE）：telemetry feature 测试此前仅靠本地——纳入
-  # CI(--features telemetry，环境对齐 build-wheels.yml 的 cargo-test job)。
+  # Telemetry-feature tests used to
+  # run only locally — now in CI (--features telemetry, environment aligned with
+  # build-wheels.yml's cargo-test job).
   telemetry-tests:
     name: Rust tests with telemetry feature (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -134,11 +390,60 @@ jobs:
         with:
           python-version: '3.10'
       - name: Install Python dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,validation]"
       - name: Run lib tests with telemetry feature
         run: cargo test --features telemetry --lib -- --test-threads=1
       - name: Run telemetry e2e integration tests
         run: cargo test --features telemetry --test integration_test -- telemetry --test-threads=1
+
+  # Windows worker coverage: run the worker unit suites and real echo-worker
+  # subprocess contracts over OS-assigned TCP endpoints. zeromq/protoc setup
+  # mirrors build-wheels.yml's Windows wheel job.
+  windows-worker-tests:
+    name: worker tests (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # `rustup show` materializes the channel and components pinned in
+      # rust-toolchain.toml, so CI and local builds use the same rustc.
+      - name: Install the pinned toolchain
+        run: rustup show
+
+      - name: Install vcpkg dependencies (Windows)
+        shell: pwsh
+        run: |
+          vcpkg install zeromq:x64-windows-static
+          "LIBZMQ_PREFIX=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static" >> $env:GITHUB_ENV
+
+      - name: Install Miniconda and protoc (Windows)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://repo.anaconda.com/miniconda/Miniconda3-latest-Windows-x86_64.exe" -OutFile "$env:TEMP\miniconda.exe"
+          Start-Process -Wait -FilePath "$env:TEMP\miniconda.exe" -ArgumentList "/InstallationType=JustMe","/RegisterPython=0","/S","/D=$env:USERPROFILE\miniconda"
+          & "$env:USERPROFILE\miniconda\Scripts\conda.exe" install -y -c conda-forge libprotobuf
+          "PROTOC=$env:USERPROFILE\miniconda\Library\bin\protoc.exe" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+
+      - name: Run worker lib tests
+        env:
+          # Snapshot mismatches fail the run; CI never rewrites .snap files.
+          INSTA_UPDATE: no
+        run: cargo test -p worker-sdk -p worker-backend -p worker-runtime --lib
+
+      # Serial like the Unix runs: each test spawns the real echo-worker
+      # subprocess. Building these targets also builds the echo-worker bin.
+      - name: Run worker contract suites
+        env:
+          INSTA_UPDATE: no
+        run: cargo test -p worker-runtime --test worker_startup_contract --test worker_protocol_contract -- --test-threads=1
+
+      - name: Run Windows process supervision tests
+        run: |
+          cargo test -p engine --lib worker::win_job -- --test-threads=1
+          cargo test -p engine --lib worker::hooks -- --test-threads=1
+
+      - name: Run real-core Rust worker smoke tests
+        run: cargo test --test rust_worker_smoke_e2e -- --test-threads=1
 
   # lite-ui (ui/ workspace): SPA tests and build. Independent of the
   # Rust/Python toolchain — the UI talks to lite-server over HTTP only.
@@ -167,9 +472,9 @@ jobs:
         working-directory: ui
         run: pnpm -r build
 
-  # 蓝图 §6.3：pb2/proto 漂移检查——proto 改动必须同步重生成签入的
-  # liteserver_pb2.py + liteserver_pb2_grpc.py（regen_proto.sh 固定
-  # grpcio-tools 1.62.x，无 runtime_version guard；脚本内置 guard 检查）。
+  # pb2/proto drift check — a proto change must regenerate the
+  # checked-in liteserver_pb2.py + liteserver_pb2_grpc.py (regen_proto.sh pins
+  # grpcio-tools 1.62.x, no runtime_version guard; the script has a built-in guard).
   proto-drift:
     name: pb2/proto drift check
     runs-on: ubuntu-24.04

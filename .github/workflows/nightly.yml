@@ -1,0 +1,39 @@
+name: Nightly
+
+on:
+  schedule:
+    # Off the hour so nightly jobs do not pile onto the same runner minute as
+    # every other repository's scheduled work.
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Full mutation run: slower and noisier than in-diff, so it is a nightly
+  # signal rather than a per-commit gate.
+  mutants:
+    name: mutation testing (full)
+    # Pin 24.04: ubuntu-26.04's libzmq SIGSEGVs the Rust test process in ZMQ
+    # paths; the baseline runs the full lib suite.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system dependencies (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
+      # The baseline's scanner/watcher tests shell out to `python3 -m
+      # lite_server...`, so the package must be importable.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install Python dependencies
+        run: pip install -e ".[dev,validation]"
+      - uses: taiki-e/install-action@cargo-mutants
+      - name: Run mutation testing
+        # No fixed --timeout: it would also bound the baseline, which runs
+        # the full lib + e2e suite. With only a multiplier the baseline is
+        # unbounded and each mutant is capped at 2x the baseline test time.
+        run: cargo mutants --jobs 2 --timeout-multiplier 2

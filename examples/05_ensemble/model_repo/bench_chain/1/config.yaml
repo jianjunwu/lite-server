@@ -1,6 +1,6 @@
-# 3-step unary chain over the µs mock worker — the bench_ens_plan_cache /
-# bench_ens_context_sharing / bench_ens_spawn_overhead fixture (§6.4).
-# Every step is whole-referenced, so P2 keeps the outputs raw-resident.
+# 3-step unary chain over the µs mock worker — the bench_ens_plan_cache,
+# bench_ens_context_sharing, and bench_ens_spawn_overhead fixture.
+# Every step is whole-referenced, so the outputs stay raw-resident.
 ensemble:
   steps:
     - name: h1

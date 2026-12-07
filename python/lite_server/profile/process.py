@@ -1,4 +1,4 @@
-"""Process-level resource sampling (plan §2.7: CPU/RAM, generic — no GPU).
+"""Process-level resource sampling.
 
 Only meaningful against a LOCAL server (preflight gate). Sampled per trial
 during the measurement window (not warmup); reported as rss_max_mb /

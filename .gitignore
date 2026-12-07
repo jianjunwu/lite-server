@@ -1,6 +1,9 @@
 # Rust
 target/
 
+# Snapshot tooling
+*.snap.new
+
 # Python
 __pycache__/
 *.py[cod]

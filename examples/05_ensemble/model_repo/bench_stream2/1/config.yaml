@@ -1,5 +1,5 @@
 # 2 pre-layers + streaming tail — the bench_ens_stream_open_overlap
-# fixture (§6.4): P7 preflights the route pick + meta build during the
+# fixture: the server preflights the route pick + meta build during the
 # pre-layers, so the TTFT critical path only waits for the assembled payload.
 ensemble:
   steps:

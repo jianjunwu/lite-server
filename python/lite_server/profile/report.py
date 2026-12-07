@@ -1,4 +1,4 @@
-"""Top-N comparison report (plan §2.8/§2.9 batch 3).
+"""Top-N comparison report.
 
 Markdown is rendered one-way from the same structured ranking the console
 uses (no second writer of authoritative data — the summary.json checkpoint

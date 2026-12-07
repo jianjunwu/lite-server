@@ -1,5 +1,5 @@
-/** Schema metadata driving the instance (server) config view (M5,
- * admin-enhancement §3.6/§4.2). Mirrors modelConfigSchema: the API returns a
+/** Schema metadata driving the instance (server) config view.
+ * Mirrors modelConfigSchema: the API returns a
  * generic tree, so field semantics live HERE. Top-level sections not listed
  * fall into the "advanced" bucket untouched. */
 
@@ -91,7 +91,7 @@ export function groupServerConfig(
   return groups;
 }
 
-/** antd Tag preset per source (plan §4.2): CLI orange, file blue, default gray. */
+/** antd Tag preset per source: CLI orange, file blue, default gray. */
 export function sourceTagColor(source: ServerConfigSource): string {
   switch (source) {
     case 'cli':

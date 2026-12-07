@@ -193,28 +193,113 @@ Models can implement `prefill()` / `step()` / `has_finished()` hooks to implemen
 
 ## Key Components
 
-### Rust Core (`src/`)
+### Rust Workspace (`crates/` and `facades/`)
 
-| Component | File(s) | Role |
-|-----------|---------|------|
-| HTTP Server | `http/` | axum-based HTTP server, routing, request parsing |
-| gRPC Server | `grpc/` | tonic-based gRPC server |
-| Inference Queue | `inference_queue.rs` | Per-model-version request queue, batch formation, worker dispatch, retry logic |
-| Model Registry | `registry/` | Model/version lifecycle, hot reload, load policies |
-| Worker Manager | `worker/` | Worker process spawning, health monitoring, outlier detection, lifecycle hooks |
-| Worker Protocol | `worker/protocol.rs` | Rust ↔ Python worker message struct definitions |
-| Transport | `transport/` | ZMQ IPC between core and workers (UDS on Unix, TCP on Windows) |
-| Streaming | `streaming/` | Protobuf streaming request builders (open/chunk/close/cancel) |
-| Metrics | `metrics/` | Prometheus metrics, timeline aggregation, alert engine |
-| Rate Limiter | `rate_limit.rs` | Token-bucket rate limiting |
-| Ensemble | `ensemble.rs` | DAG-based multi-model pipeline orchestration: unary + tail/pipeline streaming + bidi aggregation, nesting, fault tolerance, named DAG sets, MIMO named multi-input/multi-output |
-| Callback | `callback.rs` | Server and inference lifecycle callbacks (Rust trait) |
-| Validation | `validation.rs` | Model name and version identifier format validation |
-| Config | `config.rs` | YAML config loading, CLI override application |
-| Error | `error.rs` | Unified error type definitions |
-| Logging | `logging.rs` | Tracing log/span configuration |
-| Proto | `proto.rs` + `proto/` | Protobuf definitions and generated code |
-| Server | `server.rs` | Main server lifecycle, graceful shutdown, file watching |
+Since 0.9.0 the Rust core is a Cargo workspace. The root crate `lite_server`
+(`src/`) is a thin composition root and compatibility facade: it re-exports the
+workspace crates and owns process wiring (`app/`, `server/`, `preflight`,
+`tls`, `logging`), plus the canonical protobuf file `src/proto/liteserver.proto`.
+
+Workspace members are split by audience. `crates/` holds the short-named
+internal crates, all `publish = false`:
+
+| Crate | Role |
+|-------|------|
+| `engine` | Application core: use cases (infer / stream / admin), domain types, model registry, inference queue, metrics, worker supervision, config, errors |
+| `ids` | Shared scalar boundary vocabulary (typed IDs, `RetryClass`); dependency-free leaf used by engine and worker crates |
+| `client-protocol` | Boundary IR (`InferEnvelope` / `InferOutput`) and the `ProtocolCodec` contract; a transport-free leaf crate |
+| `codec-native` / `codec-kserve` / `codec-openai` | Client-protocol codecs: native `/v2`, KServe V2, OpenAI `/v1` |
+| `transport-common` | Shared adapter state (`AppState`), admission tiers, rate limiting, shutdown tracking |
+| `transport-http` | axum HTTP adapter: routes, middleware, SSE/WebSocket, KServe/Triton parsing, protocol rendering |
+| `transport-grpc` | tonic gRPC adapter: inference and admin RPCs, auth, reflection, metadata extraction |
+| `worker-protocol` | Worker wire contract: handshake, capability declaration, backend identity (pure serde, no transport deps) |
+| `worker-sdk` | Transport-independent worker SDK: contexts, wire projections, metric handles, model-controlled senders, loopback `ServerProxy` |
+| `worker-backend` | `Backend` and callback traits for worker authors, plus the typed OpenAI adapters (`ChatBackend`) |
+| `worker-runtime` | Runtime that launches a `Backend` and speaks the worker wire (includes the `echo-worker` test binary) |
+| `liteserver-proto` | Generated Rust protobuf code compiled from `src/proto/liteserver.proto` |
+| `testkit` | Dev-only contract-test harness for the worker parity suite |
+
+`facades/` holds the publishable `lite-server-*` compatibility facades. They
+own no logic of their own; they re-export the internal crates under the
+package and lib names downstream users depend on, so the public API and the
+semver contract stay stable while internal crates stay free to move:
+
+| Facade | Role |
+|--------|------|
+| `lite-server-worker-protocol` | Published facade keeping the `lite_server_worker_protocol::...` paths source-compatible |
+| `lite-server-worker` | The facade crate Rust worker authors depend on (`lite_server_worker::{Backend, WorkerBuilder, run}`) |
+
+### Layering
+
+The workspace enforces a one-directional layer stack:
+
+```
+transport adapters (transport-http / transport-grpc)
+        │
+        ▼
+client-protocol codecs (codec-native / codec-kserve / codec-openai)
+        │
+        ▼
+application use cases (engine::application)
+        │
+        ▼
+outbound ports (traits in engine) ◄── implemented by adapters wired
+                                       in the composition root (src/app)
+```
+
+- Transport adapters parse the wire, build the T1 context, call the codec, and
+  render the codec's neutral output to axum/tonic responses.
+- Codecs are pure: bytes in, IR out; they never see `axum`/`tonic`/`zmq`.
+- Application code (`engine::application`, `engine::domain`) is
+  transport-free; it depends on port traits, not adapters.
+- Ports are defined next to their consumer in `engine`; adapters live in the
+  composition root and the transport crates.
+- The internal ports are sealed: `WorkerTransport`, `MetricsSink`,
+  `ModelRepository`, and the `WorkerStream*` traits name a crate-private
+  supertrait, so only the engine may implement them. The one exception is
+  `HealthReporter`, whose implementation lives in transport-grpc — sealing it
+  would force the engine to depend on tonic, an inverted edge. The worker-side
+  `Backend`/`ChatBackend` traits are a different axis and intentionally stay
+  open to model authors, under an additive-only rule (new methods ship with
+  defaults or capability gating).
+- Shared typed identifiers and the `RetryClass` retry vocabulary live in the
+  dependency-free `ids` leaf so the engine, transport, and worker axes can use
+  the same types without an inverted edge.
+
+### Layered Request Context
+
+Request state is split into typed, immutable layers — each built once by one
+owner, never patched afterwards:
+
+| Layer | Type | Built by | Contents |
+|-------|------|----------|----------|
+| T1 | `RequestContext` (`engine::request_context`) | transport middleware / gRPC interceptor | request id, client IP, principal, trace context — filled once, read by every consumer |
+| T2 | `ResolvedRequest` (`engine::application::resolved_request`) | request resolver, after codec decode + auth / rate-limit / model resolution | protocol, model/version, route, resolved config, capabilities, scheduling hints, decoded `InferEnvelope` |
+| T3 | `ExecutionContext` (`engine::application::execution_context`) | queue / stream dispatcher, per attempt or stream | deadline, cancellation token, attempt, worker id, stream id — the cancellation token is the only shared mutable handle |
+
+A single builder, `engine::application::request_meta::build_request_meta`,
+assembles the worker wire metadata (header projection, trace injection,
+timestamp, sequence affinity) for every request path — HTTP unary/stream/bidi,
+custom routes, and all gRPC RPCs. No handler or stream loop builds it
+independently.
+
+### Outbound Ports
+
+| Port | Defined in | Purpose |
+|------|-----------|---------|
+| `WorkerTransport` | `engine::transport` | Worker IPC seam (ZMQ today; the object-safe seam for external backends) |
+| `ModelRepository` | `engine::application::model_repository` | Model/version discovery and lifecycle |
+| `MetricsSink` | `engine::application::ports` | Request and worker metrics emitted by the application layer |
+| `WorkerStreamPort` | `engine::application::stream_port` | Streaming worker channel used by the stream use case |
+
+### Extending the Server
+
+- **Add a client protocol**: implement `ProtocolCodec` in a new
+  `crates/codec-<name>` crate and register it in the codec registry — see
+  [protocol-authoring.md](protocol-authoring.md).
+- **Add a worker backend**: implement the `Backend` trait against
+  `lite-server-worker` (or `LitAPI` in Python) — see
+  [rust-worker.md](rust-worker.md) and [model-authoring.md](model-authoring.md).
 
 ### Python Package (`python/lite_server/`)
 
@@ -476,7 +561,7 @@ For loaded versions with `hot_reload: true`, file changes go through the FILE_CH
 
 ## Rate Limiting
 
-Token-bucket-based rate limiting (`rate_limit.rs`), supporting:
+Token-bucket-based rate limiting (`transport-common/src/rate_limit.rs`), supporting:
 
 - Per-key buckets (by client_ip or custom key)
 - Configurable RPM (requests per minute) and burst capacity
@@ -500,7 +585,7 @@ See [configuration.md](./configuration.md) for configuration examples.
 
 ## CORS (P-CORS)
 
-A self-written `cors_middleware` (`src/http/cors.rs`) handles CORS — not
+A self-written `cors_middleware` (`crates/transport-http/src/http/cors.rs`) handles CORS — not
 `tower-http::cors`, because a per-model policy override must be resolved from the
 request path at runtime, which a statically-mounted `CorsLayer` cannot do.
 
@@ -532,13 +617,25 @@ cascade-fail under pressure (§4.0.9). P-FLOW lands these:
 
 - **Global in-flight cap** (`server.max_inflight`): inference requests beyond
   this concurrent count are rejected with `503` / gRPC `Unavailable` +
-  `Retry-After`. **Health/admin endpoints are exempt** — probes must stay
-  reachable under load. Enforced by the HTTP admission middleware (inside
+  `Retry-After`. Traffic is classified into admission priority tiers
+  (`transport_common::admission::AdmissionPriority`): the **System tier**
+  (health probes, admin control plane) bypasses the cap — probes must stay
+  reachable and the control plane operable under saturation; only the
+  **Inference tier** is counted (a **Background** tier is reserved for future
+  bulk work). Enforced by the HTTP admission middleware (inside
   observability, classifies the path) and a guard at the top of each gRPC
-  inference handler. `0` = unlimited (default, behaviour unchanged). The guard
+  inference handler; on gRPC the System tier holds by construction (health
+  and admin are separate tonic services). The default is `4096`; `0` =
+  unlimited. The guard
   spans the call for unary RPCs; for SSE/WS/gRPC streaming it is taken before
   the response is produced and held for the WHOLE stream lifetime (RN-13) —
   in-flight streams count against the cap until they end.
+- **Retryability classification**: the engine error-mapping table assigns every
+  canonical error a `RetryClass` (`NotRetryable` / `Retryable` /
+  `RetryAfter(secs)`). Queue-full/overload, worker-unavailable, and
+  deadline-exceeded are retryable; validation/auth/not-found are not. The HTTP
+  `Retry-After` header and gRPC `retry-after` metadata render from this single
+  classification, never from per-transport conditionals.
 - **Queue load shedding**: a full per-version queue returns `503` / `Unavailable`
   + `Retry-After` (HTTP header / gRPC metadata). `ResourceExhausted` is reserved
   for rate limiting (P3-1) — overload stays in the 5xx family.
@@ -631,3 +728,33 @@ Run outside the request path, exception-isolated (failures are logged, never pro
 Driven when a request fails; exception-isolated, never masks the original error.
 
 > `middleware.py` has been deprecated since 0.7.0, replaced by the Callback system. Built-in policy callbacks (RequireApiKey / RateLimit / Cors / LogRequests) were retired in 0.7.6 in favor of declarative `policies` in `config.yaml`, enforced by the Rust core.
+
+## Layering Gate
+
+`tools/check_architecture.py` enforces the 0.9.0 dependency rule on every PR.
+It parses `use` trees and inline `crate::` paths across the root `src/` tree
+and every `crates/*/src` and `facades/*/src` member, and checks two rule
+families:
+
+- **Module rules** scope a top-level module inside the core crates:
+  `domain` and `application` must not depend on `axum`/`tonic`/`zmq` or the
+  `http`/`grpc`/`transport` modules; the client-protocol codecs in
+  `client-protocol` and `codec-*` stay transport-free, while the `protocol`
+  module in `transport-http` is the core's rendering adapter; `worker` and
+  `ensemble` must not import `http`; `registry` must not import `server`; and
+  `InferenceQueue` consumes the `transport::WorkerTransport` port, with the
+  concrete ZMQ client allowed only through its documented 0.10 exception.
+- **Crate rules** scope whole crates: the `codec-*` crates must not depend on
+  `engine`, and the transport/launcher crates are reachable only from the
+  composition root or a transport adapter.
+
+The checker parses `use` trees and inline `crate::` paths, ignores comments,
+strings, and `#[cfg(test)]` modules, and compares the top-level module graph
+with `tools/architecture/module-graph.json`. Allowed inversions are
+path-precise entries in `tools/architecture/allowlist.json`; an entry is a
+failure as soon as its violation disappears, so the exception list cannot
+outlive the debt. Regenerate the graph with
+`python tools/check_architecture.py --update-graph`.
+
+The target layer table and the rationale for each rule are in
+`.agents/notes/implemented/architecture/2026-11-10-layered-request-context-and-seams.md`.

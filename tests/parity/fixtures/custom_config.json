@@ -1,0 +1,20 @@
+{
+  "id": "custom_config",
+  "kind": "worker",
+  "capability": "custom_config",
+  "request": {
+    "method": "POST",
+    "path": "/v2/models/echo/infer",
+    "headers": {"content-type": "application/json"},
+    "body": {"input": 1, "include_config": true}
+  },
+  "expect": {
+    "output": 2,
+    "config": {
+      "label": "parity",
+      "nested": {"threshold": 7, "enabled": true},
+      "tags": ["alpha", "beta"]
+    }
+  },
+  "normalize": []
+}

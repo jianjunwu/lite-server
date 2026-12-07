@@ -1,0 +1,53 @@
+# {{PROJECT}}
+
+A lite-server project with a Rust inference backend.
+
+## Layout
+
+- `src/main.rs` — the `Backend` implementation (echo by default).
+- `model_repo/{{MODEL}}/1/` — version config and the built binaries deployed
+  into `bin/`.
+- `deploy.py` — safe deploy helper invoked by `make build` (stdlib-only).
+- `server.yaml` — server configuration.
+
+## Run
+
+```bash
+make build
+lite-server serve --config server.yaml
+```
+
+`make build` compiles the worker and runs `deploy.py`, which copies the
+binary into the version directory under a content-addressed name
+(`bin/{{MODEL}}-<hash>`) and updates the `backend_executable` line in
+`config.yaml`. The executable must stay inside the version directory, and
+the copy never overwrites an existing file — so rebuilding while the server
+is running is safe on every platform (no Windows file-lock or Unix ETXTBSY
+clashes with a running worker).
+
+## Updating the binary
+
+Run `make build` again. With the server running, the config change is
+picked up by the file watcher (`hot_reload: true` with
+`hot_reload_patterns: [config.yaml]` in the generated `config.yaml`) and
+the model reloads onto the new binary; with the server stopped, the new
+config simply takes effect on the next start.
+
+Older `bin/` executables are kept on purpose — a worker may still be
+running one. Once the model has reloaded, delete every file in
+`bin/` except the one named by `backend_executable` in `config.yaml`.
+
+For production rollouts prefer a new version directory
+(`model_repo/{{MODEL}}/2/`) loaded via the Admin API or
+`control_mode: auto` — see `docs/deployment.md` in the lite-server repo.
+
+## Test
+
+```bash
+curl -X POST http://localhost:8000/v2/models/{{MODEL}}/infer \
+  -H 'Content-Type: application/json' \
+  -d '{"input": 21}'
+```
+
+See `docs/model-authoring.md` and `docs/worker-parity.md` for the full
+`Backend` / `ChatBackend` surface.

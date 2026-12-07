@@ -1,4 +1,4 @@
-"""ProfileEngine: the §2.6 five-step sequence (write → ReloadModel → Ready
+"""ProfileEngine: the five-step sequence (write → ReloadModel → Ready
 → concurrency sweep → restore), trial-failure policy and circuit breaker,
 stale-backup gate, dry-run."""
 
@@ -229,8 +229,8 @@ class TestRunSequence:
 
     @pytest.mark.asyncio
     async def test_circuit_breaker_covers_consecutive_benchmark_failures(self, tmp_path):
-        # AUDIT B3 (control-flow assumption): plan §2.6.3 lists "压测异常"
-        # (benchmark failure) under the single-trial failure policy with the
+        # Control-flow assumption: the failure policy lists "benchmark
+        # failure" under the single-trial failure policy with the
         # consecutive-failure circuit breaker (≥ --max-trial-failures) as the
         # runaway guard. The implementation only counts CONFIG-POINT apply
         # failures — a measure that always raises (e.g. a payload error, or
@@ -284,7 +284,7 @@ class TestRunSequence:
     @pytest.mark.asyncio
     async def test_restore_wait_timeout_is_profile_failure_but_bytes_restored(self, tmp_path):
         """Server never becomes ready: the point fails → the restore path times
-        out too → exit 2 per plan (restore verification failure = profile failure);
+        out too → exit 2 (restore verification failure = profile failure);
         the byte restore already ran, the repo is not left modified."""
         cfg = tmp_path / "config.yaml"
         cfg.write_text(CONFIG_TEMPLATE, encoding="utf-8")
@@ -309,7 +309,7 @@ class TestRunSequence:
 class TestResume:
     @pytest.mark.asyncio
     async def test_resume_done_skips_measured_points(self, tmp_path):
-        """§2.10: config points whose (point, concurrency) trials exist in the
+        """Config points whose (point, concurrency) trials exist in the
         checkpoint are skipped; only remaining points run."""
         import json
 
@@ -386,12 +386,12 @@ def cfg_bytes(tmp_path: Path) -> str:
 class TestRetestRestore:
     @pytest.mark.asyncio
     async def test_restore_without_backup_anchor_fails_closed(self, tmp_path):
-        # AUDIT B11 (resource assumption): engine.run()'s finally removes the
+        # Engine.run()'s finally removes the
         # .profile.backup anchor. The winner-retest path then applies the
         # top-1 point via measure_point — with NO anchor on disk — and calls
         # engine.restore(), whose has_stale_backup branch silently skipped
         # the byte restore: the server reloaded onto the SWEPT config and the
-        # repo was left modified (violating plan §2.6 "the user's repo is
+        # repo was left modified (violating "the user's repo is
         # never left on a modified config"). restore() must fail closed when
         # the anchor is missing.
         engine = _engine(tmp_path, AdminFake(config_path=tmp_path / "config.yaml"))
@@ -405,7 +405,7 @@ class TestRetestRestore:
 class TestServerMetricsSnapshot:
     @pytest.mark.asyncio
     async def test_snapshot_covers_plan_metric_fields(self, tmp_path):
-        # AUDIT B7 (missing feature): plan §2.7 specifies the per-trial
+        # Specifies the per-trial
         # server-side metrics as ACTIVE_WORKERS, WORKER_SATURATION,
         # TotalQueuedRequests and the BATCH_SIZE histogram median. The
         # snapshot captures only active_workers + queue_depth — saturation

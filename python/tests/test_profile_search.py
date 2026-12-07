@@ -1,5 +1,5 @@
 """quick search: single-key hill climb against a synthetic landscape — must
-reach ≥90% of the full-grid optimum using <40% of the points (plan §2.5)."""
+reach ≥90% of the full-grid optimum using <40% of the points."""
 
 import pytest
 
@@ -78,7 +78,7 @@ class TestQuickSearch:
 
     @pytest.mark.asyncio
     async def test_quality_and_coverage_targets(self):
-        """≥90% of grid optimum with <40% of the points (plan §2.5)."""
+        """≥90% of grid optimum with <40% of the points."""
         grid = GridSpec(
             batching_declared=True,
             knobs={

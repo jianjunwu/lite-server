@@ -1,7 +1,7 @@
-"""G15 KServe 信封 helper 测试(阶段 2,批次 2)。
+"""KServe envelope helper tests.
 
-parse_inputs:binary_data memoryview → ndarray 零拷贝视图;
-build_response:信封构造 + id 回显。
+parse_inputs: binary_data memoryview -> ndarray zero-copy view;
+build_response: envelope construction + id echo.
 """
 
 import numpy as np
@@ -25,7 +25,7 @@ def _ctx(request: dict, binary_data=None) -> RequestContext:
 
 class TestParseInputs:
     def test_parse_inputs_returns_views(self):
-        """binary_data memoryview → ndarray 数值一致 + 零拷贝视图。"""
+        """binary_data memoryview -> ndarray with equal values + a zero-copy view."""
         head = {"inputs": [
             {"name": "a", "shape": [2, 2], "datatype": "FP32",
              "parameters": {"binary_data_size": 16}},
@@ -44,11 +44,11 @@ class TestParseInputs:
         assert out["a"].shape == (2, 2)
         np.testing.assert_array_equal(out["a"], arr_a)
         np.testing.assert_array_equal(out["b"], arr_b)
-        # 视图(零拷贝):ndarray 与 memoryview 共享底层缓冲
+        # view (zero-copy): the ndarray and memoryview share the underlying buffer
         assert out["a"].base is not None, "np.frombuffer 必须返回视图"
 
     def test_parse_inputs_empty_when_no_binary(self):
-        """非 Triton 请求(binary_data None)→ {}。"""
+        """Non-Triton request (binary_data None) -> {}."""
         ctx = _ctx({"inputs": []}, None)
         assert parse_inputs(ctx) == {}
 
@@ -76,7 +76,7 @@ class TestParseInputs:
         assert ei.value.status_code == 400
 
     def test_parse_inputs_bf16_view(self):
-        """BF16 无原生 dtype → uint16 位模式视图。"""
+        """BF16 has no native dtype -> uint16 bit-pattern view."""
         head = {"inputs": [
             {"name": "a", "shape": [1], "datatype": "BF16",
              "parameters": {"binary_data_size": 2}},
@@ -105,11 +105,13 @@ class TestBuildResponse:
         assert resp["outputs"][0]["datatype"] == "INT64"
 
     def test_build_response_multidim_data_is_flat(self):
-        """KServe 规范:JSON data 为 row-major 1-D 数组(shape 决定维数)。
+        """KServe spec: JSON data is a row-major 1-D array (shape gives the
+        dimensions).
 
-        多维输出若 data 嵌套(``arr.tolist()``),Rust 响应转换层
-        ``encode_value`` 逐元素编码时对非标量元素 400
-        (binary_data_output 请求 → "data element is not a JSON number")。
+        If multi-dimensional output nests ``data`` (``arr.tolist()``), the Rust
+        response conversion layer's ``encode_value`` encodes element by
+        element and returns 400 for non-scalar elements (a binary_data_output
+        request -> "data element is not a JSON number").
         """
         arr = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
         resp = build_response({"o": arr})
@@ -117,7 +119,8 @@ class TestBuildResponse:
         assert resp["outputs"][0]["data"] == [1.0, 2.0, 3.0, 4.0]
 
     def test_build_response_roundtrip_with_parse(self):
-        """parse → build 数值一致(analyzer LS401 codec 对称的正解)。"""
+        """parse -> build round-trips values (the reference for analyzer LS401
+        codec symmetry)."""
         arr = np.array([[1.5, -2.5]], dtype=np.float32)
         resp = build_response({"a": arr})
         ctx = _ctx({"inputs": [

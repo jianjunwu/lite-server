@@ -652,7 +652,7 @@ class TestSyncAsyncAdaptation:
 
     @pytest.mark.asyncio
     async def test_async_on_error_callback_sets_any_async(self):
-        """C6: an async on_error callback must count toward async detection
+        """An async on_error callback must count toward async detection
         on the inference pipeline, so the single-thread executor exists when
         it is driven."""
         class AsyncErrCB(Callback):
@@ -837,7 +837,7 @@ class TestLifecycleHooks:
         assert called == ["async setup"]
 
     def test_multiple_async_lifecycle_hooks_all_driven(self):
-        """F5: all async lifecycle hooks are drained in a single event loop."""
+        """All async lifecycle hooks are drained in a single event loop."""
         called = []
 
         class LC1(Callback):
@@ -853,7 +853,7 @@ class TestLifecycleHooks:
         assert called == ["lc1", "lc2"]
 
     def test_async_lifecycle_exception_isolation(self):
-        """F5: an exception in one async hook does not prevent others."""
+        """An exception in one async hook does not prevent others."""
         called = []
 
         class BadLC(Callback):
@@ -888,7 +888,7 @@ class TestFinalize:
         assert sc == 201
         assert mt == "text/plain"
         assert clean is None
-        # P3: str 直发(配合 media_type=text/plain),不再 JSON 加引号
+        # str sent directly (with media_type=text/plain), no JSON quoting
         assert resp_bytes == b"plain"
 
     def test_unwrap_plain_value(self):
@@ -1115,7 +1115,7 @@ class TestCtxForbidden:
 
     batch / unbatch / predict may declare ctx: in batch mode the framework
     injects a ``list[RequestContext]`` aligned with the inputs (see
-    :class:`TestBatchCtxInjection`).  step is different — its
+    class:`TestBatchCtxInjection`). step is different — its
     ``active_sequences`` already carry per-sequence ctx via CBSequence."""
 
     @pytest.mark.parametrize("method_name", ["step"])
@@ -1338,7 +1338,7 @@ class TestJsonSchemaValidatorHooks:
         with pytest.raises(BadRequestError) as ei:
             await pipe.run_single(json.dumps({"unitName": "x"}).encode(), _make_meta())
         assert ei.value.status_code == 400
-        assert calls == []  # decode_request 与 predict 都未运行
+        assert calls == []  # neither decode_request nor predict ran
 
     @pytest.mark.asyncio
     async def test_output_rejected_after_encode_response(self):
@@ -1359,7 +1359,7 @@ class TestJsonSchemaValidatorHooks:
         pipe = Pipeline.build(Model(), [v])
         with pytest.raises(BadRequestError):
             await pipe.run_single(json.dumps({"x": 1}).encode(), _make_meta())
-        assert calls == ["encode"]  # after_encode_response 在 encode_response 之后校验
+        assert calls == ["encode"]  # after_encode_response validates after encode_response
 
     def test_for_route_accepts_json_schema_validator(self):
         v = JsonSchemaValidator(input_schema={
@@ -1547,7 +1547,7 @@ class TestRunRoute:
 
     @pytest.mark.asyncio
     async def test_sync_handler_returning_coroutine_is_awaited(self):
-        """B7: a sync callable that returns a coroutine (e.g. an object with
+        """A sync callable that returns a coroutine (e.g. an object with
         async __call__, invisible to iscoroutinefunction) runs through
         run_blocking and must be awaited — not stored raw on ctx.response.
         Mirrors the runtime guard already present in _adapt."""
@@ -1696,13 +1696,14 @@ class TestFinalizeResponseHeaders:
 
 
 # ---------------------------------------------------------------------------
-# finalize bytes/str passthrough (P3)
+# finalize bytes/str passthrough
 # ---------------------------------------------------------------------------
 
 
 class TestFinalizeBytesPassthrough:
-    """encode_response 返回 bytes/str 时不经 JSON 序列化(P3):bytes 直发、
-    str 直接 utf-8 encode,结构化数据才走 _json.dumps。"""
+    """When encode_response returns bytes/str, skip JSON serialization: bytes
+    go out directly, str is utf-8 encoded directly, and only structured data
+    goes through _json.dumps."""
 
     def test_bytes_returned_verbatim(self):
         ctx = RequestContext(meta=_make_route_meta(), response=b"\x00\x01\x02")
@@ -1718,7 +1719,7 @@ class TestFinalizeBytesPassthrough:
         assert isinstance(resp_bytes, bytes)
 
     def test_str_encoded_without_json_quoting(self):
-        # 模型返回已序列化的 JSON 字符串时不被二次编码。
+        # a JSON string already serialized by the model is not encoded twice.
         ctx = RequestContext(meta=_make_route_meta(), response='{"a":1}')
         pipe = Pipeline.build(DummyLitAPI(), [])
         resp_bytes, _, _, _ = pipe.finalize(ctx)
@@ -1732,7 +1733,7 @@ class TestFinalizeBytesPassthrough:
 
     def test_json_dumps_quotes_str_unlike_finalize_passthrough(self):
         """Bx: _json.dumps wraps str in JSON quotes; Pipeline.finalize passes
-        through verbatim (P3).  The batch handler (_store_result) and all five
+        through verbatim. The batch handler (_store_result) and all five
         streaming paths call _json.dumps() without the bytes/str check, so a
         model whose encode_response returns str gets different wire formats in
         single mode (raw) vs batch/streaming modes (JSON-quoted)."""
@@ -1741,7 +1742,7 @@ class TestFinalizeBytesPassthrough:
         body_str = "hello world"
         body_bytes = b"raw bytes"
 
-        # Pipeline.finalize passthrough (correct after P3):
+        # Pipeline.finalize passthrough (correct):
         ctx = RequestContext(meta=_make_route_meta(), response=body_str)
         pipe = Pipeline.build(DummyLitAPI(), [])
         resp_bytes, _, _, _ = pipe.finalize(ctx)
@@ -1951,7 +1952,7 @@ class TestOnErrorCustomResponse:
 
     @pytest.mark.asyncio
     async def test_d2_after_encode_response_early_plus_error_does_not_swallow(self):
-        """D2: after_encode_response hook A returns Response (ctx.early set),
+        """after_encode_response hook A returns Response (ctx.early set),
         hook B raises, on_error returns None → exception re-raised normally
         (ctx.early from A is NOT used, the exception is not swallowed)."""
         from lite_server.response import Response as LiteResponse
@@ -2004,7 +2005,7 @@ class TestOnErrorCustomResponse:
         body, status, metrics, headers = await pipe.run_single(b"{}", _make_meta())
         # At hook time error_overridden is False (set by caller AFTER hook returns)
         assert flag_value is False
-# --- Content-Type dispatch tests (D9) ---
+# --- Content-Type dispatch tests ---
 
 class TestIsJsonContentType:
     """Unit tests for _is_json_content_type parity with Rust is_json_content_type."""
@@ -2086,7 +2087,7 @@ class TestRunSingleContentType:
 
 
 class TestContentTypeRustPythonParity:
-    """P1: _is_json_content_type parity with Rust is_json_content_type (D9).
+    """_is_json_content_type parity with Rust is_json_content_type.
 
     These values MUST produce the same result on both sides. When they don't,
     Rust (the extractor) wins and the difference is documented.
@@ -2134,13 +2135,13 @@ class TestContentTypeRustPythonParity:
 
     def test_parity_leading_trailing_whitespace(self):
         # Whitespace in/around the mime type → unparseable for the mime
-        # crate → raw dispatch on the Rust (authoritative, D9) side.
+        # crate → raw dispatch on the Rust (authoritative) side.
         assert _is_json_content_type(" application/json") is False
         assert _is_json_content_type("application/json ") is False
 
 
 class TestRunSingleBatchBytesInput:
-    """P1: run_single with non-JSON Content-Type for batch-mode simulation.
+    """run_single with non-JSON Content-Type for batch-mode simulation.
 
     Each item in a batch shares the same meta (proto limitation). When the
     shared Content-Type is non-JSON, every item must receive raw bytes.
@@ -2186,7 +2187,7 @@ class TestRunSingleBatchBytesInput:
 
 
 # ---------------------------------------------------------------------------
-# /audit fdbd1c9 evidence tests (must FAIL on the audited commit)
+# Evidence tests (must FAIL before the fix)
 # ---------------------------------------------------------------------------
 
 
@@ -2195,10 +2196,10 @@ class TestAuditProductionHeadersType:
 
     Production builds RequestMeta via ``_meta_from_proto`` which wraps wire
     headers in the read-only ``Headers`` class (worker/common.py:170).
-    fdbd1c9 added ``meta.headers.setdefault(...)`` to run_single, which
+    The earlier implementation added ``meta.headers.setdefault(...)`` to run_single, which
     assumes a plain dict — every real request crashes with
     ``AttributeError: 'Headers' object has no attribute 'setdefault'``.
-    The commit's own TestRunSingleContentType tests pass ``headers={}``
+    The accompanying TestRunSingleContentType tests pass ``headers={}``
     (a plain dict, violating the declared ``headers: Headers`` field type),
     which is why they stayed green while 29 pre-existing tests that use
     ``Headers({})`` all fail.
@@ -2220,11 +2221,11 @@ class TestAuditProductionHeadersType:
 
 
 class TestAuditContentTypeParityMalformedParams:
-    """/audit fdbd1c9 (D9): the Rust extractor is the authoritative
+    """The Rust extractor is the authoritative
     dispatcher. For malformed parameter lists the Rust mime parse fails
     (→ raw dispatch), but Python's ``split(';')`` shortcut still answers
-    JSON — the two sides diverge, undocumented. The parity suite shipped
-    with fdbd1c9 only covers well-formed values.
+    JSON — the two sides diverge, undocumented. The parity suite
+    only covers well-formed values.
 
     Rust verdicts pinned by
     ``api_body_tests::test_audit_mime_malformed_params_rust_verdict``.
@@ -2269,7 +2270,7 @@ class TestAuditContentTypeParityMalformedParams:
 
 
 class TestAuditByteIdenticalWire:
-    """Plan §6.3 test_unary_json_request_byte_identical, worker-side half:
+    """test_unary_json_request_byte_identical, worker-side half:
     the bytes handed to the worker's JSON parser must be the client's exact
     bytes (no re-serialization anywhere). The Rust-side half is locked by
     the extractor byte-identical tests + build_request_meta passthrough +

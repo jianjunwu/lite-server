@@ -13,7 +13,7 @@ export interface Neutrals {
   diffRemoveBg: string;
 }
 
-// Apple palette — mirrors tokens.css (:root / [data-theme='dark']).
+// Apple palette — mirrors tokens.css (root / [data-theme='dark']).
 const LIGHT: Neutrals = {
   border: '#E8E8ED',
   textPrimary: '#1D1D1F',

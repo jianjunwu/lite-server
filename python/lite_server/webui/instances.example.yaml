@@ -1,5 +1,5 @@
 # lite-ui instance registry.
-# Loaded at startup; UI-driven CRUD (M2) writes back atomically.
+# Loaded at startup; UI-driven CRUD writes back atomically.
 # Instances may also be injected via env: LITE_UI_INSTANCES='[{"id":"...","name":"...","base_url":"..."}]'
 instances:
   - id: local

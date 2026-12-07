@@ -323,10 +323,10 @@ def encode_tensor(arr) -> Response:
     torch tensors are accepted by duck-typing (``detach().cpu().numpy()``);
     no numpy/torch import is required by this helper itself. Pair with the
     server's unary binary passthrough: a non-JSON media_type forwards
-    ``content`` verbatim (P1), so no base64/JSON-text inflation is paid.
+    ``content`` verbatim, so no base64/JSON-text inflation is paid.
 
     Raises ``ValueError`` for 0-d tensors: the comma-separated shape header
-    cannot express an empty shape, so ``reshape`` the array to ``(1,)``
+    cannot express an empty shape, so ``reshape`` the array to ``(1)``
     first.
     """
     if hasattr(arr, "detach"):  # torch tensor (or duck-typed equivalent)

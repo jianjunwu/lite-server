@@ -25,6 +25,7 @@ import zmq
 
 from lite_server.api import LitAPI
 from lite_server.callbacks import load_callbacks
+from lite_server.chat import openai_capabilities
 from lite_server.context import Headers, RequestContext, RequestMeta
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import (
@@ -125,7 +126,7 @@ def setup_logging(worker_id: int, level_str: str = "info"):
         handler.setFormatter(_LevelPrefixFormatter())
         root.addHandler(handler)
     # Ensure lite_server namespace has a path to stderr, without double-emitting
-    # via root propagation (B4).
+    # via root propagation.
     ls_logger = logging.getLogger("lite_server")
     ls_logger.setLevel(level)
     ls_logger.propagate = False
@@ -473,12 +474,13 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
             await _close_bidi_quietly(entry.on_close, entry.ctx, sid, log)
             active_streams.pop(sid, None)
         elif isinstance(entry, _DecoupledSession):
-            # P9-1: signal the decoupled sender so the model's push loop can
+            # Signal the decoupled sender so the model's push loop can
             # release resources (cooperative cancel, no StreamDone).
             entry.sender.cancel()
-            # B5(审计):shutdown 回收也须 fire on_stream_close——消息 cancel
-            # 路径对同会话类型 fire "cancel"(streaming.py),uni-stream 任务
-            # 取消也经 CancelledError handler fire。
+            # Shutdown cleanup must also fire on_stream_close — the message
+            # cancel path fires "cancel" for the same session type
+            # (streaming.py), and uni-stream task cancellation also fires it
+            # through the CancelledError handler.
             pipe = _get_pipeline(lit_api)
             if pipe is not None:
                 await pipe.run_on_stream_close(entry.ctx, "cancel")
@@ -513,6 +515,49 @@ def _protect_stdout():
     finally:
         os.dup2(saved, 1)
         os.close(saved)
+
+
+def worker_metadata(lit_api) -> dict:
+    """Normalize the model's handshake tensor-metadata declaration.
+
+    The core handshake schema is closed (unknown keys or wrong types fail the
+    whole handshake parse and the worker is treated as crashed), so a malformed
+    ``LitAPI.metadata()`` declaration is rejected here with a message that
+    names the model-side cause instead of surfacing as an opaque core-side
+    parse error.
+    """
+    declared = lit_api.metadata()
+    if not isinstance(declared, dict):
+        raise TypeError(
+            f"metadata() must return a dict, got {type(declared).__name__}"
+        )
+    unknown = set(declared) - {"inputs", "outputs"}
+    if unknown:
+        raise ValueError(f"metadata() returned unknown keys: {sorted(unknown)}")
+    return {
+        kind: [_tensor_metadata(t, kind) for t in declared.get(kind) or []]
+        for kind in ("inputs", "outputs")
+    }
+
+
+def _tensor_metadata(tensor, kind: str) -> dict:
+    if not isinstance(tensor, dict):
+        raise TypeError(
+            f"metadata() {kind} entries must be dicts, got {type(tensor).__name__}"
+        )
+    unknown = set(tensor) - {"name", "datatype", "shape"}
+    if unknown:
+        raise ValueError(
+            f"metadata() {kind} entries have unknown keys: {sorted(unknown)}"
+        )
+    name = tensor.get("name", "")
+    datatype = tensor.get("datatype", "")
+    shape = tensor.get("shape", [])
+    if not isinstance(name, str) or not isinstance(datatype, str):
+        raise TypeError("metadata() tensor name/datatype must be strings")
+    if not isinstance(shape, list) or not all(isinstance(d, int) for d in shape):
+        raise TypeError("metadata() tensor shape must be a list of ints")
+    return {"name": name, "datatype": datatype, "shape": shape}
 
 
 def _run_teardown(lit_api, log):
@@ -552,10 +597,19 @@ def worker_main():
     try:
         config = load_model_config(args.config)
         lit_api = load_litapi(args.model_py, config, device=args.device)
+        # Inside the try: a malformed metadata() declaration fails the load
+        # with the same error handshake as any other startup failure.
+        declared_metadata = worker_metadata(lit_api)
         log.info("Model loaded successfully")
     except Exception as e:
         log.error(f"Failed to load model: {e}")
-        print(json.dumps({"status": "error", "worker_id": args.worker_id, "message": str(e)}), flush=True)
+        print(json.dumps({
+            "protocol_version": 2,
+            "backend_kind": "python",
+            "status": "error",
+            "worker_id": args.worker_id,
+            "message": str(e),
+        }), flush=True)
         sys.exit(1)
 
     # One ServerProxy per worker, shared by all @route calls (cheap: no I/O
@@ -572,9 +626,32 @@ def worker_main():
         {"route": path, "methods": methods}
         for path, (_handler, methods) in getattr(lit_api, "_route_handlers", {}).items()
     ]
+    # Versioned ready handshake. The core gates requests from this declaration,
+    # so the closed schema must stay in sync with src/worker/protocol.rs.
+    capabilities = {
+        "unary": True,
+        "batch": True,
+        "stream": True,
+        "bidi": True,
+        "decoupled": True,
+        "continuous_batching": True,
+        "custom_routes": bool(custom_routes),
+        "callbacks": pipeline is not None,
+        "custom_metrics": bool(specs),
+        "accelerator_metrics": True,
+        "file_changed": True,
+        "protocols": {"native": True, "kserve": True, "openai": True},
+        # Derived, never unconditional: a model without a chat surface keeps
+        # the legacy /v1 helper path and must not advertise typed chat.
+        "openai": openai_capabilities(lit_api),
+    }
     ready_payload = json.dumps({
+        "protocol_version": 2,
+        "backend_kind": "python",
         "status": "ready",
         "worker_id": args.worker_id,
+        "capabilities": capabilities,
+        "metadata": declared_metadata,
         "metric_specs": specs,
         "custom_routes": custom_routes,
     })
@@ -585,7 +662,7 @@ def worker_main():
         try:
             socket.connect(args.endpoint)
             socket.setsockopt(zmq.LINGER, 0)
-            # K5 (resource-leak-plan): OS-level TCP keepalive — a dead server
+            # OS-level TCP keepalive — a dead server
             # host is reaped by the kernel even with no frames in flight.
             # No-op on ipc endpoints. Matches the server side (zmq.rs).
             socket.setsockopt(zmq.TCP_KEEPALIVE, 1)
@@ -616,7 +693,7 @@ def worker_main():
         try:
             async_socket.connect(args.endpoint)
             async_socket.setsockopt(zmq.LINGER, 0)
-            # K5: see the sync socket above.
+            # See the sync socket above.
             async_socket.setsockopt(zmq.TCP_KEEPALIVE, 1)
             async_socket.setsockopt(zmq.TCP_KEEPALIVE_IDLE, 60)
             async_socket.setsockopt(zmq.TCP_KEEPALIVE_INTVL, 10)

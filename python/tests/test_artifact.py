@@ -41,6 +41,23 @@ class TestShouldIgnore:
         git.mkdir()
         assert _should_ignore(git, tmp_path) is True
 
+    def test_ignores_cargo_target(self, tmp_path):
+        target = tmp_path / "target"
+        target.mkdir()
+        assert _should_ignore(target, tmp_path) is True
+
+    def test_ignores_nested_cargo_target(self, tmp_path):
+        nested = tmp_path / "rust_worker" / "target" / "debug" / "worker"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("x")
+        assert _should_ignore(nested, tmp_path) is True
+
+    def test_keeps_file_named_target_like(self, tmp_path):
+        # Only the exact 'target' path component is ignored
+        model = tmp_path / "targets.py"
+        model.write_text("x")
+        assert _should_ignore(model, tmp_path) is False
+
     def test_keeps_model_py(self, tmp_path):
         model = tmp_path / "model.py"
         model.write_text("x")
@@ -331,6 +348,44 @@ class TestModelPacker:
             names = zf.namelist()
             assert "1/__pycache__/foo.cpython-312.pyc" not in names
 
+    def test_ignores_cargo_target_from_model_root(self, tmp_path):
+        model_dir = tmp_path / "my_model"
+        vdir = model_dir / "1"
+        vdir.mkdir(parents=True)
+        (vdir / "model.py").write_text("x")
+        target = vdir / "target" / "debug"
+        target.mkdir(parents=True)
+        (target / "worker").write_text("binary")
+        nested_target = vdir / "rust_worker" / "target"
+        nested_target.mkdir(parents=True)
+        (nested_target / "lib.rlib").write_text("x")
+
+        packer = ModelPacker(model_dir, version="1")
+        packer.pack(tmp_path / "out")
+
+        with zipfile.ZipFile(packer._artifact_path, "r") as zf:
+            names = zf.namelist()
+            assert "1/model.py" in names
+            assert not any(name.startswith("1/target/") for name in names)
+            assert not any("/target/" in name for name in names)
+
+    def test_ignores_cargo_target_from_version_subdir(self, tmp_path):
+        # model_dir passed as the version subdir itself (my_model/1)
+        vdir = tmp_path / "my_model" / "1"
+        vdir.mkdir(parents=True)
+        (vdir / "model.py").write_text("x")
+        target = vdir / "target"
+        target.mkdir()
+        (target / "worker").write_text("binary")
+
+        packer = ModelPacker(vdir, version="1")
+        packer.pack(tmp_path / "out")
+
+        with zipfile.ZipFile(packer._artifact_path, "r") as zf:
+            names = zf.namelist()
+            assert "1/model.py" in names
+            assert not any(name.startswith("1/target/") for name in names)
+
     def test_signs_manifest(self, tmp_path):
         model_dir = tmp_path / "my_model"
         model_dir.mkdir()
@@ -613,7 +668,7 @@ class TestArtifactCache:
 
 
 class TestUnpackAndValidatePathSafety:
-    """Audit: manifest-controlled ``rel_path`` must never escape the target dir."""
+    """Manifest-controlled ``rel_path`` must never escape the target dir."""
 
     def test_rel_path_with_dotdot_does_not_escape_target_dir(self, tmp_path):
         content = b"pwned"
@@ -642,7 +697,7 @@ class TestUnpackAndValidatePathSafety:
 
 
 class TestArtifactCacheAudit:
-    """Audit: cache re-extraction must not serve stale files from a previous artifact."""
+    """Cache re-extraction must not serve stale files from a previous artifact."""
 
     def test_reextract_into_same_dir_does_not_mix_stale_files(self, tmp_path):
         """A re-packed artifact at the same path re-extracts in place; the

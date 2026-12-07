@@ -1,4 +1,4 @@
-"""Streaming metrics computation — pure functions (PR-4).
+"""Streaming metrics computation — pure functions.
 
 Model-specific math on top of raw ``StreamRequestRecord`` timings.
 Engine is unaware of LLM/TTS/STT; this module is the single point of
@@ -19,7 +19,7 @@ Metric semantics per model type:
   STT  TTFT = first transcription result latency
         RTF  = total_ms / request_meta["audio_duration_ms"]
 
-  generic  (decoupled / non-token streams, §3.2): common section only —
+  generic (decoupled / non-token streams): common section only —
         chunks_per_request / ttft_ms / total_ms; no ITL/tokens/RTF.
 """
 
@@ -31,7 +31,7 @@ from lite_server.benchmark.benchmark import StreamMetrics, StreamRequestRecord
 
 MODEL_TYPES = ("llm", "tts", "stt", "generic")
 
-#: SLO metric keys for --goodput (vLLM #15881 convention, plan §8.1 A3)
+#: SLO metric keys for --goodput
 SLO_KEYS = ("ttft", "tpot", "e2el")
 
 
@@ -62,7 +62,7 @@ def compute_goodput(
     throughput: float,
     attainment_target: float,
 ) -> dict:
-    """Per-request SLO attainment → goodput (plan §8.1 A1).
+    """Per-request SLO attainment → goodput.
 
     A request attains when every named metric is within its threshold:
     ``ttft``/``e2el`` come straight from the record; ``tpot`` is derived
@@ -144,7 +144,7 @@ def compute_stream_metrics(
     Args:
         records: Per-request raw measurements from ``run_stream()``.
         model_type: One of ``"llm"``, ``"tts"``, ``"stt"``, ``"generic"``.
-        window_secs: Measured window for aggregate throughput (R2).
+        window_secs: Measured window for aggregate throughput.
             When provided, ``tokens_per_sec_aggregate`` is computed as
             total_tokens / window_secs.
 

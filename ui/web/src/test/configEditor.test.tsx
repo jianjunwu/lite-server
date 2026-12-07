@@ -1,4 +1,4 @@
-/** Audit repro tests (feat/admin-enhancement review). */
+/** Regression tests for the config editor. */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App as AntdApp } from 'antd';
@@ -34,7 +34,7 @@ function renderEditor(ui: React.ReactElement) {
 
 describe('ConfigEditor identity changes', () => {
   it('drops the draft when the underlying config identity changes (instance switch)', () => {
-    // Audit UI-H1: switching the global instance only changes a search param —
+    // Switching the global instance only changes a search param —
     // VersionDetailPage does NOT remount and ConfigEditor is rendered without
     // a key, so `editing`/`draft` state survives. If the new instance's config
     // is already in the react-query cache, `data` swaps to instance B while

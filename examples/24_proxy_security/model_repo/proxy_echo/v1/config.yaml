@@ -1,4 +1,4 @@
-# Per-model CORS policy (P-CORS): exact-origin matching, subdomain wildcard,
+# Per-model CORS policy: exact-origin matching, subdomain wildcard,
 # Vary: Origin on every CORS-relevant response. The same allow_origins gate
 # WebSocket handshakes (WS has no preflight — Origin is checked at upgrade).
 stream: true

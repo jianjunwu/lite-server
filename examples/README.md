@@ -94,6 +94,13 @@ Start from example 01 and work your way up. Each example builds on concepts from
 | # | Example | Description | Key Concept |
 |---|---------|-------------|-------------|
 | 27 | [vllm](27_vllm/) | vLLM `AsyncLLMEngine` serving | Lazy engine init, cumulative→delta slicing, Hermes tool calling, `engine.abort()` on disconnect (requires GPU + `pip install vllm`; not in `run_all.py`) |
+| 28 | [openai_typed](28_openai_typed/) | First-class OpenAI chat | Implements `ChatAPI` directly (typed `ChatResponse`/`ChatChunk`); no worker-side translation helper |
+
+### Rust Backends
+
+| # | Example | Description | Key Concept |
+|---|---------|-------------|-------------|
+| 29 | [rust_worker](29_rust_worker/) | Minimal native Rust backend | Public `Backend` trait, model config in `setup`, atomic binary deployment (requires cargo; not in `run_all.py`) |
 
 ## Running Any Example
 

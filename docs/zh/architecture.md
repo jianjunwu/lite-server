@@ -212,6 +212,17 @@ sender.close()  ──►  DecoupledResponse{is_final=true}（终结帧）
 | Proto | `proto.rs` + `proto/` | Protobuf 定义及生成代码 |
 | 服务器 | `server.rs` | 主服务器生命周期、优雅关闭、文件监听 |
 
+### Rust 工作区（`crates/` 与 `facades/`）
+
+0.9.0 起 Rust 内核拆分为 Cargo workspace，完整 crate 表见英文版。工作区成员按
+受众拆分：`crates/` 存放短命名的内部 crate（均 `publish = false`），
+`facades/` 存放可发布的 `lite-server-*` 兼容门面（`lite-server-worker`、
+`lite-server-worker-protocol`），门面的包名与 lib 名保持不变。本版本新增：
+
+| Crate | 职责 |
+|-------|------|
+| `ids` | 共享标量边界词汇（类型化 ID、`RetryClass`）；`engine` 与各 worker crate 共用的无依赖叶子 |
+
 ### Python 包（`python/lite_server/`）
 
 | 组件 | 文件 | 职责 |
@@ -510,11 +521,20 @@ lite-server 通过 `orchestration.control_mode` 控制模型版本的生命周�
 生产服务须有显式过载与取消语义，否则高压下雪崩（§4.0.9）。P-FLOW 落地：
 
 - **全局在途上限**（`server.max_inflight`）：超过此并发数的推理请求被拒
-  （`503` / gRPC `Unavailable` + `Retry-After`）。**health/admin 端点豁免**——
-  探活不能挂。由 HTTP admission 中间件（observability 内、按路径分类）与各 gRPC
-  推理 handler 顶部的 guard 强制。`0` = 无限（默认，行为不变）。guard 对 unary 覆盖
+  （`503` / gRPC `Unavailable` + `Retry-After`）。流量按 admission 优先级分层
+  （`transport_common::admission::AdmissionPriority`）：**System 层**
+  （health 探活、admin 控制面）绕过上限——饱和时探活与控制面必须可用；仅
+  **Inference 层**计入上限（**Background** 层为将来的批量任务预留）。由 HTTP
+  admission 中间件（observability 内、按路径分类）与各 gRPC 推理 handler 顶部的
+  guard 强制；gRPC 侧 System 层由构造保证（health/admin 是独立 tonic service）。
+  默认 `4096`；`0` = 无限。guard 对 unary 覆盖
   全程；对 SSE/WS/gRPC 流式在响应产生前获取并占位**整个流生命周期**（RN-13）——
   在途流在结束前一直计入上限。
+- **错误可重试分类**：engine 错误映射表为每个 canonical 错误赋予 `RetryClass`
+  （`NotRetryable` / `Retryable` / `RetryAfter(secs)`）。queue-full/过载、
+  worker 不可用、deadline 超时可重试；校验/鉴权/not-found 不可重试。HTTP
+  `Retry-After` 与 gRPC `retry-after` metadata 均渲染自该唯一分类，而非各
+  transport 的平行条件分支。
 - **队列 load shedding**：per-version 队列满 → `503` / `Unavailable` + `Retry-After`
   （HTTP header / gRPC metadata）。`ResourceExhausted` 专给限流（P3-1）——过载落 5xx 族。
 - **请求大小上限**（`server.max_request_body_bytes`）：超限 → `413`（HTTP）/
@@ -588,3 +608,21 @@ before_decode_request → [decode_request] → after_decode_request → [predict
 请求失败时驱动，异常隔离，不掩盖原始错误。
 
 > `middleware.py` 自 0.7.0 起已废弃，被 Callback 系统取代。内置策略回调（RequireApiKey / RateLimit / Cors / LogRequests）自 0.7.6 起改为 `config.yaml` 中的声明式 `policies` 配置，由 Rust 内核执行。
+
+## 分层门禁
+
+`tools/check_architecture.py` 在每个 PR 上执行 0.9.0 依赖规则。domain /
+application（模块落地后）不得依赖 `axum`/`tonic`/`zmq` 或
+`http`/`grpc`/`transport` 模块；`client-protocol`/`codec-*` 中的客户端协议 codec 保持与
+传输无关；`worker` 与 `ensemble` 不得 import `http`；`registry` 不得 import
+`server`；`InferenceQueue` 只能通过已记录的 0.10 例外使用具体 ZMQ 客户端。
+
+检查器解析 `use` 树与内联 `crate::` 路径，忽略注释、字符串与
+`#[cfg(test)]` 模块，并把顶层模块图与
+`tools/architecture/module-graph.json` 对账。允许的反向依赖以路径级条目
+记录在 `tools/architecture/allowlist.json`；违规一旦消失，对应条目即失败，
+因此例外清单不会比债务活得更久。用
+`python tools/check_architecture.py --update-graph` 重新生成模块图。
+
+目标分层表与每条规则的理由见
+`.agents/notes/implemented/architecture/2026-11-10-layered-request-context-and-seams.md`。

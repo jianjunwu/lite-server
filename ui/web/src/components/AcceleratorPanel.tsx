@@ -60,7 +60,7 @@ interface AcceleratorPanelProps {
   active?: boolean;
 }
 
-/** M4: per-device accelerator cards fed by GET /metrics/accelerator. Stands
+/** per-device accelerator cards fed by GET /metrics/accelerator. Stands
  * alone (fetches its own data) so the instance detail page can mount it
  * directly; GPU/MLU/NPU share one render path. */
 export function AcceleratorPanel({ instanceId, pollMs = 10_000, active = true }: AcceleratorPanelProps) {

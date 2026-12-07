@@ -56,6 +56,34 @@ class TestLitAPIBasics:
         assert api.config == {}
 
 
+class TestMetadata:
+    """metadata() handshake tensor declaration."""
+
+    def test_default_declaration_is_empty(self):
+        from lite_server.api import LitAPI
+
+        class Dummy(LitAPI):
+            def predict(self, x): return x
+
+        assert Dummy().metadata() == {"inputs": [], "outputs": []}
+
+    def test_override_declares_tensors(self):
+        from lite_server.api import LitAPI
+
+        class Dummy(LitAPI):
+            def predict(self, x): return x
+
+            def metadata(self):
+                return {
+                    "inputs": [{"name": "input", "datatype": "FP32", "shape": [-1, 4]}],
+                    "outputs": [{"name": "output", "datatype": "FP32", "shape": [-1, 1]}],
+                }
+
+        declared = Dummy().metadata()
+        assert declared["inputs"][0]["name"] == "input"
+        assert declared["outputs"][0]["shape"] == [-1, 1]
+
+
 class TestTeardown:
     """teardown() lifecycle hook."""
 
@@ -371,12 +399,12 @@ class TestUnwrapResponse:
 
 
 # ---------------------------------------------------------------------------
-# F1: Metrics race condition — _metric_values cross-thread safety
+# Metrics race condition — _metric_values cross-thread safety
 # ---------------------------------------------------------------------------
 
 
 class TestMetricsRaceCondition:
-    """F1: ``_metric_values`` list is mutated by ``report_metric`` (potentially
+    """``_metric_values`` list is mutated by ``report_metric`` (potentially
     on the executor thread in mixed mode) and read/reset by ``collect_metrics``
     (on the loop thread) without synchronization.  A ``report_metric`` that
     lands between iteration-end and reset is silently lost."""

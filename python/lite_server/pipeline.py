@@ -17,7 +17,7 @@ Design rules:
   so an executor only adds handoff cost).  Async methods/hooks are awaited
   natively.  The single exception is sync *generator* consumption in the
   stream paths, which runs on a dedicated thread via
-  :meth:`Pipeline.run_blocking` so it can never freeze the loop.
+  meth:`Pipeline.run_blocking` so it can never freeze the loop.
 - **Engine-level control flow.**  Early return (``ctx.respond(...)`` or a
   hook/stage returning a ``Response``) and error mapping live here exactly
   once — not at every call site.
@@ -67,7 +67,7 @@ _HOOK_FIELD = {
 
 def _parse_request_json(data: bytes | None) -> dict:
     """Parse request JSON, raising HTTPException(400) on invalid JSON so the
-    failure flows through run_single's error handling (P3). Empty body → {}."""
+    failure flows through run_single's error handling. Empty body → {}."""
     if not data:
         return {}
     try:
@@ -80,15 +80,18 @@ def _parse_request_json(data: bytes | None) -> dict:
 
 
 def _split_binary_inputs(request: dict, tail: memoryview) -> dict[str, memoryview]:
-    """按声明 ``binary_data_size`` 的 ``inputs[]`` 顺序切分二进制尾(D4/G19)。
+    """Split the binary tail in ``inputs[]`` order by declared
+    ``binary_data_size``.
 
-    返回值是 memoryview **视图**(np.frombuffer 直接接受,零拷贝——避免
-    bytes 切片产生第二份拷贝;需要 bytes 时用 ``bytes(mv)`` 显式转换)。
-    混合输入合法:未声明 size 的 input 走 JSON ``data``,Σ 只加声明者。
-    Σ 不匹配 / 重名 / size 非法 → HTTPException(400)(与 Rust 侧双保险)。
-    结构垃圾(非 dict 的头 / 非 list 的 inputs / 非 dict 的 parameters)
-    同样 400——gRPC/自定义路径可携带该 header 直达此处,无 Rust 边缘校验
-    (审计修复 B12)。
+    The return value is a memoryview **view** (np.frombuffer accepts it
+    directly, zero-copy — avoids the second copy a bytes slice would make;
+    use ``bytes(mv)`` when bytes are needed). Mixed inputs are valid: inputs
+    without a declared size use JSON ``data``, and Σ only counts the
+    declared ones. Σ mismatch / duplicate names / invalid size ->
+    HTTPException(400) (double-checked on the Rust side). Structural
+    garbage (a non-dict head / non-list inputs / non-dict parameters) is
+    also 400 — gRPC/custom paths can carry this header straight here
+    without Rust edge validation.
     """
     if not isinstance(request, dict):
         raise HTTPException(
@@ -117,7 +120,7 @@ def _split_binary_inputs(request: dict, tail: memoryview) -> dict[str, memoryvie
             )
         size = params.get("binary_data_size")
         if size is None:
-            continue  # 混合输入:未声明者走 JSON data
+            continue  # mixed input: undeclared inputs use JSON data
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             raise HTTPException(
                 400, f"invalid binary_data_size: {size!r}",
@@ -152,13 +155,13 @@ def _split_binary_inputs(request: dict, tail: memoryview) -> dict[str, memoryvie
 
 
 def _is_json_content_type(content_type: str) -> bool:
-    """Mirror the Rust-side ``is_json_content_type`` (D1/D9):
+    """Mirror the Rust-side ``is_json_content_type``:
     ``application/json`` and ``application/*+json``, case-insensitive,
     ignores parameters. Everything else (including text/json, garbage)
     returns False.
 
     Parameter lists are validated with the same strictness as the Rust
-    ``mime`` crate (D9: Rust is the authoritative dispatcher): whitespace
+    ``mime`` crate: whitespace
     inside the type/subtype, empty parameter segments (``a;;b``), parameters
     without ``=``, and unterminated quoted values all make the whole header
     unparseable → raw dispatch. A single trailing semicolon
@@ -211,7 +214,7 @@ def _adapt(fn: Callable) -> Callable[..., Awaitable]:
 
     Sync functions run inline on the event loop (0.6.x semantics). The one
     exception — sync generator consumption in stream paths — goes through
-    :meth:`Pipeline.run_blocking`, not through here.
+    meth:`Pipeline.run_blocking`, not through here.
     """
     if inspect.iscoroutinefunction(fn):
         return fn
@@ -385,12 +388,15 @@ def collect_metrics(lit_api: LitAPI, tokens_generated: int | None = None) -> Met
     ``report_metric`` calls from the executor thread cannot land in the
     window between iteration-end and reset.
 
-    ``tokens_generated`` (S3): per-stream chunk 计数近似口径——仅流式路径
-    (Done/close 处)传入,作为参数直接进 Metrics,``不进`` ``_metric_values``
-    共享通道(该通道是 per-worker、跨并发流共享的,走它会跨流误归)。
-    unary 不传(默认 None → 0):无 chunk 概念,精确计数依赖 tokenizer(D3 后续项)。
+    ``tokens_generated``: approximate per-stream chunk count — passed only
+    on the streaming path (at Done/close), fed directly into Metrics as a
+    parameter, and ``not`` through the shared ``_metric_values`` channel
+    (that channel is per-worker and shared across concurrent streams, so
+    using it would misattribute across streams). Unary does not pass it
+    (defaults to None -> 0): there is no chunk concept, and exact counting
+    depends on the tokenizer (future work).
 
-    M4 accelerator readings are drained in the same swap: latest-per-device,
+    Accelerator readings are drained in the same swap: latest-per-device,
     so an idle model (no responses to piggyback on) simply keeps its buffer
     until traffic resumes — it cannot grow without bound.
     """
@@ -492,7 +498,7 @@ class Pipeline:
             if self.has_bidi_stream
             else None
         )
-        # P9-1 DecoupledInfer: predict_decoupled(data, sender) — adapted with
+        # DecoupledInfer: predict_decoupled(data, sender) — adapted with
         # the same ctx-injecting wrapper (sender is passed positionally).
         self._predict_decoupled = (
             _wrap_ctx_method(lit_api.predict_decoupled, "predict_decoupled")
@@ -593,7 +599,7 @@ class Pipeline:
                     )
 
         pipe = cls.__new__(cls)
-        pipe.lit_api = None                      # 路由无模型
+        pipe.lit_api = None                      # route has no model
         pipe.callbacks = list(callbacks)
 
         # Async detection: only hooks, no model stages.
@@ -703,7 +709,7 @@ class Pipeline:
     @property
     def has_predict_decoupled(self) -> bool:
         """True only when the subclass actually overrides predict_decoupled
-        (P9-1 DecoupledInfer)."""
+."""
         return _overrides(type(self.lit_api), "predict_decoupled", LitAPI)
 
     @property
@@ -820,26 +826,28 @@ class Pipeline:
         if ctx is None:
             ctx = RequestContext(meta=meta, request={}, mode=mode)
         try:
-            # D4 (阶段 1, Triton Binary Tensor Data Extension):header > 0 →
-            # JSON 头 + 拼接二进制尾(Rust 边缘已校验 N>0 才走此分支,此处
-            # 防御性 try/except 处理 gRPC/自定义路径的垃圾值,降级到既有分流)。
+            # Triton Binary Tensor Data Extension: header > 0 -> JSON head
+            # plus concatenated binary tail (the Rust edge already validated
+            # N>0 before this branch; the defensive try/except here handles
+            # garbage values from gRPC/custom paths, falling back to the
+            # existing split below).
             raw_header = meta.headers.get("inference-header-content-length")
             header_len = 0
             if raw_header is not None:
                 try:
                     header_len = int(raw_header)
                 except ValueError:
-                    header_len = 0  # 垃圾值 → 既有分流,不 500
+                    header_len = 0  # garbage value -> existing split, no 500
             if header_len > 0:
                 json_head, tail = data[:header_len], memoryview(data)[header_len:]
                 ctx.request = _parse_request_json(json_head)
                 ctx.binary_data = _split_binary_inputs(ctx.request, tail)
             else:
-                # D9: missing Content-Type defaults to JSON (the Rust extractor
+                # Missing Content-Type defaults to JSON (the Rust extractor
                 # applies the same default). meta.headers is the read-only
                 # Headers class — .get's default carries the fallback, no
-                # mutation needed (or possible). header=0 / 无 header / 垃圾值
-                # 全部落此(C3)。
+                # mutation needed (or possible). header=0 / no header /
+                # garbage value all fall through to here.
                 content_type = meta.headers.get("content-type", "application/json")
                 if _is_json_content_type(content_type):
                     ctx.request = _parse_request_json(data)
@@ -852,12 +860,12 @@ class Pipeline:
                 await self.postprocess(ctx)
         except Exception as e:
             custom = await self.run_on_error(ctx, e)
-            if custom is not None:                  # on_error 自定义响应
+            if custom is not None:                  # on_error custom response
                 ctx.early = custom
-                ctx.error_overridden = True         # stream fallback 的 close-reason 依据
+                ctx.error_overridden = True         # basis for the stream fallback close reason
                 return self.finalize(ctx)
             # Thread accumulated response headers onto the exception so the
-            # unary handler can merge them into the error response (B6). The
+            # unary handler can merge them into the error response. The
             # ctx itself is internal to the pipeline and not visible there.
             if ctx.response_headers:
                 e._response_headers = dict(ctx.response_headers)  # type: ignore[attr-defined]
@@ -914,7 +922,7 @@ class Pipeline:
         return await self._stream_producer(x, ctx=ctx)
 
     async def predict_decoupled(self, data: Any, sender, ctx: RequestContext) -> None:
-        """P9-1: invoke predict_decoupled(data, sender). The model may return
+        """Invoke predict_decoupled(data, sender). The model may return
         before closing; the channel stays open until sender.close()."""
         await self._predict_decoupled(data, sender, ctx=ctx)
 
@@ -987,7 +995,7 @@ class Pipeline:
     def submit_gen_close(self, generator: Any) -> None:
         """Schedule ``generator.close()`` on the generator thread, fire-and-forget.
 
-        PY-2: the stream cancel path must NOT await this — with
+        The stream cancel path must NOT await this — with
         ``max_workers=1`` the close would queue behind a blocked ``next()``
         and wedge the consuming task. The close runs as soon as the in-flight
         ``next()`` returns. If the generator is still executing at that

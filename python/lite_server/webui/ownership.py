@@ -1,4 +1,4 @@
-"""Ownership policy (M2): who created a model version and who owns an
+"""Ownership policy: who created a model version and who owns an
 in-flight chunked-upload session, enforced at the proxy before forwarding.
 
 The BFF is the policy layer — it decides WHO may attempt an overwrite or
@@ -231,7 +231,7 @@ def check_ownership(store, inst_id: str, user: dict, mutation: Mutation,
 
     if mutation.kind in ("upload", "model_upload"):
         if query_params.get("force") != "true":
-            return None  # the instance 409s if the version exists (M1)
+            return None  # the instance 409s if the version exists
         if mutation.kind == "model_upload":
             # The version is only known after the instance reads the
             # manifest — ownership cannot be checked up front.

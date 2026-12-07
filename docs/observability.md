@@ -297,7 +297,7 @@ fill it (no chunk concept). Zero-chunk streams report 0 and the Rust
 `> 0` guard keeps `lite_server_tokens_generated_total` unexposed.
 
 `prefill_ms` / `decode_ms` are **not** filled by the worker in this release:
-prefill's TTFT口径 differs from the Rust-side TTFT (two conflicting numbers),
+prefill's TTFT definition differs from the Rust-side TTFT (two conflicting numbers),
 and decode includes downstream backpressure (ZMQ HWM blocking inflates the
 worker-side window). Both move to the tokenizer follow-up item together with
 exact token counting.

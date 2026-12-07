@@ -1,18 +1,24 @@
-//! 启动配置预检（蓝图 §6.2，D30 配套交付物——替代 deprecated 开关的硬切换保护）。
-//! 检测三类旧配置形态并给出迁移告警（warn 级，点名 `docs/migration.md` 条目）：
-//! ① 多 origin CORS（M2：旧版非法 join 单值 ACAO → 新版按请求 Origin 精确匹配其一）；
-//! ② 限流 `key=ip` 但 `server.trusted_proxies` 为空（M1：P-XFF 后默认不再信任
-//!    客户端 XFF/X-Real-IP，ip 维度限流按直连 peer addr 计桶）；
-//! ③ 远程 admin 依赖「绑定即开放」（M4：P7-1 后未配置 access_control 的 admin
-//!    仅 loopback 可达）。
-//! 全部为 warn（非 fail-fast）：这些形态在新语义下仍能工作，只是行为已变。
+//! Startup config preflight — hard-cutover protection replacing deprecated
+//! switches.
+//! Detects three legacy config shapes and emits migration warnings (warn level,
+//! naming the `docs/migration.md` entry):
+//! 1. multi-origin CORS (the old build illegally joined multiple origins into
+//!    one ACAO value; the new one matches one Origin exactly per request);
+//! 2. rate limiting with `key=ip` but empty `server.trusted_proxies` (client
+//!    XFF/X-Real-IP is no longer trusted by default, so ip-dimension limiting
+//!    buckets by the direct peer addr);
+//! 3. remote admin relying on "bind means open" (an admin without
+//!    access_control is reachable only over loopback).
+//!
+//! All are warnings (not fail-fast): these shapes still work under the new
+//! semantics, but the behavior has changed.
 
 use crate::access_control::AccessControl;
 use crate::config::{unix_socket_path, Config, ModelConfig};
 use std::net::IpAddr;
 use std::path::Path;
 
-/// 运行预检，返回迁移告警列表（空 = 未发现旧配置形态）。
+/// Run preflight, returning migration warnings (empty = no legacy config shapes found).
 pub fn startup_preflight(cfg: &Config) -> Vec<String> {
     let mut warnings = Vec::new();
     check_cors_multi_origin(cfg, &mut warnings);
@@ -21,7 +27,7 @@ pub fn startup_preflight(cfg: &Config) -> Vec<String> {
     warnings
 }
 
-/// ① 多 origin CORS（server.cors 全局 + 逐版本 model policies.cors）。
+/// 1. Multi-origin CORS (global server.cors + per-version model policies.cors).
 fn check_cors_multi_origin(cfg: &Config, warnings: &mut Vec<String>) {
     let mut hits: Vec<String> = Vec::new();
     if cfg
@@ -51,7 +57,7 @@ fn check_cors_multi_origin(cfg: &Config, warnings: &mut Vec<String>) {
     }
 }
 
-/// ② 限流 key=ip + trusted_proxies 为空。
+/// 2. Rate limiting with key=ip + empty trusted_proxies.
 fn check_ip_rate_limit_without_trusted_proxies(cfg: &Config, warnings: &mut Vec<String>) {
     if !cfg.server.trusted_proxies.is_empty() {
         return;
@@ -68,7 +74,7 @@ fn check_ip_rate_limit_without_trusted_proxies(cfg: &Config, warnings: &mut Vec<
         .collect();
     if !hits.is_empty() {
         warnings.push(format!(
-            "M1: 限流 key=ip 但 server.trusted_proxies 为空——P-XFF 后默认不再信任客户端 \
+            "M1: 限流 key=ip 但 server.trusted_proxies 为空——默认不再信任客户端 \
              XFF/X-Real-IP，ip 限流将按直连 peer addr 计桶；前置网关部署请配置 \
              trusted_proxies——命中: {}。见 docs/migration.md#M1",
             hits.join(", ")
@@ -76,19 +82,20 @@ fn check_ip_rate_limit_without_trusted_proxies(cfg: &Config, warnings: &mut Vec<
     }
 }
 
-/// ③ 绑定非 loopback 且 admin 未配置 access_control（旧「绑定即开放」失效）。
+/// 3. Bind non-loopback and admin has no access_control (legacy "bind means open" no longer applies).
 fn check_remote_admin_bind_open(cfg: &Config, warnings: &mut Vec<String>) {
-    let grpc_host = crate::grpc::resolve_grpc_host(cfg.grpc.host.as_deref(), &cfg.server.host);
+    let grpc_host = crate::config::resolve_grpc_host(cfg.grpc.host.as_deref(), &cfg.server.host);
     if !bind_is_remote(&cfg.server.host) && !bind_is_remote(&grpc_host) {
         return;
     }
-    // AccessControl::build 失败（坏配置）由主路径报告，预检不重复。
+    // AccessControl::build failure (bad config) is reported by the main path;
+    // preflight does not repeat it.
     let Ok(ac) = AccessControl::build(&cfg.access_control) else {
         return;
     };
     if ac.admin_denies_non_loopback() {
         warnings.push(
-            "M4: 绑定非 loopback 且未配置 access_control.admin——P7-1 后远程 admin 不再\
+            "M4: 绑定非 loopback 且未配置 access_control.admin——远程 admin 不再\
              「绑定即开放」（仅 loopback 可达）；远程 admin 请配 access_control.admin 或 \
              grpc.admin_bind（UDS），Prometheus 抓取改用 metrics_port。见 docs/migration.md#M4"
                 .to_string(),
@@ -96,8 +103,9 @@ fn check_remote_admin_bind_open(cfg: &Config, warnings: &mut Vec<String>) {
     }
 }
 
-/// 判定绑定地址是否远程可达（非 loopback TCP）。UDS 判 false；主机名等无法
-/// 解析为 IP 的形态保守判 false——宁可漏报不误报。
+/// Whether the bind address is remotely reachable (non-loopback TCP). UDS is
+/// false; host names and other forms that cannot be resolved to an IP are
+/// conservatively false — better to under-report than to false-alarm.
 /// Public so the metrics-listener startup check can reuse the same
 /// classification rather than duplicating "what counts as remotely reachable".
 pub(crate) fn bind_is_remote(host: &str) -> bool {
@@ -114,7 +122,7 @@ fn bind_ip(host: &str) -> Option<IpAddr> {
     if let Ok(sa) = host.parse::<std::net::SocketAddr>() {
         return Some(sa.ip());
     }
-    // [v6]:port / host:port 形态兜底
+    // Fallback for the [v6]:port / host:port form
     if let Some((h, _)) = host.rsplit_once(':') {
         return h
             .trim_start_matches('[')
@@ -125,8 +133,9 @@ fn bind_ip(host: &str) -> Option<IpAddr> {
     None
 }
 
-/// 扫描 model repo（<repo>/<model>/<version>/config.yaml 两级结构，与
-/// reconcile 一致）加载全部模型配置；IO/解析失败静默跳过（主路径会再报）。
+/// Scan the model repo (<repo>/<model>/<version>/config.yaml, two levels, same
+/// as reconcile) and load every model config; IO/parse failures are skipped
+/// silently (the main path reports them again).
 fn load_model_configs(cfg: &Config) -> Vec<(String, String, ModelConfig)> {
     let mut out = Vec::new();
     let repo = Path::new(&cfg.model_repository.path);
@@ -176,7 +185,7 @@ mod tests {
 
     fn loopback_cfg(repo: &Path) -> Config {
         let mut cfg = Config::default();
-        cfg.server.host = "127.0.0.1".to_string(); // loopback → ③ 不触发
+        cfg.server.host = "127.0.0.1".to_string(); // loopback → 3 does not trigger
         cfg.model_repository.path = repo.to_string_lossy().into_owned();
         cfg
     }
@@ -238,7 +247,7 @@ mod tests {
             "1",
             "name: m\npolicies:\n  rate_limit:\n    requests_per_minute: 100\n    key: ip\n",
         );
-        // 空 trusted_proxies → M1 且点名模型
+        // Empty trusted_proxies → warning, naming the model
         let warnings = startup_preflight(&cfg);
         assert!(
             warnings
@@ -246,7 +255,7 @@ mod tests {
                 .any(|w| w.starts_with("M1:") && w.contains("m/1")),
             "key=ip + 空 trusted_proxies 应告警: {warnings:?}"
         );
-        // 配了 trusted_proxies → 无 M1
+        // trusted_proxies configured → no warning
         cfg.server.trusted_proxies = vec!["10.0.0.0/8".to_string()];
         assert!(startup_preflight(&cfg)
             .iter()
@@ -271,13 +280,13 @@ mod tests {
     #[test]
     fn warns_remote_admin_bind_open() {
         let repo = test_dir("admin");
-        let mut cfg = Config::default(); // host 默认 0.0.0.0 = 远程可达
+        let mut cfg = Config::default(); // host defaults to 0.0.0.0 = remotely reachable
         cfg.model_repository.path = repo.to_string_lossy().into_owned();
         assert!(
             startup_preflight(&cfg).iter().any(|w| w.starts_with("M4:")),
             "远程绑定 + 未配置 access_control 应告警（旧「绑定即开放」失效）"
         );
-        // loopback 绑定 → 无 M4
+        // loopback bind → no warning
         cfg.server.host = "127.0.0.1".to_string();
         assert!(startup_preflight(&cfg)
             .iter()
@@ -287,7 +296,7 @@ mod tests {
     #[test]
     fn no_m4_when_admin_access_control_configured() {
         let repo = test_dir("admin-ac");
-        let mut cfg = Config::default(); // 0.0.0.0 远程
+        let mut cfg = Config::default(); // 0.0.0.0 remote
         cfg.model_repository.path = repo.to_string_lossy().into_owned();
         cfg.access_control.admin.http = Some(crate::config::EndpointControl::Public);
         cfg.access_control.admin.grpc = Some(crate::config::EndpointControl::Public);

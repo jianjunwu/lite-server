@@ -71,8 +71,8 @@ server:
   decoupled_idle_timeout_secs: 300.0  # Idle timeout (s) for a DecoupledInfer stream — no
                                # chunk within this window → server closes + cancels the worker.
                                # 0 = disabled (stream lives until model close / client cancel)
-  # Overload protection — all default-off, behaviour unchanged
-  max_inflight: 0             # Global in-flight inference cap. >0 → inference beyond this concurrent
+  # Overload protection
+  max_inflight: 4096          # Global in-flight inference cap. Inference beyond this concurrent
                                # count is rejected 503 / gRPC Unavailable + Retry-After. Health/admin
                                # endpoints are exempt (probes stay reachable). 0 = unlimited.
   max_request_body_bytes: 67108864 # Per-request body cap (bytes). Oversized → HTTP 413 / gRPC
@@ -419,6 +419,21 @@ Path: `model_repo/{model_name}/{version}/config.yaml`
 All fields are optional. Omitted fields use defaults.
 
 ```yaml
+# Backend
+backend: python                # Runtime that executes this version: python (default) | rust
+                               # ("external" is reserved and rejected at validation).
+                               # Orthogonal to the model type (plain model vs ensemble).
+backend_manifest: null         # backend=rust only: manifest file inside the version directory
+                               # (typically worker.toml), passed to the worker via --manifest.
+                               # Optional; when omitted no --manifest is emitted. Ignored for python.
+backend_executable: null       # backend=rust only: worker binary the supervisor spawns and
+                               # respawns, relative to the version directory (e.g. bin/my_model).
+                               # Optional; defaults to bin/<model_name> with the platform
+                               # executable suffix (.exe on Windows). Ignored for python. Both
+                               # paths must be relative and stay inside the version directory —
+                               # absolute paths and ".." segments are rejected (see
+                               # "Backend Selection").
+
 # Batching
 max_batch_size: 1              # Max requests per batch (1 = no batching)
 batch_timeout: 0.0             # Max seconds to wait for batch to fill (0 = no waiting)
@@ -600,6 +615,45 @@ callbacks:                     # Callback class paths loaded at worker startup
 > editing files inside an existing unloaded version directory is debug-level
 > only, so normal development is not noisy. Load explicitly via the Admin
 > API or switch to `control_mode: "auto"`.
+
+### Backend Selection (Python vs Rust)
+
+`backend` names the runtime that executes the version. `python` (the default
+when omitted) runs `model.py` through the Python worker; `rust` spawns the
+compiled worker binary named by `backend_executable`, defaulting to
+`bin/<model_name>` (authoring guide:
+[rust-worker.md](rust-worker.md)). `external` is reserved and rejected at
+validation.
+
+Rules enforced on load and on every reload:
+
+- `backend: rust` treats both fields as optional. `backend_executable`
+  defaults to `bin/<model_name>` with the platform executable suffix;
+  `backend_manifest`, when set, is forwarded as `--manifest` (omitted
+  otherwise). Either way each path must be a **relative path inside the
+  version directory**. Absolute paths and `..` segments are rejected, so a
+  stale or hand-edited config cannot execute a file outside the model
+  repository.
+- `backend: python` ignores both fields; `model.py` is the program.
+- Repository discovery follows the same split: a version declaring a
+  non-Python backend is discovered from its executable, so a Rust version
+  directory needs no `model.py`. An unreadable or malformed `config.yaml`
+  probes as the Python default and is then rejected by the loader.
+
+The core launches an explicitly declared executable path **verbatim** — there
+is no platform suffix rewriting, so on Windows an explicit value must name the
+`.exe` file (e.g. `bin/my_model.exe`). Only the default (`backend_executable`
+omitted) adds the suffix automatically.
+
+**Content-addressed binary deploys.** Projects from
+`lite-server init --template rust` never overwrite a running binary:
+`make build` runs `deploy.py`, which copies the executable to
+`bin/<name>-<hash12>` (keeping the `.exe` suffix on Windows) and then
+atomically rewrites only the `backend_executable:` line in `config.yaml`.
+With `hot_reload: true` and `hot_reload_patterns: [config.yaml]` (the
+generated default) the file watcher turns that single-line change into a
+model reload onto the new binary. Full flow and cleanup:
+[deployment.md](deployment.md#updating-a-rust-backend-binary).
 
 ## Orchestration Configuration
 
@@ -826,6 +880,26 @@ max_batch_size: 4
 batch_timeout: 0.05
 workers_per_device: 1
 request_timeout: 120.0
+```
+
+### Rust backend (minimal)
+
+```yaml
+# model_repo/my_model/1/config.yaml
+backend: rust                     # worker binary defaults to bin/my_model (bin/my_model.exe on Windows)
+```
+
+The content-addressed deploy flow from `lite-server init --template rust`
+writes an explicit `backend_executable` instead, and pairs it with hot reload
+so each deploy becomes a reload:
+
+```yaml
+# model_repo/my_model/1/config.yaml
+backend: rust
+backend_executable: bin/my_model  # each deploy.py run rewrites this line to bin/my_model-<hash12>
+hot_reload: true                  # the watcher turns each deploy's config edit into a reload
+hot_reload_patterns:
+  - config.yaml
 ```
 
 ### Production with Health-Check Kill and Hooks

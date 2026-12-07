@@ -1,20 +1,20 @@
-"""Audit evidence tests — P9-1 DecoupledInfer 1:N worker side (蓝图 §4.4).
+"""Evidence tests for the DecoupledInfer 1:N worker side.
 
 Each test FAILS on current code, demonstrating a confirmed defect found by
-the targeted audit of ``lite_server.worker.streaming``'s decoupled path.
+the targeted review of ``lite_server.worker.streaming``'s decoupled path.
 
 Contract under test (``Callback.on_stream_close`` docstring,
 callbacks/_base.py:152): "Called **once** when a stream terminates
 (stream/bidi/decoupled paths)" with reason "done" / "error" / "cancel".
 
 Defect summary:
-- B3 (concurrency): a server cancel landing while ``_ResponseSender.close()``
+- A server cancel landing while ``_ResponseSender.close()``
   is suspended inside the terminal hook makes on_stream_close fire TWICE
   ("done" from close(), then "cancel" from the cancel path).
-- B4 (control flow): the decoupled preprocess early-return path ends the
+- The decoupled preprocess early-return path ends the
   stream without firing on_stream_close at all — the uni-stream and bidi
   early paths both fire reason="done".
-- B5 (control flow): worker shutdown reclaims an open decoupled session via
+- Worker shutdown reclaims an open decoupled session via
   ``sender.cancel()`` but never fires on_stream_close; the message-cancel
   path (same file) and the uni-stream shutdown path both fire "cancel".
 """
@@ -91,14 +91,14 @@ class EchoAPI(LitAPI):
 
 
 def _decoupled_req(stream_id: str, data: bytes = b"{}") -> StreamRequest:
-    """A StreamOpen carrying the additive P9-1 `decoupled=true` flag."""
+    """A StreamOpen carrying the additive `decoupled=true` flag."""
     return StreamRequest(stream_id=stream_id, open=StreamOpen(data=data, decoupled=True))
 
 
 class TestAuditDecoupledStreamCloseContract:
     @pytest.mark.asyncio
     async def test_audit_concurrency_cancel_during_close_double_fires_hook(self):
-        """B3: cancel landing mid-close fires on_stream_close twice.
+        """Cancel landing mid-close fires on_stream_close twice.
 
         _ResponseSender.close() sets closed=True and then AWAITS the terminal
         hook (model cleanup commonly awaits I/O). While it is suspended, the
@@ -152,7 +152,7 @@ class TestAuditDecoupledStreamCloseContract:
 
     @pytest.mark.asyncio
     async def test_audit_control_flow_early_return_skips_on_stream_close(self):
-        """B4: decoupled preprocess early-return never fires on_stream_close.
+        """Decoupled preprocess early-return never fires on_stream_close.
 
         streaming.py:451-454 sends the early chunk + StreamDone and returns
         without run_on_stream_close — the only early path with that gap
@@ -191,7 +191,7 @@ class TestAuditDecoupledStreamCloseContract:
 
     @pytest.mark.asyncio
     async def test_audit_control_flow_shutdown_reclaim_skips_on_stream_close(self):
-        """B5: worker shutdown reclaims a decoupled session without the hook.
+        """Worker shutdown reclaims a decoupled session without the hook.
 
         run_async_loop's shutdown cleanup calls sender.cancel() + pop for
         _DecoupledSession but never run_on_stream_close — the message-cancel

@@ -1,9 +1,9 @@
 """Regression tests for bugs found in the 2026-10-15 bug hunt.
 
 Every test in this file is written against the *documented / intended*
-behaviour and currently FAILS, demonstrating a real defect. Each test
-documents the defect it pins in its docstring, so the file doubles as the
-evidence bundle for the hunt.
+behaviour and pinned a real defect when it was written; it fails without the
+fix and passes with it. Each test documents the defect it pins in its
+docstring, so the file doubles as the evidence bundle for the hunt.
 
 Grouped by subsystem. Nothing here is speculative: each case was traced
 through the source before the test was written.
@@ -271,7 +271,7 @@ class TestEnsembleCanonicalization:
         in the dags form, dropping top-level `output` / `outputs` / `inputs`
         that the author actually set.
 
-        The server rejects exactly that combination (E8-1: "ensemble.dags
+        The server rejects exactly that combination ("ensemble.dags
         forbids top-level steps/output/outputs/inputs"), and `__post_init__`
         only rejects `steps` alongside `dags` — so here the forbidden fields
         are removed *before* serialization and the server never sees the

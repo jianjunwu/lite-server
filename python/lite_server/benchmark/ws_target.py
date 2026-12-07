@@ -1,10 +1,10 @@
-"""WS streaming target for benchmark engine (批次 1d, plan §2.5.2/§3.4 R4).
+"""WS streaming target for benchmark engine.
 
 Consumes WS ``/stream`` (unidirectional) and ``/decoupled-stream`` endpoints
 and yields ``StreamChunk`` instances.  All ``websockets`` imports are
 function-local (websockets is a dev dependency, not a package dependency).
 
-Wire protocol (R4): the client sends one Text frame (JSON payload), then
+Wire protocol: the client sends one Text frame (JSON payload), then
 receives Binary frames (chunks) until a Text control frame arrives —
 ``{"done": true}`` terminal or ``{"error": ...}`` error.  One target serves
 both endpoints; only the URL differs.
@@ -53,7 +53,7 @@ def ws_stream_target(
     """
 
     connect_kwargs = {"additional_headers": headers} if headers else {}
-    # K7 (resource-leak-plan): client-side WS keepalive, opt-in (default off,
+    # Client-side WS keepalive, opt-in (default off,
     # aligned with the server's stream_keepalive_interval_secs).
     if ping_interval is not None:
         connect_kwargs["ping_interval"] = ping_interval
@@ -83,7 +83,7 @@ def ws_stream_target(
                         )
                         continue
 
-                    # Text frame: control only (R4)
+                    # Text frame: control only
                     done, error = _parse_control(msg)
                     if error is not None:
                         raise RequestStreamError(error)

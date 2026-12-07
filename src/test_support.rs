@@ -11,6 +11,9 @@ use std::sync::Arc;
 // validate_identifier
 // ---------------------------------------------------------------------------
 
+/// # Errors
+/// Raises `ValueError` when the identifier is empty, longer than 64
+/// characters, or contains characters outside `[a-zA-Z0-9_-]`.
 #[pyfunction]
 pub fn validate_identifier(s: &str) -> PyResult<()> {
     validation::validate_identifier(s)
@@ -70,7 +73,7 @@ impl PyModelRegistry {
         match mv {
             Some(mv) => Python::with_gil(|py| {
                 let dict = PyDict::new(py);
-                dict.set_item("version", &mv.version)?;
+                dict.set_item("version", mv.version.as_str())?;
                 dict.set_item("status", format!("{:?}", mv.status))?;
                 dict.set_item("model_type", format!("{:?}", mv.model_type))?;
                 dict.set_item("model_dir", mv.model_dir.to_string_lossy().to_string())?;
@@ -110,7 +113,7 @@ impl PyModelRegistry {
 
     /// get_active_version(name) -> str | None
     fn get_active_version(&self, name: &str) -> PyResult<Option<String>> {
-        Ok(self.inner.get_active_version(name))
+        Ok(self.inner.active_version(name))
     }
 
     /// list_loaded() -> list[dict]
@@ -136,7 +139,7 @@ impl PyModelRegistry {
             let mut result = Vec::with_capacity(versions.len());
             for mv in versions {
                 let dict = PyDict::new(py);
-                dict.set_item("version", &mv.version)?;
+                dict.set_item("version", mv.version.as_str())?;
                 dict.set_item("status", format!("{:?}", mv.status))?;
                 result.push(dict.into_any().unbind());
             }

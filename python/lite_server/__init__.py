@@ -3,7 +3,8 @@
 try:
     from importlib.metadata import version
 
-    # 0.8.3 起 PyPI 包名改为 miraserver;lite-server 是老安装名,兼容保留。
+    # Since 0.8.3 the PyPI package is named miraserver; lite-server is the
+    # legacy install name kept for compatibility.
     try:
         __version__ = version("miraserver")
     except Exception:
@@ -39,6 +40,27 @@ def __getattr__(name):
 
 from lite_server.api import BidiStreamHandler, LitAPI
 from lite_server.callbacks import Callback
+from lite_server.chat import (
+    ChatAPI,
+    ChatChoice,
+    ChatChunk,
+    ChatChunkChoice,
+    ChatDelta,
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    ChatUsage,
+    CompletionAPI,
+    CompletionChoice,
+    CompletionChunk,
+    CompletionRequest,
+    CompletionResponse,
+    EmbeddingAPI,
+    EmbeddingObject,
+    EmbeddingRequest,
+    EmbeddingResponse,
+    EmbeddingUsage,
+)
 from lite_server.context import CBSequence, Headers, RequestContext, RequestMeta
 from lite_server.route import RouteRequest, route
 from lite_server.response import (
@@ -69,6 +91,25 @@ __all__ = [
     "LitAPI",
     "BidiStreamHandler",
     "Callback",
+    "ChatAPI",
+    "ChatRequest",
+    "ChatResponse",
+    "ChatMessage",
+    "ChatChoice",
+    "ChatChunk",
+    "ChatChunkChoice",
+    "ChatDelta",
+    "ChatUsage",
+    "CompletionAPI",
+    "CompletionRequest",
+    "CompletionResponse",
+    "CompletionChoice",
+    "CompletionChunk",
+    "EmbeddingAPI",
+    "EmbeddingRequest",
+    "EmbeddingResponse",
+    "EmbeddingObject",
+    "EmbeddingUsage",
     "RequestContext",
     "RequestMeta",
     "CBSequence",
@@ -87,7 +128,7 @@ __all__ = [
     "BackgroundTask",
     "encode_tensor",
     "Headers",
-    # E9-A: declarative ensemble DAG authoring (declaration only)
+    # Declarative ensemble DAG authoring (declaration only)
     "EnsembleDAG",
     "Step",
     "InputDecl",

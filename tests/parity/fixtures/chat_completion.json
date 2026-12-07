@@ -1,0 +1,30 @@
+{
+  "id": "chat_completion",
+  "kind": "http",
+  "capability": "OPENAI.CHAT",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {"content-type": "application/json"},
+    "body": {
+      "model": "echo",
+      "messages": [{"role": "user", "content": "hi"}]
+    }
+  },
+  "expect": {
+    "status": 200,
+    "body": {
+      "object": "chat.completion",
+      "model": "echo",
+      "choices": [
+        {
+          "index": 0,
+          "message": {"role": "assistant", "content": "hello"},
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    }
+  },
+  "normalize": ["id", "created"]
+}

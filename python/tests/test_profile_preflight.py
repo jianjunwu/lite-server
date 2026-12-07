@@ -1,4 +1,4 @@
-"""preflight: version gate, exclusivity guard, batching declaration, local-server detection (plan §2.4)."""
+"""preflight: version gate, exclusivity guard, batching declaration, local-server detection."""
 
 import re
 from pathlib import Path
@@ -93,7 +93,7 @@ class TestVersionGate:
         assert parse_version("1.2.3+meta") == (1, 2, 3)
 
     def test_rc_of_min_version_rejected_final_passes(self):
-        # The tagged v0.8.4-rc0 predates the batch-0 fix and is refused;
+        # The tagged v0.8.4-rc0 predates the reload_model disk re-read fix and is refused;
         # rc1+ (built on the fixed tree), the final release, and newer pass.
         assert not version_gate_ok("0.8.4-rc0")
         assert version_gate_ok("0.8.4-rc1")
@@ -114,11 +114,11 @@ class TestVersionGate:
             parse_version("unknown")
 
     def test_prerelease_of_min_version_rejected(self):
-        # AUDIT B1 (data assumption): a pre-release of the minimum version
+        # A pre-release of the minimum version
         # must NOT pass the gate. Semver orders 0.8.4-rc0 BEFORE 0.8.4, and
-        # the tagged v0.8.4-rc0 (c7d29c4) predates the batch-0 reload fix
-        # (c3b5c30) — git merge-base confirms the tag lacks it. Passing it
-        # re-opens plan §0.1: ReloadModel reuses the registry's stale config
+        # the tagged v0.8.4-rc0 predates the reload_model disk re-read fix.
+        # Passing it re-opens the same hole: ReloadModel reuses the registry's
+        # stale config
         # and every trial silently measures the same old config.
         assert not version_gate_ok("0.8.4-rc0"), (
             "pre-release of the minimum version must be refused — the tagged "
@@ -137,9 +137,9 @@ class TestMetricParsers:
         assert parse_active_workers(text) == 2
 
     def test_queue_depth_other_model_nonzero_is_not_exclusive(self):
-        # AUDIT B5 (range assumption): the exclusivity guard means NO queued
-        # requests anywhere — foreign traffic on ANOTHER model pollutes every
-        # trial just the same (plan §2.4: "他方流量会污染全部结果"). With
+        # Range assumption: the exclusivity guard means NO queued requests
+        # anywhere — foreign traffic on ANOTHER model pollutes every trial
+        # just the same (foreign traffic pollutes every result). With
         # multiple labeled series, taking only the first line (0) falsely
         # reports the server as exclusive.
         text = (
@@ -153,9 +153,9 @@ class TestMetricParsers:
         )
 
     def test_active_workers_multi_model_reads_target_series(self):
-        # AUDIT B5b (range assumption): the readiness gate compares
+        # The readiness gate compares
         # ACTIVE_WORKERS against the TARGET model's expected worker count
-        # (§2.7). With another model's series first, the first-line parse
+        # With another model's series first, the first-line parse
         # returns the wrong model's workers — the gate then times out on a
         # healthy reload (or passes on a mismatched one).
         text = (
@@ -168,11 +168,11 @@ class TestMetricParsers:
         )
 
     def test_active_workers_real_export_name_parsed(self):
-        # AUDIT B10 (data assumption): the real /metrics export name is
+        # The real /metrics export name is
         # liteserver_active_workers (prometheus.rs:57), but the parser regex
         # matches an uppercase "ACTIVE_WORKERS" that the server never emits —
         # against a live server every parse returns None and the readiness
-        # worker-count gate (§2.7 "exact") is silently skipped. The existing
+        # worker-count gate is silently skipped. The existing
         # fixtures only passed because they hand-write the wrong name.
         text = 'liteserver_active_workers{model="m",version="1"} 2\n'
         assert parse_active_workers(text, model="m", version="1") == 2
@@ -238,9 +238,10 @@ class TestRunPreflight:
 
     @pytest.mark.asyncio
     async def test_in_flight_requests_defeat_exclusivity(self, tmp_path):
-        # AUDIT B8 (missing feature): plan §2.4 defines the exclusivity guard
-        # as "liteserver_queue_depth == 0 AND no in-flight requests" (他方流量
-        # 会污染全部结果). The server exports liteserver_in_flight_requests
+        # Missing feature: the exclusivity guard is defined as
+        # "liteserver_queue_depth == 0 AND no in-flight requests" (foreign
+        # traffic pollutes every result). The server exports
+        # liteserver_in_flight_requests
         # (prometheus.rs:249), but the guard never reads it — a long-running
         # foreign stream holds zero queue depth and passes as "exclusive".
         repo = _make_repo(tmp_path)

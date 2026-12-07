@@ -54,10 +54,20 @@ jobs:
           python-version: '3.10'
 
       - name: Install Python dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,validation]"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Run Rust tests
-        run: cargo test -- --test-threads=1
+        env:
+          # Snapshot mismatches fail the run; CI never rewrites .snap files.
+          INSTA_UPDATE: no
+        run: cargo nextest run --profile ci
+
+      # nextest does not execute doctests; run them as a separate tier.
+      - name: Run doctests
+        run: cargo test --doc
 
   cargo-test-flaky:
     name: Rust flaky tests (${{ matrix.os }})
@@ -96,7 +106,7 @@ jobs:
           python-version: '3.10'
 
       - name: Install Python dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,validation]"
 
       - name: Run flaky tests with retries
         run: |
@@ -153,6 +163,21 @@ jobs:
 
       - name: Install Python dependencies
         run: pip install -e ".[dev,benchmark,validation]"
+
+      # Official-client conformance (KServe/Triton + OpenAI). Linux only: the
+      # Triton client's gevent wheel set is not part of the macOS dependency
+      # set, and the OpenAI SDK path does not need a second OS matrix entry.
+      - name: Install conformance clients (Linux)
+        if: runner.os == 'Linux'
+        run: pip install "tritonclient[http]>=2.40" "openai>=1.40"
+
+      - name: Run official-client conformance (Linux)
+        if: runner.os == 'Linux'
+        run: >
+          pytest
+          python/tests/test_triton_conformance.py
+          python/tests/test_openai_conformance.py
+          -q
 
       - name: Run Python tests
         run: pytest

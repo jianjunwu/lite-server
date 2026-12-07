@@ -335,7 +335,7 @@ class TestStreamingResponse:
 
 
 # ============================================================================
-# encode_tensor (P2: binary tensor payloads for embedding/image/TTS workloads)
+# encode_tensor (binary tensor payloads for embedding/image/TTS workloads)
 # ============================================================================
 
 class TestEncodeTensor:

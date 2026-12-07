@@ -1,15 +1,14 @@
-"""Audit tests for PR-4 streaming benchmark (commit 8cf6768).
+"""Regression tests for streaming benchmark.
 
-Each test reproduces one confirmed defect against
-.claude/streaming-benchmark-plan.md.  All tests FAIL on the current
+Each test reproduces one confirmed defect. All tests FAIL on the current
 implementation — they are the evidence, not new features.
 
 Defect index:
-  B1  --stream-read-timeout never reaches httpx (plan §1.5/§1.6)
-  B2  warmup stream records pollute stream metrics (D4/run() contract)
-  B3  mixed token_count_basis adds no result warning (§1.4 R2/§1.13 R2)
-  B4  all-zero-chunk + window → tokens_per_sec_aggregate == 0.0, not None (§1.4 R5)
-  B5  SSE non-200 non-error status (201/3xx) silently treated as success (§1.5)
+  --stream-read-timeout never reaches httpx
+  Warmup stream records pollute stream metrics (per the run() contract)
+  Mixed token_count_basis adds no result warning
+  All-zero-chunk + window → tokens_per_sec_aggregate == 0.0, not None
+  SSE non-200 non-error status (201/3xx) silently treated as success
 """
 
 import sys
@@ -122,11 +121,11 @@ def _stream_args(**overrides):
     return type("Args", (), base)()
 
 
-# ── B1: --stream-read-timeout never reaches httpx ────────────────────────────
+# ── --stream-read-timeout never reaches httpx ────────────────────────────
 
 class TestAuditStreamReadTimeout:
     def test_stream_read_timeout_reaches_transport(self, monkeypatch):
-        """Plan §1.6: streaming timeout must use stream_read_timeout.
+        """Streaming timeout must use stream_read_timeout.
 
         The CLI builds ``httpx.Timeout(args.stream_read_timeout, ...)`` but
         never passes it to the streaming path — neither as an AsyncClient
@@ -153,7 +152,7 @@ class TestAuditStreamReadTimeout:
         )
 
 
-# ── B2: warmup stream records pollute stream metrics ─────────────────────────
+# ── Warmup stream records pollute stream metrics ─────────────────────────
 
 class TestAuditWarmupPollution:
     @pytest.mark.asyncio
@@ -186,12 +185,12 @@ class TestAuditWarmupPollution:
         assert sm.total_chunks == 3
 
 
-# ── B3: mixed token_count_basis adds no result warning ───────────────────────
+# ── Mixed token_count_basis adds no result warning ───────────────────────
 
 class TestAuditMixedBasisWarning:
     @pytest.mark.asyncio
     async def test_mixed_basis_produces_estimation_warning(self):
-        """Plan §1.4 (R2) + §1.13 R2: mixed basis must add a result warning
+        """Mixed basis must add a result warning
         about estimation pollution.  docs/cli.md already promises "metrics
         still compute with a warning" — no warning is emitted today.
         """
@@ -220,11 +219,11 @@ class TestAuditMixedBasisWarning:
         ), f"expected a mixed-basis estimation warning, got: {result.warnings}"
 
 
-# ── B4: all-zero-chunk + window → aggregate 0.0 instead of None ──────────────
+# ── All-zero-chunk + window → aggregate 0.0 instead of None ──────────────
 
 class TestAuditZeroChunkAggregate:
     def test_all_zero_chunk_requests_aggregate_is_none(self):
-        """Plan §1.4 (R5): when all requests are zero-chunk, every
+        """when all requests are zero-chunk, every
         tokens_per_sec* metric must be None (no meaningful data), not 0.0.
         decode/e2e variants guard on ms > 0 and correctly yield None;
         the aggregate path does not guard and returns 0.0.
@@ -244,12 +243,12 @@ class TestAuditZeroChunkAggregate:
         )
 
 
-# ── B5: SSE non-200 non-error status silently treated as success ─────────────
+# ── SSE non-200 non-error status silently treated as success ─────────────
 
 class TestAuditNon200Status:
     @pytest.mark.asyncio
     async def test_status_201_raises_request_status_error(self):
-        """Plan §1.5: any non-200 status → RequestStatusError.
+        """any non-200 status → RequestStatusError.
 
         The guard relies on ``response.raise_for_status()`` throwing, but
         httpx only raises for 4xx/5xx — a 201/3xx (e.g. proxy or

@@ -1,4 +1,4 @@
-"""Audit: the /info whitelist filter must keep granted models.
+"""The /info whitelist filter must keep granted models.
 
 The Rust instance serves ``loaded_models`` as ``"name/version"`` strings
 (src/http/handlers/health.rs), but the BFF filter matches the whole string

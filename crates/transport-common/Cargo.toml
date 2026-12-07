@@ -1,0 +1,33 @@
+[package]
+name = "transport-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared composition state for the HTTP and gRPC transport adapters"
+publish = false
+
+[dependencies]
+engine = { workspace = true }
+client-protocol = { workspace = true }
+codec-native = { workspace = true }
+codec-kserve = { workspace = true }
+codec-openai = { workspace = true }
+
+# TLS certificate store (kept on the same ring-only stack as the core).
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pemfile = "2"
+x509-parser = { version = "0.16", default-features = false }
+sha2 = "0.10"
+arc-swap = "1.7"
+tracing = { workspace = true }
+
+dashmap = "6.1"
+tokio = { workspace = true }
+
+[dev-dependencies]
+rcgen = "0.13"
+
+[lints]
+workspace = true

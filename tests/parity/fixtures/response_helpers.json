@@ -1,0 +1,81 @@
+{
+  "id": "response_helpers",
+  "kind": "worker",
+  "capability": "response_helpers",
+  "cases": [
+    {
+      "name": "plain_text",
+      "request": {
+        "method": "POST",
+        "path": "/v2/models/echo/infer",
+        "headers": {"content-type": "application/json"},
+        "body": {"respond": "text", "content": "hello parity"}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {"content-type": "text/plain"},
+        "body_text": "hello parity"
+      }
+    },
+    {
+      "name": "html",
+      "request": {
+        "method": "POST",
+        "path": "/v2/models/echo/infer",
+        "headers": {"content-type": "application/json"},
+        "body": {"respond": "html", "content": "<h1>parity</h1>"}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {"content-type": "text/html"},
+        "body_text": "<h1>parity</h1>"
+      }
+    },
+    {
+      "name": "empty_text",
+      "request": {
+        "method": "POST",
+        "path": "/v2/models/echo/infer",
+        "headers": {"content-type": "application/json"},
+        "body": {"respond": "text", "content": ""}
+      },
+      "expect": {
+        "status": 200,
+        "headers": {"content-type": "text/plain"},
+        "body_text": ""
+      }
+    },
+    {
+      "name": "redirect_default",
+      "request": {
+        "method": "POST",
+        "path": "/v2/models/echo/infer",
+        "headers": {"content-type": "application/json"},
+        "body": {"respond": "redirect", "location": "/v2/models/echo/ready"}
+      },
+      "expect": {
+        "status": 302,
+        "headers": {
+          "content-type": "text/plain",
+          "location": "/v2/models/echo/ready"
+        },
+        "body_text": ""
+      }
+    },
+    {
+      "name": "redirect_temporary",
+      "request": {
+        "method": "POST",
+        "path": "/v2/models/echo/infer",
+        "headers": {"content-type": "application/json"},
+        "body": {"respond": "redirect", "location": "/elsewhere", "status": 307}
+      },
+      "expect": {
+        "status": 307,
+        "headers": {"content-type": "text/plain", "location": "/elsewhere"},
+        "body_text": ""
+      }
+    }
+  ],
+  "normalize": []
+}

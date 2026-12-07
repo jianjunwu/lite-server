@@ -1,7 +1,8 @@
-"""/audit protocol-compat 举证测试(2026-08-08)。
+"""Protocol-compat evidence tests.
 
-每个测试在当前代码上 FAIL,证明对应缺陷存在;修复后转绿即回归锁。
-只含测试,不改实现。对照 .claude/protocol-compat-plan.md 批次 0-5。
+Each test pins a defect that was present before the fix; turning green after
+the fix makes it a regression lock.
+Tests only, no implementation changes.
 """
 
 import struct
@@ -15,31 +16,32 @@ from lite_server.pipeline import _split_binary_inputs
 
 
 def test_audit_parse_inputs_shape_mismatch_raises_400_not_500():
-    """数据假设:客户端可控的 shape 与二进制长度不符 → np.reshape 的
-    ValueError 逃逸为 500。shape 来自客户端 JSON 头,客户端输入错误必须
-    400(HTTPException),与 _split_binary_inputs 的校验一致。"""
+    """Data assumption: a client-controlled shape inconsistent with the binary
+    length makes np.reshape's ValueError escape as a 500. shape comes from
+    the client JSON header, and client input errors must be 400
+    (HTTPException), consistent with _split_binary_inputs validation."""
     ctx = SimpleNamespace(
         binary_data={"x": memoryview(struct.pack("<2f", 1.0, 2.0))},
         request={
             "inputs": [
                 {
                     "name": "x",
-                    "shape": [3],  # 8 字节 = 2 个 FP32,装不下 3
+                    "shape": [3],  # 8 bytes = 2 FP32 values, cannot hold 3
                     "datatype": "FP32",
                     "parameters": {"binary_data_size": 8},
                 }
             ]
         },
     )
-    with pytest.raises(HTTPException):  # 当前抛 ValueError → FAIL
+    with pytest.raises(HTTPException):  # a ValueError must not escape as a 500
         parse_inputs(ctx)
 
 
 def test_audit_parse_inputs_ragged_buffer_raises_400_not_500():
-    """同上:tail 长度不被 itemsize 整除 → np.frombuffer ValueError → 500;
-    必须 400。"""
+    """Same as above: tail length not divisible by itemsize -> np.frombuffer
+    ValueError -> 500; must be 400."""
     ctx = SimpleNamespace(
-        binary_data={"x": memoryview(b"\x00" * 7)},  # 7 不是 4 的倍数
+        binary_data={"x": memoryview(b"\x00" * 7)},  # 7 is not a multiple of 4
         request={
             "inputs": [
                 {
@@ -51,15 +53,16 @@ def test_audit_parse_inputs_ragged_buffer_raises_400_not_500():
             ]
         },
     )
-    with pytest.raises(HTTPException):  # 当前抛 ValueError → FAIL
+    with pytest.raises(HTTPException):  # a ValueError must not escape as a 500
         parse_inputs(ctx)
 
 
 def test_audit_parse_inputs_supports_bytes_datatype():
-    """功能缺失:BYTES 是 KServe 合法 datatype(文本 tensor 主通道,每元素
-    4B LE 长度前缀)。Rust 响应侧 encode_value 支持 BYTES(kserve.rs),
-    请求侧 G15 helper 却 400 'unsupported datatype' —— 非对称,文本模型
-    无法用 parse_inputs。"""
+    """Missing feature: BYTES is a valid KServe datatype (the main channel for
+    text tensors; each element is a 4B LE length prefix). The Rust response
+    side supports BYTES in encode_value (kserve.rs), but the request-side
+    helper returns 400 'unsupported datatype' — asymmetric, so text models
+    cannot use parse_inputs."""
     tail = b"\x04\x00\x00\x00test"
     ctx = SimpleNamespace(
         binary_data={"prompt": memoryview(tail)},
@@ -74,17 +77,18 @@ def test_audit_parse_inputs_supports_bytes_datatype():
             ]
         },
     )
-    out = parse_inputs(ctx)  # 当前 HTTPException(400) → FAIL
+    out = parse_inputs(ctx)  # BYTES must be decoded, not rejected with 400
     assert list(out["prompt"]) == [b"test"]
 
 
 def test_audit_split_binary_inputs_structural_garbage_raises_400():
-    """健壮性(D4 防御意图):gRPC/自定义路径可带入结构垃圾——非 dict 的
-    JSON 头、非 dict 的 parameters(HTTP 边缘已被 Rust serde 挡 400)。
-    request.get / params.get 命中 list → AttributeError → 500。"""
-    with pytest.raises(HTTPException):  # 当前 AttributeError → FAIL
+    """Robustness (defensive intent): gRPC/custom paths can bring structural
+    garbage — a non-dict JSON head or non-dict parameters (the HTTP edge is
+    already rejected with 400 by Rust serde). request.get / params.get hit a
+    list -> AttributeError -> 500."""
+    with pytest.raises(HTTPException):  # an AttributeError must not escape as a 500
         _split_binary_inputs(["not-a-dict"], memoryview(b""))
-    with pytest.raises(HTTPException):  # 当前 AttributeError → FAIL
+    with pytest.raises(HTTPException):  # an AttributeError must not escape as a 500
         _split_binary_inputs(
             {"inputs": [{"name": "a", "datatype": "FP32", "parameters": [1]}]},
             memoryview(b""),
@@ -92,9 +96,11 @@ def test_audit_split_binary_inputs_structural_garbage_raises_400():
 
 
 def test_audit_cli_profile_flag_kept_as_deprecated_alias(tmp_path):
-    """CLI 兼容:--profile 随 0.8.3 发布(origin/main cli.py:185),批次 3
-    改名 --interop 未保留 alias → 旧脚本 argparse exit 2 硬破。过渡期内
-    --profile 应作为废弃别名继续被解析(退出码 ≠ 2 = 参数层面被接受)。"""
+    """CLI compatibility: --profile shipped in 0.8.3;
+    renaming it to --interop without keeping an alias breaks old scripts
+    with argparse exit 2. During the transition --profile should keep
+    parsing as a deprecated alias (exit code != 2 = accepted at the
+    argument level)."""
     from lite_server.cli import main
 
     try:
@@ -106,4 +112,4 @@ def test_audit_cli_profile_flag_kept_as_deprecated_alias(tmp_path):
             "(shipped in 0.8.3, removed without deprecation window)"
         )
     except Exception:
-        pass  # analyze 对空 repo 报错无所谓——参数解析已接受 --profile
+        pass  # an analyze error on an empty repo is fine — argument parsing accepted --profile

@@ -1,0 +1,26 @@
+{
+  "id": "chat_stream",
+  "kind": "stream",
+  "capability": "OPENAI.STREAM",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": {"content-type": "application/json"},
+    "body": {
+      "model": "echo",
+      "stream": true,
+      "messages": [{"role": "user", "content": "hi"}]
+    }
+  },
+  "expect": {
+    "status": 200,
+    "media_type": "text/event-stream",
+    "frames": [
+      {"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]},
+      {"choices": [{"index": 0, "delta": {"content": "he"}}]},
+      {"choices": [{"index": 0, "delta": {"content": "llo"}, "finish_reason": "stop"}]},
+      {"kind": "done"}
+    ]
+  },
+  "normalize": ["id", "created", "object", "model"]
+}

@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Safe deploy of the {{MODEL}} Rust worker binary.
+
+Copies the freshly built executable into the model version directory under
+a content-addressed name and then atomically points ``backend_executable``
+in config.yaml at the new file. The lite-server config watcher observes the
+config change and reloads the model.
+
+Why not ``cp`` over ``bin/{{BIN}}``:
+
+- On Unix a running worker keeps the old inode alive, but overwriting the
+  file in place can fail with ETXTBSY while it is being executed.
+- On Windows an executing binary is locked and cannot be overwritten at
+  all, and a bare ``.exe`` suffix must be preserved for the loader.
+
+Writing a NEW file per build and switching only the config line sidesteps
+both: the old executable stays untouched for any worker still running it,
+and the config update is a single atomic rename.
+
+Older executables are intentionally never deleted here — a worker may still
+be executing one. Clean them up manually once the model has reloaded (keep
+whatever ``backend_executable`` currently references).
+
+Standard library only; the lite-server CLI already requires Python.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+HASH_LEN = 12
+
+# Matches the single ``backend_executable: <value>`` line, keeping any
+# leading indent and a trailing comment intact around the value.
+_BACKEND_LINE = re.compile(
+    r"^(?P<prefix>\s*backend_executable\s*:\s*)"
+    r"(?P<value>\S+)"
+    r"(?P<rest>[^\S\n]*(?:#.*)?)"
+    r"(?P<nl>\r?\n)?$"
+)
+
+
+def _fail(message: str) -> None:
+    print(f"deploy: error: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _resolve_source(binary: Path) -> Path:
+    if binary.is_file():
+        return binary
+    # Cargo appends .exe on Windows; accept either spelling so the same
+    # Makefile works on every platform.
+    exe = binary.with_name(binary.name + ".exe")
+    if exe.is_file():
+        return exe
+    _fail(
+        f"built binary not found: {binary} (also tried {exe.name}) — "
+        "run `cargo build --release` first"
+    )
+    raise AssertionError("unreachable")
+
+
+def _copy_atomic(source: Path, dest: Path) -> None:
+    """Copy via a temp file + rename so readers never see a partial binary."""
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=dest.name + ".")
+    try:
+        with os.fdopen(fd, "wb") as out, source.open("rb") as inp:
+            shutil.copyfileobj(inp, out)
+        # Keep the executable bit (and mode in general) from the build output.
+        shutil.copystat(source, tmp)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _deploy_binary(source: Path, bin_dir: Path) -> Path:
+    """Copy the binary under a content-addressed name; never overwrite."""
+    source_hash = _sha256(source)
+    dest = bin_dir / f"{source.stem}-{source_hash[:HASH_LEN]}{source.suffix}"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        if _sha256(dest) == source_hash:
+            return dest  # already deployed; nothing to copy
+        # A truncated-hash collision is practically impossible; overwriting
+        # is never acceptable, so refuse loudly instead.
+        _fail(f"hash collision at {dest}; remove it manually and redeploy")
+    _copy_atomic(source, dest)
+    if not dest.is_file():
+        _fail(f"copy failed: {dest} is missing after copy")
+    return dest
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # mkstemp creates 0o600; keep the original config permissions.
+        os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _switch_config(config_path: Path, executable_rel: str) -> bool:
+    """Point the config's backend_executable at ``executable_rel``.
+
+    Returns True when the config changed. Rewrites only the single
+    ``backend_executable`` line and refuses to guess when the file does not
+    contain exactly one such line — a silent no-op here would leave the
+    server running the previous binary while looking deployed.
+    """
+    if not config_path.is_file():
+        _fail(f"config not found: {config_path}")
+    text = config_path.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    matches = [i for i, line in enumerate(lines) if _BACKEND_LINE.match(line)]
+    if len(matches) != 1:
+        _fail(
+            f"{config_path}: expected exactly one backend_executable line, "
+            f"found {len(matches)}"
+        )
+    idx = matches[0]
+    match = _BACKEND_LINE.match(lines[idx])
+    assert match is not None  # guaranteed by the filter above
+    if match.group("value") == executable_rel:
+        return False  # already pointing at this build; leave the file untouched
+    lines[idx] = (
+        match.group("prefix") + executable_rel + match.group("rest") + (match.group("nl") or "")
+    )
+    _atomic_write(config_path, "".join(lines))
+    return True
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--binary",
+        default="target/release/{{BIN}}",
+        help="path to the built executable (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--version-dir",
+        default="model_repo/{{MODEL}}/1",
+        help="model version directory containing bin/ and config.yaml "
+        "(default: %(default)s)",
+    )
+    args = parser.parse_args(argv)
+
+    version_dir = Path(args.version_dir)
+    source = _resolve_source(Path(args.binary))
+    dest = _deploy_binary(source, version_dir / "bin")
+    executable_rel = f"bin/{dest.name}"
+    if _switch_config(version_dir / "config.yaml", executable_rel):
+        print(f"deploy: {executable_rel} — config updated; the server reloads on the config change")
+    else:
+        print(f"deploy: {executable_rel} — already active")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

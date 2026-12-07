@@ -1,8 +1,8 @@
-"""µs-level mock worker for ensemble hot-path benchmarks (§6.4).
+"""µs-level mock worker for ensemble hot-path benchmarks.
 
 Echoes the request verbatim with minimal work — per-step framework overhead
 (queue dispatch, assembly, spawn) dominates the wall clock, which is exactly
-what the P3/P11 spawn-overhead and P1/P8 context-sharing benchmarks measure.
+what the spawn-overhead and context-sharing benchmarks measure.
 """
 
 from lite_server import LitAPI, RequestContext

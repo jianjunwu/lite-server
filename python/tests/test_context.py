@@ -183,13 +183,15 @@ class TestCBSequence:
 
 
 class TestSlots:
-    """P4: 热路径数据类使用 __slots__,禁动态挂属性换内存与属性访问速度。"""
+    """Hot-path dataclasses use __slots__; attaching attributes dynamically is
+    banned to save memory and speed up attribute access."""
 
     def test_request_meta_has_no_dict(self):
         meta = _make_meta()
         assert not hasattr(meta, "__dict__")
-        # frozen+slots 在部分 Python 版本上 __setattr__ 抛 TypeError 而非
-        # FrozenInstanceError(CPython 已知 quirk),两者都表明 mutation 被禁止。
+        # frozen+slots makes __setattr__ raise TypeError instead of
+        # FrozenInstanceError on some Python versions (a known CPython quirk);
+        # both prove mutation is forbidden.
         with pytest.raises((AttributeError, TypeError)):
             meta.custom = 1  # frozen + slots
 

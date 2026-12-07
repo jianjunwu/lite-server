@@ -19,7 +19,7 @@ from transformers import AutoTokenizer
 
 # NOTE: all vllm imports stay function-level on purpose — the worker imports
 # this module BEFORE setup() runs, and setup() sets CUDA_VISIBLE_DEVICES,
-# which must precede any vLLM/CUDA import (see the plan's §3 timing rule).
+# which must precede any vLLM/CUDA import (see the timing rule).
 
 
 class Qwen3ToolAPI(LitAPI):

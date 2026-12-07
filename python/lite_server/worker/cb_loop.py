@@ -1,6 +1,6 @@
 """Continuous batching loop.
 
-Split out of ``inference.py`` (0.7.7 debt-free phase 1). The former
+Split out of ``inference.py``. The former
 ``run_cb_loop`` closures (``_drive`` / ``_handle_add`` / ``step_loop`` …) are
 now explicit ``CBLoop`` attributes/methods so the state survives the module
 split; ``run_cb_loop`` remains as a thin wrapper keeping the historical call
@@ -68,7 +68,7 @@ class CBLoop:
             route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
         )
         ctx = RequestContext(meta=meta, request={}, mode="cb")
-        # B8: deadline already passed → skip the add entirely. Cooperative
+        # Deadline already passed → skip the add entirely. Cooperative
         # stop (no synthetic frame): the server's own deadline wait produces
         # the client-facing 504 — mirrors streaming's _deadline_passed.
         remaining_ms = ctx.deadline_remaining_ms()
@@ -120,7 +120,7 @@ class CBLoop:
                 # (cb_remove / deadline expiry / prefill failure) — the work
                 # block therefore re-filters `ready` against live membership
                 # and the completion path pops with a default.
-                # B8: drop sequences whose deadline passed mid-generation —
+                # Drop sequences whose deadline passed mid-generation —
                 # cooperative stop, mirrors streaming's per-chunk check.
                 expired = []
                 for uid, s in self.active.items():
@@ -164,7 +164,7 @@ class CBLoop:
                 completed = []
                 for state, token in zip(ready, outputs):
                     state.output.append(token)
-                    # B8: has_finished raising must not escape — the step loop
+                    # has_finished raising must not escape — the step loop
                     # runs on a daemon thread, so an uncaught exception here
                     # would kill it and hang every subsequent CB request.
                     try:
@@ -235,7 +235,7 @@ class CBLoop:
 
                 with self.lock:
                     if request.HasField("single"):
-                        # N5: health probe — reply Ok directly; a probe must
+                        # Health probe — reply Ok directly; a probe must
                         # not prefill a fake CB sequence (each one otherwise
                         # burns a full prefill + generation).
                         if request.HasField("meta") and _is_health_probe(
@@ -257,7 +257,7 @@ class CBLoop:
                             cb_add.meta.CopyFrom(request.meta)
                         self._handle_add(cb_add)
                     elif request.HasField("cb_remove"):
-                        # B2: client disconnect / server-side timeout evicted
+                        # Client disconnect / server-side timeout evicted
                         # the pending reply — stop generating for this uid.
                         # Idempotent: an unknown uid (already completed /
                         # never added) is a no-op.
@@ -265,7 +265,7 @@ class CBLoop:
                         if self.active.pop(rm_uid, None) is not None:
                             self.log.info("cb sequence %s removed by server", rm_uid)
                     elif request.HasField("stream"):
-                        # B5: CB workers do not serve streams — answer stream
+                        # CB workers do not serve streams — answer stream
                         # opens with an explicit terminal error instead of
                         # swallowing (the client otherwise hangs until its
                         # own deadline). Late chunk/close/cancel frames for a
@@ -278,7 +278,7 @@ class CBLoop:
                                 error_type="not_implemented",
                             ).SerializeToString())
                     elif request.HasField("file_changed"):
-                        # B6: same hot-reload contract as dispatch workers —
+                        # Same hot-reload contract as dispatch workers —
                         # run on_file_changed and reply handled=true/false so
                         # the server does not stall for file_changed_timeout
                         # (default 60s) and then force-restart the version.

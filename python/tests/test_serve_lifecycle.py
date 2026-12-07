@@ -1,12 +1,12 @@
 """Lifecycle tests for the PyO3 ``serve()`` entry point.
 
 Covers three properties of the embedding design:
-  * R3 — re-entrancy guard: a second ``serve()`` while one is running fails
+  * Re-entrancy guard: a second ``serve()`` while one is running fails
     fast, instead of racing on the port (which can wedge the tokio runtime drop
     on the Python CLI path).
-  * R2 — programmatic stop: ``stop_server()`` triggers graceful shutdown so a
+  * Programmatic stop: ``stop_server()`` triggers graceful shutdown so a
     blocked ``serve()`` returns; callable from another thread, idempotent.
-  * R6 — GIL release: ``serve()`` releases the GIL (``allow_threads``) so other
+  * GIL release: ``serve()`` releases the GIL (``allow_threads``) so other
     Python threads progress while the calling thread is blocked.
 
 These run with no model loaded (control_mode explicit, empty repo) so they are
@@ -66,7 +66,7 @@ def _start_serve(port: int) -> threading.Thread:
 
 
 class TestServeReentry:
-    """R3: a second serve() while one is running fails fast with a clear error."""
+    """A second serve() while one is running fails fast with a clear error."""
 
     def test_second_serve_is_rejected(self):
         port1 = _free_port()
@@ -82,7 +82,7 @@ class TestServeReentry:
 
 
 class TestStopServer:
-    """R2: stop_server() triggers graceful shutdown of a blocked serve()."""
+    """stop_server() triggers graceful shutdown of a blocked serve()."""
 
     def test_stop_unblocks_serve_and_is_idempotent(self):
         port = _free_port()
@@ -100,7 +100,7 @@ class TestStopServer:
 
 
 class TestGilRelease:
-    """R6: serve() releases the GIL so a second Python thread makes progress
+    """serve() releases the GIL so a second Python thread makes progress
     while serve() is blocked on its caller thread."""
 
     def test_serve_releases_gil(self):

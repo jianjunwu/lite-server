@@ -23,16 +23,34 @@ pub(super) async fn auto_unpack_lma_files(
     seen: &mut HashSet<(PathBuf, std::time::SystemTime)>,
     unpack_timeout: Duration,
 ) {
+    let python = crate::worker::interpreter::resolve_python_interpreter();
+    auto_unpack_lma_files_with(
+        repo_path,
+        seen,
+        unpack_timeout,
+        std::ffi::OsStr::new(&python),
+    )
+    .await;
+}
+
+/// Interpreter-explicit variant used by tests that inject a shim without
+/// mutating the process-global `LITESERVER_PYTHON`.
+pub(super) async fn auto_unpack_lma_files_with(
+    repo_path: &Path,
+    seen: &mut HashSet<(PathBuf, std::time::SystemTime)>,
+    unpack_timeout: Duration,
+    python: &std::ffi::OsStr,
+) {
     let mut entries = match tokio::fs::read_dir(repo_path).await {
         Ok(e) => e,
         Err(_) => return,
     };
 
-    // L5: (path, mtime) of every .lma currently on disk — `seen` is pruned
+    // (path, mtime) of every .lma currently on disk — `seen` is pruned
     // against this at the end of the scan so deleted/replaced artifacts do
     // not accumulate entries forever.
     let mut on_disk: HashSet<(PathBuf, std::time::SystemTime)> = HashSet::new();
-    // L2: a mid-iteration read_dir error must not prune `seen` against a
+    // A mid-iteration read_dir error must not prune `seen` against a
     // partial `on_disk` — unvisited artifacts would be dropped and re-unpacked
     // on the next scan. Only a complete scan may prune.
     let mut scan_complete = false;
@@ -62,7 +80,7 @@ pub(super) async fn auto_unpack_lma_files(
             continue;
         }
 
-        // H6: skip re-unpacking when the extracted VERSION dir exists and is
+        // Skip re-unpacking when the extracted VERSION dir exists and is
         // at least as new as the artifact — a restart must not clobber an
         // up-to-date tree (extractall overwrites in place), and it skips
         // pointless unpack work on every boot. A replaced artifact has a
@@ -87,12 +105,12 @@ pub(super) async fn auto_unpack_lma_files(
             }
         }
 
-        // H4: unpack into a staging dir, then move each extracted model
+        // Unpack into a staging dir, then move each extracted model
         // directory into the repo with swap semantics — a failed or hung
         // unpack can never leave a half-written model dir that
         // scan_repo_models would collect.
         let staging = repo_path.join(format!(".tmp-unpack-{}", uuid::Uuid::new_v4()));
-        let child = tokio::process::Command::new(crate::python::resolve_python_interpreter())
+        let child = tokio::process::Command::new(python)
             .args([
                 "-m",
                 "lite_server",
@@ -111,7 +129,7 @@ pub(super) async fn auto_unpack_lma_files(
 
         let output = match child {
             Ok(mut child) => {
-                // H1 parity with the upload path (files.rs wait_child_bounded):
+                // Parity with the upload path (files.rs wait_child_bounded):
                 // a hung unpack is KILLED AND REAPED — a bare timeout would
                 // drop the Child without killing it, orphaning a process that
                 // keeps extracting into the staging dir this arm deletes.
@@ -198,18 +216,18 @@ pub(super) async fn auto_unpack_lma_files(
         let _ = tokio::fs::remove_dir_all(&staging).await;
     }
 
-    // L5: drop entries for artifacts no longer on disk at their recorded
+    // Drop entries for artifacts no longer on disk at their recorded
     // mtime (deleted, or replaced — the new mtime was inserted above).
-    // L2: only after a cleanly completed iteration (see above).
+    // Only after a cleanly completed iteration (see above).
     if scan_complete {
         seen.retain(|e| on_disk.contains(e));
     }
 }
 
-/// H6: model name and version from the packer naming convention
-/// `{name}_v{version}.lma`. Non-conforming names return None (C3:
+/// Model name and version from the packer naming convention
+/// `{name}_v{version}.lma`. Non-conforming names return None:
 /// convention holes accepted — the check is skipped, the artifact is still
-/// unpacked).
+/// unpacked.
 fn model_version_from_artifact(file_name: Option<&std::ffi::OsStr>) -> Option<(String, String)> {
     let stem = file_name?.to_str()?.strip_suffix(".lma")?;
     let idx = stem.rfind("_v")?;
@@ -223,7 +241,7 @@ fn model_version_from_artifact(file_name: Option<&std::ffi::OsStr>) -> Option<(S
     Some((stem[..idx].to_string(), version.to_string()))
 }
 
-/// H4: move each extracted directory from the staging dir into the repo
+/// Move each extracted directory from the staging dir into the repo
 /// root with swap semantics — an existing dir is renamed aside
 /// (dot-prefixed, invisible to scan_repo_models), the new one is renamed
 /// in, and the aside copy is removed. A failed move rolls the old tree
@@ -239,7 +257,7 @@ async fn move_staging_into_repo(staging: &Path, repo_path: &Path) -> Result<(), 
         let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else {
             continue;
         };
-        // Defense in depth (R7): the unpacker validates manifest.name, but a
+        // Defense in depth: the unpacker validates manifest.name, but a
         // staging entry that is not a plain identifier can never be a legal
         // model dir — refuse to move it into the repo.
         if crate::validation::validate_identifier(&name).is_err() {
@@ -283,7 +301,8 @@ pub(super) async fn scan_repo_models(repo_path: &Path) -> Vec<RepoModel> {
         if !model_dir.is_dir() {
             continue;
         }
-        // 无文件名的目录条目不可作为模型目录,跳过(read_dir 返回的路径实际必有文件名)
+        // A directory entry without a file name cannot be a model directory;
+        // skip it (read_dir paths always carry a file name in practice)
         let Some(model_name) = model_dir
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -319,13 +338,39 @@ pub(super) async fn scan_repo_models(repo_path: &Path) -> Vec<RepoModel> {
                 let config_yaml = version_dir.join("config.yaml");
 
                 let mut is_ensemble = false;
+                let mut backend = crate::domain::BackendKind::Python;
+                let mut backend_executable: Option<String> = None;
                 if config_yaml.exists() {
                     if let Ok(content) = tokio::fs::read_to_string(&config_yaml).await {
                         is_ensemble = crate::config::config_content_is_ensemble(&content);
+                        let probe = crate::config::probe_model_backend(&content);
+                        backend = probe.backend;
+                        backend_executable = probe.backend_executable;
                     }
                 }
 
-                if model_py.exists() || is_ensemble {
+                // `model.py` is a Python-adapter detail. A declared non-Python
+                // backend is discovered from its executable instead, so a
+                // Rust model directory without model.py is still a model. The
+                // Rust executable comes from the same engine resolver the
+                // spawn paths use (configured value, else the conventional
+                // `bin/<model_name>` default), so discovery and launch cannot
+                // disagree on what binary a version runs.
+                let has_backend_program = match backend {
+                    crate::domain::BackendKind::Python => model_py.exists(),
+                    crate::domain::BackendKind::Rust => {
+                        let executable = backend_executable.unwrap_or_else(|| {
+                            crate::config::default_backend_executable(&model_name)
+                        });
+                        version_dir.join(executable).is_file()
+                    }
+                    crate::domain::BackendKind::External => backend_executable
+                        .as_deref()
+                        .map(|rel| version_dir.join(rel).is_file())
+                        .unwrap_or(false),
+                };
+
+                if has_backend_program || is_ensemble {
                     versions.push(RepoModel {
                         name: model_name.clone(),
                         version,
@@ -390,26 +435,19 @@ fn glob_match(filename: &str, pattern: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Orphaned unpack process (audit 2026-08-20): the .lma unpack timeout
+    /// Orphaned unpack process: the .lma unpack timeout
     /// drops the `.output()` future — and with it the Child — WITHOUT
     /// killing it (no kill_on_drop, no child.kill(); contrast the upload
     /// path's wait_child_bounded in http/handlers/files.rs, which kills and
-    /// reaps on timeout — H1). The orphaned `python -m lite_server unpack`
+    /// reaps on timeout). The orphaned `python -m lite_server unpack`
     /// keeps extracting into the staging dir while the timeout arm deletes
     /// that dir underneath it, then runs on indefinitely. A timed-out
     /// unpack must kill + reap its child, like the upload path does.
     #[cfg(unix)]
-    // LITESERVER_PYTHON is process-global: this test and the worker-process
-    // respawn-TOCTOU test both open an env window, so they share a named
-    // serial lock to keep the windows disjoint.
-    #[serial_test::serial(python_shim)]
     #[tokio::test]
     async fn unpack_timeout_must_not_orphan_the_child_process() {
-        // Unique per run: LITESERVER_PYTHON is process-global, so parallel
-        // tests resolving the interpreter land on THIS shim while the env
-        // window is open (the passthrough keeps them correct). A shared
-        // path would let one run's start-of-test delete break another
-        // run's in-flight exec.
+        // Unique per run so parallel test binaries never share the artifact
+        // or shim path.
         let repo = std::env::temp_dir().join(format!(
             "lite-server-unpack-orphan-{}-{}",
             std::process::id(),
@@ -423,11 +461,10 @@ mod tests {
         std::fs::write(repo.join("ghost_v1.lma"), b"not-a-real-archive").unwrap();
 
         // Shim "python": hangs (a stuck unpack) ONLY for commands touching
-        // this test's unique repo dir; anything else passes through to the
-        // real interpreter, so concurrent tests that also resolve
-        // LITESERVER_PYTHON are unaffected by the env window. The unpack
-        // timeout below is 3s (not ~300ms) because a first exec of the shim
-        // can take several hundred ms under macOS exec-authorization.
+        // this test's unique repo dir. It is passed explicitly to
+        // `auto_unpack_lma_files_with`, so no other test observes it. The
+        // unpack timeout below is 3s (not ~300ms) because a first exec of the
+        // shim can take several hundred ms under macOS exec-authorization.
         let shim = repo.join("shim-python.sh");
         let pidfile = repo.join("shim.pid");
         std::fs::write(
@@ -442,15 +479,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        std::env::set_var("LITESERVER_PYTHON", &shim);
-        assert_eq!(
-            crate::python::resolve_python_interpreter(),
-            shim.to_string_lossy(),
-            "the env override must reach the resolver"
-        );
         let mut seen = HashSet::new();
-        auto_unpack_lma_files(&repo, &mut seen, Duration::from_secs(3)).await;
-        std::env::remove_var("LITESERVER_PYTHON");
+        auto_unpack_lma_files_with(&repo, &mut seen, Duration::from_secs(3), shim.as_os_str())
+            .await;
         assert_eq!(seen.len(), 1, "the artifact must have been processed");
 
         // Poll for the pidfile: the shim hangs until the timeout arm kills
@@ -473,12 +504,7 @@ mod tests {
             // Cleanup the demonstrated orphan regardless of the verdict.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        // Do NOT delete the shim dir: a parallel test that resolved
-        // LITESERVER_PYTHON during the env window may not have exec'd yet —
-        // deleting the file turns its (correct, passthrough) spawn into
-        // "No such file or directory" (the test_default_startup_is_serial
-        // flake). The unique path leaves no cross-run state behind; the OS
-        // reaps the temp dir.
+        let _ = std::fs::remove_dir_all(&repo);
         assert!(
             !alive,
             "unpack shim pid {pid} survived the timeout: the dropped Child is never killed \
@@ -532,7 +558,7 @@ mod tests {
         );
     }
 
-    // ===== B1 regression guard: ensemble detection in scan_repo_models =====
+    // ===== Regression guard: ensemble detection in scan_repo_models =====
 
     /// Regression guard (fixed in e5e45f4): `scan_repo_models` used to detect
     /// ensemble models via `content.contains("ensemble:")`, which matched
@@ -610,6 +636,140 @@ max_batch_size: 4
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
+    // ===== backend-aware discovery =====
+
+    /// A Rust-backed version has no model.py; discovery must key off the
+    /// declared backend executable instead of the Python adapter detail.
+    #[tokio::test]
+    async fn test_scan_repo_models_discovers_rust_backend_without_model_py() {
+        let tmp =
+            std::env::temp_dir().join(format!("lite-server-scan-rust-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        let version_dir = tmp.join("rust_echo").join("1");
+        tokio::fs::create_dir_all(version_dir.join("bin"))
+            .await
+            .unwrap();
+
+        tokio::fs::write(
+            version_dir.join("config.yaml"),
+            "backend: rust\nbackend_manifest: worker.toml\nbackend_executable: bin/echo-worker\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(version_dir.join("bin/echo-worker"), "#!/bin/sh\n")
+            .await
+            .unwrap();
+
+        let result = scan_repo_models(&tmp).await;
+        assert_eq!(
+            result.len(),
+            1,
+            "a Rust version with an executable is a model"
+        );
+        assert_eq!(result[0].name, "rust_echo");
+        assert_eq!(result[0].version, "1");
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    /// Declaring a backend is not enough: the executable must exist, or the
+    /// directory is not a loadable model.
+    #[tokio::test]
+    async fn test_scan_repo_models_skips_rust_backend_without_executable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lite-server-scan-rust-missing-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        let version_dir = tmp.join("broken_rust").join("1");
+        tokio::fs::create_dir_all(&version_dir).await.unwrap();
+        tokio::fs::write(
+            version_dir.join("config.yaml"),
+            "backend: rust\nbackend_manifest: worker.toml\nbackend_executable: bin/missing\n",
+        )
+        .await
+        .unwrap();
+
+        let result = scan_repo_models(&tmp).await;
+        assert!(
+            result.is_empty(),
+            "a missing backend executable is not a model"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    /// With no `backend_executable` configured, discovery resolves the
+    /// conventional default `bin/<model_name>` (+ the platform executable
+    /// suffix) through the same engine resolver the spawn paths use.
+    #[tokio::test]
+    async fn test_scan_repo_models_discovers_rust_backend_via_default_executable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lite-server-scan-rust-default-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        let version_dir = tmp.join("default_rust").join("1");
+        tokio::fs::create_dir_all(version_dir.join("bin"))
+            .await
+            .unwrap();
+
+        tokio::fs::write(version_dir.join("config.yaml"), "backend: rust\n")
+            .await
+            .unwrap();
+        let default_bin = crate::config::default_backend_executable("default_rust");
+        tokio::fs::write(version_dir.join(&default_bin), "#!/bin/sh\n")
+            .await
+            .unwrap();
+
+        let result = scan_repo_models(&tmp).await;
+        assert_eq!(
+            result.len(),
+            1,
+            "a Rust version relying on the default executable must be discovered"
+        );
+        assert_eq!(result[0].name, "default_rust");
+        assert_eq!(result[0].version, "1");
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    /// The default resolves to exactly one path — a binary named anything
+    /// else in `bin/` must NOT be picked up (no auto-scan of newest binaries).
+    #[tokio::test]
+    async fn test_scan_repo_models_skips_rust_backend_when_default_executable_missing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lite-server-scan-rust-default-missing-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        let version_dir = tmp.join("ghost_rust").join("1");
+        tokio::fs::create_dir_all(version_dir.join("bin"))
+            .await
+            .unwrap();
+
+        tokio::fs::write(version_dir.join("config.yaml"), "backend: rust\n")
+            .await
+            .unwrap();
+        // A differently-named binary sits in bin/: the default name is
+        // `bin/ghost_rust`, so this version is not discoverable.
+        tokio::fs::write(version_dir.join("bin/other-worker"), "#!/bin/sh\n")
+            .await
+            .unwrap();
+
+        let result = scan_repo_models(&tmp).await;
+        assert!(
+            result.is_empty(),
+            "only the exact default executable path counts; got {:?}",
+            result
+                .iter()
+                .map(|m| format!("{}:{}", m.name, m.version))
+                .collect::<Vec<_>>()
+        );
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
     // ===== dot-directory skip (staging / VCS / artifact dirs) =====
 
     /// Dot-prefixed directories can never be models (legal model names
@@ -652,7 +812,7 @@ max_batch_size: 4
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    // ===== H6/H4: artifact naming + staging cleanup =====
+    // ===== Artifact naming + staging cleanup =====
 
     #[test]
     fn test_model_version_from_artifact_packer_convention() {
@@ -677,7 +837,7 @@ max_batch_size: 4
         assert_eq!(model_version_from_artifact(None), None);
     }
 
-    /// H4: a corrupt artifact must leave no staging residue and no model
+    /// A corrupt artifact must leave no staging residue and no model
     /// directories behind (the unpack fails inside the staging dir).
     #[tokio::test]
     async fn test_auto_unpack_corrupt_artifact_leaves_no_staging() {
@@ -705,11 +865,10 @@ max_batch_size: 4
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Audit R1 (H6 precondition skipped): the freshness check compares the
-    /// artifact mtime against the MODEL dir mtime — it never verifies that
-    /// the artifact's VERSION dir exists (the plan's H6 precondition is
-    /// "版本目录已存在": the skip is only valid when the extracted version
-    /// is already on disk). An artifact for a version that is NOT on disk
+    /// The freshness check compares the artifact mtime against the MODEL dir
+    /// mtime — it never verifies that the artifact's VERSION dir exists. The
+    /// skip is only valid when the extracted version is already on disk. An
+    /// artifact for a version that is NOT on disk
     /// is skipped whenever the model dir happens to be newer (e.g. another
     /// version was uploaded after the artifact was placed), so the version
     /// silently never materializes — on every boot, since the seen-set
@@ -737,20 +896,21 @@ max_batch_size: 4
         tokio::fs::write(src_v1.join("model.py"), "def predict(x): return x\n")
             .await
             .unwrap();
-        let output = tokio::process::Command::new(crate::python::resolve_python_interpreter())
-            .args([
-                "-m",
-                "lite_server.cli",
-                "pack",
-                tmp.join("src").join("mymodel").to_str().unwrap(),
-                "--version",
-                "1",
-                "--output",
-                tmp.to_str().unwrap(),
-            ])
-            .output()
-            .await
-            .expect("failed to run lite-server pack");
+        let output =
+            tokio::process::Command::new(crate::worker::interpreter::resolve_python_interpreter())
+                .args([
+                    "-m",
+                    "lite_server.cli",
+                    "pack",
+                    tmp.join("src").join("mymodel").to_str().unwrap(),
+                    "--version",
+                    "1",
+                    "--output",
+                    tmp.to_str().unwrap(),
+                ])
+                .output()
+                .await
+                .expect("failed to run lite-server pack");
         assert!(
             output.status.success(),
             "pack failed: {}",
@@ -778,7 +938,7 @@ max_batch_size: 4
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Audit R7 (manifest.name traversal, unpacker side): the scanner's
+    /// Manifest.name traversal, unpacker side: the scanner's
     /// auto-unpack runs `unpack --to <staging>` WITHOUT --flat, so the
     /// unpacker prepends `manifest.name` as the top-level directory
     /// (`target_dir / manifest.name`) — and nothing validates that name.
@@ -825,12 +985,13 @@ with zipfile.ZipFile(out, "w") as zf:
         .await
         .unwrap();
         let artifact = tmp.join("evil_v1.lma");
-        let output = tokio::process::Command::new(crate::python::resolve_python_interpreter())
-            .arg(&craft)
-            .arg(&artifact)
-            .output()
-            .await
-            .expect("failed to run craft script");
+        let output =
+            tokio::process::Command::new(crate::worker::interpreter::resolve_python_interpreter())
+                .arg(&craft)
+                .arg(&artifact)
+                .output()
+                .await
+                .expect("failed to run craft script");
         assert!(
             output.status.success(),
             "craft failed: {}",
@@ -849,7 +1010,7 @@ with zipfile.ZipFile(out, "w") as zf:
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// L5 (leak-gap-audit-0820): `seen` must be pruned against the artifacts
+    /// `seen` must be pruned against the artifacts
     /// currently on disk after each scan. A replaced artifact (same path,
     /// new mtime) must not leave its old (path, mtime) entry behind —
     /// otherwise control_mode="auto" + high-churn artifact replacement grows

@@ -1,0 +1,7 @@
+---
+source: crates/client-protocol/tests/error_bodies.rs
+expression: pretty(kserve_error_value(&canonical()))
+---
+{
+  "error": "bad request"
+}

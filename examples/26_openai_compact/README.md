@@ -7,6 +7,10 @@ by LitAPI models whose workers translate via
 
 [中文](README_zh.md)
 
+> **Deprecated path.** `lite_server.helpers.openai` is deprecated in 0.9.0.
+> New models should implement `ChatAPI` directly; see
+> [28_openai_typed](../28_openai_typed/) and `docs/migration.md` M12.
+
 ## Key Concept
 
 The server **thin-forwards** `/v1` (it parses only `model`/`stream` for

@@ -1,5 +1,5 @@
 """config_writer: round-trip fidelity, fail-closed validation net, atomic
-write, backup/restore (plan §2.6.1/§2.6.2)."""
+write, backup/restore."""
 
 import base64
 import json
@@ -106,7 +106,7 @@ class TestBackupRestore:
         assert has_stale_backup(cfg)  # file present → still a stale residue to flag
 
     def test_backup_holds_original_bytes_not_roundtrip(self, tmp_path):
-        """Restore must be byte-exact (§2.6.2): the backup holds raw bytes."""
+        """Restore must be byte-exact: the backup holds raw bytes."""
         cfg = tmp_path / "config.yaml"
         raw = SAMPLE + "quoted: 'single-style'\n"
         cfg.write_text(raw, encoding="utf-8")

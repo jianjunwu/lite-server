@@ -1,8 +1,8 @@
-"""Quick search — single-key hill climb (plan §2.5 batch 3).
+"""Quick search — single-key hill climb.
 
 Starting from the baseline config, step one knob at a time to the candidate
 that most improves the objective; repeat until no single-key step improves
-(收益下降即停). Bounded by --max-trials so a runaway landscape can't blow up
+(stop when gains stall). Bounded by --max-trials so a runaway landscape can't blow up
 wall clock. Target: ≥90% of the full-grid optimum using <40% of the points
 (validated in tests against a synthetic landscape).
 
@@ -55,7 +55,7 @@ async def quick_search(
     """
     result = QuickResult(total_points=len(grid.config_points()))
     # Cache measured points: restarts re-explore the neighborhood, and the
-    # plan's "点数" target counts UNIQUE points (coverage ratio). Reusing the
+    # "point count" target counts UNIQUE points (coverage ratio). Reusing the
     # cached value keeps the climb at <40% of the grid.
     measured_values: dict[str, float | None] = {}
 
@@ -81,7 +81,7 @@ async def quick_search(
     keys = sorted(grid.knobs.keys())
     # Coordinate descent: each pass evaluates every key's ladder ONCE at the
     # current point and moves to the best single-key improvement; passes
-    # repeat until no key improves (收益下降即停). Per-pass evaluation keeps
+    # repeat until no key improves (stop when gains stall). Per-pass evaluation keeps
     # unique point coverage low enough for the <40% target.
     while len(result.points_measured) < max_trials:
         improved = False
@@ -112,7 +112,7 @@ async def quick_search(
                 result.best_value = best_candidate_value
                 improved = True
         if not improved:
-            break  # no single-key step improves → stop (收益下降即停)
+            break  # no single-key step improves -> stop
 
     result.trials.sort(key=lambda t: t.index)
     return result

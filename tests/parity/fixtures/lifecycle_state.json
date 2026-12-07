@@ -1,0 +1,14 @@
+{
+  "id": "lifecycle_state",
+  "kind": "lifecycle",
+  "capability": "lifecycle",
+  "request": {
+    "method": "GET",
+    "path": "/echo/lifecycle"
+  },
+  "expect": {
+    "ready": true,
+    "generation": 0
+  },
+  "normalize": []
+}

@@ -22,6 +22,19 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M9 | 0.8.0 | Callback lifecycle hooks renamed (`on_*` → positional `before_*`/`after_*`); duck-typed `pre_setup` removed |
 | M10 | 0.8.3 | WebSocket Binary first frame is now raw bytes (was: lossy UTF-8 decoded as JSON) — send JSON as a Text frame |
 | M11 | 0.9.0 | Ensemble config schema denies unknown fields (new 0.9.0 fields fail to load on older servers — rolling back 0.9.0→0.8.5 requires rolling back the config too); `$inputs` is a reserved request key on legacy configs; streaming-DAG semantics (see M11 below) |
+| M12 | 0.9.0 | `lite_server.helpers.openai` is deprecated; implement the typed `ChatAPI` / `CompletionAPI` / `EmbeddingAPI` surface (see M12 below) |
+| M13 | 0.9.0 | `server.max_inflight` defaults to 4096 (was 0 = unlimited); an already-expired deadline fails with 504 BEFORE model dispatch; worker handshake v1 accepted with a deprecation warning (v2 required in 0.10) |
+| M14 | 0.9.0 | Rust public API: typed IDs (`SequenceId` has a private field and `new`/`as_u64`; `RequestId`, `ModelId`, `VersionId`, `StreamId`, and `RouteId` have private fields with `try_new`/`as_str`; `WorkerId` has a private `u32` field with `new`/`as_u32`; request context, execution context, and resolved-request fields are typed); no `From<String>`, no public tuple fields; no HTTP/gRPC wire change |
+| M15 | 0.9.0 | Rust public API: `CanonicalError` fields are private (construct with `new` + builder, read with accessors); `ApiProtocol`, `ErrorKind`, and `WorkerStatus` are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
+| M16 | 0.9.0 | Rust public API: the engine's internal ports (`WorkerTransport`, `MetricsSink`, `ModelRepository`, `WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`) are sealed — only the engine crate may implement them; `HealthReporter` stays open (its implementation lives in transport-grpc); `Backend`/`ChatBackend` stay open to model authors; no HTTP/gRPC wire change |
+| M17 | 0.9.0 | Rust public API (additive): `ServerConfig::builder()`/`ServerConfigBuilder` with a validating `build()`; the crate-private `WorkerLaunchSpec` and the request-part structs (`ResolvedRequestParts`, `ExecutionContextParts`) gain checked builders; public fields and `Default` still work; `ServerConfig`/`CorsPolicy` gain `PartialEq`; no HTTP/gRPC wire change |
+| M18 | 0.9.0 | Rust public API: `AppError::VersionNotFound`/`VersionAlreadyLoaded` are struct variants with typed `{ model: ModelId, version: VersionId }` fields; the public `AppError`, `QueueError`, `PickError`, `LpmError`, `ConfigPatchError`, `CanaryWeightsError`, `CodecError`, `HandshakeParseError`, and `ArgsError` enums are `#[non_exhaustive]` so their matches need a `_` arm; no HTTP/gRPC wire change |
+| M19 | 0.9.0 | Rust public API: `run_server` returns `Result<(), AppError>` instead of a boxed `dyn Error`; `anyhow` stays at the CLI/binary boundary and is no longer a dependency of the engine library; no HTTP/gRPC wire change |
+| M20 | 0.9.0 | Rust public API: `RetryClass` moved to the dependency-free `ids` crate and is re-exported unchanged at `client_protocol::RetryClass`; `BackendError` gains `retry_class()` with `retryable()` kept as a shim; the ensemble step retry policy is named `ensemble_step_retry_class`; no retry behavior or HTTP/gRPC wire change |
+| M21 | 0.9.0 | Rust public API: accessor renames drop the `get_` prefix (`InferenceQueue::get_outlier_state` → `outlier_state`, `ModelRegistry::get_active_version` → `active_version`, `ModelRegistry::get_strategy` → `strategy`; `WorkerManager::get_outlier_state` → `outlier_state` likewise); common types are re-exported at the `engine` crate root and `AppError` at the `lite_server` root; `Headers::get`/`get_all` keep their names to mirror `http::HeaderMap`; no HTTP/gRPC wire change |
+| M22 | 0.9.0 | Rust API documentation: every public fallible item documents `# Errors`, public panic paths document `# Panics`, and `clippy::missing_errors_doc`/`missing_panics_doc` are denied workspace-wide; generated tonic stubs are the only lint exception; no runtime or wire change |
+| M23 | 0.9.0 | Rust worker authoring API: `WorkerConfig` gains `settings: ModelConfig` and `RequestContext` gains `mode: RequestMode` (update struct literals); response/tensor helpers, `BatchOps`, and opt-in `json-schema`/`ndarray` features are added; no HTTP/gRPC/worker wire change |
+| M24 | 0.9.0 | Rust worker authoring API: `Backend::step` loses its batch-level `_ctx: &RequestContext` parameter (Python parity: `step` takes no ctx); `ActiveSequence` gains per-sequence `ctx`, `meta()`/`state()` accessors, and the `generated` token history; no HTTP/gRPC/worker wire change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -339,3 +352,555 @@ Run `lite-server analyze --model <ensemble-model>` to cross-check config
 and the optional `dag.py` declaration (drift → LS112).
 
 
+## M12 — OpenAI typed API replaces the helper (0.9.0)
+
+`lite_server.helpers.openai` is deprecated. Models that opt into the OpenAI
+surface should implement the typed mixins from `lite_server`:
+
+- `ChatAPI.chat` / `ChatAPI.chat_stream` for `/v1/chat/completions`;
+- `CompletionAPI.completion` / `CompletionAPI.completion_stream` for
+  `/v1/completions`;
+- `EmbeddingAPI.embeddings` for `/v1/embeddings`.
+
+The server owns request validation, SSE framing, `[DONE]`, usage accounting,
+finish reasons, error envelopes, and capability advertisement. A model declares
+extra behavior through `CHAT_CAPABILITIES` (`tools`, `structured_outputs`,
+`logprobs`, ...) so the handshake cannot overstate what it handles.
+
+The helper remains functional for models that have not migrated, emits a
+`DeprecationWarning` on import, and receives no new fields. A model that does
+not implement the typed API keeps the legacy path: the server advertises
+`openai.chat` only when the model actually overrides one of the methods.
+
+See `examples/28_openai_typed` for a minimal model.
+
+## M13 — In-flight cap default, pre-dispatch deadline, worker handshake v1 deprecation (0.9.0)
+
+Three behavior changes ship together in 0.9.0:
+
+**(a) `server.max_inflight` default is now 4096 (was 0 = unlimited).**
+
+**What changed:** the global in-flight admission cap (P-FLOW) previously
+defaulted to `0` (unlimited). It now defaults to `4096`, so a server that
+never set the key rejects inference requests beyond 4096 concurrent with
+`503` / gRPC `Unavailable` + `Retry-After`. Health/admin endpoints are exempt.
+
+**Who is affected:** deployments that relied on unbounded concurrency and
+regularly exceed 4096 in-flight inference requests. Most deployments never
+come close and need no action.
+
+**Migrate (restore the old behavior):**
+
+```yaml
+server:
+  max_inflight: 0        # 0 = unlimited, the pre-0.9.0 default
+```
+
+**(b) Unary and batch dispatch now enforce the worker deadline before model
+dispatch.**
+
+**What changed:** when a request's resolved deadline
+(`x-lite-timeout` / `grpc-timeout` / `server.timeout` fallback) has already
+expired by the time the request reaches dispatch, the server returns
+`504 Gateway Timeout` / gRPC `DEADLINE_EXCEEDED` **before** invoking the
+model. Previously an already-expired request could still run the model and
+only fail afterwards. The Rust worker runtime reports the same condition as
+the typed `deadline_exceeded` backend error ("request deadline elapsed before
+dispatch"), which the core maps to the same 504 / `DEADLINE_EXCEEDED`.
+
+**Who is affected:** clients that sent tight deadlines and relied on the
+model still running (e.g. for a side effect) despite the expired budget.
+That was never a contract; treat the 504 as "budget exhausted" per the
+P-DEADLINE semantics note above. No configuration restores the old behavior.
+
+**(c) Worker protocol v1 handshake is deprecated.**
+
+**What changed:** the core still accepts the legacy v1 worker handshake
+(no `protocol_version` / capabilities declaration) for this one release, but
+logs a `warn` at worker startup:
+
+```
+worker uses the legacy v1 handshake without capabilities; upgrade the worker
+to protocol v2 (v1 support is removed in 0.10)
+```
+
+**Who is affected:** custom or pinned worker binaries/images that predate the
+v2 handshake. The bundled Python worker and the Rust worker runtime already
+speak v2 — stock deployments are unaffected.
+
+**Migrate:** rebuild/repin custom workers against a 0.9.0 SDK
+(`lite-server-worker` for Rust, `miraserver` for Python) so the handshake
+declares `protocol_version: 2` with capabilities. **0.10 will reject v1
+workers at startup**, so migrate before upgrading.
+
+## M14 — Typed Rust IDs: private fields and checked construction (0.9.0)
+
+**What changed:** `worker_sdk::SequenceId` (also reachable as
+`worker_sdk::sender::SequenceId`) is now `ids::SequenceId`, a newtype with a
+private `u64` field. Construct it with `SequenceId::new(value)` and read it
+back with `as_u64()` (or the `From<u64>` / `From<SequenceId> for u64`
+conversions). The tuple constructor `SequenceId(n)` and public `.0` field
+access no longer compile.
+
+`RequestId` is now `ids::RequestId`, reachable as
+`lite_server::request_context::RequestId`. Its `String` field is private;
+construct it with `RequestId::try_new(value)`, which returns
+`Result<_, ids::IdError>` and keeps the existing rule (non-empty, at most 512
+bytes, ASCII only). Read it with `as_str()`, `Display`, `AsRef<str>`, or
+`Deref<Target = str>`. There is no `From<String>` / `From<&str>` and no
+`DerefMut`. `RequestContext.request_id` and the resolved-request fields are
+typed `RequestId`; inbound HTTP and gRPC values are validated at ingress and an
+invalid or absent value is replaced by a generated UUID v4.
+
+`ModelId` and `VersionId` follow the same shape, reachable as
+`lite_server::ids::ModelId` / `lite_server::ids::VersionId`. Their `String`
+field is private; construct with `try_new(value)` (returning
+`Result<_, ids::IdError>`) and read with `as_str()`, `Display`, `AsRef<str>`,
+or `Deref<Target = str>`. Model names allow only ASCII alphanumerics, `_`, and
+`-` (1-64 bytes). Versions allow those plus `.`, but reject `..` and a leading
+or trailing `.` (1-64 bytes). The engine's resolved-request fields and registry
+entries carry these typed values at their boundaries.
+
+`WorkerId`, `StreamId`, and `RouteId` land in 0.9.0 under the same rules: no
+`From<String>`, no public tuple fields. `WorkerId` (`lite_server::ids::WorkerId`)
+wraps a `u32` with a private field and has `const new(value: u32)` / `as_u32()`
+plus the `From<u32>` / `From<WorkerId> for u32` conversions. `StreamId` and
+`RouteId` wrap a private `String`; construct with `try_new(value)`, which keeps
+the non-empty, ASCII-only, no-control-characters rule and additionally bounds
+the value at 128 bytes (`StreamId`) and 512 bytes (`RouteId`). A route may
+start with `/` or not; no leading slash is required. Read either with
+`as_str()`, `Display`, `AsRef<str>`, or `Deref<Target = str>`, and convert an
+owned value with `From<StreamId> for String` / `From<RouteId> for String`.
+
+These types are carried on the public engine surfaces: `ExecutionContext`
+`worker_id` / `stream_id`, `RequestHints.direct_worker_id`,
+`ResolvedRequest.route`, `WorkerInfo.worker_id`, and
+`WorkerTransport::send_stream` / the stream port identities.
+`x-lite-worker-id` is still parsed as a raw `u32`; a malformed or
+out-of-range pin stays absent. Stream IDs generated by the server keep their
+existing `<prefix>-<uuid>` shape.
+
+The wire does not change: inbound HTTP/gRPC fields, protobuf messages
+(worker ids stay `u32`, stream/route ids stay `String`), the codec IR, internal
+registry/queue map keys, filesystem paths, the core handshake model, and
+internal worker-process/IPC comparisons stay in their raw form. A validated
+incoming value is parsed into the typed form once at ingress or generation and
+carried internally.
+
+**Who is affected:** Rust worker authors and embedders that constructed
+`SequenceId(...)` / `RequestId(...)` or read `.0`, and those that assign raw
+`u32` / `String` values to the typed engine fields above.
+
+**Migrate:** replace `SequenceId(n)` with `SequenceId::new(n)` and `id.0` with
+`id.as_u64()`; replace `RequestId(s)` with `RequestId::try_new(s)?` and
+`id.0`/string comparisons with `id.as_str()` or `Display`. Use
+`WorkerId::new(n)` / `as_u32()` where a raw worker index used to be passed, and
+`StreamId::try_new(s)?` / `RouteId::try_new(s)?` where a validated string was
+assigned to the typed fields; read them with `as_str()`.
+
+The core-side parsed handshake (`engine::worker::protocol::WorkerHandshake`)
+now carries `status: WorkerHandshakeStatus` instead of a raw `String`, with
+`Ready`, `Error`, and an `Other(String)` catch-all that is never ready. The
+`legacy: bool` field is gone; call `is_legacy()` (derived from
+`protocol_version`) instead. The worker wire JSON is unchanged: `status` stays
+the same `"ready"` / `"error"` strings and the v2 schema is byte-identical.
+
+**Wire impact:** none — the HTTP/gRPC protocol is unchanged and protobuf
+fields stay `String` / `u32`.
+
+## M15 — `CanonicalError` fields are private; `ApiProtocol`, `ErrorKind`, and `WorkerStatus` are non-exhaustive (0.9.0)
+
+**What changed:** `CanonicalError` (`lite_server::protocol::CanonicalError`)
+fields are now private and the struct is `#[non_exhaustive]`. Construct it with
+`CanonicalError::new(status, error_type, message)` and the chainable setters
+`with_code` / `with_param` / `with_extra` / `with_headers` / `with_from_model` /
+`with_log_detail`; read it with `status()` / `error_type()` / `code()` /
+`message()` / `param()` / `extra()` / `headers()` / `from_model()` /
+`log_detail()`. Struct literals and direct field access no longer compile.
+
+`ApiProtocol` is `#[non_exhaustive]`: a `match` over its variants needs a
+wildcard `_` arm. An unknown future variant falls back to Legacy rendering.
+
+`ErrorKind` (`worker_sdk::ErrorKind`, re-exported by `lite-server-worker`) and
+`WorkerStatus` (`lite_server::registry::types::WorkerStatus`) are likewise
+`#[non_exhaustive]`: a `match` over either enum needs a wildcard `_` arm. For
+`WorkerStatus`, treat an unknown future state as not routable (anything other
+than `Ready` already is); for `ErrorKind`, an unknown future class is rendered
+by the runtime's own wire mapping, so do not hard-code a status for it.
+
+**Who is affected:** Rust code that built `CanonicalError` with a struct
+literal, read its fields directly, or exhaustively matched `ApiProtocol`,
+`ErrorKind`, or `WorkerStatus`.
+
+**Migrate:**
+
+```rust
+// old
+let error = CanonicalError {
+    status: ErrorStatus::BAD_REQUEST,
+    error_type: "invalid_request_error".into(),
+    code: Some("invalid_request".into()),
+    message: "bad request".into(),
+    param: Some("messages".into()),
+    extra: None,
+    headers: None,
+    from_model: false,
+    log_detail: "bad request".into(),
+};
+
+// new
+let error = CanonicalError::new(
+    ErrorStatus::BAD_REQUEST,
+    "invalid_request_error",
+    "bad request",
+)
+.with_code("invalid_request")
+.with_param("messages")
+.with_log_detail("bad request");
+```
+
+Add `_ => ...` to any `match` on `ApiProtocol`, `ErrorKind`, or `WorkerStatus`.
+
+**Wire impact:** none — the rendered HTTP/gRPC error body, status, and code
+stay byte-identical.
+
+## M16 — The engine's internal ports are sealed (0.9.0)
+
+**What changed:** the engine's internal outbound ports are sealed with a
+private supertrait, so only the engine crate may implement them:
+`WorkerTransport` (`lite_server::transport`), `MetricsSink`
+(`lite_server::application::ports`), `ModelRepository`
+(`lite_server::application::model_repository`), and
+`WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`
+(`lite_server::application::stream_port`). A downstream `impl` of any of
+these traits no longer compiles; the traits remain public so callers can
+name them and hold `Arc<dyn ...>` values.
+
+Three exceptions stay open by design:
+
+- **`HealthReporter`** (`lite_server::worker`) is not sealed: its
+  implementation lives in transport-grpc, and sealing it would force the
+  engine to depend on tonic — a layering inversion.
+- **`Backend` / `ChatBackend`** (worker-backend, re-exported by
+  `lite-server-worker`) stay open because model authors implement them. New
+  methods on them must ship with a default implementation or be gated on a
+  declared capability, so existing backends keep compiling.
+
+**Who is affected:** Rust code that implemented one of the sealed traits
+outside the engine crate. In-tree adapters (the ZMQ client, the Prometheus
+metrics sink, the filesystem model repository, and the direct stream
+adapter) are unaffected.
+
+**Migrate:** remove the downstream implementation and use the engine's
+adapter, or wrap the port value behind your own type instead of implementing
+the engine trait.
+
+**Wire impact:** none — this is a Rust API visibility change only; the
+HTTP/gRPC wire and the worker protocol are unchanged.
+
+
+
+## M17 — `ServerConfigBuilder` and checked construction for launch/request parts (0.9.0)
+
+**What changed:** additive builders and checked constructors. Nothing was
+privatized:
+
+- `lite_server::config::ServerConfig` keeps its public fields and `Default`
+  and gains `ServerConfig::builder()` plus
+  `ServerConfigBuilder::from_config`. Setters cover every public field, and
+  `build()` runs the same server-side structural checks as
+  `Config::validate` — TLS cert/key pairing, mTLS prerequisites, TLS vs.
+  `unix:` host exclusivity, `tls_min_version` values, and trusted-proxy CIDR
+  parsing — without reading TLS files.
+- The engine-internal `WorkerLaunchSpec` gains a crate-private builder whose
+  checked `build()` rejects an empty program or an empty argv with a
+  structured `LaunchSpecError` instead of a late spawn failure.
+- `ResolvedRequestParts` and `ExecutionContextParts`
+  (`lite_server::application`) gain builders: the mandatory identity and
+  payload fields are constructor arguments, the scheduling fields
+  (`ensemble`, `capabilities`, `hints`, deadline, attempt, worker, stream)
+  default, and `build()` is infallible because the typed IDs already carry
+  their validation.
+- `ServerConfig` and `CorsPolicy` now implement `PartialEq`.
+
+**Who is affected:** no one — the change is additive. Existing struct
+literals and `ServerConfig::default()` keep working unchanged.
+
+**Migrate:** nothing required. New code may opt into
+`ServerConfig::builder()...build()` to fail fast on invalid TLS or CIDR
+combinations at construction time.
+
+**Wire impact:** none — the HTTP/gRPC wire and the worker protocol are
+unchanged.
+
+## M18 — Structured `VersionNotFound`/`VersionAlreadyLoaded`; public error enums are non-exhaustive (0.9.0)
+
+**What changed:** two related Rust API changes in the engine's error types.
+
+`AppError::VersionNotFound` and `AppError::VersionAlreadyLoaded`
+(`lite_server::error::AppError`) changed from tuple variants
+(`(String, String)`) to struct variants with typed fields
+`{ model: ModelId, version: VersionId }`. The `Display` text
+(`model version not found: m/1`, `model version already loaded: m/1`), the
+HTTP status/code, and the gRPC mapping are unchanged. Code that constructed
+the variants from raw strings can use the new infallible-in-practice helpers
+`AppError::version_not_found(model, version)` and
+`AppError::version_already_loaded(model, version)`.
+
+The public error enums `AppError` (`lite_server::error`), `QueueError`
+(`lite_server::inference_queue`), `PickError` (`lite_server::worker`),
+`LpmError` (`lite_server::streaming::lpm`), `ConfigPatchError`
+(`lite_server::application::admin`), `CanaryWeightsError`
+(`lite_server::application::admin`), `CodecError` (client-protocol),
+`HandshakeParseError` (`lite_server::worker::protocol`), and `ArgsError`
+(worker-runtime) are now `#[non_exhaustive]`: a `match` over any of them
+outside the defining crate needs a wildcard `_` arm. All nine are concrete
+`thiserror` errors implementing `std::error::Error`;
+`LpmError::Decode` exposes the underlying `prost::DecodeError` and
+`ConfigPatchError::App` the wrapped `AppError` through
+`std::error::Error::source`, and `QueueError::InvalidWorker` /
+`NoLiveWorkers` and the `PickError` variants carry a named `detail: String`
+field instead of a positional one. `CodecError::Serialization` and
+`HandshakeParseError::Json` expose their `serde_json::Error` causes, and
+`ArgsError` uses named `message` / `flag` fields.
+
+Documented exceptions: `AppError::ModelNotFound`, `ModelNotReady`,
+`WorkerRecycling`, and the other message-carrying variants keep their
+opaque, sanitized `String` payload. Their contents are arbitrary
+human-readable context ("m/1", "m has no active version", "upload session
+not found"), not identifiers, so they are deliberately NOT narrowed to
+`ModelId`/`VersionId` — only variants whose payload is exactly a validated
+model/version pair carry typed IDs. `CodecError::Invalid(String)` likewise
+stays a tuple carrying the opaque client message because the engine's
+`From<CodecError>` bridge destructures it positionally. `BackendError`
+(worker-sdk) keeps its hand-written `Display`: it is a
+`Clone`/`PartialEq`/`Eq` value type with private fields and no underlying
+source.
+
+**Who is affected:** Rust code that constructed or pattern-matched
+`AppError::VersionNotFound`/`VersionAlreadyLoaded` positionally, or that
+exhaustively matched any of the nine enums outside the defining crate.
+
+**Migrate:**
+
+```rust
+// old
+AppError::VersionNotFound("m".to_string(), "1".to_string())
+match err { AppError::VersionNotFound(m, v) => ... }
+
+// new
+AppError::version_not_found("m", "1")
+match err {
+    AppError::VersionNotFound { model, version } => ...,
+    _ => ...,
+}
+```
+
+Add `_ => ...` to any `match` on `AppError`, `QueueError`, `PickError`,
+`LpmError`, `ConfigPatchError`, `CanaryWeightsError`, `CodecError`,
+`HandshakeParseError`, or `ArgsError` in downstream crates.
+
+**Wire impact:** none — every `Display` string, HTTP status/error code,
+retry classification, and gRPC status mapping is byte-identical; the change
+is Rust API shape only.
+
+## M19 — `run_server` returns the concrete `AppError`; `anyhow` is CLI-only (0.9.0)
+
+**What changed:** `lite_server::run_server` changed its return type from
+`Result<(), Box<dyn std::error::Error + Send + Sync>>` to
+`Result<(), lite_server::error::AppError>`. Configuration-load and
+server-run failures use `AppError::Startup`, whose Display is the original
+startup text with no added prefix (`Server error: ...` stays byte-identical);
+its protocol mapping remains the internal-error row. The blanket
+`From<anyhow::Error> for AppError` and
+`From<Box<dyn std::error::Error + Send + Sync>> for AppError` bridges were
+removed from the engine, and the engine crate no longer depends on
+`anyhow`: the library boundary speaks concrete errors, and `anyhow` (or a
+boxed error) remains a choice of the CLI/binary process boundary, which is
+unaffected.
+
+**Who is affected:** Rust embedders that called `lite_server::run_server`
+and matched on, or converted, the boxed error. Callers that only printed or
+logged the error (`Display`) keep working unchanged.
+
+**Migrate:**
+
+```rust
+// old
+let result: Result<(), Box<dyn std::error::Error + Send + Sync>> =
+    lite_server::run_server(opts, shutdown_rx);
+
+// new
+let result: Result<(), lite_server::error::AppError> =
+    lite_server::run_server(opts, shutdown_rx);
+```
+
+At a process boundary that still wants a boxed or `anyhow` error, convert
+explicitly (`Box::from(err)` / `anyhow::Error::from(err)`) — `AppError`
+implements `std::error::Error`.
+
+**Wire impact:** none — the change is Rust API shape only; HTTP/gRPC
+responses, status codes, and error text are unchanged.
+
+## M20 — One retry vocabulary: `RetryClass` lives in `ids` (0.9.0)
+
+**What changed:** `RetryClass` (`NotRetryable` / `Retryable` /
+`RetryAfter(secs)`) moved from `client-protocol` to the dependency-free
+`ids` leaf crate, so the client and worker axes share a single retry
+vocabulary. The type is re-exported at its historical path
+(`client_protocol::RetryClass` and `client_protocol::error::RetryClass`),
+so existing imports keep compiling unchanged. `BackendError` (worker-sdk)
+gains `retry_class() -> RetryClass`: a retryable error carrying a parseable
+`Retry-After` header classifies as `RetryAfter(seconds)`, any other
+retryable error as `Retryable`, and a non-retryable error as
+`NotRetryable`; `BackendError::retryable()` remains as a compatibility shim
+implemented as `retry_class().is_retryable()`, and `RetryClass` is
+re-exported from `worker_sdk` and `lite_server_worker`. The ensemble's step
+retry policy is now named `ensemble_step_retry_class` and stays
+deliberately narrower than the engine's general `AppError::retry_class`
+wire table (only inference timeouts and 5xx model errors retry); the engine
+mapping table remains the wire authority.
+
+**Who is affected:** Rust consumers referencing the enum by path — the old
+path still resolves, so most code compiles unchanged. Worker authors that
+previously read the boolean `retryable()` can call
+`BackendError::retry_class()` for the full classification including the
+backoff hint.
+
+**Migrate:** no code change required; `use client_protocol::RetryClass`
+keeps working, and `ids::RetryClass` is the canonical path going forward.
+
+**Wire impact:** none — retry behavior, backoff hints, and every HTTP/gRPC
+response are byte-identical.
+
+## M21 — Accessor renames, crate-root re-exports, and doctest style (0.9.0)
+
+**What changed:** three public engine accessors drop the `get_` prefix per
+the Rust API guidelines (`get_` is reserved for cheap interior lookups that
+mirror std conventions):
+
+- `InferenceQueue::get_outlier_state` → `InferenceQueue::outlier_state`
+- `ModelRegistry::get_active_version` → `ModelRegistry::active_version`
+- `ModelRegistry::get_strategy` → `ModelRegistry::strategy`
+
+`WorkerManager::get_outlier_state` (the async streaming-selection variant)
+is renamed to `outlier_state` for consistency. `worker_sdk::Headers::get` /
+`get_all` deliberately keep their names: they mirror `http::HeaderMap` and
+are the one sanctioned exception. There are no deprecated aliases — the old
+names are gone.
+
+The `engine` crate root now re-exports the types callers name most often —
+`RequestId`, `ModelId`, `VersionId`, `WorkerId`, `StreamId`, `RouteId`,
+`SequenceId`, `RetryClass` (all from the `ids` leaf), `AppError`, and
+`ServerConfig`/`ServerConfigBuilder` — and the `lite_server` facade
+re-exports `AppError` at its root. All module paths stay canonical; the
+root paths are additive aliases. The `worker-sdk` root already exported
+`SequenceId`, `BackendError`, `ErrorKind`, and `RetryClass`.
+
+The crate-level doctests in `worker-runtime` and `lite-server-worker` now
+model the expected style: the `Backend` methods carry small valid echo
+bodies instead of `unimplemented!()`, and `main` returns
+`Result<(), WorkerError>` and propagates with `?` instead of
+`.expect("worker")`. The examples stay `no_run`, so no worker is launched.
+
+**Who is affected:** Rust consumers calling the three renamed accessors —
+rename the call sites (behavior is unchanged). The PyO3 test-support method
+`PyModelRegistry.get_active_version` keeps its Python-facing name, so
+Python callers are unaffected.
+
+**Migrate:**
+
+```rust
+// old
+let version = registry.get_active_version("m");
+let strategy = registry.get_strategy("m");
+let outlier = queue.get_outlier_state("m", "1");
+
+// new
+let version = registry.active_version("m");
+let strategy = registry.strategy("m");
+let outlier = queue.outlier_state("m", "1");
+```
+
+**Wire impact:** none — method names and re-export paths only; runtime
+behavior, the worker protocol, and every HTTP/gRPC response are unchanged.
+
+## M22 — Rustdoc error and panic contracts are enforced (0.9.0)
+
+**What changed:** every public fallible item now documents `# Errors` with
+its concrete failure variants/conditions, and public panic paths document
+`# Panics` with their exact invariants. Four avoidable engine panics were
+replaced with total operations or poison recovery; intentional panics
+(signal-handler installation, assertion helpers, infallible serializers)
+remain documented. `clippy::missing_errors_doc` and
+`clippy::missing_panics_doc` are denied in `[workspace.lints.clippy]`, so CI
+rejects regressions. The only lint exception is the generated tonic stub
+module, whose methods inherit tonic's `Status` contract.
+
+**Who is affected:** Rust consumers now see the concrete failure and panic
+contracts in rustdoc. No API signature or runtime behavior changed.
+
+**Migrate:** nothing required. New public APIs must document their error and
+panic conditions to pass clippy.
+
+**Wire impact:** none — documentation and lint policy only.
+
+## M23 — Rust worker authoring parity (0.9.0)
+
+**What changed:** the worker runtime now parses the model `config.yaml`
+before setup and exposes it as `WorkerConfig.settings: ModelConfig`.
+`RequestContext` also carries a typed `mode: RequestMode` so callbacks can
+distinguish unary, batch, route, and streaming payloads. Response/tensor
+helpers and `BatchOps` reduce model boilerplate; the built-in JSON Schema
+validator and ndarray batching are available through the opt-in
+`json-schema` and `ndarray` Cargo features.
+
+**Who is affected:** Rust worker authors who construct `WorkerConfig` or
+`RequestContext` with exhaustive struct literals will get a missing-field
+compile error. Authors using `Default` or the runtime-provided contexts are
+unaffected. Both optional features stay out of the facade's default
+dependency tree.
+
+**Migrate:** add `..Default::default()` to existing struct literals, or set
+`settings: ModelConfig::default()` and `mode: RequestMode::Unary`
+explicitly. See `docs/rust-worker.md` for the new helper APIs. No model
+protocol or configuration migration is required.
+
+**Wire impact:** none — SDK/runtime authoring surface only; HTTP, gRPC, and
+the worker protobuf contract are unchanged.
+
+## M24 — Rust worker continuous-batching per-sequence context (0.9.0)
+
+**What changed:** `Backend::step` no longer takes the batch-level
+`_ctx: &RequestContext` parameter. The value the runtime passed there was
+synthesized from the first active sequence, which silently attributed one
+sequence's metadata and state to the whole batch. Python has the same rule:
+`LitAPI.step(active_sequences)` takes no ctx and the loader rejects a `ctx`
+parameter. Instead, `ActiveSequence` now carries the per-sequence view —
+`ctx: RequestContext`, `meta()`/`state()` convenience accessors (Python
+`CBSequence.meta` / `CBSequence.state`), and `generated: Vec<Bytes>`, the
+tokens produced so far (Python `CBSequence.output`). The runtime moves the
+generated history into the active view for each step instead of cloning it.
+
+**Who is affected:** Rust worker authors who implement `Backend::step` must
+drop the `_ctx` parameter (a compile error points at the exact signature),
+and authors who construct `ActiveSequence` literals must use
+`ActiveSequence::new(id, input, ctx)` or add the new fields. Backends that
+ignore per-sequence context compile unchanged apart from the signature.
+`has_finished` and `encode_sequence` keep their signatures and behavior.
+
+**Migrate:** remove the `_ctx: &RequestContext` parameter from `step` and
+read per-sequence data from the sequence itself:
+
+```rust
+// old
+async fn step(&mut self, active: &mut [ActiveSequence<Input>], _ctx: &RequestContext)
+    -> Result<Vec<Bytes>, BackendError>
+// new
+async fn step(&mut self, active: &mut [ActiveSequence<Input>])
+    -> Result<Vec<Bytes>, BackendError>
+```
+
+**Wire impact:** none — the worker protobuf contract and the client-facing
+HTTP/gRPC surfaces are unchanged; only the Rust `Backend` trait signature
+and the `ActiveSequence` struct changed.

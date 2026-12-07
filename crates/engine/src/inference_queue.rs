@@ -1,0 +1,4659 @@
+use crate::config::ModelConfig;
+use crate::error::AppError;
+use crate::sequence::SequenceRegistry;
+use crate::transport::WorkerTransport;
+use crate::{metrics::prometheus, registry::types::WorkerInfo};
+use bytes::Bytes;
+use dashmap::DashMap;
+use liteserver_proto::liteserver as pb;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+mod budget;
+mod guards;
+use budget::check_worker_budget;
+use guards::{check_queue_timeout, drop_if_waiter_gone};
+
+/// Pre-sized key for model_version lookups — single allocation, no reallocation.
+/// Uses null-byte separator (\x00) which cannot appear in validated model names or versions.
+/// Used on the hot path (try_submit / has_queue) to avoid repeated format! overhead.
+#[inline]
+pub fn model_version_key(model: &str, version: &str) -> String {
+    let mut key = String::with_capacity(model.len() + 1 + version.len());
+    key.push_str(model);
+    key.push('\x00');
+    key.push_str(version);
+    key
+}
+
+/// Parse a model_version key back into (model_name, version).
+/// The separator is \x00 which cannot appear in validated identifiers.
+#[inline]
+pub fn parse_model_version_key(key: &str) -> (&str, &str) {
+    let mut parts = key.splitn(2, '\x00');
+    (parts.next().unwrap_or(""), parts.next().unwrap_or(""))
+}
+
+/// A single item waiting in the inference queue.
+pub struct QueueItem {
+    pub uid: String,
+    pub data: Bytes, // Request body bytes (JSON or raw; zero-copy shared buffer)
+    pub meta: Option<Arc<pb::RequestMeta>>, // shared via Arc (refcount-cloned)
+    pub response_tx: oneshot::Sender<pb::Response>,
+    /// RAII decrement for the per-version in-flight counter, attached by
+    /// [`InferenceQueue::try_submit`] on acceptance. Drops with the item —
+    /// after its response is sent, or when the item is discarded — so no
+    /// completion path can leak the count (graceful drain).
+    pub inflight_guard: Option<InflightGuard>,
+    /// Enqueue time (scaling metric): sampled for queue_wait_seconds at
+    /// first dispatch.
+    pub enqueued_at: Instant,
+    /// Synthetic warmup traffic. Batch-level dispatch metrics
+    /// (latency histogram / batch size / per-worker inference totals) skip
+    /// all-warmup batches so cold-start dummy inferences never pollute the
+    /// series that exist to expose first-request spikes on real traffic.
+    /// Process-internal bookkeeping — never crosses the wire.
+    pub is_warmup: bool,
+    /// Collector-side queue-depth count, created when the collector takes
+    /// the item off the channel. Dropped (→ dec) at dispatch start, or with
+    /// the item on any early exit — including the collector's `batch` Vec
+    /// being dropped by an abort, which used to leak the gauge.
+    pub queue_depth_guard: Option<QueueDepthGuard>,
+    /// Request span captured at submit. The dispatcher records the chosen
+    /// worker and attempt on it once selection is final, so the request's one
+    /// span carries observability fields the transport cannot know. Internal
+    /// and test traffic leaves it `None`.
+    pub request_span: Option<tracing::Span>,
+    /// Attempt cancellation token. A cancelled or dropped waiter must not
+    /// consume worker compute, so the collector prunes these items exactly as
+    /// it prunes closed response channels. Internal and test traffic leaves it
+    /// `None`.
+    pub cancellation: Option<CancellationToken>,
+}
+
+impl QueueItem {
+    /// True once nobody can receive this item's response: the waiter dropped
+    /// the channel or the request's cancellation token fired.
+    fn is_abandoned(&self) -> bool {
+        self.response_tx.is_closed()
+            || self
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
+/// RAII pair for the collector's dequeue-side queue-depth count
+/// (`liteserver_queue_depth`): construction increments, drop decrements.
+/// Every exit shape — dispatch (taken at send_batch start), queue-timeout
+/// reject, waiter-gone drop, collector abort with buffered items — releases
+/// the count with no call-site bookkeeping ([`InflightGuard`] parity).
+pub struct QueueDepthGuard {
+    model: String,
+    version: String,
+}
+
+impl QueueDepthGuard {
+    fn new(model: &str, version: &str) -> Self {
+        prometheus::inc_queue_depth(model, version);
+        Self {
+            model: model.to_string(),
+            version: version.to_string(),
+        }
+    }
+}
+
+impl Drop for QueueDepthGuard {
+    fn drop(&mut self) {
+        prometheus::dec_queue_depth(&self.model, &self.version);
+    }
+}
+
+/// Decrements the per-version in-flight counter and the
+/// `liteserver_in_flight_requests` gauge on drop.
+pub struct InflightGuard {
+    counter: Arc<AtomicUsize>,
+    model: String,
+    version: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+        prometheus::dec_in_flight(&self.model, &self.version);
+    }
+}
+
+/// Error types for queue operations.
+///
+/// `#[non_exhaustive]`: downstream `match`es need a wildcard arm so new
+/// variants can be added without a breaking change.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum QueueError {
+    #[error("queue closed")]
+    Closed,
+    #[error("queue not found for model")]
+    NotFound,
+    #[error("queue full")]
+    Full,
+    /// Direct-mode: `x-lite-worker-id` named a worker that does not exist or
+    /// is currently ejected. Rejected at submit so a bad pin fails fast with a
+    /// clear error (HTTP 400 / gRPC InvalidArgument) instead of silently
+    /// rerouting deep in the collector.
+    #[error("invalid direct worker pin: {detail}")]
+    InvalidWorker { detail: String },
+    /// Every worker process of the version has exited (crash monitor
+    /// observed; no live peer can ever reply). Rejected at submit so the
+    /// request fails fast (HTTP 503 / gRPC Unavailable) instead of hanging
+    /// until request_timeout on a dead PAIR socket.
+    #[error("{detail}")]
+    NoLiveWorkers { detail: String },
+}
+
+// ===== Outlier Detection (inspired by Envoy) =====
+
+mod outlier;
+pub use outlier::*;
+
+/// Signal to kill + respawn a single worker (health-check kill escalation,
+/// or rolling recycle when `graceful` is set).
+#[derive(Debug)]
+pub struct RespawnSignal {
+    pub model_name: String,
+    pub version: String,
+    pub worker_id: u32,
+    /// Metric/log label identifying the trigger (e.g. "health_check").
+    pub reason: &'static str,
+    /// Teardown mode. true (rolling recycle of a healthy, drained worker):
+    /// send the ZMQ stop message and wait out kill_timeout. false
+    /// (health-check kill escalation against a possibly-hung worker):
+    /// kill-only — a stop sent to a hung peer would be replayed to the
+    /// replacement on the reused bound socket.
+    pub graceful: bool,
+}
+
+mod priority;
+use priority::{
+    batch_direct_pin, direct_pin, item_priority, priority_channel, reject_queue_timeout,
+    PriorityReceiver, PrioritySender,
+};
+
+/// Per-(model, version) queue state held in [`InferenceQueue::queues`].
+/// Factored out of an anonymous tuple so the field types are self-documenting.
+struct VersionQueue {
+    tx: PrioritySender,
+    collector: std::sync::Arc<tokio::task::JoinHandle<()>>,
+    outlier: Arc<OutlierState>,
+    /// Health-checker task handle (abortable); `None` if health checks disabled.
+    health_checker: Option<std::sync::Arc<tokio::task::JoinHandle<()>>>,
+    /// Requests accepted but not yet completed (graceful drain).
+    inflight_requests: Arc<AtomicUsize>,
+    /// Worker count at registration — bounds-checks direct pins at submit.
+    worker_count: usize,
+    /// Dispatch handle + per-slot batch inflight counters, retained so
+    /// the streaming direct path (which bypasses this queue) can still count
+    /// its opens toward the max_requests budget via
+    /// [`InferenceQueue::record_stream_served`].
+    dispatch: Arc<BatchDispatch>,
+    worker_inflight: Vec<Arc<AtomicUsize>>,
+    /// Escape hatch: when false, streams never touch the budget (legacy).
+    count_streams_budget: bool,
+    /// Per-version stream concurrency cap (limit 0 = unlimited).
+    stream_concurrency: Arc<StreamConcurrency>,
+}
+
+/// Handle to a draining queue. The collector stays alive so
+/// already-accepted items finish; call [`DrainHandle::wait_idle`] to await
+/// completion, then [`DrainHandle::abort`] to stop the collector + health
+/// checker for good.
+pub struct DrainHandle {
+    inflight_requests: Arc<AtomicUsize>,
+    collector: std::sync::Arc<tokio::task::JoinHandle<()>>,
+    health_checker: Option<std::sync::Arc<tokio::task::JoinHandle<()>>>,
+}
+
+impl DrainHandle {
+    /// Wait until every accepted request has completed. No timeout of its
+    /// own — callers wrap with `tokio::time::timeout` to enforce a grace
+    /// period.
+    pub async fn wait_idle(&self) {
+        while self.inflight_requests.load(Ordering::Relaxed) > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Stop the collector and health checker.
+    pub fn abort(self) {
+        self.collector.abort();
+        if let Some(h) = self.health_checker {
+            h.abort();
+        }
+    }
+}
+
+/// Per-model-version inference queue with batch aggregation.
+pub struct InferenceQueue {
+    queues: DashMap<String, VersionQueue>,
+    /// Shared sequence→worker affinity map. The batch collector records
+    /// and consults it here; the streaming direct path shares the same `Arc`
+    /// (threaded out via [`Self::sequence_registry`]).
+    sequence_registry: Arc<SequenceRegistry>,
+    /// Affinity load-balance thresholds.
+    balance: BalanceConfig,
+}
+
+impl Default for InferenceQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InferenceQueue {
+    pub fn new() -> Self {
+        Self::with_sequence(
+            Arc::new(SequenceRegistry::new(Duration::from_secs(3600), 65536)),
+            BalanceConfig::default(),
+        )
+    }
+
+    /// Construct with an explicit shared [`SequenceRegistry`] and balance
+    /// thresholds so the queue path and the streaming direct path share one
+    /// affinity map. [`Self::new`] delegates here with defaults.
+    pub fn with_sequence(sequence_registry: Arc<SequenceRegistry>, balance: BalanceConfig) -> Self {
+        Self {
+            queues: DashMap::new(),
+            sequence_registry,
+            balance,
+        }
+    }
+
+    /// Borrow the shared sequence registry (used by the streaming direct path).
+    pub fn sequence_registry(&self) -> &Arc<SequenceRegistry> {
+        &self.sequence_registry
+    }
+
+    /// Register a model version and start its batch collector task.
+    // allow: the lifecycle registration entry point; the parameters are
+    // heterogeneous runtime parts (workers/clients/channels) assembled at one
+    // worker-lifecycle site. The batch send path already groups its tunables.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_model(
+        &self,
+        model_name: &str,
+        version: &str,
+        config: &ModelConfig,
+        workers: Vec<WorkerInfo>,
+        zmq_clients: Vec<Arc<dyn WorkerTransport>>,
+        outlier: Arc<OutlierState>,
+        respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+    ) {
+        let key = model_version_key(model_name, version);
+
+        // Abort and remove stale collector + health checker if exists
+        if let Some((_, v)) = self.queues.remove(&key) {
+            v.collector.abort();
+            if let Some(h) = v.health_checker {
+                h.abort();
+            }
+        }
+
+        let max_queue_size = config.max_queue_size.max(1);
+        let (tx, rx) = priority_channel(max_queue_size);
+
+        let max_batch = config.max_batch_size;
+        let batch_timeout = Duration::from_secs_f64(config.batch_timeout as f64);
+        let adaptive = config.adaptive_batching;
+        let min_timeout = Duration::from_secs_f64(config.min_batch_timeout as f64);
+        let queue_threshold = config.adaptive_queue_threshold;
+        let request_timeout = Duration::from_secs_f64(config.request_timeout as f64);
+        let max_retries = config.max_retries;
+        let queue_timeout = Duration::from_secs_f64(config.queue_timeout_secs.max(0.0) as f64);
+        let queue_timeout_action = config.queue_timeout_action;
+        let health_interval = Duration::from_secs_f64(config.health_check_interval as f64);
+        let health_probe_timeout = Duration::from_secs_f64(config.health_check_timeout as f64);
+        let health_kill_threshold = config.health_check_kill_threshold;
+        if health_kill_threshold > 0 && health_interval <= Duration::ZERO {
+            warn!(
+                model = %model_name, version = %version,
+                "health_check_kill_threshold is set but health_check_interval is 0 — kill escalation will never run"
+            );
+        }
+
+        let worker_count = workers.len();
+        // Direct-pin bounds use the zmq_clients index space (equal in length to
+        // worker_infos in production; unit tests often pass empty worker_infos
+        // with real clients).
+        let dispatch_workers = zmq_clients.len();
+        // Per-slot batch inflight counters live here (not inside the
+        // collector) so the streaming direct path can reuse them for its own
+        // budget accounting via the retained VersionQueue handle.
+        let worker_inflight: Vec<Arc<AtomicUsize>> = (0..dispatch_workers)
+            .map(|_| Arc::new(AtomicUsize::new(0)))
+            .collect();
+        let dispatch = Arc::new(BatchDispatch {
+            zmq_clients: zmq_clients.clone(),
+            outlier: outlier.clone(),
+            model_name: model_name.to_string(),
+            version: version.to_string(),
+            respawn_tx: respawn_tx.clone(),
+            budgets: build_worker_budgets(
+                dispatch_workers,
+                config.max_requests,
+                config.max_requests_jitter,
+            ),
+            // In-flight batches on a slot are each bounded by
+            // request_timeout; when that is disabled, the graceful-stop
+            // budget bounds the wait instead.
+            recycle_drain_timeout: if config.request_timeout > 0.0 {
+                Duration::from_secs_f32(config.request_timeout)
+            } else {
+                Duration::from_secs_f32(config.worker_kill_timeout)
+            },
+            recycle_stream_drain_timeout: Duration::from_secs_f32(
+                config.recycle_stream_drain_timeout_secs,
+            ),
+            recycle_stream_grace: Duration::from_millis(config.recycle_stream_grace_ms as u64),
+            sequence_registry: self.sequence_registry.clone(),
+            balance: self.balance,
+        });
+        let handle = tokio::spawn(batch_collector(
+            rx,
+            BatchTunables {
+                max_batch_size: max_batch,
+                base_timeout: batch_timeout,
+                adaptive,
+                min_timeout,
+                queue_threshold,
+                request_timeout,
+                max_retries,
+                queue_timeout,
+                queue_timeout_action,
+            },
+            dispatch.clone(),
+            worker_inflight.clone(),
+        ));
+
+        // Spawn health checker if interval > 0
+        let health_handle = if health_interval > Duration::ZERO {
+            Some(std::sync::Arc::new(tokio::spawn(health_checker(
+                health_interval,
+                health_probe_timeout,
+                zmq_clients,
+                outlier.clone(),
+                model_name.to_string(),
+                version.to_string(),
+                health_kill_threshold,
+                respawn_tx,
+            ))))
+        } else {
+            None
+        };
+
+        self.queues.insert(
+            key,
+            VersionQueue {
+                tx,
+                collector: std::sync::Arc::new(handle),
+                outlier,
+                health_checker: health_handle,
+                inflight_requests: Arc::new(AtomicUsize::new(0)),
+                worker_count: dispatch_workers,
+                dispatch,
+                worker_inflight,
+                count_streams_budget: config.count_streams_toward_max_requests,
+                stream_concurrency: Arc::new(StreamConcurrency::new(config.max_concurrent_streams)),
+            },
+        );
+        info!(
+            model = %model_name,
+            version = %version,
+            workers = worker_count,
+            max_batch = max_batch,
+            "model registered"
+        );
+    }
+
+    /// Begin a graceful drain: remove the queue from the registry so
+    /// new submissions fail with [`QueueError::NotFound`], but keep the
+    /// collector alive to finish already-accepted items. The returned handle
+    /// reports in-flight completion and owns the final abort.
+    pub fn begin_drain(&self, model_name: &str, version: &str) -> Option<DrainHandle> {
+        let key = model_version_key(model_name, version);
+        self.queues.remove(&key).map(|(_, v)| {
+            info!(model = %model_name, version = %version, "model queue draining");
+            DrainHandle {
+                inflight_requests: v.inflight_requests,
+                collector: v.collector,
+                health_checker: v.health_checker,
+            }
+        })
+    }
+
+    /// Submit a single request to the queue (non-blocking).
+    /// Returns QueueError::Full immediately if the queue is at capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueueError::NotFound`] when the version has no queue,
+    /// [`QueueError::Full`] at capacity, [`QueueError::InvalidWorker`] when
+    /// a direct-mode worker pin names no live worker, and
+    /// [`QueueError::NoLiveWorkers`] when every worker has exited.
+    pub fn try_submit(
+        &self,
+        model_name: &str,
+        version: &str,
+        mut item: QueueItem,
+    ) -> Result<(), QueueError> {
+        let key = model_version_key(model_name, version);
+        let (sender, counter) = {
+            let entry = self.queues.get(&key).ok_or(QueueError::NotFound)?;
+            // Direct mode (x-lite-worker-id): validate the pin at submission —
+            // an unknown or ejected worker fails fast (HTTP 400 / gRPC
+            // InvalidArgument) instead of letting a bad pin sneak into the
+            // collector and silently change routing. Validation precedes
+            // counting, so a rejection consumes no capacity or metrics.
+            if let Some(w) = direct_pin(&item) {
+                if w >= entry.worker_count {
+                    return Err(QueueError::InvalidWorker {
+                        detail: format!(
+                            "x-lite-worker-id {w} out of range for {model_name} {version} (workers: {})",
+                            entry.worker_count
+                        ),
+                    });
+                }
+                if entry.outlier.is_ejected(w)
+                    || entry.outlier.is_dead(w)
+                    || entry.outlier.is_recycling(w)
+                {
+                    return Err(QueueError::InvalidWorker {
+                        detail: format!(
+                            "x-lite-worker-id {w} is ejected, dead or recycling for {model_name} {version}"
+                        ),
+                    });
+                }
+            }
+            // Crash-death gate: with every worker process dead, a submission
+            // could only ever hang until request_timeout on a silent PAIR
+            // socket — reject BEFORE counting so the rejection consumes no
+            // capacity (same rule as the pin check above).
+            if entry.outlier.all_dead() {
+                return Err(QueueError::NoLiveWorkers {
+                    detail: format!("all workers for {model_name} {version} have exited"),
+                });
+            }
+            (entry.tx.clone(), entry.inflight_requests.clone())
+        };
+        // Count from acceptance (not dispatch) so a drain starting right after
+        // try_submit returns still observes this request.
+        counter.fetch_add(1, Ordering::Relaxed);
+        prometheus::inc_in_flight(model_name, version);
+        item.inflight_guard = Some(InflightGuard {
+            counter,
+            model: model_name.to_string(),
+            version: version.to_string(),
+        });
+        let priority = item_priority(&item);
+        match sender.try_send(item, priority) {
+            Ok(()) => Ok(()),
+            Err(QueueError::Full) => {
+                debug!(model = %model_name, version = %version, "queue full");
+                Err(QueueError::Full)
+            }
+            // PrioritySender never returns Closed (it has no receiver-drop signal);
+            // kept for exhaustiveness with the shared error type.
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Check if a queue exists for the model version.
+    pub fn has_queue(&self, model_name: &str, version: &str) -> bool {
+        let key = model_version_key(model_name, version);
+        self.queues.contains_key(&key)
+    }
+
+    /// Get outlier detection state for a model version.
+    pub fn outlier_state(&self, model_name: &str, version: &str) -> Option<Arc<OutlierState>> {
+        let key = model_version_key(model_name, version);
+        self.queues.get(&key).map(|entry| entry.outlier.clone())
+    }
+
+    /// Count one streaming request toward the slot's max_requests budget.
+    /// Called at stream open by the direct streaming paths (SSE/WS/gRPC/bidi/
+    /// decoupled, custom routes, per ensemble DAG node) — they bypass this
+    /// queue, so without this hook a pure-streaming worker would never
+    /// roll-recycle. No-op when the version is unknown, the slot is stale
+    /// (check_worker_budget bounds-checks), or the
+    /// `count_streams_toward_max_requests` escape hatch is off.
+    pub fn record_stream_served(&self, model_name: &str, version: &str, worker_idx: usize) {
+        let key = model_version_key(model_name, version);
+        let Some(entry) = self.queues.get(&key) else {
+            return;
+        };
+        if !entry.count_streams_budget {
+            return;
+        }
+        check_worker_budget(&entry.dispatch, &entry.worker_inflight, worker_idx, 1);
+    }
+
+    /// Total in-flight streams across every registered version and slot
+    /// (shutdown observability: streams bypass the queue, so the pending
+    /// request count never sees them).
+    pub fn total_stream_inflight(&self) -> usize {
+        self.queues
+            .iter()
+            .map(|entry| {
+                let dispatch = &entry.dispatch;
+                (0..dispatch.zmq_clients.len())
+                    .map(|slot| dispatch.outlier.stream_inflight(slot))
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+
+    /// At shutdown: grace-cancel every in-flight stream across all
+    /// versions (`reason` + `grace_ms`, same protocol as the rolling-recycle
+    /// negotiated close). Returns per-version `(model, version, asked)`
+    /// counts of streams asked to wrap up.
+    pub fn graceful_cancel_all_streams(
+        &self,
+        reason: &str,
+        grace_ms: u32,
+    ) -> Vec<(String, String, usize)> {
+        let mut asked = Vec::new();
+        for entry in self.queues.iter() {
+            let dispatch = &entry.dispatch;
+            let mut version_asked = 0;
+            for (slot, client) in dispatch.zmq_clients.iter().enumerate() {
+                let n = dispatch.outlier.stream_inflight(slot);
+                if n > 0 {
+                    client.graceful_cancel_all(reason, grace_ms);
+                    version_asked += n;
+                }
+            }
+            if version_asked > 0 {
+                asked.push((
+                    dispatch.model_name.clone(),
+                    dispatch.version.clone(),
+                    version_asked,
+                ));
+            }
+        }
+        asked
+    }
+
+    /// Evict every in-flight stream across all versions with a client-visible
+    /// terminal error. Returns per-version `(model, version, evicted)` counts.
+    pub fn fail_all_streams(&self, reason: &str) -> Vec<(String, String, usize)> {
+        let mut evicted = Vec::new();
+        for entry in self.queues.iter() {
+            let dispatch = &entry.dispatch;
+            let mut version_evicted = 0;
+            for (slot, client) in dispatch.zmq_clients.iter().enumerate() {
+                let n = dispatch.outlier.stream_inflight(slot);
+                if n > 0 {
+                    client.fail_all(reason);
+                    version_evicted += n;
+                }
+            }
+            if version_evicted > 0 {
+                evicted.push((
+                    dispatch.model_name.clone(),
+                    dispatch.version.clone(),
+                    version_evicted,
+                ));
+            }
+        }
+        evicted
+    }
+
+    /// Take one stream-concurrency slot for the version
+    /// (`max_concurrent_streams`). The returned permit releases on drop —
+    /// callers fold it into the stream's RAII guard so every exit shape
+    /// returns the slot. Errors with `StreamingCapacityExceeded` (429 /
+    /// ResourceExhausted, retryable) when the cap is reached; `Ok(None)`
+    /// for an unregistered version (the open fails downstream anyway) and
+    /// `Ok(Some(_))` otherwise, including limit 0 (unlimited).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::StreamingCapacityExceeded`] when the version's
+    /// `max_concurrent_streams` cap is already reached.
+    pub fn try_acquire_stream_permit(
+        &self,
+        model_name: &str,
+        version: &str,
+    ) -> Result<Option<StreamPermit>, AppError> {
+        let key = model_version_key(model_name, version);
+        let Some(entry) = self.queues.get(&key) else {
+            return Ok(None);
+        };
+        entry
+            .stream_concurrency
+            .try_acquire()
+            .map(Some)
+            .ok_or_else(|| {
+                AppError::StreamingCapacityExceeded(format!(
+                    "max_concurrent_streams reached for {model_name} {version}"
+                ))
+            })
+    }
+}
+
+mod picking;
+pub(crate) use picking::rendezvous_pick;
+pub use picking::BalanceConfig;
+use picking::{batch_affinity, pick_worker};
+#[cfg(test)]
+use picking::{pick_worker_least_loaded, Affinity};
+
+mod responses;
+use responses::{
+    batch_item_to_single_response, fail_batch_items, update_worker_saturation, BatchError,
+};
+
+mod worker_budgets;
+use worker_budgets::{build_worker_budgets, StreamConcurrency, WorkerBudget};
+pub use worker_budgets::{compute_jittered_max_requests, StreamPermit};
+
+mod dispatch;
+use dispatch::{batch_collector, BatchDispatch, BatchTunables};
+#[cfg(test)]
+use dispatch::{do_send_batch, send_batch_with_retry};
+
+mod recycle;
+
+mod batching;
+pub use batching::compute_adaptive_timeout;
+
+mod health;
+use health::health_checker;
+#[cfg(test)]
+use health::{escalate_to_kill, health_probe_request};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::zmq::WorkerZmqClient;
+    use bytes::Bytes;
+    use std::sync::atomic::AtomicBool;
+
+    mod extra;
+
+    // ===== Picker tests =====
+
+    fn mk_inflight(loads: &[usize]) -> Vec<Arc<AtomicUsize>> {
+        loads
+            .iter()
+            .map(|&l| Arc::new(AtomicUsize::new(l)))
+            .collect()
+    }
+
+    fn eject(outlier: &OutlierState, idx: usize) {
+        for _ in 0..EjectionConfig::default().error_threshold {
+            outlier.record_error(idx);
+        }
+        assert!(
+            outlier.is_ejected(idx),
+            "test setup: worker {idx} should be ejected"
+        );
+    }
+
+    /// Acceptance #1: with no `sequence_id`, `pick_worker` is byte-identical to
+    /// the pre-existing `pick_worker_least_loaded` across load / exclude / eject
+    /// states — stickiness never pertains the non-affinity path.
+    #[test]
+    fn pick_worker_non_affinity_matches_least_loaded() {
+        let bal = BalanceConfig::default();
+        let outlier = OutlierState::new(4);
+        let inflight = mk_inflight(&[3, 1, 2, 0]);
+        for exclude in [vec![], vec![3usize], vec![1usize, 2]] {
+            let got = pick_worker(&inflight, &outlier, &exclude, None, bal);
+            let want = pick_worker_least_loaded(&inflight, &outlier, &exclude);
+            assert_eq!(
+                got, want,
+                "non-affinity must match least-loaded (exclude={exclude:?})"
+            );
+        }
+        // with one ejected worker too
+        let outlier2 = OutlierState::new(4);
+        eject(&outlier2, 0);
+        let inflight2 = mk_inflight(&[0, 5, 5, 5]);
+        let got = pick_worker(&inflight2, &outlier2, &[], None, bal);
+        let want = pick_worker_least_loaded(&inflight2, &outlier2, &[]);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn pick_worker_affinity_honors_healthy_preferred() {
+        let bal = BalanceConfig::default();
+        let outlier = OutlierState::new(3);
+        let inflight = mk_inflight(&[0, 0, 0]); // balanced → preferred not overloaded
+        let aff = Some(Affinity {
+            seq: "s1".to_string(),
+            preferred: Some(2),
+        });
+        assert_eq!(pick_worker(&inflight, &outlier, &[], aff, bal), 2);
+    }
+
+    #[test]
+    fn pick_worker_affinity_falls_back_when_preferred_ejected() {
+        let bal = BalanceConfig::default();
+        let outlier = OutlierState::new(3);
+        eject(&outlier, 1); // preferred worker ejected
+        let inflight = mk_inflight(&[0, 0, 0]);
+        let chosen = pick_worker(
+            &inflight,
+            &outlier,
+            &[],
+            Some(Affinity {
+                seq: "s1".to_string(),
+                preferred: Some(1),
+            }),
+            bal,
+        );
+        assert_ne!(chosen, 1, "must not route to an ejected preferred worker");
+        // HRW fallback is deterministic for the same sequence
+        let chosen2 = pick_worker(
+            &inflight,
+            &outlier,
+            &[],
+            Some(Affinity {
+                seq: "s1".to_string(),
+                preferred: Some(1),
+            }),
+            bal,
+        );
+        assert_eq!(chosen, chosen2);
+    }
+
+    #[test]
+    fn pick_worker_affinity_power_of_two_when_overloaded() {
+        // preferred=0 at load 10, others idle → far beyond abs threshold (2)
+        let bal = BalanceConfig {
+            abs_threshold: 2,
+            rel_threshold: 1.5,
+        };
+        let outlier = OutlierState::new(3);
+        let inflight = mk_inflight(&[10, 0, 0]);
+        let chosen = pick_worker(
+            &inflight,
+            &outlier,
+            &[],
+            Some(Affinity {
+                seq: "s1".to_string(),
+                preferred: Some(0),
+            }),
+            bal,
+        );
+        assert_ne!(
+            chosen, 0,
+            "an overloaded preferred worker must be abandoned"
+        );
+        assert!(chosen == 1 || chosen == 2);
+    }
+
+    #[test]
+    fn rendezvous_is_deterministic_and_skips_ejected() {
+        let outlier = OutlierState::new(4);
+        eject(&outlier, 0);
+        let inflight = mk_inflight(&[0; 4]);
+        let a = rendezvous_pick("seq-a", inflight.len(), &outlier, &[]).unwrap();
+        let b = rendezvous_pick("seq-a", inflight.len(), &outlier, &[]).unwrap();
+        assert_eq!(a, b, "same sequence → same worker (deterministic)");
+        assert_ne!(a, 0, "an ejected worker is never chosen");
+    }
+
+    // ===== Hint consumption: affinity_key content affinity + direct_worker_id pinning =====
+
+    pub(super) fn meta_with_headers(headers: &[(&str, &str)]) -> Arc<pb::RequestMeta> {
+        Arc::new(pb::RequestMeta {
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    pub(super) fn hint_item_rx(
+        uid: &str,
+        meta: Arc<pb::RequestMeta>,
+    ) -> (QueueItem, oneshot::Receiver<pb::Response>) {
+        let (tx, rx) = oneshot::channel();
+        let item = QueueItem {
+            uid: uid.to_string(),
+            data: Bytes::new(),
+            meta: Some(meta),
+            response_tx: tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        };
+        (item, rx)
+    }
+
+    fn hint_item(uid: &str, meta: Arc<pb::RequestMeta>) -> QueueItem {
+        hint_item_rx(uid, meta).0
+    }
+
+    #[test]
+    fn batch_affinity_uses_affinity_key_when_no_sequence_id() {
+        let reg = SequenceRegistry::new(Duration::from_secs(60), 16);
+        let batch = vec![hint_item(
+            "a",
+            meta_with_headers(&[("x-lite-affinity-key", "tenant-42")]),
+        )];
+        let aff = batch_affinity(&batch, &reg, "m", "1").expect("affinity from header key");
+        assert_eq!(aff.seq, "tenant-42");
+        assert_eq!(
+            aff.preferred, None,
+            "affinity_key 无注册表跟踪 → 纯内容哈希路由"
+        );
+    }
+
+    #[test]
+    fn batch_affinity_sequence_id_wins_over_affinity_key() {
+        let reg = SequenceRegistry::new(Duration::from_secs(60), 16);
+        reg.record("seq-1", "m", "1", 2);
+        let meta = pb::RequestMeta {
+            sequence_id: Some("seq-1".to_string()),
+            headers: [("x-lite-affinity-key".to_string(), "k".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let batch = vec![hint_item("a", Arc::new(meta))];
+        let aff = batch_affinity(&batch, &reg, "m", "1").unwrap();
+        assert_eq!(aff.seq, "seq-1", "sequence_id 是 affinity_key 的特例，优先");
+        assert_eq!(aff.preferred, Some(2), "sequence_id 保留注册表粘性");
+    }
+
+    #[test]
+    fn affinity_key_routes_deterministically_via_rendezvous() {
+        let outlier = OutlierState::new(4);
+        let inflight = mk_inflight(&[0; 4]);
+        let reg = SequenceRegistry::new(Duration::from_secs(60), 16);
+        let pick = |uid: &str| {
+            let batch = vec![hint_item(
+                uid,
+                meta_with_headers(&[("x-lite-affinity-key", "tenant-42")]),
+            )];
+            let aff = batch_affinity(&batch, &reg, "m", "1");
+            pick_worker(&inflight, &outlier, &[], aff, BalanceConfig::default())
+        };
+        assert_eq!(
+            pick("a"),
+            pick("b"),
+            "同一 affinity_key → 同一 worker（无状态确定性）"
+        );
+    }
+
+    #[test]
+    fn batch_direct_pin_requires_unanimous() {
+        let single = vec![hint_item(
+            "a",
+            meta_with_headers(&[("x-lite-worker-id", "1")]),
+        )];
+        assert_eq!(batch_direct_pin(&single), Some(1));
+
+        let conflict = vec![
+            hint_item("a", meta_with_headers(&[("x-lite-worker-id", "0")])),
+            hint_item("b", meta_with_headers(&[("x-lite-worker-id", "1")])),
+        ];
+        assert_eq!(batch_direct_pin(&conflict), None, "冲突 pin → 退回正常挑选");
+
+        let mixed = vec![
+            hint_item("a", meta_with_headers(&[("x-lite-worker-id", "1")])),
+            hint_item("b", meta_with_headers(&[])),
+        ];
+        assert_eq!(batch_direct_pin(&mixed), Some(1), "部分携带 pin → 按携带项");
+    }
+
+    #[test]
+    fn health_probe_carries_explicit_marker() {
+        // The health probe must be identifiable by an explicit marker,
+        // not by its empty body — an empty-body real request (e.g. gRPC Infer
+        // with no data) must run the model instead of being short-circuited
+        // into a fake 200.
+        let req = health_probe_request("health-m-1-0".to_string());
+        let meta = req.meta.as_ref().expect("probe must carry meta");
+        assert_eq!(
+            meta.headers.get("x-lite-probe").map(|s| s.as_str()),
+            Some("health-check"),
+        );
+        // Empty data retained: pre-marker workers still short-circuit on it.
+        match req.payload {
+            Some(pb::request::Payload::Single(s)) => assert!(s.data.is_empty()),
+            other => panic!("probe must be a Single request, got {:?}", other),
+        }
+    }
+
+    /// Register a 2-worker version (echo workers reply with their own tags, so
+    /// the landing worker is identifiable).
+    async fn two_worker_queue(name: &str) -> (InferenceQueue, Arc<OutlierState>) {
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(2));
+        let mut clients: Vec<Arc<dyn WorkerTransport>> = Vec::new();
+        for (i, tag) in [b"w0".as_slice(), b"w1".as_slice()].iter().enumerate() {
+            let endpoint = drain_test_endpoint(&format!("{name}-{i}"));
+            spawn_tagged_worker(endpoint.clone(), tag.to_vec());
+            clients.push(Arc::new(WorkerZmqClient::new(endpoint)));
+        }
+        queue.register_model("m", "1", &config, vec![], clients, outlier.clone(), None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (queue, outlier)
+    }
+
+    /// PAIR worker: reply to each request with a Single whose data is the tag
+    /// (used to identify the landing worker).
+    fn spawn_tagged_worker(endpoint: String, tag: Vec<u8>) -> std::thread::JoinHandle<()> {
+        use prost::Message;
+        std::thread::spawn(move || {
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("worker socket");
+            s.connect(&endpoint).expect("worker connect");
+            let _ = s.set_rcvtimeo(5000);
+            while let Ok(bytes) = s.recv_bytes(0) {
+                let req = match pb::Request::decode(bytes.as_slice()) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let resp = pb::Response {
+                    uid: req.uid,
+                    payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                        data: Bytes::from(tag.clone()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                if s.send(resp.encode_to_vec(), 0).is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn try_submit_rejects_direct_pin_out_of_range() {
+        let (queue, _outlier) = two_worker_queue("pin-range").await;
+        let item = hint_item("p", meta_with_headers(&[("x-lite-worker-id", "5")]));
+        let err = queue.try_submit("m", "1", item).unwrap_err();
+        assert!(
+            matches!(err, QueueError::InvalidWorker { .. }),
+            "pin 到不存在的 worker → InvalidWorker，got {err:?}"
+        );
+        // A rejection consumes no queue capacity/count — a subsequent valid
+        // submission must succeed.
+        let ok = hint_item("ok", meta_with_headers(&[]));
+        assert!(queue.try_submit("m", "1", ok).is_ok());
+    }
+
+    #[tokio::test]
+    async fn try_submit_rejects_direct_pin_to_ejected_worker() {
+        let (queue, outlier) = two_worker_queue("pin-ejected").await;
+        for _ in 0..EjectionConfig::default().error_threshold {
+            outlier.record_error(1);
+        }
+        assert!(outlier.is_ejected(1), "setup: worker 1 ejected");
+
+        let item = hint_item("p", meta_with_headers(&[("x-lite-worker-id", "1")]));
+        let err = queue.try_submit("m", "1", item).unwrap_err();
+        assert!(
+            matches!(err, QueueError::InvalidWorker { .. }),
+            "pin 已剔除 worker → InvalidWorker"
+        );
+
+        // Pinning a healthy worker is still allowed.
+        let ok = hint_item("ok", meta_with_headers(&[("x-lite-worker-id", "0")]));
+        assert!(queue.try_submit("m", "1", ok).is_ok());
+    }
+
+    #[tokio::test]
+    async fn dispatch_honors_direct_worker_pin() {
+        let (queue, _outlier) = two_worker_queue("pin-dispatch").await;
+        for (pin, want) in [(1u32, b"w1".as_slice()), (0, b"w0".as_slice())] {
+            let (item, rx) = hint_item_rx(
+                "p",
+                meta_with_headers(&[("x-lite-worker-id", &pin.to_string())]),
+            );
+            queue.try_submit("m", "1", item).unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("response in time")
+                .expect("channel open");
+            let data = match resp.payload {
+                Some(pb::response::Payload::Single(s)) => s.data,
+                other => panic!("expected Single, got {other:?}"),
+            };
+            assert_eq!(data, want, "pin={pin} must land on worker {pin}");
+        }
+    }
+
+    // ===== Key pre-computation tests =====
+
+    /// Dead-waiter dispatch: when the gateway's
+    /// per-request deadline fires first (http/handlers/inference.rs drops
+    /// response_rx on timeout), the QueueItem stays queued and is STILL
+    /// dispatched — a dead item occupies a max_batch_size slot, the worker
+    /// executes it, and the result send fails silently (let _ = at the
+    /// dispatch site). queue_timeout=Reject measures enqueue AGE, so any
+    /// client deadline shorter than it still dispatches dead requests. The
+    /// collector must prune items whose waiter is gone
+    /// (response_tx.is_closed()) BEFORE dispatch — the same
+    /// "don't burn worker compute on dead clients" contract the CbRemove
+    /// sweep enforces on the ZMQ side.
+    #[tokio::test]
+    async fn collector_must_not_dispatch_items_whose_waiter_timed_out() {
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(1));
+        let endpoint = drain_test_endpoint("dead-waiter-0");
+        let received = spawn_recording_worker(endpoint.clone());
+        let client = Arc::new(WorkerZmqClient::new(endpoint));
+        queue.register_model("m", "1", &config, vec![], vec![client], outlier, None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // A's waiter goes away (gateway deadline) before the collector
+        // dispatches it. try_submit is sync and this is a current-thread
+        // runtime, so the collector cannot interleave between the submit
+        // and the drop — the item is provably dead-waiter at dispatch time.
+        let (dead, dead_rx) = hint_item_rx("dead", meta_with_headers(&[]));
+        queue.try_submit("m", "1", dead).unwrap();
+        drop(dead_rx);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let (live, live_rx) = hint_item_rx("live", meta_with_headers(&[]));
+        queue.try_submit("m", "1", live).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), live_rx)
+            .await
+            .expect("live request answered in time")
+            .expect("live channel open");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let got = received.lock().unwrap().clone();
+        assert!(
+            got.iter().any(|u| u == "live"),
+            "the live request must be dispatched; received: {got:?}"
+        );
+        assert!(
+            !got.iter().any(|u| u == "dead"),
+            "the dead-waiter item must be pruned before dispatch, not executed \
+             by the worker; received: {got:?}"
+        );
+    }
+
+    /// PAIR worker: records every received uid, replies with an empty Single.
+    pub(super) fn spawn_recording_worker(endpoint: String) -> Arc<std::sync::Mutex<Vec<String>>> {
+        use prost::Message;
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = received.clone();
+        std::thread::spawn(move || {
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("worker socket");
+            s.connect(&endpoint).expect("worker connect");
+            let _ = s.set_rcvtimeo(5000);
+            while let Ok(bytes) = s.recv_bytes(0) {
+                let req = match pb::Request::decode(bytes.as_slice()) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                rec.lock().unwrap().push(req.uid.clone());
+                let resp = pb::Response {
+                    uid: req.uid,
+                    payload: Some(pb::response::Payload::Single(pb::SingleResponse::default())),
+                    ..Default::default()
+                };
+                if s.send(resp.encode_to_vec(), 0).is_err() {
+                    return;
+                }
+            }
+        });
+        received
+    }
+
+    #[tokio::test]
+    async fn test_register_model_aborts_old_collector() {
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            ..Default::default()
+        };
+
+        let outlier = Arc::new(OutlierState::new(0));
+        queue.register_model("test_model", "1", &config, vec![], vec![], outlier, None);
+        let first_handle = queue
+            .queues
+            .get(&model_version_key("test_model", "1"))
+            .unwrap()
+            .collector
+            .clone();
+        assert!(!first_handle.is_finished());
+
+        // Re-register should abort the first collector
+        let outlier = Arc::new(OutlierState::new(0));
+        queue.register_model("test_model", "1", &config, vec![], vec![], outlier, None);
+        let second_handle = queue
+            .queues
+            .get(&model_version_key("test_model", "1"))
+            .unwrap()
+            .collector
+            .clone();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            first_handle.is_finished(),
+            "old collector should be aborted"
+        );
+        assert!(
+            !second_handle.is_finished(),
+            "new collector should still be running"
+        );
+    }
+
+    // ===== Graceful drain tests =====
+
+    /// Spawn a PAIR-socket worker that answers every unary request with a
+    /// Single Error carrying the given numeric `status_code` — a
+    /// deterministic request-level failure (e.g. the model rejected a
+    /// malformed payload with BadRequestError).
+    fn spawn_status_code_worker(endpoint: String, status_code: i32) -> std::thread::JoinHandle<()> {
+        use prost::Message;
+        std::thread::spawn(move || {
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("worker socket");
+            s.connect(&endpoint).expect("worker connect");
+            let _ = s.set_rcvtimeo(5000);
+            while let Ok(bytes) = s.recv_bytes(0) {
+                let req = match pb::Request::decode(bytes.as_slice()) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let resp = pb::Response {
+                    uid: req.uid,
+                    payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                        status: Some(pb::Status {
+                            code: "Error".to_string(),
+                            message: "bad request".to_string(),
+                        }),
+                        status_code,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                if s.send(resp.encode_to_vec(), 0).is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    pub(super) fn drain_test_endpoint(name: &str) -> String {
+        #[cfg(unix)]
+        {
+            format!(
+                "ipc://{}",
+                std::env::temp_dir()
+                    .join(format!(
+                        "lite-server-dq-{}-{}.sock",
+                        name,
+                        std::process::id()
+                    ))
+                    .display()
+            )
+        }
+        #[cfg(windows)]
+        {
+            format!("tcp://127.0.0.1:{}", 34000 + std::process::id() % 1000)
+        }
+    }
+
+    /// Spawn a PAIR-socket worker that answers every unary request with an
+    /// empty Single response after `delay` (simulating in-flight work).
+    fn spawn_echo_worker(endpoint: String, delay: Duration) -> std::thread::JoinHandle<()> {
+        use prost::Message;
+        std::thread::spawn(move || {
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("worker socket");
+            s.connect(&endpoint).expect("worker connect");
+            let _ = s.set_rcvtimeo(5000);
+            while let Ok(bytes) = s.recv_bytes(0) {
+                let req = match pb::Request::decode(bytes.as_slice()) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                std::thread::sleep(delay);
+                let resp = pb::Response {
+                    uid: req.uid,
+                    payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                        data: Bytes::new(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                if s.send(resp.encode_to_vec(), 0).is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn test_begin_drain_rejects_new_but_completes_inflight() {
+        let endpoint = drain_test_endpoint("drain");
+        let _worker = spawn_echo_worker(endpoint.clone(), Duration::from_millis(300));
+
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(1));
+        let client = Arc::new(WorkerZmqClient::new(endpoint));
+        queue.register_model("m", "1", &config, vec![], vec![client], outlier, None);
+        // Let the PAIR connect establish.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Submit a request; the echo worker holds it ~300ms.
+        let (resp_tx, resp_rx) = oneshot::channel();
+        queue
+            .try_submit(
+                "m",
+                "1",
+                QueueItem {
+                    uid: "inflight".to_string(),
+                    data: Bytes::new(),
+                    meta: None,
+                    response_tx: resp_tx,
+                    inflight_guard: None,
+                    enqueued_at: Instant::now(),
+                    is_warmup: false,
+                    queue_depth_guard: None,
+                    request_span: None,
+                    cancellation: None,
+                },
+            )
+            .unwrap();
+
+        // Drain: new submissions are rejected immediately...
+        let drain = queue.begin_drain("m", "1").expect("queue must exist");
+        let (late_tx, _late_rx) = oneshot::channel();
+        let err = queue
+            .try_submit(
+                "m",
+                "1",
+                QueueItem {
+                    uid: "late".to_string(),
+                    data: Bytes::new(),
+                    meta: None,
+                    response_tx: late_tx,
+                    inflight_guard: None,
+                    enqueued_at: Instant::now(),
+                    is_warmup: false,
+                    queue_depth_guard: None,
+                    request_span: None,
+                    cancellation: None,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, QueueError::NotFound));
+
+        // ...while the in-flight request still gets its real response.
+        tokio::time::timeout(Duration::from_secs(5), drain.wait_idle())
+            .await
+            .expect("in-flight request must drain");
+        let resp = tokio::time::timeout(Duration::from_secs(1), resp_rx)
+            .await
+            .expect("response must arrive promptly after drain")
+            .expect("in-flight response channel must not be dropped");
+        assert!(matches!(
+            resp.payload,
+            Some(pb::response::Payload::Single(_))
+        ));
+        drain.abort();
+    }
+
+    #[tokio::test]
+    async fn test_begin_drain_idle_queue_drains_immediately() {
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(0));
+        queue.register_model("m", "1", &config, vec![], vec![], outlier, None);
+
+        let drain = queue.begin_drain("m", "1").expect("queue must exist");
+        tokio::time::timeout(Duration::from_millis(500), drain.wait_idle())
+            .await
+            .expect("idle queue must drain immediately");
+
+        // Draining an unknown version yields no handle.
+        assert!(queue.begin_drain("m", "2").is_none());
+        drain.abort();
+    }
+
+    #[tokio::test]
+    async fn test_drain_abort_stops_collector() {
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+
+        let outlier = Arc::new(OutlierState::new(0));
+        queue.register_model("test_model", "1", &config, vec![], vec![], outlier, None);
+        let handle = queue
+            .queues
+            .get(&model_version_key("test_model", "1"))
+            .unwrap()
+            .collector
+            .clone();
+        assert!(!handle.is_finished());
+
+        let drain = queue
+            .begin_drain("test_model", "1")
+            .expect("queue must exist");
+        drain.abort();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            handle.is_finished(),
+            "collector should be aborted after drain abort"
+        );
+    }
+
+    // ===== Bytes-based zero-copy tests =====
+
+    #[test]
+    fn test_queue_item_data_is_bytes() {
+        // QueueItem.data should be Bytes, not Vec<u8>
+        let data = Bytes::from(vec![1u8, 2, 3, 4]);
+        let (tx, _rx) = oneshot::channel();
+        let item = QueueItem {
+            uid: "test".to_string(),
+            data: data.clone(),
+            meta: None,
+            response_tx: tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        };
+        // Bytes::clone shares the same underlying buffer
+        let cloned_data = item.data.clone();
+        assert_eq!(
+            item.data.as_ptr(),
+            cloned_data.as_ptr(),
+            "Bytes::clone should share the same buffer (zero-copy)"
+        );
+    }
+
+    #[test]
+    fn test_bytes_clone_is_refcount_not_data_copy() {
+        // Cloning Bytes should NOT copy the underlying data
+        let payload = vec![0u8; 4096]; // 4KB payload
+        let data = Bytes::from(payload);
+        let ptr = data.as_ptr();
+
+        // Simulate what send_batch does: clone N times for batch items
+        let clones: Vec<Bytes> = (0..10).map(|_| data.clone()).collect();
+
+        for (i, clone) in clones.iter().enumerate() {
+            assert_eq!(
+                clone.as_ptr(),
+                ptr,
+                "clone[{}] should share the same buffer, not copy",
+                i
+            );
+        }
+        // All clones + original share the same refcount
+        assert_eq!(data.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn test_bytes_to_vec_for_protobuf() {
+        // Bytes must be convertible to Vec<u8> for prost-generated proto types
+        let data = Bytes::from(vec![10u8, 20, 30]);
+        let vec_data: Vec<u8> = data.to_vec();
+        assert_eq!(vec_data, vec![10, 20, 30]);
+
+        // Verify it works with SingleRequest.data: Bytes
+        let single = pb::SingleRequest { data: data.clone() };
+        assert_eq!(single.data, Bytes::from_static(&[10, 20, 30]));
+    }
+
+    #[test]
+    fn test_queue_item_with_meta_bytes_shares_buffer() {
+        // When QueueItem has both data and meta.payload pointing to same Bytes,
+        // cloning should not duplicate the payload
+        let payload_bytes = Bytes::from(vec![1u8; 1024]);
+        let (tx, _rx) = oneshot::channel();
+
+        let meta = Arc::new(pb::RequestMeta {
+            route: "/infer".to_string(),
+            headers: Default::default(),
+            client_ip: "127.0.0.1".to_string(),
+            request_id: "req-1".to_string(),
+            timestamp_ns: 0,
+            payload: payload_bytes.clone(),
+            ..Default::default()
+        });
+
+        let item = QueueItem {
+            uid: "u1".to_string(),
+            data: payload_bytes.clone(),
+            meta: Some(meta),
+            response_tx: tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        };
+
+        // Cloning the item's data is zero-copy
+        let data_clone = item.data.clone();
+        assert_eq!(item.data.as_ptr(), data_clone.as_ptr());
+
+        // Cloning meta is also zero-copy (Arc refcount)
+        let meta_clone = item.meta.clone();
+        let meta_ptr = item.meta.as_ref().unwrap().as_ref() as *const pb::RequestMeta;
+        let clone_ptr = meta_clone.as_ref().unwrap().as_ref() as *const pb::RequestMeta;
+        assert_eq!(meta_ptr, clone_ptr);
+    }
+
+    #[test]
+    fn test_bytes_from_bytes_is_zero_copy_equivalent_to_clone() {
+        // bytes::Bytes::from(Bytes) should be a zero-copy refcount bump,
+        // equivalent to .clone(). Proves the redundant wrapper is harmless but unnecessary.
+        let payload = Bytes::from(vec![0u8; 512]);
+        let via_from = payload.clone();
+        let via_clone = payload.clone();
+
+        // Both share the same underlying buffer
+        assert_eq!(payload.as_ptr(), via_from.as_ptr());
+        assert_eq!(payload.as_ptr(), via_clone.as_ptr());
+        // They are logically equal
+        assert_eq!(via_from, via_clone);
+    }
+
+    #[tokio::test]
+    async fn test_batch_send_with_bytes_data() {
+        // Full integration: QueueItem with Bytes flows through the priority
+        // channel and send_batch builds correct protobuf request without data
+        // corruption.
+        let (tx, rx) = priority_channel(10);
+
+        let payload = Bytes::from(r#"{"input":"hello"}"#.as_bytes().to_vec());
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let item = QueueItem {
+            uid: "req-1".to_string(),
+            data: payload.clone(),
+            meta: None,
+            response_tx: resp_tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        };
+        tx.try_send(item, 0).unwrap();
+
+        // Receive and verify data integrity
+        let received = rx.recv().await.unwrap();
+        assert_eq!(received.data, payload);
+        assert_eq!(received.uid, "req-1");
+
+        // Build proto request from Bytes data (simulates send_batch logic)
+        let proto_data = received.data.clone();
+        let single = pb::SingleRequest { data: proto_data };
+        assert_eq!(
+            single.data,
+            Bytes::from_static(r#"{"input":"hello"}"#.as_bytes())
+        );
+
+        // Send a mock response
+        let _ = received.response_tx.send(pb::Response {
+            uid: "req-1".to_string(),
+            payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                data: Bytes::from_static(b"ok"),
+                headers: Default::default(),
+                status: Some(pb::Status {
+                    code: "Ok".to_string(),
+                    message: String::new(),
+                }),
+
+                ..Default::default()
+            })),
+            metrics: None,
+        });
+
+        let resp = resp_rx.await.unwrap();
+        assert_eq!(resp.uid, "req-1");
+    }
+
+    // ===== batch_item_to_single_response: per-item field propagation =====
+
+    #[test]
+    fn test_batch_item_to_single_propagates_per_item_fields() {
+        // A batch item carrying its own status_code / media_type / headers
+        // (e.g. early 400 from before_decode_request, custom headers from after_encode_response)
+        // must reach the caller's SingleResponse intact.
+        let headers = std::collections::HashMap::from([("x-item".to_string(), "bad".to_string())]);
+        let item = pb::BatchItemResponse {
+            uid: "u1".to_string(),
+            data: Bytes::from_static(b"{\"error\":\"bad\"}"),
+            status: Some(pb::Status {
+                code: "Ok".to_string(),
+                message: String::new(),
+            }),
+            status_code: 400,
+            media_type: "text/html".to_string(),
+            headers,
+        };
+
+        let resp = batch_item_to_single_response("u1".to_string(), Some(&item), None);
+        let Some(pb::response::Payload::Single(single)) = resp.payload else {
+            panic!("expected Single payload");
+        };
+        assert_eq!(single.status.unwrap().code, "Ok");
+        assert_eq!(single.status_code, 400);
+        assert_eq!(single.media_type, "text/html");
+        assert_eq!(
+            single.headers.get("x-item").map(|s| s.as_str()),
+            Some("bad")
+        );
+        assert_eq!(single.data, Bytes::from_static(b"{\"error\":\"bad\"}"));
+    }
+
+    #[test]
+    fn test_batch_item_to_single_missing_item_is_error() {
+        // A uid absent from the worker's BatchResponse maps to an Error
+        // SingleResponse (and must not inherit batch metrics).
+        let resp = batch_item_to_single_response("u2".to_string(), None, None);
+        let Some(pb::response::Payload::Single(single)) = resp.payload else {
+            panic!("expected Single payload");
+        };
+        let status = single.status.unwrap();
+        assert_eq!(status.code, "Error");
+        assert_eq!(status.message, "missing in batch response");
+        assert!(resp.metrics.is_none());
+    }
+
+    // ===== Arc<RequestMeta> zero-copy tests =====
+
+    #[test]
+    fn test_queue_item_meta_is_arc() {
+        // QueueItem.meta should be Option<Arc<RequestMeta>>, not Option<RequestMeta>
+        let meta = pb::RequestMeta {
+            route: "/infer".to_string(),
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("content-type".to_string(), "application/json".to_string());
+                h
+            },
+            client_ip: "127.0.0.1".to_string(),
+            request_id: "req-1".to_string(),
+            timestamp_ns: 1234567890,
+            payload: Bytes::from_static(&[1u8, 2, 3]),
+            ..Default::default()
+        };
+        let (tx, _rx) = oneshot::channel();
+        let item = QueueItem {
+            uid: "test".to_string(),
+            data: Bytes::new(),
+            meta: Some(Arc::new(meta)),
+            response_tx: tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        };
+        // Cloning meta should be a refcount bump, not a deep copy
+        let meta_clone = item.meta.clone();
+        let meta_ptr = item.meta.as_ref().unwrap().as_ref() as *const pb::RequestMeta;
+        let clone_ptr = meta_clone.as_ref().unwrap().as_ref() as *const pb::RequestMeta;
+        assert_eq!(
+            meta_ptr, clone_ptr,
+            "Arc<RequestMeta> clone should share the same allocation"
+        );
+    }
+
+    #[test]
+    fn test_arc_meta_batch_clone_is_cheap() {
+        // Simulates send_batch batch path: N items share meta via Arc
+        let meta = Arc::new(pb::RequestMeta {
+            route: "/infer".to_string(),
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                for i in 0..50 {
+                    h.insert(format!("header-{}", i), format!("value-{}", i));
+                }
+                h
+            },
+            client_ip: "10.0.0.1".to_string(),
+            request_id: "req-batch".to_string(),
+            timestamp_ns: 9999999,
+            payload: Bytes::from(vec![0u8; 4096]), // 4KB payload
+            ..Default::default()
+        });
+
+        // Simulate batch items each holding Arc<RequestMeta>
+        let items: Vec<(String, Arc<pb::RequestMeta>)> = (0..100)
+            .map(|i| (format!("uid-{}", i), Arc::clone(&meta)))
+            .collect();
+
+        // All should share the same allocation
+        let ptr = meta.as_ref() as *const pb::RequestMeta;
+        for (uid, item_meta) in &items {
+            assert_eq!(
+                item_meta.as_ref() as *const pb::RequestMeta,
+                ptr,
+                "batch item {} should share meta via Arc",
+                uid
+            );
+        }
+    }
+
+    // ===== Outlier Detection tests =====
+
+    #[tokio::test]
+    async fn test_outlier_eject_after_consecutive_errors() {
+        let outlier = OutlierState::new(3);
+        // Not ejected initially
+        assert!(!outlier.is_ejected(0));
+
+        // Below threshold — not ejected
+        outlier.record_error(0);
+        outlier.record_error(0);
+        assert!(!outlier.is_ejected(0));
+
+        // At threshold — ejected
+        outlier.record_error(0);
+        assert!(outlier.is_ejected(0));
+    }
+
+    #[test]
+    fn test_outlier_never_ejects_when_threshold_zero() {
+        // ejection_error_threshold == 0 disables outlier ejection entirely.
+        let cfg = EjectionConfig {
+            error_threshold: 0,
+            timeout: Duration::from_secs(30),
+            max_percent: 50,
+            max_timeout: Duration::from_secs(300),
+            recycle_max_percent: 10,
+        };
+        let outlier = OutlierState::with_config(2, &cfg);
+        for _ in 0..10 {
+            assert!(!outlier.record_error(0), "threshold 0 must never eject");
+        }
+        assert!(!outlier.is_ejected(0));
+    }
+
+    #[test]
+    fn test_outlier_ejects_at_configured_threshold() {
+        // the threshold is configurable (here 2, not the default 3).
+        let cfg = EjectionConfig {
+            error_threshold: 2,
+            timeout: Duration::from_secs(30),
+            max_percent: 50,
+            max_timeout: Duration::from_secs(300),
+            recycle_max_percent: 10,
+        };
+        let outlier = OutlierState::with_config(1, &cfg);
+        assert!(!outlier.record_error(0)); // 1st error, below threshold 2
+        assert!(outlier.record_error(0)); // 2nd error → eject
+        assert!(outlier.is_ejected(0));
+    }
+
+    #[test]
+    fn test_outlier_consecutive_errors_accessor() {
+        let outlier = OutlierState::new(2);
+        assert_eq!(outlier.consecutive_errors(0), 0);
+        outlier.record_error(0);
+        outlier.record_error(0);
+        assert_eq!(outlier.consecutive_errors(0), 2);
+        outlier.record_success(0);
+        assert_eq!(outlier.consecutive_errors(0), 0);
+        // Unknown index reads as 0 rather than panicking.
+        assert_eq!(outlier.consecutive_errors(99), 0);
+    }
+
+    #[test]
+    fn test_outlier_reset_clears_count_and_ejection() {
+        // Used when a worker's process is replaced: the new process must
+        // start with neither an error history nor an ejection.
+        let outlier = OutlierState::new(1);
+        outlier.record_error(0);
+        outlier.record_error(0);
+        outlier.record_error(0);
+        assert!(outlier.is_ejected(0));
+        outlier.reset(0);
+        assert!(!outlier.is_ejected(0));
+        assert_eq!(outlier.consecutive_errors(0), 0);
+        // Unknown index is a no-op.
+        outlier.reset(99);
+    }
+
+    #[test]
+    fn test_outlier_reset_error_count_keeps_ejection() {
+        // After a kill signal is sent, the count is throttled but the dead
+        // slot must stay ejected until the replacement proves healthy.
+        let outlier = OutlierState::new(1);
+        outlier.record_error(0);
+        outlier.record_error(0);
+        outlier.record_error(0);
+        assert!(outlier.is_ejected(0));
+        outlier.reset_error_count(0);
+        assert_eq!(outlier.consecutive_errors(0), 0);
+        assert!(
+            outlier.is_ejected(0),
+            "ejection must survive error-count reset"
+        );
+    }
+
+    // ===== Circuit breaker: exponential backoff + half-open probes =====
+
+    /// Short-timeout breaker config: threshold=1 ejects immediately. base 200ms /
+    /// cap 2000ms (not 60ms: half-open/backoff tests use real sleeps, and a 60ms
+    /// base with an 80ms sleep leaves only 20ms of margin; macOS CI timer jitter
+    /// flips boundary assertions. A 200ms base leaves ~100ms, which is stable).
+    fn breaker_cfg() -> EjectionConfig {
+        EjectionConfig {
+            error_threshold: 1,
+            timeout: Duration::from_millis(200),
+            max_percent: 50,
+            max_timeout: Duration::from_millis(2_000),
+            recycle_max_percent: 10,
+        }
+    }
+
+    #[test]
+    fn half_open_probe_failure_reopens_with_longer_backoff() {
+        // A failed half-open probe must re-open the circuit with a LONGER
+        // (exponential) backoff: the ejection series increments, so
+        // backoff(series) doubles. Assert the series + backoff VALUE directly
+        // — the old sleep-based "still ejected at 2×base / half-open after
+        // 2×base" checks flaked on macOS CI (>30% timer variance). Only the
+        // half-open TRANSITION uses a real sleep (one timing point, generous
+        // margin) and it was reliable across CI runs.
+        let outlier = OutlierState::with_config(1, &breaker_cfg());
+        outlier.record_error(0); // threshold 1 → eject, series 1, backoff = base
+        assert!(outlier.is_ejected(0));
+        assert_eq!(
+            outlier.workers[0].ejection_series.load(Ordering::Relaxed),
+            1
+        );
+
+        std::thread::sleep(Duration::from_millis(300)); // > 200ms base → half-open
+        assert!(!outlier.is_ejected(0), "退避期满 → 半开（可试探）");
+
+        // A failed half-open probe re-opens immediately (without waiting for
+        // the threshold); series 1→2, so the backoff doubles.
+        assert!(
+            outlier.record_error(0),
+            "half-open probe failure is a new ejection event"
+        );
+        assert!(outlier.is_ejected(0));
+        assert_eq!(
+            outlier.workers[0].ejection_series.load(Ordering::Relaxed),
+            2,
+            "half-open probe failure doubles the backoff series"
+        );
+        assert_eq!(
+            outlier.backoff(2),
+            outlier.backoff(1) * 2,
+            "backoff(2) is exactly 2× backoff(1) — exponential, not capped here"
+        );
+    }
+
+    #[test]
+    fn half_open_probe_success_closes_and_resets_backoff_series() {
+        // Assert the series counter directly (timing-free) instead of via
+        // wall-clock sleeps — see half_open_probe_failure_reopens_with_longer_backoff.
+        let outlier = OutlierState::with_config(1, &breaker_cfg());
+        outlier.record_error(0);
+        assert_eq!(
+            outlier.workers[0].ejection_series.load(Ordering::Relaxed),
+            1
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!outlier.is_ejected(0)); // half-open
+
+        outlier.record_success(0); // probe succeeds → close + reset the series
+        assert!(!outlier.is_ejected(0));
+        assert_eq!(outlier.consecutive_errors(0), 0);
+        assert_eq!(
+            outlier.workers[0].ejection_series.load(Ordering::Relaxed),
+            0,
+            "success closes the circuit and resets the backoff series"
+        );
+
+        // Series is reset: the next ejection returns to series 1 (base
+        // backoff), not 2×base.
+        outlier.record_error(0);
+        assert!(outlier.is_ejected(0));
+        assert_eq!(
+            outlier.workers[0].ejection_series.load(Ordering::Relaxed),
+            1,
+            "series reset → next ejection starts at base backoff (series 1, not 2)"
+        );
+    }
+
+    #[test]
+    fn backoff_capped_at_max_timeout() {
+        let cfg = EjectionConfig {
+            error_threshold: 1,
+            timeout: Duration::from_millis(50),
+            max_percent: 50,
+            max_timeout: Duration::from_millis(120),
+            recycle_max_percent: 10,
+        };
+        let outlier = OutlierState::with_config(1, &cfg);
+        // series: 1→50ms, 2→100ms, 3→min(200,120)=120ms, 4→cap 120ms
+        for (round, expected_ms) in [50u64, 100, 120, 120].iter().enumerate() {
+            outlier.record_error(0);
+            assert!(outlier.is_ejected(0), "round {round}: must be ejected");
+            std::thread::sleep(Duration::from_millis(expected_ms + 30));
+            assert!(
+                !outlier.is_ejected(0),
+                "round {round}: after {expected_ms}ms+margin must be half-open (cap=120ms)"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_worker_success_clears_errors_without_touching_series() {
+        // Ordinary success while closed: clears consecutive errors without
+        // touching the backoff series.
+        let outlier = OutlierState::with_config(1, &breaker_cfg());
+        outlier.record_error(0);
+        assert!(outlier.is_ejected(0));
+        outlier.reset(0); // Simulate process replacement: clear everything
+        outlier.record_success(0);
+        assert!(!outlier.is_ejected(0));
+        assert_eq!(outlier.consecutive_errors(0), 0);
+    }
+
+    // ===== Health-check kill escalation =====
+
+    /// Endpoint with a bound client but no worker ever connecting — every
+    /// probe times out. Models a hung worker.
+    fn unreachable_endpoint(name: &str) -> String {
+        #[cfg(unix)]
+        {
+            format!(
+                "ipc://{}",
+                std::env::temp_dir()
+                    .join(format!(
+                        "lite-server-hc-{}-{}.sock",
+                        name,
+                        std::process::id()
+                    ))
+                    .display()
+            )
+        }
+        #[cfg(windows)]
+        {
+            format!("tcp://127.0.0.1:{}", 35000 + std::process::id() % 1000)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_health_checker_escalates_to_kill() {
+        // kill_threshold=2, ejection threshold=1: the first failed probe
+        // ejects, the second triggers a kill+respawn signal.
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            health_check_interval: 0.05,
+            health_check_timeout: 0.05,
+            health_check_kill_threshold: 2,
+            ..Default::default()
+        };
+        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        let ejection_cfg = EjectionConfig {
+            error_threshold: 1,
+            timeout: Duration::from_secs(60),
+            max_percent: 100,
+            max_timeout: Duration::from_secs(300),
+            recycle_max_percent: 10,
+        };
+        let outlier = Arc::new(OutlierState::with_config(1, &ejection_cfg));
+        let outlier_probe = outlier.clone();
+        let client = Arc::new(WorkerZmqClient::new(unreachable_endpoint("kill")));
+        queue.register_model(
+            "m",
+            "1",
+            &config,
+            vec![],
+            vec![client],
+            outlier,
+            Some(respawn_tx),
+        );
+
+        let sig = tokio::time::timeout(Duration::from_secs(10), respawn_rx.recv())
+            .await
+            .expect("kill escalation must signal respawn")
+            .expect("respawn channel must stay open");
+        assert_eq!(sig.model_name, "m");
+        assert_eq!(sig.version, "1");
+        assert_eq!(sig.worker_id, 0);
+        assert_eq!(sig.reason, "health_check");
+        assert!(
+            outlier_probe.is_ejected(0),
+            "first failure must have ejected the worker"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn should_not_probe_or_escalate_recycling_slot() {
+        // kill_threshold=1: a single failed probe would escalate — but a slot
+        // mid-rolling-recycle is dying on purpose, so probes must skip its
+        // dead window instead of accumulating phantom errors that would
+        // hard-kill the fresh replacement.
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            health_check_interval: 0.05,
+            health_check_timeout: 0.05,
+            health_check_kill_threshold: 1,
+            ..Default::default()
+        };
+        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        let outlier = Arc::new(OutlierState::new(1));
+        assert!(outlier.claim_recycle(0), "test setup: slot mid-recycle");
+        let outlier_probe = outlier.clone();
+        let client = Arc::new(WorkerZmqClient::new(unreachable_endpoint("recycling")));
+        queue.register_model(
+            "m",
+            "1",
+            &config,
+            vec![],
+            vec![client],
+            outlier,
+            Some(respawn_tx),
+        );
+
+        let result = tokio::time::timeout(Duration::from_millis(500), respawn_rx.recv()).await;
+        assert!(
+            result.is_err(),
+            "a recycling slot must never escalate to kill"
+        );
+        assert_eq!(
+            outlier_probe.consecutive_errors(0),
+            0,
+            "probes skip the recycling dead window — no phantom errors"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_health_checker_no_kill_when_threshold_zero() {
+        // kill_threshold=0 (default) — failures eject but never respawn.
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            health_check_interval: 0.05,
+            health_check_timeout: 0.05,
+            health_check_kill_threshold: 0,
+            ..Default::default()
+        };
+        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        let outlier = Arc::new(OutlierState::new(1));
+        let client = Arc::new(WorkerZmqClient::new(unreachable_endpoint("nokill")));
+        queue.register_model(
+            "m",
+            "1",
+            &config,
+            vec![],
+            vec![client],
+            outlier,
+            Some(respawn_tx),
+        );
+
+        let result = tokio::time::timeout(Duration::from_millis(500), respawn_rx.recv()).await;
+        assert!(
+            result.is_err(),
+            "kill_threshold=0 must never signal respawn"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rn7_kill_escalation_must_cap_at_three_consecutive_kills() {
+        // A slow-starting worker (startup longer than threshold x probe
+        // interval) is repeatedly killed and respawned with no cap on
+        // consecutive kill signals. The planned fix caps escalation at 3
+        // consecutive kills, then gives up with a warning. This test pins the
+        // cap: 10 failure rounds must produce at most 3 respawn signals.
+        let outlier = OutlierState::new(1);
+        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        const KILL_THRESHOLD: usize = 3;
+        let mut received = 0;
+        for _ in 0..10 {
+            for _ in 0..KILL_THRESHOLD {
+                outlier.record_error(0);
+            }
+            escalate_to_kill(
+                &outlier,
+                0,
+                KILL_THRESHOLD,
+                &Some(respawn_tx.clone()),
+                "m",
+                "1",
+            )
+            .await;
+            // Drain per round: channel capacity (8) is smaller than the 10
+            // rounds, so an undrained send would block forever.
+            while let Ok(sig) = respawn_rx.try_recv() {
+                assert_eq!(sig.model_name, "m");
+                assert_eq!(sig.version, "1");
+                assert_eq!(sig.worker_id, 0);
+                assert_eq!(sig.reason, "health_check");
+                received += 1;
+            }
+        }
+        assert!(
+            received <= 3,
+            "respawn signals must be capped at 3 consecutive kills, got {received}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_record_error_returns_true_only_on_new_ejection() {
+        // Callers use the return value to record the per-(model, version)
+        // ejection metric exactly once per ejection.
+        let outlier = OutlierState::new(1);
+        assert!(!outlier.record_error(0), "below threshold");
+        assert!(!outlier.record_error(0), "below threshold");
+        assert!(outlier.record_error(0), "third consecutive error ejects");
+        assert!(
+            !outlier.record_error(0),
+            "already ejected — not a new ejection"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_outlier_success_resets_error_count() {
+        let outlier = OutlierState::new(2);
+        outlier.record_error(0);
+        outlier.record_error(0);
+        // Reset by success
+        outlier.record_success(0);
+        // Need 3 more errors to eject
+        outlier.record_error(0);
+        outlier.record_error(0);
+        assert!(!outlier.is_ejected(0), "should not eject after reset");
+        outlier.record_error(0);
+        assert!(
+            outlier.is_ejected(0),
+            "should eject after 3 consecutive errors post-reset"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_outlier_active_count() {
+        let outlier = OutlierState::new(3);
+        assert_eq!(outlier.active_count(), 3);
+
+        // Eject one worker
+        for _ in 0..3 {
+            outlier.record_error(0);
+        }
+        assert_eq!(outlier.active_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_outlier_max_ejection_percent() {
+        // 4 workers, max 50% ejection = max 2 ejected
+        let outlier = OutlierState::new(4);
+
+        // Eject workers 0 and 1
+        for i in 0..2 {
+            for _ in 0..3 {
+                outlier.record_error(i);
+            }
+        }
+        assert!(outlier.is_ejected(0));
+        assert!(outlier.is_ejected(1));
+
+        // Worker 2 should NOT be ejected (at max)
+        for _ in 0..3 {
+            outlier.record_error(2);
+        }
+        assert!(
+            !outlier.is_ejected(2),
+            "should respect max_ejection_percent"
+        );
+    }
+
+    #[test]
+    fn test_outlier_survives_mutex_poison() {
+        let outlier = OutlierState::new(1);
+        // Poison the mutex by panicking while holding the lock
+        let result = std::panic::catch_unwind(|| {
+            let _guard = outlier.workers[0].ejected.lock().unwrap();
+            panic!("intentional panic to poison mutex");
+        });
+        assert!(result.is_err(), "should have panicked");
+
+        // After poisoning, is_ejected should NOT panic
+        assert!(
+            !outlier.is_ejected(0),
+            "is_ejected should survive mutex poison"
+        );
+        // active_count should also not panic
+        assert_eq!(outlier.active_count(), 1);
+        // record_error -> maybe_eject should also not panic
+        outlier.record_error(0);
+        outlier.record_error(0);
+        outlier.record_error(0);
+        assert!(outlier.is_ejected(0), "should eject after threshold");
+    }
+
+    // ===== pick_worker with outlier tests =====
+
+    #[tokio::test]
+    async fn test_pick_worker_skips_ejected() {
+        let outlier = OutlierState::new(3);
+        let inflight: Vec<Arc<AtomicUsize>> =
+            (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+
+        // Eject worker 0
+        for _ in 0..3 {
+            outlier.record_error(0);
+        }
+
+        // Should skip ejected worker 0, pick 1 or 2 (both load 0)
+        let picked = pick_worker_least_loaded(&inflight, &outlier, &[]);
+        assert!(
+            picked == 1 || picked == 2,
+            "should skip ejected worker, got {}",
+            picked
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pick_worker_least_loaded_skips_ejected() {
+        let outlier = OutlierState::new(3);
+        let inflight: Vec<Arc<AtomicUsize>> = vec![
+            Arc::new(AtomicUsize::new(0)), // worker 0 — ejected
+            Arc::new(AtomicUsize::new(5)), // worker 1 — high load
+            Arc::new(AtomicUsize::new(1)), // worker 2 — low load
+        ];
+
+        // Eject worker 0
+        for _ in 0..3 {
+            outlier.record_error(0);
+        }
+
+        // Should pick worker 2 (lowest load among active)
+        let picked = pick_worker_least_loaded(&inflight, &outlier, &[]);
+        assert_eq!(picked, 2, "should pick lowest-load active worker");
+    }
+
+    #[tokio::test]
+    async fn test_pick_worker_all_ejected_falls_back() {
+        let outlier = OutlierState::new(2);
+        let inflight: Vec<Arc<AtomicUsize>> =
+            (0..2).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+
+        // Eject both workers
+        for i in 0..2 {
+            for _ in 0..3 {
+                outlier.record_error(i);
+            }
+        }
+
+        // Both ejected, but max_ejection_percent=50 means only 1 can be ejected
+        // Actually with 2 workers, max_ejected = max(2*50/100, 1) = 1
+        // So only worker 0 should be ejected, worker 1 should still be active
+        let picked = pick_worker_least_loaded(&inflight, &outlier, &[]);
+        assert_eq!(picked, 1, "second worker should still be active");
+    }
+
+    #[tokio::test]
+    async fn test_pick_worker_single_worker_ignores_outlier() {
+        let outlier = OutlierState::new(1);
+        let inflight: Vec<Arc<AtomicUsize>> = vec![Arc::new(AtomicUsize::new(0))];
+
+        // Even if ejected, single worker fast path returns 0
+        for _ in 0..3 {
+            outlier.record_error(0);
+        }
+        let picked = pick_worker_least_loaded(&inflight, &outlier, &[]);
+        assert_eq!(picked, 0, "single worker should always return 0");
+    }
+
+    // ===== Request Timeout tests =====
+
+    #[test]
+    fn test_request_timeout_zero_is_disabled() {
+        // Duration::ZERO means no timeout — verify the condition
+        let timeout = Duration::ZERO;
+        assert!(timeout.is_zero());
+        assert!(!timeout.gt(&Duration::ZERO));
+    }
+
+    #[test]
+    fn test_request_timeout_positive_is_enabled() {
+        let timeout = Duration::from_secs(30);
+        assert!(!timeout.is_zero());
+        assert!(timeout.gt(&Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn test_request_timeout_triggers_on_slow_response() {
+        // Simulate a slow ZMQ client by using tokio::time::pause
+        tokio::time::pause();
+
+        let timeout = Duration::from_millis(100);
+
+        // Simulate: timeout expires before response arrives
+        let result = tokio::time::timeout(timeout, async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok::<_, ()>(())
+        })
+        .await;
+
+        assert!(
+            result.is_err(),
+            "should timeout when response takes too long"
+        );
+    }
+
+    // ===== Per-slot rolling-recycle budget tests =====
+
+    /// Build a dispatch with per-slot budgets for budget/trigger unit tests.
+    /// `tag` keeps the (bound) client endpoints unique across parallel tests.
+    fn budget_dispatch(
+        tag: &str,
+        num_workers: usize,
+        thresholds: &[usize],
+        respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+    ) -> (Arc<BatchDispatch>, Arc<OutlierState>, Vec<Arc<AtomicUsize>>) {
+        assert_eq!(num_workers, thresholds.len());
+        // Generous stream drain: only the batch path may time out here.
+        budget_dispatch_stream_drain(tag, thresholds, respawn_tx, Duration::from_secs(5))
+    }
+
+    #[tokio::test]
+    async fn should_trigger_recycle_at_slot_threshold() {
+        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) = budget_dispatch("trig", 2, &[3, 3], Some(tx));
+
+        check_worker_budget(&dispatch, &inflight, 0, 2); // 2 < 3: below
+        assert!(
+            !outlier.is_recycling(0),
+            "below threshold: no recycle claim"
+        );
+
+        check_worker_budget(&dispatch, &inflight, 0, 1); // 3 >= 3: crossing
+        assert!(
+            outlier.is_recycling(0),
+            "crossing claims the slot for recycle"
+        );
+        assert!(
+            !outlier.is_ejected(0),
+            "recycle never opens the circuit — the status coordinator keeps the version Ready"
+        );
+        assert!(!outlier.is_recycling(1), "sibling slot stays in rotation");
+
+        let sig = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("recycle signal in time")
+            .expect("channel open");
+        assert_eq!(sig.worker_id, 0);
+        assert_eq!(sig.reason, "rolling_recycle");
+        assert!(sig.graceful, "rolling recycle must use graceful teardown");
+    }
+
+    #[tokio::test]
+    async fn should_not_trigger_before_threshold() {
+        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) = budget_dispatch("below", 2, &[5, 5], Some(tx));
+
+        check_worker_budget(&dispatch, &inflight, 0, 3);
+        assert!(!outlier.is_recycling(0));
+        assert!(rx.try_recv().is_err(), "no signal below threshold");
+    }
+
+    #[tokio::test]
+    async fn should_not_trigger_when_max_requests_zero() {
+        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) = budget_dispatch("zero", 1, &[0], Some(tx));
+
+        check_worker_budget(&dispatch, &inflight, 0, 100);
+        assert!(!outlier.is_recycling(0), "threshold 0 = disabled");
+        assert!(rx.try_recv().is_err(), "no signal when disabled");
+        assert_eq!(
+            dispatch.budgets[0].count.load(Ordering::Relaxed),
+            0,
+            "counter stays untouched when disabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_reset_slot_budget_on_trigger() {
+        let (tx, _rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, _outlier, inflight) = budget_dispatch("reset", 1, &[5], Some(tx));
+
+        check_worker_budget(&dispatch, &inflight, 0, 7);
+        assert_eq!(
+            dispatch.budgets[0].count.load(Ordering::Relaxed),
+            0,
+            "the budget re-arms from zero on trigger"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_emit_single_recycle_for_repeated_crossings_while_recycling() {
+        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, _outlier, inflight) = budget_dispatch("dedup", 1, &[2], Some(tx));
+
+        check_worker_budget(&dispatch, &inflight, 0, 2); // crossing → claim + signal
+        check_worker_budget(&dispatch, &inflight, 0, 2); // crossing again while recycling
+        check_worker_budget(&dispatch, &inflight, 0, 2);
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first signal in time");
+        assert!(
+            rx.try_recv().is_err(),
+            "an in-flight recycle must not re-signal (claim_recycle is idempotent)"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_keep_fleet_routable_when_herd_crosses_during_slow_recycle() {
+        // Production scenario: 12 workers, max_requests crossed by every slot
+        // while the first recycle's replacement is still in its 10-30s setup
+        // (its PAIR peer connects only after setup, so a send to that slot
+        // EAGAINs). The recycle ticket must keep N-1 slots routable instead
+        // of letting the herd claim every slot — the all-recycling state
+        // routed requests to a peer-less slot and surfaced model_not_ready.
+        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) = budget_dispatch("herd", 12, &[2; 12], Some(tx));
+
+        for w in 0..12 {
+            check_worker_budget(&dispatch, &inflight, w, 2); // every slot crosses
+        }
+        let recycling: Vec<usize> = (0..12).filter(|&w| outlier.is_recycling(w)).collect();
+        assert_eq!(
+            recycling.len(),
+            1,
+            "at most one slot recycles at a time, got {recycling:?}"
+        );
+        let picked = pick_worker_least_loaded(&inflight, &outlier, &[]);
+        assert!(
+            !outlier.is_recycling(picked),
+            "least-loaded must always land on an active slot while a slow recycle runs"
+        );
+
+        // The first replacement comes up; the next crossed slot takes the
+        // ticket on its retry — recycling relays slot by slot.
+        outlier.reset(recycling[0]);
+        let next = (recycling[0] + 1) % 12;
+        check_worker_budget(&dispatch, &inflight, next, 1); // already crossed: retry only
+        assert!(
+            outlier.is_recycling(next),
+            "freed ticket passes to a crossed sibling"
+        );
+
+        // Exactly two recycle signals: the initial claim and the relay.
+        for expected in [recycling[0], next] {
+            let sig = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("recycle signal in time")
+                .expect("channel open");
+            assert_eq!(sig.worker_id as usize, expected);
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "refused claims must not enqueue respawn signals"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_not_claim_when_respawn_channel_absent() {
+        let (dispatch, outlier, inflight) = budget_dispatch("nochan", 1, &[2], None);
+
+        check_worker_budget(&dispatch, &inflight, 0, 5);
+        assert!(
+            !outlier.is_recycling(0),
+            "never claim a slot no one can respawn"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_keep_crossed_budget_when_claim_is_refused() {
+        let (tx, _rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) = budget_dispatch("keep", 1, &[2], Some(tx));
+        eject(&outlier, 0); // slot ejected for another (health) reason
+
+        check_worker_budget(&dispatch, &inflight, 0, 3);
+        assert!(
+            !outlier.is_recycling(0),
+            "an ejected slot already has a recovery path — no recycle claim"
+        );
+        assert_eq!(
+            dispatch.budgets[0].count.load(Ordering::Relaxed),
+            3,
+            "a refused claim must not discard the crossed budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_log_once_when_waiting_for_recycle_ticket() {
+        let (tx, _rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) = budget_dispatch("waitlog", 2, &[2, 2], Some(tx));
+
+        check_worker_budget(&dispatch, &inflight, 0, 2); // slot 0 takes the only ticket
+        assert!(outlier.is_recycling(0));
+
+        // Slot 1 crosses: the ticket-exhausted refusal logs once...
+        let c = testkit::test_tracing::event_counts(|| {
+            check_worker_budget(&dispatch, &inflight, 1, 2);
+        });
+        assert_eq!(c.info, 1, "the first ticket-exhausted refusal must log");
+        // ...and the per-completion retries stay silent.
+        let c = testkit::test_tracing::event_counts(|| {
+            check_worker_budget(&dispatch, &inflight, 1, 2);
+        });
+        assert_eq!(c.info, 0, "retries must not flood the log");
+
+        // The ticket relays to slot 1; when slot 0 later crosses and waits
+        // on it, the one-shot guard is re-armed and logs again.
+        outlier.reset(0);
+        check_worker_budget(&dispatch, &inflight, 1, 1); // retry: claim lands
+        assert!(outlier.is_recycling(1));
+        let c = testkit::test_tracing::event_counts(|| {
+            check_worker_budget(&dispatch, &inflight, 0, 2);
+        });
+        assert_eq!(c.info, 1, "a new waiting episode must log again");
+    }
+
+    #[tokio::test]
+    async fn should_not_log_ticket_wait_when_refused_for_other_reasons() {
+        let (tx, _rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) = budget_dispatch("nowait", 2, &[2, 2], Some(tx));
+        // Slot 1 is ejected for a health reason while the ticket is FREE:
+        // its refused claim is not ticket-waiting and must stay silent.
+        eject(&outlier, 1);
+        let c = testkit::test_tracing::event_counts(|| {
+            check_worker_budget(&dispatch, &inflight, 1, 2);
+        });
+        assert_eq!(c.info, 0, "an ejected slot is not waiting on the ticket");
+    }
+
+    // ===== Recycling claim (recycle/eject separation) tests =====
+
+    #[test]
+    fn should_refuse_second_concurrent_recycle_claim() {
+        let outlier = OutlierState::new(3);
+        assert!(outlier.claim_recycle(0), "first claim wins the ticket");
+        assert!(
+            !outlier.claim_recycle(1),
+            "a second slot must not recycle while one is mid-recycle — \
+             an unbounded herd leaves routing with no active worker"
+        );
+        assert!(
+            !outlier.is_recycling(1),
+            "refused claim leaves no flag behind"
+        );
+
+        // The freed ticket lets the crossed sibling claim on its retry.
+        outlier.reset(0);
+        assert!(
+            outlier.claim_recycle(1),
+            "after the first replacement is up, the next slot may recycle"
+        );
+    }
+
+    #[test]
+    fn should_bound_concurrent_recycles_by_configured_percent() {
+        // 12 slots, 25% → cap (12 × 25 / 100).max(1) = 3, mirroring the
+        // ejection_max_percent formula.
+        let cfg = EjectionConfig {
+            recycle_max_percent: 25,
+            ..Default::default()
+        };
+        let outlier = OutlierState::with_config(12, &cfg);
+        assert!(outlier.claim_recycle(0));
+        assert!(outlier.claim_recycle(1));
+        assert!(outlier.claim_recycle(2));
+        assert!(
+            !outlier.claim_recycle(3),
+            "the percent cap refuses the 4th concurrent claim"
+        );
+        assert!(
+            !outlier.is_recycling(3),
+            "refused claim leaves no flag behind"
+        );
+        outlier.reset(0);
+        assert!(
+            outlier.claim_recycle(3),
+            "a freed ticket relays to the next crossed slot"
+        );
+    }
+
+    #[test]
+    fn should_floor_percent_cap_to_one() {
+        // 3 slots, 10% → (3 × 10 / 100) = 0 → .max(1) = 1: a tiny fleet still
+        // recycles, one slot at a time.
+        let outlier = OutlierState::new(3);
+        assert!(outlier.claim_recycle(0));
+        assert!(!outlier.claim_recycle(1));
+    }
+
+    // ===== Per-slot in-flight stream accounting =====
+    // Streaming bypasses the queue, so the batch inflight counters never see
+    // it; the recycle drain needs its own per-slot stream count.
+
+    #[test]
+    fn should_track_stream_inflight_per_slot() {
+        let outlier = OutlierState::new(2);
+        assert_eq!(outlier.stream_inflight(0), 0);
+        outlier.stream_inflight_inc(0);
+        outlier.stream_inflight_inc(0);
+        outlier.stream_inflight_inc(1);
+        assert_eq!(outlier.stream_inflight(0), 2);
+        assert_eq!(outlier.stream_inflight(1), 1);
+        outlier.stream_inflight_dec(0);
+        assert_eq!(outlier.stream_inflight(0), 1);
+    }
+
+    #[test]
+    fn should_return_zero_stream_inflight_for_unknown_slot() {
+        let outlier = OutlierState::new(1);
+        assert_eq!(outlier.stream_inflight(7), 0);
+        // Inc/dec on an unknown slot must not panic (guard against a stale
+        // worker_idx after a fleet shrink).
+        outlier.stream_inflight_inc(7);
+        outlier.stream_inflight_dec(7);
+    }
+
+    #[test]
+    fn should_saturate_stream_inflight_dec_at_zero() {
+        let outlier = OutlierState::new(1);
+        // An unpaired dec (bug) must not wrap the counter to usize::MAX —
+        // that would block the recycle drain forever.
+        outlier.stream_inflight_dec(0);
+        assert_eq!(outlier.stream_inflight(0), 0);
+    }
+
+    // ===== Stream-aware recycle drain + stream budget counting =====
+
+    /// budget_dispatch with an explicit stream drain bound (the drain tests
+    /// need it short; the default helper keeps it long enough that only the
+    /// batch path can time out).
+    fn budget_dispatch_stream_drain(
+        tag: &str,
+        thresholds: &[usize],
+        respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+        stream_drain: Duration,
+    ) -> (Arc<BatchDispatch>, Arc<OutlierState>, Vec<Arc<AtomicUsize>>) {
+        budget_dispatch_grace(tag, thresholds, respawn_tx, stream_drain, Duration::ZERO)
+    }
+
+    /// Full builder: stream drain bound + eviction grace window.
+    fn budget_dispatch_grace(
+        tag: &str,
+        thresholds: &[usize],
+        respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+        stream_drain: Duration,
+        grace: Duration,
+    ) -> (Arc<BatchDispatch>, Arc<OutlierState>, Vec<Arc<AtomicUsize>>) {
+        let outlier = Arc::new(OutlierState::new(thresholds.len()));
+        let clients = (0..thresholds.len())
+            .map(|i| {
+                crate::transport::into_transport(Arc::new(WorkerZmqClient::new(
+                    drain_test_endpoint(&format!("budget-{tag}-{i}")),
+                )))
+            })
+            .collect();
+        let dispatch = Arc::new(BatchDispatch {
+            zmq_clients: clients,
+            outlier: outlier.clone(),
+            model_name: "m".to_string(),
+            version: "1".to_string(),
+            respawn_tx,
+            budgets: thresholds
+                .iter()
+                .map(|&t| WorkerBudget {
+                    count: AtomicUsize::new(0),
+                    threshold: t,
+                    waiting_logged: AtomicBool::new(false),
+                })
+                .collect(),
+            recycle_drain_timeout: Duration::from_millis(100),
+            recycle_stream_drain_timeout: stream_drain,
+            recycle_stream_grace: grace,
+            sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(3600), 100)),
+            balance: BalanceConfig::default(),
+        });
+        let inflight = (0..thresholds.len())
+            .map(|_| Arc::new(AtomicUsize::new(0)))
+            .collect();
+        (dispatch, outlier, inflight)
+    }
+
+    /// PAIR worker that discards every frame and never replies — holds a
+    /// stream open indefinitely so the drain must wait (or evict).
+    fn spawn_silent_worker(endpoint: String) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("worker socket");
+            s.connect(&endpoint).expect("worker connect");
+            let _ = s.set_rcvtimeo(8000);
+            while s.recv_bytes(0).is_ok() {} // discard; exit when the peer is gone
+        })
+    }
+
+    /// An in-flight stream on the slot holds the recycle drain — the
+    /// respawn signal must not fire until the stream ends.
+    #[tokio::test]
+    async fn should_wait_for_inflight_streams_before_recycle_respawn() {
+        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) =
+            budget_dispatch_stream_drain("streamwait", &[1, 1], Some(tx), Duration::from_secs(5));
+        outlier.stream_inflight_inc(0);
+        check_worker_budget(&dispatch, &inflight, 0, 1); // crosses → claim + spawn
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "respawn must wait for the in-flight stream on the slot"
+        );
+        outlier.stream_inflight_dec(0);
+        let sig = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("respawn once the stream ends")
+            .expect("channel open");
+        assert_eq!(sig.worker_id, 0);
+        assert_eq!(sig.reason, "rolling_recycle");
+    }
+
+    /// The stream drain bound elapsed with a stream still in flight →
+    /// the slot's streams are evicted (client-visible terminal Error frame
+    /// naming the recycle) and the respawn proceeds.
+    #[tokio::test]
+    async fn should_evict_inflight_streams_when_stream_drain_times_out() {
+        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) =
+            budget_dispatch_stream_drain("streamto", &[1], Some(tx), Duration::from_millis(150));
+        // A silent worker holds the stream open; the route registers on send.
+        spawn_silent_worker(drain_test_endpoint("budget-streamto-0"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sid = ids::StreamId::try_new("s-evict").unwrap();
+        let open =
+            crate::streaming::build_stream_open(sid.clone(), bytes::Bytes::new(), None, false);
+        let mut chunk_rx = dispatch.zmq_clients[0]
+            .send_stream(open, sid.clone())
+            .await
+            .expect("stream opens against the silent worker");
+        outlier.stream_inflight_inc(0);
+
+        check_worker_budget(&dispatch, &inflight, 0, 1);
+
+        let frame = tokio::time::timeout(Duration::from_secs(3), chunk_rx.recv())
+            .await
+            .expect("eviction frame in time")
+            .expect("route channel open");
+        match frame.payload {
+            Some(pb::stream_response::Payload::Error(e)) => assert!(
+                e.message.contains("recycl"),
+                "the eviction reason must reach the client: {}",
+                e.message
+            ),
+            other => panic!("expected eviction Error frame, got {other:?}"),
+        }
+        let sig = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("respawn after eviction")
+            .expect("channel open");
+        assert_eq!(sig.worker_id, 0);
+    }
+
+    /// Before evicting, the slot's streams get a grace cancel
+    /// (reason=recycle + grace_ms); a stream whose model wraps up within the
+    /// window ends with its own chunk + Done — no eviction error, and the
+    /// respawn proceeds once the count drains.
+    #[tokio::test]
+    async fn should_let_stream_close_cleanly_within_recycle_grace() {
+        use prost::Message;
+        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) = budget_dispatch_grace(
+            "streamgrace",
+            &[1],
+            Some(tx),
+            Duration::from_millis(150),
+            Duration::from_secs(2),
+        );
+        // Mock worker: on the grace cancel, push a final chunk + Done (the
+        // model wrapping up within the window).
+        let endpoint = drain_test_endpoint("budget-streamgrace-0");
+        let sid_w = "s-grace".to_string();
+        std::thread::spawn(move || {
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("worker socket");
+            s.connect(&endpoint).expect("worker connect");
+            let _ = s.set_rcvtimeo(8000);
+            while let Ok(bytes) = s.recv_bytes(0) {
+                let req = match pb::Request::decode(bytes.as_slice()) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let Some(pb::request::Payload::Stream(st)) = req.payload else {
+                    continue;
+                };
+                if let Some(pb::stream_request::Action::Cancel(c)) = st.action {
+                    assert_eq!(c.reason.as_deref(), Some("recycle"));
+                    assert!(
+                        c.grace_ms.unwrap_or(0) > 0,
+                        "the grace window rides the cancel"
+                    );
+                    let mk = |payload: pb::stream_response::Payload, uid: &str| pb::Response {
+                        uid: uid.to_string(),
+                        payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+                            stream_id: sid_w.clone(),
+                            payload: Some(payload),
+                        })),
+                        metrics: None,
+                    };
+                    let chunk = mk(
+                        pb::stream_response::Payload::Chunk(pb::StreamChunkResponse {
+                            data: bytes::Bytes::from_static(b"final"),
+                            is_final: false,
+                        }),
+                        "c1",
+                    );
+                    let done = mk(
+                        pb::stream_response::Payload::Done(pb::StreamDone { metrics: None }),
+                        "d1",
+                    );
+                    let _ = s.send(chunk.encode_to_vec(), 0);
+                    let _ = s.send(done.encode_to_vec(), 0);
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sid = ids::StreamId::try_new("s-grace").unwrap();
+        let open =
+            crate::streaming::build_stream_open(sid.clone(), bytes::Bytes::new(), None, false);
+        let mut chunk_rx = dispatch.zmq_clients[0]
+            .send_stream(open, sid.clone())
+            .await
+            .expect("stream opens");
+        outlier.stream_inflight_inc(0);
+
+        check_worker_budget(&dispatch, &inflight, 0, 1);
+
+        // The client sees the wrap-up chunk + Done; the (simulated) forwarder
+        // guard releases the count on the terminal, unblocking the respawn.
+        let mut got_done = false;
+        while let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(3), chunk_rx.recv()).await
+        {
+            match f.payload {
+                Some(pb::stream_response::Payload::Done(_)) => {
+                    got_done = true;
+                    outlier.stream_inflight_dec(0);
+                    break;
+                }
+                Some(pb::stream_response::Payload::Error(e)) => {
+                    panic!("grace must not evict a wrapping-up stream: {}", e.message)
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            got_done,
+            "the model's own Done reaches the client within grace"
+        );
+        let sig = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("respawn once the count drains")
+            .expect("channel open");
+        assert_eq!(sig.worker_id, 0);
+    }
+
+    /// A stream that ignores the grace cancel (model keeps pushing past
+    /// the window) is evicted after the grace elapses — same client-visible
+    /// error frame as the no-grace path.
+    #[tokio::test]
+    async fn should_evict_stream_that_ignores_recycle_grace() {
+        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (dispatch, outlier, inflight) = budget_dispatch_grace(
+            "streamignore",
+            &[1],
+            Some(tx),
+            Duration::from_millis(150),
+            Duration::from_millis(200),
+        );
+        spawn_silent_worker(drain_test_endpoint("budget-streamignore-0"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sid = ids::StreamId::try_new("s-ignore").unwrap();
+        let open =
+            crate::streaming::build_stream_open(sid.clone(), bytes::Bytes::new(), None, false);
+        let mut chunk_rx = dispatch.zmq_clients[0]
+            .send_stream(open, sid.clone())
+            .await
+            .expect("stream opens");
+        outlier.stream_inflight_inc(0);
+
+        check_worker_budget(&dispatch, &inflight, 0, 1);
+
+        let frame = tokio::time::timeout(Duration::from_secs(4), chunk_rx.recv())
+            .await
+            .expect("eviction frame in time")
+            .expect("route channel open");
+        match frame.payload {
+            Some(pb::stream_response::Payload::Error(e)) => assert!(
+                e.message.contains("recycl"),
+                "post-grace eviction keeps the recycle reason: {}",
+                e.message
+            ),
+            other => panic!("expected eviction Error frame, got {other:?}"),
+        }
+        let sig = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("respawn after the grace window")
+            .expect("channel open");
+        assert_eq!(sig.worker_id, 0);
+    }
+
+    /// Streams count toward max_requests when the flag is
+    /// on; the second stream on the slot crosses a threshold of 2.
+    #[tokio::test]
+    async fn should_count_streams_toward_max_requests_when_enabled() {
+        let (queue, outlier, _rx) = streaming_budget_queue("scount", 2, true).await;
+        queue.record_stream_served("m", "1", 0);
+        assert!(!outlier.is_recycling(0), "first stream below threshold 2");
+        queue.record_stream_served("m", "1", 0);
+        assert!(
+            outlier.is_recycling(0),
+            "second stream crosses max_requests=2"
+        );
+    }
+
+    /// With the flag off, streams never touch the budget
+    /// (legacy behavior preserved).
+    #[tokio::test]
+    async fn should_not_count_streams_when_flag_disabled() {
+        let (queue, outlier, _rx) = streaming_budget_queue("snocount", 2, false).await;
+        for _ in 0..5 {
+            queue.record_stream_served("m", "1", 0);
+        }
+        assert!(
+            !outlier.is_recycling(0),
+            "flag off: streams never cross the budget"
+        );
+    }
+
+    // ===== max_concurrent_streams (per-version stream concurrency cap) =====
+
+    /// The cap admits up to `limit` concurrent streams and
+    /// rejects the next one; a released permit re-admits.
+    #[tokio::test]
+    async fn should_cap_concurrent_streams_per_version() {
+        let (queue, _outlier, _rx) = streaming_capped_queue("scap", 2).await;
+        let p1 = queue
+            .try_acquire_stream_permit("m", "1")
+            .expect("first stream admitted")
+            .expect("permit present for a registered version");
+        let _p2 = queue
+            .try_acquire_stream_permit("m", "1")
+            .expect("second stream admitted");
+        assert!(
+            queue.try_acquire_stream_permit("m", "1").is_err(),
+            "third concurrent stream must be rejected (429)"
+        );
+        drop(p1);
+        assert!(
+            queue.try_acquire_stream_permit("m", "1").is_ok(),
+            "a released permit re-admits a stream"
+        );
+    }
+
+    /// Limit 0 = unlimited (backward compatible).
+    #[tokio::test]
+    async fn should_not_cap_streams_when_limit_is_zero() {
+        let (queue, _outlier, _rx) = streaming_capped_queue("snocap", 0).await;
+        for _ in 0..100 {
+            let _p = queue.try_acquire_stream_permit("m", "1").expect("admitted");
+        }
+    }
+
+    /// Unknown versions are not capped (the open fails downstream anyway).
+    #[tokio::test]
+    async fn should_admit_stream_permit_for_unknown_version() {
+        let queue = InferenceQueue::new();
+        assert!(queue.try_acquire_stream_permit("nope", "1").is_ok());
+    }
+
+    /// Register a 1-worker version with a stream concurrency cap.
+    async fn streaming_capped_queue(
+        name: &str,
+        max_concurrent_streams: usize,
+    ) -> (
+        InferenceQueue,
+        Arc<OutlierState>,
+        mpsc::Receiver<RespawnSignal>,
+    ) {
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            health_check_interval: 0.0,
+            max_concurrent_streams,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(1));
+        let endpoint = drain_test_endpoint(name);
+        spawn_tagged_worker(endpoint.clone(), b"w".to_vec());
+        let clients: Vec<Arc<dyn WorkerTransport>> = vec![Arc::new(WorkerZmqClient::new(endpoint))];
+        let (tx, rx) = mpsc::channel::<RespawnSignal>(8);
+        queue.register_model(
+            "m",
+            "1",
+            &config,
+            vec![],
+            clients,
+            outlier.clone(),
+            Some(tx),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (queue, outlier, rx)
+    }
+
+    /// Register a 1-worker version whose budget counts streams per the flag.
+    async fn streaming_budget_queue(
+        name: &str,
+        max_requests: usize,
+        count_streams: bool,
+    ) -> (
+        InferenceQueue,
+        Arc<OutlierState>,
+        mpsc::Receiver<RespawnSignal>,
+    ) {
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            health_check_interval: 0.0,
+            max_requests,
+            count_streams_toward_max_requests: count_streams,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(1));
+        let endpoint = drain_test_endpoint(name);
+        spawn_tagged_worker(endpoint.clone(), b"w".to_vec());
+        let clients: Vec<Arc<dyn WorkerTransport>> = vec![Arc::new(WorkerZmqClient::new(endpoint))];
+        let (tx, rx) = mpsc::channel::<RespawnSignal>(8);
+        queue.register_model(
+            "m",
+            "1",
+            &config,
+            vec![],
+            clients,
+            outlier.clone(),
+            Some(tx),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (queue, outlier, rx)
+    }
+
+    #[test]
+    fn should_free_recycle_ticket_on_release() {
+        let outlier = OutlierState::new(2);
+        assert!(outlier.claim_recycle(0));
+        outlier.release_recycle(0);
+        assert!(
+            outlier.claim_recycle(1),
+            "a failed recycle returns the ticket so the herd can proceed"
+        );
+    }
+
+    #[test]
+    fn should_claim_recycle_only_once() {
+        let outlier = OutlierState::new(2);
+        assert!(outlier.claim_recycle(0), "first claim wins");
+        assert!(outlier.is_recycling(0));
+        assert!(
+            !outlier.claim_recycle(0),
+            "an in-flight recycle rejects a second claim"
+        );
+        assert!(!outlier.is_recycling(1), "sibling unaffected");
+    }
+
+    #[test]
+    fn should_reject_recycle_claim_when_ejected_or_dead() {
+        let outlier = OutlierState::new(3);
+        eject(&outlier, 0);
+        assert!(
+            !outlier.claim_recycle(0),
+            "an ejected slot already has a recovery path"
+        );
+        outlier.mark_dead(1);
+        assert!(
+            !outlier.claim_recycle(1),
+            "a dead slot needs kill-respawn, not graceful recycle"
+        );
+        assert!(!outlier.is_recycling(0));
+        assert!(!outlier.is_recycling(1));
+    }
+
+    #[test]
+    fn should_keep_recycling_slot_out_of_circuit_breaker() {
+        let outlier = OutlierState::new(1);
+        assert!(outlier.claim_recycle(0));
+        assert!(
+            !outlier.is_ejected(0),
+            "recycle never opens the circuit: no backoff timer, no half-open probe"
+        );
+        assert!(
+            !outlier.is_ejected(0),
+            "repeat check: still no half-open transition"
+        );
+    }
+
+    #[test]
+    fn should_clear_recycling_on_reset() {
+        let outlier = OutlierState::new(1);
+        assert!(outlier.claim_recycle(0));
+        outlier.reset(0);
+        assert!(!outlier.is_recycling(0), "replacement up clears the claim");
+        assert!(
+            outlier.claim_recycle(0),
+            "slot is recyclable again after reset"
+        );
+    }
+
+    #[test]
+    fn should_release_recycle_as_ejection_on_recycle_failure() {
+        let outlier = OutlierState::new(1);
+        assert!(outlier.claim_recycle(0));
+        outlier.release_recycle(0);
+        assert!(!outlier.is_recycling(0), "failed recycle drops the claim");
+        assert!(
+            outlier.is_ejected(0),
+            "impairment stays visible via the circuit (coordinator → Degraded)"
+        );
+    }
+
+    #[test]
+    fn should_avoid_recycling_slot_in_least_loaded_pick() {
+        let outlier = OutlierState::new(3);
+        assert!(outlier.claim_recycle(1));
+        let inflight = mk_inflight(&[5, 0, 2]);
+        assert_eq!(
+            pick_worker_least_loaded(&inflight, &outlier, &[]),
+            2,
+            "recycling slot is not an active candidate even at the lowest load"
+        );
+    }
+
+    #[test]
+    fn should_prefer_recycling_slot_over_just_failed_one_as_last_resort() {
+        let outlier = OutlierState::new(2);
+        assert!(outlier.claim_recycle(0));
+        let inflight = mk_inflight(&[0, 3]);
+        assert_eq!(
+            pick_worker_least_loaded(&inflight, &outlier, &[1]),
+            0,
+            "parity with the ejected fallback tier: queued behind the replacement beats retrying a just-failed worker"
+        );
+    }
+
+    #[test]
+    fn should_skip_recycling_slot_in_rendezvous_pick() {
+        let outlier = OutlierState::new(2);
+        assert!(outlier.claim_recycle(0));
+        for seq in ["a", "b", "c", "d"] {
+            assert_eq!(rendezvous_pick(seq, 2, &outlier, &[]), Some(1));
+        }
+        let all_recycling = OutlierState::new(1);
+        assert!(all_recycling.claim_recycle(0));
+        assert_eq!(
+            rendezvous_pick("a", 1, &all_recycling, &[]),
+            None,
+            "no live worker when every slot is recycling"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_compute_independent_jittered_thresholds_per_slot() {
+        let budgets = build_worker_budgets(8, 100, 10);
+        assert_eq!(budgets.len(), 8);
+        for b in &budgets {
+            assert!(
+                (90..=110).contains(&b.threshold),
+                "threshold {} must be within max_requests ± jitter",
+                b.threshold
+            );
+        }
+        let disabled = build_worker_budgets(2, 0, 10);
+        assert!(
+            disabled.iter().all(|b| b.threshold == 0),
+            "max_requests 0 disables every slot"
+        );
+        let floor = build_worker_budgets(4, 1, 10);
+        assert!(
+            floor.iter().all(|b| b.threshold >= 1),
+            "the jittered threshold never drops below 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_return_serving_worker_idx_on_success() {
+        let endpoint0 = drain_test_endpoint("idx-w0");
+        let endpoint1 = drain_test_endpoint("idx-w1");
+        spawn_tagged_worker(endpoint0.clone(), b"w0".to_vec());
+        spawn_tagged_worker(endpoint1.clone(), b"w1".to_vec());
+        let (mut dispatch, _outlier, inflight) = budget_dispatch("idx", 2, &[100, 100], None);
+        Arc::get_mut(&mut dispatch).unwrap().zmq_clients = vec![
+            Arc::new(WorkerZmqClient::new(endpoint0)),
+            Arc::new(WorkerZmqClient::new(endpoint1)),
+        ];
+        let (item, rx) = hint_item_rx("p", meta_with_headers(&[("x-lite-worker-id", "1")]));
+        let mut batch = vec![item];
+        let idx = do_send_batch(
+            &mut batch,
+            &dispatch,
+            &inflight,
+            Duration::from_secs(5),
+            &[],
+            0,
+        )
+        .await
+        .map_err(|_| "send must succeed")
+        .unwrap();
+        assert_eq!(idx, 1, "Ok carries the worker that actually served");
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("response in time");
+    }
+
+    #[tokio::test]
+    async fn should_count_batch_against_serving_worker_only() {
+        let endpoint0 = drain_test_endpoint("count-w0");
+        let endpoint1 = drain_test_endpoint("count-w1");
+        spawn_tagged_worker(endpoint0.clone(), b"w0".to_vec());
+        spawn_tagged_worker(endpoint1.clone(), b"w1".to_vec());
+        let (mut dispatch, _outlier, inflight) = budget_dispatch("count", 2, &[100, 100], None);
+        Arc::get_mut(&mut dispatch).unwrap().zmq_clients = vec![
+            Arc::new(WorkerZmqClient::new(endpoint0)),
+            Arc::new(WorkerZmqClient::new(endpoint1)),
+        ];
+
+        let (item, rx) = hint_item_rx("p", meta_with_headers(&[("x-lite-worker-id", "1")]));
+        send_batch_with_retry(vec![item], &dispatch, &inflight, Duration::from_secs(5), 2).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("response in time");
+
+        assert_eq!(dispatch.budgets[1].count.load(Ordering::Relaxed), 1);
+        assert_eq!(dispatch.budgets[0].count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn should_skip_budget_for_all_warmup_batches() {
+        let endpoint0 = drain_test_endpoint("warm-w0");
+        spawn_tagged_worker(endpoint0.clone(), b"w0".to_vec());
+        let (mut dispatch, _outlier, inflight) = budget_dispatch("warm", 1, &[100], None);
+        Arc::get_mut(&mut dispatch).unwrap().zmq_clients =
+            vec![Arc::new(WorkerZmqClient::new(endpoint0))];
+
+        let (mut item, rx) = hint_item_rx("w", meta_with_headers(&[]));
+        item.is_warmup = true;
+        send_batch_with_retry(vec![item], &dispatch, &inflight, Duration::from_secs(5), 1).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("response in time");
+
+        assert_eq!(
+            dispatch.budgets[0].count.load(Ordering::Relaxed),
+            0,
+            "warmup traffic never consumes the recycle budget"
+        );
+    }
+
+    /// A worker's Single Error carrying a 4xx status_code is a deterministic
+    /// client failure (BadRequestError etc.): the response is forwarded
+    /// verbatim and must NOT be scored against the worker — recording it as a
+    /// worker error would let a buggy client eject healthy workers by
+    /// replaying malformed requests.
+    #[tokio::test]
+    async fn should_not_score_request_level_4xx_against_worker() {
+        let endpoint0 = drain_test_endpoint("rq4-w0");
+        spawn_status_code_worker(endpoint0.clone(), 400);
+        let (mut dispatch, outlier, inflight) = budget_dispatch("rq4", 1, &[100], None);
+        Arc::get_mut(&mut dispatch).unwrap().zmq_clients =
+            vec![Arc::new(WorkerZmqClient::new(endpoint0))];
+
+        let threshold = EjectionConfig::default().error_threshold;
+        for _ in 0..threshold {
+            let (item, rx) = hint_item_rx("p", meta_with_headers(&[]));
+            send_batch_with_retry(vec![item], &dispatch, &inflight, Duration::from_secs(5), 1)
+                .await;
+            let resp = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("response in time")
+                .expect("response channel open");
+            match resp.payload {
+                Some(pb::response::Payload::Single(s)) => {
+                    assert_eq!(s.status_code, 400, "caller receives the 4xx verbatim");
+                }
+                other => panic!("expected Single response, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            outlier.consecutive_errors(0),
+            0,
+            "deterministic client 4xx must not count as a worker error"
+        );
+        assert!(
+            !outlier.is_ejected(0),
+            "enough client 4xx to cross the threshold must never eject a healthy worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_attribute_retry_success_to_final_worker_only() {
+        // w0 has no peer: the pinned first attempt times out; the retry lands
+        // on w1 and only w1's budget may advance.
+        let endpoint0 = drain_test_endpoint("retry-w0");
+        let endpoint1 = drain_test_endpoint("retry-w1");
+        spawn_tagged_worker(endpoint1.clone(), b"w1".to_vec());
+        let (mut dispatch, _outlier, inflight) = budget_dispatch("retry", 2, &[100, 100], None);
+        Arc::get_mut(&mut dispatch).unwrap().zmq_clients = vec![
+            Arc::new(WorkerZmqClient::new(endpoint0)),
+            Arc::new(WorkerZmqClient::new(endpoint1)),
+        ];
+
+        let (item, rx) = hint_item_rx("p", meta_with_headers(&[("x-lite-worker-id", "0")]));
+        send_batch_with_retry(
+            vec![item],
+            &dispatch,
+            &inflight,
+            Duration::from_millis(300),
+            2,
+        )
+        .await;
+        let resp = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("retry must answer")
+            .expect("channel open");
+        match resp.payload {
+            Some(pb::response::Payload::Single(s)) => {
+                assert_eq!(&s.data[..], b"w1", "the retry lands on the live worker")
+            }
+            other => panic!("expected Single, got {other:?}"),
+        }
+        assert_eq!(dispatch.budgets[1].count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            dispatch.budgets[0].count.load(Ordering::Relaxed),
+            0,
+            "failed attempts never consume the budget"
+        );
+    }
+
+    // ===== Shared OutlierState tests =====
+
+    #[tokio::test]
+    async fn test_outlier_state_shared_between_register_and_accessor() {
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            max_queue_size: 10,
+            health_check_interval: 0.0, // disable health checker for this test
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(2));
+
+        queue.register_model(
+            "test_model",
+            "1",
+            &config,
+            vec![],
+            vec![],
+            outlier.clone(),
+            None,
+        );
+
+        let retrieved = queue.outlier_state("test_model", "1").unwrap();
+        // Must be the same Arc
+        assert!(Arc::ptr_eq(&outlier, &retrieved));
+
+        // Mutations via one handle are visible via the other
+        // Record enough errors to trigger ejection (threshold is 3)
+        outlier.record_error(0);
+        outlier.record_error(0);
+        outlier.record_error(0);
+        assert!(
+            retrieved.is_ejected(0),
+            "worker should be ejected via shared state"
+        );
+        assert_eq!(outlier.active_count(), 1);
+    }
+
+    #[test]
+    fn test_outlier_state_nonexistent() {
+        let queue = InferenceQueue::new();
+        assert!(queue.outlier_state("no_such_model", "1").is_none());
+    }
+
+    // ===== Health checker tests =====
+
+    #[tokio::test]
+    async fn test_health_check_interval_zero_skips_checker() {
+        // When health_check_interval is 0, register_model should not spawn a health checker.
+        // We verify by checking that the queue still works (no panic, no extra tasks).
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            max_queue_size: 10,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(1));
+        queue.register_model("m", "1", &config, vec![], vec![], outlier, None);
+        assert!(queue.has_queue("m", "1"));
+    }
+
+    // ===== max_requests_jitter tests =====
+
+    #[test]
+    fn test_jitter_zero_means_exact() {
+        // When jitter is 0, should return exact max_requests
+        assert_eq!(compute_jittered_max_requests(100, 0), 100);
+        assert_eq!(compute_jittered_max_requests(1, 0), 1);
+    }
+
+    #[test]
+    fn test_jitter_disabled_when_max_requests_zero() {
+        // When max_requests is 0 (disabled), jitter has no effect
+        assert_eq!(compute_jittered_max_requests(0, 10), 0);
+        assert_eq!(compute_jittered_max_requests(0, 0), 0);
+    }
+
+    #[test]
+    fn test_jittered_max_requests_within_range() {
+        // With max_requests=100, jitter=10, result should be in [90, 110]
+        for _ in 0..200 {
+            let result = compute_jittered_max_requests(100, 10);
+            assert!(
+                (90..=110).contains(&result),
+                "jittered value {} out of expected range [90, 110]",
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn test_jittered_max_requests_never_zero() {
+        // Even with large jitter and small max_requests, result should be >= 1
+        for _ in 0..100 {
+            let result = compute_jittered_max_requests(1, 5);
+            assert!(result >= 1, "jittered value must be >= 1, got {}", result);
+        }
+    }
+
+    // ===== Retry mechanism dead code =====
+
+    /// Spawn a PAIR-socket worker that answers every request with an Error
+    /// status. Used by the retry-dead-code test to simulate a failing worker.
+    fn spawn_error_worker(endpoint: String) -> std::thread::JoinHandle<()> {
+        use prost::Message;
+        std::thread::spawn(move || {
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("error worker socket");
+            s.connect(&endpoint).expect("error worker connect");
+            let _ = s.set_rcvtimeo(5000);
+            while let Ok(bytes) = s.recv_bytes(0) {
+                let req = match pb::Request::decode(bytes.as_slice()) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let resp = pb::Response {
+                    uid: req.uid,
+                    payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                        data: Bytes::new(),
+                        status: Some(pb::Status {
+                            code: "Error".to_string(),
+                            message: "worker always fails".to_string(),
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                if s.send(resp.encode_to_vec(), 0).is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// The retry mechanism in send_batch_with_retry is dead code.
+    ///
+    /// do_send_batch drains all batch items (sends error responses to every
+    /// caller) in every one of its Err(()) return paths.  When
+    /// send_batch_with_retry receives Err(()), `batch.is_empty()` is always
+    /// true, so the retry loop exits immediately — the for loop body for
+    /// attempt > 0 is unreachable.
+    ///
+    /// This test sets up two workers: worker 0 always returns Error, worker 1
+    /// returns Ok.  With the retry mechanism working, the failing request to
+    /// worker 0 would be retried on worker 1 and the caller would receive Ok.
+    /// Because the retry is dead, the caller receives Error from worker 0
+    /// and worker 1 is never contacted.
+    #[tokio::test]
+    async fn test_b1_retry_mechanism_dead_code() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ep0 = drain_test_endpoint("b1-err-0");
+        let ep1 = drain_test_endpoint("b1-ok-1");
+
+        // Worker 0: always returns Error
+        let _w0 = spawn_error_worker(ep0.clone());
+
+        // Worker 1: returns Ok, tracks whether it was ever contacted
+        let w1_contacted = Arc::new(AtomicBool::new(false));
+        let w1_contacted_clone = w1_contacted.clone();
+        let ep1_clone = ep1.clone();
+        let _w1 = std::thread::spawn(move || {
+            use prost::Message;
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("ok worker socket");
+            s.connect(&ep1_clone).expect("ok worker connect");
+            let _ = s.set_rcvtimeo(5000);
+            while let Ok(bytes) = s.recv_bytes(0) {
+                w1_contacted_clone.store(true, Ordering::SeqCst);
+                let req = match pb::Request::decode(bytes.as_slice()) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let resp = pb::Response {
+                    uid: req.uid,
+                    payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                        data: Bytes::from_static(b"{\"ok\":true}"),
+                        status: Some(pb::Status {
+                            code: "Ok".to_string(),
+                            message: String::new(),
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                if s.send(resp.encode_to_vec(), 0).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            request_timeout: 5.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(2));
+        let client0 = Arc::new(WorkerZmqClient::new(ep0));
+        let client1 = Arc::new(WorkerZmqClient::new(ep1));
+        queue.register_model(
+            "m",
+            "1",
+            &config,
+            vec![],
+            vec![client0, client1],
+            outlier,
+            None,
+        );
+        // Let both PAIR connections establish.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        queue
+            .try_submit(
+                "m",
+                "1",
+                QueueItem {
+                    uid: "b1-test".to_string(),
+                    data: Bytes::from_static(b"{}"),
+                    meta: None,
+                    response_tx: resp_tx,
+                    inflight_guard: None,
+                    enqueued_at: Instant::now(),
+                    is_warmup: false,
+                    queue_depth_guard: None,
+                    request_span: None,
+                    cancellation: None,
+                },
+            )
+            .unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(10), resp_rx)
+            .await
+            .expect("response must arrive promptly")
+            .expect("response channel must not be dropped");
+
+        // BUG: The response is Error from worker 0, proving the retry never
+        // handed the request to the healthy worker 1.
+        let code = match resp.payload {
+            Some(pb::response::Payload::Single(ref s)) => {
+                s.status.as_ref().map(|st| st.code.as_str()).unwrap_or("")
+            }
+            _ => "",
+        };
+        assert_eq!(
+            code, "Ok",
+            "regression: expected Ok (retry would forward to healthy worker 1), \
+             got {code}. Retry mechanism is still dead code — do_send_batch \
+             drains the batch before send_batch_with_retry can retry."
+        );
+        // Confirm worker 1 was never contacted — retry never fired.
+        assert!(
+            w1_contacted.load(Ordering::SeqCst),
+            "regression: healthy worker 1 was never contacted — \
+             send_batch_with_retry never retried after worker 0 failed"
+        );
+    }
+
+    /// request_timeout must not be silently capped by the ZMQ-level
+    /// backstop timeout.
+    ///
+    /// Regression: `zmq_client.send()` used to apply a hardcoded inner timeout
+    /// of 60 s (`ZMQ_RESPONSE_TIMEOUT`) while the outer request_timeout wrapped
+    /// it, so the effective timeout was min(request_timeout, 60s). A user
+    /// configuring request_timeout=120 got a 60s timeout with a misleading
+    /// "ZMQ response timeout" error message.
+    ///
+    /// Fixed by (a) raising the backstop constant well above any realistic
+    /// configured timeout and (b) passing the caller's request_timeout down to
+    /// the ZMQ wait via `send_with_timeout`, making it the single real bound.
+    /// This test guards the invariant that the backstop never caps a
+    /// configured request_timeout.
+    #[test]
+    fn test_b2_request_timeout_capped_at_zmq_response_timeout() {
+        // The ZMQ-level backstop timeout, referenced from its definition so
+        // this test tracks the real constant.
+        let zmq_timeout = crate::transport::zmq::ZMQ_RESPONSE_TIMEOUT;
+
+        // Simulate: a user configures request_timeout = 120 s.
+        let configured: f64 = 120.0;
+        let request_timeout = Duration::from_secs_f64(configured);
+
+        // The effective timeout must be the user-configured value: the ZMQ
+        // backstop may only fire when no request_timeout is configured.
+        let expected = request_timeout; // what the user expects
+        let actual_effective = std::cmp::min(request_timeout, zmq_timeout);
+        assert_eq!(
+            actual_effective, expected,
+            "regression: effective timeout ({:?}) != configured request_timeout ({:?}). \
+             The ZMQ_RESPONSE_TIMEOUT backstop ({:?}) silently caps request_timeout — \
+             it must stay above the maximum realistic request_timeout.",
+            actual_effective, expected, zmq_timeout
+        );
+    }
+
+    #[test]
+    fn test_jittered_max_requests_varies() {
+        // Multiple calls should produce different values (probabilistic)
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            seen.insert(compute_jittered_max_requests(100, 20));
+        }
+        assert!(
+            seen.len() > 1,
+            "jitter should produce varied values, got {:?}",
+            seen
+        );
+    }
+
+    // ===== First-class scaling metrics =====
+
+    /// Register a single-worker model backed by a slow echo worker (delay per
+    /// request), returning the queue. Caller submits and awaits the response.
+    fn scaling_metric_queue(model: &str, endpoint_name: &str, delay: Duration) -> InferenceQueue {
+        let endpoint = drain_test_endpoint(endpoint_name);
+        let _worker = spawn_echo_worker(endpoint.clone(), delay);
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(1));
+        let client = Arc::new(WorkerZmqClient::new(endpoint));
+        queue.register_model(model, "1", &config, vec![], vec![client], outlier, None);
+        queue
+    }
+
+    fn submit_one(
+        queue: &InferenceQueue,
+        model: &str,
+        uid: &str,
+    ) -> oneshot::Receiver<pb::Response> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        queue
+            .try_submit(
+                model,
+                "1",
+                QueueItem {
+                    uid: uid.to_string(),
+                    data: Bytes::new(),
+                    meta: None,
+                    response_tx: resp_tx,
+                    inflight_guard: None,
+                    enqueued_at: Instant::now(),
+                    is_warmup: false,
+                    queue_depth_guard: None,
+                    request_span: None,
+                    cancellation: None,
+                },
+            )
+            .unwrap();
+        resp_rx
+    }
+
+    /// Aborting the
+    /// collector (register_model's stale-abort on reload, DrainHandle::abort
+    /// on unload-grace timeout) drops items that were already dequeued —
+    /// `inc_queue_depth` ran at recv — but never dispatched, so no
+    /// `dec_queue_depth` pairs them. On the reload path no
+    /// `remove_version_metrics` purge follows, so the gauge leaks +N
+    /// permanently (and the waiters see a bare channel-closed instead of an
+    /// error response).
+    #[tokio::test]
+    async fn collector_abort_must_release_queue_depth_of_buffered_items() {
+        let model = "cab_gauge";
+        let endpoint = drain_test_endpoint(model);
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 4,   // batching: items park in the collector's Vec
+            batch_timeout: 60.0, // never fires during the test
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(1));
+        let client = Arc::new(WorkerZmqClient::new(endpoint));
+        queue.register_model(model, "1", &config, vec![], vec![client], outlier, None);
+
+        let gauge = prometheus::QUEUE_DEPTH.with_label_values(&[model, "1"]);
+        // The receivers must stay alive, or drop_if_waiter_gone reaps the
+        // items (and pairs the gauge) before the abort.
+        let _r1 = submit_one(&queue, model, "cab-1");
+        let _r2 = submit_one(&queue, model, "cab-2");
+        // Wait until the collector has dequeued both (inc happens at recv).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while gauge.get() < 2.0 {
+            assert!(
+                Instant::now() < deadline,
+                "collector never dequeued the items"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Reload path: a same-key register_model aborts the stale collector
+        // with both items still buffered.
+        let outlier2 = Arc::new(OutlierState::new(1));
+        let client2 = Arc::new(WorkerZmqClient::new(drain_test_endpoint("cab_gauge2")));
+        queue.register_model(model, "1", &config, vec![], vec![client2], outlier2, None);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            gauge.get(),
+            0.0,
+            "buffered items dropped by the collector abort leaked queue_depth"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_track_in_flight_requests_gauge() {
+        let queue = scaling_metric_queue("ifm", "ifm", Duration::from_millis(300));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let gauge = prometheus::IN_FLIGHT_REQUESTS.with_label_values(&["ifm", "1"]);
+        let base = gauge.get();
+
+        let resp_rx = submit_one(&queue, "ifm", "ifm-1");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            gauge.get() >= base + 1.0,
+            "accepted request must count in-flight, got {}",
+            gauge.get()
+        );
+
+        let _resp = tokio::time::timeout(Duration::from_secs(5), resp_rx)
+            .await
+            .expect("response must arrive")
+            .expect("channel open");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(gauge.get(), base, "completed request must leave the gauge");
+    }
+
+    #[tokio::test]
+    async fn should_observe_queue_wait_seconds_on_dispatch() {
+        let queue = scaling_metric_queue("qwm", "qwm", Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let before = prometheus::QUEUE_WAIT_SECONDS
+            .with_label_values(&["qwm", "1"])
+            .get_sample_count();
+        let resp_rx = submit_one(&queue, "qwm", "qwm-1");
+        let _resp = tokio::time::timeout(Duration::from_secs(5), resp_rx)
+            .await
+            .expect("response must arrive")
+            .expect("channel open");
+
+        let after = prometheus::QUEUE_WAIT_SECONDS
+            .with_label_values(&["qwm", "1"])
+            .get_sample_count();
+        assert_eq!(
+            after,
+            before + 1,
+            "each dispatched item must observe one queue-wait sample"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_worker_saturation_while_batch_in_flight() {
+        let queue = scaling_metric_queue("swm", "swm", Duration::from_millis(300));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let gauge = prometheus::WORKER_SATURATION.with_label_values(&["swm", "1"]);
+        let resp_rx = submit_one(&queue, "swm", "swm-1");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            gauge.get() >= 1.0,
+            "hottest worker must report saturation >= 1 while in flight, got {}",
+            gauge.get()
+        );
+
+        let _resp = tokio::time::timeout(Duration::from_secs(5), resp_rx)
+            .await
+            .expect("response must arrive")
+            .expect("channel open");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            gauge.get(),
+            0.0,
+            "saturation must return to 0 after completion"
+        );
+    }
+
+    // ===== Priority queue + queue-timeout REJECT =====
+
+    fn b1_item(uid: &str, priority_header: Option<i32>) -> QueueItem {
+        let (response_tx, _response_rx) = oneshot::channel();
+        let mut headers = std::collections::HashMap::<String, String>::new();
+        if let Some(p) = priority_header {
+            headers.insert("x-lite-priority".to_string(), p.to_string());
+        }
+        QueueItem {
+            uid: uid.to_string(),
+            data: Bytes::new(),
+            meta: Some(Arc::new(pb::RequestMeta {
+                headers,
+                ..Default::default()
+            })),
+            response_tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn b1_priority_channel_dispatches_highest_priority_first() {
+        let (tx, rx) = priority_channel(8);
+        // Push in mixed order; high must come out first.
+        tx.try_send(b1_item("low", Some(0)), 0).unwrap();
+        tx.try_send(b1_item("high", Some(9)), 9).unwrap();
+        tx.try_send(b1_item("mid", Some(5)), 5).unwrap();
+        assert_eq!(rx.recv().await.unwrap().uid, "high");
+        assert_eq!(rx.recv().await.unwrap().uid, "mid");
+        assert_eq!(rx.recv().await.unwrap().uid, "low");
+    }
+
+    #[tokio::test]
+    async fn b1_priority_channel_fifo_tiebreak_within_same_priority() {
+        let (tx, rx) = priority_channel(8);
+        tx.try_send(b1_item("a", Some(1)), 1).unwrap();
+        tx.try_send(b1_item("b", Some(1)), 1).unwrap();
+        tx.try_send(b1_item("c", Some(1)), 1).unwrap();
+        assert_eq!(rx.recv().await.unwrap().uid, "a");
+        assert_eq!(rx.recv().await.unwrap().uid, "b");
+        assert_eq!(rx.recv().await.unwrap().uid, "c");
+    }
+
+    #[tokio::test]
+    async fn b1_priority_channel_cap_returns_full() {
+        let (tx, rx) = priority_channel(1);
+        tx.try_send(b1_item("x", None), 0).unwrap();
+        assert_eq!(rx.len(), 1);
+        assert!(matches!(
+            tx.try_send(b1_item("y", None), 0),
+            Err(QueueError::Full)
+        ));
+    }
+
+    #[tokio::test]
+    async fn b1_priority_channel_close_returns_none_after_drain() {
+        let (tx, rx) = priority_channel(8);
+        tx.try_send(b1_item("x", None), 0).unwrap();
+        drop(tx); // last sender gone → close
+        assert!(rx.recv().await.is_some(), "drain remaining item");
+        assert!(
+            rx.recv().await.is_none(),
+            "closed channel must return None once drained"
+        );
+    }
+
+    #[test]
+    fn b1_item_priority_reads_header_default_zero() {
+        // Client-controlled positive values clamp to 0 (self-deprioritize
+        // only); negative values pass through; absent header defaults to 0.
+        assert_eq!(item_priority(&b1_item("x", Some(7))), 0);
+        assert_eq!(item_priority(&b1_item("x", Some(-3))), -3);
+        assert_eq!(item_priority(&b1_item("x", None)), 0);
+    }
+
+    fn enqueued_ago(uid: &str, ago: Duration) -> QueueItem {
+        let (response_tx, response_rx) = oneshot::channel();
+        std::mem::forget(response_rx); // caller may or may not observe the reply
+        QueueItem {
+            uid: uid.to_string(),
+            data: Bytes::new(),
+            meta: None,
+            response_tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now().checked_sub(ago).unwrap_or_else(Instant::now),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn b1_check_queue_timeout_rejects_expired_when_reject() {
+        let (response_tx, response_rx) = oneshot::channel();
+        let item = QueueItem {
+            uid: "late".into(),
+            data: Bytes::new(),
+            meta: None,
+            response_tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now().checked_sub(Duration::from_secs(2)).unwrap(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        };
+        let opt = check_queue_timeout(
+            item,
+            Duration::from_millis(100),
+            crate::config::QueueTimeoutAction::Reject,
+        );
+        assert!(opt.is_none(), "expired item must be rejected");
+        let resp = response_rx.await.unwrap();
+        match resp.payload {
+            Some(pb::response::Payload::Single(s)) => {
+                assert_eq!(s.status.unwrap().message, "503", "reject maps to 503");
+            }
+            _ => panic!("expected single response payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn b1_check_queue_timeout_passes_within_deadline() {
+        let opt = check_queue_timeout(
+            enqueued_ago("ok", Duration::ZERO),
+            Duration::from_secs(10),
+            crate::config::QueueTimeoutAction::Reject,
+        );
+        assert!(opt.is_some(), "fresh item must not be rejected");
+    }
+
+    #[tokio::test]
+    async fn b1_check_queue_timeout_delay_does_not_reject() {
+        let opt = check_queue_timeout(
+            enqueued_ago("late", Duration::from_secs(5)),
+            Duration::from_millis(100),
+            crate::config::QueueTimeoutAction::Delay,
+        );
+        assert!(
+            opt.is_some(),
+            "Delay action must not reject even when expired"
+        );
+    }
+
+    #[tokio::test]
+    async fn b1_check_queue_timeout_disabled_when_zero() {
+        let opt = check_queue_timeout(
+            enqueued_ago("late", Duration::from_secs(5)),
+            Duration::ZERO,
+            crate::config::QueueTimeoutAction::Reject,
+        );
+        assert!(opt.is_some(), "queue_timeout=0 must not reject");
+    }
+
+    // ===== Regression tests =====
+
+    /// Data dimension: the proto3 zero value `sequence_id = Some("")` must be
+    /// treated as ABSENT. The HTTP side drops an empty `x-sequence-id` on
+    /// extraction (inference.rs `.filter(!empty)`), while gRPC passes
+    /// `req.sequence_id.clone()` through — an empty string becomes a real key,
+    /// silently grouping every gRPC client that explicitly cleared the field
+    /// into one sticky mapping (a hotspot), violating the proto comment
+    /// "Absent = no affinity (behavior unchanged)" and cross-surface parity.
+    /// The affinity_key branch at the same site does filter empty strings.
+    #[test]
+    fn test_audit_data_empty_sequence_id_treated_as_absent_in_batch_affinity() {
+        let reg = SequenceRegistry::new(Duration::from_secs(60), 16);
+        let meta = pb::RequestMeta {
+            sequence_id: Some(String::new()),
+            ..Default::default()
+        };
+        let batch = vec![hint_item("a", Arc::new(meta))];
+        assert!(
+            batch_affinity(&batch, &reg, "m", "1").is_none(),
+            "empty sequence_id must mean 'no affinity' (HTTP parity: empty x-sequence-id is dropped)"
+        );
+    }
+
+    /// Deviation review lock (rendezvous replaces the least-loaded fallback):
+    /// HRW minimal disruption — when a worker leaves, only the sequences that
+    /// landed on it migrate; everything else stays put. A pure-function property
+    /// (fixed SipHash keys), with no statistical noise.
+    #[test]
+    fn test_audit_pure_rendezvous_minimal_perturbation_on_worker_loss() {
+        let outlier = OutlierState::new(4);
+        let seqs: Vec<String> = (0..500).map(|i| format!("seq-{i}")).collect();
+        let before: Vec<usize> = seqs
+            .iter()
+            .map(|s| rendezvous_pick(s, 4, &outlier, &[]).unwrap())
+            .collect();
+        let victim = 2usize;
+        eject(&outlier, victim);
+        for (s, &w0) in seqs.iter().zip(&before) {
+            let w1 = rendezvous_pick(s, 4, &outlier, &[]).unwrap();
+            if w0 == victim {
+                assert_ne!(w1, victim, "sequence on the dead worker must move");
+            } else {
+                assert_eq!(
+                    w1, w0,
+                    "sequence on a live worker must NOT move (minimal perturbation)"
+                );
+            }
+        }
+    }
+
+    /// Deviation review lock: rendezvous distribution uniformity. 4000 sequences
+    /// over 4 workers expect ~1000 each; fixed DefaultHasher keys make the count
+    /// deterministic, so the ±30% band never jitters.
+    #[test]
+    fn test_audit_pure_rendezvous_distribution_uniform() {
+        let outlier = OutlierState::new(4);
+        let mut counts = [0usize; 4];
+        let total = 4000;
+        for i in 0..total {
+            let w = rendezvous_pick(&format!("seq-{i}"), 4, &outlier, &[]).unwrap();
+            counts[w] += 1;
+        }
+        for (w, &c) in counts.iter().enumerate() {
+            assert!(
+                (700..=1300).contains(&c),
+                "worker {w} got {c}/{total} picks — rendezvous distribution skewed"
+            );
+        }
+    }
+
+    /// The batch collector
+    /// increments `liteserver_queue_depth` AT DEQUEUE (batch_collector,
+    /// inference_queue.rs:1713/1735) before `check_queue_timeout`; a
+    /// queue-timeout REJECT drops the item (`reject_queue_timeout`) while the
+    /// ONLY `dec_queue_depth` lives inside `send_batch_with_retry` (:1566) —
+    /// the rejected item never reaches it, so the gauge drifts +1 per rejected
+    /// request and reads as "cumulative rejections" instead of queue depth,
+    /// polluting the timeline sampler (aggregator.rs:182) and the queue-depth
+    /// AlertEngine.
+    ///
+    /// Fixed code pairs the dec on the reject path; current code leaks it —
+    /// this test FAILS (RED) until addressed.
+    #[tokio::test]
+    async fn m4_queue_depth_inc_unpaired_on_timeout_reject() {
+        use crate::config::QueueTimeoutAction;
+        use crate::metrics::prometheus::QUEUE_DEPTH;
+
+        let (tx, rx) = priority_channel(8);
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let dispatch = Arc::new(BatchDispatch {
+            zmq_clients: vec![],
+            outlier: Arc::new(OutlierState::new(1)),
+            model_name: "m4_m".to_string(),
+            version: "1".to_string(),
+            respawn_tx: None,
+            budgets: build_worker_budgets(0, 1000, 0),
+            recycle_drain_timeout: Duration::from_secs(1),
+            recycle_stream_drain_timeout: Duration::from_secs(1),
+            recycle_stream_grace: Duration::ZERO,
+            sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(3600), 100)),
+            balance: BalanceConfig::default(),
+        });
+        let tunables = BatchTunables {
+            max_batch_size: 1,
+            base_timeout: Duration::ZERO,
+            adaptive: false,
+            min_timeout: Duration::ZERO,
+            queue_threshold: 0,
+            request_timeout: Duration::from_secs(2),
+            max_retries: 0,
+            queue_timeout: Duration::from_millis(100),
+            queue_timeout_action: QueueTimeoutAction::Reject,
+        };
+        let item = QueueItem {
+            uid: "m4".to_string(),
+            data: Bytes::from_static(b"{}"),
+            meta: None,
+            response_tx: resp_tx,
+            inflight_guard: None,
+            // Already past the 100ms queue_timeout by the time the collector
+            // dequeues it — the reject path fires.
+            enqueued_at: Instant::now() - Duration::from_secs(1),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        };
+        tx.try_send(item, 0).unwrap();
+        let collector = tokio::spawn(batch_collector(
+            rx,
+            tunables,
+            dispatch,
+            vec![Arc::new(AtomicUsize::new(0))],
+        ));
+
+        // The reject path replies 503 to the client...
+        let _resp = resp_rx.await.expect("queue-timeout reject must reply");
+        // ...but the collector's dequeue inc (inference_queue.rs:1713) was
+        // never paired with a dec — the gauge is permanently +1.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let depth = QUEUE_DEPTH.with_label_values(&["m4_m", "1"]).get();
+        assert_eq!(
+            depth, 0.0,
+            "liteserver_queue_depth must return to 0 after a timeout reject \
+             (dequeue inc paired with a dec); it reads {depth}"
+        );
+
+        // Teardown: close the queue and let the collector exit.
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), collector).await;
+    }
+
+    // ===== Crash-death routing gates (worker monitor mark_dead) =====
+
+    #[test]
+    fn outlier_dead_mark_all_and_reset() {
+        let o = OutlierState::new(2);
+        assert!(!o.is_dead(0) && !o.is_dead(1) && !o.all_dead());
+        o.mark_dead(0);
+        assert!(o.is_dead(0));
+        assert!(!o.all_dead(), "one live worker remains");
+        o.mark_dead(1);
+        assert!(o.all_dead());
+        // A respawned replacement revives only its own slot.
+        o.reset(0);
+        assert!(!o.is_dead(0), "reset (respawn) revives the slot");
+        assert!(!o.all_dead());
+        assert!(o.is_dead(1));
+        // Unknown index: never dead, never panics.
+        assert!(!o.is_dead(99));
+        o.mark_dead(99);
+    }
+
+    #[test]
+    fn pick_worker_least_loaded_skips_dead() {
+        // The dead worker is the LEAST loaded — it must still lose.
+        let inflight: Vec<Arc<AtomicUsize>> =
+            vec![Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(9))];
+        let outlier = OutlierState::new(2);
+        outlier.mark_dead(0);
+        assert_eq!(
+            pick_worker_least_loaded(&inflight, &outlier, &[]),
+            1,
+            "a dead worker must never be picked while a live one exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_submit_rejects_direct_pin_to_dead_worker() {
+        let (queue, outlier) = two_worker_queue("pin-dead").await;
+        outlier.mark_dead(1);
+        let item = hint_item("p", meta_with_headers(&[("x-lite-worker-id", "1")]));
+        let err = queue.try_submit("m", "1", item).unwrap_err();
+        assert!(
+            matches!(err, QueueError::InvalidWorker { .. }),
+            "pin to a dead worker -> InvalidWorker, got {err:?}"
+        );
+        // Pinning the live worker still passes.
+        let ok = hint_item("ok", meta_with_headers(&[("x-lite-worker-id", "0")]));
+        assert!(queue.try_submit("m", "1", ok).is_ok());
+    }
+
+    #[tokio::test]
+    async fn try_submit_fails_fast_when_all_workers_dead() {
+        let (queue, outlier) = two_worker_queue("all-dead").await;
+        outlier.mark_dead(0);
+        outlier.mark_dead(1);
+        let item = hint_item("p", meta_with_headers(&[]));
+        let err = queue.try_submit("m", "1", item).unwrap_err();
+        assert!(
+            matches!(err, QueueError::NoLiveWorkers { .. }),
+            "all workers dead -> NoLiveWorkers fail-fast, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_routes_around_dead_worker() {
+        let (queue, outlier) = two_worker_queue("dead-route").await;
+        outlier.mark_dead(0);
+        for _ in 0..5 {
+            let (item, rx) = hint_item_rx("p", meta_with_headers(&[]));
+            queue.try_submit("m", "1", item).unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("response in time")
+                .expect("channel open");
+            let data = match resp.payload {
+                Some(pb::response::Payload::Single(s)) => s.data,
+                other => panic!("expected Single, got {other:?}"),
+            };
+            assert_eq!(
+                &data[..],
+                b"w1",
+                "every request must land on the live worker"
+            );
+        }
+    }
+
+    /// Warmup traffic is synthetic load — it must NOT pollute the
+    /// queue-level inference metrics (latency histogram, batch size,
+    /// per-worker inference totals). The warmup's cold-start requests are
+    /// exactly the slow outliers those series exist to expose on real
+    /// traffic; counting them would hide the very spike warmup removes.
+    #[tokio::test]
+    async fn warmup_items_skip_queue_level_metrics() {
+        // Unique model name: the global REGISTRY is shared across tests in
+        // this process, so asserting on a common name would race other
+        // tests' submissions.
+        let model = "warmup_mute_m";
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(2));
+        let mut clients: Vec<Arc<dyn WorkerTransport>> = Vec::new();
+        for (i, tag) in [b"w0".as_slice(), b"w1".as_slice()].iter().enumerate() {
+            let endpoint = drain_test_endpoint(&format!("warmup-mute-{i}"));
+            spawn_tagged_worker(endpoint.clone(), tag.to_vec());
+            clients.push(Arc::new(WorkerZmqClient::new(endpoint)));
+        }
+        queue.register_model(model, "1", &config, vec![], clients, outlier, None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let read = || {
+            (
+                crate::metrics::prometheus::INFERENCE_DURATION
+                    .with_label_values(&[model, "1"])
+                    .get_sample_count(),
+                crate::metrics::prometheus::BATCH_SIZE
+                    .with_label_values(&[model, "1"])
+                    .get_sample_count(),
+                crate::metrics::prometheus::WORKER_INFERENCE_TOTAL
+                    .with_label_values(&[model, "1", "0"])
+                    .get()
+                    + crate::metrics::prometheus::WORKER_INFERENCE_TOTAL
+                        .with_label_values(&[model, "1", "1"])
+                        .get(),
+                crate::metrics::prometheus::QUEUE_WAIT_SECONDS
+                    .with_label_values(&[model, "1"])
+                    .get_sample_count(),
+            )
+        };
+        let before = read();
+
+        let (mut item, rx) = hint_item_rx("warmup_1", meta_with_headers(&[]));
+        item.is_warmup = true;
+        queue.try_submit(model, "1", item).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("warmup response in time")
+            .expect("channel open");
+        assert_eq!(
+            read(),
+            before,
+            "warmup item must not touch queue-level metrics"
+        );
+
+        let (item, rx) = hint_item_rx("real_1", meta_with_headers(&[]));
+        queue.try_submit(model, "1", item).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("real response in time")
+            .expect("channel open");
+        let after = read();
+        assert_eq!(after.0, before.0 + 1, "real request must record latency");
+        assert_eq!(after.1, before.1 + 1, "real request must record batch size");
+        assert_eq!(
+            after.2,
+            before.2 + 1.0,
+            "real request must record worker inference"
+        );
+        assert_eq!(after.3, before.3 + 1, "real request must record queue wait");
+    }
+
+    /// Warmup traffic must NOT consume the
+    /// per-slot max_requests recycle budget. Worker-scope warmup multiplies
+    /// the unit count by the worker count — if those counted, a big enough
+    /// sample set would cross the threshold during load and recycle a slot
+    /// immediately after every load (a recycle loop, since the respawn
+    /// re-warms against a fresh budget).
+    #[tokio::test]
+    async fn warmup_items_do_not_consume_max_requests_budget() {
+        let model = "warmup_maxreq_m";
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 1,
+            batch_timeout: 0.0,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            max_requests: 2,
+            ..Default::default()
+        };
+        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        let outlier = Arc::new(OutlierState::new(2));
+        let mut clients: Vec<Arc<dyn WorkerTransport>> = Vec::new();
+        for (i, tag) in [b"w0".as_slice(), b"w1".as_slice()].iter().enumerate() {
+            let endpoint = drain_test_endpoint(&format!("warmup-maxreq-{i}"));
+            spawn_tagged_worker(endpoint.clone(), tag.to_vec());
+            clients.push(Arc::new(WorkerZmqClient::new(endpoint)));
+        }
+        queue.register_model(
+            model,
+            "1",
+            &config,
+            vec![],
+            clients,
+            outlier,
+            Some(respawn_tx),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Three warmup items pinned to worker 0 — past its max_requests=2
+        // threshold if counted.
+        for i in 0..3 {
+            let (mut item, rx) = hint_item_rx(
+                &format!("warmup_{i}"),
+                meta_with_headers(&[("x-lite-worker-id", "0")]),
+            );
+            item.is_warmup = true;
+            queue.try_submit(model, "1", item).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("warmup response in time")
+                .expect("channel open");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), respawn_rx.recv())
+                .await
+                .is_err(),
+            "warmup items must not trigger a recycle"
+        );
+
+        // Real traffic still counts: two real items on worker 0 cross its
+        // per-slot threshold.
+        for i in 0..2 {
+            let (item, rx) = hint_item_rx(
+                &format!("real_{i}"),
+                meta_with_headers(&[("x-lite-worker-id", "0")]),
+            );
+            queue.try_submit(model, "1", item).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("real response in time")
+                .expect("channel open");
+        }
+        let signal = tokio::time::timeout(Duration::from_secs(2), respawn_rx.recv())
+            .await
+            .expect("real items crossing max_requests must trigger a recycle")
+            .expect("respawn channel open");
+        assert_eq!(signal.model_name, model);
+        assert_eq!(
+            signal.worker_id, 0,
+            "the slot that served the requests recycles"
+        );
+        assert_eq!(signal.reason, "rolling_recycle");
+        assert!(signal.graceful);
+    }
+
+    /// A retrying all-warmup batch must not count
+    /// against RETRIES_TOTAL either — the retry series is a real-traffic
+    /// health signal, and respawn re-warms retry against a dead predecessor's
+    /// siblings by design.
+    #[tokio::test]
+    async fn warmup_batch_retries_do_not_count_retry_metric() {
+        let model = "warmup_retry_m";
+        // Worker 0 has no peer: the send times out and the batch retries on 1.
+        let dead_endpoint = drain_test_endpoint("warmup-retry-dead");
+        let live_endpoint = drain_test_endpoint("warmup-retry-live");
+        spawn_tagged_worker(live_endpoint.clone(), b"w1".to_vec());
+        let dispatch = Arc::new(BatchDispatch {
+            zmq_clients: vec![
+                Arc::new(WorkerZmqClient::new(dead_endpoint)),
+                Arc::new(WorkerZmqClient::new(live_endpoint)),
+            ],
+            outlier: Arc::new(OutlierState::new(2)),
+            model_name: model.to_string(),
+            version: "1".to_string(),
+            respawn_tx: None,
+            budgets: build_worker_budgets(2, 0, 0),
+            recycle_drain_timeout: Duration::from_secs(1),
+            recycle_stream_drain_timeout: Duration::from_secs(1),
+            recycle_stream_grace: Duration::ZERO,
+            sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(3600), 100)),
+            balance: BalanceConfig::default(),
+        });
+        let inflight: Vec<Arc<AtomicUsize>> =
+            vec![Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let retries = || {
+            crate::metrics::prometheus::RETRIES_TOTAL
+                .with_label_values(&[model, "1"])
+                .get()
+        };
+
+        let run = |is_warmup: bool| {
+            let dispatch = &dispatch;
+            let inflight = &inflight;
+            async move {
+                let (resp_tx, resp_rx) = oneshot::channel();
+                let batch = vec![QueueItem {
+                    uid: if is_warmup {
+                        "wu".to_string()
+                    } else {
+                        "ru".to_string()
+                    },
+                    data: Bytes::from_static(b"{}"),
+                    meta: None,
+                    response_tx: resp_tx,
+                    inflight_guard: None,
+                    enqueued_at: Instant::now(),
+                    is_warmup,
+                    queue_depth_guard: None,
+                    request_span: None,
+                    cancellation: None,
+                }];
+                send_batch_with_retry(batch, dispatch, inflight, Duration::from_millis(150), 2)
+                    .await;
+                let resp = tokio::time::timeout(Duration::from_secs(5), resp_rx)
+                    .await
+                    .expect("response in time")
+                    .expect("channel open");
+                match resp.payload {
+                    Some(pb::response::Payload::Single(s)) => {
+                        assert_eq!(&s.data[..], b"w1", "retry must land on the live worker");
+                    }
+                    other => panic!("expected Single, got {other:?}"),
+                }
+            }
+        };
+
+        let before = retries();
+        run(true).await;
+        assert_eq!(
+            retries(),
+            before,
+            "an all-warmup batch retry must not touch RETRIES_TOTAL"
+        );
+        run(false).await;
+        assert_eq!(
+            retries(),
+            before + 1.0,
+            "a real batch retry must count exactly once"
+        );
+    }
+
+    /// The collector must never batch a warmup item
+    /// together with live traffic. A mixed batch with conflicting
+    /// x-lite-worker-id pins drops BOTH pins (conflict fallback) — the warmup
+    /// unit then lands on a random worker (the re-warm reports success while
+    /// the replacement stays cold), and unpinned live items get dragged onto
+    /// the warmup pin. Warmup/live items flush the open batch instead.
+    #[tokio::test]
+    async fn collector_never_mixes_warmup_and_live_items() {
+        let model = "warmup_nomix_m";
+        let queue = InferenceQueue::new();
+        let config = ModelConfig {
+            max_queue_size: 10,
+            max_batch_size: 2,
+            // A wide batching window: without the fix the two items below
+            // WOULD share a batch.
+            batch_timeout: 0.3,
+            adaptive_batching: false,
+            min_batch_timeout: 0.0,
+            adaptive_queue_threshold: 0,
+            health_check_interval: 0.0,
+            ..Default::default()
+        };
+        let outlier = Arc::new(OutlierState::new(2));
+        let mut clients: Vec<Arc<dyn WorkerTransport>> = Vec::new();
+        for (i, tag) in [b"w0".as_slice(), b"w1".as_slice()].iter().enumerate() {
+            let endpoint = drain_test_endpoint(&format!("warmup-nomix-{i}"));
+            spawn_tagged_worker(endpoint.clone(), tag.to_vec());
+            clients.push(Arc::new(WorkerZmqClient::new(endpoint)));
+        }
+        queue.register_model(model, "1", &config, vec![], clients, outlier, None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Live item pinned to worker 1, warmup item pinned to worker 0, both
+        // inside the same batching window.
+        let (live_item, live_rx) =
+            hint_item_rx("live", meta_with_headers(&[("x-lite-worker-id", "1")]));
+        queue.try_submit(model, "1", live_item).unwrap();
+        let (mut warm_item, warm_rx) =
+            hint_item_rx("warm", meta_with_headers(&[("x-lite-worker-id", "0")]));
+        warm_item.is_warmup = true;
+        queue.try_submit(model, "1", warm_item).unwrap();
+
+        let tag_of = |resp: liteserver_proto::liteserver::Response| match resp.payload {
+            Some(pb::response::Payload::Single(s)) => s.data,
+            other => panic!("expected Single, got {other:?}"),
+        };
+        let live_resp = tokio::time::timeout(Duration::from_secs(5), live_rx)
+            .await
+            .expect("live response in time")
+            .expect("channel open");
+        let warm_resp = tokio::time::timeout(Duration::from_secs(5), warm_rx)
+            .await
+            .expect("warmup response in time")
+            .expect("channel open");
+        assert_eq!(
+            &tag_of(live_resp)[..],
+            b"w1",
+            "the live item must keep its own pin (not be dragged/degraded by the warmup item)"
+        );
+        assert_eq!(
+            &tag_of(warm_resp)[..],
+            b"w0",
+            "the warmup item must keep its pin (a dropped pin re-warms a random worker)"
+        );
+    }
+
+    /// Items already queued when the last worker died must not dispatch to a
+    /// dead peer (they would hang until request_timeout): do_send_batch
+    /// fails the batch with the structured 503 single instead.
+    #[tokio::test]
+    async fn do_send_batch_all_dead_fails_items_with_503() {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let outlier = Arc::new(OutlierState::new(1));
+        outlier.mark_dead(0);
+        let dispatch = BatchDispatch {
+            zmq_clients: vec![Arc::new(WorkerZmqClient::new(drain_test_endpoint(
+                "all-dead-batch",
+            )))],
+            outlier,
+            model_name: "m".to_string(),
+            version: "1".to_string(),
+            respawn_tx: None,
+            budgets: build_worker_budgets(1, 0, 0),
+            recycle_drain_timeout: Duration::from_secs(1),
+            recycle_stream_drain_timeout: Duration::from_secs(1),
+            recycle_stream_grace: Duration::ZERO,
+            sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(3600), 100)),
+            balance: BalanceConfig::default(),
+        };
+        let inflight: Vec<Arc<AtomicUsize>> = vec![Arc::new(AtomicUsize::new(0))];
+        let mut batch = vec![QueueItem {
+            uid: "u".to_string(),
+            data: Bytes::from_static(b"{}"),
+            meta: None,
+            response_tx: resp_tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        }];
+        let err = do_send_batch(
+            &mut batch,
+            &dispatch,
+            &inflight,
+            Duration::from_secs(5),
+            &[],
+            0,
+        )
+        .await
+        .expect_err("all-dead dispatch must fail, not send to a dead peer");
+        let (single, _) = err.single.as_ref().expect("structured 503 single");
+        assert_eq!(single.status_code, 503);
+        fail_batch_items(&mut batch, &err);
+        let resp = resp_rx.await.expect("queued item answered");
+        match resp.payload {
+            Some(pb::response::Payload::Single(s)) => assert_eq!(s.status_code, 503),
+            other => panic!("expected Single, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_client_priority_header_cannot_preempt_default_traffic() {
+        // Priority is client-controlled but clamped to <= 0 (item_priority):
+        // a request may de-prioritize itself, never preempt default traffic.
+        // The ordering is Triton-style within the negative range.
+        let (tx, rx) = priority_channel(8);
+        let low = hint_item("default", meta_with_headers(&[]));
+        let high = hint_item(
+            "max-priority",
+            meta_with_headers(&[("x-lite-priority", "2147483647")]),
+        );
+        let low_p = item_priority(&low);
+        let high_p = item_priority(&high);
+        tx.try_send(low, low_p).unwrap();
+        tx.try_send(high, high_p).unwrap();
+
+        let first = rx.recv().await.expect("two items enqueued");
+        assert_eq!(
+            first.uid, "default",
+            "a request header must not preempt default-priority traffic"
+        );
+    }
+}

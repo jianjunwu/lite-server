@@ -1,4 +1,4 @@
-"""Multi-process load generation (方案 A).
+"""Multi-process load generation.
 
 One benchmark level is split across ``processes`` OS processes, each
 running its own asyncio event loop + transport client.  The GIL limits a

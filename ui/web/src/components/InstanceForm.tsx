@@ -23,7 +23,7 @@ interface InstanceFormProps {
 }
 
 /** Shared instance create/edit form. Used by /instances and the settings
- * instances tab so the drawer logic lives once (plan §3.3). */
+ * instances tab so the drawer logic lives once. */
 export function InstanceForm({ open, editing, onClose, onSaved }: InstanceFormProps) {
   const { t } = useTranslation();
   const { message } = App.useApp();

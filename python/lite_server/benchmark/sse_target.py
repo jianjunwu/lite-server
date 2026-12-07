@@ -1,4 +1,4 @@
-"""SSE streaming target for benchmark engine (PR-4).
+"""SSE streaming target for benchmark engine.
 
 Consumes Server-Sent Events from a lite-server streaming endpoint and
 yields ``StreamChunk`` instances.  All ``import httpx`` is function-local
@@ -140,7 +140,7 @@ def _build_chunk(
     if data == done_marker:
         return True, None
 
-    # Check for error event (§1.5)
+    # Check for error event
     try:
         obj = _stdlib_json.loads(data)
         if isinstance(obj, dict) and "error" in obj:

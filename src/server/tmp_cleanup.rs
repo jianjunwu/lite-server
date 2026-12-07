@@ -1,4 +1,4 @@
-//! H7 startup tmp cleanup (model-upload-and-retire plan §六.2): sweep crash
+//! Startup tmp cleanup: sweep crash
 //! leftovers before the initial model load — upload/pack staging dirs (temp
 //! + repo root), swap backups and dead-pid worker sockets.
 
@@ -20,7 +20,7 @@ const RESTORE_WINDOW: Duration = Duration::from_secs(3600);
 ///   older than `max_age`;
 /// - repo-root staging dirs `.tmp-upload-*` / `.tmp-unpack-*` older than
 ///   `max_age`;
-/// - swap backups `.{name}.old-{uuid}` (H3/H4 swap semantics), both at the
+/// - swap backups `.{name}.old-{uuid}` (swap semantics), both at the
 ///   repo root (scanner model-dir swaps) and one level down (HTTP upload
 ///   version-dir swaps): removed when the target dir exists (the swap
 ///   completed — the backup is stale), RESTORED when it does not (the
@@ -28,7 +28,7 @@ const RESTORE_WINDOW: Duration = Duration::from_secs(3600);
 ///   is the only non-lossy recovery);
 /// - `{temp}/lite-server/*.sock` whose embedded server pid is dead (the
 ///   pid component is the last underscore field — unparseable names are
-///   kept, per "只清陈旧文件").
+///   kept, per "only clear stale files").
 ///
 /// Returns `(removed, restored)` counts for the startup log.
 pub(super) async fn startup_tmp_cleanup(
@@ -60,7 +60,7 @@ pub(super) async fn startup_tmp_cleanup(
         }
     }
 
-    // 2. Repo-root staging dirs (shared with the hourly reaper, F5).
+    // 2. Repo-root staging dirs (shared with the hourly reaper).
     removed += sweep_staging_dirs(repo_path, now, max_age).await;
 
     // 3. Repo-root swap backups, plus version-level swap backups one level
@@ -277,7 +277,9 @@ async fn is_stale(path: &Path, now: SystemTime, max_age: Duration) -> bool {
 
 /// Whether a pid refers to a live process (ESRCH = dead; EPERM = alive but
 /// owned elsewhere — keep).
+// `kill(pid, 0)` only probes for existence; it sends no signal.
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn pid_alive(pid: i32) -> bool {
     if unsafe { libc::kill(pid, 0) } == 0 {
         return true;
@@ -411,7 +413,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// F5: the extracted staging-dir sweep (shared by startup and the
+    /// The extracted staging-dir sweep (shared by startup and the
     /// hourly reaper) removes fully-stale staging dirs, keeps active
     /// upload sessions (session.json liveness double-gate) and never
     /// touches real model dirs.
@@ -590,10 +592,10 @@ mod tests {
 
     #[tokio::test]
     async fn deleted_model_swap_backup_is_not_restored_at_startup() {
-        // O1 resurrection chain: a fresh swap backup survives its swap,
+        // Resurrection chain: a fresh swap backup survives its swap,
         // the model is then deleted via the API, and the server restarts
         // within the staleness window — the sweep must find nothing to
-        // restore, or the deleted model comes back (G5's exact threat).
+        // restore, or the deleted model comes back.
         use crate::callback::{CallbackRunner, Protocol};
         use crate::config::Config;
         use crate::http::state::AppState;
@@ -634,16 +636,17 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(crate::rate_limit::RateLimiter::default()),
         ));
-        crate::http::handlers::admin::delete_model_core(
-            &state,
-            &state.access_control,
-            None,
-            Protocol::Http,
-            "mymodel",
-            false,
-        )
-        .await
-        .expect("delete must succeed");
+        state
+            .admin()
+            .delete_model(
+                &state.access_control,
+                None,
+                Protocol::Http,
+                "mymodel",
+                false,
+            )
+            .await
+            .expect("delete must succeed");
 
         let (_removed, restored) = startup_tmp_cleanup(
             &repo,

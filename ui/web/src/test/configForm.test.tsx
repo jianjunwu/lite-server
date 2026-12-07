@@ -1,4 +1,4 @@
-/** Audit repro test (feat/admin-enhancement review): ConfigForm validity map. */
+/** Regression test for the ConfigForm validity map. */
 import { fireEvent, render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import '../i18n';
@@ -13,7 +13,7 @@ function findTextarea(container: HTMLElement, marker: string): HTMLTextAreaEleme
 
 describe('ConfigForm JSON validity tracking', () => {
   it('clears per-field validity when an edit session ends', () => {
-    // Audit UI-M4: `validity` is a useRef Map that is only ever written.
+    // `validity` is a useRef Map that is only ever written.
     // An invalid-JSON report (false) survives Cancel → re-Edit; the next
     // validity report aggregates over the stale false and locks the Save
     // button even though every field is currently valid.

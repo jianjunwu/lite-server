@@ -1,5 +1,6 @@
 """Tests for lite_server.init.generator — ProjectGenerator."""
 
+import glob
 from pathlib import Path
 
 import pytest
@@ -128,7 +129,7 @@ class TestConfigYamlStructure:
         assert "on_error_http" in text
 
     def test_example_contains_ejection_max_timeout(self, tmp_path):
-        """Worker Resilience reference should include ejection_max_timeout (B1)."""
+        """Worker Resilience reference should include ejection_max_timeout."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         example = root / "model_repo" / "my_model" / "1" / "config.yaml.example"
@@ -176,7 +177,7 @@ class TestServerYamlEnhanced:
         assert "features:" in text
 
     def test_no_transport_field(self, tmp_path):
-        """transport was removed from ServerConfig (commit 95518e0)."""
+        """transport was removed from ServerConfig."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()
@@ -187,7 +188,7 @@ class TestTemplateRustSchemaParity:
     """Templates must list every Rust-schema supported key (drift guard vs config.rs)."""
 
     def test_example_contains_queue_timeout_keys(self, tmp_path):
-        """D1 (P-FLOW B1): config.yaml.example should surface queue_timeout_secs/action."""
+        """Config.yaml.example should surface queue_timeout_secs/action."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "model_repo" / "my_model" / "1" / "config.yaml.example").read_text()
@@ -195,7 +196,7 @@ class TestTemplateRustSchemaParity:
         assert "queue_timeout_action" in text
 
     def test_server_yaml_contains_balance_thresholds(self, tmp_path):
-        """D2 (P8-1): server.yaml should expose affinity load-balance thresholds."""
+        """Server.yaml should expose affinity load-balance thresholds."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()
@@ -203,7 +204,7 @@ class TestTemplateRustSchemaParity:
         assert "balance_rel_threshold" in text
 
     def test_server_yaml_telemetry_contains_all_export_keys(self, tmp_path):
-        """D3 (P-TRACE): telemetry block should list all 8 export knobs."""
+        """Telemetry block should list all 8 export knobs."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()
@@ -222,14 +223,14 @@ class TestTemplateRustSchemaParity:
         assert "max_queue_size: 2048" in text
 
     def test_server_yaml_features_contains_canary_override(self, tmp_path):
-        """D4 (P5-2): features block should expose the canary pin override."""
+        """Features block should expose the canary pin override."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()
         assert "canary_override" in text
 
     def test_server_yaml_orchestration_models_shows_weights(self, tmp_path):
-        """D5 (canary §4.3): orchestration.models example should show weights."""
+        """Orchestration.models example should show weights."""
         gen = ProjectGenerator("p", tmp_path)
         root = gen.generate()
         text = (root / "server.yaml").read_text()
@@ -476,7 +477,7 @@ class TestCallbacksCompanion:
         root = gen.generate()
         cb = (root / "model_repo" / "my_model" / "1" / "callbacks.py").read_text()
         assert "elapsed_ms" in cb
-        assert "time.time_ns" not in cb, "hand-rolled timing should be gone (B1)"
+        assert "time.time_ns" not in cb, "hand-rolled timing should be gone"
 
     def test_callbacks_py_shows_stream_close_hook(self, tmp_path):
         gen = ProjectGenerator("p", tmp_path)
@@ -513,3 +514,85 @@ class TestHotReloadTemplateContent:
         root = gen.generate()
         model_py = (root / "model_repo" / "my_model" / "1" / "model.py").read_text()
         assert "on_file_changed" in model_py
+
+
+class TestRustTemplate:
+    """The --template rust project shell."""
+
+    def test_generates_a_compilable_worker_shape(self, tmp_path):
+        gen = ProjectGenerator("rustproj", tmp_path, template="rust")
+        root = gen.generate()
+
+        cargo = (root / "Cargo.toml").read_text()
+        assert "lite-server-worker" in cargo
+        main = (root / "src" / "main.rs").read_text()
+        assert "impl Backend for Model" in main
+        assert "WorkerBuilder::new(Model).run()" in main
+
+        config = (root / "model_repo" / "my_model" / "1" / "config.yaml").read_text()
+        assert "backend: rust" in config
+        assert "backend_executable: bin/my_model" in config
+        # The content-addressed deploy flow only needs an explicit executable;
+        # no worker manifest is generated.
+        assert "backend_manifest" not in config
+        assert not (root / "model_repo" / "my_model" / "1" / "worker.toml").exists()
+
+        readme = (root / "README.md").read_text()
+        assert "make build" in readme
+        assert "bin/" in (root / ".gitignore").read_text()
+
+    def test_model_only_is_python_only(self, tmp_path):
+        gen = ProjectGenerator("p", tmp_path, template="rust")
+        with pytest.raises(ValueError, match="model-only"):
+            gen.generate_model_only()
+
+    def test_cargo_dependency_version_is_semver(self, tmp_path, monkeypatch):
+        # PEP 440 pre/dev/post markers ("0.9.0rc1") are not valid cargo
+        # version requirements; the rendered requirement must be semver.
+        import lite_server
+
+        monkeypatch.setattr(lite_server, "__version__", "0.9.0rc1")
+        gen = ProjectGenerator("rustproj", tmp_path, template="rust")
+        root = gen.generate()
+        cargo = (root / "Cargo.toml").read_text()
+        assert 'lite-server-worker = "0.9.0-rc1"' in cargo
+
+    def test_unknown_template_is_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="unknown template"):
+            ProjectGenerator("p", tmp_path, template="go")
+
+
+class TestRustTemplatesShipInWheel:
+    """Every rust template source must be matched by a [tool.maturin].include
+    pattern; otherwise a non-editable wheel ships without them and
+    `lite-server init --template rust` fails for installed users."""
+
+    def test_every_rust_tmpl_file_is_included(self):
+        try:  # Python 3.11+
+            import tomllib
+        except ModuleNotFoundError:  # pragma: no cover - Python 3.10 (CI)
+            import tomli as tomllib  # type: ignore[no-redef]
+
+        repo_root = Path(__file__).resolve().parents[2]
+        with open(repo_root / "pyproject.toml", "rb") as handle:
+            include_patterns = tomllib.load(handle)["tool"]["maturin"]["include"]
+
+        templates_dir = (
+            repo_root / "python" / "lite_server" / "init" / "templates" / "rust"
+        )
+        tmpl_files = sorted(templates_dir.glob("*.tmpl"))
+        assert tmpl_files, "expected rust template sources to exist"
+
+        # Expand each include pattern against the real tree (maturin include
+        # patterns are gitignore-style globs rooted at the project root) and
+        # require every template file to be covered by at least one of them.
+        covered = set()
+        for pattern in include_patterns:
+            for match in glob.glob(pattern, root_dir=repo_root, recursive=True):
+                covered.add(Path(match).as_posix())
+        for tmpl in tmpl_files:
+            rel = tmpl.relative_to(repo_root).as_posix()
+            assert rel in covered, (
+                f"{rel} is not matched by any [tool.maturin].include pattern; "
+                "non-editable wheels would ship without it"
+            )

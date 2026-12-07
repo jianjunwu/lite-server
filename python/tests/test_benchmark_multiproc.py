@@ -1,4 +1,4 @@
-"""Multi-process benchmark client (方案 A): split / merge / spawn.
+"""Multi-process benchmark client: split / merge / spawn.
 
 Test matrix:
 - Pure split/merge units (no processes spawned).
@@ -540,7 +540,7 @@ class TestProfileProcessesFlag:
 
 
 # ---------------------------------------------------------------------------
-# ChildPool: reusable spawn pool (profile trial reuse, 方案 A batch 2)
+# ChildPool: reusable spawn pool (profile trial reuse)
 # ---------------------------------------------------------------------------
 
 import queue as _queue

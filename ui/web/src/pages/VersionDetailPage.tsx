@@ -39,7 +39,7 @@ export function VersionDetailPage() {
   const readyQuery = useModelReady(instanceId, name, version, isLoaded);
   const healthQuery = useModelHealth(instanceId, name, version, isLoaded);
   const timelineQuery = useTimeline(instanceId, name, version, 5_000, isLoaded);
-  // M2: editing pauses the config poll so a refresh can't clobber the draft.
+  // Editing pauses the config poll so a refresh can't clobber the draft.
   const [configEditing, setConfigEditing] = useState(false);
   const configQuery = useModelConfig(instanceId, name, version, { pausePolling: configEditing });
 
@@ -47,7 +47,7 @@ export function VersionDetailPage() {
   // Latest timeline point drives the header StatNum row.
   const latestEntry = timelineQuery.data?.entries[timelineQuery.data.entries.length - 1];
 
-  // Hero-layer statement: weight · status · age (plan §4.3).
+  // Hero-layer statement: weight · status · age.
   const statement =
     isLoaded && info
       ? [
@@ -87,7 +87,7 @@ export function VersionDetailPage() {
         subtitle={statement}
       />
 
-      {/* Version-layer StatNum row (plan §3.1/§4): current QPS/p99/worker
+      {/* Version-layer StatNum row: current QPS/p99/worker
           r/t/RSS/streams from this version's timeline latest point. */}
       {isLoaded && (
         <Reveal order={1}>
@@ -142,7 +142,7 @@ export function VersionDetailPage() {
         </Descriptions>
       </Card>
 
-      {/* M1/M2: version config view + edit — visible for unloaded versions
+      {/* Version config view + edit — visible for unloaded versions
           too (review the file before loading). */}
       <Card size="small" title={t('modelConfig.title')} loading={configQuery.isLoading}>
         {configQuery.isError ? (

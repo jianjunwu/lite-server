@@ -1,4 +1,4 @@
-"""Per-model ACL (M3): whitelist grants, proxy enforcement, read filtering."""
+"""Per-model ACL: whitelist grants, proxy enforcement, read filtering."""
 
 import httpx
 import pytest
@@ -189,7 +189,7 @@ def test_should_deny_single_model_get_when_whitelist_active(ctx):
 
 
 def test_should_gate_version_config_read_like_other_model_reads(ctx):
-    # M1: GET /v2/models/{m}/versions/{v}/config is a model-scoped read —
+    # GET /v2/models/{m}/versions/{v}/config is a model-scoped read —
     # the whitelist decides by the model segment, same as /ready.
     ctx["store"].set_model_grant("op1", "dev", "alpha", "viewer")
     client = ctx["client"]
@@ -200,7 +200,7 @@ def test_should_gate_version_config_read_like_other_model_reads(ctx):
 
 
 def test_should_deny_version_config_patch_for_viewer_grant(ctx):
-    # M2: PATCH .../config is a model-scoped mutation — a viewer grant on
+    # PATCH .../config is a model-scoped mutation — a viewer grant on
     # the target model denies it, same as reload.
     ctx["store"].set_model_grant("op1", "dev", "alpha", "viewer")
     client = ctx["client"]

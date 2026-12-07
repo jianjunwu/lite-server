@@ -1,4 +1,4 @@
-# P-WARM: warm the engine before serving. 2 dummy inferences (each ~0.5s in
+# Warm the engine before serving. 2 dummy inferences (each ~0.5s in
 # this model) must complete before the version reports Ready.
 policies:
   warmup:

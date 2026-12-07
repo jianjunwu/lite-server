@@ -1,8 +1,7 @@
-"""Preflight gates (plan §2.4): hard checks, any failure → exit 2.
+"""Preflight gates: hard checks, any failure → exit 2.
 
 - Server reachable + target model/version loaded + Admin reachable
-- Server version ≥ the release carrying the batch-0 fix (reload_model disk
-  re-read) — an older server reloads from the registry's stale config (§0.1),
+- Server version ≥ the release carrying the reload_model disk re-read fix — an older server reloads from the registry's stale config,
   so profiling it measures fake data
 - Exclusivity guard: liteserver_queue_depth == 0 (foreign traffic pollutes
   every trial); non-exclusive → refuse (--force overrides)
@@ -22,7 +21,7 @@ from typing import Any
 
 import httpx
 
-# Minimum server version carrying the batch-0 fix (reload_model disk re-read).
+# Minimum server version carrying the reload_model disk re-read fix.
 PROFILE_MIN_SERVER_VERSION = (0, 8, 4)
 
 # Default Prometheus metrics port (config.rs server.metrics_port default).
@@ -31,7 +30,7 @@ DEFAULT_METRICS_PORT = 8002
 
 def default_metrics_url(admin_url: str) -> str:
     """Derive the /metrics URL from the Admin URL (same host, default metrics
-    port). Overridable via --metrics-url (plan decision point 4)."""
+    port). Overridable via --metrics-url."""
     from urllib.parse import urlsplit, urlunsplit
 
     parts = urlsplit(admin_url)
@@ -64,8 +63,8 @@ def parse_version(version: str) -> tuple[int, int, int]:
 
 def version_gate_ok(version: str) -> bool:
     """Server version ≥ PROFILE_MIN_SERVER_VERSION. The tagged v0.8.4-rc0
-    predates the batch-0 fix (c3b5c30) and is refused — profiling it
-    measures fake data (plan §0.1). rc1+ / the final release / build
+    predates the reload_model disk re-read fix and is refused — profiling it
+    measures fake data. rc1+ / the final release / build
     metadata (+) are built on the fixed tree and pass."""
     parsed = parse_version(version)
     if parsed != PROFILE_MIN_SERVER_VERSION:
@@ -85,7 +84,7 @@ def parse_queue_depth(metrics_text: str) -> float | None:
 
 
 def parse_in_flight(metrics_text: str) -> float | None:
-    """Max in-flight requests across all series (plan §2.4: exclusivity also
+    """Max in-flight requests across all series (exclusivity also
     requires no in-flight requests — a long foreign stream holds zero queue
     depth but pollutes every trial, and reload would cut it off)."""
     values = [float(m.group(1)) for m in _IN_FLIGHT_RE.finditer(metrics_text)]
@@ -104,7 +103,7 @@ def _match_labels(blob: str, model: str | None, version: str | None) -> bool:
 def parse_active_workers(metrics_text: str, model: str | None = None,
                          version: str | None = None) -> int | None:
     """liteserver_active_workers for the TARGET model/version — the readiness
-    gate (§2.7) must not compare against another model's series. Without
+    gate must not compare against another model's series. Without
     label arguments: first series (single-model convenience)."""
     for m in _ACTIVE_WORKERS_RE.finditer(metrics_text):
         if model is None and version is None:
@@ -116,7 +115,7 @@ def parse_active_workers(metrics_text: str, model: str | None = None,
 
 def parse_worker_saturation(metrics_text: str, model: str | None = None,
                             version: str | None = None) -> float | None:
-    """liteserver_worker_saturation for the target model/version (plan §2.7)."""
+    """liteserver_worker_saturation for the target model/version."""
     for m in _WORKER_SATURATION_RE.finditer(metrics_text):
         if model is None and version is None:
             return float(m.group(2))
@@ -129,7 +128,7 @@ def parse_batch_size_median(metrics_text: str, model: str | None = None,
                             version: str | None = None) -> float | None:
     """Estimated median of the liteserver_batch_size histogram for the target
     model/version: the first bucket whose cumulative count reaches half of
-    the total (plan §2.7 — the only indirect evidence max_batch_size landed)."""
+    the total (the only indirect evidence max_batch_size landed)."""
     buckets: list[tuple[float, float]] = []
     for m in _BATCH_SIZE_BUCKET_RE.finditer(metrics_text):
         labels = _labels(m.group(1))
@@ -187,7 +186,7 @@ async def run_preflight(
     force=True downgrades the exclusivity guard to a warning (still noted in
     the result); every other gate stays hard.
 
-    metrics_url: /metrics endpoint (plan decision point 4). Defaults to the
+    metrics_url: /metrics endpoint. Defaults to the
     Admin host on the default metrics port; override for remote servers.
     """
     base = admin_url.rstrip("/")
@@ -225,7 +224,7 @@ async def run_preflight(
         )
 
     # 3. Exclusivity guard: liteserver_queue_depth == 0 AND no in-flight
-    #    requests (plan §2.4). Both gauges are labeled GaugeVecs — they only
+    #    requests. Both gauges are labeled GaugeVecs — they only
     #    appear after the first request creates the label set, so absence
     #    means "never busy" = exclusive; only an unreadable /metrics endpoint
     #    is fail-closed.

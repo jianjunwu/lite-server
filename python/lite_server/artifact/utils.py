@@ -19,6 +19,8 @@ IGNORE_NAMES = {
     "ENV",
     ".idea",
     ".vscode",
+    # Cargo build output; a Rust model repo can carry a large target/ tree
+    "target",
 }
 
 

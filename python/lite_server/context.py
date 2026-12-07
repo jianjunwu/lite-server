@@ -84,7 +84,7 @@ class RequestMeta:
     timestamp_ns: int
     method: str = "POST"                  # HTTP method; POST for inference, from wire for endpoints
     query: dict[str, str] = field(default_factory=dict)  # URL query parameters (endpoints only)
-    # P-DEADLINE (蓝图 §4.0.10): absolute per-request deadline as UNIX ns, or
+    # Absolute per-request deadline as UNIX ns, or
     # None when there is no deadline. Carried from the Rust server (client
     # x-lite-timeout / grpc-timeout, else server.timeout fallback). Models may
     # check it cooperatively to stop at the deadline; the framework also checks
@@ -97,7 +97,7 @@ class RequestMeta:
         # Headers; tests and user code that pass a raw dict otherwise get an
         # object missing Headers' read-only contract (case-insensitive get,
         # getlist) — and dict-only methods like setdefault appear to work in
-        # tests while crashing in production (0.8.3 audit B1/B2).
+        # tests while crashing in production.
         if isinstance(self.headers, dict):
             object.__setattr__(self, "headers", Headers(self.headers))
 
@@ -114,8 +114,9 @@ class RequestContext:
 
     meta: RequestMeta
     request: Any = None  # raw payload (pre-decode)
-    # Triton Binary Tensor Data Extension(阶段 1,D4):输入名 → 二进制尾
-    # memoryview 视图(np.frombuffer 直接接受,零拷贝);非 Triton 请求为 None。
+    # Triton Binary Tensor Data Extension: input name -> binary tail
+    # memoryview view (np.frombuffer accepts it directly, zero-copy); None
+    # for non-Triton requests.
     binary_data: dict[str, memoryview] | None = None
     input: Any = None  # decode_request output
     output: Any = None  # predict output

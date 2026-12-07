@@ -1,6 +1,6 @@
 /*
  * Design tokens — Apple-style visual language.
- * Source of truth: .claude/apple-ui-redesign-plan.md §2.
+ * Source of truth: this file.
  * theme.ts derives the antd theme from these values (tokens.ts mirror);
  * no hardcoded px outside this file and tokens.ts.
  */
@@ -65,7 +65,7 @@ body {
 }
 
 /* Cards float on the canvas via diffuse shadow, not heavy borders
- * (plan §2.3). Nested cards stay flat — one layer of depth at a time. */
+ * Nested cards stay flat — one layer of depth at a time. */
 .ant-card {
   border-color: var(--card-border);
   box-shadow: var(--shadow-card);

@@ -1,0 +1,33 @@
+[package]
+name = "worker-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Backend and callback traits for lite-server worker authors"
+publish = false
+
+[dependencies]
+worker-protocol = { workspace = true }
+worker-sdk = { workspace = true }
+
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+# Opt-in JSON Schema validation (Python `JsonSchemaValidator` parity). The
+# default features (remote $ref resolution over HTTP/file) are off: they pull
+# reqwest + rustls, and the Python worker resolves no remote refs either.
+jsonschema = { version = "0.64.1", default-features = false, optional = true }
+# Opt-in BatchOps impl for ArrayD (Python `numpy.stack` / `list(output)`
+# parity). Off by default so the published facade's default tree stays
+# array-crate-free.
+ndarray = { version = "0.17", optional = true }
+serde_json = { workspace = true, optional = true }
+
+[features]
+default = []
+json-schema = ["dep:jsonschema", "dep:serde_json"]
+ndarray = ["dep:ndarray"]
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
-"""/audit (2026-10-15, feat 2aa66fd): D42/D43 Python declaration mirror.
+"""Python declaration mirror for ensemble step passthrough.
 
-The D42/D43 step keys are mirrored in `lite_server.ensemble` so that
+The step keys are mirrored in `lite_server.ensemble` so that
 `lite-server analyze` can cross-check a `dag.py` declaration against
 `config.yaml` (LS112 drift). Three gaps found in that mirror and fixed here:
 
@@ -8,7 +8,7 @@ The D42/D43 step keys are mirrored in `lite_server.ensemble` so that
    omitted from the serialized form — so `[]` and "key absent" compared
    unequal even though the Rust loader (`Vec<String>` + `#[serde(default)]`)
    treats them as the same plan.
-2. The R23 validation normalized names to lowercase but the emitter kept the
+2. The validation normalized names to lowercase but the emitter kept the
    raw spelling, so a case-only difference (behaviourally identical
    server-side) reported drift.
 3. The regression test added for 1./2. compared two config WRAPPERS, both of
@@ -40,7 +40,7 @@ def _canonical_declaration(dag: EnsembleDAG) -> dict:
 
 def test_audit_empty_forward_headers_must_not_report_drift():
     """`forward_headers: []` and an omitted key are the same allowlist — the
-    Rust plan stores both as an empty `Vec` and the executor treats them
+    The Rust side stores both as an empty `Vec` and the executor treats them
     identically — so the drift check must not distinguish them."""
     declaration = EnsembleDAG(
         steps=[Step(name="a", model="m", inputs={"q": "$request"}, forward_headers=[])]
@@ -62,7 +62,7 @@ ensemble:
 
 
 def test_audit_forward_headers_must_be_emitted_normalized():
-    """R23 lowercases the allowlist at load on both sides, so a declaration
+    """Lowercases the allowlist at load on both sides, so a declaration
     that spells a name in mixed case describes the same config as the
     lowercase spelling — the serialized form must not report drift."""
     declaration = EnsembleDAG(

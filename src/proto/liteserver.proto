@@ -15,17 +15,22 @@ message RequestMeta {
   string method = 7;
   map<string, string> query = 8;
   map<string, string> path_params = 9;
-  // P8-1 sequence_id stickiness: cross-request worker affinity hint. Carried
+  // sequence_id stickiness: cross-request worker affinity hint. Carried
   // to the worker (additive) for optional KV-cache/session reuse; the server
   // uses it to bias routing. Absent = no affinity (behavior unchanged).
   optional string sequence_id = 10;
-  // P-DEADLINE (蓝图 §4.0.10/§4.4): absolute per-request deadline as UNIX
+  // Absolute per-request deadline as UNIX
   // nanoseconds. Source = client (HTTP `x-lite-timeout` rel-secs header /
   // gRPC standard `grpc-timeout` metadata), else `server.timeout` fallback.
   // The worker reads it and stops cooperatively at the deadline; the server
   // bounds unary/ensemble/streaming waits by it. Absent = no deadline
   // (behavior unchanged — e.g. no client spec AND server.timeout<=0).
   optional int64 deadline_unix_ns = 11;
+  // Typed dispatch selector. Absent = the ordinary inference pipeline (the
+  // payload is the client's native/KServe body). "chat" = the payload is a
+  // serialized typed ChatRequest and the worker must call its chat/chat_stream
+  // implementation instead of decode_request/predict.
+  optional string operation = 12;
 }
 
 // ===== Request Payloads =====
@@ -107,12 +112,18 @@ message StreamRequest {
 message StreamOpen {
   bytes data = 1;
   RequestMeta meta = 2;
-  // P9-1 DecoupledInfer: when true, the worker must NOT emit StreamDone when
+  // DecoupledInfer: when true, the worker must NOT emit StreamDone when
   // its predict_decoupled() returns — the model holds the ResponseSender and
   // pushes N chunks asynchronously, ending the stream with an explicit
   // close() (or the server reclaims it via idle timeout / client cancel).
   // Additive: absent/false = existing stream_predict semantics (unchanged).
   optional bool decoupled = 3;
+  // This open starts a bidirectional session (chunk frames follow) rather
+  // than a uni-directional stream_predict. Set by the bidi transport adapters;
+  // absent/false = uni-directional. Python ignores it (it selects bidi by
+  // method override); the Rust runtime uses it to serve both capabilities from
+  // one backend.
+  optional bool bidi = 4;
 }
 
 message StreamChunk {
@@ -228,7 +239,7 @@ message MetricValue {
   float value = 2;
 }
 
-// M4 (admin-enhancement plan): vendor-neutral accelerator reading reported
+// Vendor-neutral accelerator reading reported
 // by model code. Device-scoped, not request-scoped — the worker attaches the
 // latest reading per device to a response's Metrics (same piggyback channel
 // as tokens_generated). Absent optional fields mean "not reported" (some
@@ -258,7 +269,7 @@ service LiteServer {
   rpc BatchInfer(BatchInferRequest) returns (BatchInferResponse);
   rpc StreamInfer(StreamInferRequest) returns (stream StreamChunk);
   rpc BidiStream(stream BidiChunk) returns (stream BidiChunk);
-  // P9-1 (蓝图 §4.4, D18): one request → worker pushes N async responses
+  // One request → worker pushes N async responses
   // over a long-lived channel whose lifetime the model controls (returns
   // before close). Reuses the ZMQ stream mechanism with StreamOpen.decoupled.
   rpc DecoupledInfer(DecoupledInferRequest) returns (stream DecoupledResponse);
@@ -276,7 +287,7 @@ message InferResponse {
   bytes data = 1;
   Status status = 2;
   Metrics metrics = 3;
-  // D44/D46 (2026-10-15): worker response metadata — the ONE channel for it
+  // Worker response metadata — the ONE channel for it
   // on the gRPC face (replaces the response-metadata injection the direct
   // path used, which is now gone). Both the direct and the ensemble egress
   // populate these fields, so a client reads one thing regardless of which
@@ -329,7 +340,7 @@ message BidiOpen {
   string version = 2;
   bytes initial_data = 3;
   optional string sequence_id = 4;
-  // B3 hint + canary/auth carrier (parity with StreamInferRequest.headers).
+  // Canary/auth carrier (parity with StreamInferRequest.headers).
   // Field number 5 (not 4) because BidiOpen already has sequence_id=4; the
   // ordering is intentionally reversed vs the sibling streaming messages
   // (which use headers=4, sequence_id=5) to keep the additive field
@@ -350,7 +361,7 @@ message BidiError {
   string error_type = 2;
 }
 
-// P9-1 DecoupledInfer (蓝图 §4.4). gRPC-only messages — the worker never sees
+// DecoupledInfer. gRPC-only messages — the worker never sees
 // these; it speaks the ZMQ stream protocol (StreamOpen{decoupled=true} +
 // StreamChunkResponse + StreamDone). The Rust handler translates between them.
 message DecoupledInferRequest {
@@ -358,7 +369,7 @@ message DecoupledInferRequest {
   string version = 2;
   bytes data = 3;
   map<string, string> headers = 4;
-  optional string sequence_id = 5;   // P8-1 联动：粘性路由 hint
+  optional string sequence_id = 5;   // Sticky-routing hint
 }
 
 message DecoupledResponse {
@@ -368,12 +379,13 @@ message DecoupledResponse {
   bool is_final = 2;
 }
 
-// ===== Admin Service (P6, 蓝图 §4.1) =====
+// ===== Admin Service =====
 //
 // 18 RPCs mirroring the HTTP admin REST surface. Additive ONLY: a new service
-// and new messages; no existing message/field is touched (proto 双用途 gRPC+ZMQ，
-// additive 对 ZMQ wire 向后安全). gRPC reflection (评审低#12) 已实现：opt-in
-// 配置 `grpc.reflection: true`（默认关），见 src/grpc/reflection.rs。
+// and new messages; no existing message/field is touched (proto serves both gRPC
+// and ZMQ; additive changes are backward-safe on the ZMQ wire). gRPC reflection
+// is implemented: opt-in config `grpc.reflection: true` (off by default), see
+// src/grpc/reflection.rs.
 service Admin {
   rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
   rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
@@ -386,9 +398,9 @@ service Admin {
   rpc ActivateVersion(ActivateVersionRequest) returns (ActivateVersionResponse);
   rpc SetRouting(SetRoutingRequest) returns (SetRoutingResponse);
   rpc GetModelStats(GetModelStatsRequest) returns (GetModelStatsResponse);
-  // Repository lifecycle (model-upload-and-retire plan: G3 + E5 + F3) —
+  // Repository lifecycle —
   // delete/drift parity with the HTTP endpoints of the same name, plus
-  // file transfer RPCs. Additive-only, same as the P6 block above.
+  // file transfer RPCs. Additive-only, same as the Admin block above.
   rpc DeleteVersion(DeleteVersionRequest) returns (DeleteVersionResponse);
   rpc DeleteModel(DeleteModelRequest) returns (DeleteModelResponse);
   rpc DeleteVersions(DeleteVersionsRequest) returns (DeleteVersionsResponse);
@@ -396,13 +408,13 @@ service Admin {
   rpc UploadModel(stream UploadModelRequest) returns (UploadModelResponse);
   rpc DownloadModel(DownloadModelRequest) returns (stream DownloadModelChunk);
   rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
-  // M1 (admin-enhancement plan): model version config read — mirrors
+  // Model version config read — mirrors
   // GET /v2/models/:m/versions/:v/config. Additive-only.
   rpc GetModelConfig(GetModelConfigRequest) returns (GetModelConfigResponse);
-  // M2: model version config write — mirrors
+  // Model version config write — mirrors
   // PATCH /v2/models/:m/versions/:v/config. Additive-only.
   rpc UpdateModelConfig(UpdateModelConfigRequest) returns (UpdateModelConfigResponse);
-  // M5: server config read with source labels — mirrors
+  // Server config read with source labels — mirrors
   // GET /v2/server/config. Additive-only.
   rpc GetServerConfig(GetServerConfigRequest) returns (GetServerConfigResponse);
 }
@@ -514,13 +526,13 @@ message ActivateVersionResponse {
   string active_version = 3;
 }
 
-// --- SetRouting (mirrors PUT /v2/models/:m/routing + P5-2 canary 糖) ---
+// --- SetRouting (mirrors PUT /v2/models/:m/routing, with canary sugar) ---
 message SetRoutingRequest {
   string model_name = 1;
   // Primary: explicit per-version weights (mirrors HTTP). Versions not listed
   // get weight 0.
   map<string, uint32> weights = 2;
-  // P5-2 canary 糖 (蓝图 §4.4, 随 P6 实施): declare a canary split; the server
+  // Canary sugar: declare a canary split; the server
   // converts it into weights — canary_percent → canary_version, the remainder
   // (100 - canary_percent) → the currently active version. Mutually exclusive
   // with `weights` (setting both → INVALID_ARGUMENT).
@@ -620,14 +632,14 @@ message DriftDiskEntry {
 
 // --- UploadModel (client-streaming; mirrors the HTTP upload endpoints) ---
 //
-// Loose-field wire (定稿 2026-08-13): the FIRST message carries the request
+// Loose-field wire (finalized 2026-08-13): the FIRST message carries the request
 // metadata (model_name / optional version / optional load); every subsequent
 // message carries file content (file_name + data). A large file is sent as
 // multiple messages sharing one file_name.
 message UploadModelRequest {
   // Metadata — first message only.
   string model_name = 1;
-  // Absent → model-level upload (F8): a single .lma, version read from the
+  // Absent → model-level upload: a single .lma, version read from the
   // package manifest. Present → versioned upload (raw files or one .lma).
   optional string version = 2;
   // Aligns with HTTP `?load=` (default true there). Absent → true.
@@ -654,13 +666,13 @@ message UploadModelResponse {
 // --- DownloadModel (server-streaming; mirrors GET .../download) ---
 message DownloadModelRequest {
   string model_name = 1;
-  // Absent → active version (F9, same as bare ready).
+  // Absent → active version (same as bare ready).
   optional string version = 2;
   // Single-file download; absent → whole directory as one .lma (original
   // artifact passthrough when one exists, else a fresh pack).
   optional string file = 3;
 }
-// DecoupledResponse-style terminal frame (proto 定稿): the stream ends with
+// DecoupledResponse-style terminal frame (proto finalized): the stream ends with
 // a final chunk carrying the sha256 (hex) and total size of the assembled
 // payload; data is empty there. Non-terminal chunks are 1 MiB max.
 message DownloadModelChunk {
@@ -688,7 +700,7 @@ message FileEntry {
   bool is_dir = 4;
 }
 
-// --- GetModelConfig (mirrors GET /v2/models/:m/versions/:v/config, M1) ---
+// --- GetModelConfig (mirrors GET /v2/models/:m/versions/:v/config) ---
 message GetModelConfigRequest {
   string model_name = 1;
   string version = 2;
@@ -703,7 +715,7 @@ message GetModelConfigResponse {
   optional uint64 loaded_at = 7;         // epoch seconds; absent when not loaded
 }
 
-// --- UpdateModelConfig (mirrors PATCH /v2/models/:m/versions/:v/config, M2) ---
+// --- UpdateModelConfig (mirrors PATCH /v2/models/:m/versions/:v/config) ---
 message UpdateModelConfigRequest {
   string model_name = 1;
   string version = 2;
@@ -720,10 +732,10 @@ message UpdateModelConfigResponse {
   repeated string warnings = 5;          // unknown keys, not-applied hints, validation detail
 }
 
-// --- GetServerConfig (mirrors GET /v2/server/config, M5) ---
+// --- GetServerConfig (mirrors GET /v2/server/config) ---
 message GetServerConfigRequest {}
 message GetServerConfigResponse {
   string config_json = 1;              // redacted effective Config tree, JSON-encoded
-  map<string, string> sources = 2;     // leaf dot path → cli | file | default (approximate, see plan §3.6)
+  map<string, string> sources = 2;     // leaf dot path → cli | file | default (approximate)
   repeated string redacted = 3;        // dot-joined redacted paths
 }

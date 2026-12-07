@@ -20,6 +20,19 @@
 | M9 | 0.8.0 | Callback 生命周期钩子改名（`on_*` → 位置化 `before_*`/`after_*`）；鸭子类型 `pre_setup` 已删除 |
 | M10 | 0.8.3 | WebSocket Binary 首帧改为原始字节（原为 lossy UTF-8 解码当 JSON）——JSON 请用 Text 帧发送 |
 | M11 | 0.9.0 | ensemble 配置 schema 拒绝未知字段（0.9.0 新字段在旧版服务端加载即失败——0.9.0→0.8.5 回滚须同步回滚 config）；旧 config 收到 `$inputs` 保留键 → 400；流式 DAG 语义（见下文 M11） |
+| M12 | 0.9.0 | `lite_server.helpers.openai` 已弃用；改用类型化 `ChatAPI` / `CompletionAPI` / `EmbeddingAPI`（见下文 M12） |
+| M13 | 0.9.0 | `server.max_inflight` 默认改为 4096（原 0 = 不限）；已过期 deadline 在模型调度前返回 504；worker 握手 v1 仍接受但告警（0.10 起强制 v2） |
+| M14 | 0.9.0 | Rust 公共 API：类型化 ID（`SequenceId` 字段私有化，改用 `new`/`as_u64`；`RequestId`、`ModelId`、`VersionId`、`StreamId`、`RouteId` 字段私有化并提供 `try_new`/`as_str`；`WorkerId` 私有 `u32` 字段，提供 `new`/`as_u32`；request context、execution context 与 resolved request 字段变为类型化）；不提供 `From<String>`，不暴露公开元组字段；HTTP/gRPC wire 不变 |
+| M15 | 0.9.0 | Rust 公共 API：`CanonicalError` 字段私有化（用 `new` + builder 构造，用访问器读取）；`ApiProtocol`、`ErrorKind`、`WorkerStatus` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
+| M16 | 0.9.0 | Rust 公共 API：引擎内部端口（`WorkerTransport`、`MetricsSink`、`ModelRepository`、`WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`）已密封——只有引擎 crate 能实现它们；`HealthReporter` 保持开放（其实现位于 transport-grpc）；`Backend`/`ChatBackend` 对模型作者保持开放；HTTP/gRPC wire 不变 |
+| M17 | 0.9.0 | Rust 公共 API（增量）：新增 `ServerConfig::builder()`/`ServerConfigBuilder`，`build()` 带校验；crate 内部的 `WorkerLaunchSpec` 与请求部件结构（`ResolvedRequestParts`、`ExecutionContextParts`）新增受检 builder；公共字段与 `Default` 照常可用；`ServerConfig`/`CorsPolicy` 新增 `PartialEq`；HTTP/gRPC wire 不变 |
+| M18 | 0.9.0 | Rust 公共 API：`AppError::VersionNotFound`/`VersionAlreadyLoaded` 改为携带 `{ model: ModelId, version: VersionId }` 类型化字段的结构体变体；`AppError`、`QueueError`、`PickError`、`LpmError`、`ConfigPatchError`、`CanaryWeightsError`、`CodecError`、`HandshakeParseError`、`ArgsError` 标记 `#[non_exhaustive]`，其 `match` 需要 `_` 分支；HTTP/gRPC wire 不变 |
+| M19 | 0.9.0 | Rust 公共 API：`run_server` 返回 `Result<(), AppError>`，不再返回装箱的 `dyn Error`；`anyhow` 仅保留在 CLI/二进制边界，不再是 engine 库依赖；HTTP/gRPC wire 不变 |
+| M20 | 0.9.0 | Rust 公共 API：`RetryClass` 移至无依赖的 `ids` crate，并在原路径 `client_protocol::RetryClass` 原样再导出；`BackendError` 新增 `retry_class()`，`retryable()` 保留为兼容 shim；ensemble 步骤重试策略命名为 `ensemble_step_retry_class`；重试行为与 HTTP/gRPC wire 均不变 |
+| M21 | 0.9.0 | Rust 公共 API：访问器更名去掉 `get_` 前缀（`InferenceQueue::get_outlier_state` → `outlier_state`，`ModelRegistry::get_active_version` → `active_version`，`ModelRegistry::get_strategy` → `strategy`；`WorkerManager::get_outlier_state` 同步更名为 `outlier_state`）；常用类型在 `engine` crate 根部再导出，`AppError` 在 `lite_server` 根部再导出；`Headers::get`/`get_all` 为对齐 `http::HeaderMap` 保留原名；HTTP/gRPC wire 不变 |
+| M22 | 0.9.0 | Rust API 文档：所有公开可失败项均有 `# Errors`，公开 panic 路径均有 `# Panics`；工作区全面拒绝 `clippy::missing_errors_doc`/`missing_panics_doc`，仅生成的 tonic stub 豁免 lint；运行时行为与 wire 不变 |
+| M23 | 0.9.0 | Rust worker 作者 API：`WorkerConfig` 新增 `settings: ModelConfig`，`RequestContext` 新增 `mode: RequestMode`（需更新结构体字面量）；新增 Response/tensor helpers、`BatchOps` 与可选 `json-schema`/`ndarray` feature；HTTP/gRPC/worker wire 均不变 |
+| M24 | 0.9.0 | Rust worker 作者 API：`Backend::step` 移除 batch 级 `_ctx: &RequestContext` 参数（对齐 Python：`step` 不接收 ctx）；`ActiveSequence` 新增逐序列 `ctx`、`meta()`/`state()` 访问器与 `generated` token 历史；HTTP/gRPC/worker wire 均不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -282,3 +295,495 @@ ensemble 模型接受原始字节根输入（见[原始字节 / Tensor 请求](.
 
 用 `lite-server analyze --model <ensemble-model>` 交叉检查 config 与可选的
 `dag.py` 声明（漂移 → LS112）。
+
+## M12 — OpenAI 类型化 API 取代 helper（0.9.0）
+
+`lite_server.helpers.openai` 已弃用。启用 OpenAI 表面的模型应实现
+`lite_server` 导出的类型化 mixin：
+
+- `ChatAPI.chat` / `ChatAPI.chat_stream`：`/v1/chat/completions`；
+- `CompletionAPI.completion` / `CompletionAPI.completion_stream`：
+  `/v1/completions`；
+- `EmbeddingAPI.embeddings`：`/v1/embeddings`。
+
+请求校验、SSE 帧、`[DONE]`、usage 统计、finish reason、错误信封与能力
+声明都由服务端负责。模型通过 `CHAT_CAPABILITIES`（`tools`、
+`structured_outputs`、`logprobs` 等）声明额外行为，握手不会夸大支持范围。
+
+尚未迁移的模型仍可继续使用 helper；helper 会在 import 时发出
+`DeprecationWarning`，且不再接收新字段。未实现类型化方法的模型保持旧
+路径：只有模型真正覆盖了某个方法，服务端才宣告 `openai.chat`。
+
+最小示例见 `examples/28_openai_typed`。
+
+## M13 — 在途上限默认值、调度前 deadline、worker 握手 v1 弃用（0.9.0）
+
+0.9.0 同时包含三项行为变化：
+
+**(a) `server.max_inflight` 默认改为 4096（原 0 = 不限）。**
+
+全局在途准入上限（P-FLOW）原默认 `0`（不限），现默认 `4096`：未显式配置的
+服务器在超过 4096 个并发推理请求时返回 `503` / gRPC `Unavailable` +
+`Retry-After`；健康检查与管理端点不受影响。
+
+**影响范围：** 依赖无上限并发且经常超过 4096 个在途推理请求的部署。多数部署
+无需处理。
+
+**恢复旧行为：**
+
+```yaml
+server:
+  max_inflight: 0        # 0 = 不限，0.9.0 之前的默认值
+```
+
+**(b) Unary 与 batch 在模型调度前强制检查 worker deadline。**
+
+请求到达调度点时若已解析的 deadline（`x-lite-timeout` / `grpc-timeout` /
+`server.timeout` 兜底）已过期，服务器在调用模型**之前**返回
+`504 Gateway Timeout` / gRPC `DEADLINE_EXCEEDED`。此前已过期的请求仍可能
+运行模型、之后再失败。Rust worker runtime 将同一情况报告为类型化
+`deadline_exceeded` 后端错误（"request deadline elapsed before
+dispatch"），由内核映射为相同的 504 / `DEADLINE_EXCEEDED`。
+
+**影响范围：** 发送紧 deadline 并依赖模型仍运行（例如为了副作用）的客户端。
+这不是契约；按上文 P-DEADLINE 语义将 504 视为"预算耗尽"。没有配置可以恢复
+旧行为。
+
+**(c) Worker 协议 v1 握手已弃用。**
+
+内核在本版本仍接受旧版 v1 握手（无 `protocol_version` / capabilities 声明），
+但在 worker 启动时记录 `warn`：
+
+```
+worker uses the legacy v1 handshake without capabilities; upgrade the worker
+to protocol v2 (v1 support is removed in 0.10)
+```
+
+**影响范围：** 早于 v2 握手的自定义或固定版本的 worker 二进制/镜像。随附的
+Python worker 与 Rust worker runtime 已使用 v2，标准部署不受影响。
+
+**迁移：** 使用 0.9.0 SDK（Rust 用 `lite-server-worker`，Python 用
+`miraserver`）重新构建/固定自定义 worker，使握手声明
+`protocol_version: 2` 与 capabilities。**0.10 将在启动时拒绝 v1 worker**，
+请在升级前完成迁移。
+
+## M14 — 类型化 Rust ID：字段私有化与校验构造（0.9.0）
+
+**变更内容：** `worker_sdk::SequenceId`（也可经 `worker_sdk::sender::SequenceId`
+访问）现为 `ids::SequenceId`，`u64` 字段私有。使用 `SequenceId::new(value)`
+构造，`as_u64()`（或 `From<u64>` / `From<SequenceId> for u64` 转换）读取。
+元组构造 `SequenceId(n)` 与公开 `.0` 字段访问不再编译。
+
+`RequestId` 现为 `ids::RequestId`，可经
+`lite_server::request_context::RequestId` 访问。`String` 字段私有；使用
+`RequestId::try_new(value)` 构造，返回 `Result<_, ids::IdError>`，规则保持
+不变（非空、至多 512 字节、仅 ASCII）。读取使用 `as_str()`、`Display`、
+`AsRef<str>` 或 `Deref<Target = str>`。不提供 `From<String>` /
+`From<&str>`，也不提供 `DerefMut`。`RequestContext.request_id` 与 resolved
+request 的对应字段均为类型化 `RequestId`；HTTP 与 gRPC 入口会校验客户端值，
+非法或缺省时替换为新生成的 UUID v4。
+
+`ModelId` 与 `VersionId` 遵循同一形态，可经
+`lite_server::ids::ModelId` / `lite_server::ids::VersionId` 访问。`String`
+字段私有；使用 `try_new(value)` 构造（返回 `Result<_, ids::IdError>`），读取
+使用 `as_str()`、`Display`、`AsRef<str>` 或 `Deref<Target = str>`。模型名
+仅允许 ASCII 字母数字、`_` 与 `-`（1-64 字节）。版本在同样字符集上额外允许
+`.`，但拒绝 `..` 以及开头或结尾的 `.`（1-64 字节）。engine 的 resolved
+request 字段与 registry 条目在边界处携带这些类型化值。
+
+`WorkerId`、`StreamId` 与 `RouteId` 在 0.9.0 中遵循同一规则：
+不提供 `From<String>`，不暴露公开元组字段。`WorkerId`
+（`lite_server::ids::WorkerId`）私有 `u32` 字段，提供 `const new(value: u32)` /
+`as_u32()` 以及 `From<u32>` / `From<WorkerId> for u32` 转换。`StreamId` 与
+`RouteId` 私有 `String` 字段；使用 `try_new(value)` 构造，沿用非空、仅 ASCII、
+不含控制字符的规则，并额外限制长度：`StreamId` 至多 128 字节，`RouteId`
+至多 512 字节。route 可以 `/` 开头也可以不以 `/` 开头，不强制前导斜杠。
+读取使用 `as_str()`、`Display`、`AsRef<str>` 或 `Deref<Target = str>`，
+拥有值可用 `From<StreamId> for String` / `From<RouteId> for String` 转换。
+
+这些类型出现在公共 engine 表面：`ExecutionContext` 的 `worker_id` /
+`stream_id`、`RequestHints.direct_worker_id`、`ResolvedRequest.route`、
+`WorkerInfo.worker_id`，以及 `WorkerTransport::send_stream` 与 stream port
+的身份字段。`x-lite-worker-id` 仍按原始 `u32` 解析；非法或越界的 pin 保持
+缺省。服务端生成的 stream ID 维持原有 `<prefix>-<uuid>` 形态。
+
+wire 不变：入口的 HTTP/gRPC 字段、protobuf 消息（worker id 仍为 `u32`，
+stream/route id 仍为 `String`）、codec IR、内部 registry/queue map key、
+文件系统路径、核心握手模型以及内部 worker-process/IPC 比较均保持原始形态。
+通过校验的入参在入口处或生成处解析为类型化形式并在内部传递。
+
+**影响范围：** 构造过 `SequenceId(...)` / `RequestId(...)` 或读取 `.0` 的
+Rust worker 作者与嵌入方，以及把原始 `u32` / `String` 赋给上述类型化
+engine 字段的代码。
+
+**迁移：** 将 `SequenceId(n)` 替换为 `SequenceId::new(n)`，`id.0` 替换为
+`id.as_u64()`；将 `RequestId(s)` 替换为 `RequestId::try_new(s)?`，`id.0`
+或字符串比较替换为 `id.as_str()` 或 `Display`。原先传原始 worker 下标处
+使用 `WorkerId::new(n)` / `as_u32()`；原先给类型化字段赋校验字符串处使用
+`StreamId::try_new(s)?` / `RouteId::try_new(s)?`，读取用 `as_str()`。
+
+核心侧解析后的握手（`engine::worker::protocol::WorkerHandshake`）的
+`status` 现为 `WorkerHandshakeStatus`，不再是原始 `String`，包含 `Ready`、
+`Error` 与永不视为就绪的 `Other(String)` 兜底。`legacy: bool` 字段已移除，
+请改用 `is_legacy()`（由 `protocol_version` 推导）。worker wire JSON 不变：
+`status` 仍是相同的 `"ready"` / `"error"` 字符串，v2 schema 逐字节不变。
+
+**Wire 影响：** 无——HTTP/gRPC 协议不变，protobuf 字段仍为 `String` / `u32`。
+
+## M15 — `CanonicalError` 字段私有化；`ApiProtocol`、`ErrorKind`、`WorkerStatus` 非穷尽（0.9.0）
+
+**变更内容：** `CanonicalError`（`lite_server::protocol::CanonicalError`）
+字段私有化，结构体标记 `#[non_exhaustive]`。使用
+`CanonicalError::new(status, error_type, message)` 构造，再链式调用
+`with_code` / `with_param` / `with_extra` / `with_headers` / `with_from_model` /
+`with_log_detail`；使用 `status()` / `error_type()` / `code()` / `message()` /
+`param()` / `extra()` / `headers()` / `from_model()` / `log_detail()` 读取。
+结构体字面量与直接字段访问不再编译。
+
+`ApiProtocol` 标记 `#[non_exhaustive]`：对其 `match` 需要通配 `_` 分支。
+未来未知变体按 Legacy 渲染回退。
+
+`ErrorKind`（`worker_sdk::ErrorKind`，由 `lite-server-worker` 重导出）与
+`WorkerStatus`（`lite_server::registry::types::WorkerStatus`）同样标记
+`#[non_exhaustive]`：对其 `match` 需要通配 `_` 分支。对 `WorkerStatus`，
+未知未来状态应视为不可路由（非 `Ready` 本就不可路由）；对 `ErrorKind`，
+未知未来类别的 wire 渲染由运行时自身的映射决定，调用方不要为其硬编码
+状态码。
+
+**影响范围：** 使用结构体字面量构造 `CanonicalError`、直接读取其字段，或对
+`ApiProtocol`、`ErrorKind`、`WorkerStatus` 做穷尽匹配的 Rust 代码。
+
+**迁移：**
+
+```rust
+// 旧
+let error = CanonicalError {
+    status: ErrorStatus::BAD_REQUEST,
+    error_type: "invalid_request_error".into(),
+    code: Some("invalid_request".into()),
+    message: "bad request".into(),
+    param: Some("messages".into()),
+    extra: None,
+    headers: None,
+    from_model: false,
+    log_detail: "bad request".into(),
+};
+
+// 新
+let error = CanonicalError::new(
+    ErrorStatus::BAD_REQUEST,
+    "invalid_request_error",
+    "bad request",
+)
+.with_code("invalid_request")
+.with_param("messages")
+.with_log_detail("bad request");
+```
+
+对 `ApiProtocol`、`ErrorKind`、`WorkerStatus` 的任何 `match` 补上 `_ => ...`。
+
+**Wire 影响：** 无——HTTP/gRPC 错误体、状态码与 code 逐字节不变。
+
+## M16 — 引擎内部端口密封（0.9.0）
+
+**变更内容：** 引擎的内部出站端口通过私有 supertrait 密封，只有引擎
+crate 能实现它们：`WorkerTransport`（`lite_server::transport`）、
+`MetricsSink`（`lite_server::application::ports`）、`ModelRepository`
+（`lite_server::application::model_repository`）以及
+`WorkerStreamPort`/`WorkerStreamSession`/`WorkerStreamHandle`
+（`lite_server::application::stream_port`）。下游对这些 trait 的 `impl`
+不再编译；trait 本身保持公开，调用方仍可命名它们并持有
+`Arc<dyn ...>` 值。
+
+三个例外按设计保持开放：
+
+- **`HealthReporter`**（`lite_server::worker`）不密封：其实现位于
+  transport-grpc，密封会迫使引擎依赖 tonic——这是分层倒置。
+- **`Backend` / `ChatBackend`**（worker-backend，由 `lite-server-worker`
+  重导出）保持开放，因为由模型作者实现。它们的新增方法必须带默认实现
+  或以声明的能力做门控，保证既有 backend 持续编译。
+
+**影响范围：** 在引擎 crate 之外实现了上述密封 trait 的 Rust 代码。
+树内适配器（ZMQ client、Prometheus metrics sink、文件系统 model
+repository、直连 stream 适配器）不受影响。
+
+**迁移：** 移除下游实现并改用引擎自带的适配器；或者把这些端口的值包装
+进你自己的类型，而不是实现引擎的 trait。
+
+**Wire 影响：** 无——这只是 Rust API 可见性变更；HTTP/gRPC wire 与
+worker 协议均不变。
+
+
+## M17 — `ServerConfigBuilder` 与启动/请求部件的受检构造（0.9.0）
+
+**变更内容：** 增量的 builder 与受检构造函数，没有任何字段被私有化：
+
+- `lite_server::config::ServerConfig` 保留公共字段与 `Default`，新增
+  `ServerConfig::builder()` 与 `ServerConfigBuilder::from_config`。
+  setter 覆盖全部公共字段；`build()` 执行与 `Config::validate` 相同的
+  server 侧结构校验——TLS cert/key 成对、mTLS 前置条件、TLS 与
+  `unix:` host 互斥、`tls_min_version` 取值、trusted-proxy CIDR 解析——
+  但不读取 TLS 文件。
+- 引擎内部的 `WorkerLaunchSpec` 新增 crate 私有 builder，受检的
+  `build()` 以结构化的 `LaunchSpecError` 拒绝空 program 或空 argv，
+  而不是留到 spawn 时才失败。
+- `ResolvedRequestParts` 与 `ExecutionContextParts`
+  （`lite_server::application`）新增 builder：必填的身份与载荷字段是
+  构造参数，调度字段（`ensemble`、`capabilities`、`hints`、deadline、
+  attempt、worker、stream）有默认值；由于类型化 ID 本身已带校验，
+  `build()` 不会失败。
+- `ServerConfig` 与 `CorsPolicy` 新增 `PartialEq` 实现。
+
+**影响范围：** 无——本次变更为纯增量。既有结构体字面量与
+`ServerConfig::default()` 照常工作。
+
+**迁移：** 无需操作。新代码可选用
+`ServerConfig::builder()...build()`，在构造时即对非法的 TLS/CIDR
+组合快速失败。
+
+**Wire 影响：** 无——HTTP/gRPC wire 与 worker 协议均不变。
+
+## M18 — `VersionNotFound`/`VersionAlreadyLoaded` 结构化；公开错误枚举非穷尽（0.9.0）
+
+**变更内容：** 引擎错误类型的两项相关 Rust API 变更。
+
+`AppError::VersionNotFound` 与 `AppError::VersionAlreadyLoaded`
+（`lite_server::error::AppError`）由元组变体（`(String, String)`）改为携带
+类型化字段 `{ model: ModelId, version: VersionId }` 的结构体变体。
+`Display` 文本（`model version not found: m/1`、
+`model version already loaded: m/1`）、HTTP 状态码/错误码与 gRPC 映射均不变。
+原先以裸字符串构造这两个变体的代码可改用新的辅助函数
+`AppError::version_not_found(model, version)` 与
+`AppError::version_already_loaded(model, version)`（在实践中不会失败）。
+
+公开错误枚举 `AppError`（`lite_server::error`）、`QueueError`
+（`lite_server::inference_queue`）、`PickError`（`lite_server::worker`）、
+`LpmError`（`lite_server::streaming::lpm`）、`ConfigPatchError`
+（`lite_server::application::admin`）、`CanaryWeightsError`
+（`lite_server::application::admin`）、`CodecError`（client-protocol）、
+`HandshakeParseError`（`lite_server::worker::protocol`）与 `ArgsError`
+（worker-runtime）现已标记 `#[non_exhaustive]`：在定义 crate 之外对其中
+任何一个 `match` 都需要通配 `_` 分支。九个枚举都是具体的 `thiserror`
+错误并实现 `std::error::Error`；`LpmError::Decode` 通过
+`std::error::Error::source` 暴露底层的 `prost::DecodeError`，
+`ConfigPatchError::App` 暴露被包装的 `AppError`；
+`QueueError::InvalidWorker`/`NoLiveWorkers` 与 `PickError` 各变体携带命名
+字段 `detail: String`，取代原位置字段。`CodecError::Serialization` 与
+`HandshakeParseError::Json` 暴露 `serde_json::Error` 原因，`ArgsError`
+使用命名的 `message` / `flag` 字段。
+
+记录在案的例外：`AppError::ModelNotFound`、`ModelNotReady`、
+`WorkerRecycling` 及其他携带消息的变体保留其不透明、已消毒的 `String`
+载荷。其内容是任意的人类可读上下文（"m/1"、"m has no active version"、
+"upload session not found"），并非标识符，因此刻意不收窄为
+`ModelId`/`VersionId`——只有载荷恰为一对经校验的 model/version 的变体才
+携带类型化 ID。`CodecError::Invalid(String)` 同样保留元组形式，承载不透明
+客户端消息，因为引擎的 `From<CodecError>` 桥按位置解构它。`BackendError`
+（worker-sdk）保留手写 `Display`：它是带私有字段、无底层 source 的
+`Clone`/`PartialEq`/`Eq` 值类型。
+
+**受影响方：** 以位置方式构造或匹配
+`AppError::VersionNotFound`/`VersionAlreadyLoaded` 的 Rust 代码，或在定义
+crate 之外穷尽匹配上述九个枚举的代码。
+
+**迁移：**
+
+```rust
+// 旧
+AppError::VersionNotFound("m".to_string(), "1".to_string())
+match err { AppError::VersionNotFound(m, v) => ... }
+
+// 新
+AppError::version_not_found("m", "1")
+match err {
+    AppError::VersionNotFound { model, version } => ...,
+    _ => ...,
+}
+```
+
+为下游 crate 中任何对 `AppError`、`QueueError`、`PickError`、`LpmError`、
+`ConfigPatchError`、`CanaryWeightsError`、`CodecError`、`HandshakeParseError`
+或 `ArgsError` 的 `match` 添加 `_ => ...` 分支。
+
+**Wire 影响：** 无——所有 `Display` 字符串、HTTP 状态码/错误码、重试分类
+与 gRPC 状态映射逐字节不变；本变更仅涉及 Rust API 形态。
+
+## M19 — `run_server` 返回具体的 `AppError`；`anyhow` 仅限 CLI（0.9.0）
+
+**变更内容：** `lite_server::run_server` 的返回类型由
+`Result<(), Box<dyn std::error::Error + Send + Sync>>` 改为
+`Result<(), lite_server::error::AppError>`。配置加载与服务运行失败使用
+`AppError::Startup`，其 Display 不附加前缀（`Server error: ...`
+逐字节不变）；协议映射仍走 internal-error 行。engine 中泛化的
+`From<anyhow::Error> for AppError` 与
+`From<Box<dyn std::error::Error + Send + Sync>> for AppError` 桥接已删除，
+engine crate 不再依赖 `anyhow`：库边界使用具体错误类型，`anyhow`（或装箱
+错误）仍是 CLI/二进制进程边界的选择，该边界行为不变。
+
+**影响人群：** 调用了 `lite_server::run_server` 并对装箱错误做模式匹配或
+转换的 Rust 嵌入方。仅打印或记录错误（`Display`）的调用方无需改动。
+
+**迁移方式：**
+
+```rust
+// old
+let result: Result<(), Box<dyn std::error::Error + Send + Sync>> =
+    lite_server::run_server(opts, shutdown_rx);
+
+// new
+let result: Result<(), lite_server::error::AppError> =
+    lite_server::run_server(opts, shutdown_rx);
+```
+
+在仍需要装箱或 `anyhow` 错误的进程边界，请显式转换
+（`Box::from(err)` / `anyhow::Error::from(err)`）——`AppError` 实现了
+`std::error::Error`。
+
+**Wire 影响：** 无——本变更仅涉及 Rust API 形态；HTTP/gRPC 响应、状态码
+与错误文本均不变。
+
+## M20 — 统一重试词汇：`RetryClass` 归入 `ids`（0.9.0）
+
+**变更内容：** `RetryClass`（`NotRetryable` / `Retryable` /
+`RetryAfter(secs)`）由 `client-protocol` 移至无依赖的 `ids` 叶子 crate，
+client 轴与 worker 轴自此共享同一套重试词汇。该类型在原路径
+（`client_protocol::RetryClass` 与 `client_protocol::error::RetryClass`）
+原样再导出，既有 import 无需改动即可继续编译。`BackendError`
+（worker-sdk）新增 `retry_class() -> RetryClass`：可重试且携带可解析
+`Retry-After` 头的错误归类为 `RetryAfter(seconds)`，其余可重试错误归类为
+`Retryable`，不可重试错误归类为 `NotRetryable`；
+`BackendError::retryable()` 保留为兼容 shim，以
+`retry_class().is_retryable()` 实现；`RetryClass` 同时从 `worker_sdk` 与
+`lite_server_worker` 再导出。ensemble 的步骤重试策略现命名为
+`ensemble_step_retry_class`，并刻意保持比 engine 通用
+`AppError::retry_class` wire 映射表更窄（仅推理超时与 5xx 模型错误重试）；
+engine 映射表仍是 wire 权威。
+
+**影响人群：** 按路径引用该枚举的 Rust 使用方——原路径仍可解析，绝大多数
+代码无需改动。此前读取布尔 `retryable()` 的 worker 作者可改用
+`BackendError::retry_class()` 获取含退避提示的完整分类。
+
+**迁移方式：** 无需修改代码；`use client_protocol::RetryClass` 照常可用，
+后续请优先使用规范路径 `ids::RetryClass`。
+
+**Wire 影响：** 无——重试行为、退避提示与所有 HTTP/gRPC 响应逐字节不变。
+
+## M21 — 访问器更名、crate 根部再导出与 doctest 风格（0.9.0）
+
+**变更内容：** 按 Rust API 规范，三个 engine 公开访问器去掉 `get_` 前缀
+（`get_` 仅保留给对齐 std 约定的廉价内部查找）：
+
+- `InferenceQueue::get_outlier_state` → `InferenceQueue::outlier_state`
+- `ModelRegistry::get_active_version` → `ModelRegistry::active_version`
+- `ModelRegistry::get_strategy` → `ModelRegistry::strategy`
+
+流式选择使用的异步变体 `WorkerManager::get_outlier_state` 同步更名为
+`outlier_state`。`worker_sdk::Headers::get` / `get_all` 刻意保留原名：
+它们对齐 `http::HeaderMap`，是唯一获准的例外。不提供废弃别名——旧名称
+直接移除。
+
+`engine` crate 根部新增常用类型再导出——`RequestId`、`ModelId`、
+`VersionId`、`WorkerId`、`StreamId`、`RouteId`、`SequenceId`、
+`RetryClass`（均来自 `ids` 叶子 crate）、`AppError` 以及
+`ServerConfig`/`ServerConfigBuilder`；`lite_server` facade 在其根部再导出
+`AppError`。所有模块路径保持规范地位，根部路径为新增别名。`worker-sdk`
+根部此前已导出 `SequenceId`、`BackendError`、`ErrorKind`、`RetryClass`。
+
+`worker-runtime` 与 `lite-server-worker` 的 crate 级 doctest 现在示范
+推荐写法：`Backend` 方法携带简短有效的 echo 实现（不再是
+`unimplemented!()`），`main` 返回 `Result<(), WorkerError>` 并用 `?`
+传播错误（不再是 `.expect("worker")`）。示例保持 `no_run`，不会真正启动
+worker。
+
+**影响人群：** 调用上述三个更名访问器的 Rust 使用方——重命名调用点即可
+（行为不变）。PyO3 测试支撑方法 `PyModelRegistry.get_active_version`
+保留其 Python 侧名称，Python 调用方不受影响。
+
+**迁移方式：**
+
+```rust
+// old
+let version = registry.get_active_version("m");
+let strategy = registry.get_strategy("m");
+let outlier = queue.get_outlier_state("m", "1");
+
+// new
+let version = registry.active_version("m");
+let strategy = registry.strategy("m");
+let outlier = queue.outlier_state("m", "1");
+```
+
+**Wire 影响：** 无——仅方法名与再导出路径变化；运行时行为、worker 协议
+与所有 HTTP/gRPC 响应均不变。
+
+## M22 — Rustdoc 错误与 panic 契约强制执行（0.9.0）
+
+**变更内容：** 所有公开可失败项均以 `# Errors` 记录具体错误变体/条件，
+公开 panic 路径以 `# Panics` 记录确切不变量。engine 中 4 处可避免的
+panic 已改为全函数操作或 poison 恢复；有意的 panic（信号处理器安装、断言
+辅助、不可失败的序列化）保留并记录。`[workspace.lints.clippy]` 拒绝
+`clippy::missing_errors_doc` 与 `clippy::missing_panics_doc`，CI 会阻止
+回退。唯一 lint 豁免是生成的 tonic stub 模块，其方法沿用 tonic 的
+`Status` 契约。
+
+**影响人群：** Rust 使用方现在可在 rustdoc 中看到具体的错误与 panic
+契约。API 签名与运行时行为均未变化。
+
+**迁移方式：** 无需改动。新增公开 API 必须记录错误与 panic 条件才能通过
+clippy。
+
+**Wire 影响：** 无——仅文档与 lint 策略变化。
+
+## M23 — Rust worker 作者能力对齐（0.9.0）
+
+**变更内容：** worker runtime 现在会在 setup 前解析模型 `config.yaml`，
+并通过 `WorkerConfig.settings: ModelConfig` 暴露。`RequestContext` 新增
+类型化的 `mode: RequestMode`，callback 可据此区分 unary、batch、自定义
+路由与流式载荷。Response/tensor helpers 与 `BatchOps` 减少模型样板代码；
+内置 JSON Schema validator 与 ndarray 批处理分别通过可选 `json-schema`
+和 `ndarray` Cargo feature 提供。
+
+**影响人群：** 使用穷举结构体字面量构造 `WorkerConfig` 或
+`RequestContext` 的 Rust worker 作者会遇到缺字段编译错误；使用
+`Default` 或 runtime 提供上下文的用户不受影响。两个可选 feature 均不会
+进入 facade 的默认依赖树。
+
+**迁移方式：** 在既有结构体字面量末尾添加 `..Default::default()`，或显式
+设置 `settings: ModelConfig::default()` 与 `mode: RequestMode::Unary`。
+新增 helper API 见 `docs/rust-worker.md`。模型协议与配置无需迁移。
+
+**Wire 影响：** 无——仅 SDK/runtime 作者面变化；HTTP、gRPC 与 worker
+protobuf 契约均不变。
+
+## M24 — Rust worker 连续批处理逐序列上下文（0.9.0）
+
+**变更内容：** `Backend::step` 不再接收 batch 级
+`_ctx: &RequestContext` 参数。此前运行时传入的值取自第一条活动序列，
+会把该序列的元数据与状态静默归属到整个 batch。Python 侧规则相同：
+`LitAPI.step(active_sequences)` 不接收 ctx，加载器会拒绝声明 `ctx`
+参数的实现。取而代之，`ActiveSequence` 现在携带逐序列视图：
+`ctx: RequestContext`、`meta()`/`state()` 便捷访问器（对应 Python
+`CBSequence.meta` / `CBSequence.state`），以及 `generated: Vec<Bytes>`
+——已生成的 token 列表（对应 Python `CBSequence.output`）。运行时每一步
+把生成历史移入活动视图，而不是克隆。
+
+**影响人群：** 实现 `Backend::step` 的 Rust worker 作者必须删除
+`_ctx` 参数（编译错误会指向该签名）；以结构体字面量构造
+`ActiveSequence` 的作者需改用 `ActiveSequence::new(id, input, ctx)`
+或补齐新字段。不使用逐序列上下文的后端除签名外无需改动；
+`has_finished` 与 `encode_sequence` 签名与行为不变。
+
+**迁移方式：** 删除 `step` 的 `_ctx: &RequestContext` 参数，改从序列
+对象本身读取逐序列数据：
+
+```rust
+// old
+async fn step(&mut self, active: &mut [ActiveSequence<Input>], _ctx: &RequestContext)
+    -> Result<Vec<Bytes>, BackendError>
+// new
+async fn step(&mut self, active: &mut [ActiveSequence<Input>])
+    -> Result<Vec<Bytes>, BackendError>
+```
+
+**Wire 影响：** 无——worker protobuf 契约与客户端侧 HTTP/gRPC 接口均
+不变；仅 Rust `Backend` trait 签名与 `ActiveSequence` 结构体变化。

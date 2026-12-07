@@ -23,7 +23,7 @@ impl LogGuard {
 
 /// Normalize a CLI/config log level to the vocabulary tracing's EnvFilter accepts.
 ///
-/// B3: the benchmark harness and Python users spell the level `warning` (the
+/// The benchmark harness and Python users spell the level `warning` (the
 /// Python `logging` name); tracing only accepts `warn`, so an un-normalized
 /// `lite_server=warning` directive is dropped with an "error parsing level
 /// filter" line and the server's own WARN logs go silent. Map the alias; leave
@@ -38,7 +38,7 @@ fn normalize_log_level(level: &str) -> String {
 
 /// The audit target, pinned to `info` in every filter this module builds.
 ///
-/// The D27 control-plane trail rides its own target (`lite_server::audit`, see
+/// The control-plane audit trail rides its own target (`lite_server::audit`, see
 /// [`crate::audit`]) precisely so it can be filtered on its own — but nothing
 /// ever pinned it, so it was subject to whatever level won. `logging.level:
 /// warn`, or any `RUST_LOG` above info, silently dropped every control-plane
@@ -46,6 +46,43 @@ fn normalize_log_level(level: &str) -> String {
 /// disappears according to a logging setting is not an audit trail, and
 /// docs/observability.md promises records appear "with no extra configuration".
 const AUDIT_DIRECTIVE: &str = "lite_server::audit=info";
+
+/// Server-side workspace crates whose spans and events must follow the
+/// configured log level.
+///
+/// The workspace split moved the gRPC inference span (`transport_grpc::grpc`)
+/// and the engine spans (e.g. `engine::telemetry`) out of the `lite_server`
+/// crate; enabling only `lite_server` hard-disabled them, so `telemetry::inject`
+/// found no active span and gRPC workers received no traceparent. Keep this
+/// list aligned with the root crate's workspace dependencies — worker-only
+/// crates (worker-sdk, worker-backend, worker-runtime, ...) are not linked
+/// into the server binary and stay out, and there is deliberately no global
+/// default directive so unrelated dependencies keep their pinned levels.
+const SERVER_TARGETS: &[&str] = &[
+    "lite_server",
+    "engine",
+    "transport_common",
+    "transport_http",
+    "transport_grpc",
+    "codec_native",
+    "codec_kserve",
+    "codec_openai",
+    "worker_protocol",
+    "client_protocol",
+    "liteserver_proto",
+    "ids",
+];
+
+/// The default directive string: the configured `level` for every server
+/// target, with noisy dependencies pinned and the audit target pinned to info.
+fn default_directives(level: &str) -> String {
+    let server = SERVER_TARGETS
+        .iter()
+        .map(|target| format!("{target}={level}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{server},tokio=warn,hyper=warn,{AUDIT_DIRECTIVE}")
+}
 
 /// Build the `EnvFilter` [`init`] installs.
 ///
@@ -75,20 +112,17 @@ fn build_filter(level: &str, rust_log: Option<&str>) -> EnvFilter {
                         "logging: RUST_LOG is invalid ({e}); ignoring it and using the \
                          configured logging.level ('{level}') instead"
                     );
-                    EnvFilter::new(format!(
-                        "lite_server={level},tokio=warn,hyper=warn,{AUDIT_DIRECTIVE}"
-                    ))
+                    EnvFilter::new(default_directives(level))
                 }
             }
         }
-        None => EnvFilter::new(format!(
-            "lite_server={level},tokio=warn,hyper=warn,{AUDIT_DIRECTIVE}"
-        )),
+        None => EnvFilter::new(default_directives(level)),
     }
 }
 
-// allow: 启动一次性初始化,参数即日志配置各字段(level/输出/轮转/OTel
-// layer),两调用点(lib/main)直读配置装配,无收编语义。
+// allow: one-shot startup initialization; the parameters are every logging
+// config field (level/output/rotation/OTel layer); both call sites (lib/main)
+// assemble directly from config, so this is not a catch-all helper.
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     level: &str,
@@ -98,11 +132,11 @@ pub fn init(
     max_size: usize,
     backup_count: usize,
     include_hostname: bool,
-    // P-TRACE: optional OTel layer (`telemetry.enabled` + feature). Attached in the
+    // Optional OTel layer (`telemetry.enabled` + feature). Attached in the
     // same `.init()` so tracing spans bridge to OTel spans when telemetry is on.
     otel_layer: Option<crate::telemetry::BoxedLayer>,
 ) -> LogGuard {
-    // B3: normalize the level alias before building the filter (see helper).
+    // Normalize the level alias before building the filter (see helper).
     let level = normalize_log_level(level);
 
     let filter = build_filter(
@@ -156,7 +190,7 @@ pub fn init(
         None
     };
 
-    // P-TRACE: the OTel layer is `Layer<Registry>` (a boxed trait object), so it
+    // The OTel layer is `Layer<Registry>` (a boxed trait object), so it
     // must ride INNERMOST — applied to the bare registry before the fmt layers
     // (which are `Layer<S>` for any subscriber and adapt on top). When telemetry
     // is off, a no-op `Identity` layer keeps the subscriber type uniform.
@@ -341,7 +375,7 @@ fn cleanup_old_logs(parent: &std::path::Path, file_name: &str, backup_count: usi
 /// initialized before the tokio runtime exists; the thread is detached and
 /// exits with the process.
 ///
-/// B12 (leak-gap-audit-0821): idempotent per (dir, file_name, interval) —
+/// Idempotent per (dir, file_name, interval) —
 /// logging::init is idempotent via try_init, but this side effect ran
 /// unconditionally, so every serve()/stop/serve() cycle leaked one immortal
 /// thread per file output. Returns true when THIS call spawned the thread.
@@ -485,32 +519,51 @@ impl Write for SizeRotatingAppender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
 
-    /// An audit record must survive a filter that excludes `info`, or the D27
+    #[derive(Clone, Default)]
+    struct Targets(Arc<Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for Targets {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(event.metadata().target().to_string());
+        }
+    }
+
+    /// Run `emit` on a fresh thread with `filter` installed as the default
+    /// subscriber and return every event target captured while it ran.
+    fn capture_targets(filter: EnvFilter, emit: impl FnOnce() + Send + 'static) -> Vec<String> {
+        let seen = Targets::default();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(seen.clone().with_filter(filter)),
+        );
+        testkit::test_tracing::ensure_always_on_subscriber();
+        let recorder = seen.clone();
+        std::thread::spawn(move || {
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+            tracing::callsite::rebuild_interest_cache();
+            emit();
+        })
+        .join()
+        .unwrap();
+        let targets = recorder.0.lock().unwrap().clone();
+        targets
+    }
+
+    /// An audit record must survive a filter that excludes `info`, or the control-plane
     /// control-plane trail silently vanishes whenever an operator sets
     /// `logging.level: warn` or a restrictive `RUST_LOG` — the case
     /// docs/observability.md explicitly promises will not happen ("no extra
     /// configuration"). Covers both ways the filter is built.
     #[test]
     fn audit_target_is_enabled_even_when_the_filter_excludes_info() {
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::layer::{Layer, SubscriberExt};
-
-        #[derive(Clone, Default)]
-        struct Targets(Arc<Mutex<Vec<String>>>);
-        impl<S: tracing::Subscriber> Layer<S> for Targets {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(event.metadata().target().to_string());
-            }
-        }
-
         for (label, filter) in [
             (
                 "the configured level excludes info",
@@ -518,15 +571,7 @@ mod tests {
             ),
             ("RUST_LOG excludes info", build_filter("info", Some("warn"))),
         ] {
-            let seen = Targets::default();
-            let dispatch = tracing::Dispatch::new(
-                tracing_subscriber::registry().with(seen.clone().with_filter(filter)),
-            );
-            crate::test_tracing::ensure_always_on_subscriber();
-            let recorder = seen.clone();
-            std::thread::spawn(move || {
-                let _guard = tracing::dispatcher::set_default(&dispatch);
-                tracing::callsite::rebuild_interest_cache();
+            let targets = capture_targets(filter, || {
                 crate::audit::control_plane(
                     None,
                     &crate::access_control::AccessControl::default(),
@@ -536,14 +581,48 @@ mod tests {
                     None,
                     "details",
                 );
-            })
-            .join()
-            .unwrap();
+            });
 
-            let targets = recorder.0.lock().unwrap().clone();
             assert!(
                 targets.iter().any(|t| t == "lite_server::audit"),
                 "the control-plane audit record must be emitted when {label}; \
+                 captured targets: {targets:?}"
+            );
+        }
+    }
+
+    /// The workspace split moved the gRPC inference span and the engine spans
+    /// (e.g. `engine::telemetry`) out of the `lite_server` crate. A filter that
+    /// enables only `lite_server` hard-disables those spans, so
+    /// `telemetry::inject` finds no active span and gRPC workers receive no
+    /// traceparent. Both filters this module builds when no valid RUST_LOG
+    /// overrides them must enable the server workspace targets; third-party
+    /// dependencies (here `tonic`) must stay at their pinned levels.
+    #[test]
+    fn server_workspace_targets_are_enabled_at_the_configured_level() {
+        for (label, filter) in [
+            ("the default filter", build_filter("info", None)),
+            (
+                "the invalid-RUST_LOG fallback filter",
+                build_filter("info", Some("lite_server=debu")),
+            ),
+        ] {
+            let targets = capture_targets(filter, || {
+                tracing::info!(target: "transport_grpc::grpc", "probe");
+                tracing::info!(target: "engine::telemetry", "probe");
+                tracing::info!(target: "tonic::transport", "probe");
+            });
+
+            for expected in ["transport_grpc::grpc", "engine::telemetry"] {
+                assert!(
+                    targets.iter().any(|t| t == expected),
+                    "INFO events for {expected} must be enabled when {label}; \
+                     captured targets: {targets:?}"
+                );
+            }
+            assert!(
+                !targets.iter().any(|t| t == "tonic::transport"),
+                "third-party tonic::transport must stay disabled when {label}; \
                  captured targets: {targets:?}"
             );
         }
@@ -652,7 +731,7 @@ mod tests {
     // Each test asserts CORRECT behaviour that the current code violates.
     // When the underlying defect is fixed, the test turns green.
 
-    /// B1: `max_size=0` causes every `write()` to trigger a rotation (because
+    /// `max_size=0` causes every `write()` to trigger a rotation (because
     /// `current_size + buf.len() > 0` is always true).  A zero-sized limit is
     /// a misconfiguration — it should be rejected at construction time.
     #[test]
@@ -671,7 +750,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// B2: `backup_count=0` combined with rotation renames the current log to
+    /// `backup_count=0` combined with rotation renames the current log to
     /// `<stem>.1.<ext>`, then the cleanup loop (starting at `backup_count+1`)
     /// immediately deletes it — all previous log content is lost.  Zero backups
     /// is a misconfiguration and should be rejected at construction time.
@@ -779,7 +858,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// B12 (leak-gap-audit-0821): the cleanup thread spawns at most once per
+    /// The cleanup thread spawns at most once per
     /// (dir, file_name, interval) — repeated logging::init calls across
     /// serve()/stop/serve() cycles must not accumulate immortal threads.
     #[test]

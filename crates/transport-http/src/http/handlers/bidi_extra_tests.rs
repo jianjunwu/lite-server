@@ -1,0 +1,180 @@
+// Test moved out of the enclosing module to keep its file under the ratchet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn h2_bidi_handler_full_session_frames_and_worker_actions() {
+        let model = "bidi_full";
+        let endpoint = ipc_endpoint(model);
+        let (_w, actions) = spawn_chunk_done_recording_worker(endpoint.clone());
+        let state = ready_state(model, endpoint).await;
+        state.registry.activate_version(model, "1").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // Body: Open frame only, then EOF (client pipelines + half-closes).
+        let (body_tx, resp) = start_bidi_session(model, state).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            BIDI_CONTENT_TYPE
+        );
+        drop(body_tx); // body EOF → Close
+
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("drain body");
+        let frames = decode_all_frames(&body_bytes);
+        assert_eq!(
+            frames.len(),
+            2,
+            "expected [Data, Close] frames, got {frames:?}"
+        );
+        assert!(
+            matches!(frames[0].payload, Some(pb::bidi_chunk::Payload::Data(_))),
+            "first downstream frame must be Data"
+        );
+        assert!(
+            matches!(frames[1].payload, Some(pb::bidi_chunk::Payload::Close(_))),
+            "terminal downstream frame must be Close"
+        );
+        // Server-generated stream_id echoed on every frame.
+        assert!(frames[0].stream_id.starts_with("http-bidi-"));
+        assert_eq!(frames[0].stream_id, frames[1].stream_id);
+
+        // Worker saw Open; the half-close delivered Close (the EOF-Close
+        // may race the worker's own Done, so don't assert full ordering).
+        let mut seen = Vec::new();
+        while let Ok(a) = actions.recv_timeout(std::time::Duration::from_secs(3)) {
+            seen.push(a);
+            if seen.len() >= 3 {
+                break;
+            }
+        }
+        assert_eq!(seen.first().map(String::as_str), Some("open"));
+        assert!(
+            seen.iter().any(|a| a == "close"),
+            "D4 close must reach the worker, got {seen:?}"
+        );
+    }
+
+    /// PAIR worker: Open → `chunks` data frames, then a Done. Used to overflow
+    /// the 64-slot outgoing channel so a stalled (not-reading) client wedges the
+    /// forwarder's bare `tx.send`.
+    fn spawn_flood_worker(
+        endpoint: String,
+        chunks: usize,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let (action_tx, action_rx) = std::sync::mpsc::channel::<String>();
+        let handle = std::thread::spawn(move || {
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("worker socket");
+            s.connect(&endpoint).expect("worker connect");
+            let _ = s.set_rcvtimeo(10000);
+            while let Ok(bytes) = s.recv_bytes(0) {
+                let req = match pb::Request::decode(bytes.as_slice()) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let Some(pb::request::Payload::Stream(st)) = req.payload else {
+                    let _ = s.send(
+                        pb::Response {
+                            uid: req.uid,
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                        0,
+                    );
+                    continue;
+                };
+                let mk = |payload| pb::Response {
+                    payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+                        stream_id: st.stream_id.clone(),
+                        payload: Some(payload),
+                    })),
+                    ..Default::default()
+                };
+                match st.action {
+                    Some(pb::stream_request::Action::Open(_)) => {
+                        let _ = action_tx.send("open".to_string());
+                        for _ in 0..chunks {
+                            let _ = s.send(
+                                mk(pb::stream_response::Payload::Chunk(
+                                    pb::StreamChunkResponse {
+                                        data: Bytes::from_static(b"{}"),
+                                        is_final: false,
+                                    },
+                                ))
+                                .encode_to_vec(),
+                                0,
+                            );
+                        }
+                        let _ = s.send(
+                            mk(pb::stream_response::Payload::Done(pb::StreamDone::default()))
+                                .encode_to_vec(),
+                            0,
+                        );
+                    }
+                    Some(pb::stream_request::Action::Chunk(_)) => {
+                        let _ = action_tx.send("chunk".to_string());
+                    }
+                    Some(pb::stream_request::Action::Close(_)) => {
+                        let _ = action_tx.send("close".to_string());
+                    }
+                    Some(pb::stream_request::Action::Cancel(_)) => {
+                        let _ = action_tx.send("cancel".to_string());
+                    }
+                    None => {}
+                }
+            }
+        });
+        (handle, action_rx)
+    }
+
+    /// PAIR worker: Open → ONE chunk, then stall (no Done / close) — for the
+    /// client-disconnect (cancel) test: the forwarder reaches tx.send with the
+    /// downstream already dropped → send Err → break(cancel), without waiting
+    /// out the idle reclaim.
+    fn spawn_stall_chunk_worker(endpoint: String) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let ctx = zmq::Context::new();
+            let s = ctx.socket(zmq::PAIR).expect("worker socket");
+            s.connect(&endpoint).expect("worker connect");
+            let _ = s.set_rcvtimeo(5000);
+            while let Ok(bytes) = s.recv_bytes(0) {
+                let req = match pb::Request::decode(bytes.as_slice()) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let Some(pb::request::Payload::Stream(st)) = req.payload else {
+                    let _ = s.send(
+                        pb::Response {
+                            uid: req.uid,
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                        0,
+                    );
+                    continue;
+                };
+                if !matches!(st.action, Some(pb::stream_request::Action::Open(_))) {
+                    continue;
+                }
+                let chunk = pb::Response {
+                    payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+                        stream_id: st.stream_id.clone(),
+                        payload: Some(pb::stream_response::Payload::Chunk(
+                            pb::StreamChunkResponse {
+                                data: Bytes::from_static(b"{}"),
+                                is_final: false,
+                            },
+                        )),
+                    })),
+                    ..Default::default()
+                };
+                let _ = s.send(chunk.encode_to_vec(), 0);
+                // STALL: send no Done / close.
+            }
+        })
+    }

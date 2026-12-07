@@ -1,4 +1,4 @@
-"""Profile search grid (plan §2.3/§2.4/§2.8).
+"""Profile search grid.
 
 Nested grid: the OUTER layer is config points (cross product of
 max_batch_size × workers_per_device × batch_timeout), each applied with one
@@ -6,14 +6,14 @@ unload/load (Admin ReloadModel); the INNER layer is concurrency levels,
 scanned in sequence within a point at zero reload cost. Trial granularity =
 (config point, concurrency level).
 
-The search space is decided by the model's declaration state (§2.4):
+The search space is decided by the model's declaration state:
 - batching declared (batch/unbatch overridden) → batch keys sweep from 2,
   never 1;
 - not declared / undeterminable → batch keys dropped (measuring the default
   heuristic is fake data);
 - continuous_batching → workers_per_device dropped (server forces =1 + warn).
 
-The default grid is bounded (§2.3): config points × concurrency levels ≤
+The default grid is bounded: config points × concurrency levels ≤
 max_trials, exceeding it is an error asking the user to converge manually.
 Config points are ordered by reload cost: workers_per_device (process-count
 change, heaviest) varies slowest on the outermost axis.
@@ -73,7 +73,7 @@ class GridSpec:
                     f"--concurrency values must be integers >= 1, got {c!r}"
                 )
 
-    # ---- declaration-state constraints (§2.4) --------------------------------
+    # ---- declaration-state constraints --------------------------------
 
     def _enforce_declaration_rules(self) -> None:
         batch_keys = ("max_batch_size", "batch_timeout")
@@ -115,7 +115,7 @@ class GridSpec:
                 if v < 1:
                     raise GridError(f"workers_per_device values must be >= 1, got {v}")
 
-    # ---- grid enumeration (§2.3 nested) --------------------------------------
+    # ---- grid enumeration --------------------------------------
 
     def config_points(self) -> list[ConfigPoint]:
         """Config-point cross product, ordered by reload cost (workers_per_device outermost)."""
@@ -136,7 +136,7 @@ class GridSpec:
         return len(self.config_points()) * len(self.concurrency)
 
     def check_cap(self) -> None:
-        """Cross-product cap (§2.3): exceeding max_trials is an error asking to converge."""
+        """Cross-product cap: exceeding max_trials is an error asking to converge."""
         n_points = len(self.config_points())
         if n_points * len(self.concurrency) > self.max_trials:
             raise GridError(
@@ -151,9 +151,9 @@ def default_knobs(
     batching_declared: bool | None,
     continuous_batching: bool,
 ) -> dict[str, list]:
-    """v1 default grid (§2.3): decided by declaration state, no conflicting keys.
+    """v1 default grid: decided by declaration state, no conflicting keys.
 
-    Bounded so that the shipped defaults compose (§2.3: total trials ≤
+    Bounded so that the shipped defaults compose (total trials ≤
     `--max-trials`): the widest default grid is 4 (`max_batch_size`) × 3
     (`workers_per_device`) = 12 config points, and 12 × the 5 default
     concurrency levels = 60 ≤ 64. `batch_timeout` is therefore *not* part of

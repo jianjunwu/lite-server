@@ -1,12 +1,12 @@
-"""WS bidi transport target for benchmark engine (批次 2, plan §4.6 Phase 2).
+"""WS bidi transport target for benchmark engine.
 
 Maps the WS ``/stream`` bidi frame protocol (docs/streaming.md) onto the
 ``bidi_session`` IO contract: open = Text JSON first frame, chunks = Binary
 frames, close = Text ``{"type": "close"}``; S→C Binary = ``Data``, Text
 ``{"done": true}`` = ``Done``, ``{"error": ...}`` = ``Error``.
 
-No ``websockets`` import here — the ``connect`` callable is injected (batch
-1d pattern) and transport exceptions propagate raw into the orchestrator's
+No ``websockets`` import here — the ``connect`` callable is injected and
+transport exceptions propagate raw into the orchestrator's
 consumer, which converts them to ``Error`` frames.
 """
 
@@ -53,7 +53,7 @@ def ws_bidi_session(
     """
 
     connect_kwargs = {"additional_headers": headers} if headers else {}
-    # K7 (resource-leak-plan): client-side WS keepalive, opt-in (default off,
+    # Client-side WS keepalive, opt-in (default off,
     # aligned with the server's stream_keepalive_interval_secs).
     if ping_interval is not None:
         connect_kwargs["ping_interval"] = ping_interval

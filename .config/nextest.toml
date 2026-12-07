@@ -1,0 +1,21 @@
+# cargo-nextest profiles.
+#
+# Integration tests boot real servers and share ports/global state, so the
+# default runner stays single-threaded like the CI `cargo test` invocation.
+[profile.default]
+test-threads = 1
+retries = 0
+fail-fast = false
+slow-timeout = { period = "180s", terminate-after = 2 }
+
+# CI keeps one retry for environmental startup flakes; a retry is reported,
+# not silently swallowed.
+[profile.ci]
+# Integration tests boot real servers and share ports/global state.
+test-threads = 1
+retries = 1
+fail-fast = false
+slow-timeout = { period = "180s", terminate-after = 2 }
+
+[profile.ci.junit]
+path = "junit.xml"

@@ -180,6 +180,10 @@ def encode_response(self, output):
     return {"prediction": output.tolist(), "confidence": float(output.max())}
 ```
 
+Rust 后端通过 `WorkerResponse::text`/`html`/`redirect` 和 `encode_tensor`
+获得同样的控制能力（见
+[Rust Worker 后端](rust-worker.md#response-快捷构造与裸张量)）。
+
 ### 可选方法
 
 #### `stream_predict(self, request)`
@@ -439,6 +443,11 @@ callbacks:
 - **Custom route**：validator 在路由上同样可用 — `before_decode_request` 在路由
   handler 之前执行，`input_schema` 以同样方式拒绝非法路由请求体；
   `output_schema` 校验路由的（完整）响应载荷。
+
+Rust 后端通过 `lite_server_worker::JsonSchemaValidator`（可选
+`json-schema` Cargo feature）获得同样的校验能力，以静态方式注册在
+builder 上而非按类路径加载——见
+[Rust Worker Backends](rust-worker.md#json-schema-校验)。
 
 ### 策略（Policies）
 
@@ -1005,6 +1014,10 @@ class MyModel(LitAPI):
 - **A/B 测试**：不同版本使用不同配置
 
 参见 [examples/07_custom_params](../../examples/07_custom_params/) 获取可运行的示例。
+
+Rust worker 在 `setup` 中通过 `ctx.config.settings` 读取同一份映射（参见
+[Rust Worker 后端](rust-worker.md#模型配置)）；与 Python 不同的是，指定的配置
+文件缺失时 Rust worker 不会回退为空配置，而是启动失败。
 
 ## 日志
 
