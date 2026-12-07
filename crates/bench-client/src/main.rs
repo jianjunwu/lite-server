@@ -9,8 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use bench_client::spec::BenchSpec;
-use bench_client::{build_unary_target, run_spec, BenchReport};
+use bench_client::spec::{BenchSpec, TargetKind};
+use bench_client::{
+    build_stream_target, build_unary_target, run_spec, run_spec_stream, BenchReport,
+};
 use clap::Parser;
 use thiserror::Error;
 use tracing_subscriber::EnvFilter;
@@ -74,8 +76,16 @@ async fn run() -> Result<(), CliError> {
     let spec = load_spec(&cli.spec)?;
     spec.validate()?;
 
-    let target = build_unary_target(&spec).await?;
-    let results = run_spec(&spec, target.as_ref()).await?;
+    let results = match spec.target.kind {
+        TargetKind::Sse => {
+            let target = build_stream_target(&spec)?;
+            run_spec_stream(&spec, target.as_ref()).await?
+        }
+        _ => {
+            let target = build_unary_target(&spec).await?;
+            run_spec(&spec, target.as_ref()).await?
+        }
+    };
     let report = BenchReport {
         engine: spec.engine.clone(),
         results,

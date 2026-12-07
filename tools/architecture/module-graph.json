@@ -18,8 +18,52 @@
       "bench_client::stats"
     ],
     [
+      "bench_client::sse",
+      "bench_client::runner"
+    ],
+    [
+      "bench_client::sse",
+      "bench_client::spec"
+    ],
+    [
+      "bench_client::sse",
+      "bench_client::stream"
+    ],
+    [
+      "bench_client::sse",
+      "bench_client::targets"
+    ],
+    [
       "bench_client::stats",
       "bench_client::result"
+    ],
+    [
+      "bench_client::stream",
+      "bench_client::result"
+    ],
+    [
+      "bench_client::stream",
+      "bench_client::runner"
+    ],
+    [
+      "bench_client::stream",
+      "bench_client::spec"
+    ],
+    [
+      "bench_client::stream",
+      "bench_client::stream_metrics"
+    ],
+    [
+      "bench_client::stream_metrics",
+      "bench_client::spec"
+    ],
+    [
+      "bench_client::stream_metrics",
+      "bench_client::stats"
+    ],
+    [
+      "bench_client::stream_metrics",
+      "bench_client::stream"
     ],
     [
       "bench_client::targets",
@@ -28,6 +72,14 @@
     [
       "bench_client::targets",
       "bench_client::spec"
+    ],
+    [
+      "bench_client::targets",
+      "bench_client::sse"
+    ],
+    [
+      "bench_client::targets",
+      "bench_client::stream"
     ],
     [
       "bench_client::targets",

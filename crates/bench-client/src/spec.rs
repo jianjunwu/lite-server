@@ -95,6 +95,15 @@ impl BenchSpec {
         if self.target.bidi.min_sessions == Some(0) {
             return Err(SpecError::ZeroMinSessions);
         }
+        if self.stream.text_field.is_some() && self.stream.tokenizer_path.is_none() {
+            return Err(SpecError::TextFieldWithoutTokenizer);
+        }
+        if !self.stream.slo_attainment.is_finite()
+            || self.stream.slo_attainment <= 0.0
+            || self.stream.slo_attainment > 1.0
+        {
+            return Err(SpecError::InvalidSloAttainment);
+        }
         if self.runs.is_empty() {
             return Err(SpecError::NoRuns);
         }
@@ -390,7 +399,7 @@ pub enum RunMode {
 }
 
 /// Streaming knobs shared by streaming targets.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamOptions {
     /// Kind of stream being measured.
@@ -402,12 +411,36 @@ pub struct StreamOptions {
     /// Tokenizer used for token-count estimates.
     #[serde(default)]
     pub tokenizer_path: Option<PathBuf>,
+    /// Field on each chunk's metadata that carries the text to tokenize.
+    #[serde(default)]
+    pub text_field: Option<String>,
     /// Cancel the stream after this many chunks.
     #[serde(default)]
     pub cancel_after: Option<u64>,
     /// Artificial delay between reads in milliseconds.
     #[serde(default)]
     pub read_delay_ms: Option<u64>,
+    /// Goodput attainment target in `(0, 1]`.
+    #[serde(default = "default_slo_attainment")]
+    pub slo_attainment: f64,
+}
+
+fn default_slo_attainment() -> f64 {
+    0.95
+}
+
+impl Default for StreamOptions {
+    fn default() -> Self {
+        Self {
+            model_type: StreamModelType::default(),
+            slo: BTreeMap::new(),
+            tokenizer_path: None,
+            text_field: None,
+            cancel_after: None,
+            read_delay_ms: None,
+            slo_attainment: default_slo_attainment(),
+        }
+    }
 }
 
 /// Kind of stream, which selects the metric set in a result.
@@ -449,6 +482,12 @@ pub enum SpecError {
     /// A bidi target declares zero minimum sessions.
     #[error("bidi min_sessions must be greater than zero")]
     ZeroMinSessions,
+    /// A stream declares a text field but no tokenizer.
+    #[error("stream text_field requires a tokenizer path")]
+    TextFieldWithoutTokenizer,
+    /// The goodput attainment target is outside `(0, 1]`.
+    #[error("stream slo_attainment must be in (0, 1]")]
+    InvalidSloAttainment,
     /// [`BenchSpec::runs`] is empty.
     #[error("spec must declare at least one run")]
     NoRuns,

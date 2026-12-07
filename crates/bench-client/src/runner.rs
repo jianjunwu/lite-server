@@ -122,7 +122,11 @@ pub async fn run_spec(
     Ok(results)
 }
 
-async fn run_one(spec: &BenchSpec, run: &RunSpec, target: &dyn UnaryTarget) -> BenchResult {
+pub(crate) async fn run_one(
+    spec: &BenchSpec,
+    run: &RunSpec,
+    target: &dyn UnaryTarget,
+) -> BenchResult {
     let cpu_before = process_cpu_ms();
     let wall_start = Instant::now();
     let payloads = PayloadSource::new(&spec.payloads, spec.randomize_fields);
@@ -507,7 +511,7 @@ fn grace_duration(seconds: f64) -> Duration {
     Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
 }
 
-fn now_ns() -> u64 {
+pub(crate) fn now_ns() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     let epoch = EPOCH.get_or_init(Instant::now);
     u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)

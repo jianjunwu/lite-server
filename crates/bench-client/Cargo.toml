@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = { workspace = true }
+eventsource-stream = "0.2"
+futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
@@ -27,6 +29,7 @@ tonic = { version = "0.13", features = ["tls-ring"] }
 prost = { workspace = true }
 liteserver-proto = { workspace = true }
 bytes = { workspace = true }
+tokenizers = "0.23"
 
 [build-dependencies]
 tonic-build = "0.13"

@@ -23,29 +23,42 @@ impl HttpTarget {
     /// Returns [`TargetError::Build`] when the header map is invalid or the
     /// client cannot be constructed.
     pub fn new(target: &Target) -> Result<Self, TargetError> {
-        let mut headers = HeaderMap::with_capacity(target.headers.len());
-        for (name, value) in &target.headers {
-            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
-                TargetError::Build(format!("invalid header name {name:?}: {error}"))
-            })?;
-            let value = HeaderValue::from_str(value).map_err(|error| {
-                TargetError::Build(format!("invalid header value {value:?}: {error}"))
-            })?;
-            headers.insert(name, value);
-        }
-
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(target.connect_timeout_ms))
-            .timeout(Duration::from_millis(target.read_timeout_ms))
-            .default_headers(headers)
-            .build()
-            .map_err(|error| TargetError::Build(format!("failed to build HTTP client: {error}")))?;
-
         Ok(Self {
-            client,
+            client: build_client(target, true)?,
             url: target.url.clone(),
         })
     }
+}
+
+/// Build a `reqwest` client carrying the target's headers and connect timeout.
+///
+/// `read_timeout` controls whether the per-request total timeout is applied.
+/// Unary requests want it; long-lived SSE streams must not have one, so they
+/// enforce an idle timeout while consuming events instead.
+pub(crate) fn build_client(
+    target: &Target,
+    read_timeout: bool,
+) -> Result<reqwest::Client, TargetError> {
+    let mut headers = HeaderMap::with_capacity(target.headers.len());
+    for (name, value) in &target.headers {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+            TargetError::Build(format!("invalid header name {name:?}: {error}"))
+        })?;
+        let value = HeaderValue::from_str(value).map_err(|error| {
+            TargetError::Build(format!("invalid header value {value:?}: {error}"))
+        })?;
+        headers.insert(name, value);
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(target.connect_timeout_ms))
+        .default_headers(headers);
+    if read_timeout {
+        builder = builder.timeout(Duration::from_millis(target.read_timeout_ms));
+    }
+    builder
+        .build()
+        .map_err(|error| TargetError::Build(format!("failed to build HTTP client: {error}")))
 }
 
 #[async_trait::async_trait]
@@ -74,7 +87,7 @@ impl UnaryTarget for HttpTarget {
     }
 }
 
-fn map_reqwest_error(error: reqwest::Error) -> RequestError {
+pub(crate) fn map_reqwest_error(error: reqwest::Error) -> RequestError {
     if error.is_timeout() {
         RequestError::Timeout
     } else if error.is_connect() {
