@@ -1,15 +1,19 @@
 //! Command-line entry point for the Rust benchmark client.
 //!
-//! The CLI parses and validates a benchmark specification. Load generation is
-//! not wired up yet, so a valid spec exits with a clear "not implemented"
-//! message and status code 2.
+//! The CLI reads and validates a benchmark specification, builds the unary
+//! transport it selects, runs every load profile, and writes a [`BenchReport`]
+//! to a file or stdout. Individual request failures are recorded in the report
+//! and do not change the exit status; read, parse, validation, and target
+//! construction failures exit with status code 2.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bench_client::spec::BenchSpec;
+use bench_client::{build_unary_target, run_spec, BenchReport};
 use clap::Parser;
 use thiserror::Error;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,14 +44,23 @@ enum CliError {
     },
     #[error("invalid spec: {0}")]
     InvalidSpec(#[from] bench_client::spec::SpecError),
-    #[error(
-        "benchmark execution is not implemented yet; the spec validated successfully and would be written to {destination}"
-    )]
-    NotImplemented { destination: String },
+    #[error(transparent)]
+    Runner(#[from] bench_client::runner::RunnerError),
+    #[error(transparent)]
+    Target(#[from] bench_client::targets::TargetError),
+    #[error("failed to serialize report: {0}")]
+    Serialize(#[from] serde_json::Error),
+    #[error("failed to write report {}: {source}", path.display())]
+    WriteReport {
+        path: PathBuf,
+        source: std::io::Error,
+    },
 }
 
-fn main() -> ExitCode {
-    match run() {
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> ExitCode {
+    init_tracing();
+    match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("lite-server-bench: {error}");
@@ -56,15 +69,29 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), CliError> {
+async fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
     let spec = load_spec(&cli.spec)?;
     spec.validate()?;
 
-    let destination = cli
-        .output
-        .map_or_else(|| String::from("stdout"), |path| path.display().to_string());
-    Err(CliError::NotImplemented { destination })
+    let target = build_unary_target(&spec).await?;
+    let results = run_spec(&spec, target.as_ref()).await?;
+    let report = BenchReport {
+        engine: spec.engine.clone(),
+        results,
+    };
+    let document = serde_json::to_string_pretty(&report)?;
+
+    match cli.output {
+        Some(path) => write_report(&path, &document)?,
+        None => println!("{document}"),
+    }
+    Ok(())
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
 fn load_spec(path: &Path) -> Result<BenchSpec, CliError> {
@@ -73,6 +100,13 @@ fn load_spec(path: &Path) -> Result<BenchSpec, CliError> {
         source,
     })?;
     serde_json::from_str(&text).map_err(|source| CliError::ParseSpec {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn write_report(path: &Path, document: &str) -> Result<(), CliError> {
+    std::fs::write(path, document).map_err(|source| CliError::WriteReport {
         path: path.to_path_buf(),
         source,
     })

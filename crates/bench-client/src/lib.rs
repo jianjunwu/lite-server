@@ -14,11 +14,13 @@ pub mod result;
 pub mod runner;
 pub mod spec;
 pub mod stats;
+pub mod targets;
 
-pub use result::{BenchResult, CoCorrectedLatency, LatencyStats};
+pub use result::{BenchReport, BenchResult, CoCorrectedLatency, LatencyStats};
 pub use runner::{run_spec, RequestError, RunnerError, UnaryTarget};
 pub use spec::{
     BenchSpec, BidiOptions, ChunkMetaMode, GrpcMethod, GrpcOptions, PacingMode, PayloadMode,
     RunMode, RunSpec, SpecError, SseOptions, StreamModelType, StreamOptions, Target, TargetKind,
 };
 pub use stats::{percentile, LatencyAccumulator};
+pub use targets::{build_unary_target, TargetError};

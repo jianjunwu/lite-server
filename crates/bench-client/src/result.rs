@@ -101,6 +101,19 @@ impl BenchResult {
     }
 }
 
+/// Result document for a complete benchmark run.
+///
+/// Bundles one [`BenchResult`] per load run with the engine label shared by
+/// them, so a spec with several runs still produces a single output document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BenchReport {
+    /// Driver that produced every result (`python` or `rust`).
+    pub engine: String,
+    /// One result per run, in spec declaration order.
+    pub results: Vec<BenchResult>,
+}
+
 /// Service-time latency summary in milliseconds.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -268,6 +281,31 @@ mod tests {
         assert_eq!(result.achieved_rate, 0.0);
         assert_eq!(result.latency, LatencyStats::default());
         assert_eq!(result.latency_co_corrected, CoCorrectedLatency::default());
+    }
+
+    #[test]
+    fn report_round_trips_through_json() {
+        let report = BenchReport {
+            engine: String::from("rust"),
+            results: vec![sample()],
+        };
+
+        let encoded = serde_json::to_string(&report).unwrap();
+        let decoded: BenchReport = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(report, decoded);
+    }
+
+    #[test]
+    fn report_serializes_engine_and_results() {
+        let report = BenchReport {
+            engine: String::from("rust"),
+            results: vec![BenchResult::new("rust")],
+        };
+        let value = serde_json::to_value(report).unwrap();
+
+        assert_eq!(value["engine"], json!("rust"));
+        assert_eq!(value["results"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["results"][0]["engine"], json!("rust"));
     }
 
     #[test]

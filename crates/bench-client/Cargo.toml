@@ -22,6 +22,19 @@ uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-manual-roots", "stream"] }
+tonic = { version = "0.13", features = ["tls-ring"] }
+prost = { workspace = true }
+liteserver-proto = { workspace = true }
+bytes = { workspace = true }
+
+[build-dependencies]
+tonic-build = "0.13"
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["server", "tokio"] }
+http-body-util = { workspace = true }
 
 [lints]
 workspace = true
