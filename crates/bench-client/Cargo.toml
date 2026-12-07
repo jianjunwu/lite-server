@@ -15,12 +15,15 @@ path = "src/main.rs"
 async-trait = { workspace = true }
 eventsource-stream = "0.2"
 futures = { workspace = true }
+h2 = "0.4"
+http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { version = "0.24", features = ["connect", "rustls-tls-webpki-roots"] }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 tracing = { workspace = true }

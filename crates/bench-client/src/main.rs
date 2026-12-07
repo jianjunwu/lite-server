@@ -101,7 +101,6 @@ async fn run() -> Result<(), CliError> {
                 run_spec(&spec, target.as_ref()).await?
             }
         },
-        // build_bidi_target reports h2 bidi as unsupported until it lands.
         TargetKind::H2Bidi => {
             let target = build_bidi_target(&spec).await?;
             run_spec_bidi(&spec, target.as_ref()).await?

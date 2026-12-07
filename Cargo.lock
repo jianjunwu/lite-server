@@ -342,6 +342,8 @@ dependencies = [
  "clap",
  "eventsource-stream",
  "futures",
+ "h2",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -359,6 +361,7 @@ dependencies = [
  "tonic-build",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

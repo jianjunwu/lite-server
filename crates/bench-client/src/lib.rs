@@ -16,6 +16,7 @@
 
 pub mod bidi;
 pub mod bidi_grpc;
+pub mod bidi_h2;
 pub mod bidi_metrics;
 pub mod bidi_ws;
 pub mod result;
@@ -32,6 +33,7 @@ pub use bidi::{
     run_bidi_session, run_spec_bidi, BidiFrame, BidiReader, BidiRecord, BidiTransport, BidiWriter,
 };
 pub use bidi_grpc::BidiGrpcTransport;
+pub use bidi_h2::{encode_lpm, BidiH2Transport, LpmDecoder, LpmError, MAX_LPM_FRAME};
 pub use bidi_ws::BidiWsTransport;
 pub use result::{BenchReport, BenchResult, CoCorrectedLatency, LatencyStats};
 pub use runner::{run_spec, RequestError, RunnerError, UnaryTarget};

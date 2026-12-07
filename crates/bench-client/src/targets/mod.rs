@@ -2,8 +2,7 @@
 //!
 //! [`build_unary_target`] selects a unary adapter from a [`BenchSpec`];
 //! [`build_stream_target`] selects a streaming one; [`build_bidi_target`]
-//! selects a session-oriented bidi transport. HTTP/2 bidi targets still report
-//! [`TargetError::Unsupported`] until that transport lands.
+//! selects a session-oriented bidi transport.
 
 pub mod grpc;
 pub mod http;
@@ -12,6 +11,7 @@ use thiserror::Error;
 
 use crate::bidi::BidiTransport;
 use crate::bidi_grpc::BidiGrpcTransport;
+use crate::bidi_h2::BidiH2Transport;
 use crate::bidi_ws::BidiWsTransport;
 use crate::runner::UnaryTarget;
 use crate::spec::{BenchSpec, GrpcMethod, TargetKind};
@@ -81,15 +81,15 @@ pub fn build_stream_target(spec: &BenchSpec) -> Result<Box<dyn StreamTarget>, Ta
             "grpc is a unary target; use the unary runner",
         ))),
         TargetKind::H2Bidi => Err(TargetError::Unsupported(String::from(
-            "h2_bidi is not yet supported by the Rust client",
+            "h2_bidi is a session-oriented target; use the bidi runner",
         ))),
     }
 }
 
 /// Build the bidi transport selected by `spec`.
 ///
-/// A WS target always yields a WebSocket transport; a gRPC target only when
-/// its method is `BidiStream`.
+/// A WS target yields a WebSocket transport, an h2 bidi target yields an h2c
+/// transport, and a gRPC target yields one only when its method is `BidiStream`.
 ///
 /// # Errors
 ///
@@ -108,9 +108,7 @@ pub async fn build_bidi_target(spec: &BenchSpec) -> Result<Box<dyn BidiTransport
                 String::from("grpc bidi requires grpc.method = bidi_stream"),
             )),
         },
-        TargetKind::H2Bidi => Err(TargetError::Unsupported(String::from(
-            "h2_bidi is not yet supported by the Rust client",
-        ))),
+        TargetKind::H2Bidi => Ok(Box::new(BidiH2Transport::new(&spec.target)?)),
         TargetKind::Http | TargetKind::Sse => Err(TargetError::Unsupported(String::from(
             "target kind does not support bidi sessions",
         ))),

@@ -42,6 +42,26 @@
       "liteserver_proto"
     ],
     [
+      "bench_client::bidi_h2",
+      "bench_client::bidi"
+    ],
+    [
+      "bench_client::bidi_h2",
+      "bench_client::runner"
+    ],
+    [
+      "bench_client::bidi_h2",
+      "bench_client::spec"
+    ],
+    [
+      "bench_client::bidi_h2",
+      "bench_client::targets"
+    ],
+    [
+      "bench_client::bidi_h2",
+      "liteserver_proto"
+    ],
+    [
       "bench_client::bidi_metrics",
       "bench_client::bidi"
     ],
@@ -136,6 +156,10 @@
     [
       "bench_client::targets",
       "bench_client::bidi_grpc"
+    ],
+    [
+      "bench_client::targets",
+      "bench_client::bidi_h2"
     ],
     [
       "bench_client::targets",
