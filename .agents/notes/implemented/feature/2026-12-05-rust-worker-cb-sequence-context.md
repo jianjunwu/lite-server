@@ -38,6 +38,13 @@ Give the sequence its own view and delete the synthetic batch context:
   `&active_sequence.generated`, preserving its signature and semantics, and
   `encode_sequence` keeps taking `Vec<Bytes>` by value.
 
+**Update (0.9.0):** the decision is unchanged, but the type was renamed to
+the Python identifier: `ActiveSequence` is now `CBSequence`, its `id` is
+`uid`, and its `generated` token history is `output` (still distinct from
+`Backend::Output`, the backend's typed model output). `CBSequence::new(uid,
+input, ctx)` keeps the same construction shape. See [migration
+M25](../../../../docs/migration.md).
+
 Parity is pinned at two levels: focused runtime unit tests drive the real
 step loop with two sequences whose state labels, metadata headers, and
 generation limits differ (a batch-attributed ctx would mix them), and the

@@ -358,6 +358,7 @@ A data hook may mutate `ctx` in place or return a replacement value (`None` = pa
 - **Early return** (e.g. cache hit): call `ctx.respond(body, status_code=..., headers=...)` or return a `Response` from any hook. Later stages and remaining hooks of earlier chains are skipped. The terminal `after_encode_response` chain is the exception: every registered hook runs there even after a `respond(...)` — no stages follow, so responding is header-attach, not short-circuit (this keeps later validation/audit hooks effective regardless of registration order).
 - **Validation / rejection**: raise `HTTPException` (`BadRequestError`, `UnauthorizedError`, ...) from any hook. The client receives the structured error with the exception's status code — data-hook exceptions are **not** swallowed.
 - Lifecycle hooks (`before_setup` / `after_setup` / `before_teardown` / `after_teardown`) and `on_error` are exception-isolated: failures are logged, never propagated (a failing `on_error` also never masks the original error).
+- **Error override**: an `on_error(ctx, exc)` hook may return a `Response` to replace the client-visible error; returning `None` leaves the original error. Rust callbacks have the same shape: `on_error(ctx, error) -> Result<Option<WorkerResponse>, BackendError>` (last `Some` wins; a returned `Err` is logged and never masks the original error).
 
 ```python
 from lite_server import Callback, BadRequestError
@@ -855,7 +856,8 @@ class MyModel(LitAPI):
 ```
 
 - ``predict_decoupled(data, sender)`` replaces ``predict`` for decoupled
-  models. It receives decoded input and a ``ResponseSender``.
+  models. It receives decoded input and a ``ResponseSender`` (exported from
+  both ``lite_server`` and ``lite_server.api``).
 - Call ``sender.send(payload)`` to push a chunk; call ``sender.close()``
   to signal completion.
 - The method returns immediately — chunk delivery is asynchronous.
@@ -1030,7 +1032,9 @@ class MyModel(LitAPI):
 
 See [examples/07_custom_params](../examples/07_custom_params/) for a runnable demo.
 
-Rust workers read the same mapping through `ctx.config.settings` in `setup`
+Rust workers read the same parsed mapping through `ctx.config` in `setup` —
+the direct counterpart of `self.config` — with launch metadata on
+`ctx.worker` and the setup device on `ctx.device`
 (see [Rust Worker Backends](rust-worker.md#model-config)); unlike Python,
 Rust does not fall back to an empty config when the named file is missing.
 
@@ -1121,7 +1125,7 @@ See [examples/11_logging](../examples/11_logging/) for a runnable demo.
 Use `HTTPException` subclasses to return typed HTTP errors with structured responses. Subclasses work in **all hooks** (`predict`, `stream_predict`, `bidi_stream`, `decode_request`, `encode_response`, `before_decode_request`, `after_encode_response`, `prefill`, `step`) and across all protocols (HTTP, SSE, WebSocket, gRPC).
 
 ```python
-from lite_server.exceptions import (
+from lite_server import (
     BadRequestError,
     UnauthorizedError,
     ForbiddenError,
@@ -1153,7 +1157,11 @@ class MyModel(LitAPI):
 | `InternalServerError` | 500 | `server_error` |
 | `ServiceUnavailableError` | 503 | `service_unavailable` |
 
-All accept a custom `error_type` as the second argument, plus optional `code` and `param` keyword arguments for programmatic error handling (OpenAI convention):
+The same classes are importable from their module paths
+(`lite_server.exceptions`, `lite_server.api`); the top level is the
+recommended authoring root. All accept a custom `error_type` as the second
+argument, plus optional `code` and `param` keyword arguments for
+programmatic error handling (OpenAI convention):
 
 ```python
 raise BadRequestError("input must be non-negative", code="invalid_input", param="value")
@@ -1175,7 +1183,7 @@ On gRPC, `code`/`param` are delivered as standard [ErrorInfo](https://github.com
 Custom status codes are supported via subclassing `HTTPException` directly:
 
 ```python
-from lite_server.exceptions import HTTPException
+from lite_server import HTTPException
 
 class PaymentRequiredError(HTTPException):
     def __init__(self, detail, error_type="payment_required"):

@@ -33,6 +33,7 @@
 | M22 | 0.9.0 | Rust API 文档：所有公开可失败项均有 `# Errors`，公开 panic 路径均有 `# Panics`；工作区全面拒绝 `clippy::missing_errors_doc`/`missing_panics_doc`，仅生成的 tonic stub 豁免 lint；运行时行为与 wire 不变 |
 | M23 | 0.9.0 | Rust worker 作者 API：`WorkerConfig` 新增 `settings: ModelConfig`，`RequestContext` 新增 `mode: RequestMode`（需更新结构体字面量）；新增 Response/tensor helpers、`BatchOps` 与可选 `json-schema`/`ndarray` feature；HTTP/gRPC/worker wire 均不变 |
 | M24 | 0.9.0 | Rust worker 作者 API：`Backend::step` 移除 batch 级 `_ctx: &RequestContext` 参数（对齐 Python：`step` 不接收 ctx）；`ActiveSequence` 新增逐序列 `ctx`、`meta()`/`state()` 访问器与 `generated` token 历史；HTTP/gRPC/worker wire 均不变 |
+| M25 | 0.9.0 | Rust worker 作者 API 对齐 Python：`stream`→`stream_predict`、`bidi`→`bidi_stream`/`BidiStreamHandler`、`DecoupledSender`→`ResponseSender`、`ActiveSequence`→`CBSequence`、`RouteSpec`→`RouteDef`、`WorkerResponse.data`→`content`、`Headers::get_all`→`getlist`、`register`/`report`/`report_accelerator`→`*_metric(s)`；删除 `map_error`（`on_error` 返回 `Option<WorkerResponse>`）；`ctx.config` 为解析后的 YAML；模块迁至 Python 形状路径；protobuf/HTTP/gRPC schema 不变，但 Rust 404/503/501 的 wire 错误类型变化 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -787,3 +788,70 @@ async fn step(&mut self, active: &mut [ActiveSequence<Input>])
 
 **Wire 影响：** 无——worker protobuf 契约与客户端侧 HTTP/gRPC 接口均
 不变；仅 Rust `Backend` trait 签名与 `ActiveSequence` 结构体变化。
+
+## M25 — Rust worker 作者 API 对齐 Python（0.9.0）
+
+**变更内容：** Python 是两个 worker 共享概念的规范命名来源，因此 Rust
+作者面现在使用 Python 标识符和 Python 形状的模块路径；错误词汇也修正为
+共享的 `tests/parity/error-mapping.json` 表。该变更并入 0.9.0 线（仍为
+-rc0）：Rust 作者面尚无采用者，因此不提供弃用窗口。
+
+| 旧 | 新 |
+|---|---|
+| `Backend::stream` | `Backend::stream_predict` |
+| `Backend::bidi` → `BidiSession` | `Backend::bidi_stream` → `BidiStreamHandler` |
+| `DecoupledSender` | `ResponseSender`（`closed()`/`is_cancelled()`/`cancel()`） |
+| `ActiveSequence`、`.id`、`.generated` | `CBSequence`、`.uid`、`.output` |
+| `RouteSpec` | `RouteDef` |
+| `WorkerResponse.data` | `WorkerResponse.content` |
+| `Headers::get_all` | `Headers::getlist` |
+| `MetricsHandle::register` / `report` / `report_accelerator` | `register_metric` / `report_metric` / `report_accelerator_metrics` |
+| `ChatBackend::capabilities` | `ChatBackend::chat_capabilities` |
+| `on_file_changed(changed)` | `on_file_changed(changed_files)` |
+| `step(active)` / `has_finished(..., generated)` | `step(active_sequences)` / `has_finished(..., generated_sequence)` |
+| `RequestMode` 无字符串形式 | `RequestMode::as_str()`（`"unary"`…`"cb"`，路由为 `None`） |
+| `StreamCloseReason` 无字符串形式 | `StreamCloseReason::as_str()`（`"done"`/`"cancel"`/`"error"`） |
+| `Callback::on_error()` + `Callback::map_error()` | `on_error(ctx, error) -> Result<Option<WorkerResponse>, BackendError>`；删除 `map_error` |
+| `before_setup(config: &WorkerConfig)` | `before_setup(config: &ModelConfig, device: &str)` |
+| `ctx.config.settings` / `ctx.config.device` | `ctx.config`（解析后的 YAML）/ `ctx.device`；启动元数据移到 `ctx.worker` |
+| `ChangeContext.changed` | `ChangeContext.changed_files` |
+| `ErrorKind::InvalidRequest` / `Unsupported` | `ErrorKind::BadRequest` / `NotImplemented`（新增 `Unauthorized`、`Forbidden`、`DeadlineExceeded`） |
+| `invalid_request` / `unsupported` 构造器 | `bad_request` / `not_implemented`（新增 `unauthorized`、`forbidden`、`deadline_exceeded`） |
+| `BackendError::message()` | `BackendError::detail()`（wire JSON 键仍是 `"message"`） |
+| `kind().wire_type()` | `error_type()`（字符串；`kind()` 仍为类型化访问器）与 `with_error_type()` |
+
+模块与代理迁移：
+
+- `lite_server_worker::routes` → `route`（路由声明）加 `server_proxy`
+  （loopback 客户端），对齐 Python 的 `route.py` / `server_proxy.py`。
+- `lite_server_worker::callback` → `callbacks`。
+- 新增 Python 命名的 facade 模块：`api`、`callbacks`、`context`、
+  `exceptions`、`response`、`route`、`server_proxy`、`chat`；Rust 专属的
+  `metrics`、`sender`、`wire`、`scrape`、`batch` 保留。精选的 `prelude`
+  是一行式作者导入（`use lite_server_worker::prelude::*;`）。
+- 扁平 `ServerProxy` 方法（`list_models`、`get_model`、`query_metric`、
+  `scrape_metrics`、`infer`）替换为按关注点分组的视图：
+  `registry().list_loaded()` / `.get(name)`、
+  `metrics().query(name, labels)` / `.scrape()`，以及
+  `inference().infer(model, version, body)`。
+- Python 顶层现在导出 `ResponseSender` 与异常类（`HTTPException`、
+  `BadRequestError`、`UnauthorizedError`、`ForbiddenError`、
+  `NotFoundError`、`InternalServerError`、`ServiceUnavailableError`）；
+  模块路径仍然可用。
+
+**影响人群：** Rust worker 作者需要按新名称重新编译；每个更名的方法、
+类型、字段和模块都是编译错误，编译器会逐处指出。对 `ErrorKind` 做
+`match` 的作者必须为新变体补分支（`ErrorKind` 是 `#[non_exhaustive]`，
+本来就需要通配分支）。Python 作者不受影响，只是多了顶层导入。
+
+**迁移方式：** 按上表替换，导入改用 prelude 或 Python 命名模块，把配置读取
+从 `ctx.config.settings` 移到 `ctx.config`（启动元数据移到 `ctx.worker`，
+设备移到 `ctx.device`），并用返回 `Some(WorkerResponse)` 的 `on_error`
+覆写替换 `map_error`。
+
+**Wire 影响：** 无 protobuf、HTTP 或 gRPC schema 变化。Rust worker 可观察到
+的错误类型因对齐 Python/内核表而变化：404 变为 `not_found_error`（原
+`invalid_request_error`）、503 变为 `service_unavailable`（原
+`server_error`）、501 变为 `not_implemented`（原 `not_implemented_error`）；
+对应的流式 gRPC code 随之变化（`NOT_FOUND`、`UNAVAILABLE`、
+`FAILED_PRECONDITION`）。

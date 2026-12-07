@@ -274,7 +274,7 @@ impl<B: Backend> RuntimeState<B> {
         if !B::CAPABILITIES.stream {
             // Python parity (`not pipe.has_stream_predict`): a backend that
             // does not declare streaming serves the open through the
-            // predict-once fallback instead of `Backend::stream`. A backend
+            // predict-once fallback instead of `Backend::stream_predict`. A backend
             // that declares streaming but ships the unsupported default is
             // advertised-but-broken — that error must surface, not fall
             // back.

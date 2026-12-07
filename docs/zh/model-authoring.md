@@ -346,6 +346,7 @@ before_decode_request → decode_request → after_decode_request → predict �
 - **Early return**（如缓存命中）：在任意钩子中调用 `ctx.respond(body, status_code=..., headers=...)` 或返回一个 `Response`。后续阶段和之前链上的剩余钩子被跳过。终链 `after_encode_response` 例外：即使已有钩子 `respond(...)`，所有注册的钩子仍会执行——其后没有阶段，respond 只是附加响应头而非短路（保证后续的校验/审计钩子不因注册顺序失效）。
 - **参数校验 / 拒绝**：在任意钩子中抛出 `HTTPException`（`BadRequestError`、`UnauthorizedError` 等）。客户端收到对应状态码的结构化错误 — 数据钩子的异常**不会**被吞掉。
 - 生命周期钩子（`before_setup` / `after_setup` / `before_teardown` / `after_teardown`）和 `on_error` 保持异常隔离：失败只记日志，不传播（`on_error` 自身的异常也不会掩盖原始错误）。
+- **错误替换**：`on_error(ctx, exc)` 可以返回一个 `Response` 来替换客户端看到的错误；返回 `None` 则保留原始错误。Rust 回调形状相同：`on_error(ctx, error) -> Result<Option<WorkerResponse>, BackendError>`（最后一个 `Some` 生效；返回的 `Err` 只记日志，绝不掩盖原始错误）。
 
 ```python
 from lite_server import Callback, BadRequestError
@@ -850,7 +851,8 @@ class MyModel(LitAPI):
 ```
 
 - ``predict_decoupled(data, sender)`` 替代 ``predict``，接收解码后的输入和
-  ``ResponseSender``。
+  ``ResponseSender``（既可从 ``lite_server`` 顶层导入，也可从
+  ``lite_server.api`` 导入）。
 - 调用 ``sender.send(payload)`` 推送 chunk；调用 ``sender.close()`` 结束流。
 - 方法立即返回——chunk 投递是异步的。
 
@@ -1015,9 +1017,10 @@ class MyModel(LitAPI):
 
 参见 [examples/07_custom_params](../../examples/07_custom_params/) 获取可运行的示例。
 
-Rust worker 在 `setup` 中通过 `ctx.config.settings` 读取同一份映射（参见
-[Rust Worker 后端](rust-worker.md#模型配置)）；与 Python 不同的是，指定的配置
-文件缺失时 Rust worker 不会回退为空配置，而是启动失败。
+Rust worker 在 `setup` 中通过 `ctx.config` 读取同一份解析后的映射——与
+`self.config` 直接对应——启动元数据在 `ctx.worker`，setup 设备在
+`ctx.device`（参见 [Rust Worker 后端](rust-worker.md#模型配置)）；与 Python
+不同的是，指定的配置文件缺失时 Rust worker 不会回退为空配置，而是启动失败。
 
 ## 日志
 
@@ -1106,7 +1109,7 @@ def after_encode_response(self, ctx):
 使用 `HTTPException` 子类返回带有结构化错误信息的类型化 HTTP 错误。子类可用于**所有钩子**（`predict`、`stream_predict`、`bidi_stream`、`decode_request`、`encode_response`、`before_decode_request`、`after_encode_response`、`prefill`、`step`）以及所有协议（HTTP、SSE、WebSocket、gRPC）。
 
 ```python
-from lite_server.exceptions import (
+from lite_server import (
     BadRequestError,
     UnauthorizedError,
     ForbiddenError,
@@ -1138,7 +1141,10 @@ class MyModel(LitAPI):
 | `InternalServerError` | 500 | `server_error` |
 | `ServiceUnavailableError` | 503 | `service_unavailable` |
 
-所有异常类都接受 ``error_type`` 作为第二个参数设置错误类型，以及可选的 ``code``、``param`` 和 ``headers`` 关键字参数用于程序化错误处理（OpenAI 惯例）：
+同样的类也可从模块路径（``lite_server.exceptions``、``lite_server.api``）
+导入；推荐以顶层作为作者导入根。所有异常类都接受 ``error_type`` 作为第二个
+参数设置错误类型，以及可选的 ``code``、``param`` 和 ``headers`` 关键字参数
+用于程序化错误处理（OpenAI 惯例）：
 
 ```python
 raise BadRequestError("input must be non-negative", code="invalid_input", param="value")
@@ -1154,7 +1160,7 @@ raise BadRequestError("input must be non-negative", code="invalid_input", param=
 - `param` — 导致错误的参数名，不适用时为 `null`。
 
 在 gRPC 上，`code`/`param` 以标准 [ErrorInfo](https://github.com/googleapis/googleapis/blob/master/google/rpc/error_details.proto) details 传递（`reason` = code，`metadata` = {error_type, param}），状态消息保持 `[error_type] m```python
-from lite_server.exceptions import HTTPException
+from lite_server import HTTPException
 
 class PaymentRequiredError(HTTPException):
     def __init__(self, detail, error_type="payment_required"):

@@ -1,4 +1,4 @@
-// Bidi open-phase failure parity tests: a `Backend::bidi` rejection or a
+// Bidi open-phase failure parity tests: a `Backend::bidi_stream` rejection or a
 // failed `on_open` must run Python's full `_handle_stream_error` sequence —
 // on_error hooks, an override shipped as the final chunk followed
 // by Done with zero tokens (otherwise the structured StreamError), and
@@ -7,7 +7,7 @@
 // Included by `mod tests` in stream.rs after stream_open_parse_tests.rs, so
 // the shared harness is in scope.
 
-// ===== Backend::bidi rejection (Python `pipe.bidi_stream` factory failure) ==
+// ===== Backend::bidi_stream rejection (Python `pipe.bidi_stream` factory failure) ==
 
 #[tokio::test]
 async fn bidi_backend_rejection_runs_on_error_and_closes_error() {

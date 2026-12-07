@@ -178,6 +178,23 @@ pub trait Backend: Send + Sync + 'static {
 }
 ```
 
+**Update (0.9.0):** the decisions below stand, but the authoring surface was
+renamed to the Python identifiers by the [worker authoring name
+parity](2026-12-07-worker-authoring-name-parity.md)
+change. The snippets in this note record the 0.9 spelling; read them with
+these substitutions: `Backend::stream` → `stream_predict`; `Backend::bidi` →
+`bidi_stream`; `BidiSession` → `BidiStreamHandler`; `DecoupledSender` →
+`ResponseSender` (now with `closed()`); `ActiveSequence` → `CBSequence` with
+`uid`/`output`; `RouteSpec` → `RouteDef`; `on_file_changed(changed)` →
+`(changed_files)`; `Callback::on_error` now takes `(ctx, error)` and returns
+`Result<Option<WorkerResponse>, BackendError>` (`map_error` is gone);
+`MetricsHandle::register`/`report`/`report_accelerator` →
+`register_metric`/`report_metric`/`report_accelerator_metrics`; the flat
+`ServerProxy` methods → `registry()`/`metrics()`/`inference()` views;
+`ctx.config` is the parsed YAML with launch metadata on `ctx.worker` and
+`ctx.device` on the setup context. See [migration
+M25](../../../../docs/migration.md).
+
 `BatchedInput`/`BatchedOutput` are `()` when the capability is off. A
 vocabulary type may be used instead (for example
 `type Input = Batch<Text>`), but the trait does not impose a wrapper.
@@ -397,17 +414,17 @@ actionable error, never a request-time surprise.
 | `encode_response` | `Backend::encode_response` | `UNARY` / streaming |
 | `batch` / `unbatch` | `Backend::batch` / `unbatch` | `BATCH` |
 | batched `predict` | `Backend::predict_batch` | `BATCH` |
-| `stream_predict` | `Backend::stream` | `STREAM` |
-| `bidi_stream` + handler | `Backend::bidi` + `BidiSession` | `BIDI` |
-| `predict_decoupled` + sender | `Backend::predict_decoupled` + `DecoupledSender` | `DECOUPLED` |
+| `stream_predict` | `Backend::stream_predict` | `STREAM` |
+| `bidi_stream` + handler | `Backend::bidi_stream` + `BidiStreamHandler` | `BIDI` |
+| `predict_decoupled` + sender | `Backend::predict_decoupled` + `ResponseSender` | `DECOUPLED` |
 | `prefill` / `step` / `has_finished` | same names | `CONTINUOUS_BATCHING` |
 | `@route` handler | `Backend::routes` + `handle_route` | `CUSTOM_ROUTES` |
 | data callbacks | `Callback<B>` chain | `CALLBACKS` |
 | lifecycle callbacks | `Callback<B>` lifecycle methods | `CALLBACKS` |
 | `on_error` / `on_stream_close` | `Callback<B>` methods | `CALLBACKS` |
-| `register_metric` / `report_metric` / `flush_metrics` | `MetricsHandle` | `CUSTOM_METRICS` |
-| `report_accelerator_metrics` | `MetricsHandle::report_accelerator` | `ACCELERATOR_METRICS` |
-| `ctx.server` | `ServerProxy` | `CUSTOM_ROUTES` / route context |
+| `register_metric` / `report_metric` / `flush_metrics` | `MetricsHandle::register_metric` / `report_metric` | `CUSTOM_METRICS` |
+| `report_accelerator_metrics` | `MetricsHandle::report_accelerator_metrics` | `ACCELERATOR_METRICS` |
+| `ctx.server` | `ServerProxy::{registry, metrics, inference}` | `CUSTOM_ROUTES` / route context |
 | `Response` / `HTTPException` | `WorkerResponse` / `BackendError` | — |
 | async methods | native async | — |
 | `on_file_changed` | `Backend::on_file_changed` | `FILE_CHANGED` |

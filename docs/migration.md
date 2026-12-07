@@ -35,6 +35,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M22 | 0.9.0 | Rust API documentation: every public fallible item documents `# Errors`, public panic paths document `# Panics`, and `clippy::missing_errors_doc`/`missing_panics_doc` are denied workspace-wide; generated tonic stubs are the only lint exception; no runtime or wire change |
 | M23 | 0.9.0 | Rust worker authoring API: `WorkerConfig` gains `settings: ModelConfig` and `RequestContext` gains `mode: RequestMode` (update struct literals); response/tensor helpers, `BatchOps`, and opt-in `json-schema`/`ndarray` features are added; no HTTP/gRPC/worker wire change |
 | M24 | 0.9.0 | Rust worker authoring API: `Backend::step` loses its batch-level `_ctx: &RequestContext` parameter (Python parity: `step` takes no ctx); `ActiveSequence` gains per-sequence `ctx`, `meta()`/`state()` accessors, and the `generated` token history; no HTTP/gRPC/worker wire change |
+| M25 | 0.9.0 | Rust worker authoring API aligned with Python: `stream`→`stream_predict`, `bidi`→`bidi_stream`/`BidiStreamHandler`, `DecoupledSender`→`ResponseSender`, `ActiveSequence`→`CBSequence`, `RouteSpec`→`RouteDef`, `WorkerResponse.data`→`content`, `Headers::get_all`→`getlist`, `register`/`report`/`report_accelerator`→`*_metric(s)`, `map_error` removed (`on_error` returns `Option<WorkerResponse>`), `ctx.config` is the parsed YAML, and modules move to Python-shaped paths; no protobuf/HTTP/gRPC schema change, but Rust 404/503/501 wire error types change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -904,3 +905,76 @@ async fn step(&mut self, active: &mut [ActiveSequence<Input>])
 **Wire impact:** none — the worker protobuf contract and the client-facing
 HTTP/gRPC surfaces are unchanged; only the Rust `Backend` trait signature
 and the `ActiveSequence` struct changed.
+
+## M25 — Rust worker authoring API aligned with Python (0.9.0)
+
+**What changed:** Python is the canonical name source for every concept the
+two workers share, so the Rust authoring surface now uses Python identifiers
+and Python-shaped module paths. The error vocabulary is also corrected to the
+shared `tests/parity/error-mapping.json` table. This is folded into the 0.9.0
+line (still -rc0) because the Rust authoring surface has no adoption yet, so
+no deprecation window is provided.
+
+| Old | New |
+|---|---|
+| `Backend::stream` | `Backend::stream_predict` |
+| `Backend::bidi` → `BidiSession` | `Backend::bidi_stream` → `BidiStreamHandler` |
+| `DecoupledSender` | `ResponseSender` (`closed()`/`is_cancelled()`/`cancel()`) |
+| `ActiveSequence`, `.id`, `.generated` | `CBSequence`, `.uid`, `.output` |
+| `RouteSpec` | `RouteDef` |
+| `WorkerResponse.data` | `WorkerResponse.content` |
+| `Headers::get_all` | `Headers::getlist` |
+| `MetricsHandle::register` / `report` / `report_accelerator` | `register_metric` / `report_metric` / `report_accelerator_metrics` |
+| `ChatBackend::capabilities` | `ChatBackend::chat_capabilities` |
+| `on_file_changed(changed)` | `on_file_changed(changed_files)` |
+| `step(active)` / `has_finished(..., generated)` | `step(active_sequences)` / `has_finished(..., generated_sequence)` |
+| `RequestMode` has no string form | `RequestMode::as_str()` (`"unary"`…`"cb"`, `None` for routes) |
+| `StreamCloseReason` has no string form | `StreamCloseReason::as_str()` (`"done"`/`"cancel"`/`"error"`) |
+| `Callback::on_error()` + `Callback::map_error()` | `on_error(ctx, error) -> Result<Option<WorkerResponse>, BackendError>`; `map_error` is deleted |
+| `before_setup(config: &WorkerConfig)` | `before_setup(config: &ModelConfig, device: &str)` |
+| `ctx.config.settings` / `ctx.config.device` | `ctx.config` (parsed YAML) / `ctx.device`; launch metadata moves to `ctx.worker` |
+| `ChangeContext.changed` | `ChangeContext.changed_files` |
+| `ErrorKind::InvalidRequest` / `Unsupported` | `ErrorKind::BadRequest` / `NotImplemented` (plus `Unauthorized`, `Forbidden`, `DeadlineExceeded`) |
+| `invalid_request` / `unsupported` constructors | `bad_request` / `not_implemented` (plus `unauthorized`, `forbidden`, `deadline_exceeded`) |
+| `BackendError::message()` | `BackendError::detail()` (wire JSON key stays `"message"`) |
+| `kind().wire_type()` | `error_type()` (string; `kind()` stays typed) and `with_error_type()` |
+
+Module and proxy moves:
+
+- `lite_server_worker::routes` → `route` (declarations) plus `server_proxy`
+  (the loopback client), matching Python's `route.py` / `server_proxy.py`.
+- `lite_server_worker::callback` → `callbacks`.
+- New Python-named facade modules: `api`, `callbacks`, `context`,
+  `exceptions`, `response`, `route`, `server_proxy`, `chat`; Rust-only
+  `metrics`, `sender`, `wire`, `scrape`, and `batch` stay. The curated
+  `prelude` is the one-line authoring import
+  (`use lite_server_worker::prelude::*;`).
+- The flat `ServerProxy` methods (`list_models`, `get_model`,
+  `query_metric`, `scrape_metrics`, `infer`) are replaced by grouped views:
+  `registry().list_loaded()` / `.get(name)`,
+  `metrics().query(name, labels)` / `.scrape()`, and
+  `inference().infer(model, version, body)`.
+- Python's top level now exports `ResponseSender` and the exception classes
+  (`HTTPException`, `BadRequestError`, `UnauthorizedError`,
+  `ForbiddenError`, `NotFoundError`, `InternalServerError`,
+  `ServiceUnavailableError`); module paths still work.
+
+**Who is affected:** Rust worker authors recompile against the new names;
+every renamed method, type, field, and module is a compile error, so the
+compiler points at each site. Authors that `match` on `ErrorKind` must add
+arms for the new variants (`ErrorKind` is `#[non_exhaustive]`, so a wildcard
+arm is already required). Python authors are unaffected apart from gaining
+top-level imports.
+
+**Migrate:** apply the table above, switch imports to the prelude or the
+Python-named modules, move config reads from `ctx.config.settings` to
+`ctx.config` (launch metadata to `ctx.worker`, device to `ctx.device`), and
+replace `map_error` with an `on_error` override returning
+`Some(WorkerResponse)`.
+
+**Wire impact:** no protobuf, HTTP, or gRPC schema change. Observable Rust
+worker error types change because they now match the Python/core table:
+404 becomes `not_found_error` (was `invalid_request_error`), 503 becomes
+`service_unavailable` (was `server_error`), and 501 becomes
+`not_implemented` (was `not_implemented_error`); the corresponding stream
+gRPC codes follow (`NOT_FOUND`, `UNAVAILABLE`, `FAILED_PRECONDITION`).

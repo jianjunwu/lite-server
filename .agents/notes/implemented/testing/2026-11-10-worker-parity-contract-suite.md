@@ -101,6 +101,20 @@ tokens, bidi open/chunk/close, decoupled push, continuous prefill/step,
 `route_echo`, `callback_audit`, `metrics_counter`, `error_status`,
 `file_changed_weights`, and `file_changed_source_restart`.
 
+### Error matrix (0.9.0)
+
+The Rust and Python error classes are pinned to one closed table at
+`tests/parity/error-mapping.json` (the [name-parity
+note](../../implemented/architecture/2026-12-07-worker-authoring-name-parity.md)).
+A Rust unit test and a Python test load the same JSON and assert each
+constructor/exception's status, `error_type`, and code; the parity gate
+validates its required-id set and extends the generated docs table. The C4
+fixture set adds an `error_matrix` case (driven by an `error` selector in the
+reference models), so 404/503/501 wire types are compared over the real wire,
+not only at the unit level. The matrix rows' Rust names were also aligned to
+the Python surface (`stream_predict`, `bidi_stream`, `CBSequence`,
+`ResponseSender`, `RouteDef`, …) in the same release.
+
 ### Contract levels
 
 | Level | Scope | Where |

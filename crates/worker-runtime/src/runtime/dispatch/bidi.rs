@@ -27,7 +27,7 @@ enum SessionEvent {
 }
 
 impl<B: Backend> RuntimeState<B> {
-    /// Open a bidirectional session (`Backend::bidi`).
+    /// Open a bidirectional session (`Backend::bidi_stream`).
     ///
     /// # Cancel Safety
     ///

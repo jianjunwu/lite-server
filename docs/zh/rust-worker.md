@@ -50,13 +50,36 @@ stream: false
 
 ## Backend trait
 
-`Backend` 是请求管线。每个方法都是 async 并返回 `BackendError`：
+`Backend` 是请求管线。每个方法都是 async 并返回 `BackendError`。
+一行式作者导入是精心挑选的 prelude，对应 Python 的
+`from lite_server import ...`：
 
 ```rust
-use lite_server_worker::{
-    Backend, BackendError, CapabilitySet, InboundPayload, InboundRequest,
-    ProtocolCapabilities, RequestContext, WorkerResponse,
-};
+use lite_server_worker::prelude::*;
+```
+
+prelude 收录常用作者集合——trait、上下文、sender、错误、指标、chat 类型、
+路由/ServerProxy 类型、响应辅助、能力类型、`WorkerBuilder` 与 `tracing`。
+需要更紧命名空间的模型可以改用 Python 形状的模块导入；两者指向同一批类型：
+
+| Python 导入 | Rust 导入 |
+|---|---|
+| `from lite_server import LitAPI, BidiStreamHandler, ResponseSender` | `use lite_server_worker::api::{Backend, BidiStreamHandler, ResponseSender};` |
+| `from lite_server import Callback` / `lite_server.callbacks` | `use lite_server_worker::callbacks::{Callback, CallbackFlow, StreamCloseReason};` |
+| `from lite_server import RequestContext, CBSequence, Headers` | `use lite_server_worker::context::{RequestContext, CBSequence, Headers};` |
+| `from lite_server.exceptions import BadRequestError` | `use lite_server_worker::exceptions::{BackendError, ErrorKind};` |
+| `from lite_server.response import Response, encode_tensor` | `use lite_server_worker::response::{WorkerResponse, encode_tensor};` |
+| `from lite_server.route import route, RouteRequest` | `use lite_server_worker::route::{RouteDef, RouteRequest};` |
+| `from lite_server.server_proxy import ServerProxy` | `use lite_server_worker::server_proxy::ServerProxy;` |
+| `from lite_server.chat import ChatAPI, ChatRequest` | `use lite_server_worker::chat::{ChatBackend, ChatRequest};` |
+| `from lite_server import *` | `use lite_server_worker::prelude::*;` |
+
+`metrics`、`sender`、`wire`、`scrape`、`batch` 仍是 Rust 专属模块：Python
+没有对应模块。所有名字也都从 crate 根部导出，便于使用显式的
+`lite_server_worker::{...}` 形式。
+
+```rust
+use lite_server_worker::prelude::*;
 
 impl Backend for MyModel {
     type Input = serde_json::Value;
@@ -82,7 +105,7 @@ impl Backend for MyModel {
         match request.payload {
             InboundPayload::Json(value) => Ok(value),
             InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
-                .map_err(|e| BackendError::invalid_request(e.to_string())),
+                .map_err(|e| BackendError::bad_request(e.to_string())),
             InboundPayload::TritonBinary { head, .. } => Ok(head),
         }
     }
@@ -106,12 +129,13 @@ impl Backend for MyModel {
 }
 ```
 
-该 trait 还为 batch（`batch`/`predict_batch`/`unbatch`）、流式（`stream`）、
-解耦流式（`predict_decoupled`）、双向流（`bidi`）、连续批处理
+该 trait 还为 batch（`batch`/`predict_batch`/`unbatch`）、流式
+（`stream_predict`）、解耦流式（`predict_decoupled` 配 `ResponseSender`）、
+双向流（`bidi_stream` 返回 `BidiStreamHandler`）、连续批处理
 （`prefill`/`step`/`has_finished`/`encode_sequence`）、自定义路由
-（`routes`/`handle_route`）、回调、指标和生命周期
+（`routes` 返回 `RouteDef`、`handle_route`）和生命周期
 （`setup`/`teardown`/`on_file_changed`）提供了带默认实现的方法。
-默认实现在你覆写之前返回 `BackendError::unsupported`。
+默认实现在你覆写之前返回 `BackendError::not_implemented`。
 
 只实现 unary 的后端同样可以服务 batch 和流式请求：运行时会为 batch
 回退到逐项 `predict`，为流式回退到 predict-once（单个 final chunk），
@@ -193,45 +217,48 @@ async fn batch(
 
 声明 `continuous_batching: true` 的后端实现
 `prefill`/`step`/`has_finished`/`encode_sequence`。step 循环为每条在途
-序列向 `step` 传入一个 `ActiveSequence`：
+序列向 `step` 传入一个 `CBSequence`，对应 Python 的 `active_sequences`：
 
 ```rust
 async fn step(
     &mut self,
-    active: &mut [ActiveSequence<Self::Input>],
+    active_sequences: &mut [CBSequence<Self::Input>],
 ) -> Result<Vec<Bytes>, BackendError> {
     // 每条序列一个 token，顺序一一对应。
-    Ok(active.iter().map(|seq| next_token(seq)).collect())
+    Ok(active_sequences.iter().map(|seq| next_token(seq)).collect())
 }
 ```
 
-每个 `ActiveSequence` 对应 Python 的 `CBSequence`，携带 step 循环关于
-*该序列* 的全部信息：
+每个 `CBSequence` 携带 step 循环关于 *该序列* 的全部信息：
 
-- `id: SequenceId` 与 `input`（decode 后的请求，由运行时持有），
+- `uid: SequenceId` 与 `input`（decode 后的请求，由运行时持有），
 - `ctx: RequestContext`——该序列自己的请求上下文，
-- `meta()` / `state()`——`ctx.meta` 与 `ctx.state` 的便捷访问器
+- `meta()` / `state()`——`ctx.meta` 与 `ctx.state` 的访问器
   （对应 Python `CBSequence.meta` / `CBSequence.state`）。state 与
   `prefill`/`has_finished`/`encode_sequence` 收到的上下文共享同一存储，
   因此在 `prefill` 或 `step` 中写入的状态在 encode 时可见，
-- `generated: Vec<Bytes>`——已生成的 token（对应 Python
-  `CBSequence.output`）。运行时每一步把历史移入活动视图、步后再移回，
-  读取它不产生任何拷贝。
+- `output: Vec<Bytes>`——目前已生成的 token 历史（对应 Python
+  `CBSequence.output`）。它 **不是** `Backend::Output`：保存的是该序列的
+  原始 token，而不是后端类型化的模型输出。运行时每一步把历史移入活动
+  视图、步后再移回，读取它不产生任何拷贝。
 
 `step` 不接收 batch 级上下文——Python 侧同样校验 `step` 不得声明 `ctx`
 参数，原因相同：batch 级上下文会把某一条序列的元数据与状态静默归属到
 整个 batch。逐序列数据请从序列对象本身读取。
 
-`has_finished(seq, token, generated, ctx)` 在每条序列追加 token 后运行；
-`encode_sequence(tokens, ctx)` 在序列完成时收到完整的生成列表（对应
-Python 在累计输出上调用 `encode_response`）。
+`has_finished(seq, token, generated_sequence, ctx)` 在每条序列追加 token 后
+运行；`encode_sequence(tokens, ctx)` 在序列完成时收到完整的生成列表（对应
+Python 在累计输出上调用 `encode_response`；这是有文档记录的例外：Rust
+需要单独的方法，因为其输入是 token 列表、上下文是已完成的序列）。
 
 ## 模型配置
 
 运行时会在 setup 之前把版本目录的 `config.yaml`（内核传入的 `--config`
-路径）解析一次，并把解析结果以只读的 `ModelConfig` 视图通过
-`ctx.config.settings` 暴露——对应 Python 的 `self.config`。自定义键会原样
-保留，模型无需改代码即可调整行为：
+路径）解析一次，并把解析结果以只读的 `ModelConfig` 视图通过 `ctx.config`
+暴露——与 Python 的 `self.config` 完全对应。启动元数据（模型名、版本、
+配置路径以及兼容保留的原始 settings 视图）留在
+`ctx.worker: &WorkerConfig`，setup 设备则是 `ctx.device: &str`。自定义键会
+原样保留，模型无需改代码即可调整行为：
 
 ```yaml
 # model_repo/my_model/1/config.yaml
@@ -246,15 +273,18 @@ custom:
 
 ```rust
 async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
-    let custom = ctx.config.settings.get("custom").cloned().unwrap_or_default();
+    let custom = ctx.config.get("custom").cloned().unwrap_or_default();
     self.threshold = custom["threshold"].as_i64().unwrap_or(0);
     self.enabled = custom["enabled"].as_bool().unwrap_or(false);
+    self.device = ctx.device.to_string();
+    let model = &ctx.worker.model;
     Ok(())
 }
 ```
 
 视图还提供 `as_value()`（完整文档）和顶层键的 `get`/`len`/`is_empty`；
-`WorkerConfig` 上仍保留 `config_path`。未传 `--config` 时视图为空映射。与
+`WorkerConfig` 上仍保留 `config_path`，`WorkerConfig::settings` 也仍以启动
+元数据的形式携带同一份解析视图。未传 `--config` 时视图为空映射。与
 Python 在文件缺失时回退为 `{}` 不同，Rust 对指定但缺失的文件会直接启动失败：
 内核总会为 Rust 后端传入配置路径，静默使用空配置会掩盖损坏的启动。YAML
 非法或顶层不是映射时也走相同的结构化错误握手和非零退出，错误信息会指明路径。
@@ -367,7 +397,7 @@ impl ChatBackend for MyModel {
 }
 ```
 
-`ChatBackend` 通过 `capabilities()` 声明自己的能力（`stream`、`tools`、
+`ChatBackend` 通过 `chat_capabilities()` 声明自己的能力（`stream`、`tools`、
 `structured_outputs`、`logprobs` 等）。运行时把该声明合并进握手，因此不能
 解析 tools 的适配器无法对外宣告 tools。用
 `WorkerBuilder::new(backend).openai(Arc::new(adapter))` 注册。
@@ -383,27 +413,32 @@ Python 侧的等价物是 `lite_server.ChatAPI`；能力对照矩阵见
 
 `RequestContext` 对应 Python 的 `ctx`：`mode` 标明派发场景
 （`Unary`/`Batch`/`Stream`/`Bidi`/`Decoupled`/`ContinuousBatching`/
-`Route`，即 Python 的 `ctx.mode`），`is_cancelled()` 与
-`deadline_remaining_ms()` 用于在 chunk 之间协作式取消，`elapsed_ms()`
-给出请求耗时，`state` 是克隆间共享的类型化请求级存储
-（`RequestState`）。回调通过 `ctx.response_headers` 累积响应头。
+`Route`），`mode.as_str()` 返回 Python `ctx.mode` 字符串
+（`"unary"`/`"batch"`/`"stream"`/`"bidi"`/`"decoupled"`/`"cb"`，自定义路由
+为 `None`）。`is_cancelled()` 与 `deadline_remaining_ms()` 用于在 chunk
+之间协作式取消，`elapsed_ms()` 给出请求耗时，`state` 是克隆间共享的
+类型化请求级存储（`RequestState`）。回调通过 `ctx.response_headers`
+累积响应头。`StreamCloseReason` 同样提供 `as_str()`（`"done"`/`"cancel"`/
+`"error"`），在保留 Rust 更丰富变体的同时对齐 Python 的关闭原因词汇。
 
 `stage` 标记当前驱动请求的流水线阶段
 （`PipelineStage::DecodeRequest`/`Predict`/`BatchPredict`/`EncodeResponse`，
-在阶段运行前设置——即 Python 的 `ctx.stage`），因此
-`on_error`/`map_error` 能看到是哪个阶段抛出的错误；自定义路由上保持
-`None`。`stream_stats` 是单发流（uni-stream）的 chunk/字节统计
-（`StreamStats`，Python 的 `ctx.stream_stats`）：运行时在模型流开始消费时
-安装，所有 `on_stream_close` 路径都能读到。只有真正发出的 chunk 才计数——
-提前响应帧和被 `map_error` 替换的响应都不计入——非单发流的场景保持
-`None`。
+在阶段运行前设置——即 Python 的 `ctx.stage`），因此 `on_error` 能看到是
+哪个阶段抛出的错误；自定义路由上保持 `None`。`stream_stats` 是单发流
+（uni-stream）的 chunk/字节统计（`StreamStats`，Python 的
+`ctx.stream_stats`）：运行时在模型流开始消费时安装，所有
+`on_stream_close` 路径都能读到。只有真正发出的 chunk 才计数——提前响应帧
+和被 `on_error` 替换的响应都不计入——非单发流的场景保持 `None`。
 
-`ctx.metrics` 是 `MetricsHandle`：用 `register`/`report` 注册自定义指标，
-用 `report_tokens` 统计生成的 token，用 `report_accelerator` 上报按设备
-的加速器读数（每台设备保留最新一条，随响应指标一起上报）。
+`ctx.metrics` 是 `MetricsHandle`：用 `register_metric` 注册自定义指标，
+用 `report_metric` 上报数值，用 `report_tokens` 统计生成的 token，用
+`report_accelerator_metrics` 上报按设备的加速器读数（每台设备保留最新
+一条，随响应指标一起上报）。
 
-自定义路由处理器会拿到 `ServerProxy`，经 loopback 调用内核，包括读取
-服务器自身 Prometheus 样本的 `scrape_metrics()` 与 `query_metric()`。
+自定义路由处理器会拿到分组的 `ServerProxy`，经 loopback 调用内核，对应
+Python 的 `ctx.server` 视图：`ctx.server.registry().list_loaded()` /
+`.get(name)`、`ctx.server.metrics().query(name, &[("model", "m")])` /
+`.scrape()`，以及 `ctx.server.inference().infer(model, version, body)`。
 `kserve` 模块提供张量辅助（请求侧 `parse_inputs`/`TensorView`，响应侧
 `TensorOutput`/`build_response`），KServe 原生后端不必手工解码二进制
 张量数据。
@@ -429,14 +464,38 @@ benchmark、web 工具留在 Python 侧，不属于 worker 能力。
 
 ## 错误
 
-返回 `BackendError`；运行时把它映射为 protobuf 响应状态。使用构造器
-（`invalid_request`、`not_found`、`unavailable`、`internal`、
-`unsupported`、`model_error`）而不是自由文本消息，这样内核才能把错误类别
-映射到 HTTP/gRPC。结构化字段会完整传递：`with_code`/`with_param`/
-`with_headers` 附加 OpenAI 风格的错误码、参数与响应头，
-`Callback::map_error` 可以整体替换错误响应（Python 对应行为：`on_error`
-钩子返回 `Response`）。panic 会在请求边界被拦截并表现为 internal 错误，
-但 panic 不是控制流机制。
+返回 `BackendError`；运行时把它映射为 protobuf 响应状态。使用类型化构造器
+而不是自由文本消息，这样内核才能把错误类别映射到 HTTP/gRPC。
+`ErrorKind` 是 `#[non_exhaustive]` 的；构造器包括 `bad_request`、
+`unauthorized`、`forbidden`、`not_found`、`internal`、`unavailable`、
+`not_implemented(capability)`、`deadline_exceeded` 与
+`model_error(status, detail)`。状态/wire type 表与 Python worker 共享，
+唯一事实来源是 `tests/parity/error-mapping.json`：
+
+| 构造器 | 状态码 | wire `error_type` |
+|---|---|---|
+| `bad_request` | 400 | `invalid_request_error` |
+| `unauthorized` | 401 | `authentication_error` |
+| `forbidden` | 403 | `permission_denied_error` |
+| `not_found` | 404 | `not_found_error` |
+| `internal` | 500 | `server_error` |
+| `unavailable` | 503 | `service_unavailable` |
+| `not_implemented` | 501 | `not_implemented` |
+| `deadline_exceeded` | 504 | `server_error` + code `deadline_exceeded` |
+| `model_error` | 调用方指定 | `model_error` |
+
+用 `detail()`（wire JSON 键仍是 `"message"`）、`error_type()`、`kind()`、
+`status_code()`、`code()`、`param()`、`headers()` 读取字段。结构化字段会
+完整传递：`with_code`/`with_param`/`with_headers` 附加 OpenAI 风格的错误
+码、参数与响应头，`with_error_type` 覆盖 wire type——对应 Python 的
+`HTTPException(error_type=...)`。
+
+`Callback::on_error(ctx, error) -> Result<Option<WorkerResponse>, BackendError>`
+观察失败并可选地替换响应：每个已注册钩子都会看到原始错误，
+`Some(WorkerResponse)` 可替换 unary、路由与流式错误（最后一个 `Some`
+生效），batch 响应只观察而丢弃替换，返回的 `Err` 会被记录且绝不掩盖原始
+错误。这与 Python 的 `on_error(ctx, exc) -> Response | None` 一致。panic
+会在请求边界被拦截并表现为 internal 错误，但 panic 不是控制流机制。
 
 ## 另请参阅
 

@@ -1,6 +1,6 @@
 # Agent Note: Rust/Python worker authoring name and error parity
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -60,11 +60,11 @@ whether one developer can carry a single mental model between the two surfaces:
   `tracing` dependency because the facade does not re-export the one the runtime
   already installs.
 
-The [worker parity contract suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md)
+The [worker parity contract suite](../testing/2026-11-10-worker-parity-contract-suite.md)
 records name mappings in `worker-parity.toml`, but it does not enforce that the
 mappings stay faithful, and it has no error-class table. The Rust worker SDK
 trait surface note
-([trait surface](../../implemented/architecture/2026-11-10-rust-worker-sdk-trait-surface.md))
+([trait surface](2026-11-10-rust-worker-sdk-trait-surface.md))
 documents several of the current divergences as intentional; those decisions
 predate the wire-level error findings above.
 
@@ -83,7 +83,23 @@ the only shared vocabulary is the protobuf error frame. There is no in-process
 translation layer. That makes the wire error table itself the shared schema; it
 must be identical on both sides and checked in one place.
 
-## Proposal
+## Outcome
+
+Shipped in 0.9.0: the shared error table (`tests/parity/error-mapping.json`,
+validated by the parity gate, a Rust unit test, a Python test, and the C4
+`error_matrix` fixture); the Python-name renames (`stream_predict`,
+`bidi_stream`/`BidiStreamHandler`, `ResponseSender`, `CBSequence` with
+`uid`/`output`, `RouteDef`, `WorkerResponse.content`, `Headers::getlist`,
+`*_metric`/`*_metric(s)`, `chat_capabilities`); the unified `on_error`
+override (map_error deleted); the `ctx.config` / `ctx.worker` / `ctx.device`
+split; the Python-shaped facade modules and curated `prelude`; the grouped
+`ServerProxy`; the corrected 404/503/501 wire error types with
+`detail()`/`with_error_type()`; and the Python top-level exception and
+`ResponseSender` exports. The change is folded into 0.9.0 (still -rc0) because
+the Rust authoring surface has no adoption yet, so no deprecation window is
+provided. Migration entry M25 records the old → new mapping.
+
+## Decision
 
 ### Naming authority
 
@@ -615,7 +631,7 @@ would collide in the workspace and hide the facade's real package identity in
 Cargo errors and rustdoc. The prelude plus root exports give the one-line
 authoring experience without renaming the package.
 
-## Acceptance criteria
+## Verification
 
 - `tests/parity/error-mapping.json` exists, is validated by
   `tools/check_worker_parity.py`, and is the only error-class table in the
@@ -646,21 +662,33 @@ authoring experience without renaming the package.
 - `docs/migration.md` carries one entry with the old → new table, the module
   moves, the `ctx.config` split, and the corrected error-type behavior.
 - The existing implemented notes that name the old identifiers
-  ([trait surface](../../implemented/architecture/2026-11-10-rust-worker-sdk-trait-surface.md),
-  [CB sequence context](../../implemented/feature/2026-12-05-rust-worker-cb-sequence-context.md),
-  [parity suite](../../implemented/testing/2026-11-10-worker-parity-contract-suite.md))
+  ([trait surface](2026-11-10-rust-worker-sdk-trait-surface.md),
+  [CB sequence context](../feature/2026-12-05-rust-worker-cb-sequence-context.md),
+  [parity suite](../testing/2026-11-10-worker-parity-contract-suite.md))
   are updated in the same change.
 - `cargo fmt --all -- --check`, clippy, the worker crate tests, pytest for the
   worker/parity tests, and the agent-note, architecture, file-size, and
   comment-language gates pass.
 
+## Consequences
+
+The authoring surface now reads as one vocabulary across both workers: a model
+author can carry method, type, field, and module names between Python and Rust
+without a translation table. The cost is a breaking Rust recompile (one
+migration entry, M25) and a corrected wire error vocabulary for Rust 404/503/501
+responses. The shared JSON table is now the single error source, so adding a
+class or constructor without updating it fails the gate and both language
+tests. The remaining structural exceptions (base trait `Backend`, error
+container `BackendError`, `WorkerResponse`, split `predict_batch`, distinct
+`encode_sequence`) are recorded in `worker-parity.toml` rather than forced into
+a Python spelling. Specific risks and mitigations follow.
+
 ## Risks
 
-**This is a breaking Rust authoring API change.** 0.9.0 has negligible
-adoption, so the cost is a single migration entry rather than a deprecation
-window. The release tag must be a minor bump (`0.10.0`), not a patch; if the
-maintainer prefers to fold it into 0.9.x because of the small user base, the
-same table still applies, but the migration entry must say so.
+**This is a breaking Rust authoring API change.** The Rust authoring surface
+has no adoption yet and 0.9.0 is still -rc0, so the change is folded into the
+0.9.0 line as a breaking release with one migration entry (M25); no
+deprecation window is provided.
 
 **Correcting wire `error_type` values changes observable behavior.** A Rust
 worker's 404/503/501 responses stop pretending to be `invalid_request_error` /

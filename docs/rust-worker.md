@@ -55,13 +55,38 @@ stream: false
 ## The Backend trait
 
 `Backend` is the request pipeline. Every method is async and returns
-`BackendError`:
+`BackendError`. The one-line authoring import is the curated prelude, the
+Rust counterpart of Python's `from lite_server import ...`:
 
 ```rust
-use lite_server_worker::{
-    Backend, BackendError, CapabilitySet, InboundPayload, InboundRequest,
-    ProtocolCapabilities, RequestContext, WorkerResponse,
-};
+use lite_server_worker::prelude::*;
+```
+
+The prelude carries the common authoring set — the trait, contexts, senders,
+errors, metrics, chat types, route/server-proxy types, response helpers,
+capability types, `WorkerBuilder`, and `tracing`. A model that wants a tight
+namespace can import from the Python-shaped modules instead; both resolve to
+the same types:
+
+| Python import | Rust import |
+|---|---|
+| `from lite_server import LitAPI, BidiStreamHandler, ResponseSender` | `use lite_server_worker::api::{Backend, BidiStreamHandler, ResponseSender};` |
+| `from lite_server import Callback` / `lite_server.callbacks` | `use lite_server_worker::callbacks::{Callback, CallbackFlow, StreamCloseReason};` |
+| `from lite_server import RequestContext, CBSequence, Headers` | `use lite_server_worker::context::{RequestContext, CBSequence, Headers};` |
+| `from lite_server.exceptions import BadRequestError` | `use lite_server_worker::exceptions::{BackendError, ErrorKind};` |
+| `from lite_server.response import Response, encode_tensor` | `use lite_server_worker::response::{WorkerResponse, encode_tensor};` |
+| `from lite_server.route import route, RouteRequest` | `use lite_server_worker::route::{RouteDef, RouteRequest};` |
+| `from lite_server.server_proxy import ServerProxy` | `use lite_server_worker::server_proxy::ServerProxy;` |
+| `from lite_server.chat import ChatAPI, ChatRequest` | `use lite_server_worker::chat::{ChatBackend, ChatRequest};` |
+| `from lite_server import *` | `use lite_server_worker::prelude::*;` |
+
+`metrics`, `sender`, `wire`, `scrape`, and `batch` stay Rust-only modules:
+they have no Python module counterpart. Every name is also exported from the
+crate root for callers that prefer the explicit `lite_server_worker::{...}`
+form.
+
+```rust
+use lite_server_worker::prelude::*;
 
 impl Backend for MyModel {
     type Input = serde_json::Value;
@@ -87,7 +112,7 @@ impl Backend for MyModel {
         match request.payload {
             InboundPayload::Json(value) => Ok(value),
             InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
-                .map_err(|e| BackendError::invalid_request(e.to_string())),
+                .map_err(|e| BackendError::bad_request(e.to_string())),
             InboundPayload::TritonBinary { head, .. } => Ok(head),
         }
     }
@@ -112,12 +137,13 @@ impl Backend for MyModel {
 ```
 
 The trait also has defaulted methods for batch (`batch`/`predict_batch`/
-`unbatch`), streaming (`stream`), decoupled streaming
-(`predict_decoupled`), bidi (`bidi`), continuous batching
+`unbatch`), streaming (`stream_predict`), decoupled streaming
+(`predict_decoupled` with a `ResponseSender`), bidi (`bidi_stream` returning a
+`BidiStreamHandler`), continuous batching
 (`prefill`/`step`/`has_finished`/`encode_sequence`), custom routes
-(`routes`/`handle_route`), callbacks, metrics, and lifecycle
-(`setup`/`teardown`/`on_file_changed`).
-A defaulted method returns `BackendError::unsupported` until you implement it.
+(`routes` returning `RouteDef`s, `handle_route`), and lifecycle
+(`setup`/`teardown`/`on_file_changed`). A defaulted method returns
+`BackendError::not_implemented` until you implement it.
 
 A backend that implements only unary still serves batch and streaming
 requests: the runtime falls back to per-item `predict` for batch and to
@@ -206,49 +232,55 @@ predict.
 
 A backend that declares `continuous_batching: true` implements
 `prefill`/`step`/`has_finished`/`encode_sequence`. The step loop hands
-`step` one `ActiveSequence` per in-flight sequence:
+`step` one `CBSequence` per in-flight sequence, matching Python's
+`active_sequences`:
 
 ```rust
 async fn step(
     &mut self,
-    active: &mut [ActiveSequence<Self::Input>],
+    active_sequences: &mut [CBSequence<Self::Input>],
 ) -> Result<Vec<Bytes>, BackendError> {
     // One token per sequence, in order.
-    Ok(active.iter().map(|seq| next_token(seq)).collect())
+    Ok(active_sequences.iter().map(|seq| next_token(seq)).collect())
 }
 ```
 
-Each `ActiveSequence` is the counterpart of Python's `CBSequence` and
-carries everything the step loop knows about *that* sequence:
+Each `CBSequence` carries everything the step loop knows about *that*
+sequence:
 
-- `id: SequenceId` and `input` (the decoded request, kept by the runtime),
+- `uid: SequenceId` and `input` (the decoded request, kept by the runtime),
 - `ctx: RequestContext` — the sequence's own request context,
-- `meta()` / `state()` — convenience accessors for `ctx.meta` and
-  `ctx.state` (Python `CBSequence.meta` / `CBSequence.state`). The state
-  bag is shared with the context `prefill`/`has_finished`/`encode_sequence`
-  receive, so state written during `prefill` or `step` is visible at encode
-  time,
-- `generated: Vec<Bytes>` — the tokens produced so far (Python
-  `CBSequence.output`). The runtime moves the history into the active view
-  for each step and back out afterwards, so reading it costs no copy.
+- `meta()` / `state()` — accessors for `ctx.meta` and `ctx.state` (Python
+  `CBSequence.meta` / `CBSequence.state`). The state bag is shared with the
+  context `prefill`/`has_finished`/`encode_sequence` receive, so state
+  written during `prefill` or `step` is visible at encode time,
+- `output: Vec<Bytes>` — the generated token history produced so far
+  (Python `CBSequence.output`). This is *not* `Backend::Output`: it holds the
+  raw tokens for this sequence, not the backend's typed model output. The
+  runtime moves the history into the active view for each step and back out
+  afterwards, so reading it costs no copy.
 
 `step` takes no batch-level context — Python validates that `step` declares
 no `ctx` parameter for the same reason: a batch-wide context would silently
 attribute one sequence's metadata and state to every sequence in the batch.
 Read per-sequence data from the sequence itself.
 
-`has_finished(seq, token, generated, ctx)` runs per sequence after its
-token is appended, and `encode_sequence(tokens, ctx)` receives the whole
+`has_finished(seq, token, generated_sequence, ctx)` runs per sequence after
+its token is appended, and `encode_sequence(tokens, ctx)` receives the whole
 generated list once the sequence completes (the counterpart of Python's
-`encode_response` on the accumulated output).
+`encode_response` on the accumulated output, a documented exception: Rust
+needs the distinct method because its input is the token list and its context
+is the completed sequence).
 
 ## Model config
 
 The runtime reads the version's `config.yaml` (the `--config` path the core
-passes) once before setup and exposes the parsed mapping as
-`ctx.config.settings`, a read-only `ModelConfig` view over the whole document
-— the counterpart of Python's `self.config`. Custom keys are preserved
-verbatim, so a model can tune behavior without code changes:
+passes) once before setup and exposes the parsed mapping as `ctx.config`, a
+read-only `ModelConfig` view over the whole document — exactly Python's
+`self.config`. Launch metadata (model name, version, config path, and the
+legacy raw settings view) stays on `ctx.worker: &WorkerConfig`, and the setup
+device is `ctx.device: &str`. Custom keys are preserved verbatim, so a model
+can tune behavior without code changes:
 
 ```yaml
 # model_repo/my_model/1/config.yaml
@@ -263,16 +295,19 @@ custom:
 
 ```rust
 async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError> {
-    let custom = ctx.config.settings.get("custom").cloned().unwrap_or_default();
+    let custom = ctx.config.get("custom").cloned().unwrap_or_default();
     self.threshold = custom["threshold"].as_i64().unwrap_or(0);
     self.enabled = custom["enabled"].as_bool().unwrap_or(false);
+    self.device = ctx.device.to_string();
+    let model = &ctx.worker.model;
     Ok(())
 }
 ```
 
 The view also exposes `as_value()` for the whole document and `get`/`len`/
 `is_empty` for top-level keys; `config_path` stays available on
-`WorkerConfig`. Launching without `--config` yields an empty mapping. Unlike
+`WorkerConfig`; `WorkerConfig::settings` still carries the same parsed view
+as launch metadata. Launching without `--config` yields an empty mapping. Unlike
 Python's missing-file fallback to `{}`, a named but missing file fails the
 launch: the core always passes a config path for Rust backends, so silently
 serving empty settings would hide a broken launch. Invalid YAML and
@@ -392,7 +427,7 @@ impl ChatBackend for MyModel {
 }
 ```
 
-`ChatBackend` declares its own `capabilities()` (`stream`, `tools`,
+`ChatBackend` declares its own `chat_capabilities()` (`stream`, `tools`,
 `structured_outputs`, `logprobs`, ...). The runtime merges that declaration
 into the handshake, so an adapter that does not parse tools cannot advertise
 them. Register it with `WorkerBuilder::new(backend).openai(Arc::new(adapter))`.
@@ -409,33 +444,40 @@ The Python equivalent is `lite_server.ChatAPI`; the parity matrix is in
 
 `RequestContext` carries what Python's `ctx` does: `mode` names the dispatch
 scenario (`Unary`/`Batch`/`Stream`/`Bidi`/`Decoupled`/`ContinuousBatching`/
-`Route`, Python `ctx.mode`), `is_cancelled()` and
-`deadline_remaining_ms()` for cooperative cancellation between chunks,
-`elapsed_ms()` for request age, and `state`, a typed per-request store
-shared by clones (`RequestState`). Callbacks accumulate response headers on
-`ctx.response_headers`.
+`Route`), and `mode.as_str()` returns the Python `ctx.mode` string
+(`"unary"`/`"batch"`/`"stream"`/`"bidi"`/`"decoupled"`/`"cb"`, or `None` for
+a custom route). `is_cancelled()` and `deadline_remaining_ms()` support
+cooperative cancellation between chunks, `elapsed_ms()` reports request age,
+and `state` is a typed per-request store shared by clones (`RequestState`).
+Callbacks accumulate response headers on `ctx.response_headers`.
+`StreamCloseReason` likewise exposes `as_str()` (`"done"`/`"cancel"`/
+`"error"`) for the Python close-reason vocabulary while keeping the richer
+Rust variants.
 
 `stage` tags the pipeline stage currently driving the request
 (`PipelineStage::DecodeRequest`/`Predict`/`BatchPredict`/`EncodeResponse`,
-set before the stage runs — Python `ctx.stage`), so `on_error`/`map_error`
-can see which stage raised; it stays `None` on custom routes.
+set before the stage runs — Python `ctx.stage`), so `on_error` can see which
+stage raised; it stays `None` on custom routes.
 `stream_stats` is the uni-stream chunk/byte totals (`StreamStats`,
 Python `ctx.stream_stats`): the runtime installs it when a model-streamed
 run starts consuming and every `on_stream_close` path reads it. Only
-emitted chunks count — an early frame or a `map_error` replacement ships
+emitted chunks count — an early frame or an `on_error` replacement ships
 outside the stats — and non-uni-stream shapes leave it `None`.
 
 `ctx.metrics` is a `MetricsHandle`: register custom metrics with
-`register`/`report`, count generated tokens with `report_tokens`, and record
-per-device accelerator readings with `report_accelerator` (one latest
-reading per device, drained into the response metrics).
+`register_metric`, report values with `report_metric`, count generated
+tokens with `report_tokens`, and record per-device accelerator readings with
+`report_accelerator_metrics` (one latest reading per device, drained into
+the response metrics).
 
-Custom route handlers receive a `ServerProxy` for loopback calls into the
-core, including `scrape_metrics()` and `query_metric()` for reading the
-server's own Prometheus samples. The `kserve` module provides tensor
-helpers (`parse_inputs`/`TensorView` for requests, `TensorOutput`/
-`build_response` for replies) so KServe-native backends do not hand-decode
-binary tensor data.
+Custom route handlers receive a grouped `ServerProxy` for loopback calls
+into the core, matching Python's `ctx.server` views:
+`ctx.server.registry().list_loaded()` / `.get(name)`,
+`ctx.server.metrics().query(name, &[("model", "m")])` / `.scrape()`, and
+`ctx.server.inference().infer(model, version, body)`. The `kserve` module
+provides tensor helpers (`parse_inputs`/`TensorView` for requests,
+`TensorOutput`/`build_response` for replies) so KServe-native backends do
+not hand-decode binary tensor data.
 
 ## Runtime guarantees
 
@@ -464,15 +506,41 @@ benchmark, and web tooling stay Python-side and are not worker capabilities.
 
 ## Errors
 
-Return `BackendError`; the runtime maps it to the protobuf response status. Use
-the constructors (`invalid_request`, `not_found`, `unavailable`, `internal`,
-`unsupported`, `model_error`) rather than free-form messages so the core can
-map the kind to HTTP/gRPC. Structured fields survive the trip:
-`with_code`/`with_param`/`with_headers` attach the OpenAI-style error code,
-parameter, and response headers, and `Callback::map_error` can replace the
-error response entirely (Python parity: an `on_error` hook returning a
-`Response`). Panics are contained at the request boundary and
-surface as an internal error, but they are not a control-flow mechanism.
+Return `BackendError`; the runtime maps it to the protobuf response status.
+Use a typed constructor rather than a free-form message so the core can map
+the kind to HTTP/gRPC. `ErrorKind` is `#[non_exhaustive]`; the constructors
+are `bad_request`, `unauthorized`, `forbidden`, `not_found`, `internal`,
+`unavailable`, `not_implemented(capability)`, `deadline_exceeded`, and
+`model_error(status, detail)`. The status/wire-type table is shared with the
+Python worker and lives in `tests/parity/error-mapping.json`:
+
+| Constructor | Status | Wire `error_type` |
+|---|---|---|
+| `bad_request` | 400 | `invalid_request_error` |
+| `unauthorized` | 401 | `authentication_error` |
+| `forbidden` | 403 | `permission_denied_error` |
+| `not_found` | 404 | `not_found_error` |
+| `internal` | 500 | `server_error` |
+| `unavailable` | 503 | `service_unavailable` |
+| `not_implemented` | 501 | `not_implemented` |
+| `deadline_exceeded` | 504 | `server_error` + code `deadline_exceeded` |
+| `model_error` | caller-supplied | `model_error` |
+
+Read fields with `detail()` (the wire JSON key stays `"message"`),
+`error_type()`, `kind()`, `status_code()`, `code()`, `param()`, and
+`headers()`. Structured builders survive the trip: `with_code`/`with_param`/
+`with_headers` attach the OpenAI-style error code, parameter, and response
+headers, and `with_error_type` overrides the wire type — Python's
+`HTTPException(error_type=...)` parity.
+
+`Callback::on_error(ctx, error) -> Result<Option<WorkerResponse>, BackendError>`
+observes a failure and may replace the response: every registered hook sees
+the original error, a `Some(WorkerResponse)` replaces unary, route, and
+stream errors (last `Some` wins), batch responses observe but discard
+replacements, and a returned `Err` is logged and never masks the original
+error. This matches Python's `on_error(ctx, exc) -> Response | None`. Panics
+are contained at the request boundary and surface as an internal error, but
+they are not a control-flow mechanism.
 
 ## See also
 

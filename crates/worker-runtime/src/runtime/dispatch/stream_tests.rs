@@ -38,7 +38,7 @@ impl Backend for Probe {
     type BatchedOutput = ();
     // Declare every shape this probe implements: the runtime keys its
     // unary fallbacks on the declaration, so an undeclared stream open
-    // would take the predict-once fallback instead of `Backend::stream`.
+    // would take the predict-once fallback instead of `Backend::stream_predict`.
     const CAPABILITIES: CapabilitySet = CapabilitySet {
         unary: true,
         stream: true,
