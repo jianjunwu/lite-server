@@ -512,7 +512,7 @@ impl<B: Backend> RuntimeState<B> {
 
     /// Open a model-controlled 1:N stream (`predict_decoupled`).
     ///
-    /// The model pushes through [`DecoupledSender`]; the runtime encodes every
+    /// The model pushes through [`ResponseSender`]; the runtime encodes every
     /// pushed output and emits it as a chunk. `close()` ends the stream with
     /// Done; returning without closing leaves it open for background pushing
     /// until the server reclaims it.
@@ -580,7 +580,7 @@ impl<B: Backend> RuntimeState<B> {
             };
 
             let (tx, mut rx) = mpsc::channel::<DecoupledEvent<B::Output>>(16);
-            let sender = DecoupledSender::new(tx, cancellation.clone());
+            let sender = ResponseSender::new(tx, cancellation.clone());
 
             let predict_state = Arc::clone(&state);
             let predict_ctx = ctx.clone();

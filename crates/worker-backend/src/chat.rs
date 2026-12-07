@@ -38,7 +38,7 @@ pub trait ChatBackend: Send + Sync + 'static {
     ///
     /// The runtime merges this set into the handshake; a flag that is not
     /// implemented must stay off so the core rejects the request explicitly.
-    fn capabilities(&self) -> OpenAiCapabilities {
+    fn chat_capabilities(&self) -> OpenAiCapabilities {
         OpenAiCapabilities::none()
     }
 
@@ -97,7 +97,7 @@ mod tests {
     struct Adapter;
 
     impl ChatBackend for Adapter {
-        fn capabilities(&self) -> OpenAiCapabilities {
+        fn chat_capabilities(&self) -> OpenAiCapabilities {
             OpenAiCapabilities {
                 chat: true,
                 usage_reporting: true,
@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn the_contract_is_object_safe() {
         let adapter: Box<dyn ChatBackend> = Box::new(Adapter);
-        assert!(adapter.capabilities().chat);
-        assert!(!adapter.capabilities().embeddings);
+        assert!(adapter.chat_capabilities().chat);
+        assert!(!adapter.chat_capabilities().embeddings);
     }
 }

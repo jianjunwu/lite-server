@@ -287,7 +287,7 @@ fn build_handshake<B: Backend>(
         .collect();
     let mut capabilities = B::CAPABILITIES.with_unary_fallbacks();
     if let Some(openai) = openai {
-        capabilities.openai = openai.capabilities();
+        capabilities.openai = openai.chat_capabilities();
     }
     WorkerHandshakeV2 {
         protocol_version: WORKER_PROTOCOL_VERSION_V2,

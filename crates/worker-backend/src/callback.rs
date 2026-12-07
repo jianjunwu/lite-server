@@ -28,6 +28,19 @@ pub enum StreamCloseReason {
     WorkerEof,
 }
 
+impl StreamCloseReason {
+    /// The Python close-reason string. Python collapses the server-side
+    /// reasons into three values, so `Deadline`, `Idle`, `Error`, and
+    /// `WorkerEof` all project to `"error"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Cancel => "cancel",
+            Self::Error | Self::Deadline | Self::Idle | Self::WorkerEof => "error",
+        }
+    }
+}
+
 /// A callback in the builder-owned chain.
 #[async_trait]
 pub trait Callback<B: Backend>: Send + Sync {
@@ -104,4 +117,19 @@ pub trait Callback<B: Backend>: Send + Sync {
     async fn before_teardown(&self, _backend: &B) {}
 
     async fn after_teardown(&self, _backend: &B) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_reasons_project_the_python_vocabulary() {
+        assert_eq!(StreamCloseReason::Done.as_str(), "done");
+        assert_eq!(StreamCloseReason::Cancel.as_str(), "cancel");
+        assert_eq!(StreamCloseReason::Error.as_str(), "error");
+        assert_eq!(StreamCloseReason::Deadline.as_str(), "error");
+        assert_eq!(StreamCloseReason::Idle.as_str(), "error");
+        assert_eq!(StreamCloseReason::WorkerEof.as_str(), "error");
+    }
 }

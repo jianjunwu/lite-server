@@ -86,7 +86,7 @@ impl ScriptedOpenAiBackend {
 }
 
 impl ChatBackend for ScriptedOpenAiBackend {
-    fn capabilities(&self) -> OpenAiCapabilities {
+    fn chat_capabilities(&self) -> OpenAiCapabilities {
         let mut capabilities = OpenAiCapabilities::none();
         match self.fixture.capability.as_str() {
             "OPENAI.CHAT" => {
@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(response.object, "chat.completion");
         assert_eq!(response.choices[0].message.content, "hello");
         assert!(response.usage.is_some());
-        assert!(backend.capabilities().chat);
+        assert!(backend.chat_capabilities().chat);
     }
 
     #[test]
@@ -203,7 +203,7 @@ mod tests {
             Some("assistant")
         );
         assert_eq!(chunks[2].choices[0].finish_reason.as_deref(), Some("stop"));
-        assert!(backend.capabilities().stream);
+        assert!(backend.chat_capabilities().stream);
     }
 
     #[test]

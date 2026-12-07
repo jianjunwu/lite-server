@@ -142,7 +142,7 @@ fn response_helpers_are_reachable() {
         tensor.headers.get(lite_server_worker::TENSOR_SHAPE_HEADER),
         Some("2,2")
     );
-    assert_eq!(tensor.data.as_ref(), &[0u8, 159, 255, 128]);
+    assert_eq!(tensor.content.as_ref(), &[0u8, 159, 255, 128]);
 
     assert!(lite_server_worker::encode_tensor(Vec::new(), "<f4", &[]).is_err());
 }

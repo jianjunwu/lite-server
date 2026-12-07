@@ -54,7 +54,7 @@ impl Backend for Echo {
         WorkerResponse::json(&output).map_err(|error| BackendError::internal(error.to_string()))
     }
 
-    fn stream<'a>(
+    fn stream_predict<'a>(
         &'a self,
         input: Self::Input,
         _ctx: &'a RequestContext,
@@ -171,7 +171,7 @@ async fn unary_runs_hooks_in_order_and_merges_their_outputs() {
         .run_unary(request(json!({"input": 21})), &mut ctx)
         .await
         .expect("unary");
-    let body: Value = serde_json::from_slice(&response.data).unwrap();
+    let body: Value = serde_json::from_slice(&response.content).unwrap();
     assert_eq!(body["input"], json!(21));
     assert_eq!(body["decoded_by"], json!("callback"));
     assert_eq!(body["predicted_by"], json!("callback"));
@@ -206,7 +206,7 @@ async fn a_respond_hook_short_circuits_the_pipeline() {
         .run_unary(request(json!({"input": 1})), &mut ctx)
         .await
         .expect("short circuit");
-    let body: Value = serde_json::from_slice(&response.data).unwrap();
+    let body: Value = serde_json::from_slice(&response.content).unwrap();
     assert_eq!(body, json!({"short": "circuit"}));
     assert_eq!(*events.lock().unwrap(), vec!["before_decode_request"]);
 }
@@ -386,7 +386,7 @@ async fn stream_chunks_run_the_post_predict_chain_in_registration_order() {
     assert_eq!(outcome.tokens_generated, 2, "one count per emitted chunk");
     assert_eq!(chunks.len(), 2);
     for (index, chunk) in chunks.iter().enumerate() {
-        let body: Value = serde_json::from_slice(&chunk.data).unwrap();
+        let body: Value = serde_json::from_slice(&chunk.content).unwrap();
         assert_eq!(body["chunk"], json!(index));
         assert_eq!(
             body["predicted_by"],
@@ -440,7 +440,7 @@ async fn a_predict_respond_hook_ends_the_stream_with_the_early_chunk() {
     assert!(matches!(outcome.termination, StreamTermination::Done));
     let bodies: Vec<Value> = chunks
         .iter()
-        .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
+        .map(|chunk| serde_json::from_slice(&chunk.content).unwrap())
         .collect();
     assert_eq!(
         bodies,
@@ -485,7 +485,7 @@ async fn an_encode_hook_error_suppresses_the_chunk_and_fails_the_stream() {
     assert_eq!(error.detail(), "encode hook rejected the chunk");
     let bodies: Vec<Value> = chunks
         .iter()
-        .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
+        .map(|chunk| serde_json::from_slice(&chunk.content).unwrap())
         .collect();
     assert_eq!(
         bodies,
@@ -621,7 +621,7 @@ async fn a_map_error_override_replaces_the_unary_error() {
         .run_unary(request(json!({"fail": true})), &mut ctx)
         .await
         .expect("the override replaces the error");
-    let body: Value = serde_json::from_slice(&response.data).unwrap();
+    let body: Value = serde_json::from_slice(&response.content).unwrap();
     assert_eq!(body, json!({"custom": "unary"}));
     assert_eq!(
         response.headers.get("x-ctx-m"),
@@ -664,7 +664,7 @@ async fn a_map_error_override_replaces_a_hook_failure() {
         .run_unary(request(json!({"input": 1})), &mut ctx)
         .await
         .expect("the override replaces the hook error");
-    let body: Value = serde_json::from_slice(&response.data).unwrap();
+    let body: Value = serde_json::from_slice(&response.content).unwrap();
     assert_eq!(body, json!({"custom": "hook"}));
     assert_eq!(
         *events.lock().unwrap(),
@@ -689,7 +689,7 @@ async fn the_last_map_error_override_in_registration_order_wins() {
         .run_unary(request(json!({"fail": true})), &mut ctx)
         .await
         .expect("override");
-    let body: Value = serde_json::from_slice(&response.data).unwrap();
+    let body: Value = serde_json::from_slice(&response.content).unwrap();
     assert_eq!(
         body,
         json!({"who": "b"}),
@@ -758,7 +758,7 @@ async fn a_stream_hook_error_override_ships_as_the_final_chunk_then_done() {
     );
     let bodies: Vec<Value> = chunks
         .iter()
-        .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
+        .map(|chunk| serde_json::from_slice(&chunk.content).unwrap())
         .collect();
     assert_eq!(
         bodies,
@@ -812,7 +812,7 @@ async fn a_mid_stream_backend_error_override_closes_error() {
     );
     let bodies: Vec<Value> = chunks
         .iter()
-        .map(|chunk| serde_json::from_slice(&chunk.data).unwrap())
+        .map(|chunk| serde_json::from_slice(&chunk.content).unwrap())
         .collect();
     assert_eq!(
         bodies,

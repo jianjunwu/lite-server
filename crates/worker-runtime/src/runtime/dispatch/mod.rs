@@ -23,8 +23,8 @@ use worker_sdk::context::{
 use worker_sdk::error::BackendError;
 use worker_sdk::metrics::{AcceleratorReading, MetricsHandle};
 use worker_sdk::sender::{
-    ActiveSequence, BidiChunk, BidiCommand, BidiEvent, BidiOpen, BidiSender, DecoupledEvent,
-    DecoupledSender, SequenceId,
+    BidiChunk, BidiCommand, BidiEvent, BidiOpen, BidiSender, CBSequence, DecoupledEvent,
+    ResponseSender, SequenceId,
 };
 use worker_sdk::wire::{Headers, InboundPayload, InboundRequest, Method, RequestMeta};
 
@@ -66,14 +66,14 @@ impl ActiveStream {
 /// One active continuous-batching sequence.
 ///
 /// The generated-token history lives inside `active` (the SDK
-/// [`ActiveSequence`]): the step loop moves it into the backend's view and
+/// [`CBSequence`]): the step loop moves it into the backend's view and
 /// back out around every step, so observing the history never clones it
 /// (Python `CBSequence.output` parity, O(tokens produced) total).
 pub(crate) struct CbSequence<Input> {
     pub(crate) seq: worker_sdk::sender::SequenceId,
     pub(crate) ctx: RequestContext,
     pub(crate) prefilled: bool,
-    pub(crate) active: Option<worker_sdk::sender::ActiveSequence<Input>>,
+    pub(crate) active: Option<worker_sdk::sender::CBSequence<Input>>,
 }
 
 /// Continuous-batching state owned by the step loop.
@@ -254,12 +254,12 @@ pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outboun
                 taken.push((uid, sequence));
             }
         }
-        let mut active: Vec<ActiveSequence<B::Input>> = taken
+        let mut active: Vec<CBSequence<B::Input>> = taken
             .iter_mut()
             .filter_map(|(_, sequence)| sequence.active.take())
             .collect();
 
-        // No batch-level context: each ActiveSequence carries its own ctx,
+        // No batch-level context: each CBSequence carries its own ctx,
         // so one sequence's metadata/state can never be attributed to the
         // whole batch (Python parity: `step` is validated to take no ctx).
         let step_result = {
@@ -289,7 +289,7 @@ pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outboun
             let Some(token) = tokens.next() else {
                 continue;
             };
-            active_sequence.generated.push(token.clone());
+            active_sequence.output.push(token.clone());
 
             let finished = {
                 let backend = state.backend.read().await;
@@ -297,7 +297,7 @@ pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outboun
                     backend.has_finished(
                         &sequence.seq,
                         Some(&token),
-                        &active_sequence.generated,
+                        &active_sequence.output,
                         &sequence.ctx,
                     )
                 }))
@@ -323,7 +323,7 @@ pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outboun
             let generated = sequence
                 .active
                 .take()
-                .map(|active| active.generated)
+                .map(|active| active.output)
                 .unwrap_or_default();
             let encoded = {
                 let backend = state.backend.read().await;
@@ -633,7 +633,7 @@ fn ok_response(
         uid,
         metrics,
         payload: Some(pb::response::Payload::Single(pb::SingleResponse {
-            data: response.data,
+            data: response.content,
             status: Some(pb::Status {
                 code: "Ok".to_string(),
                 message: String::new(),
@@ -718,7 +718,7 @@ pub(crate) fn error_response_with_ctx(
 fn batch_item_ok(uid: String, response: worker_sdk::wire::WorkerResponse) -> pb::BatchItemResponse {
     pb::BatchItemResponse {
         uid,
-        data: response.data,
+        data: response.content,
         status: Some(pb::Status {
             code: "Ok".to_string(),
             message: String::new(),
@@ -865,7 +865,7 @@ fn stream_chunk_frame_with_final(
             stream_id: stream_id.to_string(),
             payload: Some(pb::stream_response::Payload::Chunk(
                 pb::StreamChunkResponse {
-                    data: response.data,
+                    data: response.content,
                     is_final,
                 },
             )),

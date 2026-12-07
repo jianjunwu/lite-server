@@ -235,11 +235,11 @@ fn response_body(response: &WorkerResponse) -> ResponseBody {
         }
     };
     if json_media {
-        if let Ok(value) = serde_json::from_slice::<Value>(&response.data) {
+        if let Ok(value) = serde_json::from_slice::<Value>(&response.content) {
             return ResponseBody::Json(value);
         }
     }
-    match std::str::from_utf8(&response.data) {
+    match std::str::from_utf8(&response.content) {
         Ok(text) => ResponseBody::Text(text.to_string()),
         Err(_) => ResponseBody::Opaque,
     }
@@ -630,11 +630,11 @@ mod tests {
         assert_eq!(response.media_type.as_deref(), Some("application/json"));
         assert_eq!(response.headers.get("x-custom"), Some("val"));
         assert_eq!(
-            response.headers.get_all("set-cookie").collect::<Vec<_>>(),
+            response.headers.getlist("set-cookie").collect::<Vec<_>>(),
             vec!["a=1", "b=2"]
         );
         assert_eq!(
-            serde_json::from_slice::<Value>(&response.data).unwrap(),
+            serde_json::from_slice::<Value>(&response.content).unwrap(),
             json!({"output": 42})
         );
     }

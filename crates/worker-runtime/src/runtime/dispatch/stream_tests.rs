@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 use worker_protocol::CapabilitySet;
-use worker_sdk::sender::BidiSession;
+use worker_sdk::sender::BidiStreamHandler;
 use worker_sdk::wire::WorkerResponse;
 
 /// Grace-cancel probe: gated streams emit one chunk, park until the test
@@ -20,7 +20,7 @@ struct Probe {
     release: Arc<Notify>,
     /// Model-held sender clones, stashed so tests can push after the
     /// runtime reclaimed the stream.
-    decoupled_stash: Arc<Mutex<Option<DecoupledSender<Value>>>>,
+    decoupled_stash: Arc<Mutex<Option<ResponseSender<Value>>>>,
     bidi_stash: Arc<Mutex<Option<BidiSender<Value>>>>,
     /// `on_close` invocations across every bidi session, including quiet
     /// closes whose pushes never reach the wire.
@@ -74,7 +74,7 @@ impl Backend for Probe {
         WorkerResponse::json(&output).map_err(|error| BackendError::internal(error.to_string()))
     }
 
-    fn stream<'a>(
+    fn stream_predict<'a>(
         &'a self,
         input: Self::Input,
         ctx: &'a RequestContext,
@@ -124,7 +124,7 @@ impl Backend for Probe {
         &self,
         input: Self::Input,
         ctx: &RequestContext,
-        sender: DecoupledSender<Self::Output>,
+        sender: ResponseSender<Self::Output>,
     ) -> Result<(), BackendError> {
         *self.decoupled_stash.lock().unwrap() = Some(sender.clone());
         let gate = input
@@ -150,10 +150,10 @@ impl Backend for Probe {
         Ok(())
     }
 
-    fn bidi(
+    fn bidi_stream(
         &self,
         ctx: &RequestContext,
-    ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
+    ) -> Result<Box<dyn BidiStreamHandler<Self::Output>>, BackendError> {
         // Opt-in backend rejection so tests can drive an open that fails
         // before any session exists.
         if ctx.meta.headers.get("x-bidi-fail").is_some() {
@@ -188,29 +188,29 @@ struct ProbeBidi {
 }
 
 #[async_trait::async_trait]
-impl BidiSession<Value> for ProbeBidi {
+impl BidiStreamHandler<Value> for ProbeBidi {
     async fn on_open(
         &mut self,
-        initial: BidiOpen,
-        out: &BidiSender<Value>,
+        initial_data: BidiOpen,
+        sender: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
-        self.opens.lock().unwrap().push(initial);
+        self.opens.lock().unwrap().push(initial_data);
         if self.fail_on_open {
             return Err(BackendError::internal("open failed"));
         }
         if self.retain_on_open {
-            *self.stash.lock().unwrap() = Some(out.clone());
+            *self.stash.lock().unwrap() = Some(sender.clone());
         }
         if self.push_on_open {
-            out.send(json!({ "open": true })).await?;
+            sender.send(json!({ "open": true })).await?;
         }
         Ok(())
     }
 
-    async fn on_close(&mut self, out: &BidiSender<Value>) -> Result<(), BackendError> {
+    async fn on_close(&mut self, sender: &BidiSender<Value>) -> Result<(), BackendError> {
         *self.close_calls.lock().unwrap() += 1;
         if self.push_on_close {
-            out.send(json!({ "final": true })).await?;
+            sender.send(json!({ "final": true })).await?;
         }
         Ok(())
     }
@@ -218,7 +218,7 @@ impl BidiSession<Value> for ProbeBidi {
     async fn on_chunk(
         &mut self,
         chunk: BidiChunk,
-        out: &BidiSender<Value>,
+        sender: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
         self.chunks.lock().unwrap().push(chunk.clone());
         if self.fail_on_chunk {
@@ -238,9 +238,9 @@ impl BidiSession<Value> for ProbeBidi {
         // output channel open, so an unconditional stash would park the
         // drain join of every bidi test that closes its session.
         if chunk.data.windows(5).any(|window| window == b"stash") {
-            *self.stash.lock().unwrap() = Some(out.clone());
+            *self.stash.lock().unwrap() = Some(sender.clone());
         }
-        out.send(json!({ "echo": true })).await
+        sender.send(json!({ "echo": true })).await
     }
 }
 
@@ -392,7 +392,7 @@ struct Harness {
     closes: UnboundedReceiver<StreamCloseReason>,
     openai_drops: UnboundedReceiver<&'static str>,
     release: Arc<Notify>,
-    decoupled_stash: Arc<Mutex<Option<DecoupledSender<Value>>>>,
+    decoupled_stash: Arc<Mutex<Option<ResponseSender<Value>>>>,
     bidi_stash: Arc<Mutex<Option<BidiSender<Value>>>>,
     bidi_close_calls: Arc<Mutex<usize>>,
     bidi_opens: Arc<Mutex<Vec<BidiOpen>>>,

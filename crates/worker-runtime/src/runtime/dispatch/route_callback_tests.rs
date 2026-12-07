@@ -1080,8 +1080,8 @@ async fn route_stream_done_carries_no_metrics() {
     let id = h
         .state
         .metrics
-        .register("hits", worker_sdk::metrics::MetricKind::Counter);
-    h.state.metrics.report(id, 1.0);
+        .register_metric("hits", worker_sdk::metrics::MetricKind::Counter);
+    h.state.metrics.report_metric(id, 1.0);
 
     let outcome = drive_route(&h, "GET", "/probe/stream", b"", &[]).await;
     assert!(matches!(outcome, Outcome::Consumed), "stream route consumes");

@@ -33,7 +33,7 @@ exceptions = []
 [[capability]]
 id = "stream"
 python = "LitAPI.stream_predict"
-rust = "Backend::stream"
+rust = "Backend::stream_predict"
 flag = "STREAM"
 fixtures = ["stream_tokens"]
 levels = ["C0", "C1", "C2", "C3", "C4"]
@@ -42,7 +42,7 @@ exceptions = []
 [[capability]]
 id = "bidi"
 python = "BidiStreamHandler.on_open / on_chunk / on_close"
-rust = "Backend::bidi"
+rust = "Backend::bidi_stream"
 flag = "BIDI"
 fixtures = ["stream_tokens"]
 levels = ["C1", "C2", "C3", "C4"]
@@ -50,8 +50,8 @@ exceptions = []
 
 [[capability]]
 id = "decoupled"
-python = "LitAPI.predict_decoupled + DecoupledSender"
-rust = "Backend::predict_decoupled + DecoupledSender"
+python = "LitAPI.predict_decoupled + ResponseSender"
+rust = "Backend::predict_decoupled + ResponseSender"
 flag = "DECOUPLED"
 fixtures = ["stream_tokens"]
 levels = ["C1", "C2", "C3", "C4"]
@@ -73,7 +73,7 @@ id = "cb_sequence_context"
 # batch-level context in either runtime, so one sequence's data can never
 # be attributed to the whole batch.
 python = "CBSequence ctx / meta / state / output"
-rust = "ActiveSequence ctx / meta() / state() / generated"
+rust = "CBSequence ctx / meta() / state() / output"
 flag = "NONE"
 fixtures = ["cb_sequence_context"]
 levels = ["C0", "C4"]
@@ -109,7 +109,7 @@ exceptions = []
 [[capability]]
 id = "accelerator_metrics"
 python = "LitAPI.report_accelerator_metrics"
-rust = "MetricsHandle::report_accelerator"
+rust = "MetricsHandle::report_accelerator_metrics"
 flag = "ACCELERATOR_METRICS"
 fixtures = ["callback_audit"]
 levels = ["C0", "C1", "C4"]

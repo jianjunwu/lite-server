@@ -24,10 +24,10 @@ pub use kserve::{
     TensorOutput, TensorOutputElement, TensorView, INVALID_ENVELOPE, INVALID_TRITON_BINARY_HEAD,
 };
 pub use metrics::{AcceleratorReading, MetricId, MetricKind, MetricsHandle, MetricsSnapshot};
-pub use routes::{ModelInfo, RouteContext, RouteRequest, RouteResponse, RouteSpec, ServerProxy};
+pub use routes::{ModelInfo, RouteContext, RouteDef, RouteRequest, RouteResponse, ServerProxy};
 pub use scrape::{parse_prometheus_text, MetricSample};
 pub use sender::{
-    ActiveSequence, BidiChunk, BidiOpen, BidiSender, BidiSession, DecoupledSender, SequenceId,
+    BidiChunk, BidiOpen, BidiSender, BidiStreamHandler, CBSequence, ResponseSender, SequenceId,
 };
 pub use wire::{
     encode_tensor, Headers, InboundPayload, InboundRequest, Method, RequestMeta, WorkerResponse,

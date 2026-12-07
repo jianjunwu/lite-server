@@ -360,8 +360,8 @@ async fn openai_stream_done_carries_no_metrics() {
     let mut h = harness();
     // Custom metrics reported on the shared handle must NOT leak into a
     // typed stream's Done (Python sends a bare Done there).
-    let id = h.state.metrics.register("hits", worker_sdk::metrics::MetricKind::Counter);
-    h.state.metrics.report(id, 1.0);
+    let id = h.state.metrics.register_metric("hits", worker_sdk::metrics::MetricKind::Counter);
+    h.state.metrics.report_metric(id, 1.0);
     spawn_open_with_meta(
         &h,
         "t1",
@@ -389,19 +389,19 @@ async fn openai_stream_done_carries_no_metrics() {
 #[tokio::test]
 async fn unary_metrics_retain_latest_reading_per_device() {
     let h = harness();
-    h.state.metrics.report_accelerator(AcceleratorReading {
+    h.state.metrics.report_accelerator_metrics(AcceleratorReading {
         device: "1".to_string(),
         accel: "cuda".to_string(),
         utilization_percent: Some(10.0),
         ..AcceleratorReading::default()
     });
-    h.state.metrics.report_accelerator(AcceleratorReading {
+    h.state.metrics.report_accelerator_metrics(AcceleratorReading {
         device: "0".to_string(),
         accel: "cuda".to_string(),
         utilization_percent: Some(40.0),
         ..AcceleratorReading::default()
     });
-    h.state.metrics.report_accelerator(AcceleratorReading {
+    h.state.metrics.report_accelerator_metrics(AcceleratorReading {
         device: "0".to_string(),
         accel: "cuda".to_string(),
         utilization_percent: Some(55.0),

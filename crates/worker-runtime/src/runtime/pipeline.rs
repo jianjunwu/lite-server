@@ -506,7 +506,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         // it gets a snapshot; the callback chain keeps the live context —
         // `after_predict` takes it by `&mut` between chunks.
         let stream_ctx = ctx.clone();
-        let mut stream = self.backend.stream(input, &stream_ctx);
+        let mut stream = self.backend.stream_predict(input, &stream_ctx);
         use futures::StreamExt;
         loop {
             // Cancellation and the deadline are checked between chunks, and
@@ -560,7 +560,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     // Python increments the stats before the send; only an
                     // emitted chunk counts — an early frame or a recovered
                     // replacement ships outside the stats.
-                    stats.record_chunk(response.data.len() as u64);
+                    stats.record_chunk(response.content.len() as u64);
                     emit(response);
                     tokens_generated += 1;
                 }

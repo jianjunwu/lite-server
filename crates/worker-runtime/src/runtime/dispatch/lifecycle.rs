@@ -70,13 +70,13 @@ impl<B: Backend> RuntimeState<B> {
             uid.clone(),
             CbSequence {
                 seq,
-                // The ActiveSequence gets its own clone of the context; the
+                // The CBSequence gets its own clone of the context; the
                 // Arc-backed state bag is shared, so state written during
                 // prefill/step is visible at has_finished/encode time
                 // (Python: CBSequence.ctx IS the request context).
                 ctx: ctx.clone(),
                 prefilled: false,
-                active: Some(ActiveSequence::new(seq, input, ctx)),
+                active: Some(CBSequence::new(seq, input, ctx)),
             },
         );
 
@@ -146,7 +146,7 @@ impl<B: Backend> RuntimeState<B> {
         let paths: Vec<std::path::PathBuf> = changed.paths.into_iter().map(Into::into).collect();
         let cancellation = Cancellation::default();
         let ctx = ChangeContext {
-            changed: &paths,
+            changed_files: &paths,
             metrics: &self.metrics,
             cancellation: &cancellation,
         };

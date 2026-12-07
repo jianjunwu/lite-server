@@ -217,6 +217,22 @@ pub enum RequestMode {
     Route,
 }
 
+impl RequestMode {
+    /// The Python `ctx.mode` string, or `None` for a custom route (Python
+    /// leaves `ctx.mode` unset on `@route` contexts).
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Unary => Some("unary"),
+            Self::Batch => Some("batch"),
+            Self::Stream => Some("stream"),
+            Self::Bidi => Some("bidi"),
+            Self::Decoupled => Some("decoupled"),
+            Self::ContinuousBatching => Some("cb"),
+            Self::Route => None,
+        }
+    }
+}
+
 /// Pipeline stage currently driving a request (Python `ctx.stage` parity).
 ///
 /// The runtime tags the context before each stage runs, so `on_error` /
@@ -389,7 +405,7 @@ pub struct BatchContext<'a> {
 
 /// Context for `Backend::on_file_changed`.
 pub struct ChangeContext<'a> {
-    pub changed: &'a [PathBuf],
+    pub changed_files: &'a [PathBuf],
     pub metrics: &'a MetricsHandle,
     pub cancellation: &'a Cancellation,
 }
@@ -548,6 +564,35 @@ mod tests {
             RequestMode::Unary,
             "the mode is a per-context value, not shared state"
         );
+    }
+
+    #[test]
+    fn request_mode_projects_the_python_mode_strings() {
+        assert_eq!(RequestMode::Unary.as_str(), Some("unary"));
+        assert_eq!(RequestMode::Batch.as_str(), Some("batch"));
+        assert_eq!(RequestMode::Stream.as_str(), Some("stream"));
+        assert_eq!(RequestMode::Bidi.as_str(), Some("bidi"));
+        assert_eq!(RequestMode::Decoupled.as_str(), Some("decoupled"));
+        assert_eq!(RequestMode::ContinuousBatching.as_str(), Some("cb"));
+        assert_eq!(
+            RequestMode::Route.as_str(),
+            None,
+            "Python leaves ctx.mode unset on @route contexts"
+        );
+    }
+
+    #[test]
+    fn change_context_exposes_changed_files() {
+        let paths = vec![PathBuf::from("weights.bin"), PathBuf::from("config.yaml")];
+        let metrics = MetricsHandle::default();
+        let cancellation = Cancellation::default();
+        let ctx = ChangeContext {
+            changed_files: &paths,
+            metrics: &metrics,
+            cancellation: &cancellation,
+        };
+        assert_eq!(ctx.changed_files.len(), 2);
+        assert_eq!(ctx.changed_files[0], PathBuf::from("weights.bin"));
     }
 
     #[test]

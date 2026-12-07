@@ -1,4 +1,4 @@
-// Continuous-batching step-loop tests: every ActiveSequence handed to
+// Continuous-batching step-loop tests: every CBSequence handed to
 // `Backend::step` must carry its own ctx/meta/state and its own generated
 // history (restored across steps, moved — never cloned — into the active
 // view), and the loop must not attribute one sequence's context to the
@@ -79,10 +79,10 @@ impl Backend for CbStepBackend {
 
     async fn step(
         &mut self,
-        active: &mut [ActiveSequence<Self::Input>],
+        active_sequences: &mut [CBSequence<Self::Input>],
     ) -> Result<Vec<Bytes>, BackendError> {
-        let mut tokens = Vec::with_capacity(active.len());
-        for sequence in active.iter() {
+        let mut tokens = Vec::with_capacity(active_sequences.len());
+        for sequence in active_sequences.iter() {
             let label = sequence
                 .state()
                 .get::<CbLabel>()
@@ -96,7 +96,7 @@ impl Backend for CbStepBackend {
             self.rows
                 .lock()
                 .unwrap()
-                .push((label, header, sequence.generated.len()));
+                .push((label, header, sequence.output.len()));
             tokens.push(Bytes::from_static(b"tok"));
         }
         Ok(tokens)
@@ -106,10 +106,10 @@ impl Backend for CbStepBackend {
         &self,
         seq: &SequenceId,
         _token: Option<&Bytes>,
-        generated: &[Bytes],
+        generated_sequence: &[Bytes],
         _ctx: &RequestContext,
     ) -> bool {
-        generated.len() >= self.limits.get(seq).copied().unwrap_or(3)
+        generated_sequence.len() >= self.limits.get(seq).copied().unwrap_or(3)
     }
 
     async fn encode_sequence(

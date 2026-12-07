@@ -85,9 +85,9 @@ impl Headers {
 
     /// All values for `name`, compared case-insensitively.
     ///
-    /// The `get_all` name deliberately mirrors `http::HeaderMap::get_all`; it
-    /// is the one sanctioned exception to the no-`get_`-prefix convention.
-    pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    /// Python parity: `Headers.getlist`. It is the one sanctioned exception
+    /// to the no-`get_`-prefix convention.
+    pub fn getlist<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         self.0
             .iter()
             .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
@@ -171,7 +171,7 @@ pub struct InboundRequest {
 /// Encoded response returned by `Backend::encode_response`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerResponse {
-    pub data: Bytes,
+    pub content: Bytes,
     pub status_code: u16,
     pub headers: Headers,
     pub media_type: Option<String>,
@@ -179,9 +179,9 @@ pub struct WorkerResponse {
 
 impl WorkerResponse {
     #[must_use]
-    pub fn new(data: impl Into<Bytes>, status_code: u16) -> Self {
+    pub fn new(content: impl Into<Bytes>, status_code: u16) -> Self {
         Self {
-            data: data.into(),
+            content: content.into(),
             status_code,
             headers: Headers::default(),
             media_type: None,
@@ -196,7 +196,7 @@ impl WorkerResponse {
     /// encoded as JSON.
     pub fn json<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
         Ok(Self {
-            data: Bytes::from(serde_json::to_vec(value)?),
+            content: Bytes::from(serde_json::to_vec(value)?),
             status_code: 200,
             headers: Headers::default(),
             media_type: Some("application/json".to_string()),
@@ -305,7 +305,7 @@ mod tests {
 
         assert_eq!(headers.get("SET-COOKIE"), Some("a=1"));
         assert_eq!(
-            headers.get_all("set-cookie").collect::<Vec<_>>(),
+            headers.getlist("set-cookie").collect::<Vec<_>>(),
             vec!["a=1", "b=2"]
         );
         assert_eq!(headers.len(), 3);
@@ -316,7 +316,7 @@ mod tests {
         let response = WorkerResponse::json(&serde_json::json!({"output": 42})).unwrap();
         assert_eq!(response.status_code, 200);
         assert_eq!(response.media_type.as_deref(), Some("application/json"));
-        let body: serde_json::Value = serde_json::from_slice(&response.data).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&response.content).unwrap();
         assert_eq!(body, serde_json::json!({"output": 42}));
     }
 
@@ -331,7 +331,7 @@ mod tests {
         let response = WorkerResponse::text("hello parity");
         assert_eq!(response.status_code, 200);
         assert_eq!(response.media_type.as_deref(), Some("text/plain"));
-        assert_eq!(response.data, Bytes::from_static(b"hello parity"));
+        assert_eq!(response.content, Bytes::from_static(b"hello parity"));
         assert!(response.headers.is_empty());
     }
 
@@ -340,7 +340,7 @@ mod tests {
         let response = WorkerResponse::html("<h1>parity</h1>");
         assert_eq!(response.status_code, 200);
         assert_eq!(response.media_type.as_deref(), Some("text/html"));
-        assert_eq!(response.data, Bytes::from_static(b"<h1>parity</h1>"));
+        assert_eq!(response.content, Bytes::from_static(b"<h1>parity</h1>"));
     }
 
     #[test]
@@ -348,7 +348,7 @@ mod tests {
         let response = WorkerResponse::text("");
         assert_eq!(response.status_code, 200);
         assert_eq!(response.media_type.as_deref(), Some("text/plain"));
-        assert!(response.data.is_empty());
+        assert!(response.content.is_empty());
     }
 
     #[test]
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(response.status_code, 302);
         assert_eq!(response.media_type.as_deref(), Some("text/plain"));
         assert_eq!(response.headers.get("location"), Some("/login"));
-        assert!(response.data.is_empty());
+        assert!(response.content.is_empty());
     }
 
     #[test]
@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(response.headers.get("location"), Some("/target"));
         assert_eq!(response.headers.get("x-custom"), Some("val"));
         assert_eq!(
-            response.headers.get_all("set-cookie").collect::<Vec<_>>(),
+            response.headers.getlist("set-cookie").collect::<Vec<_>>(),
             vec!["a=1", "b=2"]
         );
 
@@ -396,14 +396,14 @@ mod tests {
         );
         assert_eq!(response.headers.get(TENSOR_DTYPE_HEADER), Some("<f4"));
         assert_eq!(response.headers.get(TENSOR_SHAPE_HEADER), Some("2,3"));
-        assert_eq!(response.data, Bytes::from(bytes));
+        assert_eq!(response.content, Bytes::from(bytes));
     }
 
     #[test]
     fn encode_tensor_preserves_non_utf8_bytes() {
         let bytes = vec![0u8, 159, 255, 128];
         let response = encode_tensor(bytes.clone(), "|u1", &[4]).unwrap();
-        assert_eq!(response.data, Bytes::from(bytes));
+        assert_eq!(response.content, Bytes::from(bytes));
         assert_eq!(response.headers.get(TENSOR_SHAPE_HEADER), Some("4"));
     }
 
@@ -415,7 +415,7 @@ mod tests {
         // A zero-length dimension is a valid (empty) tensor, not a 0-d one.
         let response = encode_tensor(Bytes::new(), "<f4", &[0]).unwrap();
         assert_eq!(response.headers.get(TENSOR_SHAPE_HEADER), Some("0"));
-        assert!(response.data.is_empty());
+        assert!(response.content.is_empty());
     }
 
     #[test]

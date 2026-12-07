@@ -246,7 +246,7 @@ async fn assert_context_stage_stats_parity(client: &reqwest::Client, base: &str,
 /// against each CB model with different labels, `x-cb-probe` metadata
 /// headers, and generation limits, so they share steps in the CB loop while
 /// each must observe only its own state label, request metadata, and
-/// generated-token history (Python `CBSequence` vs Rust `ActiveSequence`).
+/// generated-token history (Python `CBSequence` vs Rust `CBSequence`).
 async fn assert_cb_sequence_context_parity(client: &reqwest::Client, base: &str) {
     let fixture: Value = serde_json::from_str(include_str!("fixtures/cb_sequence_context.json"))
         .expect("cb_sequence_context fixture is valid JSON");

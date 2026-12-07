@@ -9,7 +9,7 @@
 
 use bytes::Bytes;
 use serde_json::{json, Value};
-use worker_sdk::{ActiveSequence, RequestContext};
+use worker_sdk::{CBSequence, RequestContext};
 
 /// Per-sequence probe state: `label` comes from the request body, so two
 /// concurrent sequences carry different values in their own state bags.
@@ -40,7 +40,7 @@ pub(super) fn record_prefill(input: &Value, ctx: &RequestContext) {
 /// row reads the sequence's own state label, its own request metadata, and
 /// its own generated-token count — a batch-level ctx would attribute the
 /// first sequence's values to every row.
-pub(super) fn step_token(sequence: &ActiveSequence<Value>) -> Bytes {
+pub(super) fn step_token(sequence: &CBSequence<Value>) -> Bytes {
     if let Some(probe) = sequence.state().get::<CbProbe>() {
         let header = sequence
             .meta()
@@ -51,7 +51,7 @@ pub(super) fn step_token(sequence: &ActiveSequence<Value>) -> Bytes {
             .rows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(json!([probe.label, header, sequence.generated.len()]));
+            .push(json!([probe.label, header, sequence.output.len()]));
     }
     Bytes::from_static(b"tok")
 }

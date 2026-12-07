@@ -17,11 +17,13 @@ pub use ids::SequenceId;
 /// the Python step loop exposes is reachable here: `input` is the decoded
 /// request, `ctx` is the sequence's own request context, `meta()` and
 /// `state()` are the convenience accessors for `ctx.meta` and `ctx.state`
-/// (Python `CBSequence.meta` / `CBSequence.state`), and `generated` is the
-/// token history (Python `CBSequence.output`).
+/// (Python `CBSequence.meta` / `CBSequence.state`), and `output` is the
+/// generated-token history (Python `CBSequence.output`). `output` is
+/// distinct from `Backend::Output`: it holds the raw tokens produced so far
+/// for this sequence, not the backend's typed output value.
 #[derive(Debug)]
-pub struct ActiveSequence<Input> {
-    pub id: SequenceId,
+pub struct CBSequence<Input> {
+    pub uid: SequenceId,
     pub input: Input,
     /// The sequence's own request context (Python `CBSequence.ctx`).
     ///
@@ -36,18 +38,18 @@ pub struct ActiveSequence<Input> {
     /// The runtime moves the history into the active view for each step and
     /// back out afterwards instead of cloning it, so reading it costs the
     /// backend nothing beyond the tokens actually produced.
-    pub generated: Vec<Bytes>,
+    pub output: Vec<Bytes>,
 }
 
-impl<Input> ActiveSequence<Input> {
+impl<Input> CBSequence<Input> {
     /// Register a fresh sequence: no tokens generated yet.
     #[must_use]
-    pub fn new(id: SequenceId, input: Input, ctx: RequestContext) -> Self {
+    pub fn new(uid: SequenceId, input: Input, ctx: RequestContext) -> Self {
         Self {
-            id,
+            uid,
             input,
             ctx,
-            generated: Vec::new(),
+            output: Vec::new(),
         }
     }
 
@@ -77,10 +79,16 @@ pub enum DecoupledEvent<O> {
 
 /// Sender handed to `Backend::predict_decoupled`.
 ///
-/// The runtime owns the bounded channel; `send().await` provides backpressure
-/// and a cancelled stream makes further sends fail. The sender is cloneable so
-/// a model can hand it to a background task and return (the channel stays open
-/// until `close()` or the server's idle reclaim).
+/// Python parity: `lite_server.api.ResponseSender`. The runtime owns the
+/// bounded channel; `send().await` provides backpressure and a cancelled
+/// stream makes further sends fail. The sender is cloneable so a model can
+/// hand it to a background task and return (the channel stays open until
+/// `close()` or the server's idle reclaim).
+///
+/// Python's `closing` flag exposes a grace window between the close request
+/// and the terminal frame. Rust has no model-side signal for that window
+/// yet; [`ResponseSender::closed`] only reports that `close()` was called or
+/// the stream was cancelled.
 ///
 /// # Cancel Safety
 ///
@@ -90,25 +98,40 @@ pub enum DecoupledEvent<O> {
 /// channel; the runtime's terminal decision (Done/Error/cancel) is unaffected
 /// by clones a background task forgot to drop.
 #[derive(Debug)]
-pub struct DecoupledSender<O> {
+pub struct ResponseSender<O> {
     tx: mpsc::Sender<DecoupledEvent<O>>,
     cancellation: Cancellation,
+    /// Clone-shared close signal, so every handle observes `closed()` once
+    /// any one of them calls `close()`.
+    closed: Arc<AtomicBool>,
 }
 
-impl<O> Clone for DecoupledSender<O> {
+impl<O> Clone for ResponseSender<O> {
     fn clone(&self) -> Self {
         Self {
             tx: self.tx.clone(),
             cancellation: self.cancellation.clone(),
+            closed: Arc::clone(&self.closed),
         }
     }
 }
 
-impl<O> DecoupledSender<O> {
+impl<O> ResponseSender<O> {
     #[doc(hidden)]
     #[must_use]
     pub fn new(tx: mpsc::Sender<DecoupledEvent<O>>, cancellation: Cancellation) -> Self {
-        Self { tx, cancellation }
+        Self {
+            tx,
+            cancellation,
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether the stream is closing: true after any clone called `close()`,
+    /// or after the stream was cancelled.
+    #[must_use]
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed) || self.cancellation.is_cancelled()
     }
 
     /// Queue one output chunk for the stream.
@@ -140,6 +163,7 @@ impl<O> DecoupledSender<O> {
         if self.cancellation.is_cancelled() {
             return Err(BackendError::bad_request("stream cancelled"));
         }
+        self.closed.store(true, Ordering::Relaxed);
         self.tx
             .send(DecoupledEvent::Close)
             .await
@@ -227,7 +251,7 @@ pub enum BidiEvent<O> {
     Error(BackendError),
 }
 
-/// Sender handed to a [`BidiSession`].
+/// Sender handed to a [`BidiStreamHandler`].
 ///
 /// # Cancel Safety
 ///
@@ -332,21 +356,24 @@ impl<O> BidiSender<O> {
     }
 }
 
-/// One session per bidi connection.
+/// One handler per bidi connection.
 #[async_trait::async_trait]
-pub trait BidiSession<O: Send + 'static>: Send {
+pub trait BidiStreamHandler<O: Send + 'static>: Send {
     async fn on_open(
         &mut self,
-        _initial: BidiOpen,
-        _out: &BidiSender<O>,
+        _initial_data: BidiOpen,
+        _sender: &BidiSender<O>,
     ) -> Result<(), BackendError> {
         Ok(())
     }
 
-    async fn on_chunk(&mut self, chunk: BidiChunk, out: &BidiSender<O>)
-        -> Result<(), BackendError>;
+    async fn on_chunk(
+        &mut self,
+        chunk: BidiChunk,
+        sender: &BidiSender<O>,
+    ) -> Result<(), BackendError>;
 
-    async fn on_close(&mut self, _out: &BidiSender<O>) -> Result<(), BackendError> {
+    async fn on_close(&mut self, _sender: &BidiSender<O>) -> Result<(), BackendError> {
         Ok(())
     }
 }
@@ -356,26 +383,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_sequence_starts_with_an_empty_generated_history() {
-        let sequence = ActiveSequence::new(
+    fn cb_sequence_starts_with_an_empty_output_history() {
+        let sequence = CBSequence::new(
             SequenceId::new(7),
             "input",
             RequestContext::new(RequestMeta::default()),
         );
-        assert_eq!(sequence.id, SequenceId::new(7));
+        assert_eq!(sequence.uid, SequenceId::new(7));
         assert_eq!(sequence.input, "input");
-        assert!(sequence.generated.is_empty());
+        assert!(sequence.output.is_empty());
     }
 
     #[test]
-    fn active_sequence_meta_and_state_are_the_ctx_views() {
+    fn cb_sequence_meta_and_state_are_the_ctx_views() {
         let meta = RequestMeta {
             request_id: "req-cb".to_string(),
             ..RequestMeta::default()
         };
         let ctx = RequestContext::new(meta);
         ctx.state.insert(String::from("label"));
-        let sequence = ActiveSequence::new(SequenceId::new(1), (), ctx);
+        let sequence = CBSequence::new(SequenceId::new(1), (), ctx);
 
         assert_eq!(sequence.meta().request_id, "req-cb");
         assert_eq!(
@@ -457,5 +484,33 @@ mod tests {
         sender.cancellation.cancel();
         assert!(sender.close().await.is_err());
         assert!(rx.try_recv().is_err(), "a cancelled close must not send");
+    }
+
+    #[tokio::test]
+    async fn response_sender_is_open_at_construction() {
+        let (tx, _rx) = mpsc::channel(4);
+        let sender = ResponseSender::<u8>::new(tx, Cancellation::default());
+        assert!(!sender.closed());
+    }
+
+    #[tokio::test]
+    async fn response_sender_reports_closed_after_close() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sender = ResponseSender::<u8>::new(tx, Cancellation::default());
+        let clone = sender.clone();
+        sender.close().await.unwrap();
+        assert!(sender.closed());
+        assert!(clone.closed(), "the close signal is shared across clones");
+        assert!(matches!(rx.recv().await, Some(DecoupledEvent::Close)));
+    }
+
+    #[tokio::test]
+    async fn response_sender_reports_closed_after_cancellation() {
+        let (tx, _rx) = mpsc::channel::<DecoupledEvent<u8>>(4);
+        let cancellation = Cancellation::default();
+        let sender = ResponseSender::new(tx, cancellation.clone());
+        assert!(!sender.closed());
+        cancellation.cancel();
+        assert!(sender.closed(), "cancellation closes the sender");
     }
 }

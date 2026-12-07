@@ -308,7 +308,7 @@ fn batch_requests(payloads: Vec<Value>) -> Vec<InboundRequest> {
 
 fn ok_body(result: &Result<WorkerResponse, BackendError>) -> Value {
     let response = result.as_ref().expect("item must succeed");
-    serde_json::from_slice(&response.data).unwrap()
+    serde_json::from_slice(&response.content).unwrap()
 }
 
 #[tokio::test]

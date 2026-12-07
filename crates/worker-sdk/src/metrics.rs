@@ -32,7 +32,7 @@ impl MetricKind {
     }
 }
 
-/// Handle minted by [`MetricsHandle::register`].
+/// Handle minted by [`MetricsHandle::register_metric`].
 ///
 /// `ordinal` is the per-kind position the core uses to resolve the metric
 /// family (matching Python's `register_metric` numbering); `index` is the
@@ -101,7 +101,7 @@ impl MetricsHandle {
     }
 
     #[must_use]
-    pub fn register(&self, name: &str, kind: MetricKind) -> MetricId {
+    pub fn register_metric(&self, name: &str, kind: MetricKind) -> MetricId {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ordinal = state.specs.iter().filter(|(_, k)| *k == kind).count() as u32;
         let index = state.specs.len();
@@ -116,7 +116,7 @@ impl MetricsHandle {
 
     /// Record the latest value for a metric. `None` means "not reported in
     /// this response"; the runtime only emits slots that were set.
-    pub fn report(&self, id: MetricId, value: f64) {
+    pub fn report_metric(&self, id: MetricId, value: f64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = state.values.get_mut(id.index) {
             *slot = Some(value);
@@ -132,7 +132,7 @@ impl MetricsHandle {
     /// rides the next response's metrics. New pairs beyond
     /// [`MAX_ACCELERATOR_DEVICES`] are dropped (Python parity), while an
     /// already-buffered pair can always be refreshed.
-    pub fn report_accelerator(&self, reading: AcceleratorReading) {
+    pub fn report_accelerator_metrics(&self, reading: AcceleratorReading) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = (reading.device.clone(), reading.accel.clone());
         if !state.accelerator.contains_key(&key)
@@ -203,14 +203,14 @@ mod tests {
     fn registration_is_shared_across_clones() {
         let metrics = MetricsHandle::new();
         let clone = metrics.clone();
-        let id = clone.register("tokens", MetricKind::Counter);
+        let id = clone.register_metric("tokens", MetricKind::Counter);
         assert_eq!(id.ordinal, 0);
         assert_eq!(
             metrics.specs(),
             vec![("tokens".to_string(), "counter".to_string())]
         );
 
-        clone.report(id, 3.0);
+        clone.report_metric(id, 3.0);
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.counters, vec![(0, 3.0)]);
         assert!(!snapshot.is_empty());
@@ -220,15 +220,15 @@ mod tests {
     #[test]
     fn ordinals_are_per_kind() {
         let metrics = MetricsHandle::new();
-        let gauge = metrics.register("queue", MetricKind::Gauge);
-        let counter = metrics.register("hits", MetricKind::Counter);
-        let counter2 = metrics.register("misses", MetricKind::Counter);
+        let gauge = metrics.register_metric("queue", MetricKind::Gauge);
+        let counter = metrics.register_metric("hits", MetricKind::Counter);
+        let counter2 = metrics.register_metric("misses", MetricKind::Counter);
         assert_eq!(gauge.ordinal, 0);
         assert_eq!(counter.ordinal, 0);
         assert_eq!(counter2.ordinal, 1);
 
-        metrics.report(gauge, 2.0);
-        metrics.report(counter2, 7.0);
+        metrics.report_metric(gauge, 2.0);
+        metrics.report_metric(counter2, 7.0);
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.gauges, vec![(0, 2.0)]);
         assert_eq!(snapshot.counters, vec![(1, 7.0)]);
@@ -238,7 +238,7 @@ mod tests {
     fn tokens_and_accelerator_piggyback() {
         let metrics = MetricsHandle::new();
         metrics.report_tokens(5);
-        metrics.report_accelerator(AcceleratorReading {
+        metrics.report_accelerator_metrics(AcceleratorReading {
             device: "0".to_string(),
             accel: "cpu".to_string(),
             ..AcceleratorReading::default()
@@ -264,11 +264,11 @@ mod tests {
     #[test]
     fn accelerator_keeps_the_latest_reading_per_device_pair() {
         let metrics = MetricsHandle::new();
-        metrics.report_accelerator(reading("0", "cuda", 40.0));
-        metrics.report_accelerator(reading("0", "cuda", 55.0));
-        metrics.report_accelerator(reading("1", "cuda", 10.0));
+        metrics.report_accelerator_metrics(reading("0", "cuda", 40.0));
+        metrics.report_accelerator_metrics(reading("0", "cuda", 55.0));
+        metrics.report_accelerator_metrics(reading("1", "cuda", 10.0));
         // A different accel kind on the same device id is its own pair.
-        metrics.report_accelerator(reading("0", "mlu", 5.0));
+        metrics.report_accelerator_metrics(reading("0", "mlu", 5.0));
 
         let snapshot = metrics.snapshot();
         let got: Vec<(&str, &str, f32)> = snapshot
@@ -294,7 +294,7 @@ mod tests {
     fn accelerator_buffer_is_capped_at_max_devices() {
         let metrics = MetricsHandle::new();
         for index in 0..(MAX_ACCELERATOR_DEVICES * 2) {
-            metrics.report_accelerator(reading(&format!("junk-{index}"), "cuda", 1.0));
+            metrics.report_accelerator_metrics(reading(&format!("junk-{index}"), "cuda", 1.0));
         }
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.accelerator.len(), MAX_ACCELERATOR_DEVICES);
@@ -302,10 +302,10 @@ mod tests {
         // At the cap an existing pair still refreshes; only new pairs drop.
         let metrics = MetricsHandle::new();
         for index in 0..MAX_ACCELERATOR_DEVICES {
-            metrics.report_accelerator(reading(&format!("dev-{index}"), "cuda", 1.0));
+            metrics.report_accelerator_metrics(reading(&format!("dev-{index}"), "cuda", 1.0));
         }
-        metrics.report_accelerator(reading("dev-0", "cuda", 99.0));
-        metrics.report_accelerator(reading("dev-new", "cuda", 1.0));
+        metrics.report_accelerator_metrics(reading("dev-0", "cuda", 99.0));
+        metrics.report_accelerator_metrics(reading("dev-new", "cuda", 1.0));
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.accelerator.len(), MAX_ACCELERATOR_DEVICES);
         let dev0 = snapshot

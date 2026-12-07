@@ -72,7 +72,7 @@ impl<B: Backend> RuntimeState<B> {
 
         let session = {
             let backend = self.backend.read().await;
-            backend.bidi(&ctx)
+            backend.bidi_stream(&ctx)
         };
         let mut session = match session {
             Ok(session) => session,

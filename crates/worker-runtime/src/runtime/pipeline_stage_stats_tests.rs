@@ -83,7 +83,7 @@ impl Backend for StageBackend {
         WorkerResponse::json(&output).map_err(|error| BackendError::internal(error.to_string()))
     }
 
-    fn stream<'a>(
+    fn stream_predict<'a>(
         &'a self,
         input: Self::Input,
         ctx: &'a RequestContext,
@@ -773,7 +773,7 @@ async fn stream_stats_snapshot_matches_the_emitted_wire_bytes() {
         .await
         .expect("stream");
 
-    let wire_bytes: u64 = chunks.iter().map(|chunk| chunk.data.len() as u64).sum();
+    let wire_bytes: u64 = chunks.iter().map(|chunk| chunk.content.len() as u64).sum();
     let stats = ctx.stream_stats.as_ref().expect("stats installed");
     assert_eq!(
         stats.snapshot(),

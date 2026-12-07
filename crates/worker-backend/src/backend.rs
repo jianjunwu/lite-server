@@ -17,8 +17,8 @@ use worker_sdk::context::{
     BatchContext, ChangeContext, ChangeOutcome, RequestContext, SetupContext, TeardownContext,
 };
 use worker_sdk::error::BackendError;
-use worker_sdk::routes::{RouteContext, RouteRequest, RouteResponse, RouteSpec};
-use worker_sdk::sender::{ActiveSequence, BidiSession, DecoupledSender, SequenceId};
+use worker_sdk::routes::{RouteContext, RouteDef, RouteRequest, RouteResponse};
+use worker_sdk::sender::{BidiStreamHandler, CBSequence, ResponseSender, SequenceId};
 use worker_sdk::wire::{InboundRequest, WorkerResponse};
 
 /// The single worker SDK trait.
@@ -112,13 +112,13 @@ pub trait Backend: Send + Sync + 'static {
 
     // Regular streaming; the runtime encodes each yielded output.
 
-    fn stream<'a>(
+    fn stream_predict<'a>(
         &'a self,
         _input: Self::Input,
         _ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
         Box::pin(futures::stream::once(async {
-            Err::<Self::Output, BackendError>(BackendError::not_implemented("stream"))
+            Err::<Self::Output, BackendError>(BackendError::not_implemented("stream_predict"))
         }))
     }
 
@@ -128,14 +128,14 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         _input: Self::Input,
         _ctx: &RequestContext,
-        _sender: DecoupledSender<Self::Output>,
+        _sender: ResponseSender<Self::Output>,
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
         async { Err(BackendError::not_implemented("predict_decoupled")) }
     }
 
     // Bidi streaming; one session per connection.
 
-    /// Open one bidi session. Implementors return the session that will
+    /// Open one bidi stream. Implementors return the handler that will
     /// receive `on_open`/`on_chunk`/`on_close` callbacks; the default rejects
     /// bidi connections.
     ///
@@ -144,11 +144,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Implementations return an error (typically `not_implemented` or
     /// `bad_request`) when the connection cannot be served; the runtime
     /// renders it as the session's terminal error frame.
-    fn bidi(
+    fn bidi_stream(
         &self,
         _ctx: &RequestContext,
-    ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
-        Err(BackendError::not_implemented("bidi"))
+    ) -> Result<Box<dyn BidiStreamHandler<Self::Output>>, BackendError> {
+        Err(BackendError::not_implemented("bidi_stream"))
     }
 
     // Continuous batching.
@@ -165,18 +165,18 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     /// Generate one token per active sequence. Tokens are raw bytes because
-    /// continuous batching appends them to the sequence's generated list.
+    /// continuous batching appends them to the sequence's output list.
     ///
     /// Python parity: `LitAPI.step(active_sequences)` takes no context, and
     /// neither does this method — a batch-level context would silently
     /// attribute one sequence's metadata and state to the whole batch.
-    /// Every [`ActiveSequence`] carries its own `ctx` (plus `meta()` /
-    /// `state()` accessors) and its `generated` token history, so per-
+    /// Every [`CBSequence`] carries its own `ctx` (plus `meta()` /
+    /// `state()` accessors) and its `output` token history, so per-
     /// sequence data is read from the sequence, never from a batch-wide
     /// value.
     fn step(
         &mut self,
-        _active: &mut [ActiveSequence<Self::Input>],
+        _active_sequences: &mut [CBSequence<Self::Input>],
     ) -> impl Future<Output = Result<Vec<Bytes>, BackendError>> + Send {
         async { Err(BackendError::not_implemented("step")) }
     }
@@ -185,7 +185,7 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         _seq: &SequenceId,
         _token: Option<&Bytes>,
-        _generated: &[Bytes],
+        _generated_sequence: &[Bytes],
         _ctx: &RequestContext,
     ) -> bool {
         true
@@ -204,7 +204,7 @@ pub trait Backend: Send + Sync + 'static {
 
     // Custom routes.
 
-    fn routes(&self) -> Vec<RouteSpec> {
+    fn routes(&self) -> Vec<RouteDef> {
         Vec::new()
     }
 
@@ -220,7 +220,7 @@ pub trait Backend: Send + Sync + 'static {
 
     fn on_file_changed(
         &mut self,
-        _changed: &[PathBuf],
+        _changed_files: &[PathBuf],
         _ctx: &ChangeContext<'_>,
     ) -> impl Future<Output = Result<ChangeOutcome, BackendError>> + Send {
         async { Ok(ChangeOutcome::RestartRequired) }

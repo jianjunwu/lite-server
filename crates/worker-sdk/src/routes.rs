@@ -18,7 +18,7 @@ use crate::wire::{Headers, Method, RequestMeta, WorkerResponse};
 
 /// A route declared after setup and advertised in the handshake.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RouteSpec {
+pub struct RouteDef {
     pub method: Method,
     pub path: &'static str,
 }
@@ -177,7 +177,7 @@ impl ServerProxy {
             .take()
             .or_else(|| Some("application/json".to_string()));
         Ok(WorkerResponse {
-            data: reply.body,
+            content: reply.body,
             status_code: reply.status,
             headers: reply.headers,
             media_type,

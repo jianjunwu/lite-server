@@ -25,10 +25,10 @@ use worker_protocol::{
     OpenAiCapabilities, TensorMetadata, WorkerMetadata,
 };
 use worker_sdk::{
-    encode_tensor, AcceleratorReading, ActiveSequence, BackendError, BidiChunk, BidiOpen,
-    BidiSender, BidiSession, DecoupledSender, InboundPayload, InboundRequest, Method, MetricId,
-    MetricKind, RequestContext, RouteContext, RouteRequest, RouteResponse, RouteSpec, SequenceId,
-    SetupContext, StreamStatsSnapshot, WorkerResponse,
+    encode_tensor, AcceleratorReading, BackendError, BidiChunk, BidiOpen, BidiSender,
+    BidiStreamHandler, CBSequence, InboundPayload, InboundRequest, Method, MetricId, MetricKind,
+    RequestContext, ResponseSender, RouteContext, RouteDef, RouteRequest, RouteResponse,
+    SequenceId, SetupContext, StreamStatsSnapshot, WorkerResponse,
 };
 
 #[derive(Default)]
@@ -115,7 +115,10 @@ impl Backend for Echo {
                 "echo setup failed: {reason}"
             )));
         }
-        self.hits = Some(ctx.metrics.register("parity_hits", MetricKind::Counter));
+        self.hits = Some(
+            ctx.metrics
+                .register_metric("parity_hits", MetricKind::Counter),
+        );
         self.custom_config = ctx
             .config
             .settings
@@ -171,9 +174,9 @@ impl Backend for Echo {
             return Err(BackendError::bad_request("rejected"));
         }
         if let Some(hits) = self.hits {
-            ctx.metrics.report(hits, 1.0);
+            ctx.metrics.report_metric(hits, 1.0);
         }
-        ctx.metrics.report_accelerator(AcceleratorReading {
+        ctx.metrics.report_accelerator_metrics(AcceleratorReading {
             device: "cpu:0".to_string(),
             accel: "cpu".to_string(),
             utilization_percent: Some(50.0),
@@ -272,7 +275,7 @@ impl Backend for Echo {
 
     async fn on_file_changed(
         &mut self,
-        _changed: &[std::path::PathBuf],
+        _changed_files: &[std::path::PathBuf],
         _ctx: &worker_sdk::ChangeContext<'_>,
     ) -> Result<worker_sdk::ChangeOutcome, BackendError> {
         // Weight/config hot-swap: refresh in place and keep serving. Source
@@ -346,7 +349,7 @@ impl Backend for Echo {
             .map_err(|error| BackendError::internal(format!("encode response: {error}")))
     }
 
-    fn stream<'a>(
+    fn stream_predict<'a>(
         &'a self,
         input: Self::Input,
         _ctx: &'a RequestContext,
@@ -407,7 +410,7 @@ impl Backend for Echo {
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-        sender: DecoupledSender<Self::Output>,
+        sender: ResponseSender<Self::Output>,
     ) -> Result<(), BackendError> {
         // `{"decoupled": n}` controls the pushed chunk count.
         let count = input
@@ -421,10 +424,10 @@ impl Backend for Echo {
         sender.close().await
     }
 
-    fn bidi(
+    fn bidi_stream(
         &self,
         _ctx: &RequestContext,
-    ) -> Result<Box<dyn BidiSession<Self::Output>>, BackendError> {
+    ) -> Result<Box<dyn BidiStreamHandler<Self::Output>>, BackendError> {
         Ok(Box::new(EchoBidi::default()))
     }
 
@@ -442,19 +445,19 @@ impl Backend for Echo {
 
     async fn step(
         &mut self,
-        active: &mut [ActiveSequence<Self::Input>],
+        active_sequences: &mut [CBSequence<Self::Input>],
     ) -> Result<Vec<bytes::Bytes>, BackendError> {
-        Ok(active.iter().map(cb_probe::step_token).collect())
+        Ok(active_sequences.iter().map(cb_probe::step_token).collect())
     }
 
     fn has_finished(
         &self,
         seq: &SequenceId,
         _token: Option<&bytes::Bytes>,
-        generated: &[bytes::Bytes],
+        generated_sequence: &[bytes::Bytes],
         _ctx: &RequestContext,
     ) -> bool {
-        generated.len() >= self.cb_limits.get(seq).copied().unwrap_or(3)
+        generated_sequence.len() >= self.cb_limits.get(seq).copied().unwrap_or(3)
     }
 
     async fn encode_sequence(
@@ -477,21 +480,21 @@ impl Backend for Echo {
         WorkerResponse::json(&body).map_err(|error| BackendError::internal(error.to_string()))
     }
 
-    fn routes(&self) -> Vec<RouteSpec> {
+    fn routes(&self) -> Vec<RouteDef> {
         vec![
-            RouteSpec {
+            RouteDef {
                 method: Method::Get,
                 path: "/echo/status",
             },
-            RouteSpec {
+            RouteDef {
                 method: Method::Post,
                 path: "/echo/proxy",
             },
-            RouteSpec {
+            RouteDef {
                 method: Method::Get,
                 path: "/echo/stream",
             },
-            RouteSpec {
+            RouteDef {
                 method: Method::Get,
                 path: "/echo/lifecycle",
             },
@@ -623,25 +626,25 @@ struct EchoBidi {
 }
 
 #[async_trait::async_trait]
-impl BidiSession<Value> for EchoBidi {
+impl BidiStreamHandler<Value> for EchoBidi {
     async fn on_open(
         &mut self,
-        initial: BidiOpen,
-        out: &BidiSender<Value>,
+        initial_data: BidiOpen,
+        sender: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
-        let value = match initial.payload {
+        let value = match initial_data.payload {
             InboundPayload::Json(value) => value,
             InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
             InboundPayload::TritonBinary { head, .. } => head,
         };
-        out.send(json!({ "open": value })).await
+        sender.send(json!({ "open": value })).await
     }
 
     async fn on_chunk(
         &mut self,
         chunk: BidiChunk,
-        out: &BidiSender<Value>,
+        sender: &BidiSender<Value>,
     ) -> Result<(), BackendError> {
         let value: Value = serde_json::from_slice(&chunk.data)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&chunk.data).into_owned()));
@@ -649,18 +652,18 @@ impl BidiSession<Value> for EchoBidi {
         // Magic payloads let the protocol contract tests drive the
         // model-initiated close/error paths.
         if text == json!("__close__") {
-            return out.close().await;
+            return sender.close().await;
         }
         if text == json!("__error__") {
-            return out
+            return sender
                 .error(BackendError::bad_request("bidi failed by model"))
                 .await;
         }
         if text == json!("__close_error__") {
             // Back-to-back terminal signals: the second one races the session
             // loop still consuming the first.
-            out.close().await?;
-            return out
+            sender.close().await?;
+            return sender
                 .error(BackendError::bad_request("bidi failed by model"))
                 .await;
         }
@@ -668,14 +671,14 @@ impl BidiSession<Value> for EchoBidi {
             // Keep a sender clone without sending: the session outlives its
             // last chunk, so only the runtime's cancellation/close teardown
             // can release the output channel.
-            self.held = Some(out.clone());
+            self.held = Some(sender.clone());
             return Ok(());
         }
-        out.send(json!({ "chunk": text })).await
+        sender.send(json!({ "chunk": text })).await
     }
 
-    async fn on_close(&mut self, out: &BidiSender<Value>) -> Result<(), BackendError> {
-        out.send(json!({ "closed": true })).await
+    async fn on_close(&mut self, sender: &BidiSender<Value>) -> Result<(), BackendError> {
+        sender.send(json!({ "closed": true })).await
     }
 }
 
@@ -729,7 +732,7 @@ fn tool_call() -> Value {
 }
 
 impl ChatBackend for EchoOpenAi {
-    fn capabilities(&self) -> OpenAiCapabilities {
+    fn chat_capabilities(&self) -> OpenAiCapabilities {
         OpenAiCapabilities {
             chat: true,
             completions: true,
