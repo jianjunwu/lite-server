@@ -371,6 +371,11 @@ impl LaunchedWorker {
     /// Kill the worker's parent (the launcher), orphaning the worker.
     fn kill_parent(&mut self) {
         self.launcher.kill().expect("kill launcher process");
+        // `kill` only starts termination; the process object whose signaled
+        // state the worker's setup-time check polls becomes signaled when the
+        // launcher has actually finished exiting. Reap it so the parent is
+        // observably dead before the test releases setup.
+        let _ = self.launcher.wait();
     }
 
     /// Wait until stdout reaches EOF — i.e. the worker (and the launcher
