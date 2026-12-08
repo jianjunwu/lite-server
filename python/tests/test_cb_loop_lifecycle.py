@@ -249,19 +249,21 @@ class TestCBStopLifecycle:
         sock.send = always_again
         cb = CBLoop(_EchoModel(), sock, log)
         cb._outbound = queue.Queue(maxsize=1)
+        # Drive the backpressure state directly instead of waiting for model
+        # output: with a peer that always returns zmq.Again, the I/O thread
+        # parks one frame in _pending_send, and a second frame fills the
+        # one-slot queue. This keeps the deadlock check independent of how
+        # fast the model happens to generate under CI load.
+        cb._queue_frame(b"pending-frame")
         runner = _start(cb)
 
-        for i in range(10):
-            sock.inject(_add_request(f"full-{i}").SerializeToString())
-
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not (
-            cb._pending_send and cb._outbound.full()
-        ):
+        while time.monotonic() < deadline and not cb._pending_send:
             time.sleep(0.005)
-        assert cb._pending_send and cb._outbound.full(), (
-            "outbound backpressure was never exercised"
-        )
+        assert cb._pending_send, "the I/O thread never attempted the parked frame"
+
+        cb._queue_frame(b"queued-frame")
+        assert cb._outbound.full(), "outbound backpressure was never exercised"
 
         sock.inject(_stop_request().SerializeToString())
         _join(runner, 3.0)
