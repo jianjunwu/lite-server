@@ -38,7 +38,7 @@ High-performance model inference server — Rust core for I/O, Python for infere
 | | Feature | What it means for you |
 |---|---------|----------------------|
 | **Fast** | Rust HTTP core (axum/tokio), zero-copy data path, adaptive batching | Higher throughput, lower latency than pure-Python servers |
-| **Stable** | Outlier detection, heartbeat, auto-respawn, lifecycle hooks | Self-healing workers that detect hangs and restart automatically |
+| **Stable** | Outlier detection, heartbeat, lifecycle hooks | Detects hung or failing workers and routes around them; kill-and-respawn self-healing is opt-in |
 | **Simple** | `pip install`, write one `model.py`, done | No Docker, no Java, no C++ build tools |
 | **Flexible** | Hot reload, multi-version, ensemble DAG | A/B testing, canary deploys, multi-model pipelines in one server |
 | **Observable** | Prometheus metrics, timeline, alerts | Know what's happening in production without guessing |
@@ -50,8 +50,8 @@ High-performance model inference server — Rust core for I/O, Python for infere
 # 1. Install
 pip install miraserver
 
-# 2. Scaffold a project
-python -m lite_server init my_project --template empty
+# 2. Scaffold a project using the Python LitAPI template (the default)
+python -m lite_server init my_project
 cd my_project
 
 # 3. Serve
@@ -66,7 +66,10 @@ curl -X POST http://localhost:8000/v2/models/my_model/infer \
 # => {"output": 42}
 ```
 
-Currently only the `empty` template is available. Use `--wizard` for interactive project setup.
+`init` defaults to the `python` template (a `LitAPI` model with `server.yaml`,
+`model_repo/`, and a request script). Use `--template rust` for a native Rust
+`Backend` worker project, or `--wizard` for interactive setup. See the
+[CLI reference](docs/cli.md).
 
 ## Features
 
@@ -102,7 +105,7 @@ Currently only the `empty` template is available. Use `--wizard` for interactive
 - **Request retry** — failed requests retry on a different worker (up to 3 attempts)
 - **Least-loaded routing** — requests go to the worker with fewest inflight tasks
 - **Max-requests recycle** — auto-restart workers after N requests, with jitter to prevent thundering herd
-- **Heartbeat detection** — periodic ZMQ probes detect hung workers, auto-kill and respawn
+- **Heartbeat detection** — periodic ZMQ probes detect hung workers; with `health_check_kill_threshold > 0` (default `0` = disabled) a failing worker is killed and respawned
 - **Lifecycle hooks** — shell commands and HTTP callbacks on worker ready/exit/error for alerting and observability
 - **Per-request timeout** — hard timeout prevents stuck requests from blocking the queue
 
@@ -132,7 +135,7 @@ Currently only the `empty` template is available. Use `--wizard` for interactive
 
 ### Operations
 
-- **Admin gRPC service** — 11 RPCs (GetInfo, ListModels, Load/Unload/Reload, ActivateVersion, SetRouting, GetModelStats, …) on a separate bind
+- **Admin gRPC service** — 21 RPCs (GetInfo, ListModels, Load/Unload/Reload, ActivateVersion, SetRouting, GetModelStats, Delete*, RepositoryDrift, Upload/Download, config …, see `src/proto/liteserver.proto`) on a separate bind
 - **Unix-domain sockets** — HTTP (`server.host: unix:...`) and gRPC (`grpc.host` / `grpc.admin_bind`) with `socket_mode` control
 - **KEDA / autoscaler integration** — vLLM-compatible metric namespace (`{ns}:total_queued_requests`, `kv_cache_utilization`) + ScaledObject recipe
 - **Graceful shutdown** — drain in-flight requests, 503-drain gate, force-flushed telemetry with a capped drain window
@@ -149,7 +152,9 @@ pip install miraserver-<version>-cp310-abi3-<platform>.whl
 
 ### From Source
 
-Requires a recent stable Rust toolchain (CI builds on `stable`) and Python >= 3.10.
+Requires Python >= 3.10, system `libzmq` (`brew install zeromq` /
+`libzmq3-dev`), `protoc` >= 3.15, and the Rust toolchain pinned in
+[`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```bash
 pip install maturin
@@ -200,6 +205,11 @@ See [examples/](examples/) for runnable model repositories:
 | 22 | [warmup](examples/22_warmup/) | Model warmup + readiness state machine |
 | 23 | [advanced_routing](examples/23_advanced_routing/) | sequence_id stickiness + DecoupledInfer 1:N |
 | 24 | [proxy_security](examples/24_proxy_security/) | Trusted-proxy client IP, CORS, WebSocket Origin gate |
+| 25 | [kserve_v2](examples/25_kserve_v2/) | KServe V2 dataplane + Triton Binary extension (`tritonclient` e2e) |
+| 26 | [openai_compact](examples/26_openai_compact/) | OpenAI-compatible subset via the deprecated `helpers.openai` translation path |
+| 27 | [vllm](examples/27_vllm/) | vLLM `AsyncLLMEngine` serving (requires GPU + `pip install vllm`; not in `run_all.py`) |
+| 28 | [openai_typed](examples/28_openai_typed/) | First-class typed `ChatAPI` with `ChatResponse`/`ChatChunk` |
+| 29 | [rust_worker](examples/29_rust_worker/) | Native Rust `Backend` worker (requires cargo; not in `run_all.py`) |
 
 See [examples/README.md](examples/README.md) for learning path and usage details.
 
@@ -306,7 +316,7 @@ Put each model in its own directory under `model_repo/` and list them in `server
 Use the activate/deactivate API: `POST /v2/models/{name}/versions/{v}/activate`. See [examples/04_multi_version](examples/04_multi_version/).
 
 **Q: What happens if a worker crashes?**
-The worker is automatically restarted. In-flight requests are retried on other workers (up to 3 attempts). Outlier detection ejects unhealthy workers. Heartbeat probes detect hung processes and trigger automatic respawn. Lifecycle hooks fire on exit/error for alerting.
+The crashed worker is marked dead and removed from routing; in-flight requests fail fast and retryable requests are retried on other workers (up to 3 attempts). A crash does **not** auto-respawn the process: configure `health_check_kill_threshold > 0` to enable kill-and-respawn self-healing, or `max_requests` for rolling recycling. Outlier detection ejects unhealthy workers. Lifecycle hooks fire on exit/error for alerting.
 
 ## Multi-Platform
 

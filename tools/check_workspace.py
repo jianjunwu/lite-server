@@ -63,6 +63,23 @@ def member_manifests(root: Path, workspace: dict) -> list[Path]:
     return [root / member / "Cargo.toml" for member in members]
 
 
+def declared_pyproject_license(pyproject: dict) -> str | None:
+    """Return the license declared by pyproject.toml, if any.
+
+    Accepts both the legacy table form (``license = {text = "MIT"}``) and the
+    PEP 639 SPDX string form. A ``file`` reference cannot be compared to a
+    Cargo SPDX expression, so it is treated as undeclared.
+    """
+    license_field = pyproject.get("project", {}).get("license")
+    if isinstance(license_field, str):
+        return license_field.strip() or None
+    if isinstance(license_field, dict):
+        text = license_field.get("text")
+        if isinstance(text, str):
+            return text.strip() or None
+    return None
+
+
 def validate(root: Path) -> list[str]:
     errors: list[str] = []
     manifest_path = root / "Cargo.toml"
@@ -100,6 +117,14 @@ def validate(root: Path) -> list[str]:
                     "version: workspace.package.version "
                     f"({version!r}) != pyproject [project].version "
                     f"({project_version!r})"
+                )
+            project_license = declared_pyproject_license(pyproject)
+            workspace_license = package.get("license")
+            if project_license and project_license != workspace_license:
+                errors.append(
+                    "license: workspace.package.license "
+                    f"({workspace_license!r}) != pyproject [project].license "
+                    f"({project_license!r})"
                 )
         except (OSError, tomllib.TOMLDecodeError) as exc:
             errors.append(f"{pyproject_path}: {exc}")

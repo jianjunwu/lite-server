@@ -1,10 +1,11 @@
-# 21. Admin API & Security (P6 / P7)
+# 21. Admin API & Security
 
-The **admin gRPC service** (11 RPCs: GetInfo, ListModels, ListVersions,
-ModelReady, ModelHealth, LoadModel, UnloadModel, ReloadModel, ActivateVersion,
-SetRouting, GetModelStats) runs on a **separate bind**, both admin channels
-require an **API key**, and control-plane mutations emit a **structured audit
-log**.
+The **admin gRPC service** (21 RPCs, including GetInfo, ListModels,
+ListVersions, ModelReady, ModelHealth, Load/Unload/ReloadModel,
+ActivateVersion, SetRouting, GetModelStats, Delete*, RepositoryDrift,
+Upload/DownloadModel, and the config RPCs) runs on a **separate bind**, both
+admin channels require an **API key**, and control-plane mutations emit a
+**structured audit log**.
 
 [中文版](README_zh.md)
 

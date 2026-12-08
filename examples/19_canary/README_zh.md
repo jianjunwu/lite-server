@@ -8,7 +8,7 @@
 
 - `orchestration.models[].weights` —— 版本 `v1` 承接 20% 请求，`v2` 承接 80%。未列出的版本权重为 0。
 - `features.canary_override: true` —— 尊重 **`x-lite-version`** 请求头，客户端可以把请求钉到指定版本（用于 A/B 测试或灰度验证）。
-- **默认是 `canary_override: false`** —— 该头被忽略，客户端不能自行钉到金丝雀版本。仅在灰度/调试环境开启（配置变更见 [migration M3](../docs/migration.md)）。
+- **默认是 `canary_override: false`** —— 该头被忽略，客户端不能自行钉到金丝雀版本。仅在灰度/调试环境开启（配置变更见 [migration M3](../../docs/migration.md)）。
 
 ## 目录结构
 

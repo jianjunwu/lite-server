@@ -9,7 +9,7 @@ Requires the compiled `lite-server` Python package, `wrk`, and Python dependenci
 ```bash
 # Build and install lite-server from the project root
 maturin build --release
-pip install dist/lite_server-*.whl
+pip install dist/miraserver-*.whl
 
 # Install benchmark dependencies
 pip install litserve pyyaml
@@ -37,11 +37,11 @@ python benchmarks/scripts/compare.py --workers 1 2 4 --concurrency 1 4 16 64 --p
 python benchmarks/scripts/compare.py --model sleep_model --workers 1 2 4 --concurrency 1 4 16 64 --plot
 ```
 
-## perf-smoke (P-PERF-a, self-contained)
+## perf-smoke (self-contained)
 
-Zero-external-tool smoke of the key paths (HTTP/gRPC unary + SSE) — this is
-the §4.0.8 regression baseline harness. A local/manual measurement tool (not
-wired into CI; see docs/benchmark.md for why):
+Zero-external-tool smoke of the key paths (HTTP/gRPC unary + SSE) — the
+regression baseline harness. A local/manual measurement tool (not wired into
+CI; see docs/benchmark.md for why):
 
 ```bash
 cargo build --release

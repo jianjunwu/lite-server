@@ -5,9 +5,9 @@ Each example is a self-contained directory with its own model repository, README
 ## Prerequisites
 
 ```bash
-# Install lite-server (from wheel or source)
-pip install lite-server-*.whl
-# or
+# Install lite-server (from PyPI or source)
+pip install miraserver
+# or, from the repository root:
 pip install -e .
 
 # Install example dependencies (if any)
@@ -16,7 +16,7 @@ pip install pyyaml
 
 ## Run All Examples (one command)
 
-Verify every example starts and matches its README output — sequentially
+Verify examples 01–26 start and match their README output — sequentially
 (examples share port 8000, so they run one at a time):
 
 ```bash
@@ -28,7 +28,12 @@ python run_all.py           # from the examples/ directory
 
 This starts each example's server, waits for readiness, checks the README
 behavior, then shuts it down cleanly — printing a `PASS`/`FAIL` summary and
-exiting non-zero if any example fails. Run a subset by name:
+exiting non-zero if any example fails.
+
+`run_all.py` covers examples 01–26. Examples 27–29 are run manually:
+27 (`vllm`) needs a GPU and the `vllm` package, 28 (`openai_typed`) is not
+wired into the runner, and 29 (`rust_worker`) needs `cargo` to build its
+backend. Their READMEs contain the exact commands. Run a subset by name:
 
 ```bash
 python run_all.py 01_basic 03_streaming 13_bidi_streaming

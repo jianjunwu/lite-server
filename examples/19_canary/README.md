@@ -14,7 +14,7 @@ requests to a version with the `x-lite-version` header.
   A/B tests or pre-release verification).
 - **Default is `canary_override: false`** — the header is ignored and clients
   cannot self-pin onto a canary version. Enable it only in gray/debug
-  environments (config [migration M3](../docs/migration.md)).
+  environments (config [migration M3](../../docs/migration.md)).
 
 ## Layout
 

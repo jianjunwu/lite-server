@@ -88,8 +88,8 @@ Each cell `rps / p99(ms)`; `lite/Lit` = lite-server ÷ LitServe throughput. All 
 
 ```bash
 # Prerequisites: build the release wheel + core binary
-maturin build --release                      # → target/wheels/lite_server-*.whl
-uv pip install --force-reinstall --no-deps target/wheels/lite_server-*.whl
+maturin build --release                      # → target/wheels/miraserver-*.whl
+uv pip install --force-reinstall --no-deps target/wheels/miraserver-*.whl
 cargo build --release                        # → target/release/lite-server-core
 
 # Aligned config (--threads 1): run echo / 1ms

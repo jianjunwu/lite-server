@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Performance baseline runner for lite-server (phase-3 of the 0.7.7 plan).
+"""Performance baseline runner for lite-server.
 
 Runs the echo model (zero compute) at fixed concurrency tiers against the
 core binary and/or the Python CLI, samples server-process-tree RSS while wrk

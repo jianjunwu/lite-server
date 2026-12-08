@@ -293,7 +293,7 @@ RUST_LOG=warn,lite_server::audit=info
 RUST_LOG=lite_server::audit=info
 ```
 
-完整字段表见 [observability.md](../../observability.md)（en，无 zh 镜像）。
+完整字段表见 [observability.md](../observability.md)（en，无 zh 镜像）。
 
 ## CORS
 
@@ -454,7 +454,7 @@ startup_timeout: 60.0          # 等待 worker "ready" 握手的最大秒数；�
 respawn_max_retries: 2         # respawn 失败（超时/崩溃/spawn 错误）后的重试次数，之后该 slot
                                # 保持不可用；退避从 2s 起翻倍。0 = 不重试
 health_check_timeout: 5.0      # 单次健康探测超时秒数
-health_check_kill_threshold: 0 # [实验性] 连续探测失败达到此次数后杀死并重启 worker（0 = 从不）；respawn 有已知缺陷（inference-queue 客户端快照变孤儿、死 slot 卫生），0.9 修复
+health_check_kill_threshold: 0 # 连续探测失败达到此次数后杀死并 respawn worker（0 = 禁用）；达到阈值时杀死并复用其绑定的 ZMQ 套接字启动替代进程
 worker_kill_timeout: 10.0      # 优雅停止预算：卸载/关闭时 worker 收到 stop 消息后须在此秒数内
                                # 运行完 teardown() 并退出，否则被 SIGKILL；兼作杀死后等待 OS 回收的秒数
 

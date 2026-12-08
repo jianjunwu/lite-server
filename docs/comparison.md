@@ -56,7 +56,7 @@
 | Outlier detection | Envoy-style auto-eject | No | No | No | No |
 | Request retry | Up to 3 retries on different workers | No | No | No | Configurable |
 | Worker recycling | max_requests auto-restart with jitter | No | No | No | No |
-| Hung-worker detection | ZMQ health probe + auto respawn | No | No | No | Replica health check + auto-restart |
+| Hung-worker detection | ZMQ health probe + opt-in respawn (`health_check_kill_threshold`) | No | No | No | Replica health check + auto-restart |
 | Lifecycle hooks | Shell + HTTP callbacks (ready/exit/error) | No | No | on_startup / on_shutdown | __init__ / reconfigure / on_shutdown |
 | Per-request timeout | Yes (configurable) | Yes | Yes | Yes | Yes |
 | Health checks | Deep (worker + model status) | Basic | Basic | Basic | Basic |

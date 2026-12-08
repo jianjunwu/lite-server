@@ -37,10 +37,11 @@ Choose Python (`LitAPI`, see [model-authoring.md](model-authoring.md)) when:
 - You want config-declared callbacks (`callbacks:` class paths in
   `config.yaml`) — Rust callbacks are registered statically in code.
 
-Constraints that apply to both: workers are supervised subprocesses
-(auto-restart on crash, heartbeat kills, `max_requests` rolling restarts),
-and inference stays in the worker — neither backend may add an inference
-HTTP layer of its own.
+Constraints that apply to both: workers are supervised subprocesses. A crash
+marks the slot dead and routes around it without an automatic respawn;
+`health_check_kill_threshold > 0` enables kill-and-respawn self-healing, and
+`max_requests` provides rolling recycling. Inference stays in the worker —
+neither backend may add an inference HTTP layer of its own.
 
 ## Architecture and process model
 
@@ -1063,9 +1064,10 @@ tracing::warn!(request_id = %ctx.meta.request_id, "slow request");
   (crash/OOM, health-check SIGKILL) — never put must-not-lose persistence
   there.
 - **Panics** are contained at the request boundary: the client receives an
-  explicit internal error and the worker keeps serving (the supervisor owns
-  process-level crash recovery). Panics are not a control-flow mechanism —
-  return `BackendError` instead.
+  explicit internal error and the worker keeps serving. A process-level crash
+  is not auto-respawned by the supervisor; recovery is opt-in through
+  `health_check_kill_threshold > 0` or a rolling `max_requests` recycle.
+  Panics are not a control-flow mechanism — return `BackendError` instead.
 
 ## Runtime guarantees
 

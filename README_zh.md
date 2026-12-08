@@ -37,7 +37,7 @@
 | | 特性 | 对你意味着什么 |
 |---|------|--------------|
 | **快** | Rust HTTP 内核 (axum/tokio)、零拷贝数据路径、自适应 batching | 比纯 Python 方案吞吐更高、延迟更低 |
-| **稳** | 异常检测、心跳检测、自动重启、生命周期钩子 | Worker 自动发现卡死并重启，不用人工盯 |
+| **稳** | 异常检测、心跳检测、生命周期钩子 | 发现卡死或失败的 worker 并绕过；kill+respawn 自愈为显式开启 |
 | **简** | `pip install`，写一个 `model.py` 就能上线 | 不用 Docker、不用 Java、不用编译 C++ |
 | **灵** | 热重载、多版本、ensemble DAG 编排 | A/B 测试、灰度发布、多模型流水线一站搞定 |
 | **明** | Prometheus 指标、时间线、告警 | 生产环境一目了然，不用猜 |
@@ -49,8 +49,8 @@
 # 1. 安装
 pip install miraserver
 
-# 2. 脚手架创建项目
-python -m lite_server init my_project --template empty
+# 2. 脚手架创建项目（默认使用 Python LitAPI 模板）
+python -m lite_server init my_project
 cd my_project
 
 # 3. 启动服务
@@ -65,7 +65,10 @@ curl -X POST http://localhost:8000/v2/models/my_model/infer \
 # => {"output": 42}
 ```
 
-目前仅提供 `empty` 模板。使用 `--wizard` 进入交互式项目设置。
+`init` 默认使用 `python` 模板（生成 `LitAPI` 模型、`server.yaml`、
+`model_repo/` 与请求脚本）。使用 `--template rust` 生成原生 Rust `Backend`
+worker 项目，或使用 `--wizard` 进入交互式设置。详见
+[CLI 参考](docs/zh/cli.md)。
 
 ## 功能特性
 
@@ -101,7 +104,7 @@ curl -X POST http://localhost:8000/v2/models/my_model/infer \
 - **请求重试** — 失败请求自动重试到其他 worker（最多 3 次）
 - **最小负载路由** — 请求发给当前最空闲的 worker
 - **最大请求数回收** — 处理 N 个请求后自动重启 worker，支持抖动防止惊群效应
-- **心跳检测** — 定期 ZMQ 探测检测卡死 worker，自动杀死并重启
+- **心跳检测** — 定期 ZMQ 探测检测卡死 worker；仅当 `health_check_kill_threshold > 0`（默认 `0` = 禁用）时才杀死并 respawn
 - **生命周期钩子** — worker 就绪/退出/异常时触发 shell 命令或 HTTP 回调，便于告警和可观测
 - **单请求超时** — 硬超时防止卡死请求阻塞队列
 
@@ -131,7 +134,7 @@ curl -X POST http://localhost:8000/v2/models/my_model/infer \
 
 ### 运维
 
-- **Admin gRPC 服务** — 独立绑定上的 11 个 RPC（GetInfo、ListModels、Load/Unload/Reload、ActivateVersion、SetRouting、GetModelStats 等）
+- **Admin gRPC 服务** — 独立绑定上的 21 个 RPC（GetInfo、ListModels、Load/Unload/Reload、ActivateVersion、SetRouting、GetModelStats、Delete*、RepositoryDrift、Upload/Download、配置类等，见 `src/proto/liteserver.proto`）
 - **Unix 域套接字** — HTTP（`server.host: unix:...`）与 gRPC（`grpc.host` / `grpc.admin_bind`），支持 `socket_mode` 控制
 - **KEDA / 自动扩缩容集成** — vLLM 兼容指标命名空间（`{ns}:total_queued_requests`、`kv_cache_utilization`）+ ScaledObject 配方
 - **优雅停机** — 排空在途请求、503 排空门禁、限窗强制刷出的遥测
@@ -148,7 +151,9 @@ pip install miraserver-<version>-cp310-abi3-<platform>.whl
 
 ### 从源码编译
 
-需要较新的 stable Rust 工具链（CI 使用 `stable`）和 Python >= 3.10。
+需要 Python >= 3.10、系统 `libzmq`（`brew install zeromq` /
+`libzmq3-dev`）、`protoc` >= 3.15，以及
+[`rust-toolchain.toml`](rust-toolchain.toml) 中固定的 Rust 工具链。
 
 ```bash
 pip install maturin
@@ -186,6 +191,11 @@ maturin build --release  # 发布 wheel
 | 22 | [warmup](examples/22_warmup/) | 模型预热 + 就绪状态机 |
 | 23 | [advanced_routing](examples/23_advanced_routing/) | sequence_id 粘性 + DecoupledInfer 1:N |
 | 24 | [proxy_security](examples/24_proxy_security/) | 可信代理客户端 IP、CORS、WebSocket Origin 门禁 |
+| 25 | [kserve_v2](examples/25_kserve_v2/) | KServe V2 数据面 + Triton Binary 扩展（`tritonclient` e2e） |
+| 26 | [openai_compact](examples/26_openai_compact/) | OpenAI 兼容子集（已弃用的 `helpers.openai` 翻译路径） |
+| 27 | [vllm](examples/27_vllm/) | vLLM `AsyncLLMEngine` 服务（需 GPU + `pip install vllm`；不在 `run_all.py` 中） |
+| 28 | [openai_typed](examples/28_openai_typed/) | 一等类型化 `ChatAPI`（`ChatResponse`/`ChatChunk`） |
+| 29 | [rust_worker](examples/29_rust_worker/) | 原生 Rust `Backend` worker（需 cargo；不在 `run_all.py` 中） |
 
 详见 [examples/README.md](examples/README.md) 获取学习路径和使用说明。
 
@@ -291,7 +301,7 @@ lite-server 用 Rust HTTP 内核（axum/tokio）替代了 Python 的 uvicorn，�
 使用激活/停用 API：`POST /v2/models/{name}/versions/{v}/activate`。详见 [examples/04_multi_version](examples/04_multi_version/)。
 
 **Q: Worker 崩溃了怎么办？**
-Worker 会自动重启。正在处理的请求会自动重试到其他 worker（最多 3 次）。异常检测会剔除不健康的 worker。心跳探测能发现卡死进程并触发自动重启。生命周期钩子在退出/异常时触发，便于告警。
+崩溃的 worker 会被标记为 dead 并移出调度；在途请求快速失败，可重试请求会转到其他 worker（最多 3 次）。崩溃**不会**自动 respawn 进程：配置 `health_check_kill_threshold > 0` 可启用 kill+respawn 自愈，或用 `max_requests` 做滚动回收。异常检测会剔除不健康的 worker。生命周期钩子在退出/异常时触发，便于告警。
 
 ## 多平台支持
 

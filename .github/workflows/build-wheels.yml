@@ -410,7 +410,10 @@ jobs:
 
   release:
     name: Release
-    needs: [get-version, build-wheels]
+    # Gate the irreversible publish step on the same-workflow test jobs, so a
+    # tag run can only release wheels whose Rust, flaky, Python, and protobuf
+    # gencode checks all passed.
+    needs: [get-version, build-wheels, cargo-test, cargo-test-flaky, python-test, proto-smoke]
     runs-on: ubuntu-24.04
     # Manual approval gate: tag pushes still auto-build all wheels, but the
     # GitHub Release is NOT created until a reviewer approves this job. Bound

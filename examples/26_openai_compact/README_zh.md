@@ -6,6 +6,10 @@ embeddings、模型列表 — 由 LitAPI 模型通过 `lite_server.helpers.opena
 
 [English](README.md)
 
+> **已弃用路径。** `lite_server.helpers.openai` 在 0.9.0 中已弃用。
+> 新模型应直接实现 `ChatAPI`；参见
+> [28_openai_typed](../28_openai_typed/) 与 `docs/migration.md` M12。
+
 ## 核心概念
 
 server 对 `/v1` **薄透传**(仅解析 `model`/`stream` 两字段用于路由与

@@ -1,6 +1,10 @@
-# 21. Admin API 与安全（P6 / P7）
+# 21. Admin API 与安全
 
-**Admin gRPC 服务**（11 个 RPC：GetInfo、ListModels、ListVersions、ModelReady、ModelHealth、LoadModel、UnloadModel、ReloadModel、ActivateVersion、SetRouting、GetModelStats）运行在**独立绑定**上，两条 admin 通道都要求 **API key**，控制面变更会写**结构化审计日志**。
+**Admin gRPC 服务**（21 个 RPC，含 GetInfo、ListModels、ListVersions、
+ModelReady、ModelHealth、Load/Unload/ReloadModel、ActivateVersion、
+SetRouting、GetModelStats、Delete*、RepositoryDrift、Upload/DownloadModel
+以及配置类 RPC）运行在**独立绑定**上，两条 admin 通道都要求 **API key**，
+控制面变更会写**结构化审计日志**。
 
 [English](README.md)
 

@@ -24,7 +24,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 rust-version = "1.85"
 
 [workspace.dependencies]
@@ -79,7 +79,8 @@ class WorkspaceGateTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         (self.root / "Cargo.toml").write_text(WORKSPACE, encoding="utf-8")
         (self.root / "pyproject.toml").write_text(
-            '[project]\nversion = "0.1.0"\n', encoding="utf-8"
+            '[project]\nversion = "0.1.0"\nlicense = {text = "MIT"}\n',
+            encoding="utf-8",
         )
         crate = self.root / "crates" / "internal"
         crate.mkdir(parents=True)
@@ -127,6 +128,13 @@ class WorkspaceGateTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertTrue(any("pyproject" in error for error in self.errors()))
+
+    def test_license_must_match_pyproject(self):
+        (self.root / "pyproject.toml").write_text(
+            '[project]\nversion = "0.1.0"\nlicense = {text = "Apache-2.0"}\n',
+            encoding="utf-8",
+        )
+        self.assertTrue(any("license" in error for error in self.errors()))
 
     def add_member(self, workspace: str, relative: str, manifest: str):
         (self.root / "Cargo.toml").write_text(workspace, encoding="utf-8")

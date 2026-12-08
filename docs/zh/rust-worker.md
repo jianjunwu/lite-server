@@ -35,9 +35,10 @@ Rust 方法，线路语义一致。
 - 想用配置声明的回调（`config.yaml` 里的 `callbacks:` 类路径）——Rust
   回调是在代码里静态注册的。
 
-两种后端共有的约束：worker 是受监管子进程（崩溃自动重启、心跳kill、
-`max_requests` 滚动重启），且推理留在 worker 内——任何后端都不得在 worker
-里自行增加推理 HTTP 层。
+两种后端共有的约束：worker 是受监管子进程。崩溃会把 slot 标记为 dead 并
+绕过它，不会自动 respawn；`health_check_kill_threshold > 0` 启用
+kill+respawn 自愈，`max_requests` 提供滚动回收。推理留在 worker 内——任何
+后端都不得在 worker 里自行增加推理 HTTP 层。
 
 ## 架构与进程模型
 
@@ -977,8 +978,9 @@ tracing::warn!(request_id = %ctx.meta.request_id, "slow request");
   一样，kill（崩溃/OOM、健康检查 SIGKILL）不会运行 `teardown()`——
   不要把不可丢失的持久化逻辑放在里面。
 - **panic** 在请求边界被拦截：客户端收到明确的 internal 错误，worker
-  继续服务（进程级崩溃恢复由 supervisor 负责）。panic 不是控制流机制——
-  请返回 `BackendError`。
+  继续服务。进程级崩溃不由 supervisor 自动 respawn；恢复需显式启用
+  `health_check_kill_threshold > 0`，或通过 `max_requests` 滚动回收。
+  panic 不是控制流机制——请返回 `BackendError`。
 
 ## 运行时保证
 

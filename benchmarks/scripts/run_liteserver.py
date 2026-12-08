@@ -181,7 +181,7 @@ def main() -> int:
         if lite_server is None:
             print(
                 "ERROR: 'lite-server' command not found. "
-                "Install the package first: maturin build --release && pip install dist/lite_server-*.whl",
+                "Install the package first: maturin build --release && pip install dist/miraserver-*.whl",
                 file=sys.stderr,
             )
             return 1

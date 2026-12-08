@@ -349,10 +349,11 @@ lite-server-core (main process)
 
 - Each worker is an independent Python subprocess
 - Workers communicate with the core via ZMQ PAIR sockets (UDS on Unix, TCP on Windows)
-- Workers are automatically restarted on crash
+- A worker that exits unexpectedly is marked dead and taken out of routing; in-flight requests fail fast and the process is not automatically respawned
+- `health_check_kill_threshold > 0` (default `0` = disabled) is the kill-and-respawn self-healing path: repeated probe failures kill the worker and start a replacement on the same bound ZMQ socket
 - `max_requests` triggers per-worker rolling restarts (siblings keep serving) to prevent memory leaks
-- Outlier detection ejects unhealthy workers (Envoy-style consecutive error counting)
-- Heartbeat probing detects stuck workers and auto-restarts them
+- Outlier detection ejects unhealthy workers (Envoy-style consecutive error counting); ejected workers return after the ejection backoff
+- Heartbeat probing detects stuck workers and drives the opt-in kill escalation above
 - Worker lifecycle hooks (shell commands + HTTP callbacks): `on_ready`, `on_exit`, `on_error`
 - Python Callback lifecycle hooks: `before_setup` / `after_setup` / `before_teardown` / `after_teardown` (exception-isolated, failures never propagated)
 - Weighted routing enables canary deployments (multi-version traffic splitting)
