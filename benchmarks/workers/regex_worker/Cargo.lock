@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "ids"
-version = "0.9.0-rc1"
+version = "0.9.0-rc2"
 
 [[package]]
 name = "indexmap"
@@ -382,7 +382,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lite-server-worker"
-version = "0.9.0-rc1"
+version = "0.9.0-rc2"
 dependencies = [
  "tracing",
  "worker-backend",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "worker-backend"
-version = "0.9.0-rc1"
+version = "0.9.0-rc2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "worker-protocol"
-version = "0.9.0-rc1"
+version = "0.9.0-rc2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "worker-runtime"
-version = "0.9.0-rc1"
+version = "0.9.0-rc2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1136,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "worker-sdk"
-version = "0.9.0-rc1"
+version = "0.9.0-rc2"
 dependencies = [
  "async-trait",
  "bytes",
