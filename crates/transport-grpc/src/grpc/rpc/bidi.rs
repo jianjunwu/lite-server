@@ -5,11 +5,12 @@
 
 use super::worker_request_meta;
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
-use crate::grpc::auth::{enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc};
+use crate::grpc::auth::{
+    enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc, require_model_version_grpc,
+};
 use crate::grpc::canary::{canary_pin, resolve_bidi_version};
 use crate::grpc::error::{
-    app_error_to_grpc_status, err, error_type_to_grpc_code, grpc_code_to_status_family,
-    model_error_status, try_parse_model_error,
+    app_error_to_grpc_status, err, grpc_code_to_status_family, stream_error_status,
 };
 use crate::grpc::interceptor;
 use crate::grpc::GrpcService;
@@ -133,7 +134,15 @@ impl GrpcService {
                             &model_name,
                             &grpc_metadata,
                             &open.headers,
-                        )?;
+                        )
+                        .map_err(|s| {
+                            gate_unknown_model_grpc(
+                                &self.registry,
+                                &grpc_metadata,
+                                &open.headers,
+                                s,
+                            )
+                        })?;
 
                         // version="" resolves as: canary pin (when the switch is
                         // on) → weighted routing pick → active version; stamps
@@ -160,20 +169,25 @@ impl GrpcService {
                         // the model is missing, not ready, or fine (auth first,
                         // then rate limit). Unary `infer` parity.
                         // Auth: metadata first, then BidiOpen.headers.
-                        if let Some(mv) = self.registry.get(&model_name, Some(&resolved_version)) {
-                            enforce_auth_grpc(
-                                mv.policies.auth.as_ref(),
-                                &grpc_metadata,
-                                &open.headers,
-                            )?;
-                            // bidi key="ip": all bidi requests share one bucket.
-                            enforce_grpc_rate_limit(
-                                &self.rate_limiter,
-                                mv.policies.rate_limit.as_ref(),
-                                &model_name,
-                                &client_ip,
-                            )?;
-                        }
+                        let mv = require_model_version_grpc(
+                            &self.registry,
+                            &grpc_metadata,
+                            &open.headers,
+                            &model_name,
+                            &resolved_version,
+                        )?;
+                        enforce_auth_grpc(
+                            mv.policies.auth.as_ref(),
+                            &grpc_metadata,
+                            &open.headers,
+                        )?;
+                        // bidi key="ip": all bidi requests share one bucket.
+                        enforce_grpc_rate_limit(
+                            &self.rate_limiter,
+                            mv.policies.rate_limit.as_ref(),
+                            &model_name,
+                            &client_ip,
+                        )?;
 
                         if !self.registry.is_ready(&model_name, Some(&resolved_version)) {
                             return Err(err(Status::unavailable(format!(
@@ -803,19 +817,7 @@ impl GrpcService {
                     }
                     Some(pb::stream_response::Payload::Error(ref e)) => {
                         reason = crate::metrics::prometheus::StreamCloseReason::Error;
-                        let grpc_err = match serde_json::from_str::<serde_json::Value>(&e.message) {
-                            Ok(val) => {
-                                if let Some(parsed) = try_parse_model_error(&val) {
-                                    err(model_error_status(
-                                        error_type_to_grpc_code(&parsed.error_type),
-                                        &parsed,
-                                    ))
-                                } else {
-                                    err(Status::internal(e.message.clone()))
-                                }
-                            }
-                            Err(_) => err(Status::internal(e.message.clone())),
-                        };
+                        let grpc_err = stream_error_status(&e.message);
                         stream_family = grpc_code_to_status_family(grpc_err.code());
                         // Terminal: tonic's encode layer stops polling at the
                         // first Err item, so nothing may follow it on this

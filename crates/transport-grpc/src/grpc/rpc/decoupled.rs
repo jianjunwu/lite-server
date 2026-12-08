@@ -6,11 +6,12 @@
 //! differ from stream_infer.
 
 use super::worker_request_meta;
-use crate::grpc::auth::{enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc};
+use crate::grpc::auth::{
+    enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc, require_model_version_grpc,
+};
 use crate::grpc::canary::canary_pin;
 use crate::grpc::error::{
-    app_error_to_grpc_status, err, error_type_to_grpc_code, grpc_code_to_status_family,
-    model_error_status, try_parse_model_error,
+    app_error_to_grpc_status, err, grpc_code_to_status_family, stream_error_status,
 };
 use crate::grpc::interceptor;
 use crate::grpc::GrpcService;
@@ -71,7 +72,9 @@ impl GrpcService {
                 model_name,
                 &grpc_metadata,
                 &req.headers,
-            )? {
+            )
+            .map_err(|s| gate_unknown_model_grpc(&self.registry, &grpc_metadata, &req.headers, s))?
+            {
                 Some(pin) => pin,
                 None => self
                     .registry
@@ -97,28 +100,33 @@ impl GrpcService {
         // ready, or fine (auth first, then rate limit). Unary `infer` parity.
         // The ensemble-contract rejection rides along: it is a client-contract
         // error, independent of readiness.
-        if let Some(mv) = self.registry.get(model_name, Some(&resolved_version)) {
-            // The policy gates run BEFORE the model-type check — an
-            // unauthenticated probe must not learn that a model is an
-            // ensemble, and the rate-limit bucket is consulted for every
-            // request (unary `infer` parity).
-            enforce_auth_grpc(mv.policies.auth.as_ref(), &grpc_metadata, &req.headers)?;
-            enforce_grpc_rate_limit(
-                &self.rate_limiter,
-                mv.policies.rate_limit.as_ref(),
-                model_name,
-                &client_ip,
-            )?;
-            // An ensemble has no workers — DecoupledInfer has no
-            // ensemble branch (the target matrix does not list it), so
-            // fail with the friendly InvalidArgument instead of falling
-            // through to the misleading "no workers available".
-            if mv.model_type == crate::registry::types::ModelType::Ensemble {
-                return Err(err(Status::invalid_argument(format!(
-                    "model {model_name} is an ensemble — DecoupledInfer is not \
-                     supported for ensembles; use StreamInfer or BidiStream"
-                ))));
-            }
+        let mv = require_model_version_grpc(
+            &self.registry,
+            &grpc_metadata,
+            &req.headers,
+            model_name,
+            &resolved_version,
+        )?;
+        // The policy gates run BEFORE the model-type check — an
+        // unauthenticated probe must not learn that a model is an
+        // ensemble, and the rate-limit bucket is consulted for every
+        // request (unary `infer` parity).
+        enforce_auth_grpc(mv.policies.auth.as_ref(), &grpc_metadata, &req.headers)?;
+        enforce_grpc_rate_limit(
+            &self.rate_limiter,
+            mv.policies.rate_limit.as_ref(),
+            model_name,
+            &client_ip,
+        )?;
+        // An ensemble has no workers — DecoupledInfer has no
+        // ensemble branch (the target matrix does not list it), so
+        // fail with the friendly InvalidArgument instead of falling
+        // through to the misleading "no workers available".
+        if mv.model_type == crate::registry::types::ModelType::Ensemble {
+            return Err(err(Status::invalid_argument(format!(
+                "model {model_name} is an ensemble — DecoupledInfer is not \
+                 supported for ensembles; use StreamInfer or BidiStream"
+            ))));
         }
 
         if !self.registry.is_ready(model_name, Some(&resolved_version)) {
@@ -398,19 +406,7 @@ impl GrpcService {
                     }
                     Some(pb::stream_response::Payload::Error(ref e)) => {
                         reason = crate::metrics::prometheus::StreamCloseReason::Error;
-                        let grpc_err = match serde_json::from_str::<serde_json::Value>(&e.message) {
-                            Ok(val) => {
-                                if let Some(parsed) = try_parse_model_error(&val) {
-                                    err(model_error_status(
-                                        error_type_to_grpc_code(&parsed.error_type),
-                                        &parsed,
-                                    ))
-                                } else {
-                                    err(Status::internal(e.message.clone()))
-                                }
-                            }
-                            Err(_) => err(Status::internal(e.message.clone())),
-                        };
+                        let grpc_err = stream_error_status(&e.message);
                         stream_family = grpc_code_to_status_family(grpc_err.code());
                         // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.
                         let _ = tokio::time::timeout(

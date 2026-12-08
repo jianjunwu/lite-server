@@ -145,6 +145,38 @@ pub(super) fn model_error_status(code: tonic::Code, parsed: &ParsedModelError) -
     )
 }
 
+/// Map a worker StreamError frame to a terminal gRPC status.
+///
+/// Structured `HTTPException` payloads keep their author-authored message and
+/// code mapping. Unstructured payloads are raw exception text: sanitize them
+/// exactly like the unary face does (`AppError::WorkerCrashed` → Internal +
+/// the static public message) so a streaming path cannot echo internals that
+/// the unary path withholds. The raw text is logged server-side.
+pub(super) fn stream_error_status(message: &str) -> Status {
+    let status = match serde_json::from_str::<serde_json::Value>(message) {
+        Ok(val) => match try_parse_model_error(&val) {
+            Some(parsed) => {
+                model_error_status(error_type_to_grpc_code(&parsed.error_type), &parsed)
+            }
+            None => sanitized_worker_status(message),
+        },
+        Err(_) => sanitized_worker_status(message),
+    };
+    // Streamed transient errors (worker_recycling / service_unavailable)
+    // carry the same backoff hint as their unary counterparts.
+    let status = if status.code() == tonic::Code::Unavailable {
+        with_retry_after(status, 1)
+    } else {
+        status
+    };
+    err(status)
+}
+
+fn sanitized_worker_status(message: &str) -> Status {
+    tracing::error!(worker_error = %message, "worker stream error");
+    app_error_to_grpc_status(&AppError::WorkerCrashed(message.to_string()))
+}
+
 /// Whether a gRPC status code is a client-class error. Mirrors the
 /// HTTP 4xx/5xx split in error.rs: client-class codes log at info, server
 /// faults at error. ResourceExhausted (429) is client-class so a saturated
@@ -661,6 +693,42 @@ mod audit_tests {
             super::error_type_to_grpc_code("worker_recycling"),
             tonic::Code::Unavailable,
             "worker_recycling is a retryable transient eviction (Q3 parity), not Internal"
+        );
+    }
+
+    #[test]
+    fn unstructured_stream_error_matches_the_unary_sanitization() {
+        let status = super::stream_error_status("secret internal detail");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(
+            status.message(),
+            AppError::WorkerCrashed("x".into()).client_message(),
+            "streaming must withhold the same detail as unary"
+        );
+        assert!(!status.message().contains("secret internal detail"));
+    }
+
+    #[test]
+    fn structured_stream_error_keeps_the_author_message_and_code() {
+        let status = super::stream_error_status(
+            r#"{"error":{"type":"invalid_request_error","message":"bad input"}}"#,
+        );
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "[invalid_request_error] bad input");
+    }
+
+    #[test]
+    fn transient_stream_error_carries_retry_after() {
+        let status = super::stream_error_status(
+            r#"{"error":{"type":"worker_recycling","message":"evicted"}}"#,
+        );
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            status
+                .metadata()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
         );
     }
 

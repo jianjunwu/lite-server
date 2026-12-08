@@ -77,6 +77,26 @@ pub(super) fn gate_unknown_model_grpc(
     }
 }
 
+/// Resolve a resolved (model, version) pair, gating the NotFound behind the
+/// unknown-model auth gate. A nonexistent explicit version must be
+/// indistinguishable from a nonexistent model for an unauthenticated probe.
+pub(super) fn require_model_version_grpc(
+    registry: &crate::registry::ModelRegistry,
+    metadata: &MetadataMap,
+    headers: &HashMap<String, String>,
+    model_name: &str,
+    version: &str,
+) -> Result<crate::registry::types::ModelVersion, Status> {
+    registry.get(model_name, Some(version)).ok_or_else(|| {
+        err(gate_unknown_model_grpc(
+            registry,
+            metadata,
+            headers,
+            Status::not_found(format!("{model_name} version {version} not found")),
+        ))
+    })
+}
+
 /// gRPC rate limiting (matching HTTP `enforce_rate_limit`): the policy comes
 /// from `ModelVersion.policies.rate_limit`; `key=="ip"` uses the sanitized
 /// client_ip, otherwise the `/predict` route scope (all inferences for the same

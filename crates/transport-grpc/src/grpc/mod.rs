@@ -1196,9 +1196,8 @@ fn http2_keepalive_params(cfg: &crate::config::GrpcConfig) -> Option<(Duration, 
 mod test_workers;
 
 #[cfg(test)]
-mod tests {
-    include!("grpc_extra_tests.rs");
-}
+#[path = "grpc_extra_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 mod request_metrics_tests {
@@ -1217,6 +1216,8 @@ mod request_metrics_tests {
     use prost::Message;
     use std::collections::HashMap;
     use tokio::sync::{mpsc, oneshot};
+
+    include!("security_regression_tests.rs");
 
     // --- handler-level metric recording ---
 
@@ -2987,7 +2988,7 @@ mod request_metrics_tests {
             .expect("terminal item within 3s")
             .expect("stream yields the terminal error");
         let status = first.expect_err("first item must be the error status");
-        assert_eq!(status.message(), "boom");
+        assert_eq!(status.message(), "service temporarily unavailable");
 
         let rest = tokio::time::timeout(Duration::from_secs(3), async {
             let mut items = Vec::new();

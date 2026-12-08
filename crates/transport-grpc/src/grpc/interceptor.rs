@@ -499,12 +499,14 @@ mod tests {
 
     /// Text guard: gRPC error returns always go through the `err()` graded
     /// logging helper (client-class → info!, others → error!), and streaming
-    /// paths use the same form as unary. This test asserts every
-    /// `model_error_status(` call is wrapped in `err(`. Calls inside error.rs
-    /// are internal Status-constructor use and are out of scope for this guard.
+    /// paths use the same form as unary. Inline `model_error_status(` calls
+    /// must stay wrapped in `err(`; the streaming paths instead call the
+    /// shared `stream_error_status` helper, which must itself route through
+    /// `err(`. Definitions and tests inside error.rs are out of scope.
     #[test]
     fn streaming_model_errors_go_through_graded_logging() {
-        let mut total_calls = 0usize;
+        let mut unary_calls = 0usize;
+        let mut streaming_calls = 0usize;
         for (name, src) in HANDLER_SOURCES {
             let boundary = src.find("#[cfg(test)]").unwrap_or(src.len());
             let prod = &src[..boundary];
@@ -521,18 +523,35 @@ mod tests {
                 })
                 .map(|(i, l)| format!("{name}:{}: {}", i + 1, l.trim()))
                 .collect();
-            total_calls += prod.matches("model_error_status(").count();
+            unary_calls += prod.matches("model_error_status(").count();
+            streaming_calls += prod.matches("stream_error_status(").count();
             assert!(
                 unguarded.is_empty(),
-                "结构化 model error 必须经 err() 分级日志，未包裹: {unguarded:?}"
+                "structured model errors must go through err() graded logging, unguarded: {unguarded:?}"
             );
         }
-        // Anti-no-op assertion: the guard must actually find call sites (one
-        // each in infer/stream/bidi/decoupled today); otherwise a file move
-        // could silently disable the guard unnoticed.
+
+        // Anti-no-op assertion: the streaming paths (stream/bidi/decoupled)
+        // must all call the shared helper, and the helper must grade-log.
         assert!(
-            total_calls >= 4,
-            "护栏空转：仅扫到 {total_calls} 处 model_error_status( 调用，应 >=4"
+            streaming_calls >= 3,
+            "guard found only {streaming_calls} stream_error_status( call sites, expected >=3"
+        );
+        let error_src = include_str!("error.rs");
+        let boundary = error_src.find("#[cfg(test)]").unwrap_or(error_src.len());
+        let error_prod = &error_src[..boundary];
+        let helper_start = error_prod
+            .find("fn stream_error_status(")
+            .expect("stream_error_status helper must exist");
+        let helper = &error_prod[helper_start..];
+        let helper_end = helper.find("\n}\n").expect("helper body must be delimited");
+        assert!(
+            helper[..helper_end].contains("err("),
+            "stream_error_status must route through err() graded logging"
+        );
+        assert!(
+            unary_calls >= 1,
+            "guard found no unary model_error_status( call sites; a file move could silently disable it"
         );
     }
 }
