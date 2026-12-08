@@ -42,3 +42,7 @@ The Python metrics buffer remains per-worker rather than truly request-local. Dr
 - Python: 362 focused worker, route, unary, typed, streaming, and regression tests pass with one pre-existing skip.
 - Regression tests cover CB step/prefill panics, bidi and decoupled task panics, every decoupled terminal shape, close-hook panic after a terminal, request-context preservation, preprocess cancellation races, typed source cleanup, metrics drain, and blocked synchronous routes.
 - Architecture, file-size, comment-language, and Agent Notes gates pass.
+
+## Related
+
+[Inference hot-path integrity](2026-12-08-inference-hot-path-integrity.md) extends the same ownership rules to inline stream registration, typed OpenAI close notifications, bidi reorder-buffer overflow, batch metrics, and request payload ownership.
