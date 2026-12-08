@@ -16,40 +16,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import subprocess
 import tempfile
-from pathlib import Path
 
+from lite_server._bench_binary import find_binary, packaged_binary
 from lite_server.benchmark.benchmark import BenchmarkResult
 
 
 class RustBenchError(RuntimeError):
     """The Rust benchmark client could not be located or did not finish."""
-
-
-def find_binary() -> str | None:
-    """Return the first executable benchmark binary, or ``None``.
-
-    Resolution order: ``LITESERVER_BENCH_BIN``, ``PATH``, then the repository's
-    ``target/release`` and ``target/debug`` build outputs.
-    """
-    candidates: list[Path] = []
-    env_binary = os.environ.get("LITESERVER_BENCH_BIN")
-    if env_binary:
-        candidates.append(Path(env_binary))
-    on_path = shutil.which("lite-server-bench")
-    if on_path:
-        candidates.append(Path(on_path))
-    repo_root = Path(__file__).resolve().parents[3]
-    candidates.extend([
-        repo_root / "target" / "release" / "lite-server-bench",
-        repo_root / "target" / "debug" / "lite-server-bench",
-    ])
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
 
 
 def build_unary_spec(

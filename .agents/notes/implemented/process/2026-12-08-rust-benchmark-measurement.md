@@ -99,10 +99,14 @@ orders object keys alphabetically, rounding is half-away-from-zero rather than
 half-to-even, and an `"error": null` control frame renders as `"null"` rather
 than Python's `"None"`. These do not affect normal runs.
 
-Packaging is deliberately manual: the binary is not shipped in the Python
-wheel. It is found via `LITESERVER_BENCH_BIN`, `PATH`, or the repository's
-`target/release`/`target/debug` outputs. Remote tokenizer names and
-multi-process runs stay on Python; `--engine rust` reports those combinations
-as errors instead of silently downgrading. Two measurement implementations
-must stay in sync, so both engines remain covered by parity smokes and the
-Python suite.
+The platform-matched binary ships inside the release wheel as package data.
+`tools/stage_bench_binary.sh` builds it in the wheel job (inside the manylinux
+container on Linux) and copies it to `python/lite_server/bin/`; maturin
+includes that path, and the wheel also installs a `lite-server-bench` console
+shim. Resolution order is `LITESERVER_BENCH_BIN`, the packaged binary, `PATH`,
+then the repository's `target/release`/`target/debug` outputs. `--engine auto`
+is the CLI default and falls back to Python when the binary or mode is
+unavailable; remote tokenizer names and multi-process runs stay on Python, and
+`--engine rust` reports those combinations as errors instead of silently
+downgrading. Two measurement implementations must stay in sync, so both
+engines remain covered by parity smokes and the Python suite.

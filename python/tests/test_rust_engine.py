@@ -16,6 +16,7 @@ from lite_server.benchmark.benchmark import (
     BidiSessionMetrics,
     StreamMetrics,
 )
+import lite_server._bench_binary as bench_binary
 from lite_server.benchmark.rust_engine import (
     RustBenchError,
     build_bidi_spec,
@@ -1092,3 +1093,36 @@ class TestRunBenchmarkLevelRustBidi:
         assert result.bidi_metrics is not None
         assert result.bidi_metrics.sessions == 5
         assert result.bidi_metrics.transport == "ws"
+
+
+class TestPackagedBinary:
+    def test_resolves_binary_in_package_data(self, tmp_path, monkeypatch):
+        module = tmp_path / "lite_server" / "_bench_binary.py"
+        module.parent.mkdir(parents=True)
+        module.write_text("", encoding="utf-8")
+        name = "lite-server-bench.exe" if os.name == "nt" else "lite-server-bench"
+        binary = tmp_path / "lite_server" / "bin" / name
+        binary.parent.mkdir(parents=True)
+        binary.write_text("", encoding="utf-8")
+        os.chmod(binary, 0o755)
+
+        monkeypatch.setattr(bench_binary, "__file__", str(module))
+
+        assert bench_binary.packaged_binary() == str(binary)
+
+    def test_missing_package_data_returns_none(self, tmp_path, monkeypatch):
+        module = tmp_path / "lite_server" / "_bench_binary.py"
+        module.parent.mkdir(parents=True)
+        module.write_text("", encoding="utf-8")
+        monkeypatch.setattr(bench_binary, "__file__", str(module))
+
+        assert bench_binary.packaged_binary() is None
+
+
+def test_benchmark_help_defaults_engine_to_auto(capsys):
+    from lite_server import cli
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["benchmark", "--help"])
+    assert exc_info.value.code == 0
+    assert "default: auto" in capsys.readouterr().out

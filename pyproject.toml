@@ -9,7 +9,7 @@ description = "High-performance inference server (Rust core + Python workers)"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
-scripts = {lite-server = "lite_server.cli:main"}
+scripts = {lite-server = "lite_server.cli:main", lite-server-bench = "lite_server._bench_binary:main"}
 dependencies = [
     "pyyaml>=6.0",
     "pyzmq>=25.0",
@@ -70,7 +70,7 @@ python-source = "python"
 module-name = "_lite_server"
 bindings = "pyo3"
 features = ["python"]
-include = ["python/**/*.py", "python/**/*.yaml", "python/**/*.j2", "python/**/*.tmpl", "python/lite_server/webui/static/**/*"]
+include = ["python/**/*.py", "python/**/*.yaml", "python/**/*.j2", "python/**/*.tmpl", "python/lite_server/webui/static/**/*", "python/lite_server/bin/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]
