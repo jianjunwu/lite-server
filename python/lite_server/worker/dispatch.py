@@ -267,6 +267,10 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
 
     except HTTPException as e:
         log.warning("async request %s rejected: %s", uid, e.detail)
+        # Error responses have no metrics carrier; drain the shared per-worker
+        # buffer so values reported before the failure (unary / route / typed
+        # exits all funnel here) cannot pile up or leak into the next success.
+        collect_metrics(lit_api)
         # Merge response headers: ctx.response_headers (threaded onto the
         # exception by run_single as _response_headers) first, then
         # the exception's own headers (e.g. Retry-After) win.
@@ -282,6 +286,7 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
         # A multi-line traceback would be split into many events by the Rust
         # stderr forwarder (it splits on newlines), so we log only the locator.
         log.error("async request %s failed: %s", uid, _format_exc_brief(e))
+        collect_metrics(lit_api)
         hdrs = dict(getattr(e, "_response_headers", None) or {})
         response = _make_error_response(uid, f"{type(e).__name__}: {e}", headers=hdrs or None)
 

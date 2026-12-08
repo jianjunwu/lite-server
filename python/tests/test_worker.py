@@ -3342,6 +3342,173 @@ class TestAsyncStreamingMetrics:
 
 
 # ---------------------------------------------------------------------------
+# Unary / route / typed error exits drain the metric buffer
+# ---------------------------------------------------------------------------
+
+class TestUnaryErrorMetricDrain:
+    """Error responses built at the dispatch boundary carry no metrics
+    carrier, so a failed request must still drain the shared per-worker
+    metric buffer: values reported before the failure cannot pile up
+    unboundedly across consecutive failures, and must not leak into the
+    next successful response."""
+
+    @staticmethod
+    async def _dispatch(model, request, socket):
+        await inference._handle_request_async(model, request, socket, log)
+
+    @pytest.mark.asyncio
+    async def test_failed_single_requests_do_not_grow_metric_buffer(self):
+        class FailingMetricModel(LitAPI):
+            def predict(self, x):
+                self.report_metric(self.gauge_id, 1.0)
+                raise RuntimeError("boom")
+
+        model = FailingMetricModel()
+        model.gauge_id = model.register_metric("g", "gauge")
+        socket = AsyncMockSocket()
+
+        for i in range(3):
+            await self._dispatch(
+                model,
+                Request(
+                    uid=f"fail-{i}",
+                    single=SingleRequest(data=json.dumps({"input": i}).encode()),
+                ),
+                socket,
+            )
+
+        assert model._metric_values == []
+        assert len(socket._msgs) == 3
+        for msg in socket._msgs:
+            resp = Response()
+            resp.ParseFromString(msg)
+            assert resp.single.status.code == "Error"
+
+    @pytest.mark.asyncio
+    async def test_failed_single_metrics_do_not_leak_into_next_success(self):
+        class FlakyModel(LitAPI):
+            def predict(self, x):
+                if x.get("fail"):
+                    self.report_metric(self.gauge_id, 1.0)
+                    raise RuntimeError("boom")
+                self.report_metric(self.gauge_id, 2.0)
+                return x
+
+        model = FlakyModel()
+        model.gauge_id = model.register_metric("g", "gauge")
+        socket = AsyncMockSocket()
+        await self._dispatch(
+            model,
+            Request(uid="bad",
+                    single=SingleRequest(data=json.dumps({"fail": True}).encode())),
+            socket,
+        )
+        await self._dispatch(
+            model,
+            Request(uid="ok",
+                    single=SingleRequest(data=json.dumps({"input": 1}).encode())),
+            socket,
+        )
+
+        assert model._metric_values == []
+        ok = Response()
+        ok.ParseFromString(socket._msgs[1])
+        assert ok.single.status.code == "Ok"
+        assert ok.HasField("metrics")
+        assert len(ok.metrics.gauges) == 1
+        assert ok.metrics.gauges[0].value == 2.0
+
+    @pytest.mark.asyncio
+    async def test_failed_route_call_drains_metric_buffer(self):
+        from lite_server import route
+
+        class RouteModel(LitAPI):
+            def predict(self, x):
+                return x
+
+            @route.get("/boom")
+            def boom(self, ctx):
+                self.report_metric(self.gauge_id, 1.0)
+                raise RuntimeError("route boom")
+
+        model = RouteModel()
+        model.gauge_id = model.register_metric("g", "gauge")
+        inference._discover_routes(model)
+        model._route_pipeline = Pipeline.for_route([])
+
+        request = Request(uid="r1")
+        request.meta.route = "/boom"
+        request.meta.method = "GET"
+        request.route_call.data = b"{}"
+        socket = AsyncMockSocket()
+        await self._dispatch(model, request, socket)
+
+        assert model._metric_values == []
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.single.status.code == "Error"
+
+    @pytest.mark.asyncio
+    async def test_failed_typed_chat_request_drains_metric_buffer(self):
+        class ChatModel(LitAPI):
+            async def chat(self, request, ctx):
+                self.report_metric(self.gauge_id, 1.0)
+                raise RuntimeError("chat boom")
+
+        model = ChatModel()
+        model.gauge_id = model.register_metric("g", "gauge")
+        request = Request(
+            uid="c1",
+            single=SingleRequest(data=json.dumps({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode()),
+        )
+        request.meta.operation = "chat"
+        socket = AsyncMockSocket()
+        await self._dispatch(model, request, socket)
+
+        assert model._metric_values == []
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.single.status.code == "Error"
+
+    @pytest.mark.asyncio
+    async def test_custom_on_error_response_still_carries_metrics(self):
+        """No regression: when on_error returns a Response, run_single takes
+        the finalize path — reported values still ride the response and the
+        buffer is cleared."""
+
+        class RecoverCB(Callback):
+            def on_error(self, ctx, exc):
+                return LiteResponse(content={"recovered": True})
+
+        class FailingMetricModel(LitAPI):
+            def predict(self, x):
+                self.report_metric(self.gauge_id, 1.0)
+                raise RuntimeError("boom")
+
+        model = FailingMetricModel()
+        model.gauge_id = model.register_metric("g", "gauge")
+        model._pipeline = Pipeline.build(model, [RecoverCB()])
+        socket = AsyncMockSocket()
+        await self._dispatch(
+            model,
+            Request(uid="m1",
+                    single=SingleRequest(data=json.dumps({"input": 1}).encode())),
+            socket,
+        )
+
+        assert model._metric_values == []
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.single.status.code == "Ok"
+        assert resp.HasField("metrics")
+        assert len(resp.metrics.gauges) == 1
+        assert resp.metrics.gauges[0].value == 1.0
+
+
+# ---------------------------------------------------------------------------
 # Bidirectional streaming
 # ---------------------------------------------------------------------------
 

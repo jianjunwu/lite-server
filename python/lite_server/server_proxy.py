@@ -11,10 +11,10 @@ over loopback HTTP (the worker receives the server's HTTP address via
 Remote admin ops (``load_model`` / ``unload_model``) stay unimplemented
 stubs.
 
-Transport is stdlib ``urllib`` — no extra runtime dependency. Registry
-methods are synchronous (safe in sync handlers, which run on a worker
-thread); ``inference.infer`` is async and offloads the blocking call with
-``asyncio.to_thread``.
+Transport is stdlib ``urllib`` — no extra runtime dependency. Sync route
+handlers run on a worker thread (``asyncio.to_thread`` in
+``Pipeline.run_route``), so the blocking registry/metrics calls are safe;
+the async ``inference.infer`` offloads the same way.
 """
 
 from __future__ import annotations

@@ -15,9 +15,10 @@ Design rules:
 - **Unified async.**  Sync stages always run inline on the event loop
   (0.6.x semantics — CPU-bound sync work is serialized by the GIL anyway,
   so an executor only adds handoff cost).  Async methods/hooks are awaited
-  natively.  The single exception is sync *generator* consumption in the
-  stream paths, which runs on a dedicated thread via
-  meth:`Pipeline.run_blocking` so it can never freeze the loop.
+  natively.  Two exceptions: sync *generator* consumption in the stream
+  paths runs on a dedicated thread via meth:`Pipeline.run_blocking`, and
+  sync *route handlers* run on a worker thread via ``asyncio.to_thread``
+  (they may block on ``ctx.server``) — neither can freeze the loop.
 - **Engine-level control flow.**  Early return (``ctx.respond(...)`` or a
   hook/stage returning a ``Response``) and error mapping live here exactly
   once — not at every call site.
@@ -212,9 +213,10 @@ def _is_json_content_type(content_type: str) -> bool:
 def _adapt(fn: Callable) -> Callable[..., Awaitable]:
     """Wrap *fn* (sync or async) into an async callable.
 
-    Sync functions run inline on the event loop (0.6.x semantics). The one
-    exception — sync generator consumption in stream paths — goes through
-    meth:`Pipeline.run_blocking`, not through here.
+    Sync functions run inline on the event loop (0.6.x semantics).  The two
+    exceptions — sync generator consumption in stream paths (see
+    meth:`Pipeline.run_blocking`) and sync route handlers (offloaded by
+    meth:`Pipeline.run_route`) — do not go through here.
     """
     if inspect.iscoroutinefunction(fn):
         return fn
@@ -468,7 +470,8 @@ class Pipeline:
         # Sync stages always run inline on the event loop (0.6.x semantics):
         # CPU-bound sync work is serialized by the GIL anyway, so an executor
         # only adds handoff cost. Sync *generator* consumption (stream paths)
-        # is the one exception — see run_blocking.
+        # is the one exception here — see run_blocking; sync *route handlers*
+        # are offloaded by run_route instead.
         self.any_async = any(_is_asyncish(f) for f in candidate_fns)
         # Lazily-created dedicated thread for run_blocking (sync generator
         # next/close) so blocking generator consumption never freezes the loop.
@@ -613,8 +616,8 @@ class Pipeline:
                 candidate_fns.append(getattr(cb, name))
 
         pipe.any_async = any(_is_asyncish(f) for f in candidate_fns)
-        # Same rule as the inference pipeline: sync handlers/hooks run
-        # inline on the loop; no stage executor.
+        # Hook chains (like model stages) keep the inline-on-the-loop rule;
+        # only the route handler itself is offloaded — see run_route.
         pipe._gen_executor = None
 
         # Hook chains: before_decode_request → handler → after_encode_response
@@ -639,14 +642,27 @@ class Pipeline:
         return pipe
 
     async def run_route(self, ctx: RequestContext, handler: Callable) -> None:
-        """before_decode_request → handler(ctx) → after_encode_response; on_error on failure."""
+        """before_decode_request → handler(ctx) → after_encode_response; on_error on failure.
+
+        A sync handler is offloaded to a worker thread (``asyncio.to_thread``):
+        route handlers commonly block on ``ctx.server`` (stdlib urllib
+        registry/metrics calls), and running inline would freeze every other
+        request, stream cancel, and health probe on the worker loop.  Async
+        handlers are awaited on the loop unchanged.
+        """
         try:
             await self._run_chain("before_decode_request", ctx)
             if ctx.early is not None:
                 return
-            result = handler(ctx)
-            if inspect.iscoroutine(result):
-                result = await result
+            if inspect.iscoroutinefunction(handler):
+                result = await handler(ctx)
+            else:
+                result = await asyncio.to_thread(handler, ctx)
+                # Runtime guard (mirror of _adapt): a sync callable may still
+                # return a coroutine — e.g. an object with async __call__ is
+                # invisible to iscoroutinefunction.
+                if inspect.iscoroutine(result):
+                    result = await result
             from lite_server.response import Response as LiteResponse
             if isinstance(result, LiteResponse):
                 ctx.early = result

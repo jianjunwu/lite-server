@@ -1403,9 +1403,10 @@ class TestRunRoute:
         assert called[0] is ctx
 
     @pytest.mark.asyncio
-    async def test_sync_handler_runs_inline_on_loop(self):
-        """Sync route handlers run inline on the loop thread (no executor),
-        even when an async callback makes the pipeline mixed-mode."""
+    async def test_sync_handler_runs_on_worker_thread(self):
+        """Sync route handlers are offloaded to a worker thread (they commonly
+        block on ctx.server's stdlib-urllib registry/metrics calls), even when
+        an async callback makes the pipeline mixed-mode."""
 
         class AsyncCB(Callback):
             async def before_decode_request(self, ctx):
@@ -1422,7 +1423,8 @@ class TestRunRoute:
             return {"ok": True}
 
         await pipe.run_route(ctx, handler)
-        assert seen == [loop_ident]
+        assert len(seen) == 1
+        assert seen[0] != loop_ident
 
     @pytest.mark.asyncio
     async def test_before_decode_early_return_skips_handler(self):
@@ -1531,7 +1533,8 @@ class TestRunRoute:
 
     @pytest.mark.asyncio
     async def test_sync_handler_in_async_pipeline(self):
-        """Sync handler runs on executor when any callback is async."""
+        """Sync handler keeps its return value when an async callback makes
+        the pipeline mixed-mode."""
         class AsyncCB(Callback):
             async def before_decode_request(self, ctx):
                 pass
@@ -1548,9 +1551,9 @@ class TestRunRoute:
     @pytest.mark.asyncio
     async def test_sync_handler_returning_coroutine_is_awaited(self):
         """A sync callable that returns a coroutine (e.g. an object with
-        async __call__, invisible to iscoroutinefunction) runs through
-        run_blocking and must be awaited — not stored raw on ctx.response.
-        Mirrors the runtime guard already present in _adapt."""
+        async __call__, invisible to iscoroutinefunction) is offloaded to the
+        worker thread and its coroutine must be awaited — not stored raw on
+        ctx.response.  Mirrors the runtime guard already present in _adapt."""
         import asyncio
 
         class AsyncCB(Callback):
@@ -1568,6 +1571,131 @@ class TestRunRoute:
         await pipe.run_route(ctx, handler=CallableObj())
         assert ctx.response == {"answered": True}
         assert not asyncio.iscoroutine(ctx.response)
+
+
+class TestSyncRouteHandlerOffload:
+    """Sync route handlers run on a worker thread (asyncio.to_thread): a
+    blocking ctx.server call (stdlib urllib) must not freeze the worker
+    loop, which also serves every other request, stream cancel, and health
+    probe.  Async handlers keep the original await path and hook order."""
+
+    @pytest.mark.asyncio
+    async def test_blocking_sync_handler_does_not_freeze_loop(self):
+        import asyncio
+
+        pipe = Pipeline.for_route([])
+        ctx = RequestContext(meta=_make_route_meta())
+        started = threading.Event()
+        released = threading.Event()
+
+        def handler(ctx_arg):
+            started.set()
+            # Short fuse: only a live loop can set `released` in time.  If the
+            # handler ran inline, the loop would stay blocked inside wait()
+            # until the timeout and the RuntimeError below would surface.
+            if not released.wait(timeout=1.0):
+                raise RuntimeError("sync handler froze the loop")
+            return {"ok": True}
+
+        task = asyncio.create_task(pipe.run_route(ctx, handler))
+
+        async def releaser():
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            released.set()
+
+        releaser_task = asyncio.create_task(releaser())
+        await asyncio.wait_for(task, timeout=5)
+        await releaser_task
+        assert ctx.response == {"ok": True}
+
+    @pytest.mark.asyncio
+    async def test_async_handler_keeps_original_path(self):
+        import asyncio
+
+        pipe = Pipeline.for_route([])
+        ctx = RequestContext(meta=_make_route_meta())
+        loop_ident = threading.get_ident()
+        seen = []
+
+        async def handler(ctx_arg):
+            await asyncio.sleep(0)
+            seen.append(threading.get_ident())
+            return {"ok": True}
+
+        await pipe.run_route(ctx, handler)
+        # awaited inline on the loop thread — no thread hop for async handlers
+        assert seen == [loop_ident]
+        assert ctx.response == {"ok": True}
+
+    @pytest.mark.asyncio
+    async def test_sync_handler_preserves_hook_order(self):
+        calls = []
+
+        class OrderCB(Callback):
+            def before_decode_request(self, ctx):
+                calls.append("before")
+
+            def after_encode_response(self, ctx):
+                calls.append("after")
+
+        pipe = Pipeline.for_route([OrderCB()])
+        ctx = RequestContext(meta=_make_route_meta())
+
+        def handler(ctx_arg):
+            calls.append("handler")
+            return {"ok": True}
+
+        await pipe.run_route(ctx, handler)
+        assert calls == ["before", "handler", "after"]
+
+    @pytest.mark.asyncio
+    async def test_sync_handler_lite_response_becomes_early(self):
+        from lite_server.response import Response as LiteResponse
+
+        pipe = Pipeline.for_route([])
+        ctx = RequestContext(meta=_make_route_meta())
+
+        def handler(ctx_arg):
+            return LiteResponse(
+                content={"teapot": True}, status_code=418,
+                headers={"X-Route": "yes"},
+            )
+
+        await pipe.run_route(ctx, handler)
+        assert ctx.early is not None
+        assert ctx.early.status_code == 418
+        assert ctx.early.headers["X-Route"] == "yes"
+
+    @pytest.mark.asyncio
+    async def test_sync_handler_exception_maps_through_on_error(self):
+        from lite_server.response import Response as LiteResponse
+
+        class CustomErrorCB(Callback):
+            def on_error(self, ctx, exc):
+                return LiteResponse(content={"route_error": True}, status_code=503)
+
+        pipe = Pipeline.for_route([CustomErrorCB()])
+        ctx = RequestContext(meta=_make_route_meta())
+
+        def handler(ctx_arg):
+            raise RuntimeError("sync boom")
+
+        await pipe.run_route(ctx, handler)
+        assert ctx.early is not None
+        assert ctx.early.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_sync_handler_exception_reraises_without_custom_response(self):
+        pipe = Pipeline.for_route([])
+        ctx = RequestContext(meta=_make_route_meta())
+
+        def handler(ctx_arg):
+            raise ValueError("sync crash")
+
+        with pytest.raises(ValueError):
+            await pipe.run_route(ctx, handler)
+        assert ctx.early is None
 
 
 # ---------------------------------------------------------------------------
