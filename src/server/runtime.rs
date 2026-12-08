@@ -826,11 +826,7 @@ impl LiteServer {
 
         monitor_handle.abort();
 
-        // Abort metrics (no graceful protocol). Force-abort HTTP/gRPC if the
-        // grace window expired mid-drain.
-        if let Some(h) = metrics_handle {
-            h.abort();
-        }
+        // Force-abort HTTP/gRPC if the grace window expired mid-drain.
         http_handle.abort();
         if let Some(h) = grpc_handle {
             h.abort();
@@ -854,6 +850,14 @@ impl LiteServer {
         }
 
         self.worker_manager.shutdown().await;
+
+        // Abort metrics last (no graceful protocol): keeping the endpoint
+        // alive through the drain and worker teardown lets a final scrape
+        // observe the shutdown counters (evicted/closed streams) instead of
+        // racing the abrupt abort that used to follow the HTTP drain.
+        if let Some(h) = metrics_handle {
+            h.abort();
+        }
 
         // Surface a captured startup error now that the teardown above has
         // released the worker/ZMQ resources (so the Runtime can drop cleanly on

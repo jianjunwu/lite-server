@@ -11466,7 +11466,12 @@ async fn sigterm_evicts_uncooperative_stream_and_records_metrics() {
         let client = reqwest::Client::new();
         let mut saw_draining = false;
         let mut saw_evicted = false;
-        for _ in 0..200 {
+        // Scrape until both shutdown counters were observed. A transient
+        // refusal (the process finishing its teardown) must not end the loop
+        // before the eviction counter, which is recorded at the very end of
+        // the stream grace window, has been read.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
             match client
                 .get(format!("http://127.0.0.1:{metrics_port}/metrics"))
                 .send()
@@ -11491,9 +11496,14 @@ async fn sigterm_evicts_uncooperative_stream_and_records_metrics() {
                         saw_evicted = true;
                     }
                 }
-                Err(_) => break, // metrics server is gone — shutdown finished
+                Err(_) => {
+                    // Metrics endpoint not answering (yet) — retry shortly.
+                }
             }
-            sleep(Duration::from_millis(100)).await;
+            if saw_draining && saw_evicted {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
         }
         (saw_draining, saw_evicted)
     });

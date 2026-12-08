@@ -118,7 +118,9 @@ The complete old → new reference is in
   unstructured worker exception text is sanitized on streaming responses the
   same way as on unary responses.
 - Cleartext HTTP and Unix-socket shutdown now closes idle keep-alive and h2c
-  connections immediately while still draining in-flight exchanges.
+  connections immediately while still draining in-flight exchanges, and the
+  metrics endpoint stays available through the drain and worker teardown so
+  final shutdown counters can be scraped.
 - WebUI downloads truncate on restart, validate the selected partial file
   before resuming, and recover from an unsatisfiable range; `/events` always
   uses the streaming proxy client; registration hashing no longer holds the
