@@ -20,6 +20,25 @@ mod response;
 #[cfg(test)]
 mod tests;
 
+/// Assemble the RouteCall wire request. The route body rides `RouteCall.data`
+/// alone; the legacy `RequestMeta.payload` is stripped so the wire carries it
+/// once (no worker reads the meta payload — see
+/// `engine::worker::protocol::strip_meta_payload`).
+fn build_route_call_request(
+    uid: String,
+    mut meta: pb::RequestMeta,
+    body: bytes::Bytes,
+) -> pb::Request {
+    engine::worker::protocol::strip_meta_payload(&mut meta);
+    pb::Request {
+        uid,
+        meta: Some(meta),
+        payload: Some(pb::request::Payload::RouteCall(pb::SingleRequest {
+            data: body,
+        })),
+    }
+}
+
 /// Resolved model version and matched route, produced before the request body
 /// is read.
 #[derive(Debug)]
@@ -216,12 +235,13 @@ pub async fn dispatch_custom_route(
 
     // Build the request: route_call reuses the SingleRequest body type; the
     // route tag discriminates dispatch in the worker. method/query/path_params
-    // ride on RequestMeta (route_pattern == meta.route).
+    // ride on RequestMeta (route_pattern == meta.route). The meta carries no
+    // body — the payload rides RouteCall.data alone.
     let deadline = crate::deadline::resolve_from_http(headers, state.config.server.timeout);
     // Only a client-specified deadline rides the stream meta.
     let mut meta = build_request_meta(
         headers,
-        bytes::Bytes::from_static(b"null"),
+        bytes::Bytes::new(),
         &route_pattern,
         cx,
         deadline.stream_meta_unix_ns(),
@@ -245,13 +265,7 @@ pub async fn dispatch_custom_route(
         Uuid::new_v4()
     );
     let stream_id = uid.clone();
-    let request = pb::Request {
-        uid,
-        meta: Some(meta),
-        payload: Some(pb::request::Payload::RouteCall(pb::SingleRequest {
-            data: body,
-        })),
-    };
+    let request = build_route_call_request(uid, meta, body);
 
     let (resp_rx, mut chunk_rx) = client.send_route_or_stream(request).await?;
 

@@ -1,7 +1,7 @@
 use super::recycle::record_dispatch_fields;
 use super::{
-    batch_affinity, batch_direct_pin, batch_item_to_single_response, check_queue_timeout,
-    check_worker_budget, compute_adaptive_timeout, drop_if_waiter_gone, fail_batch_items,
+    batch_affinity, batch_direct_pin, check_queue_timeout, check_worker_budget,
+    compute_adaptive_timeout, deliver_batch_responses, drop_if_waiter_gone, fail_batch_items,
     pick_worker, update_worker_saturation, BalanceConfig, BatchError, OutlierState,
     PriorityReceiver, QueueDepthGuard, QueueItem, RespawnSignal, WorkerBudget,
 };
@@ -203,12 +203,17 @@ pub(super) async fn do_send_batch(
         }
     }
 
-    // Build protobuf request (Single if batch.len() == 1, else Batch)
+    // Build protobuf request (Single if batch.len() == 1, else Batch). The
+    // legacy meta payload is stripped at the wire boundary: the body already
+    // rides the payload-variant data field, and no worker reads it.
     let request = if batch.len() == 1 {
         let item = &batch[0];
         pb::Request {
             uid: item.uid.clone(),
-            meta: item.meta.as_deref().cloned(),
+            meta: item.meta.as_deref().cloned().map(|mut m| {
+                crate::worker::protocol::strip_meta_payload(&mut m);
+                m
+            }),
             payload: Some(pb::request::Payload::Single(pb::SingleRequest {
                 data: item.data.clone(),
             })),
@@ -223,7 +228,13 @@ pub(super) async fn do_send_batch(
             .collect();
         pb::Request {
             uid: format!("batch-{}", uuid::Uuid::new_v4()),
-            meta: batch.first().and_then(|i| i.meta.as_deref().cloned()),
+            meta: batch
+                .first()
+                .and_then(|i| i.meta.as_deref().cloned())
+                .map(|mut m| {
+                    crate::worker::protocol::strip_meta_payload(&mut m);
+                    m
+                }),
             payload: Some(pb::request::Payload::Batch(pb::BatchRequest { items })),
         }
     };
@@ -247,35 +258,20 @@ pub(super) async fn do_send_batch(
 
     match result {
         Ok(resp) => {
-            // Worker metrics are recorded once per logical request by the HTTP
-            // handler (handlers.rs infer_handler / stream Done frames) — do NOT
-            // record here, or every metric would be double-counted.
+            // Metrics attribution split by response shape: a genuine Single
+            // response (batch of one) keeps its metrics on the response and
+            // the waiter records them; the response-level metrics on a
+            // BatchResponse are a batch-level aggregate, recorded exactly
+            // once here — never per delivered item (an N-item batch would
+            // count the aggregate N times).
             match resp.payload {
                 Some(pb::response::Payload::Batch(batch_resp)) => {
-                    let resp_map: std::collections::HashMap<String, pb::BatchItemResponse> =
-                        batch_resp
-                            .items
-                            .into_iter()
-                            .map(|item| (item.uid.clone(), item))
-                            .collect();
-
-                    let mut all_ok = true;
-                    for queue_item in batch.drain(..) {
-                        let resp_item = resp_map.get(&queue_item.uid);
-                        let item_failed = resp_item.is_none()
-                            || crate::worker::protocol::status_is_error(
-                                resp_item.and_then(|item| item.status.as_ref()),
-                            );
-                        if item_failed {
-                            all_ok = false;
-                        }
-                        let single_resp = batch_item_to_single_response(
-                            queue_item.uid,
-                            resp_item,
-                            resp.metrics.clone(),
-                        );
-                        let _ = queue_item.response_tx.send(single_resp);
-                    }
+                    let all_ok =
+                        deliver_batch_responses(&mut *batch, batch_resp, resp.metrics, &|m| {
+                            if !all_warmup {
+                                prometheus::record_worker_metrics(model_name, version, m);
+                            }
+                        });
 
                     inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
                     update_worker_saturation(model_name, version, inflight);

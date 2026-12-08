@@ -376,6 +376,216 @@ async fn queue_dispatches_through_the_worker_transport_port() {
     );
 }
 
+/// Replies like a batching worker: a Single request gets a Single response,
+/// a Batch request gets a Batch response with one item per request uid. Every
+/// response carries the same batch-level aggregate metrics (what a real
+/// worker reports once per batch via `collect_metrics`).
+#[derive(Default)]
+struct BatchResponseTransport {
+    seen: Mutex<Vec<pb::Request>>,
+}
+
+impl crate::sealed::Sealed for BatchResponseTransport {}
+
+#[async_trait::async_trait]
+impl WorkerTransport for BatchResponseTransport {
+    async fn send(&self, request: pb::Request) -> Result<pb::Response, AppError> {
+        self.seen.lock().unwrap().push(request.clone());
+        let ok_status = pb::Status {
+            code: "Ok".to_string(),
+            ..Default::default()
+        };
+        let aggregate = Some(pb::Metrics {
+            tokens_generated: 5,
+            ..Default::default()
+        });
+        match request.payload {
+            Some(pb::request::Payload::Batch(batch)) => {
+                let items = batch
+                    .items
+                    .into_iter()
+                    .map(|item| pb::BatchItemResponse {
+                        uid: item.uid,
+                        data: Bytes::from_static(b"ok"),
+                        status: Some(ok_status.clone()),
+                        status_code: 200,
+                        ..Default::default()
+                    })
+                    .collect();
+                Ok(pb::Response {
+                    uid: request.uid,
+                    payload: Some(pb::response::Payload::Batch(pb::BatchResponse {
+                        items,
+                        ..Default::default()
+                    })),
+                    metrics: aggregate,
+                })
+            }
+            _ => Ok(pb::Response {
+                uid: request.uid,
+                payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                    data: Bytes::from_static(b"ok"),
+                    status: Some(ok_status),
+                    status_code: 200,
+                    ..Default::default()
+                })),
+                metrics: aggregate,
+            }),
+        }
+    }
+
+    async fn send_with_timeout(
+        &self,
+        request: pb::Request,
+        _timeout: Duration,
+    ) -> Result<pb::Response, AppError> {
+        self.send(request).await
+    }
+
+    async fn send_stream(
+        &self,
+        _request: pb::Request,
+        _stream_id: ids::StreamId,
+    ) -> Result<mpsc::Receiver<pb::StreamResponse>, AppError> {
+        unreachable!("the queue only opens streams through the streaming port")
+    }
+
+    fn fail_all(&self, _reason: &str) {}
+
+    fn graceful_cancel_all(&self, _reason: &str, _grace_ms: u32) {}
+}
+
+fn test_dispatch(zmq_clients: Vec<Arc<dyn WorkerTransport>>, model_name: &str) -> BatchDispatch {
+    BatchDispatch {
+        zmq_clients,
+        outlier: Arc::new(OutlierState::new(1)),
+        model_name: model_name.to_string(),
+        version: "1".to_string(),
+        respawn_tx: None,
+        budgets: vec![],
+        recycle_drain_timeout: Duration::from_secs(1),
+        recycle_stream_drain_timeout: Duration::from_secs(1),
+        recycle_stream_grace: Duration::ZERO,
+        sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(60), 1024)),
+        balance: BalanceConfig::default(),
+    }
+}
+
+fn wire_item(uid: &str) -> (QueueItem, oneshot::Receiver<pb::Response>) {
+    let (tx, rx) = oneshot::channel();
+    let body = Bytes::from_static(b"body");
+    (
+        QueueItem {
+            uid: uid.to_string(),
+            data: body.clone(),
+            meta: Some(Arc::new(pb::RequestMeta {
+                request_id: uid.to_string(),
+                payload: body,
+                ..Default::default()
+            })),
+            response_tx: tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        },
+        rx,
+    )
+}
+
+/// The response-level metrics on a BatchResponse are a batch-level aggregate
+/// (one `collect_metrics` per batch on the worker). They must be recorded
+/// exactly once per batch — recording them per delivered item overcounts by
+/// the batch size (3 items × 5 tokens = 15).
+#[tokio::test]
+#[serial_test::serial(custom_metrics)]
+async fn batch_aggregate_metrics_are_recorded_once_not_per_item() {
+    let transport = Arc::new(BatchResponseTransport::default());
+    let dispatch = test_dispatch(vec![transport.clone()], "batch_metrics_once");
+    let inflight = mk_inflight(&[0]);
+    let (i1, r1) = wire_item("bm-u1");
+    let (i2, r2) = wire_item("bm-u2");
+    let (i3, r3) = wire_item("bm-u3");
+    let mut batch = vec![i1, i2, i3];
+
+    do_send_batch(
+        &mut batch,
+        &dispatch,
+        &inflight,
+        Duration::from_secs(5),
+        &[],
+        0,
+    )
+    .await
+    .expect("batch dispatch succeeds");
+
+    // Every waiter receives its own response; the aggregate must not ride
+    // any of them (each waiter records whatever its response carries).
+    for rx in [r1, r2, r3] {
+        let resp = rx.await.expect("waiter receives its item response");
+        assert!(
+            resp.metrics.is_none(),
+            "per-item responses must not carry the batch aggregate"
+        );
+    }
+    assert!(batch.is_empty(), "a delivered batch drains its items");
+
+    let output = crate::metrics::prometheus::gather_metrics();
+    let series = output
+        .lines()
+        .find(|l| {
+            l.starts_with("lite_server_tokens_generated_total")
+                && l.contains("model=\"batch_metrics_once\"")
+        })
+        .unwrap_or_else(|| panic!("tokens_generated series must exist:\n{output}"));
+    assert!(
+        series.trim_end().ends_with(" 5"),
+        "the batch aggregate (5 tokens) must be recorded exactly once, got: {series}"
+    );
+}
+
+/// A genuine Single response (batch of one) keeps its metrics on the
+/// response: the single waiter records them — dispatch must not record and
+/// must not strip them.
+#[tokio::test]
+#[serial_test::serial(custom_metrics)]
+async fn single_response_metrics_still_reach_the_waiter() {
+    let transport = Arc::new(BatchResponseTransport::default());
+    let dispatch = test_dispatch(vec![transport.clone()], "single_metrics_waiter");
+    let inflight = mk_inflight(&[0]);
+    let (item, rx) = wire_item("sm-u1");
+    let mut batch = vec![item];
+
+    do_send_batch(
+        &mut batch,
+        &dispatch,
+        &inflight,
+        Duration::from_secs(5),
+        &[],
+        0,
+    )
+    .await
+    .expect("single dispatch succeeds");
+
+    let resp = rx.await.expect("waiter receives the response");
+    assert_eq!(
+        resp.metrics.as_ref().map(|m| m.tokens_generated),
+        Some(5),
+        "a Single response keeps its own metrics for the waiter to record"
+    );
+
+    let output = crate::metrics::prometheus::gather_metrics();
+    assert!(
+        !output.lines().any(|l| {
+            l.starts_with("lite_server_tokens_generated_total")
+                && l.contains("model=\"single_metrics_waiter\"")
+        }),
+        "dispatch must not record single-response metrics; the waiter owns them"
+    );
+}
+
 // --- QueueError display/source contract ---
 
 /// The Display text is part of the adapter contract (gRPC Status messages
@@ -420,5 +630,166 @@ fn queue_error_has_no_source() {
         },
     ] {
         assert!(err.source().is_none(), "{err:?}");
+    }
+}
+
+// --- Wire payload dedup: the body crosses the worker wire exactly once ---
+
+use prost::Message as _;
+
+/// A non-periodic byte pattern so an occurrence count of the whole body
+/// inside the encoded request cannot be confused by self-overlap. The seed
+/// differs per body so no body is a prefix of another.
+fn wire_body(len: usize) -> Bytes {
+    let mut buf = vec![0u8; len];
+    let mut x: u32 = 0x9E37_79B9 ^ (len as u32);
+    for b in buf.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *b = (x & 0xFF) as u8;
+    }
+    Bytes::from(buf)
+}
+
+/// Count non-overlapping occurrences of `needle` in `haystack`.
+fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return 0;
+    }
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+fn wire_item_with_body(uid: &str, body: Bytes) -> (QueueItem, oneshot::Receiver<pb::Response>) {
+    let (tx, rx) = oneshot::channel();
+    (
+        QueueItem {
+            uid: uid.to_string(),
+            data: body.clone(),
+            meta: Some(Arc::new(pb::RequestMeta {
+                request_id: uid.to_string(),
+                client_ip: "10.0.0.7".to_string(),
+                headers: [("x-custom".to_string(), "value".to_string())]
+                    .into_iter()
+                    .collect(),
+                payload: body,
+                ..Default::default()
+            })),
+            response_tx: tx,
+            inflight_guard: None,
+            enqueued_at: Instant::now(),
+            is_warmup: false,
+            queue_depth_guard: None,
+            request_span: None,
+            cancellation: None,
+        },
+        rx,
+    )
+}
+
+/// Single dispatch: `RequestMeta.payload` is a local carrier between the
+/// transport and the queue, but the outgoing wire request must carry the
+/// body only in `Single.data` — no worker reads the meta payload.
+#[tokio::test]
+async fn single_dispatch_sends_the_body_exactly_once() {
+    let body = wire_body(1024 * 1024);
+    let transport = Arc::new(BatchResponseTransport::default());
+    let dispatch = test_dispatch(vec![transport.clone()], "wire_single_once");
+    let inflight = mk_inflight(&[0]);
+    let (item, mut rx) = wire_item_with_body("ws-1", body.clone());
+    let mut batch = vec![item];
+
+    do_send_batch(
+        &mut batch,
+        &dispatch,
+        &inflight,
+        Duration::from_secs(5),
+        &[],
+        0,
+    )
+    .await
+    .expect("single dispatch succeeds");
+    rx.try_recv().expect("waiter receives its response");
+
+    let seen = transport.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let req = &seen[0];
+    let meta = req.meta.as_ref().expect("wire request carries meta");
+    assert!(
+        meta.payload.is_empty(),
+        "the legacy meta payload must be stripped at the wire boundary"
+    );
+    // Meta fields other than the payload are preserved.
+    assert_eq!(meta.request_id, "ws-1");
+    assert_eq!(meta.client_ip, "10.0.0.7");
+    assert_eq!(
+        meta.headers.get("x-custom").map(String::as_str),
+        Some("value")
+    );
+    let Some(pb::request::Payload::Single(single)) = &req.payload else {
+        panic!("expected Single payload");
+    };
+    assert_eq!(single.data, body, "Single.data keeps the full body");
+    assert_eq!(
+        occurrences(&req.encode_to_vec(), &body),
+        1,
+        "the encoded wire request must contain the body exactly once"
+    );
+}
+
+/// Batch dispatch: the shared batch meta (from the first item) must not
+/// duplicate that item's body either — each body crosses the wire exactly
+/// once inside its own `BatchItem.data`.
+#[tokio::test]
+async fn batch_dispatch_sends_each_body_exactly_once() {
+    let bodies: Vec<Bytes> = (0..3).map(|i| wire_body(256 * 1024 + i)).collect();
+    let transport = Arc::new(BatchResponseTransport::default());
+    let dispatch = test_dispatch(vec![transport.clone()], "wire_batch_once");
+    let inflight = mk_inflight(&[0]);
+    let mut receivers = Vec::new();
+    let mut batch = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        let (item, rx) = wire_item_with_body(&format!("wb-{i}"), body.clone());
+        batch.push(item);
+        receivers.push(rx);
+    }
+
+    do_send_batch(
+        &mut batch,
+        &dispatch,
+        &inflight,
+        Duration::from_secs(5),
+        &[],
+        0,
+    )
+    .await
+    .expect("batch dispatch succeeds");
+    for mut rx in receivers {
+        rx.try_recv().expect("waiter receives its item response");
+    }
+
+    let seen = transport.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let req = &seen[0];
+    let meta = req.meta.as_ref().expect("batch request carries meta");
+    assert!(
+        meta.payload.is_empty(),
+        "the shared batch meta must not duplicate the first item's body"
+    );
+    assert_eq!(meta.request_id, "wb-0");
+    let Some(pb::request::Payload::Batch(batch_req)) = &req.payload else {
+        panic!("expected Batch payload");
+    };
+    assert_eq!(batch_req.items.len(), 3);
+    for (i, body) in bodies.iter().enumerate() {
+        assert_eq!(batch_req.items[i].data, *body);
+        assert_eq!(
+            occurrences(&req.encode_to_vec(), body),
+            1,
+            "body {i} must appear exactly once on the wire"
+        );
     }
 }

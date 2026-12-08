@@ -94,6 +94,26 @@ pub fn is_error_response(response: &pb::Response) -> bool {
     })
 }
 
+/// Empty the legacy `RequestMeta.payload` field on a meta that is about to
+/// cross the worker wire.
+///
+/// No worker implementation reads it — Python drops it in `_meta_from_proto`
+/// ("nothing in the framework reads it"), and the Rust projection
+/// (`worker_sdk::wire::RequestMeta`) has no such field — while the body
+/// already rides the payload-variant data field (`Single.data`,
+/// `BatchItem.data`, `StreamOpen.data`). Sending the field would carry the
+/// body two to three times per request (unary duplicates `Single.data`; a
+/// stream open duplicates `StreamOpen.data` in both meta copies). The proto
+/// field stays on the schema for wire compatibility, so older cores and
+/// workers interoperate either way.
+///
+/// Builders keep accepting the payload as a local carrier between the
+/// transport and the queue (e.g. `QueueItem.data` is seeded from it); every
+/// final `pb::Request` construction site strips it through this helper.
+pub fn strip_meta_payload(meta: &mut pb::RequestMeta) {
+    meta.payload = bytes::Bytes::new();
+}
+
 /// Parsed worker startup status from the handshake line.
 ///
 /// The wire keeps a free-form string for compatibility; this type is the single
@@ -661,5 +681,29 @@ mod tests {
             WorkerHandshake::parse(line),
             Err(HandshakeParseError::Json { .. })
         ));
+    }
+
+    #[test]
+    fn strip_meta_payload_empties_only_the_payload() {
+        let mut meta = pb::RequestMeta {
+            route: "/predict".to_string(),
+            request_id: "rid-1".to_string(),
+            client_ip: "10.0.0.7".to_string(),
+            headers: [("x-a".to_string(), "b".to_string())].into_iter().collect(),
+            sequence_id: Some("seq-1".to_string()),
+            deadline_unix_ns: Some(1234),
+            operation: Some("chat".to_string()),
+            payload: bytes::Bytes::from_static(b"the body"),
+            ..Default::default()
+        };
+        strip_meta_payload(&mut meta);
+        assert!(meta.payload.is_empty());
+        assert_eq!(meta.route, "/predict");
+        assert_eq!(meta.request_id, "rid-1");
+        assert_eq!(meta.client_ip, "10.0.0.7");
+        assert_eq!(meta.headers.get("x-a").map(String::as_str), Some("b"));
+        assert_eq!(meta.sequence_id.as_deref(), Some("seq-1"));
+        assert_eq!(meta.deadline_unix_ns, Some(1234));
+        assert_eq!(meta.operation.as_deref(), Some("chat"));
     }
 }

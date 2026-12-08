@@ -648,3 +648,49 @@ async fn route_stream_sends_cancel_when_response_body_dropped() {
         "the worker must receive a Cancel for the route uid when the body drops mid-stream"
     );
 }
+
+/// The RouteCall wire request carries the body only in `RouteCall.data`:
+/// the legacy `RequestMeta.payload` is stripped while every real meta field
+/// (route, method, query, path_params) is preserved.
+#[test]
+fn route_call_request_sends_the_body_exactly_once() {
+    let body = bytes::Bytes::from_static(br#"{"x": 1}"#);
+    let meta = pb::RequestMeta {
+        route: "/items/:id".to_string(),
+        method: "PUT".to_string(),
+        request_id: "rid-9".to_string(),
+        client_ip: "10.0.0.7".to_string(),
+        query: [("q".to_string(), "1".to_string())].into_iter().collect(),
+        path_params: [("id".to_string(), "42".to_string())].into_iter().collect(),
+        payload: body.clone(),
+        ..Default::default()
+    };
+
+    let req = build_route_call_request("route-m-1-uuid".to_string(), meta, body.clone());
+
+    let meta = req.meta.as_ref().expect("route call carries meta");
+    assert!(
+        meta.payload.is_empty(),
+        "the legacy meta payload must not ride the RouteCall wire request"
+    );
+    assert_eq!(meta.route, "/items/:id");
+    assert_eq!(meta.method, "PUT");
+    assert_eq!(meta.request_id, "rid-9");
+    assert_eq!(meta.client_ip, "10.0.0.7");
+    assert_eq!(
+        meta.query.get("q").map(String::as_str),
+        Some("1"),
+        "query params ride the meta unchanged"
+    );
+    assert_eq!(
+        meta.path_params.get("id").map(String::as_str),
+        Some("42"),
+        "path params ride the meta unchanged"
+    );
+    match req.payload {
+        Some(pb::request::Payload::RouteCall(single)) => {
+            assert_eq!(single.data, body, "the body rides RouteCall.data");
+        }
+        other => panic!("expected RouteCall payload, got {other:?}"),
+    }
+}

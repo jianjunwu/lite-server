@@ -654,9 +654,9 @@ use picking::{batch_affinity, pick_worker};
 use picking::{pick_worker_least_loaded, Affinity};
 
 mod responses;
-use responses::{
-    batch_item_to_single_response, fail_batch_items, update_worker_saturation, BatchError,
-};
+#[cfg(test)]
+use responses::batch_item_to_single_response;
+use responses::{deliver_batch_responses, fail_batch_items, update_worker_saturation, BatchError};
 
 mod worker_budgets;
 use worker_budgets::{build_worker_budgets, StreamConcurrency, WorkerBudget};
@@ -1608,7 +1608,7 @@ mod tests {
             headers,
         };
 
-        let resp = batch_item_to_single_response("u1".to_string(), Some(&item), None);
+        let resp = batch_item_to_single_response("u1".to_string(), Some(&item));
         let Some(pb::response::Payload::Single(single)) = resp.payload else {
             panic!("expected Single payload");
         };
@@ -1626,7 +1626,7 @@ mod tests {
     fn test_batch_item_to_single_missing_item_is_error() {
         // A uid absent from the worker's BatchResponse maps to an Error
         // SingleResponse (and must not inherit batch metrics).
-        let resp = batch_item_to_single_response("u2".to_string(), None, None);
+        let resp = batch_item_to_single_response("u2".to_string(), None);
         let Some(pb::response::Payload::Single(single)) = resp.payload else {
             panic!("expected Single payload");
         };

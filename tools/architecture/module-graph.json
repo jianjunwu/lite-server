@@ -555,6 +555,10 @@
     ],
     [
       "engine::streaming",
+      "engine::worker"
+    ],
+    [
+      "engine::streaming",
       "liteserver_proto"
     ],
     [

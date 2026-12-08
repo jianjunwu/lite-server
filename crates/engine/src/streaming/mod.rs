@@ -26,6 +26,10 @@ pub fn generated_stream_id(prefix: &str) -> ids::StreamId {
 /// flag so the worker keeps the channel open after `predict_decoupled`
 /// returns (model-controlled lifetime). False/None preserves the existing
 /// stream_predict semantics on the wire.
+///
+/// The meta's legacy payload field is stripped: the open body rides
+/// `StreamOpen.data` exactly once (see
+/// [`crate::worker::protocol::strip_meta_payload`]).
 pub fn build_stream_open(
     stream_id: impl Into<String>,
     data: bytes::Bytes,
@@ -33,6 +37,10 @@ pub fn build_stream_open(
     decoupled: bool,
 ) -> pb::Request {
     let stream_id = stream_id.into();
+    let meta = meta.map(|mut m| {
+        crate::worker::protocol::strip_meta_payload(&mut m);
+        m
+    });
     pb::Request {
         uid: format!("stream-open-{}", stream_id),
         meta: meta.clone(),
@@ -54,12 +62,20 @@ pub fn build_stream_open(
 /// `Backend::bidi_stream` instead of `Backend::stream_predict`; chunk frames then carry client
 /// data and close ends the session. Python workers ignore the flag (they select
 /// bidi by method override).
+///
+/// The meta's legacy payload field is stripped: the open body rides
+/// `StreamOpen.data` exactly once (see
+/// [`crate::worker::protocol::strip_meta_payload`]).
 pub fn build_bidi_open(
     stream_id: impl Into<String>,
     data: bytes::Bytes,
     meta: Option<pb::RequestMeta>,
 ) -> pb::Request {
     let stream_id = stream_id.into();
+    let meta = meta.map(|mut m| {
+        crate::worker::protocol::strip_meta_payload(&mut m);
+        m
+    });
     pb::Request {
         uid: format!("stream-open-{}", stream_id),
         meta: meta.clone(),
@@ -427,6 +443,7 @@ pub async fn observe_or_abort(mut task: tokio::task::JoinHandle<()>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message as _;
 
     // --- StreamInflightGuard (exhaustive release) ---
 
@@ -836,5 +853,124 @@ mod tests {
             .await
             .expect("forward task must be reclaimed by the idle bound despite send backpressure")
             .expect("forward task must not panic");
+    }
+
+    // --- Wire payload dedup: the body rides StreamOpen.data exactly once ---
+
+    /// A non-periodic byte pattern so an occurrence count of the whole body
+    /// inside the encoded request cannot be confused by self-overlap.
+    fn unique_body(len: usize) -> bytes::Bytes {
+        let mut buf = vec![0u8; len];
+        let mut x: u32 = 0x9E37_79B9;
+        for b in buf.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = (x & 0xFF) as u8;
+        }
+        bytes::Bytes::from(buf)
+    }
+
+    fn open_meta(body: &bytes::Bytes) -> pb::RequestMeta {
+        pb::RequestMeta {
+            route: "/predict".to_string(),
+            request_id: "req-1".to_string(),
+            client_ip: "10.0.0.7".to_string(),
+            headers: [("x-custom".to_string(), "value".to_string())]
+                .into_iter()
+                .collect(),
+            payload: body.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Count non-overlapping occurrences of `needle` in `haystack`.
+    fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+        if needle.is_empty() || haystack.len() < needle.len() {
+            return 0;
+        }
+        haystack
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
+    }
+
+    fn open_of(req: &pb::Request) -> &pb::StreamOpen {
+        match req.payload.as_ref() {
+            Some(pb::request::Payload::Stream(st)) => match st.action.as_ref() {
+                Some(pb::stream_request::Action::Open(open)) => open,
+                other => panic!("expected Open action, got {other:?}"),
+            },
+            other => panic!("expected Stream payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stream_open_carries_the_body_exactly_once() {
+        let body = unique_body(1024 * 1024);
+        let req = build_stream_open("s-1", body.clone(), Some(open_meta(&body)), false);
+        let open = open_of(&req);
+
+        assert_eq!(open.data, body, "StreamOpen.data keeps the full body");
+        let request_meta = req.meta.as_ref().expect("open carries request meta");
+        let open_meta = open.meta.as_ref().expect("StreamOpen carries meta");
+        assert!(
+            request_meta.payload.is_empty(),
+            "Request.meta must not duplicate the body"
+        );
+        assert!(
+            open_meta.payload.is_empty(),
+            "StreamOpen.meta must not duplicate the body"
+        );
+        // Every other meta field is preserved on both copies.
+        for m in [request_meta, open_meta] {
+            assert_eq!(m.route, "/predict");
+            assert_eq!(m.request_id, "req-1");
+            assert_eq!(m.client_ip, "10.0.0.7");
+            assert_eq!(m.headers.get("x-custom").map(String::as_str), Some("value"));
+        }
+        assert!(open.decoupled.is_none());
+
+        let encoded = req.encode_to_vec();
+        assert_eq!(
+            occurrences(&encoded, &body),
+            1,
+            "the encoded wire request must contain the body exactly once"
+        );
+    }
+
+    #[test]
+    fn stream_open_decoupled_flag_and_empty_meta_are_untouched() {
+        let req = build_stream_open("s-2", bytes::Bytes::from_static(b"d"), None, true);
+        let open = open_of(&req);
+        assert_eq!(open.decoupled, Some(true));
+        assert!(req.meta.is_none());
+        assert!(open.meta.is_none());
+        assert_eq!(open.data, bytes::Bytes::from_static(b"d"));
+    }
+
+    #[test]
+    fn bidi_open_carries_the_body_exactly_once() {
+        let body = unique_body(1024 * 1024);
+        let req = build_bidi_open("b-1", body.clone(), Some(open_meta(&body)));
+        let open = open_of(&req);
+
+        assert_eq!(open.data, body);
+        assert!(
+            req.meta.as_ref().unwrap().payload.is_empty(),
+            "Request.meta must not duplicate the body"
+        );
+        assert!(
+            open.meta.as_ref().unwrap().payload.is_empty(),
+            "StreamOpen.meta must not duplicate the body"
+        );
+        assert_eq!(open.bidi, Some(true));
+
+        let encoded = req.encode_to_vec();
+        assert_eq!(
+            occurrences(&encoded, &body),
+            1,
+            "the encoded wire request must contain the body exactly once"
+        );
     }
 }

@@ -171,9 +171,9 @@ def _make_stream_done(stream_id: str, metrics=None) -> Response:
 
 
 def _meta_from_proto(meta_pb) -> RequestMeta:
-    # meta.payload is no longer decoded: nothing in the framework reads it,
-    # and the body is already decoded once from item data.  (Proto field
-    # stays on the wire; Rust may stop sending it in a later release.)
+    # meta.payload is not decoded: nothing in the framework reads it, and
+    # the body is already decoded once from item data. Current Rust cores
+    # leave this legacy field empty; older cores may still populate it.
     # method defaults to POST when unset (inference never sets it; routes do).
     # deadline_unix_ns is an optional field — present only when the
     # Rust server resolved a deadline (client x-lite-timeout / grpc-timeout, or
