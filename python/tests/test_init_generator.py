@@ -555,7 +555,7 @@ class TestRustTemplate:
         gen = ProjectGenerator("rustproj", tmp_path, template="rust")
         root = gen.generate()
         cargo = (root / "Cargo.toml").read_text()
-        assert 'lite-server-worker = "0.9.0-rc2"' in cargo
+        assert 'lite-server-worker = "0.9.0-rc1"' in cargo
 
     def test_unknown_template_is_rejected(self, tmp_path):
         with pytest.raises(ValueError, match="unknown template"):
