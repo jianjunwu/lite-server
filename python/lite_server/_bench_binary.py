@@ -8,7 +8,6 @@ optional dependencies (numpy, tokenizers) just to exec a native binary.
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -48,8 +47,14 @@ def find_binary() -> str | None:
     """Return the first executable benchmark binary, or ``None``.
 
     Resolution order: ``LITESERVER_BENCH_BIN``, the binary packaged with the
-    wheel, ``PATH``, then the repository's ``target/release`` and
-    ``target/debug`` build outputs.
+    wheel, then the repository's ``target/release`` and ``target/debug``
+    build outputs.
+
+    ``PATH`` is deliberately not consulted: the console script this package
+    installs is itself named ``lite-server-bench``, so a path hit is the
+    Python shim, not the native binary. Selecting it would make
+    ``--engine auto`` fail instead of falling back to Python. Point
+    ``LITESERVER_BENCH_BIN`` at a standalone binary instead.
     """
     candidates: list[Path] = []
     env_binary = os.environ.get("LITESERVER_BENCH_BIN")
@@ -58,9 +63,6 @@ def find_binary() -> str | None:
     packaged = packaged_binary()
     if packaged is not None:
         candidates.append(Path(packaged))
-    on_path = shutil.which("lite-server-bench")
-    if on_path:
-        candidates.append(Path(on_path))
     candidates.extend(_repo_binaries())
     for candidate in candidates:
         if _usable(candidate):

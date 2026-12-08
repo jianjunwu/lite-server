@@ -1119,6 +1119,24 @@ class TestPackagedBinary:
         assert bench_binary.packaged_binary() is None
 
 
+class TestFindBinary:
+    def test_console_script_shim_on_path_is_not_selected(self, tmp_path, monkeypatch):
+        # pip installs the ``lite-server-bench`` console script into the
+        # environment's bin directory. It is a Python shim, not the native
+        # binary; selecting it makes ``--engine auto`` fail instead of
+        # falling back to Python.
+        name = "lite-server-bench.exe" if os.name == "nt" else "lite-server-bench"
+        shim = tmp_path / name
+        shim.write_text("#!/usr/bin/env python\n", encoding="utf-8")
+        os.chmod(shim, 0o755)
+        monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+        monkeypatch.delenv("LITESERVER_BENCH_BIN", raising=False)
+        monkeypatch.setattr(bench_binary, "packaged_binary", lambda: None)
+        monkeypatch.setattr(bench_binary, "_repo_binaries", lambda: [])
+
+        assert bench_binary.find_binary() is None
+
+
 def test_benchmark_help_defaults_engine_to_auto(capsys):
     from lite_server import cli
 
