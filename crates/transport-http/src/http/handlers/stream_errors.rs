@@ -108,8 +108,27 @@ pub(super) struct StreamErrorFields<'a> {
 }
 
 /// Rendering-only variant for transports whose error frame has no structured
-/// slot (h2 bidi carries a flat message).
+/// slot (h2 bidi carries a flat message). A structured error contributes its
+/// authored message, never the raw JSON envelope; unstructured text is
+/// sanitized like the unary face.
 pub(super) fn stream_error_message(message: &str) -> Cow<'_, str> {
+    if let Ok(val) = serde_json::from_str::<Value>(message) {
+        let error = val.get("error");
+        if error
+            .and_then(|err| err.get("type"))
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            if let Some(text) = error
+                .and_then(|err| err.get("message"))
+                .and_then(Value::as_str)
+            {
+                // The parsed JSON owns the string; the borrow cannot outlive
+                // this function.
+                return Cow::Owned(text.to_string());
+            }
+        }
+    }
     stream_error_fields(message).message
 }
 
@@ -170,5 +189,16 @@ mod tests {
             assert!(rendered.structured.is_none(), "{payload}");
             assert_eq!(rendered.message, "service temporarily unavailable");
         }
+    }
+
+    #[test]
+    fn flat_message_uses_the_structured_author_message() {
+        let payload =
+            r#"{"error":{"type":"service_unavailable","message":"server shutting down"}}"#;
+        assert_eq!(stream_error_message(payload), "server shutting down");
+        assert_eq!(
+            stream_error_message("secret internal detail"),
+            "service temporarily unavailable"
+        );
     }
 }

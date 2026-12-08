@@ -995,11 +995,25 @@ fn release_stream_routes(
     stream_routes: &mut HashMap<String, mpsc::Sender<pb::StreamResponse>>,
     reason: &str,
 ) {
+    // Core-originated terminal errors carry a structured envelope so the
+    // transports pass the client-facing reason through: their sanitizer only
+    // withholds *worker* exception text, which this message is not. The
+    // recycle eviction keeps its retryable type; every other core shutdown
+    // path is a transient unavailability.
+    let error_type = if reason.starts_with("worker recycling") {
+        "worker_recycling"
+    } else {
+        "service_unavailable"
+    };
+    let message = serde_json::json!({
+        "error": { "type": error_type, "message": reason }
+    })
+    .to_string();
     for (sid, tx) in stream_routes.drain() {
         let term = pb::StreamResponse {
             stream_id: sid,
             payload: Some(pb::stream_response::Payload::Error(pb::StreamError {
-                message: reason.to_string(),
+                message: message.clone(),
             })),
         };
         crate::task_scope::spawn_observed("stream-release-delivery", async move {
