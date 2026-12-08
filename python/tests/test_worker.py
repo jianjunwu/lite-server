@@ -17,6 +17,7 @@ import threading
 import time
 
 import pytest
+import zmq
 
 from lite_server.api import BidiStreamHandler, LitAPI
 from lite_server.callbacks import Callback
@@ -66,22 +67,44 @@ class AsyncMockSocket:
 
 
 class SyncMockSocket:
-    """Mock sync zmq socket for the CB loop."""
+    """Mock sync zmq socket for the CB loop.
+
+    Mirrors the subset of ``zmq.Socket`` the loop's single-owner I/O path
+    needs: ``poll`` (so outbound frames are drained without a blocking
+    ``recv``) plus the ``flags`` argument on send/recv.
+    """
 
     def __init__(self):
         self._msgs = []
         self._incoming = []
+        self._cv = threading.Condition()
 
-    def send(self, data):
-        self._msgs.append(data)
+    def send(self, data, flags=0):
+        with self._cv:
+            self._msgs.append(data)
+            self._cv.notify_all()
 
-    def recv(self):
-        while not self._incoming:
-            time.sleep(0.001)
-        return self._incoming.pop(0)
+    def recv(self, flags=0):
+        with self._cv:
+            while not self._incoming:
+                self._cv.wait(0.05)
+            return self._incoming.pop(0)
+
+    def poll(self, timeout=None):
+        # zmq.poll's timeout is milliseconds; None blocks.
+        deadline = None if timeout is None else time.monotonic() + timeout / 1000.0
+        with self._cv:
+            while not self._incoming:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return 0
+                self._cv.wait(remaining)
+            return zmq.POLLIN
 
     def inject(self, data):
-        self._incoming.append(data)
+        with self._cv:
+            self._incoming.append(data)
+            self._cv.notify_all()
 
 
 def drive_loop(model, socket, delay=0.05, timeout=5.0):

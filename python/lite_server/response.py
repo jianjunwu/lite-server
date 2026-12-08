@@ -6,6 +6,8 @@ while remaining independent of any ASGI/web framework.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, AsyncIterator
 
@@ -15,7 +17,12 @@ from typing import Any, Callable, Iterator, AsyncIterator
 # ---------------------------------------------------------------------------
 
 class BackgroundTask:
-    """A function to run after the response has been sent."""
+    """A function to run after the response has actually been sent.
+
+    Async callables are awaited.  Sync callables run on a worker thread so a
+    slow background function never blocks the worker event loop (the same
+    off-loop convention as sync route handlers).
+    """
 
     def __init__(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         self.func = func
@@ -23,7 +30,41 @@ class BackgroundTask:
         self.kwargs = kwargs
 
     async def __call__(self) -> Any:
-        return self.func(*self.args, **self.kwargs)
+        if inspect.iscoroutinefunction(self.func):
+            return await self.func(*self.args, **self.kwargs)
+        result = await asyncio.to_thread(self.func, *self.args, **self.kwargs)
+        # A sync callable may still return a coroutine (a sync wrapper around
+        # an async inner, or an object with async __call__).
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+
+async def _run_background_task(background: Any, log: Any) -> None:
+    """Run a response's background task after its bytes reached ``send``.
+
+    Only called once the send succeeded, so a failed/cancelled send never
+    runs it.  Exceptions are isolated and logged: the response is already on
+    the wire and must not be turned into a failure by post-send work.
+    """
+    if background is None:
+        return
+    try:
+        if not isinstance(background, BackgroundTask):
+            if not callable(background):
+                return
+            background = BackgroundTask(background)
+        result = background()
+        if inspect.isawaitable(result):
+            await result
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        # One short line: the response is already sent, so this is never a
+        # request failure — log the locator without a multi-line traceback.
+        if log is not None:
+            log.warning("response background task failed: %s: %s",
+                        type(e).__name__, e)
 
 
 # ---------------------------------------------------------------------------
@@ -295,12 +336,14 @@ class StreamingResponse(Response):
         media_type: str = "text/event-stream",
         status_code: int = 200,
         headers: dict[str, str] | None = None,
+        background: BackgroundTask | None = None,
     ) -> None:
         super().__init__(
             content=content,
             status_code=status_code,
             headers=headers or {},
             media_type=media_type,
+            background=background,
         )
 
 

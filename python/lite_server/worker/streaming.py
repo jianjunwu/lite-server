@@ -23,6 +23,7 @@ from lite_server.pipeline import (
     unwrap_response,
 )
 from lite_server.proto import Request, Response, StreamDone, StreamRequest, StreamResponse
+from lite_server.response import _run_background_task
 from lite_server.worker.common import (
     _format_exc_brief,
     _get_pipeline,
@@ -38,29 +39,60 @@ def _serialize_route_chunk(item) -> bytes:
     return serialize_body(item)
 
 
+def _schedule_stream_close(awaitable, log: logging.Logger, stream_id: str,
+                           label: str) -> None:
+    """Run a close awaitable as a detached task and retrieve its exception.
+
+    Retrieval matters: an unretrieved task exception logs the noisy
+    "Task exception was never retrieved" at GC time and hides the real close
+    failure.  Cancellation is expected (worker shutdown) and is not logged.
+    """
+    async def _run():
+        await awaitable
+
+    def _on_done(t: "asyncio.Task") -> None:
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            log.warning("stream %s source %s failed: %s",
+                        stream_id, label, _format_exc_brief(exc))
+
+    asyncio.ensure_future(_run()).add_done_callback(_on_done)
+
+
 def _close_stream_source(source, pipe, log: logging.Logger, stream_id: str) -> None:
     """Close a stream's content source deterministically on every exit
     (early return / error / deadline cut / cancel — close is idempotent on
     an exhausted source).
 
-    Sync generators close on the generator thread, fire-and-forget (awaiting ``close()`` behind a blocked ``next()`` on the single lite-gen
-    thread would wedge this task); asyncgens get a detached ``aclose()``
-    task whose exception is retrieved so it never logs "never retrieved".
-    Plain iterables without ``close`` (lists, etc.) need no cleanup.
+    Supported source shapes:
+
+    - async generator / any object with an ``aclose()`` → detached
+      ``aclose()`` task whose exception is retrieved;
+    - SDK ``AsyncStream`` whose ``close()`` is async or returns a coroutine →
+      the coroutine is scheduled and its exception retrieved;
+    - sync generator / sync iterator → ``close()`` on the generator thread,
+      fire-and-forget (awaiting ``close()`` behind a blocked ``next()`` on the
+      single lite-gen thread would wedge this task). A sync ``close()`` that
+      returns a coroutine (SDK wrapper shape) has that coroutine scheduled on
+      the loop by ``submit_gen_close``;
+    - plain iterables without ``close`` (lists, etc.) need no cleanup.
     """
     try:
-        if inspect.isasyncgen(source):
-            def _log_aclose(t: "asyncio.Task") -> None:
-                if t.cancelled():
-                    return
-                exc = t.exception()
-                if exc is not None:
-                    log.warning("stream %s source aclose failed: %s",
-                                stream_id, _format_exc_brief(exc))
-
-            asyncio.ensure_future(source.aclose()).add_done_callback(_log_aclose)
-        elif hasattr(source, "close"):
-            pipe.submit_gen_close(source)
+        aclose = getattr(source, "aclose", None)
+        if callable(aclose):
+            result = aclose()
+            if inspect.isawaitable(result):
+                _schedule_stream_close(result, log, stream_id, "aclose")
+            return
+        close = getattr(source, "close", None)
+        if not callable(close):
+            return
+        if inspect.iscoroutinefunction(close):
+            _schedule_stream_close(close(), log, stream_id, "close")
+            return
+        pipe.submit_gen_close(source)
     except Exception as e:
         log.warning("stream %s source close scheduling failed: %s",
                     stream_id, _format_exc_brief(e))
@@ -87,7 +119,8 @@ def _payload_content_type(headers: Headers) -> str:
 
 
 async def _send_route_stream(socket, stream_id: str, resp, ctx: RequestContext,
-                             pipe, log: logging.Logger) -> None:
+                             pipe, log: logging.Logger, *,
+                             active_streams: dict | None = None) -> None:
     """Stream a route handler's ``StreamingResponse`` over the worker channel.
 
     Frame sequence mirrors inference streaming, prefixed with a ``start``
@@ -95,6 +128,13 @@ async def _send_route_stream(socket, stream_id: str, resp, ctx: RequestContext,
     media_type) so the Rust side can build the response head before the
     first body chunk. Sync iterators are pulled via ``asyncio.to_thread``
     so a slow ``next()`` never blocks the worker loop.
+
+    Terminal contract: exactly one of Done (normal), Error (failure), or
+    neither (cancel) goes out, and ``on_stream_close`` fires exactly once
+    with "done"/"error"/"cancel". The stream is deregistered before the
+    terminal frame so a racing StreamCancel cannot cancel a stream that is
+    already terminating. The response background task runs only after the
+    Done frame was actually sent.
     """
     from lite_server.exceptions import HTTPException
     from lite_server.proto.liteserver_pb2 import StreamStart
@@ -107,51 +147,83 @@ async def _send_route_stream(socket, stream_id: str, resp, ctx: RequestContext,
                         media_type=resp.media_type or "text/event-stream")
     for k, v in headers.items():
         start.headers[str(k)] = str(v)
-    await socket.send(Response(
-        uid=f"stream-start-{stream_id}",
-        stream=StreamResponse(stream_id=stream_id, start=start),
-    ).SerializeToString())
 
     content = resp.content
+    hook_fired = False
+
+    async def _fire_close(reason: str) -> None:
+        nonlocal hook_fired
+        if hook_fired:
+            return
+        hook_fired = True
+        await pipe.run_on_stream_close(ctx, reason)
+
+    def _reclaim() -> None:
+        if active_streams is not None:
+            active_streams.pop(stream_id, None)
+
     try:
-        if hasattr(content, "__aiter__"):
-            async for item in content:
-                await socket.send(
-                    _make_stream_chunk(stream_id, _serialize_route_chunk(item))
-                    .SerializeToString())
-        else:
-            it = iter(content)
-            sentinel = object()
-            while True:
-                item = await asyncio.to_thread(next, it, sentinel)
-                if item is sentinel:
-                    break
-                await socket.send(
-                    _make_stream_chunk(stream_id, _serialize_route_chunk(item))
-                    .SerializeToString())
-    except HTTPException as e:
-        await socket.send(
-            _make_stream_error(stream_id, e.detail, error_type=e.error_type,
-                               code=e.code, param=e.param).SerializeToString())
-        await pipe.run_on_stream_close(ctx, "error")
-        return
+        await socket.send(Response(
+            uid=f"stream-start-{stream_id}",
+            stream=StreamResponse(stream_id=stream_id, start=start),
+        ).SerializeToString())
+        try:
+            if hasattr(content, "__aiter__"):
+                async for item in content:
+                    await socket.send(
+                        _make_stream_chunk(stream_id, _serialize_route_chunk(item))
+                        .SerializeToString())
+            else:
+                it = iter(content)
+                sentinel = object()
+                while True:
+                    item = await asyncio.to_thread(next, it, sentinel)
+                    if item is sentinel:
+                        break
+                    await socket.send(
+                        _make_stream_chunk(stream_id, _serialize_route_chunk(item))
+                        .SerializeToString())
+        except HTTPException as e:
+            _reclaim()
+            await socket.send(
+                _make_stream_error(stream_id, e.detail, error_type=e.error_type,
+                                   code=e.code, param=e.param).SerializeToString())
+            await _fire_close("error")
+            return
+        except asyncio.CancelledError:
+            # Worker shutdown / abandoned route / StreamCancel: the outer
+            # handler below raises once and fires the hook exactly once.
+            raise
+        except Exception as e:
+            _reclaim()
+            log.warning("route stream %s failed mid-iteration: %s",
+                        stream_id, _format_exc_brief(e))
+            await socket.send(
+                _make_stream_error(stream_id, str(e)).SerializeToString())
+            await _fire_close("error")
+            return
+
+        # Normal end: deregister BEFORE the terminal frame. A cancel that
+        # races this point finds no session and cannot fire a second hook.
+        _reclaim()
+        await socket.send(_make_stream_done(stream_id).SerializeToString())
+        await _fire_close("done")
+        await _run_background_task(getattr(resp, "background", None), log)
     except asyncio.CancelledError:
-        # Worker shutdown / abandoned route: fire the close hook (inference
-        # stream cancel parity) — previously CancelledError fell through
-        # every except, losing the hook; the finally closes the content.
-        await pipe.run_on_stream_close(ctx, "cancel")
+        _reclaim()
+        await _fire_close("cancel")
         raise
     except Exception as e:
-        log.warning("route stream %s failed mid-iteration: %s",
+        # A transport failure while the head or a terminal frame was being
+        # sent: the stream is terminal either way, so balance the close hook
+        # exactly once instead of leaving it to the outer dispatch logger.
+        _reclaim()
+        log.warning("route stream %s transport failed: %s",
                     stream_id, _format_exc_brief(e))
-        await socket.send(
-            _make_stream_error(stream_id, str(e)).SerializeToString())
-        await pipe.run_on_stream_close(ctx, "error")
-        return
+        await _fire_close("error")
     finally:
+        _reclaim()
         _close_stream_source(content, pipe, log, stream_id)
-    await socket.send(_make_stream_done(stream_id).SerializeToString())
-    await pipe.run_on_stream_close(ctx, "done")
 
 
 # ---------------------------------------------------------------------------
@@ -1118,7 +1190,9 @@ async def _consume_stream(
     ctx.stream_stats = stats
     deadline_cut = False
     try:
-        if inspect.isasyncgen(generator):
+        # Async generators and custom async iterators both expose __aiter__;
+        # anything else is consumed as a sync iterator on the gen thread.
+        if hasattr(generator, "__aiter__"):
             loop = asyncio.get_running_loop()
             last_yield = loop.time()
             since_check = 0

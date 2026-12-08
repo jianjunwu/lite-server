@@ -33,6 +33,7 @@ from lite_server.proto import (
     SingleResponse,
     Status,
 )
+from lite_server.response import _run_background_task
 from lite_server.worker.common import (
     _build_single_response,
     _format_exc_brief,
@@ -48,7 +49,7 @@ from lite_server.worker.streaming import _send_route_stream
 
 async def _handle_route_call(
     lit_api: LitAPI, uid: str, request: Request, meta: RequestMeta, socket,
-    log: logging.Logger
+    log: logging.Logger, active_streams: dict | None = None,
 ) -> Response | None:
     """Dispatch a ``route_call`` to its discovered ``@route`` handler.
 
@@ -61,7 +62,25 @@ async def _handle_route_call(
 
     A handler returning ``StreamingResponse`` instead streams inline over
     ``socket`` (start → chunks → done, stream_id == uid) and this returns
-    ``None`` — the caller must not send a further reply.
+    ``None`` — the caller must not send a further reply. The streaming task
+    is registered in *active_streams* (when given) so a StreamCancel can
+    terminate the generator.
+    """
+    response, _background = await _dispatch_route_call(
+        lit_api, uid, request, meta, socket, log,
+        active_streams=active_streams,
+    )
+    return response
+
+
+async def _dispatch_route_call(
+    lit_api: LitAPI, uid: str, request: Request, meta: RequestMeta, socket,
+    log: logging.Logger, active_streams: dict | None = None,
+) -> tuple[Response | None, Any]:
+    """Route dispatch returning ``(response, background)`` for the caller.
+
+    The background task is only non-None for a unary route response; the
+    streaming path runs its own background after the Done frame.
     """
     from lite_server.response import StreamingResponse
 
@@ -72,7 +91,7 @@ async def _handle_route_call(
     if entry is None or route_pipe is None:
         return _make_error_response(
             uid, f"No route handler for {meta.route!r}", status_code=404
-        )
+        ), None
     handler, _methods = entry
     # Route bodies are JSON by contract (ctx.request is the parsed body — see
     # examples/06_custom_route). The Rust edge forwards the route body as raw
@@ -92,9 +111,28 @@ async def _handle_route_call(
     ctx.server = getattr(lit_api, "_server_proxy", None)
     await route_pipe.run_route(ctx, handler)
     if isinstance(ctx.early, StreamingResponse):
-        await _send_route_stream(socket, uid, ctx.early, ctx, route_pipe, log)
-        return None
-    return _build_route_response(uid, ctx)
+        # Register BEFORE the start frame: a cancel arriving while the
+        # handler yields must find the consuming task, not be dropped.
+        if active_streams is not None:
+            task = asyncio.current_task()
+            if task is not None:
+                active_streams[uid] = task
+        try:
+            await _send_route_stream(socket, uid, ctx.early, ctx, route_pipe, log,
+                                     active_streams=active_streams)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # The response head is already on the wire; a transport failure
+            # during streaming cannot be recovered by sending a unary error
+            # reply (that would corrupt the stream). Log and terminate.
+            log.warning("route stream %s transport failed: %s",
+                        uid, _format_exc_brief(e))
+        finally:
+            if active_streams is not None:
+                active_streams.pop(uid, None)
+        return None, None
+    return _build_route_response(uid, ctx), ctx.background
 
 
 def _build_route_response(uid: str, ctx: RequestContext) -> Response:
@@ -111,12 +149,14 @@ def _build_route_response(uid: str, ctx: RequestContext) -> Response:
         media_type = early.media_type or "application/json"
         headers = dict(early.headers)
         content = early.content
+        ctx.background = early.background
     else:
         # Bare return value → JSON body, 200.
         status_code = 200
         media_type = "application/json"
         headers = {}
         content = ctx.response
+        ctx.background = None
     # Merge ctx.response_headers (e.g. from Cors): explicit headers win,
     # same priority as Pipeline.finalize().
     merged = dict(ctx.response_headers or {})
@@ -191,8 +231,16 @@ def _deadline_elapsed(meta: RequestMeta) -> bool:
     )
 
 
-async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: logging.Logger):
-    """Process a single request (single / batch) asynchronously."""
+async def _handle_request_async(lit_api: LitAPI, request: Request, socket,
+                                log: logging.Logger,
+                                active_streams: dict | None = None):
+    """Process a single request (single / batch) asynchronously.
+
+    *active_streams* (when given) gains the consuming task for every
+    ``route_call`` so a StreamCancel — client disconnect / server reclaim —
+    reaches the handler, including the window before the reply shape is
+    known. The entry is removed before the response is sent.
+    """
     uid = request.uid
     meta = _meta_from_proto(request.meta) if request.HasField("meta") else RequestMeta(
         route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
@@ -211,10 +259,26 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
         )
         return
     pipe = _get_pipeline(lit_api)
+    background = None
 
     try:
         if request.HasField("route_call"):
-            response = await _handle_route_call(lit_api, uid, request, meta, socket, log)
+            # Register the request task before the handler runs: the Rust
+            # route path can send StreamCancel while the handler is still
+            # producing its first frame. The streaming path re-registers the
+            # same task (no-op) and deregisters terminal-first.
+            if active_streams is not None:
+                task = asyncio.current_task()
+                if task is not None:
+                    active_streams[uid] = task
+            try:
+                response, background = await _dispatch_route_call(
+                    lit_api, uid, request, meta, socket, log,
+                    active_streams=active_streams,
+                )
+            finally:
+                if active_streams is not None:
+                    active_streams.pop(uid, None)
             if response is None:
                 return  # streaming route already replied inline over socket
 
@@ -251,10 +315,14 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
                     single=SingleResponse(data=b"{}", status=_make_status(True)),
                 )
             else:
+                # Pass a ctx so finalize can hand back the Response.background
+                # selected for this request.
+                ctx = RequestContext(meta=meta, request={}, mode="unary")
                 resp_bytes, status, metrics, resp_headers = await pipe.run_single(
-                    request.single.data, meta
+                    request.single.data, meta, ctx=ctx
                 )
                 response = _build_single_response(uid, resp_bytes, status, resp_headers, metrics)
+                background = ctx.background
 
         elif request.HasField("batch"):
             response = await _handle_batch(pipe, uid, request.batch, meta, lit_api, log)
@@ -267,6 +335,7 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
 
     except HTTPException as e:
         log.warning("async request %s rejected: %s", uid, e.detail)
+        background = None
         # Error responses have no metrics carrier; drain the shared per-worker
         # buffer so values reported before the failure (unary / route / typed
         # exits all funnel here) cannot pile up or leak into the next success.
@@ -286,11 +355,15 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket, log: 
         # A multi-line traceback would be split into many events by the Rust
         # stderr forwarder (it splits on newlines), so we log only the locator.
         log.error("async request %s failed: %s", uid, _format_exc_brief(e))
+        background = None
         collect_metrics(lit_api)
         hdrs = dict(getattr(e, "_response_headers", None) or {})
         response = _make_error_response(uid, f"{type(e).__name__}: {e}", headers=hdrs or None)
 
+    # The response is on the wire only once this returns; a failed or
+    # cancelled send propagates and skips the background task.
     await socket.send(response.SerializeToString())
+    await _run_background_task(background, log)
 
 
 def _handle_file_changed(lit_api: LitAPI, uid: str, fc, log: logging.Logger) -> Response:

@@ -893,6 +893,9 @@ class Pipeline:
     ) -> tuple[bytes, Status, Metrics | None, dict[str, str] | None]:
         """Serialize the terminal value (early response or ctx.response)."""
         value = ctx.early if ctx.early is not None else ctx.response
+        # The caller sends the serialized body; carry the background task on
+        # the ctx so it can run *after* that send (never before).
+        ctx.background = value.background if isinstance(value, LiteResponse) else None
         body, headers = unwrap_response(value)
         # Merge ctx.response_headers (e.g. from Cors): explicit headers win.
         merged = dict(ctx.response_headers)
@@ -1021,10 +1024,38 @@ class Pipeline:
         queueing is the semantic ceiling — no scheme can close a generator
         whose ``next()`` never returns.
         """
+        loop = asyncio.get_running_loop()
+
         def _quiet_close() -> None:
             try:
-                generator.close()
+                result = generator.close()
             except Exception:
+                return
+            # A sync close may return a coroutine (SDK AsyncStream wrapper).
+            # Create it off-loop but await it on the loop, retrieving any
+            # exception so asyncio never reports it as unretrieved.
+            if not inspect.isawaitable(result):
+                return
+
+            def _schedule_await() -> None:
+                async def _await_result() -> None:
+                    await result
+
+                task = asyncio.ensure_future(_await_result())
+
+                def _on_done(t: "asyncio.Task") -> None:
+                    if t.cancelled():
+                        return
+                    exc = t.exception()
+                    if exc is not None:
+                        logger.warning("stream source close failed: %s", exc)
+
+                task.add_done_callback(_on_done)
+
+            try:
+                loop.call_soon_threadsafe(_schedule_await)
+            except RuntimeError:
+                # Loop already closed (worker teardown): nothing to await on.
                 pass
 
         if self._gen_executor is None:

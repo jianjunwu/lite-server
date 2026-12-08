@@ -1,0 +1,411 @@
+"""Regression tests for deterministic stream-source teardown and route-stream
+cancellation registration.
+
+The stream consumers must close every source shape deterministically on every
+exit: a plain async generator (``aclose``), a custom async iterator exposing
+only ``aclose()``, and an SDK ``AsyncStream`` whose ``close()`` returns a
+coroutine.  Custom route ``StreamingResponse`` producers are registered in
+``active_streams`` so a StreamCancel (client disconnect / server reclaim) can
+terminate async and sync generators, firing ``on_stream_close`` exactly once.
+"""
+
+import asyncio
+import json
+import logging
+import threading
+
+import pytest
+
+from lite_server import LitAPI, route
+from lite_server.context import Headers, RequestContext, RequestMeta
+from lite_server.pipeline import Pipeline
+from lite_server.proto import Request, Response, StreamCancel, StreamRequest
+from lite_server.response import StreamingResponse
+from lite_server.worker import inference
+from lite_server.worker.streaming import _close_stream_source, _consume_stream
+
+log = logging.getLogger("test_stream_close_hardening")
+
+
+class AsyncSocket:
+    """Async fake socket capturing sent Response protos."""
+
+    def __init__(self):
+        self.sent: list[Response] = []
+        self._event = asyncio.Event()
+
+    async def send(self, data: bytes):
+        resp = Response()
+        resp.ParseFromString(data)
+        self.sent.append(resp)
+        self._event.set()
+
+    async def wait_for(self, predicate, timeout=5.0):
+        async def _poll():
+            while True:
+                matches = [r for r in self.sent if predicate(r)]
+                if matches:
+                    return matches
+                self._event.clear()
+                await asyncio.sleep(0.005)
+
+        return await asyncio.wait_for(_poll(), timeout)
+
+
+class EchoAPI(LitAPI):
+    def setup(self, device):
+        pass
+
+    def predict(self, x):
+        return x
+
+
+def _meta() -> RequestMeta:
+    return RequestMeta(
+        route="/", headers=Headers(), client_ip="", request_id="r1", timestamp_ns=0,
+    )
+
+
+class CustomAsyncIterator:
+    """A custom async iterator: not an async generator, only ``aclose()``."""
+
+    def __init__(self, items):
+        self._items = list(items)
+        self.aiter_seen = False
+        self.aclose_called = False
+
+    def __aiter__(self):
+        self.aiter_seen = True
+        return self
+
+    async def __anext__(self):
+        if not self._items:
+            raise StopAsyncIteration
+        return self._items.pop(0)
+
+    async def aclose(self):
+        self.aclose_called = True
+
+
+class SdkAsyncStream:
+    """SDK-shaped async stream: no ``aclose``, ``close()`` returns a coroutine."""
+
+    def __init__(self):
+        self.close_called = False
+        self.closed_event = threading.Event()
+
+    def close(self):
+        async def _close():
+            self.close_called = True
+            self.closed_event.set()
+
+        return _close()
+
+
+class BadAsyncIterator:
+    """Custom async iterator whose detached close raises."""
+
+    async def aclose(self):
+        raise RuntimeError("close boom")
+
+
+# ---------------------------------------------------------------------------
+# _close_stream_source source-shape coverage
+# ---------------------------------------------------------------------------
+
+
+class TestCloseStreamSourceShapes:
+    @pytest.mark.asyncio
+    async def test_custom_async_iterator_with_only_aclose_is_closed(self):
+        api = EchoAPI()
+        pipe = Pipeline.build(api, [])
+        source = CustomAsyncIterator([1])
+        _close_stream_source(source, pipe, log, "s-aclose")
+        await asyncio.sleep(0)
+        assert source.aclose_called
+
+    @pytest.mark.asyncio
+    async def test_sdk_stream_close_returning_coroutine_is_awaited(self):
+        api = EchoAPI()
+        pipe = Pipeline.build(api, [])
+        source = SdkAsyncStream()
+        _close_stream_source(source, pipe, log, "s-sdk")
+        # The sync close runs on the lite-gen thread; any coroutine it returns
+        # is scheduled back onto the loop. Wait for it instead of assuming a
+        # scheduling order.
+        assert await asyncio.to_thread(source.closed_event.wait, 2)
+        assert source.close_called
+
+    @pytest.mark.asyncio
+    async def test_detached_close_exception_is_retrieved_and_logged(self, caplog):
+        api = EchoAPI()
+        pipe = Pipeline.build(api, [])
+        with caplog.at_level(logging.WARNING):
+            _close_stream_source(BadAsyncIterator(), pipe, log, "s-bad")
+            await asyncio.sleep(0.05)
+        assert any(
+            "source aclose failed" in r.getMessage() and "s-bad" in r.getMessage()
+            for r in caplog.records
+        ), [r.getMessage() for r in caplog.records]
+
+
+# ---------------------------------------------------------------------------
+# _consume_stream must also drive a custom async iterator (not just async gen)
+# ---------------------------------------------------------------------------
+
+
+class TestConsumeCustomAsyncIterator:
+    @pytest.mark.asyncio
+    async def test_custom_async_iterator_streams_and_closes(self):
+        source = CustomAsyncIterator([{"n": 1}, {"n": 2}])
+        api = EchoAPI()
+        pipe = Pipeline.build(api, [])
+        ctx = RequestContext(meta=_meta(), request={}, mode="stream")
+        ctx.input = {}
+        sock = AsyncSocket()
+
+        await _consume_stream(api, pipe, source, "s-custom", sock, log, ctx)
+
+        chunks = [
+            json.loads(r.stream.chunk.data)
+            for r in sock.sent
+            if r.HasField("stream") and r.stream.HasField("chunk")
+        ]
+        assert chunks == [{"n": 1}, {"n": 2}]
+        assert source.aiter_seen
+        # Async close is a detached task (never awaited under a potentially
+        # blocked consumer); one loop tick is enough for it to run.
+        await asyncio.sleep(0)
+        assert source.aclose_called
+
+    @pytest.mark.asyncio
+    async def test_custom_async_iterator_aclose_on_cancel(self):
+        class BlockingIterator(CustomAsyncIterator):
+            async def __anext__(self):
+                if self._items:
+                    return self._items.pop(0)
+                await asyncio.sleep(60)
+                raise StopAsyncIteration
+
+        source = BlockingIterator([{"n": 1}])
+        api = EchoAPI()
+        pipe = Pipeline.build(api, [])
+        ctx = RequestContext(meta=_meta(), request={}, mode="stream")
+        ctx.input = {}
+        sock = AsyncSocket()
+
+        task = asyncio.create_task(
+            _consume_stream(api, pipe, source, "s-custom-cancel", sock, log, ctx)
+        )
+        await sock.wait_for(
+            lambda r: r.HasField("stream") and r.stream.HasField("chunk")
+        )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+        assert source.aclose_called
+
+
+# ---------------------------------------------------------------------------
+# Route StreamingResponse cancellation registration
+# ---------------------------------------------------------------------------
+
+
+def _route_meta() -> RequestMeta:
+    return RequestMeta(
+        route="/events", headers=Headers(), client_ip="",
+        request_id="", timestamp_ns=0, method="GET",
+    )
+
+
+def _route_request(uid="u1") -> Request:
+    req = Request(uid=uid)
+    req.meta.route = "/events"
+    req.meta.method = "GET"
+    req.route_call.data = b"{}"
+    return req
+
+
+def _make_route_instance(handler):
+    class M(LitAPI):
+        def setup(self, device):
+            pass
+
+        def predict(self, x):
+            return x
+
+    M.events = route.get("/events")(handler)
+    inst = M(max_batch_size=1, batch_timeout=0.0, stream=False)
+    inference._discover_routes(inst)
+    inst._route_pipeline = Pipeline.for_route([])
+    return inst
+
+
+def _frames(socket):
+    return [r for r in socket.sent if r.HasField("stream")]
+
+
+def _kinds(socket):
+    return [f.stream.WhichOneof("payload") for f in _frames(socket)]
+
+
+def _cancel_request(stream_id="u1") -> Request:
+    return Request(
+        stream=StreamRequest(stream_id=stream_id, cancel=StreamCancel())
+    )
+
+
+class TestRouteStreamCancellation:
+    @pytest.mark.asyncio
+    async def test_async_route_generator_is_registered_and_cancelled(self):
+        aclosed = threading.Event()
+        calls = []
+
+        async def gen():
+            try:
+                yield {"n": 1}
+                await asyncio.sleep(60)
+                yield {"n": 2}
+            finally:
+                aclosed.set()
+
+        inst = _make_route_instance(lambda self, ctx: StreamingResponse(content=gen()))
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        inst._route_pipeline._stream_hooks.append(recorder)
+
+        sock = AsyncSocket()
+        active = {}
+        task = asyncio.create_task(
+            inference._handle_request_async(
+                inst, _route_request(), sock, log, active_streams=active
+            )
+        )
+        await sock.wait_for(
+            lambda r: r.HasField("stream") and r.stream.HasField("chunk")
+        )
+        assert active.get("u1") is task, "route stream must be registered"
+
+        await inference._handle_stream_async(
+            inst, _cancel_request(), sock, active, log
+        )
+
+        assert task.done()
+        assert active == {}
+        assert calls == ["cancel"]
+        assert await asyncio.to_thread(aclosed.wait, 2)
+
+    @pytest.mark.asyncio
+    async def test_sync_route_generator_is_cancelled_and_closed(self):
+        class BlockingSyncIterator:
+            def __init__(self):
+                self.closed = False
+                self.in_next = threading.Event()
+                self.release = threading.Event()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if not hasattr(self, "_sent"):
+                    self._sent = True
+                    return {"n": 1}
+                self.in_next.set()
+                self.release.wait(5)
+                raise StopIteration
+
+            def close(self):
+                self.closed = True
+
+        source = BlockingSyncIterator()
+        calls = []
+        inst = _make_route_instance(
+            lambda self, ctx: StreamingResponse(content=source)
+        )
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        inst._route_pipeline._stream_hooks.append(recorder)
+
+        sock = AsyncSocket()
+        active = {}
+        task = asyncio.create_task(
+            inference._handle_request_async(
+                inst, _route_request(), sock, log, active_streams=active
+            )
+        )
+        await sock.wait_for(
+            lambda r: r.HasField("stream") and r.stream.HasField("chunk")
+        )
+        assert await asyncio.to_thread(source.in_next.wait, 2)
+        assert active.get("u1") is task
+
+        await inference._handle_stream_async(
+            inst, _cancel_request(), sock, active, log
+        )
+        source.release.set()
+
+        assert task.done()
+        assert active == {}
+        assert calls == ["cancel"]
+        assert source.closed
+
+
+class TestRouteStreamTerminalUniqueness:
+    @pytest.mark.asyncio
+    async def test_normal_route_stream_sends_one_done_and_one_done_hook(self):
+        calls = []
+
+        async def gen():
+            yield {"n": 1}
+
+        inst = _make_route_instance(lambda self, ctx: StreamingResponse(content=gen()))
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        inst._route_pipeline._stream_hooks.append(recorder)
+
+        sock = AsyncSocket()
+        active = {}
+        await inference._handle_request_async(
+            inst, _route_request(), sock, log, active_streams=active
+        )
+
+        assert _kinds(sock) == ["start", "chunk", "done"]
+        assert calls == ["done"]
+        assert active == {}
+
+    @pytest.mark.asyncio
+    async def test_error_route_stream_sends_no_done_and_one_error_hook(self):
+        closed = threading.Event()
+        calls = []
+
+        async def gen():
+            try:
+                yield {"n": 1}
+                raise ValueError("boom")
+            finally:
+                closed.set()
+
+        inst = _make_route_instance(lambda self, ctx: StreamingResponse(content=gen()))
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        inst._route_pipeline._stream_hooks.append(recorder)
+
+        sock = AsyncSocket()
+        active = {}
+        await inference._handle_request_async(
+            inst, _route_request(), sock, log, active_streams=active
+        )
+
+        assert _kinds(sock) == ["start", "chunk", "error"]
+        assert calls == ["error"]
+        assert active == {}
+        assert await asyncio.to_thread(closed.wait, 2)

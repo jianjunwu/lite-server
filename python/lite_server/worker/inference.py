@@ -440,7 +440,8 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
                         _track_task(pending_tasks, active_streams, f"stream-consume-{stream_id}", entry, log)
             else:
                 task = asyncio.create_task(
-                    _handle_request_async(lit_api, request, socket, log)
+                    _handle_request_async(lit_api, request, socket, log,
+                                          active_streams)
                 )
                 _track_task(pending_tasks, active_streams, request.uid, task, log)
     except asyncio.CancelledError:
