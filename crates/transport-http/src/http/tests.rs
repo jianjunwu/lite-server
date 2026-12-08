@@ -119,7 +119,7 @@ async fn f07_transient_accept_errors_are_retried_not_fatal() {
             Err::<tokio::net::UnixStream, _>(std::io::Error::from_raw_os_error(libc::EMFILE))
         },
         rx,
-        |_| async {},
+        |_, _| async {},
     ));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
@@ -147,7 +147,7 @@ async fn f07_fatal_accept_error_ends_the_loop() {
             Err::<tokio::net::UnixStream, _>(std::io::Error::from_raw_os_error(libc::EPERM))
         },
         rx,
-        |_| async {},
+        |_, _| async {},
     )
     .await;
     assert!(result.is_err(), "non-transient accept error must be fatal");
@@ -183,7 +183,7 @@ async fn uds_shutdown_drains_in_flight_connections() {
             }
         },
         shutdown_rx,
-        move |_stream| {
+        move |_stream, _shutdown| {
             let started = conn_started_tx.take();
             let release = release_rx.take();
             async move {

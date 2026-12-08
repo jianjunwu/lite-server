@@ -825,7 +825,7 @@ async fn serve_unix(
             async move { listener.accept().await.map(|(stream, _)| stream) }
         },
         shutdown_rx,
-        move |stream| {
+        move |stream, mut shutdown| {
             let app = app.clone();
             let server_config = server_config.clone();
             async move {
@@ -839,7 +839,19 @@ async fn serve_unix(
                     let mut b = hyper::server::conn::http1::Builder::new();
                     b.timer(hyper_util::rt::TokioTimer::new());
                     let conn = b.serve_connection(io, hyper_service).with_upgrades();
-                    if let Err(e) = conn.await {
+                    let mut conn = std::pin::pin!(conn);
+                    let result = tokio::select! {
+                        result = conn.as_mut() => result,
+                        // Shutdown (or a dropped sender) disables keep-alive
+                        // and lets the current exchange finish; an idle
+                        // connection then completes instead of waiting for the
+                        // graceful backstop.
+                        _ = shutdown.changed() => {
+                            conn.as_mut().graceful_shutdown();
+                            conn.await
+                        }
+                    };
+                    if let Err(e) = result {
                         tracing::debug!("Connection error: {}", e);
                     }
                 } else {
@@ -847,7 +859,15 @@ async fn serve_unix(
                     let builder =
                         configure_conn_builder(Builder::new(TokioExecutor::new()), &server_config);
                     let conn = builder.serve_connection_with_upgrades(io, hyper_service);
-                    if let Err(e) = conn.await {
+                    let mut conn = std::pin::pin!(conn);
+                    let result = tokio::select! {
+                        result = conn.as_mut() => result,
+                        _ = shutdown.changed() => {
+                            conn.as_mut().graceful_shutdown();
+                            conn.await
+                        }
+                    };
+                    if let Err(e) = result {
                         tracing::debug!("Connection error: {}", e);
                     }
                 }
@@ -905,7 +925,9 @@ fn configure_conn_builder(
 /// - graceful shutdown stops accepting and drains in-flight connections via a
 ///   JoinSet (axum's with_graceful_shutdown parity; the outer
 ///   graceful_timeout + task-abort backstop in server/mod.rs still bounds the
-///   drain).
+///   drain). Each connection task is also told to run hyper's graceful
+///   shutdown so an idle keep-alive/h2 connection completes immediately
+///   instead of holding the drain.
 /// - transient accept errors (fd exhaustion etc.) retry after 50ms, same
 ///   classifier as the UDS loop.
 async fn serve_tcp(
@@ -928,6 +950,14 @@ async fn serve_tcp(
 
     let mut make_service = app.into_make_service_with_connect_info::<SocketAddr>();
     let mut connections = tokio::task::JoinSet::new();
+    // Per-connection shutdown notification. A oneshot cannot be cloned, so the
+    // accept loop fans the shutdown signal out to every connection task; each
+    // task then asks its hyper connection to close idle/keep-alive framing
+    // while still draining an active exchange. Subscriptions happen before the
+    // task is spawned and the loop always publishes the value before draining,
+    // so a connection accepted in the same select round as the shutdown signal
+    // is still notified.
+    let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
     // Hard connection cap (0 = off). The counter is decremented when the
     // connection task ends.
     let max_connections = server_config.max_connections;
@@ -976,6 +1006,7 @@ async fn serve_tcp(
                 });
                 let hyper_service = TowerToHyperService::new(tower_service);
                 let server_config = server_config.clone();
+                let mut conn_shutdown = shutdown_watch_rx.clone();
                 connections.spawn(async move {
                     // Connection-level gauge, held for the task's lifetime
                     // (the idle reaper closes the connection → the task ends →
@@ -996,7 +1027,17 @@ async fn serve_tcp(
                         let mut b = hyper::server::conn::http1::Builder::new();
                         b.timer(TokioTimer::new());
                         let conn = b.serve_connection(io, hyper_service).with_upgrades();
-                        if let Err(e) = conn.await {
+                        let mut conn = std::pin::pin!(conn);
+                        let result = tokio::select! {
+                            result = conn.as_mut() => result,
+                            // A dropped sender (fatal accept error) also ends
+                            // the connection: there is no further traffic.
+                            _ = conn_shutdown.changed() => {
+                                conn.as_mut().graceful_shutdown();
+                                conn.await
+                            }
+                        };
+                        if let Err(e) = result {
                             tracing::debug!("Connection error: {}", e);
                         }
                     } else {
@@ -1005,7 +1046,15 @@ async fn serve_tcp(
                             &server_config,
                         );
                         let conn = builder.serve_connection_with_upgrades(io, hyper_service);
-                        if let Err(e) = conn.await {
+                        let mut conn = std::pin::pin!(conn);
+                        let result = tokio::select! {
+                            result = conn.as_mut() => result,
+                            _ = conn_shutdown.changed() => {
+                                conn.as_mut().graceful_shutdown();
+                                conn.await
+                            }
+                        };
+                        if let Err(e) = result {
                             tracing::debug!("Connection error: {}", e);
                         }
                     }
@@ -1025,6 +1074,9 @@ async fn serve_tcp(
                 }
             }
             _ = &mut shutdown_rx => {
+                // Publish before draining: every connection task spawned by an
+                // accept that raced this signal is already subscribed.
+                shutdown_watch_tx.send_replace(true);
                 info!(
                     "TCP server received shutdown signal; draining {} connection(s)",
                     connections.len()
@@ -1071,16 +1123,20 @@ async fn accept_loop<A, Fut, H, CFut>(
 where
     A: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::io::Result<tokio::net::UnixStream>>,
-    H: FnMut(tokio::net::UnixStream) -> CFut,
+    H: FnMut(tokio::net::UnixStream, tokio::sync::watch::Receiver<bool>) -> CFut,
     CFut: std::future::Future<Output = ()> + Send + 'static,
 {
     let mut connections = tokio::task::JoinSet::new();
+    // Per-connection shutdown fan-out — same contract as serve_tcp: subscribe
+    // before spawning, publish before draining, so a connection accepted in
+    // the same select round as the signal still observes it.
+    let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
     loop {
         tokio::select! {
             result = next_accept() => {
                 match result {
                     Ok(stream) => {
-                        connections.spawn(handle_conn(stream));
+                        connections.spawn(handle_conn(stream, shutdown_watch_rx.clone()));
                         // Parity with serve_tcp: reap completed connection
                         // tasks so their JoinHandles don't accumulate.
                         while connections.try_join_next().is_some() {}
@@ -1093,6 +1149,7 @@ where
                 }
             }
             _ = &mut shutdown_rx => {
+                shutdown_watch_tx.send_replace(true);
                 info!(
                     "Unix socket server received shutdown signal; draining {} connection(s)",
                     connections.len()
@@ -1105,6 +1162,8 @@ where
     Ok(())
 }
 
+#[cfg(test)]
+mod shutdown_tests;
 #[cfg(test)]
 mod tests;
 
