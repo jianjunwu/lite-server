@@ -747,17 +747,15 @@ async fn sse_infer_entry_impl(
     // probe must get 401 whether the model is missing, not ready, or fine
     // (auth first, then rate limit). Unary do_infer parity.
     // Auth + rate limit (rate limit shares the /predict bucket with unary infer).
+    super::stream_errors::enforce_stream_policies_or_gate(
+        state,
+        &headers,
+        model_name,
+        &resolved_version,
+        &cx.client_ip,
+    )
+    .await?;
     let stream_uc = &state.stream_use_case;
-    if let Some(policies) = stream_uc.policies(model_name, &resolved_version) {
-        enforce_auth(policies.auth.as_ref(), &headers)?;
-        enforce_rate_limit(
-            state,
-            policies.rate_limit.as_ref(),
-            model_name,
-            &cx.client_ip,
-        )
-        .await?;
-    }
     if !stream_uc.is_ready(model_name, &resolved_version) {
         return Err(AppError::ModelNotReady(format!(
             "{} version {} is not ready",
@@ -1291,19 +1289,15 @@ async fn sse_infer_impl(
                     }
                 }
                 Some(pb::stream_response::Payload::Error(e)) => {
-                    // A structured HTTPException error carries an `error`
-                    // object; plain messages are wrapped by the adapter in the
-                    // protocol's shape.
-                    let structured = match serde_json::from_str::<serde_json::Value>(&e.message) {
-                        Ok(val) if val.get("error").and_then(|err| err.get("type")).is_some() => {
-                            Some(val["error"].clone())
-                        }
-                        _ => None,
-                    };
+                    let rendered = super::stream_errors::stream_error_fields(&e.message);
                     chat_failed = true;
                     // Task D: terminal Error frame → InferenceResponse.
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
-                    Some(sse_error_event(sse_protocol, structured, &e.message))
+                    Some(sse_error_event(
+                        sse_protocol,
+                        rendered.structured,
+                        &rendered.message,
+                    ))
                 }
                 Some(pb::stream_response::Payload::Done(done)) => {
                     if chat_failed {
@@ -1966,38 +1960,26 @@ async fn handle_ws_stream(
     // Policy checks BEFORE the readiness check — an unauthenticated
     // probe must get 401 whether the model is missing, not ready, or fine
     // (auth first, then rate limit). Unary do_infer parity.
-    // Rate limit (same logic as HTTP infer). client_ip comes from the
-    // RequestContext filled once by context_middleware (including the
-    // direct-connection peer fallback), so key="ip" limits per real client.
     let stream_uc = &state.stream_use_case;
-    if let Some(policies) = stream_uc.policies(&model_name, &resolved_version) {
-        // Auth is checked before rate limiting (short-circuit), and each
-        // failure reports its OWN reason — the handshake already upgraded to
-        // 101 so there's no HTTP status to set; send an accurate error frame
-        // then close (the ws_early_reject contract).
-        let rejected = match enforce_auth(policies.auth.as_ref(), &headers) {
-            Err(e) => Some(e),
-            Ok(()) => enforce_rate_limit(
-                &state,
-                policies.rate_limit.as_ref(),
-                &model_name,
-                &cx.client_ip,
-            )
-            .await
-            .err(),
-        };
-        if let Some(e) = rejected {
-            // Auth/rate limit → 4xx.
-            prometheus::record_stream_rejected(
-                &model_name,
-                &resolved_version,
-                "4xx",
-                ws_start.elapsed().as_secs_f64(),
-                "early_reject",
-            );
-            ws_early_reject(&mut socket, &e).await;
-            return;
-        }
+    if let Err(e) = super::stream_errors::enforce_stream_policies_or_gate(
+        &state,
+        &headers,
+        &model_name,
+        &resolved_version,
+        &cx.client_ip,
+    )
+    .await
+    {
+        // Auth/rate limit/unknown pair → 4xx.
+        prometheus::record_stream_rejected(
+            &model_name,
+            &resolved_version,
+            "4xx",
+            ws_start.elapsed().as_secs_f64(),
+            "early_reject",
+        );
+        ws_early_reject(&mut socket, &e).await;
+        return;
     }
 
     if !stream_uc.is_ready(&model_name, &resolved_version) {
@@ -2869,18 +2851,10 @@ async fn handle_ws_stream(
                     }
                 }
                 Some(pb::stream_response::Payload::Error(e)) => {
-                    // A structured HTTPException error carries an `error`
-                    // object; plain messages are wrapped by the adapter in the
-                    // protocol's shape.
-                    let structured = match serde_json::from_str::<serde_json::Value>(&e.message) {
-                        Ok(val) if val.get("error").and_then(|err| err.get("type")).is_some() => {
-                            Some(val["error"].clone())
-                        }
-                        _ => None,
-                    };
+                    let rendered = super::stream_errors::stream_error_fields(&e.message);
                     // Task D: terminal Error frame → InferenceResponse.
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
-                    ws_error_frame(ws_protocol, structured, &e.message)
+                    ws_error_frame(ws_protocol, rendered.structured, &rendered.message)
                 }
                 Some(pb::stream_response::Payload::Done(done)) => {
                     prometheus::record_worker_metrics(&model_name, &resolved_version, done.metrics.as_ref());
@@ -3015,6 +2989,7 @@ mod tests {
     //! integration-covered).
 
     include!("stream_extra_tests.rs");
+    include!("stream_security_tests.rs");
 
     use super::*;
 

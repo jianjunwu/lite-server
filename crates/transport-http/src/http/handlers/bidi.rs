@@ -6,7 +6,6 @@
 //! URL path and HTTP headers (not from the `BidiOpen` fields on this path).
 
 use super::inference::{build_request_meta, resolve_version};
-use super::{enforce_auth, enforce_rate_limit, is_json_content_type};
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
 use crate::application::stream_port::{
     BidiStreamOpen, StreamRecvElapsed, WorkerStreamHandle, WorkerStreamSession,
@@ -273,16 +272,14 @@ async fn h2_bidi_entry_impl(
     // limit) — an unauthenticated probe must get 401 whether the model is
     // missing, not ready, or fine. Unary do_infer parity.
     let infer = crate::application::infer_use_case::InferUseCase::new(state.inference_deps());
-    if let Some(mv) = infer.model_version(model_name, Some(&resolved_version)) {
-        enforce_auth(mv.policies.auth.as_ref(), &headers)?;
-        enforce_rate_limit(
-            &state,
-            mv.policies.rate_limit.as_ref(),
-            model_name,
-            &cx.client_ip,
-        )
-        .await?;
-    }
+    super::stream_errors::enforce_infer_policies_or_gate(
+        &state,
+        &headers,
+        model_name,
+        &resolved_version,
+        &cx.client_ip,
+    )
+    .await?;
     if !infer.is_ready(model_name, &resolved_version) {
         return Err(AppError::ModelNotReady(format!(
             "{} version {} is not ready",
@@ -945,7 +942,9 @@ async fn h2_bidi_entry_impl(
                             }
                             Some(pb::stream_response::Payload::Error(e)) => {
                                 reason = prometheus::StreamCloseReason::Error;
-                                let frame = h2_error_frame(&stream_id_out, &e.message, "");
+                                let message =
+                                    super::stream_errors::stream_error_message(&e.message);
+                                let frame = h2_error_frame(&stream_id_out, &message, "");
                                 // Bounded — best-effort terminal frame.
                                 let _ = send_frame_bounded(
                                     &tx,
@@ -1154,7 +1153,7 @@ fn bidi_initial_data_is_json(headers: &HeaderMap) -> bool {
             if base == "application/x-lite-bidi" {
                 true // framing CT → JSON default (mirrors Python)
             } else {
-                is_json_content_type(v) // delegate; a parse failure → raw
+                super::is_json_content_type(v) // delegate; a parse failure → raw
             }
         }
     }
@@ -1163,6 +1162,8 @@ fn bidi_initial_data_is_json(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     include!("bidi_extra_tests.rs");
+    include!("bidi_security_tests.rs");
+
     use super::*;
     use crate::callback::CallbackRunner;
     use crate::config::ModelConfig;
@@ -1437,7 +1438,7 @@ mod tests {
             "expected exactly one error frame, got {frames:?}"
         );
         match &frames[0].payload {
-            Some(pb::bidi_chunk::Payload::Error(e)) => assert_eq!(e.message, "boom"),
+            Some(pb::bidi_chunk::Payload::Error(e)) => assert!(!e.message.contains("boom")),
             other => panic!("expected error frame, got {other:?}"),
         }
     }
