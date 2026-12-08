@@ -1,5 +1,6 @@
 //! Duplex (bidi) session dispatch.
 
+use super::stream::StreamTerminal;
 use super::*;
 
 /// Terminal signal a bidi session raises through its sender: `close()` ends
@@ -35,8 +36,9 @@ impl<B: Backend> RuntimeState<B> {
     /// session without a terminal frame: the session loop runs `on_close`
     /// once, the drain stops at the token, and model-held sender clones are
     /// released when the session drops — none of them can park the teardown.
-    /// The spawned session task always terminates; it is the sole owner of
-    /// the drain task and joins it before finishing.
+    /// The spawned session task always terminates; the panic containment
+    /// around it cancels the token, aborts the drain, and joins it before
+    /// emitting the error terminal.
     pub(super) async fn open_bidi(
         self: &Arc<Self>,
         stream_id: String,
@@ -109,323 +111,372 @@ impl<B: Backend> RuntimeState<B> {
         // on_close outputs only).
         let tokens_generated = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
-        tokio::spawn(async move {
-            let sid = stream_id.clone();
-            let mut reason = StreamCloseReason::Done;
-            let mut error: Option<BackendError> = None;
-            // An `on_error` replacement ended the session: Done still goes
-            // out but reports zero tokens (Python parity).
-            let mut recovered = false;
-            // Chunk parse/handler failures use Python's full error sequence:
-            // quiet on_close, then on_error. Other terminal paths
-            // keep their established direct-frame behavior.
-            let mut notify_failure = false;
-            let mut quiet_close = false;
-            // A malformed JSON chunk ended the session before `on_chunk`:
-            // the terminal frame goes through the on_error hook tail.
-            let mut parse_failure: Option<BackendError> = None;
-
-            let drain_state = Arc::clone(&state);
-            let mut drain_ctx = ctx.clone();
-            let drain_out = out.clone();
-            let drain_cancel = cancellation.clone();
-            let drain_sid = sid.clone();
-            let drain_tokens = Arc::clone(&tokens_generated);
-            let (terminal_tx, mut terminal_rx) = mpsc::channel::<BidiTerminal>(1);
-            let mut drain = tokio::spawn(async move {
-                // The first terminal signal wins: a close still flushes the
-                // on_close balance, and a later error must not cut that
-                // flush short by ending the drain.
-                let mut terminal_seen = false;
-                loop {
-                    // # Cancel Safety
-                    //
-                    // The recv is raced against the session token: a model
-                    // that holds a sender clone but stops sending must not
-                    // park this drain past a cancel — the session task joins
-                    // this task before it can finish. Events already queued
-                    // when the cancel lands are dropped (a cancelled session
-                    // emits no terminal frame). This task owns no cleanup of
-                    // its own: `on_close` and the close notification run in
-                    // the session task.
-                    let event = tokio::select! {
-                        _ = drain_cancel.cancelled() => return None,
-                        event = output_rx.recv() => match event {
-                            Some(event) => event,
-                            None => return None,
-                        },
-                    };
-                    if drain_cancel.is_cancelled() {
+        // The drain runs outside the session body so the panic containment
+        // below can abort and join it: a queued chunk must never ship
+        // behind the error terminal the containment emits.
+        let drain_state = Arc::clone(&state);
+        let mut drain_ctx = ctx.clone();
+        let drain_out = out.clone();
+        let drain_cancel = cancellation.clone();
+        let drain_sid = stream_id.clone();
+        let drain_tokens = Arc::clone(&tokens_generated);
+        let (terminal_tx, mut terminal_rx) = mpsc::channel::<BidiTerminal>(1);
+        let mut drain = tokio::spawn(async move {
+            // The first terminal signal wins: a close still flushes the
+            // on_close balance, and a later error must not cut that
+            // flush short by ending the drain.
+            let mut terminal_seen = false;
+            loop {
+                // # Cancel Safety
+                //
+                // The recv is raced against the session token: a model
+                // that holds a sender clone but stops sending must not
+                // park this drain past a cancel — the session task joins
+                // this task before it can finish. Events already queued
+                // when the cancel lands are dropped (a cancelled session
+                // emits no terminal frame). This task owns no cleanup of
+                // its own: `on_close` and the close notification run in
+                // the session task.
+                let event = tokio::select! {
+                    _ = drain_cancel.cancelled() => return None,
+                    event = output_rx.recv() => match event {
+                        Some(event) => event,
+                        None => return None,
+                    },
+                };
+                if drain_cancel.is_cancelled() {
+                    return None;
+                }
+                match event {
+                    BidiEvent::Item { output, counted } => {
+                        match process_stream_output(&drain_state, output, &mut drain_ctx).await {
+                            Ok(ChunkOutcome::Emit(response)) => {
+                                if counted {
+                                    drain_tokens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                drain_out
+                                    .send(stream_chunk_frame(&drain_sid, response).encode_to_vec())
+                            }
+                            Ok(ChunkOutcome::Early(response)) => {
+                                // An early frame counts as one chunk
+                                // (Python parity) — but only when the
+                                // triggering push was itself counted; an
+                                // on_open early reports zero.
+                                if counted {
+                                    drain_tokens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                drain_out
+                                    .send(stream_chunk_frame(&drain_sid, response).encode_to_vec());
+                                // The early response is the final chunk:
+                                // stop draining so nothing queued behind
+                                // it ships, and ask the session task to
+                                // close. try_send because a full buffer
+                                // means a terminal is already pending —
+                                // blocking here could deadlock the drain
+                                // join if the session exits its loop
+                                // without consuming it.
+                                let _ = terminal_tx.try_send(BidiTerminal::EarlyClose);
+                                return None;
+                            }
+                            Ok(ChunkOutcome::Recovered(response)) => {
+                                drain_out
+                                    .send(stream_chunk_frame(&drain_sid, response).encode_to_vec());
+                                let _ = terminal_tx.try_send(BidiTerminal::RecoveredClose);
+                                return None;
+                            }
+                            Err(encode_error) => return Some(encode_error),
+                        }
+                    }
+                    BidiEvent::Close => {
+                        if !terminal_seen {
+                            terminal_seen = true;
+                            // Keep draining: the `on_close` balance may
+                            // still push a final chunk before Done.
+                            let _ = terminal_tx.send(BidiTerminal::Close).await;
+                        }
+                    }
+                    BidiEvent::Error(event_error) => {
+                        if terminal_seen {
+                            continue;
+                        }
+                        // An error ends the session immediately; chunks
+                        // queued behind it are dropped (decoupled parity).
+                        let _ = terminal_tx.send(BidiTerminal::Error(event_error)).await;
                         return None;
                     }
-                    match event {
-                        BidiEvent::Item { output, counted } => {
-                            match process_stream_output(&drain_state, output, &mut drain_ctx).await
-                            {
-                                Ok(ChunkOutcome::Emit(response)) => {
-                                    if counted {
-                                        drain_tokens
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                    drain_out.send(
-                                        stream_chunk_frame(&drain_sid, response).encode_to_vec(),
-                                    )
-                                }
-                                Ok(ChunkOutcome::Early(response)) => {
-                                    // An early frame counts as one chunk
-                                    // (Python parity) — but only when the
-                                    // triggering push was itself counted; an
-                                    // on_open early reports zero.
-                                    if counted {
-                                        drain_tokens
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                    drain_out.send(
-                                        stream_chunk_frame(&drain_sid, response).encode_to_vec(),
-                                    );
-                                    // The early response is the final chunk:
-                                    // stop draining so nothing queued behind
-                                    // it ships, and ask the session task to
-                                    // close. try_send because a full buffer
-                                    // means a terminal is already pending —
-                                    // blocking here could deadlock the drain
-                                    // join if the session exits its loop
-                                    // without consuming it.
-                                    let _ = terminal_tx.try_send(BidiTerminal::EarlyClose);
-                                    return None;
-                                }
-                                Ok(ChunkOutcome::Recovered(response)) => {
-                                    drain_out.send(
-                                        stream_chunk_frame(&drain_sid, response).encode_to_vec(),
-                                    );
-                                    let _ = terminal_tx.try_send(BidiTerminal::RecoveredClose);
-                                    return None;
-                                }
-                                Err(encode_error) => return Some(encode_error),
-                            }
-                        }
-                        BidiEvent::Close => {
-                            if !terminal_seen {
-                                terminal_seen = true;
-                                // Keep draining: the `on_close` balance may
-                                // still push a final chunk before Done.
-                                let _ = terminal_tx.send(BidiTerminal::Close).await;
-                            }
-                        }
-                        BidiEvent::Error(event_error) => {
-                            if terminal_seen {
-                                continue;
-                            }
-                            // An error ends the session immediately; chunks
-                            // queued behind it are dropped (decoupled parity).
-                            let _ = terminal_tx.send(BidiTerminal::Error(event_error)).await;
-                            return None;
-                        }
-                    }
                 }
-            });
+            }
+        });
 
-            tracing::debug!(stream_id = %sid, "bidi on_open");
-            // Set once the encoder task has been joined inside the loop, so
-            // the shared flush below does not await it twice.
-            let mut drain_joined = false;
-            // `on_open` pushes ship through an uncounted sender: they reach
-            // the wire but do not count toward tokens_generated (Python
-            // counts on_chunk/on_close outputs only). The counting flag is
-            // shared with every clone and switches on after the call.
-            let open_sender = sender.clone().uncounted();
-            let opened = session.on_open(initial, &open_sender).await;
-            // Later sends through any retained clone count toward the stream
-            // total; only outputs produced during on_open are excluded.
-            open_sender.count_tokens();
-            drop(open_sender);
-            if let Err(open_error) = opened {
-                tracing::debug!(stream_id = %sid, error = %open_error, "bidi on_open failed");
-                error = Some(open_error);
-                reason = StreamCloseReason::Error;
-                // Python `_handle_stream_error` parity: a failed on_open runs
-                // the on_error hooks like any other handler
-                // failure, but on_open never completed, so no quiet on_close
-                // balances it (Python passes no extra_cleanup here).
-                notify_failure = true;
-            } else {
-                loop {
-                    let event = if cancellation.is_cancelled() {
-                        // The session was removed from the table: the core
-                        // cancelled it. Balance on_close without a terminal
-                        // frame.
-                        SessionEvent::Command(None)
+        tokio::spawn(async move {
+            let sid = stream_id.clone();
+            // Terminal ownership shared with the panic containment below:
+            // at most one terminal frame and one close notification per
+            // session, even when a user hook panics mid-teardown.
+            let mut terminal = StreamTerminal::default();
+            let run = {
+                let state = Arc::clone(&state);
+                let out = out.clone();
+                let ctx = ctx.clone();
+                let cancellation = cancellation.clone();
+                let sid = sid.clone();
+                let terminal = &mut terminal;
+                let terminal_rx = &mut terminal_rx;
+                let drain = &mut drain;
+                std::panic::AssertUnwindSafe(async move {
+                    let mut reason = StreamCloseReason::Done;
+                    let mut error: Option<BackendError> = None;
+                    // An `on_error` replacement ended the session: Done still goes
+                    // out but reports zero tokens (Python parity).
+                    let mut recovered = false;
+                    // Chunk parse/handler failures use Python's full error sequence:
+                    // quiet on_close, then on_error. Other terminal paths
+                    // keep their established direct-frame behavior.
+                    let mut notify_failure = false;
+                    let mut quiet_close = false;
+                    // A malformed JSON chunk ended the session before `on_chunk`:
+                    // the terminal frame goes through the on_error hook tail.
+                    let mut parse_failure: Option<BackendError> = None;
+                    tracing::debug!(stream_id = %sid, "bidi on_open");
+                    // Set once the encoder task has been joined inside the loop, so
+                    // the shared flush below does not await it twice.
+                    let mut drain_joined = false;
+                    // `on_open` pushes ship through an uncounted sender: they reach
+                    // the wire but do not count toward tokens_generated (Python
+                    // counts on_chunk/on_close outputs only). The counting flag is
+                    // shared with every clone and switches on after the call.
+                    let open_sender = sender.clone().uncounted();
+                    let opened = session.on_open(initial, &open_sender).await;
+                    // Later sends through any retained clone count toward the stream
+                    // total; only outputs produced during on_open are excluded.
+                    open_sender.count_tokens();
+                    drop(open_sender);
+                    if let Err(open_error) = opened {
+                        tracing::debug!(stream_id = %sid, error = %open_error, "bidi on_open failed");
+                        error = Some(open_error);
+                        reason = StreamCloseReason::Error;
+                        // Python `_handle_stream_error` parity: a failed on_open runs
+                        // the on_error hooks like any other handler
+                        // failure, but on_open never completed, so no quiet on_close
+                        // balances it (Python passes no extra_cleanup here).
+                        notify_failure = true;
                     } else {
-                        tokio::select! {
-                            command = commands_rx.recv() => SessionEvent::Command(command),
-                            terminal = terminal_rx.recv() => match terminal {
-                                Some(terminal) => SessionEvent::Terminal(terminal),
-                                None => SessionEvent::DrainEnded,
-                            },
-                        }
-                    };
-                    match event {
-                        SessionEvent::Command(Some(BidiCommand::Chunk(mut chunk))) => {
-                            if chunk_is_json {
-                                // A JSON session parses every chunk before
-                                // `on_chunk`; malformed JSON is terminal,
-                                // never a silent raw chunk (Python parity).
-                                match bidi_chunk_payload(&chunk.data) {
-                                    Ok(payload) => chunk.payload = payload,
-                                    Err(chunk_parse_error) => {
-                                        parse_failure = Some(chunk_parse_error);
+                        loop {
+                            let event = if cancellation.is_cancelled() {
+                                // The session was removed from the table: the core
+                                // cancelled it. Balance on_close without a terminal
+                                // frame.
+                                SessionEvent::Command(None)
+                            } else {
+                                tokio::select! {
+                                    command = commands_rx.recv() => SessionEvent::Command(command),
+                                    terminal = terminal_rx.recv() => match terminal {
+                                        Some(terminal) => SessionEvent::Terminal(terminal),
+                                        None => SessionEvent::DrainEnded,
+                                    },
+                                }
+                            };
+                            match event {
+                                SessionEvent::Command(Some(BidiCommand::Chunk(mut chunk))) => {
+                                    if chunk_is_json {
+                                        // A JSON session parses every chunk before
+                                        // `on_chunk`; malformed JSON is terminal,
+                                        // never a silent raw chunk (Python parity).
+                                        match bidi_chunk_payload(&chunk.data) {
+                                            Ok(payload) => chunk.payload = payload,
+                                            Err(chunk_parse_error) => {
+                                                parse_failure = Some(chunk_parse_error);
+                                                notify_failure = true;
+                                                quiet_close = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Err(chunk_error) = session.on_chunk(chunk, &sender).await
+                                    {
+                                        error = Some(chunk_error);
+                                        reason = StreamCloseReason::Error;
                                         notify_failure = true;
                                         quiet_close = true;
                                         break;
                                     }
                                 }
+                                SessionEvent::Command(Some(BidiCommand::Close))
+                                | SessionEvent::Terminal(BidiTerminal::Close) => {
+                                    // Client close and model `close()` share the clean
+                                    // path: `on_close` runs exactly once, then Done.
+                                    if let Err(close_error) = session.on_close(&sender).await {
+                                        error = Some(close_error);
+                                        reason = StreamCloseReason::Error;
+                                    }
+                                    break;
+                                }
+                                SessionEvent::Terminal(BidiTerminal::EarlyClose) => {
+                                    // The early chunk is already on the wire; on_close
+                                    // stays balanced but quiet (Python parity) and the
+                                    // session ends with Done.
+                                    let _ = session.on_close(&sender).await;
+                                    break;
+                                }
+                                SessionEvent::Terminal(BidiTerminal::RecoveredClose) => {
+                                    let _ = session.on_close(&sender).await;
+                                    recovered = true;
+                                    reason = StreamCloseReason::Error;
+                                    break;
+                                }
+                                SessionEvent::Terminal(BidiTerminal::Error(event_error)) => {
+                                    error = Some(event_error);
+                                    reason = StreamCloseReason::Error;
+                                    break;
+                                }
+                                SessionEvent::Command(None) => {
+                                    let _ = session.on_close(&sender).await;
+                                    if cancellation.is_cancelled() {
+                                        reason = StreamCloseReason::Cancel;
+                                    }
+                                    break;
+                                }
+                                SessionEvent::DrainEnded => {
+                                    drain_joined = true;
+                                    let result = match (&mut *drain).await {
+                                        Ok(error) => error,
+                                        Err(join_error) => Some(BackendError::internal(format!(
+                                            "bidi encoder task failed: {join_error}"
+                                        ))),
+                                    };
+                                    if let Some(drain_error) = result {
+                                        error = Some(drain_error);
+                                        reason = StreamCloseReason::Error;
+                                        break;
+                                    }
+                                    // A clean encoder exit without a signal only
+                                    // happens under cancellation: same shape as the
+                                    // commands channel closing.
+                                    let _ = session.on_close(&sender).await;
+                                    if cancellation.is_cancelled() {
+                                        reason = StreamCloseReason::Cancel;
+                                    }
+                                    break;
+                                }
                             }
-                            if let Err(chunk_error) = session.on_chunk(chunk, &sender).await {
-                                error = Some(chunk_error);
-                                reason = StreamCloseReason::Error;
-                                notify_failure = true;
-                                quiet_close = true;
-                                break;
-                            }
-                        }
-                        SessionEvent::Command(Some(BidiCommand::Close))
-                        | SessionEvent::Terminal(BidiTerminal::Close) => {
-                            // Client close and model `close()` share the clean
-                            // path: `on_close` runs exactly once, then Done.
-                            if let Err(close_error) = session.on_close(&sender).await {
-                                error = Some(close_error);
-                                reason = StreamCloseReason::Error;
-                            }
-                            break;
-                        }
-                        SessionEvent::Terminal(BidiTerminal::EarlyClose) => {
-                            // The early chunk is already on the wire; on_close
-                            // stays balanced but quiet (Python parity) and the
-                            // session ends with Done.
-                            let _ = session.on_close(&sender).await;
-                            break;
-                        }
-                        SessionEvent::Terminal(BidiTerminal::RecoveredClose) => {
-                            let _ = session.on_close(&sender).await;
-                            recovered = true;
-                            reason = StreamCloseReason::Error;
-                            break;
-                        }
-                        SessionEvent::Terminal(BidiTerminal::Error(event_error)) => {
-                            error = Some(event_error);
-                            reason = StreamCloseReason::Error;
-                            break;
-                        }
-                        SessionEvent::Command(None) => {
-                            let _ = session.on_close(&sender).await;
-                            if cancellation.is_cancelled() {
-                                reason = StreamCloseReason::Cancel;
-                            }
-                            break;
-                        }
-                        SessionEvent::DrainEnded => {
-                            drain_joined = true;
-                            let result = match (&mut drain).await {
-                                Ok(error) => error,
-                                Err(join_error) => Some(BackendError::internal(format!(
-                                    "bidi encoder task failed: {join_error}"
-                                ))),
-                            };
-                            if let Some(drain_error) = result {
-                                error = Some(drain_error);
-                                reason = StreamCloseReason::Error;
-                                break;
-                            }
-                            // A clean encoder exit without a signal only
-                            // happens under cancellation: same shape as the
-                            // commands channel closing.
-                            let _ = session.on_close(&sender).await;
-                            if cancellation.is_cancelled() {
-                                reason = StreamCloseReason::Cancel;
-                            }
-                            break;
                         }
                     }
-                }
-            }
 
-            // Chunk parse/handler failures keep `on_close` balanced but
-            // quiet (Python `_handle_stream_error` extra_cleanup parity):
-            // the close runs on a dead-end sender so its pushes never reach
-            // the wire behind the terminal frame, and a close error is
-            // swallowed exactly like Python's exception-isolated quiet close.
-            if quiet_close {
-                let (quiet_tx, quiet_rx) = mpsc::channel::<BidiEvent<B::Output>>(1);
-                drop(quiet_rx);
-                let quiet = BidiSender::new(quiet_tx, cancellation.clone());
-                let _ = session.on_close(&quiet).await;
-                error = parse_failure.or(error);
-                reason = StreamCloseReason::Error;
-            }
+                    // Chunk parse/handler failures keep `on_close` balanced but
+                    // quiet (Python `_handle_stream_error` extra_cleanup parity):
+                    // the close runs on a dead-end sender so its pushes never reach
+                    // the wire behind the terminal frame, and a close error is
+                    // swallowed exactly like Python's exception-isolated quiet close.
+                    if quiet_close {
+                        let (quiet_tx, quiet_rx) = mpsc::channel::<BidiEvent<B::Output>>(1);
+                        drop(quiet_rx);
+                        let quiet = BidiSender::new(quiet_tx, cancellation.clone());
+                        let _ = session.on_close(&quiet).await;
+                        error = parse_failure.or(error);
+                        reason = StreamCloseReason::Error;
+                    }
 
-            // Drop the session before joining the drain: a model that stored
-            // a sender clone (e.g. for background pushes) keeps the output
-            // channel open, and the drain join below would never return.
-            // Dropping the sender lets the encoder task finish flushing.
-            drop(session);
-            drop(sender);
-            if !drain_joined {
-                let drain_error = match drain.await {
-                    Ok(error) => error,
-                    Err(join_error) => Some(BackendError::internal(format!(
-                        "bidi encoder task failed: {join_error}"
-                    ))),
-                };
-                if let Some(drain_error) = drain_error {
-                    error = Some(drain_error);
-                    reason = StreamCloseReason::Error;
-                }
-            }
-            if cancellation.is_cancelled() {
-                reason = StreamCloseReason::Cancel;
-            }
+                    // Drop the session before joining the drain: a model that stored
+                    // a sender clone (e.g. for background pushes) keeps the output
+                    // channel open, and the drain join below would never return.
+                    // Dropping the sender lets the encoder task finish flushing.
+                    drop(session);
+                    drop(sender);
+                    if !drain_joined {
+                        let drain_error = match drain.await {
+                            Ok(error) => error,
+                            Err(join_error) => Some(BackendError::internal(format!(
+                                "bidi encoder task failed: {join_error}"
+                            ))),
+                        };
+                        if let Some(drain_error) = drain_error {
+                            error = Some(drain_error);
+                            reason = StreamCloseReason::Error;
+                        }
+                    }
+                    if cancellation.is_cancelled() {
+                        reason = StreamCloseReason::Cancel;
+                    }
 
-            if reason == StreamCloseReason::Cancel {
-                // A cancelled session emits no terminal frame.
-            } else if let Some(error) = &error {
-                // Python `_handle_stream_error` parity for a chunk parse or
-                // handler failure: `on_error`/`on_error` hooks run first,
-                // and an override ships as the final chunk + Done (zero
-                // tokens) instead of the error frame.
-                let replacement = if notify_failure {
-                    let backend = state.backend.read().await;
-                    let pipeline =
-                        Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
-                    pipeline.notify_error(&ctx, error).await
-                } else {
-                    None
-                };
-                if let Some(response) = replacement {
-                    out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                    if reason == StreamCloseReason::Cancel {
+                        // A cancelled session emits no terminal frame.
+                    } else if let Some(error) = &error {
+                        // Python `_handle_stream_error` parity for a chunk parse or
+                        // handler failure: `on_error`/`on_error` hooks run first,
+                        // and an override ships as the final chunk + Done (zero
+                        // tokens) instead of the error frame.
+                        let replacement = if notify_failure {
+                            let backend = state.backend.read().await;
+                            let pipeline = Pipeline::new(
+                                &*backend,
+                                state.callbacks.as_slice(),
+                                &state.metrics,
+                            );
+                            pipeline.notify_error(&ctx, error).await
+                        } else {
+                            None
+                        };
+                        if let Some(response) = replacement {
+                            out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                            out.send(
+                                stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 0))
+                                    .encode_to_vec(),
+                            );
+                        } else {
+                            out.send(stream_error_response(sid.clone(), error).encode_to_vec());
+                        }
+                        // The terminal frame is on the wire: even if a close hook
+                        // panics below, the containment path must not ship a second
+                        // one.
+                        terminal.frame_sent = true;
+                    } else {
+                        // The drain was joined above, so every counted chunk is
+                        // visible. A recovered error passes no tokens (Python
+                        // parity); otherwise the count is the emitted on_chunk and
+                        // on_close chunks, including a counted early frame.
+                        let tokens = if recovered {
+                            0
+                        } else {
+                            tokens_generated.load(std::sync::atomic::Ordering::Relaxed)
+                        };
+                        out.send(
+                            stream_done_frame(&sid, pb_stream_metrics(&state.metrics, tokens))
+                                .encode_to_vec(),
+                        );
+                        terminal.frame_sent = true;
+                    }
+                    // Mark before the hooks run: containment must never re-drive a
+                    // panicking on_stream_close.
+                    terminal.close_notified = true;
+                    notify_stream_close(&state, &ctx, reason).await;
+                    state.remove_stream(&sid);
+                })
+            };
+            if run.catch_unwind().await.is_err() {
+                // Panic containment, the session twin of the request-boundary
+                // containment in the socket loop: reclaim the session like a
+                // cancel (the token releases the drain and any model-held
+                // sender clones, the entry and queued frames drop), stop the
+                // drain so no queued chunk ships behind the error terminal,
+                // then emit the terminal the panic interrupted — unless the
+                // core cancelled first, which already settled the session.
+                let cancelled = cancellation.is_cancelled();
+                state.cancel_stream(&sid);
+                drain.abort();
+                let _ = drain.await;
+                if !terminal.frame_sent && !cancelled {
                     out.send(
-                        stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 0))
-                            .encode_to_vec(),
-                    );
-                } else {
-                    out.send(stream_error_response(sid.clone(), error).encode_to_vec());
-                }
-            } else {
-                // The drain was joined above, so every counted chunk is
-                // visible. A recovered error passes no tokens (Python
-                // parity); otherwise the count is the emitted on_chunk and
-                // on_close chunks, including a counted early frame.
-                let tokens = if recovered {
-                    0
-                } else {
-                    tokens_generated.load(std::sync::atomic::Ordering::Relaxed)
-                };
-                out.send(
-                    stream_done_frame(&sid, pb_stream_metrics(&state.metrics, tokens))
+                        stream_error_response(
+                            sid.clone(),
+                            &BackendError::internal("backend panicked"),
+                        )
                         .encode_to_vec(),
-                );
+                    );
+                }
+                if !terminal.close_notified {
+                    notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
+                }
             }
-            notify_stream_close(&state, &ctx, reason).await;
-            state.remove_stream(&sid);
         });
     }
 }

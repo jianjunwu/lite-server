@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Terminal ownership shared by a spawned stream task (bidi session,
+/// decoupled driver) and its panic containment: the happy path records
+/// what it already shipped, so a user hook that panics mid-teardown cannot
+/// trigger a second terminal frame or a second close notification.
+#[derive(Default)]
+pub(super) struct StreamTerminal {
+    /// A terminal frame (Done or Error) already reached the outbound
+    /// channel. A cancelled stream never sets this.
+    pub(super) frame_sent: bool,
+    /// `on_stream_close` already ran or is running. Marked before the hooks
+    /// are driven so a panicking hook is never re-driven by containment.
+    pub(super) close_notified: bool,
+}
+
 impl<B: Backend> RuntimeState<B> {
     pub(super) async fn handle_stream(
         self: &Arc<Self>,
@@ -535,179 +549,241 @@ impl<B: Backend> RuntimeState<B> {
 
         let state = Arc::clone(self);
         let out = outbound.clone();
+        // The predict subtask handle only exists once the body survived the
+        // decode stage; the slot lets the panic containment abort the
+        // subtask no matter where the driver task panicked.
+        let predict_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>> =
+            Arc::new(Mutex::new(None));
         tokio::spawn(async move {
             let sid = stream_id.clone();
+            let mut terminal = StreamTerminal::default();
             let mut ctx = state.request_context(request.meta.clone());
             ctx.mode = RequestMode::Decoupled;
             ctx.cancellation = cancellation.clone();
-
-            let decoded = {
-                let backend = state.backend.read().await;
-                let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
-                pipeline.decode_stream(request, &mut ctx).await
-            };
-            let input = match decoded {
-                Ok(DecodedStream::Input(input)) => input,
-                Ok(DecodedStream::Early(response)) => {
-                    out.send(stream_chunk_frame(&sid, response).encode_to_vec());
-                    // Python counts the preprocess-early response as the
-                    // stream's only chunk.
-                    out.send(
-                        stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 1))
-                            .encode_to_vec(),
-                    );
-                    notify_stream_close(&state, &ctx, StreamCloseReason::Done).await;
-                    state.remove_stream(&sid);
-                    return;
-                }
-                Ok(DecodedStream::Recovered(response)) => {
-                    out.send(stream_chunk_frame(&sid, response).encode_to_vec());
-                    // The recovered-error path passes no tokens (Python parity).
-                    out.send(
-                        stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 0))
-                            .encode_to_vec(),
-                    );
-                    notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
-                    state.remove_stream(&sid);
-                    return;
-                }
-                Err(error) => {
-                    out.send(stream_error_response(sid.clone(), &error).encode_to_vec());
-                    notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
-                    state.remove_stream(&sid);
-                    return;
-                }
-            };
-
-            let (tx, mut rx) = mpsc::channel::<DecoupledEvent<B::Output>>(16);
-            let sender = ResponseSender::new(tx, cancellation.clone());
-
-            let predict_state = Arc::clone(&state);
-            let predict_ctx = ctx.clone();
-            let mut predict = tokio::spawn(async move {
-                let backend = predict_state.backend.read().await;
-                backend.predict_decoupled(input, &predict_ctx, sender).await
-            });
-
-            let mut reason = StreamCloseReason::Done;
-            let mut error: Option<BackendError> = None;
-            let mut predict_done = false;
-            // Per-stream emitted-chunk count for the Done metrics (never the
-            // shared handle — concurrent streams must not misattribute).
-            let mut tokens_generated = 0u64;
-            // # Cancel Safety
-            //
-            // Every arm wakes on the cancellation token, so a cancel reclaims
-            // the session even when the model holds a sender clone and stops
-            // pushing. A cancelled stream emits no terminal frame; `predict`
-            // is aborted after the loop, which releases the model's own
-            // sender clones. Chunks queued behind a terminal decision are
-            // dropped.
-            loop {
-                if cancellation.is_cancelled() {
-                    reason = StreamCloseReason::Cancel;
-                    break;
-                }
-                tokio::select! {
-                    _ = cancellation.cancelled() => {
-                        reason = StreamCloseReason::Cancel;
-                        break;
-                    }
-                    result = &mut predict, if !predict_done => {
-                        predict_done = true;
-                        match result {
-                            Ok(Err(predict_error)) => {
-                                error = Some(predict_error);
-                                reason = StreamCloseReason::Error;
-                                break;
-                            }
-                            Ok(Ok(())) => {
-                                // Keep draining: the model may still hold a
-                                // clone of the sender for background pushing.
-                            }
-                            Err(join_error) => {
-                                error = Some(BackendError::internal(format!(
-                                    "predict_decoupled task failed: {join_error}"
-                                )));
-                                reason = StreamCloseReason::Error;
-                                break;
-                            }
+            let run = {
+                let state = Arc::clone(&state);
+                let out = out.clone();
+                let cancellation = cancellation.clone();
+                let sid = sid.clone();
+                let predict_abort = Arc::clone(&predict_abort);
+                let terminal = &mut terminal;
+                let ctx = &mut ctx;
+                std::panic::AssertUnwindSafe(async move {
+                    let decoded = {
+                        let backend = state.backend.read().await;
+                        let pipeline =
+                            Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
+                        pipeline.decode_stream(request, ctx).await
+                    };
+                    let input = match decoded {
+                        Ok(DecodedStream::Input(input)) => input,
+                        Ok(DecodedStream::Early(response)) => {
+                            out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                            // Python counts the preprocess-early response as the
+                            // stream's only chunk.
+                            out.send(
+                                stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 1))
+                                    .encode_to_vec(),
+                            );
+                            terminal.frame_sent = true;
+                            terminal.close_notified = true;
+                            notify_stream_close(&state, ctx, StreamCloseReason::Done).await;
+                            state.remove_stream(&sid);
+                            return;
                         }
-                    }
-                    event = rx.recv() => {
-                        match event {
-                            Some(DecoupledEvent::Item(output)) => {
-                                if cancellation.is_cancelled() {
-                                    reason = StreamCloseReason::Cancel;
-                                    break;
-                                }
-                                match process_stream_output(&state, output, &mut ctx).await {
-                                    Ok(ChunkOutcome::Emit(response)) => {
-                                        out.send(stream_chunk_frame(&sid, response).encode_to_vec());
-                                        tokens_generated += 1;
-                                    }
-                                    Ok(ChunkOutcome::Early(response)) => {
-                                        // The early response is the final
-                                        // chunk: the stream ends cleanly with
-                                        // one Done; chunks queued behind it
-                                        // (including model-held sender
-                                        // clones) never ship. An early frame
-                                        // counts as one chunk (Python parity).
-                                        out.send(stream_chunk_frame(&sid, response).encode_to_vec());
-                                        tokens_generated += 1;
-                                        break;
-                                    }
-                                    Ok(ChunkOutcome::Recovered(response)) => {
-                                        out.send(stream_chunk_frame(&sid, response).encode_to_vec());
-                                        // The recovered-error path passes no
-                                        // tokens (Python parity).
-                                        tokens_generated = 0;
+                        Ok(DecodedStream::Recovered(response)) => {
+                            out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                            // The recovered-error path passes no tokens (Python parity).
+                            out.send(
+                                stream_done_frame(&sid, pb_stream_metrics(&state.metrics, 0))
+                                    .encode_to_vec(),
+                            );
+                            terminal.frame_sent = true;
+                            terminal.close_notified = true;
+                            notify_stream_close(&state, ctx, StreamCloseReason::Error).await;
+                            state.remove_stream(&sid);
+                            return;
+                        }
+                        Err(error) => {
+                            out.send(stream_error_response(sid.clone(), &error).encode_to_vec());
+                            terminal.frame_sent = true;
+                            terminal.close_notified = true;
+                            notify_stream_close(&state, ctx, StreamCloseReason::Error).await;
+                            state.remove_stream(&sid);
+                            return;
+                        }
+                    };
+
+                    let (tx, mut rx) = mpsc::channel::<DecoupledEvent<B::Output>>(16);
+                    let sender = ResponseSender::new(tx, cancellation.clone());
+
+                    let predict_state = Arc::clone(&state);
+                    let predict_ctx = (*ctx).clone();
+                    let mut predict = tokio::spawn(async move {
+                        let backend = predict_state.backend.read().await;
+                        backend.predict_decoupled(input, &predict_ctx, sender).await
+                    });
+                    *predict_abort.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(predict.abort_handle());
+
+                    let mut reason = StreamCloseReason::Done;
+                    let mut error: Option<BackendError> = None;
+                    let mut predict_done = false;
+                    // Per-stream emitted-chunk count for the Done metrics (never the
+                    // shared handle — concurrent streams must not misattribute).
+                    let mut tokens_generated = 0u64;
+                    // # Cancel Safety
+                    //
+                    // Every arm wakes on the cancellation token, so a cancel reclaims
+                    // the session even when the model holds a sender clone and stops
+                    // pushing. A cancelled stream emits no terminal frame; `predict`
+                    // is aborted after the loop, which releases the model's own
+                    // sender clones. Chunks queued behind a terminal decision are
+                    // dropped.
+                    loop {
+                        if cancellation.is_cancelled() {
+                            reason = StreamCloseReason::Cancel;
+                            break;
+                        }
+                        tokio::select! {
+                            _ = cancellation.cancelled() => {
+                                reason = StreamCloseReason::Cancel;
+                                break;
+                            }
+                            result = &mut predict, if !predict_done => {
+                                predict_done = true;
+                                match result {
+                                    Ok(Err(predict_error)) => {
+                                        error = Some(predict_error);
                                         reason = StreamCloseReason::Error;
                                         break;
                                     }
-                                    Err(encode_error) => {
-                                        error = Some(encode_error);
+                                    Ok(Ok(())) => {
+                                        // Keep draining: the model may still hold a
+                                        // clone of the sender for background pushing.
+                                    }
+                                    Err(join_error) => {
+                                        error = Some(BackendError::internal(format!(
+                                            "predict_decoupled task failed: {join_error}"
+                                        )));
                                         reason = StreamCloseReason::Error;
                                         break;
                                     }
                                 }
                             }
-                            Some(DecoupledEvent::Close) => break,
-                            Some(DecoupledEvent::Error(event_error)) => {
-                                error = Some(event_error);
-                                reason = StreamCloseReason::Error;
-                                break;
-                            }
-                            None => {
-                                // Every sender clone is gone. When the token
-                                // flipped first this is the reclaim (the
-                                // model's failing send/close dropped its
-                                // sender), not a clean end — a cancelled
-                                // stream emits no terminal frame.
-                                if cancellation.is_cancelled() {
-                                    reason = StreamCloseReason::Cancel;
+                            event = rx.recv() => {
+                                match event {
+                                    Some(DecoupledEvent::Item(output)) => {
+                                        if cancellation.is_cancelled() {
+                                            reason = StreamCloseReason::Cancel;
+                                            break;
+                                        }
+                                        match process_stream_output(&state, output, ctx).await {
+                                            Ok(ChunkOutcome::Emit(response)) => {
+                                                out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                                tokens_generated += 1;
+                                            }
+                                            Ok(ChunkOutcome::Early(response)) => {
+                                                // The early response is the final
+                                                // chunk: the stream ends cleanly with
+                                                // one Done; chunks queued behind it
+                                                // (including model-held sender
+                                                // clones) never ship. An early frame
+                                                // counts as one chunk (Python parity).
+                                                out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                                tokens_generated += 1;
+                                                break;
+                                            }
+                                            Ok(ChunkOutcome::Recovered(response)) => {
+                                                out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                                                // The recovered-error path passes no
+                                                // tokens (Python parity).
+                                                tokens_generated = 0;
+                                                reason = StreamCloseReason::Error;
+                                                break;
+                                            }
+                                            Err(encode_error) => {
+                                                error = Some(encode_error);
+                                                reason = StreamCloseReason::Error;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Some(DecoupledEvent::Close) => break,
+                                    Some(DecoupledEvent::Error(event_error)) => {
+                                        error = Some(event_error);
+                                        reason = StreamCloseReason::Error;
+                                        break;
+                                    }
+                                    None => {
+                                        // Every sender clone is gone. When the token
+                                        // flipped first this is the reclaim (the
+                                        // model's failing send/close dropped its
+                                        // sender), not a clean end — a cancelled
+                                        // stream emits no terminal frame.
+                                        if cancellation.is_cancelled() {
+                                            reason = StreamCloseReason::Cancel;
+                                        }
+                                        break;
+                                    }
                                 }
-                                break;
                             }
                         }
                     }
-                }
-            }
 
-            // The model must not keep streaming after a terminal decision.
-            predict.abort();
-            if reason == StreamCloseReason::Cancel {
-                // A cancelled stream emits no terminal frame.
-            } else if let Some(error) = &error {
-                out.send(stream_error_response(sid.clone(), error).encode_to_vec());
-            } else {
-                out.send(
-                    stream_done_frame(&sid, pb_stream_metrics(&state.metrics, tokens_generated))
+                    // The model must not keep streaming after a terminal decision.
+                    predict.abort();
+                    if reason == StreamCloseReason::Cancel {
+                        // A cancelled stream emits no terminal frame.
+                    } else if let Some(error) = &error {
+                        out.send(stream_error_response(sid.clone(), error).encode_to_vec());
+                        terminal.frame_sent = true;
+                    } else {
+                        out.send(
+                            stream_done_frame(
+                                &sid,
+                                pb_stream_metrics(&state.metrics, tokens_generated),
+                            )
+                            .encode_to_vec(),
+                        );
+                        terminal.frame_sent = true;
+                    }
+                    // Mark before the hooks run: containment must never re-drive a
+                    // panicking on_stream_close.
+                    terminal.close_notified = true;
+                    notify_stream_close(&state, ctx, reason).await;
+                    state.remove_stream(&sid);
+                })
+            };
+            if run.catch_unwind().await.is_err() {
+                // Panic containment, the stream twin of the request-boundary
+                // containment in the socket loop: reclaim the stream before
+                // shipping anything (abort the predict subtask, flip the
+                // token, drop the entry and any queued frames), then emit
+                // the terminal the panic interrupted — unless the core
+                // cancelled first, which already settled the stream.
+                let cancelled = cancellation.is_cancelled();
+                if let Some(handle) = predict_abort
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    handle.abort();
+                }
+                state.cancel_stream(&sid);
+                if !terminal.frame_sent && !cancelled {
+                    out.send(
+                        stream_error_response(
+                            sid.clone(),
+                            &BackendError::internal("backend panicked"),
+                        )
                         .encode_to_vec(),
-                );
+                    );
+                }
+                if !terminal.close_notified {
+                    notify_stream_close(&state, &ctx, StreamCloseReason::Error).await;
+                }
             }
-            notify_stream_close(&state, &ctx, reason).await;
-            state.remove_stream(&sid);
         });
     }
 }
@@ -867,4 +943,5 @@ mod tests {
     include!("stream_bidi_tests.rs");
     include!("stream_open_parse_tests.rs");
     include!("stream_bidi_open_tests.rs");
+    include!("stream_panic_tests.rs");
 }
