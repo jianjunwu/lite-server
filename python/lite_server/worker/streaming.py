@@ -262,15 +262,19 @@ class _ResponseSender:
             return  # cancel/close landed during postprocess: drop the late chunk
         if self._ctx.early is not None:
             # An early frame is also one chunk — report the emitted count + 1.
-            await _send_stream_early(self._socket, self._stream_id, self._ctx.early,
-                                     self._lit_api, tokens_generated=self._chunk_count + 1)
-            # An early return ends the stream. _send_stream_early
-            # already emitted the terminal Done — close() would send a SECOND
-            # one (dropped by the Rust actor with an "unknown uid" warn and
+            # An early return ends the stream. _send_stream_early already
+            # emits the terminal Done — close() would send a SECOND one
+            # (dropped by the Rust actor with an "unknown uid" warn and
             # inconsistent metrics). Reclaim the session + fire the close
-            # hook only, keeping close()'s terminal-first order.
+            # hook only. Terminal-first order (closed + pop BEFORE the
+            # terminal awaits, same as the error paths above and close()
+            # below): a server cancel interleaving _send_stream_early or the
+            # hook must find nothing, or it double-fires on_stream_close
+            # (cancel + done) for one stream.
             self.closed = True
             self._active_streams.pop(self._stream_id, None)
+            await _send_stream_early(self._socket, self._stream_id, self._ctx.early,
+                                     self._lit_api, tokens_generated=self._chunk_count + 1)
             await self._pipe.run_on_stream_close(self._ctx, "done")
             return
         body, _ = unwrap_response(self._ctx.response)
@@ -526,12 +530,17 @@ async def _consume_chat_stream(
 
     The Rust server owns identity, the role delta, the usage chunk, and the
     terminal ``[DONE]``; this loop only serializes the backend's typed chunks.
+    on_stream_close fires exactly once per stream ('done' / 'error' /
+    'cancel'), and the source stream is closed deterministically on every
+    exit — not left to GC finalization.
     """
     from lite_server.chat import ChatRequest
 
+    pipe = _get_pipeline(lit_api)
+    ctx = RequestContext(meta=meta, mode="stream")
+    stream = None
     try:
         request = ChatRequest.from_wire(_parse_json_payload(data))
-        ctx = RequestContext(meta=meta, mode="stream")
         stream = lit_api.chat_stream(request, ctx)
         if inspect.isawaitable(stream):
             stream = await stream
@@ -542,7 +551,9 @@ async def _consume_chat_stream(
                 ).SerializeToString()
             )
         await socket.send(_make_stream_done(stream_id).SerializeToString())
+        await pipe.run_on_stream_close(ctx, "done")
     except asyncio.CancelledError:
+        await pipe.run_on_stream_close(ctx, "cancel")
         raise
     except HTTPException as e:
         log.warning("chat stream %s rejected: %s", stream_id, e.detail)
@@ -553,6 +564,7 @@ async def _consume_chat_stream(
             ).SerializeToString()
         )
         await socket.send(_make_stream_done(stream_id).SerializeToString())
+        await pipe.run_on_stream_close(ctx, "error")
     except Exception as e:
         log.error("chat stream %s failed: %s", stream_id, _format_exc_brief(e))
         await socket.send(
@@ -561,6 +573,10 @@ async def _consume_chat_stream(
             ).SerializeToString()
         )
         await socket.send(_make_stream_done(stream_id).SerializeToString())
+        await pipe.run_on_stream_close(ctx, "error")
+    finally:
+        if stream is not None:
+            _close_stream_source(stream, pipe, log, stream_id)
 
 
 async def _consume_completion_stream(
@@ -571,12 +587,18 @@ async def _consume_completion_stream(
     socket,
     log: logging.Logger,
 ):
-    """Drive ``CompletionAPI.completion_stream`` and emit one frame per chunk."""
+    """Drive ``CompletionAPI.completion_stream`` and emit one frame per chunk.
+
+    Same terminal contract as :func:`_consume_chat_stream`: one
+    on_stream_close per stream and a deterministic source close on exit.
+    """
     from lite_server.chat import CompletionRequest
 
+    pipe = _get_pipeline(lit_api)
+    ctx = RequestContext(meta=meta, mode="stream")
+    stream = None
     try:
         request = CompletionRequest.from_wire(_parse_json_payload(data))
-        ctx = RequestContext(meta=meta, mode="stream")
         stream = lit_api.completion_stream(request, ctx)
         if inspect.isawaitable(stream):
             stream = await stream
@@ -587,7 +609,9 @@ async def _consume_completion_stream(
                 ).SerializeToString()
             )
         await socket.send(_make_stream_done(stream_id).SerializeToString())
+        await pipe.run_on_stream_close(ctx, "done")
     except asyncio.CancelledError:
+        await pipe.run_on_stream_close(ctx, "cancel")
         raise
     except HTTPException as e:
         log.warning("completion stream %s rejected: %s", stream_id, e.detail)
@@ -598,6 +622,7 @@ async def _consume_completion_stream(
             ).SerializeToString()
         )
         await socket.send(_make_stream_done(stream_id).SerializeToString())
+        await pipe.run_on_stream_close(ctx, "error")
     except Exception as e:
         log.error("completion stream %s failed: %s", stream_id, _format_exc_brief(e))
         await socket.send(
@@ -606,6 +631,10 @@ async def _consume_completion_stream(
             ).SerializeToString()
         )
         await socket.send(_make_stream_done(stream_id).SerializeToString())
+        await pipe.run_on_stream_close(ctx, "error")
+    finally:
+        if stream is not None:
+            _close_stream_source(stream, pipe, log, stream_id)
 
 
 async def _handle_stream_open_async(
@@ -663,6 +692,16 @@ async def _handle_stream_open_async(
                 error_type="not_implemented").SerializeToString())
             return
         ctx = RequestContext(meta=meta, request={}, mode="decoupled")
+        sender = _ResponseSender(lit_api, pipe, stream_id, socket, log, ctx, active_streams)
+        # Register the session BEFORE any await (preprocess / predict_decoupled
+        # both suspend): a cancel arriving while the model runs must find the
+        # sender instead of being silently dropped — previously the session
+        # was only registered after predict_decoupled returned, so a mid-open
+        # cancel was lost and the model's later send()/close() misreported a
+        # terminal. Every abnormal exit below reclaims terminal-first
+        # (closed + pop before the terminal frames) so the early registration
+        # cannot introduce a double on_stream_close.
+        active_streams[stream_id] = _DecoupledSession(sender, ctx)
         try:
             if _is_json_content_type(_payload_content_type(meta.headers)):
                 ctx.request = _parse_json_payload(data)
@@ -670,43 +709,63 @@ async def _handle_stream_open_async(
                 ctx.request = data
             await pipe.preprocess(ctx)
         except HTTPException as e:
+            if sender.closed:
+                return  # cancel landed mid-await: already terminalized
             log.warning("decoupled preprocess rejected for %s: %s", stream_id, e.detail)
+            sender.closed = True
+            active_streams.pop(stream_id, None)
             await _handle_stream_error(pipe, ctx, e, socket, stream_id, lit_api, log,
                                         detail=e.detail, error_type=e.error_type,
                                         code=e.code, param=e.param)
             return
         except Exception as e:
+            if sender.closed:
+                return  # cancel landed mid-await: already terminalized
             log.warning("decoupled preprocess failed for %s: %s", stream_id, _format_exc_brief(e))
+            sender.closed = True
+            active_streams.pop(stream_id, None)
             await _handle_stream_error(pipe, ctx, e, socket, stream_id, lit_api, log,
                                         detail=str(e))
             return
+        if sender.closed:
+            return  # cancel landed during preprocess: do not invoke the model
         if ctx.early is not None:
             # preprocess-early at open — the early response is the only
-            # output, so count 1 chunk.
+            # output, so count 1 chunk. Early termination must fire
+            # on_stream_close too (both the uni-stream and bidi early paths
+            # fire "done"; decoupled is no exception). Reclaim terminal-first
+            # so a racing cancel cannot double-fire.
+            sender.closed = True
+            active_streams.pop(stream_id, None)
             await _send_stream_early(socket, stream_id, ctx.early, lit_api, tokens_generated=1)
-            # Early termination must fire on_stream_close too (both the
-            # uni-stream and bidi early paths fire "done"; decoupled is no
-            # exception).
             await pipe.run_on_stream_close(ctx, "done")
             return
 
-        sender = _ResponseSender(lit_api, pipe, stream_id, socket, log, ctx, active_streams)
         try:
             await pipe.predict_decoupled(ctx.input, sender, ctx=ctx)
         except HTTPException as e:
+            if sender.closed:
+                return  # cancel landed mid-await: already terminalized
             log.warning("predict_decoupled rejected for %s: %s", stream_id, e.detail)
+            sender.closed = True
+            active_streams.pop(stream_id, None)
             await _handle_stream_error(pipe, ctx, e, socket, stream_id, lit_api, log,
                                         detail=e.detail, error_type=e.error_type,
                                         code=e.code, param=e.param)
             return
         except Exception as e:
+            if sender.closed:
+                return  # cancel landed mid-await: already terminalized
             log.error("predict_decoupled failed for %s: %s", stream_id, _format_exc_brief(e))
+            sender.closed = True
+            active_streams.pop(stream_id, None)
             await _handle_stream_error(pipe, ctx, e, socket, stream_id, lit_api, log,
                                         detail=f"predict_decoupled failed: {e}")
             return
-        # The model may have returned without closing (background pushing).
-        # Register a session so close/cancel and shutdown can find the sender
-        # — this is what keeps the channel open past the open call.
+        # The model may have returned without closing (background pushing) or
+        # terminalized the stream inside the call (close()/send-early/cancel
+        # pop the session themselves). Only a still-open sender needs its
+        # session present — re-registration is a no-op overwrite otherwise.
         if not sender.closed:
             active_streams[stream_id] = _DecoupledSession(sender, ctx)
         return
@@ -958,12 +1017,15 @@ async def _handle_stream_chunk_async(
     if session.closed:
         return  # cancel landed during postprocess: drop the late chunk
     if ctx.early is not None:
-        # An early frame counts as 1 output chunk.
+        # An early frame counts as 1 output chunk. Symmetric with the
+        # on_open early path and the error paths above: reclaim terminal-
+        # first (closed + pop BEFORE the terminal awaits) so a client
+        # close/cancel racing _send_stream_early cannot double-fire
+        # on_close or on_stream_close for one stream.
+        session.closed = True
+        active_streams.pop(stream_id, None)
         await _send_stream_early(socket, stream_id, ctx.early, lit_api,
                                  tokens_generated=session.chunk_count + 1)
-        # Symmetric with the on_open early path: release the session now.
-        # Pop first so a later client close/cancel can't double-fire on_close.
-        active_streams.pop(stream_id, None)
         await _close_bidi_quietly(session.on_close, ctx, stream_id, log)
         await pipe.run_on_stream_close(ctx, "done")
         return
