@@ -11466,38 +11466,29 @@ async fn sigterm_evicts_uncooperative_stream_and_records_metrics() {
         let client = reqwest::Client::new();
         let mut saw_draining = false;
         let mut saw_evicted = false;
-        // Scrape until both shutdown counters were observed. A transient
-        // refusal (the process finishing its teardown) must not end the loop
-        // before the eviction counter, which is recorded at the very end of
-        // the stream grace window, has been read.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        while tokio::time::Instant::now() < deadline {
-            match client
+        // Poll until both counters are seen: the eviction counter appears at
+        // the end of the grace window, and a transient refusal while the
+        // process tears down must not end the loop early (20s bound).
+        for _ in 0..1000 {
+            if let Ok(r) = client
                 .get(format!("http://127.0.0.1:{metrics_port}/metrics"))
                 .send()
                 .await
             {
-                Ok(r) => {
-                    let body = r.text().await.unwrap_or_default();
-                    if body.contains("liteserver_draining 1") {
-                        saw_draining = true;
-                    }
-                    let evicted = body
-                        .lines()
-                        .find(|l| {
-                            l.starts_with(
-                                "liteserver_shutdown_streams_evicted_total{model=\"shutdown_slow\"",
-                            )
-                        })
-                        .and_then(|l| l.rsplit_once(' '))
-                        .and_then(|(_, n)| n.parse::<f64>().ok())
-                        .unwrap_or(0.0);
-                    if evicted >= 1.0 {
-                        saw_evicted = true;
-                    }
-                }
-                Err(_) => {
-                    // Metrics endpoint not answering (yet) — retry shortly.
+                let body = r.text().await.unwrap_or_default();
+                saw_draining |= body.contains("liteserver_draining 1");
+                let evicted = body
+                    .lines()
+                    .find(|l| {
+                        l.starts_with(
+                            "liteserver_shutdown_streams_evicted_total{model=\"shutdown_slow\"",
+                        )
+                    })
+                    .and_then(|l| l.rsplit_once(' '))
+                    .and_then(|(_, n)| n.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                if evicted >= 1.0 {
+                    saw_evicted = true;
                 }
             }
             if saw_draining && saw_evicted {
