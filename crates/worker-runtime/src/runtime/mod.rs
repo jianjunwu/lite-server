@@ -330,6 +330,21 @@ fn build_error_handshake(worker_id: u32, message: &str) -> WorkerHandshakeV2 {
 
 const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
 
+/// The step loop has no shutdown path of its own while the worker is
+/// serving, so a finished task is always abnormal: keeping the socket loop
+/// alive would turn every queued CB sequence into a silent hang (health
+/// probes keep answering 200 through the add path) — surface it as a
+/// transport error so the process exits and the core's supervisor respawns
+/// it.
+fn cb_loop_unexpected_exit(task: Option<&tokio::task::JoinHandle<()>>) -> Option<WorkerError> {
+    match task {
+        Some(task) if task.is_finished() => Some(WorkerError::Transport(
+            "continuous-batching step loop exited unexpectedly".to_string(),
+        )),
+        _ => None,
+    }
+}
+
 fn socket_loop<B: Backend>(
     handle: tokio::runtime::Handle,
     state: Arc<RuntimeState<B>>,
@@ -409,6 +424,14 @@ fn socket_loop<B: Backend>(
             let mut items = [socket_item, wake_item];
             zmq::poll(&mut items, 100)
                 .map_err(|e| WorkerError::Transport(format!("ZMQ poll: {e}")))?;
+
+            // The socket thread is the only place that observes the step
+            // loop's JoinHandle; a dead loop must tear the worker down (see
+            // `cb_loop_unexpected_exit`), and the 100 ms poll bounds how
+            // long a dead loop goes unnoticed.
+            if let Some(error) = cb_loop_unexpected_exit(cb_task.as_ref()) {
+                return Err(error);
+            }
 
             if items[1].is_readable() {
                 while wake_rx.recv_bytes(zmq::DONTWAIT).is_ok() {}
@@ -624,5 +647,36 @@ mod tests {
         assert!(!handshake.capabilities.custom_routes);
 
         assert_eq!(capabilities::<UnaryOnly>(), handshake.capabilities);
+    }
+
+    #[tokio::test]
+    async fn cb_loop_exit_is_surfaced_as_a_transport_error() {
+        // A step loop that finishes while the socket loop is serving is
+        // always abnormal — nothing sets `cb` back to `None` at runtime —
+        // so the socket loop must tear the worker down instead of serving
+        // requests whose sequences would never complete.
+        let finished = tokio::spawn(async {});
+        // Let the empty task run to completion before observing it.
+        tokio::task::yield_now().await;
+        assert!(finished.is_finished());
+        assert!(
+            matches!(
+                cb_loop_unexpected_exit(Some(&finished)),
+                Some(WorkerError::Transport(_))
+            ),
+            "a finished step loop must fail the socket loop"
+        );
+
+        let serving = tokio::spawn(async { std::future::pending::<()>().await });
+        assert!(
+            cb_loop_unexpected_exit(Some(&serving)).is_none(),
+            "a live step loop keeps the socket loop serving"
+        );
+        serving.abort();
+
+        assert!(
+            cb_loop_unexpected_exit(None).is_none(),
+            "non-CB workers have no step loop to watch"
+        );
     }
 }

@@ -291,3 +291,216 @@ async fn cb_add_health_probe_without_a_deadline_answers_ok() {
         "a probe must not prefill a fake CB sequence"
     );
 }
+
+// ===== Prefill failure resilience =====
+
+/// Backend whose `prefill` panics or errors when the body asks for it, so
+/// the tests can prove a failed prefill never leaves a half-registered
+/// sequence in `cb.active`.
+struct CbPrefillFault;
+
+impl Backend for CbPrefillFault {
+    type Input = Value;
+    type Output = Value;
+    type BatchedInput = ();
+    type BatchedOutput = ();
+    const CAPABILITIES: CapabilitySet = CapabilitySet {
+        unary: true,
+        continuous_batching: true,
+        ..CapabilitySet::none()
+    };
+
+    async fn decode_request(
+        &self,
+        request: InboundRequest,
+        _ctx: &RequestContext,
+    ) -> Result<Self::Input, BackendError> {
+        Ok(match request.payload {
+            InboundPayload::Json(value) => value,
+            _ => Value::Null,
+        })
+    }
+
+    async fn predict(
+        &self,
+        input: Self::Input,
+        _ctx: &RequestContext,
+    ) -> Result<Self::Output, BackendError> {
+        Ok(input)
+    }
+
+    async fn encode_response(
+        &self,
+        output: Self::Output,
+        _ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        WorkerResponse::json(&output).map_err(|error| BackendError::internal(error.to_string()))
+    }
+
+    async fn prefill(
+        &mut self,
+        _seq: SequenceId,
+        input: &Self::Input,
+        _ctx: &RequestContext,
+    ) -> Result<(), BackendError> {
+        if input
+            .get("prefill_panic")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            panic!("prefill panicked");
+        }
+        if input
+            .get("prefill_fail")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(BackendError::internal("prefill failed"));
+        }
+        Ok(())
+    }
+}
+
+fn cb_prefill_fault_harness() -> (
+    Arc<RuntimeState<CbPrefillFault>>,
+    crate::runtime::Outbound,
+    std::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    let (outbound, rx, _zmq) = crate::runtime::outbound::test_channel(4);
+    let state = Arc::new(RuntimeState {
+        backend: Arc::new(tokio::sync::RwLock::new(CbPrefillFault)),
+        callbacks: Arc::new(Vec::new()),
+        metrics: MetricsHandle::default(),
+        config: worker_sdk::context::WorkerConfig {
+            continuous_batching: true,
+            ..Default::default()
+        },
+        streams: Mutex::new(HashMap::new()),
+        pending_commands: Mutex::new(HashMap::new()),
+        opening: Mutex::new(HashSet::new()),
+        cb: tokio::sync::Mutex::new(Some(CbState::default())),
+        openai: None,
+    });
+    (state, outbound, rx)
+}
+
+#[tokio::test]
+async fn cb_add_prefill_panic_leaves_no_sequence_behind() {
+    let (state, _outbound, rx) = cb_prefill_fault_harness();
+
+    // The socket loop contains a request-task panic into exactly one
+    // internal-error frame; simulate that containment at the same boundary.
+    let outcome = std::panic::AssertUnwindSafe(state.handle_cb_add(
+        "cb-prefill-panic".to_string(),
+        None,
+        pb::SingleRequest {
+            data: Bytes::from_static(br#"{"prefill_panic": true}"#),
+        },
+    ))
+    .catch_unwind()
+    .await;
+    assert!(
+        outcome.is_err(),
+        "the prefill panic reaches the request boundary"
+    );
+
+    let active = state
+        .cb
+        .lock()
+        .await
+        .as_ref()
+        .expect("cb state")
+        .active
+        .len();
+    assert_eq!(
+        active, 0,
+        "a panicking prefill must not leave an unprefilled sequence in cb.active"
+    );
+    assert!(
+        !rx.try_recv().is_ok(),
+        "the panicking add must not emit a stray frame"
+    );
+
+    // A follow-up healthy add is unaffected: it registers exactly once,
+    // proving the panicked uid left nothing behind.
+    let outcome = state
+        .handle_cb_add(
+            "cb-healthy".to_string(),
+            None,
+            pb::SingleRequest {
+                data: Bytes::from_static(br#"{"max_tokens": 1}"#),
+            },
+        )
+        .await;
+    assert!(matches!(outcome, Outcome::Consumed));
+    let guard = state.cb.lock().await;
+    let cb = guard.as_ref().expect("cb state");
+    assert_eq!(cb.active.len(), 1);
+    assert!(
+        cb.active.contains_key("cb-healthy"),
+        "only the healthy sequence may be registered: {:?}",
+        cb.active.keys().collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn cb_add_prefill_error_replies_once_and_leaves_no_sequence() {
+    let (state, _outbound, rx) = cb_prefill_fault_harness();
+
+    let outcome = state
+        .handle_cb_add(
+            "cb-prefill-fail".to_string(),
+            None,
+            pb::SingleRequest {
+                data: Bytes::from_static(br#"{"prefill_fail": true}"#),
+            },
+        )
+        .await;
+
+    let single = cb_single_of(outcome);
+    assert_eq!(single.status_code, 500);
+    let body: Value = serde_json::from_slice(&single.data).expect("error body JSON");
+    assert_eq!(body["error"]["message"], "prefill failed");
+    assert_eq!(
+        state
+            .cb
+            .lock()
+            .await
+            .as_ref()
+            .expect("cb state")
+            .active
+            .len(),
+        0,
+        "a rejected prefill never registers a sequence"
+    );
+    assert!(
+        !rx.try_recv().is_ok(),
+        "the error travels as the single add reply, never as a loop frame"
+    );
+}
+
+#[tokio::test]
+async fn file_changed_busy_backend_falls_back_without_waiting() {
+    let h = cb_harness(None);
+    // Uni-streams retain this guard for their whole lifetime. The reload
+    // path must choose the core's restart fallback instead of waiting for
+    // the stream and tripping the notification timeout first.
+    let _active_stream = h.state.backend.read().await;
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        h.state.handle_file_changed(
+            "file-changed".to_string(),
+            pb::FileChangedRequest {
+                paths: vec!["weights.safetensors".to_string()],
+            },
+        ),
+    )
+    .await
+    .expect("a busy backend must not park the file-change reply");
+
+    let single = cb_single_of(Outcome::Reply(outcome));
+    assert_eq!(single.status_code, 200);
+    let body: Value = serde_json::from_slice(&single.data).expect("file-change body JSON");
+    assert_eq!(body["handled"], false);
+}

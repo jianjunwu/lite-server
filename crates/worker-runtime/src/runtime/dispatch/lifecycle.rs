@@ -66,27 +66,24 @@ impl<B: Backend> RuntimeState<B> {
         };
         let seq = SequenceId::new(cb.next_seq);
         cb.next_seq += 1;
-        cb.active.insert(
-            uid.clone(),
-            CbSequence {
-                seq,
-                // The CBSequence gets its own clone of the context; the
-                // Arc-backed state bag is shared, so state written during
-                // prefill/step is visible at has_finished/encode time
-                // (Python: CBSequence.ctx IS the request context).
-                ctx: ctx.clone(),
-                prefilled: false,
-                active: Some(CBSequence::new(seq, input, ctx)),
-            },
-        );
+        let mut sequence = CbSequence {
+            seq,
+            // The CBSequence gets its own clone of the context; the
+            // Arc-backed state bag is shared, so state written during
+            // prefill/step is visible at has_finished/encode time
+            // (Python: CBSequence.ctx IS the request context).
+            ctx: ctx.clone(),
+            prefilled: false,
+            active: Some(CBSequence::new(seq, input, ctx)),
+        };
 
+        // Prefill before registering: neither an error nor a panic may leave
+        // an unprefilled entry that the step loop skips forever. The request
+        // boundary catches a panic but cannot run local cleanup, so insertion
+        // must happen only after success. The cb lock stays held across
+        // prefill either way, so remove/step frames still block until the add
+        // resolves.
         let prefill = {
-            let Some(sequence) = cb.active.get(&uid) else {
-                return Outcome::Reply(error_response(
-                    uid,
-                    &BackendError::not_implemented("sequence state"),
-                ));
-            };
             let Some(active) = sequence.active.as_ref() else {
                 return Outcome::Reply(error_response(
                     uid,
@@ -95,19 +92,15 @@ impl<B: Backend> RuntimeState<B> {
             };
             let input = &active.input;
             let mut backend = self.backend.write().await;
-            backend.prefill(sequence.seq, input, &sequence.ctx).await
+            backend.prefill(seq, input, &sequence.ctx).await
         };
         match prefill {
             Ok(()) => {
-                if let Some(sequence) = cb.active.get_mut(&uid) {
-                    sequence.prefilled = true;
-                }
+                sequence.prefilled = true;
+                cb.active.insert(uid, sequence);
                 Outcome::Consumed
             }
-            Err(error) => {
-                cb.active.remove(&uid);
-                Outcome::Reply(error_response(uid, &error))
-            }
+            Err(error) => Outcome::Reply(error_response(uid, &error)),
         }
     }
 
@@ -150,11 +143,17 @@ impl<B: Backend> RuntimeState<B> {
             metrics: &self.metrics,
             cancellation: &cancellation,
         };
-        let mut backend = self.backend.write().await;
-        let reloaded = matches!(
-            backend.on_file_changed(&paths, &ctx).await,
-            Ok(ChangeOutcome::Reloaded)
-        );
+        // A stream holds its read guard until the final chunk. Waiting for
+        // the write lock here would exceed the core's notification timeout
+        // and trigger the same restart only after a delay; report the hook as
+        // unhandled immediately so the existing restart fallback can proceed.
+        let reloaded = match self.backend.try_write() {
+            Ok(mut backend) => matches!(
+                backend.on_file_changed(&paths, &ctx).await,
+                Ok(ChangeOutcome::Reloaded)
+            ),
+            Err(_) => false,
+        };
         // Compiled code cannot be replaced in a running process: a source
         // change is restart-only even when the backend claims a reload.
         let source_changed = paths

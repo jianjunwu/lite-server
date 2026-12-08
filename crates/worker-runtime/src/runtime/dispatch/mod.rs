@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use prost::Message;
 use tokio::sync::mpsc;
 use worker_protocol::{ChatRequest, CompletionRequest, EmbeddingRequest};
@@ -266,9 +266,20 @@ pub(crate) async fn run_cb_loop<B: Backend>(state: Arc<RuntimeState<B>>, outboun
         // No batch-level context: each CBSequence carries its own ctx,
         // so one sequence's metadata/state can never be attributed to the
         // whole batch (Python parity: `step` is validated to take no ctx).
+        // A panicking step must not kill the only step loop either: the
+        // panic becomes an internal error for the taken batch (Python
+        // parity: one bad step fails the whole batch) and the loop keeps
+        // serving later requests — otherwise every subsequent CB request
+        // would hang while health probes keep answering 200.
         let step_result = {
             let mut backend = state.backend.write().await;
-            backend.step(&mut active).await
+            std::panic::AssertUnwindSafe(backend.step(&mut active))
+                .catch_unwind()
+                .await
+        };
+        let step_result = match step_result {
+            Ok(result) => result,
+            Err(_) => Err(BackendError::internal("step panicked")),
         };
         let tokens = match step_result {
             Ok(tokens) if tokens.len() == active.len() => tokens,

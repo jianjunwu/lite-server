@@ -155,6 +155,25 @@ fn cb_probe_meta(header_value: &str) -> pb::RequestMeta {
     }
 }
 
+/// Decode the next frame the step loop emitted, keyed by uid. Fails after
+/// a timeout so a dead step loop surfaces as a test failure instead of a
+/// hang.
+async fn recv_cb_frame(rx: &Arc<Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>) -> pb::Response {
+    tokio::task::spawn_blocking({
+        let rx = Arc::clone(rx);
+        move || {
+            let frame = rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("a cb frame from the step loop");
+            pb::Response::decode(frame.as_slice()).expect("response protobuf")
+        }
+    })
+    .await
+    .expect("frame receiver")
+}
+
 /// Decode the terminal single frames the loop emits, keyed by uid.
 async fn recv_cb_responses(
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -290,4 +309,191 @@ async fn cb_step_without_probe_state_sees_default_views() {
         &[("".to_string(), None, 0)],
         "the unlabeled sequence observes its own empty state and meta"
     );
+}
+
+// ===== Step-panic resilience =====
+
+/// Backend whose `step` panics for sequences whose input sets
+/// `"panic": true`, so the tests can prove a panicking step fails the
+/// taken batch without killing the only step loop.
+struct CbPanicStepBackend {
+    limits: HashMap<SequenceId, usize>,
+}
+
+impl Backend for CbPanicStepBackend {
+    type Input = Value;
+    type Output = Value;
+    type BatchedInput = ();
+    type BatchedOutput = ();
+    const CAPABILITIES: CapabilitySet = CapabilitySet {
+        unary: true,
+        continuous_batching: true,
+        ..CapabilitySet::none()
+    };
+
+    async fn decode_request(
+        &self,
+        request: InboundRequest,
+        _ctx: &RequestContext,
+    ) -> Result<Self::Input, BackendError> {
+        Ok(match request.payload {
+            InboundPayload::Json(value) => value,
+            _ => Value::Null,
+        })
+    }
+
+    async fn predict(
+        &self,
+        input: Self::Input,
+        _ctx: &RequestContext,
+    ) -> Result<Self::Output, BackendError> {
+        Ok(input)
+    }
+
+    async fn encode_response(
+        &self,
+        output: Self::Output,
+        _ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        WorkerResponse::json(&output).map_err(|error| BackendError::internal(error.to_string()))
+    }
+
+    async fn prefill(
+        &mut self,
+        seq: SequenceId,
+        input: &Self::Input,
+        _ctx: &RequestContext,
+    ) -> Result<(), BackendError> {
+        self.limits.insert(
+            seq,
+            input.get("max_tokens").and_then(Value::as_u64).unwrap_or(1) as usize,
+        );
+        Ok(())
+    }
+
+    async fn step(
+        &mut self,
+        active_sequences: &mut [CBSequence<Self::Input>],
+    ) -> Result<Vec<Bytes>, BackendError> {
+        let mut tokens = Vec::with_capacity(active_sequences.len());
+        for sequence in active_sequences.iter() {
+            if sequence
+                .input
+                .get("panic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                panic!("step panicked");
+            }
+            tokens.push(Bytes::from_static(b"tok"));
+        }
+        Ok(tokens)
+    }
+
+    fn has_finished(
+        &self,
+        seq: &SequenceId,
+        _token: Option<&Bytes>,
+        generated_sequence: &[Bytes],
+        _ctx: &RequestContext,
+    ) -> bool {
+        generated_sequence.len() >= self.limits.get(seq).copied().unwrap_or(1)
+    }
+
+    async fn encode_sequence(
+        &self,
+        tokens: Vec<Bytes>,
+        _ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        WorkerResponse::json(&json!({ "count": tokens.len() }))
+            .map_err(|error| BackendError::internal(error.to_string()))
+    }
+}
+
+fn cb_panic_step_harness() -> Arc<RuntimeState<CbPanicStepBackend>> {
+    Arc::new(RuntimeState {
+        backend: Arc::new(tokio::sync::RwLock::new(CbPanicStepBackend {
+            limits: HashMap::new(),
+        })),
+        callbacks: Arc::new(Vec::new()),
+        metrics: MetricsHandle::default(),
+        config: worker_sdk::context::WorkerConfig {
+            continuous_batching: true,
+            ..Default::default()
+        },
+        streams: Mutex::new(HashMap::new()),
+        pending_commands: Mutex::new(HashMap::new()),
+        opening: Mutex::new(HashSet::new()),
+        cb: tokio::sync::Mutex::new(Some(CbState::default())),
+        openai: None,
+    })
+}
+
+#[tokio::test]
+async fn cb_step_panic_fails_the_batch_and_keeps_the_loop_alive() {
+    let state = cb_panic_step_harness();
+    let (outbound, rx, _zmq) = crate::runtime::outbound::test_channel(8);
+    let rx = Arc::new(Mutex::new(rx));
+    let loop_task = tokio::spawn(run_cb_loop(Arc::clone(&state), outbound));
+
+    // The add itself succeeds (prefill is fine); the panic strikes inside
+    // the step loop, which is the only place tokens are produced.
+    let added = state
+        .handle_cb_add(
+            "cb-panic".to_string(),
+            None,
+            pb::SingleRequest {
+                data: Bytes::from_static(br#"{"panic": true}"#),
+            },
+        )
+        .await;
+    assert!(matches!(added, Outcome::Consumed));
+
+    // The panicking sequence's client gets exactly one internal-error frame
+    // and the batch state is cleared.
+    let failed = recv_cb_frame(&rx).await;
+    assert_eq!(failed.uid, "cb-panic");
+    let Some(pb::response::Payload::Single(single)) = &failed.payload else {
+        panic!("expected a single response");
+    };
+    assert_eq!(
+        single.status.as_ref().map(|status| status.code.as_str()),
+        Some("Error")
+    );
+    assert_eq!(single.status_code, 500);
+    let body: Value = serde_json::from_slice(&single.data).expect("error body JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("panicked"),
+        "{body}"
+    );
+
+    // The step loop survived the panic: a healthy request still runs to
+    // completion — this is what keeps the worker's liveness meaningful.
+    let added = state
+        .handle_cb_add(
+            "cb-ok".to_string(),
+            None,
+            pb::SingleRequest {
+                data: Bytes::from_static(br#"{"max_tokens": 2}"#),
+            },
+        )
+        .await;
+    assert!(matches!(added, Outcome::Consumed));
+    let done = recv_cb_frame(&rx).await;
+    assert_eq!(done.uid, "cb-ok");
+    let Some(pb::response::Payload::Single(single)) = &done.payload else {
+        panic!("expected a single response");
+    };
+    assert_eq!(
+        single.status.as_ref().map(|status| status.code.as_str()),
+        Some("Ok"),
+        "the healthy sequence must complete after the panic"
+    );
+    let body: Value = serde_json::from_slice(&single.data).expect("response body JSON");
+    assert_eq!(body["count"], 2);
+
+    loop_task.abort();
 }
