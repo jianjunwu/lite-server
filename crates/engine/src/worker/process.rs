@@ -687,11 +687,8 @@ impl WorkerManager {
             // impairment stays visible (coordinator → Degraded) and the
             // circuit's half-open probe keeps a recovery path.
             if graceful {
-                let key = model_version_key(model_name, version);
-                let outliers = self.outlier_states.read().await;
-                if let Some(outlier) = outliers.get(&key) {
-                    outlier.release_recycle(worker_id as usize);
-                }
+                self.release_failed_recycle(model_name, version, worker_id)
+                    .await;
             }
         }
         result

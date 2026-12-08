@@ -3,14 +3,31 @@ use crate::sequence::SequenceRegistry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Pick the worker with the lowest inflight count (least-loaded), skipping ejected workers.
+/// Pick the worker with the lowest inflight count (least-loaded), skipping
+/// slots that cannot serve a new batch.
+///
+/// Returns `None` when no slot is routable: every slot is dead or claimed for
+/// rolling recycle (its process is draining/stopped and a replacement has not
+/// come up yet). The caller must wait for the replacement rather than send
+/// into the old PAIR socket, which would only time out on the transport
+/// backstop. An ejected-but-alive slot is still a candidate (the circuit's
+/// half-open trial semantics), and a single-worker version keeps that path.
 pub(super) fn pick_worker_least_loaded(
     inflight: &[Arc<AtomicUsize>],
     outlier: &OutlierState,
     exclude: &[usize],
-) -> usize {
+) -> Option<usize> {
+    if inflight.is_empty() {
+        return None;
+    }
     if inflight.len() == 1 {
-        return 0;
+        // Single slot has no alternative. Defer only when its process is
+        // going away; an ejected slot is still the only serving path and the
+        // circuit lets it be retried.
+        if outlier.is_dead(0) || outlier.is_recycling(0) {
+            return None;
+        }
+        return Some(0);
     }
 
     let mut best_active: Option<(usize, usize)> = None;
@@ -24,16 +41,20 @@ pub(super) fn pick_worker_least_loaded(
         if outlier.is_dead(i) {
             continue;
         }
+        // A recycling slot is being drained and stopped for replacement: the
+        // PAIR socket stays bound but its peer stops reading, so a send here
+        // would sit until the transport backstop. Never a fallback tier —
+        // deferring to the replacement always beats it.
+        if outlier.is_recycling(i) {
+            continue;
+        }
         let load = counter.load(Ordering::Relaxed);
         // `exclude` holds workers that already failed this retry cycle —
         // soft-avoid them so a retry lands on a different worker, but keep
         // them as last-resort fallback when every worker was tried.
         let slot = if exclude.contains(&i) {
             &mut best_excluded
-        } else if outlier.is_ejected(i) || outlier.is_recycling(i) {
-            // Recycling slots share the ejected fallback tier: a request queued
-            // behind the replacement beats retrying a just-failed worker, but
-            // any active slot wins.
+        } else if outlier.is_ejected(i) {
             &mut best_ejected
         } else {
             &mut best_active
@@ -52,7 +73,6 @@ pub(super) fn pick_worker_least_loaded(
         .or(best_ejected)
         .or(best_excluded)
         .map(|(idx, _)| idx)
-        .unwrap_or(0)
 }
 
 /// Load-balance thresholds for affinity fallback, mirroring SGLang
@@ -145,13 +165,13 @@ pub(super) fn pick_worker(
     exclude: &[usize],
     affinity: Option<Affinity>,
     balance: BalanceConfig,
-) -> usize {
+) -> Option<usize> {
     let (seq, preferred) = match affinity {
         None => return pick_worker_least_loaded(inflight, outlier, exclude),
         Some(a) => (a.seq, a.preferred),
     };
     if inflight.len() <= 1 {
-        return 0;
+        return pick_worker_least_loaded(inflight, outlier, exclude);
     }
     match preferred {
         Some(w)
@@ -164,11 +184,11 @@ pub(super) fn pick_worker(
             if affinity_overloaded(inflight, outlier, exclude, w, balance) {
                 power_of_two_pick(inflight, outlier, exclude)
             } else {
-                w
+                Some(w)
             }
         }
         _ => rendezvous_pick(&seq, inflight.len(), outlier, exclude)
-            .unwrap_or_else(|| pick_worker_least_loaded(inflight, outlier, exclude)),
+            .or_else(|| pick_worker_least_loaded(inflight, outlier, exclude)),
     }
 }
 
@@ -218,7 +238,7 @@ pub(super) fn power_of_two_pick(
     inflight: &[Arc<AtomicUsize>],
     outlier: &OutlierState,
     exclude: &[usize],
-) -> usize {
+) -> Option<usize> {
     let live: Vec<usize> = (0..inflight.len())
         .filter(|&i| {
             !outlier.is_ejected(i)
@@ -239,11 +259,13 @@ pub(super) fn power_of_two_pick(
             break c;
         }
     };
-    if inflight[a].load(Ordering::Relaxed) <= inflight[b].load(Ordering::Relaxed) {
-        a
-    } else {
-        b
-    }
+    Some(
+        if inflight[a].load(Ordering::Relaxed) <= inflight[b].load(Ordering::Relaxed) {
+            a
+        } else {
+            b
+        },
+    )
 }
 
 /// Rendezvous hashing (HRW) over live workers — consistent hashing's bounded

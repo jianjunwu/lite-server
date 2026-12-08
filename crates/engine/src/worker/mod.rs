@@ -197,6 +197,35 @@ impl WorkerManager {
         }
     }
 
+    /// Release a rolling-recycle claim after its replacement failed to start.
+    ///
+    /// A failure before the old process is reaped leaves a live peer, so
+    /// returning the slot to routing is safe. A failure after it was removed
+    /// leaves no peer at all: mark the slot dead so `all_dead` fails waiters
+    /// fast instead of letting them poll until the replacement window ends.
+    /// A later respawn retry's `reset` revives the slot.
+    pub(crate) async fn release_failed_recycle(
+        &self,
+        model_name: &str,
+        version: &str,
+        worker_id: u32,
+    ) {
+        let key = crate::inference_queue::model_version_key(model_name, version);
+        let slot_has_process = self
+            .workers
+            .read()
+            .await
+            .get(&key)
+            .is_some_and(|procs| procs.iter().any(|p| p.worker_id == worker_id));
+        let outliers = self.outlier_states.read().await;
+        if let Some(outlier) = outliers.get(&key) {
+            outlier.release_recycle(worker_id as usize);
+            if !slot_has_process {
+                outlier.mark_dead(worker_id as usize);
+            }
+        }
+    }
+
     /// Upper bound on how long a control-plane write entry stays in the
     /// ledger. Only the watcher's debounce window after the write needs the
     /// suppression; the TTL just keeps the map bounded.

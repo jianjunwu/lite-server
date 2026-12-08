@@ -376,6 +376,148 @@ async fn queue_dispatches_through_the_worker_transport_port() {
     );
 }
 
+/// A single-worker version whose only slot is claimed for rolling recycle has
+/// no replacement yet. New work must NOT be sent into the draining/stopped
+/// PAIR process (the send would hang until the 300s transport backstop); the
+/// dispatcher waits for the bounded replacement window and then fails the
+/// request fast with the retryable 503 convention.
+#[tokio::test]
+async fn single_worker_recycling_defers_new_batch_instead_of_sending_to_dying_process() {
+    let transport = Arc::new(FakeTransport::default());
+    let dispatch = Arc::new(test_dispatch(vec![transport.clone()], "recycle_defer"));
+    assert!(
+        dispatch.outlier.claim_recycle(0),
+        "setup: slot claimed for rolling recycle"
+    );
+    let inflight = mk_inflight(&[0]);
+    let (item, rx) = wire_item("recycle-defer-u1");
+
+    // The request_timeout also bounds the replacement wait (the client budget).
+    send_batch_with_retry(
+        vec![item],
+        &dispatch,
+        &inflight,
+        Duration::from_millis(150),
+        0,
+    )
+    .await;
+
+    assert!(
+        transport.seen.lock().unwrap().is_empty(),
+        "the batch must not enter the recycling slot's old process"
+    );
+    let resp = tokio::time::timeout(Duration::from_secs(1), rx)
+        .await
+        .expect("deadline expiry must answer the waiter")
+        .expect("response channel must be answered");
+    match resp.payload {
+        Some(pb::response::Payload::Single(s)) => {
+            assert_eq!(
+                s.status_code, 503,
+                "a slot that cannot be replaced before the deadline must fail fast/retryable"
+            );
+        }
+        other => panic!("expected Single, got {other:?}"),
+    }
+}
+
+/// While the recycle claim is held, dispatch waits; once `reset` marks the
+/// replacement ready it resumes and the request lands on the new process
+/// without ever touching the draining one.
+#[tokio::test]
+async fn single_worker_recycle_wait_resumes_when_replacement_is_ready() {
+    let transport = Arc::new(FakeTransport::default());
+    let dispatch = Arc::new(test_dispatch(vec![transport.clone()], "recycle_wake"));
+    assert!(dispatch.outlier.claim_recycle(0));
+    let inflight = mk_inflight(&[0]);
+    let (item, rx) = wire_item("recycle-wake-u1");
+
+    let task_dispatch = dispatch.clone();
+    let task_inflight = inflight.clone();
+    let task = tokio::spawn(async move {
+        send_batch_with_retry(
+            vec![item],
+            &task_dispatch,
+            &task_inflight,
+            Duration::from_secs(5),
+            0,
+        )
+        .await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        transport.seen.lock().unwrap().is_empty(),
+        "dispatch must wait while the slot is recycling"
+    );
+
+    // Replacement up: the recycle claim clears and the slot is routable again.
+    dispatch.outlier.reset(0);
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("waiting request must resume after the replacement is ready")
+        .expect("response channel must be answered");
+    assert!(
+        matches!(
+            resp.payload,
+            Some(pb::response::Payload::Single(ref s)) if s.status_code == 200
+        ),
+        "the request must be served by the replacement"
+    );
+    task.await.expect("dispatch task must not panic");
+    assert_eq!(
+        transport.seen.lock().unwrap().len(),
+        1,
+        "exactly one dispatch, only after the replacement was ready"
+    );
+}
+
+/// Respawn failure integration: the failed replacement leaves the slot dead
+/// (process.rs marks it when the old process is gone). A waiter on the
+/// recycle claim must observe `all_dead` and fail fast rather than park until
+/// the replacement window elapses.
+#[tokio::test]
+async fn single_worker_recycle_failure_fails_waiters_fast_when_slot_is_dead() {
+    let transport = Arc::new(FakeTransport::default());
+    let dispatch = Arc::new(test_dispatch(vec![transport.clone()], "recycle_dead"));
+    assert!(dispatch.outlier.claim_recycle(0));
+    let inflight = mk_inflight(&[0]);
+    let (item, rx) = wire_item("recycle-dead-u1");
+
+    let task_dispatch = dispatch.clone();
+    let task_inflight = inflight.clone();
+    let task = tokio::spawn(async move {
+        send_batch_with_retry(
+            vec![item],
+            &task_dispatch,
+            &task_inflight,
+            Duration::from_secs(5),
+            0,
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(transport.seen.lock().unwrap().is_empty());
+
+    // What a failed graceful respawn leaves behind after the old process is
+    // reaped: the claim is released, the slot is ejected for visibility, and
+    // the process is marked dead (no peer can ever reply on the reused PAIR).
+    dispatch.outlier.release_recycle(0);
+    dispatch.outlier.mark_dead(0);
+
+    let resp = tokio::time::timeout(Duration::from_secs(1), rx)
+        .await
+        .expect("all-dead must fail the waiter fast, not wait out the window")
+        .expect("response channel must be answered");
+    match resp.payload {
+        Some(pb::response::Payload::Single(s)) => assert_eq!(s.status_code, 503),
+        other => panic!("expected Single, got {other:?}"),
+    }
+    assert!(transport.seen.lock().unwrap().is_empty());
+    task.await.expect("dispatch task must not panic");
+}
+
 /// Replies like a batching worker: a Single request gets a Single response,
 /// a Batch request gets a Batch response with one item per request uid. Every
 /// response carries the same batch-level aggregate metrics (what a real
@@ -466,6 +608,7 @@ fn test_dispatch(zmq_clients: Vec<Arc<dyn WorkerTransport>>, model_name: &str) -
         recycle_drain_timeout: Duration::from_secs(1),
         recycle_stream_drain_timeout: Duration::from_secs(1),
         recycle_stream_grace: Duration::ZERO,
+        replacement_wait_timeout: Duration::from_secs(5),
         sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(60), 1024)),
         balance: BalanceConfig::default(),
     }

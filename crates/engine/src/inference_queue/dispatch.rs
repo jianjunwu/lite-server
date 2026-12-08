@@ -34,6 +34,13 @@ pub(super) struct BatchDispatch {
     /// correctness bound — the stop message is FIFO-ordered behind in-flight
     /// batches on the reused PAIR socket.
     pub(super) recycle_drain_timeout: Duration,
+    /// Bound for waiting out a rolling recycle before dispatch: while the only
+    /// routable slot is claimed, a new batch must not be sent into its draining
+    /// PAIR peer (the send would only hit the 300s transport backstop). This
+    /// covers the stop + replacement startup window; a shorter client budget
+    /// (request_timeout measured from enqueue) wins. Kept long enough for a
+    /// normal worker startup when request_timeout is disabled.
+    pub(super) replacement_wait_timeout: Duration,
     /// Bound for the STREAM drain-wait: how long the recycle waits for
     /// in-flight streams on the slot before force-evicting them (client-
     /// visible terminal error frame via `fail_all`) and stopping the worker.
@@ -62,6 +69,157 @@ pub(super) struct BatchTunables {
     pub(super) queue_timeout_action: crate::config::QueueTimeoutAction,
 }
 
+/// Retryable 503 failure for "the version has no routable worker right now".
+/// Mirrors the numeric-status convention used by the empty/all-dead guards so
+/// adapters render HTTP 503 / gRPC Unavailable instead of a dropped channel.
+fn no_routable_worker(message: &str) -> BatchError {
+    BatchError {
+        worker_idx: 0,
+        code: "Error".to_string(),
+        message: message.to_string(),
+        single: Some((
+            pb::SingleResponse {
+                status: Some(pb::Status {
+                    code: "Error".to_string(),
+                    message: "503".to_string(),
+                }),
+                status_code: 503,
+                ..Default::default()
+            },
+            None,
+        )),
+    }
+}
+
+/// Deadline for waiting out a recycle claim. The client's own budget
+/// (request_timeout counted from enqueue) wins when configured; otherwise the
+/// replacement window bounds the wait so a lost respawn can never park a
+/// request on the transport backstop.
+fn replacement_deadline(
+    batch: &[QueueItem],
+    replacement_wait: Duration,
+    request_timeout: Duration,
+) -> Instant {
+    let now = Instant::now();
+    let mut deadline = now + replacement_wait;
+    if request_timeout > Duration::ZERO {
+        for item in batch {
+            let item_deadline = item.enqueued_at + request_timeout;
+            if item_deadline < deadline {
+                deadline = item_deadline;
+            }
+        }
+    }
+    deadline
+}
+
+/// Select a routable worker, waiting out in-progress rolling recycles.
+///
+/// While a slot is claimed for recycle, its process is draining/stopped and
+/// its PAIR peer stops reading; sending there would hang until the transport
+/// backstop (300s). Instead this waits for the replacement (`reset`), for the
+/// slot to be declared dead (respawn failure → fail fast), or for the client's
+/// deadline, whichever comes first. On selection the inflight count is
+/// incremented BEFORE the caller sends: the recycle drain waits on that count,
+/// and re-checking after the increment closes the claim-vs-send race.
+async fn await_routable_worker(
+    batch: &mut Vec<QueueItem>,
+    dispatch: &BatchDispatch,
+    inflight: &[Arc<AtomicUsize>],
+    exclude: &[usize],
+    request_timeout: Duration,
+) -> Result<usize, BatchError> {
+    let deadline = replacement_deadline(batch, dispatch.replacement_wait_timeout, request_timeout);
+    let mut warned_invalid_pin = false;
+    loop {
+        // A client that gave up (deadline/response channel closed/cancel
+        // token) must not hold a worker slot once one appears.
+        batch.retain(|item| !item.is_abandoned());
+        if batch.is_empty() {
+            return Err(no_routable_worker(
+                "request abandoned while waiting for a worker",
+            ));
+        }
+        if dispatch.outlier.all_dead() {
+            return Err(no_routable_worker("all workers have exited"));
+        }
+
+        let pin = batch_direct_pin(batch.as_slice());
+        let chosen = match pin {
+            Some(w)
+                if w < inflight.len()
+                    && !dispatch.outlier.is_ejected(w)
+                    && !dispatch.outlier.is_dead(w)
+                    && !dispatch.outlier.is_recycling(w)
+                    && !exclude.contains(&w) =>
+            {
+                Some(w)
+            }
+            Some(w) => {
+                if !warned_invalid_pin {
+                    warn!(
+                        worker_idx = w,
+                        "direct pin became invalid after submit (ejected/recycling/excluded) — falling back to normal worker selection"
+                    );
+                    warned_invalid_pin = true;
+                }
+                let affinity = batch_affinity(
+                    batch.as_slice(),
+                    &dispatch.sequence_registry,
+                    &dispatch.model_name,
+                    &dispatch.version,
+                );
+                pick_worker(
+                    inflight,
+                    &dispatch.outlier,
+                    exclude,
+                    affinity,
+                    dispatch.balance,
+                )
+            }
+            None => {
+                let affinity = batch_affinity(
+                    batch.as_slice(),
+                    &dispatch.sequence_registry,
+                    &dispatch.model_name,
+                    &dispatch.version,
+                );
+                pick_worker(
+                    inflight,
+                    &dispatch.outlier,
+                    exclude,
+                    affinity,
+                    dispatch.balance,
+                )
+            }
+        };
+
+        if let Some(worker_idx) = chosen {
+            inflight[worker_idx].fetch_add(1, Ordering::SeqCst);
+            // The claim may have landed between selection and the increment.
+            // Increment first, then verify: either the recycle drain observes
+            // our count (and waits for this batch), or we see the claim and
+            // back out without sending.
+            if !dispatch.outlier.is_recycling(worker_idx) && !dispatch.outlier.is_dead(worker_idx) {
+                return Ok(worker_idx);
+            }
+            inflight[worker_idx].fetch_sub(1, Ordering::SeqCst);
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(no_routable_worker(
+                "no routable worker before the request deadline",
+            ));
+        }
+        // No completion notification exists for `reset`, so poll at a short
+        // interval. The wait lives in the per-batch dispatch task, never on
+        // the collector loop, so it cannot stall dequeue or batching.
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
+    }
+}
+
 pub(super) async fn do_send_batch(
     batch: &mut Vec<QueueItem>,
     dispatch: &BatchDispatch,
@@ -76,10 +234,8 @@ pub(super) async fn do_send_batch(
         model_name,
         version,
         sequence_registry,
-        balance,
         ..
     } = dispatch;
-    let balance = *balance;
     if batch.is_empty() {
         // Unreachable from send_batch_with_retry (guards on is_empty), but
         // keep the guard total: no worker served anything, attribute to 0.
@@ -132,47 +288,21 @@ pub(super) async fn do_send_batch(
         });
     }
 
-    let batch_size = batch.len();
     // A batch made entirely of synthetic warmup items must not touch the
     // queue-level inference metrics — cold-start dummy inferences are exactly
     // the slow outliers these series exist to expose on real traffic. The
     // collector never mixes warmup with live traffic, so batches are
     // homogeneous and this check is exact.
     let all_warmup = batch.iter().all(|i| i.is_warmup);
-    // The direct-mode pin (x-lite-worker-id) outranks every other choice. The
-    // pin was validated at submit (missing/ejected -> 400); only a post-submit
-    // race remains (worker ejected, or excluded by a retry). Warn and fall back
-    // to normal selection: availability outranks the hint.
-    let pin = batch_direct_pin(batch.as_slice());
-    let worker_idx = match pin {
-        Some(w)
-            if w < inflight.len()
-                && !outlier.is_ejected(w)
-                && !outlier.is_dead(w)
-                && !outlier.is_recycling(w)
-                && !exclude.contains(&w) =>
-        {
-            w
-        }
-        Some(w) => {
-            warn!(
-                worker_idx = w,
-                "direct pin became invalid after submit (ejected/excluded) — falling back to normal worker selection"
-            );
-            // Bias worker selection toward the affinity worker when the batch
-            // carries sequence_ids, falling back to least-loaded (no sequence_id ⇒
-            // `batch_affinity` returns None ⇒ `pick_worker` behaves exactly as before).
-            let affinity = batch_affinity(batch.as_slice(), sequence_registry, model_name, version);
-            pick_worker(inflight, outlier, exclude, affinity, balance)
-        }
-        None => {
-            // Bias worker selection toward the affinity worker when the batch
-            // carries sequence_ids, falling back to least-loaded (no sequence_id ⇒
-            // `batch_affinity` returns None ⇒ `pick_worker` behaves exactly as before).
-            let affinity = batch_affinity(batch.as_slice(), sequence_registry, model_name, version);
-            pick_worker(inflight, outlier, exclude, affinity, balance)
-        }
-    };
+    // Selection also waits out a rolling recycle of every routable slot and
+    // increments the chosen slot's inflight count (see await_routable_worker).
+    // The direct-mode pin (x-lite-worker-id) outranks every other choice; it
+    // was validated at submit, so only a post-submit race remains (ejected,
+    // recycling, or excluded by a retry) and it falls back to normal selection.
+    let worker_idx =
+        await_routable_worker(batch, dispatch, inflight, exclude, request_timeout).await?;
+    // Re-read after the wait: abandoned items are pruned while waiting.
+    let batch_size = batch.len();
     debug!(
         model = %model_name,
         version = %version,
@@ -183,7 +313,6 @@ pub(super) async fn do_send_batch(
     for item in batch.iter() {
         record_dispatch_fields(item, worker_idx, attempt);
     }
-    inflight[worker_idx].fetch_add(1, Ordering::Relaxed);
     update_worker_saturation(model_name, version, inflight);
     let zmq_client = &zmq_clients[worker_idx];
     if !all_warmup {

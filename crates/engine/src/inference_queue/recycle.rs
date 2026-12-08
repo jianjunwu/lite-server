@@ -25,7 +25,10 @@ pub(super) async fn recycle_worker(
     worker_idx: usize,
 ) {
     let wait = async {
-        while slot_inflight.load(Ordering::Relaxed) > 0 {
+        // SeqCst load pairs with the dispatcher's count-then-recheck pair:
+        // either this drain observes the new batch, or the dispatcher sees
+        // the recycle claim and waits for the replacement.
+        while slot_inflight.load(Ordering::SeqCst) > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
@@ -88,13 +91,21 @@ pub(super) async fn recycle_worker(
     let Some(tx) = &dispatch.respawn_tx else {
         return; // unreachable: the trigger checked the channel exists
     };
-    let _ = tx
-        .send(RespawnSignal {
-            model_name: dispatch.model_name.clone(),
-            version: dispatch.version.clone(),
-            worker_id: worker_idx as u32,
-            reason: "rolling_recycle",
-            graceful: true,
-        })
-        .await;
+    let signal = RespawnSignal {
+        model_name: dispatch.model_name.clone(),
+        version: dispatch.version.clone(),
+        worker_id: worker_idx as u32,
+        reason: "rolling_recycle",
+        graceful: true,
+    };
+    if tx.send(signal).await.is_err() {
+        // The listener is gone (shutdown or manager drop): no replacement
+        // will ever start. Drop the claim so waiters stop deferring and fail
+        // fast instead of polling until the replacement window expires.
+        warn!(
+            model = %dispatch.model_name, version = %dispatch.version, worker_idx,
+            "Recycle respawn signal dropped; releasing the claim"
+        );
+        dispatch.outlier.release_recycle(worker_idx);
+    }
 }

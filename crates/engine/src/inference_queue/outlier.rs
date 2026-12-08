@@ -207,7 +207,7 @@ impl OutlierState {
             w.dead.store(false, Ordering::Relaxed);
             // A completed rolling recycle ends here as well — return the
             // concurrency ticket so a crossed sibling may claim next.
-            if w.recycling.swap(false, Ordering::Relaxed) {
+            if w.recycling.swap(false, Ordering::SeqCst) {
                 self.recycling_claims.fetch_sub(1, Ordering::SeqCst);
             }
             let mut guard = w.ejected.lock().unwrap_or_else(|e| e.into_inner());
@@ -239,7 +239,10 @@ impl OutlierState {
         if guard.is_some() {
             return false;
         }
-        if w.recycling.swap(true, Ordering::Relaxed) {
+        // SeqCst pairs with the dispatcher's count-then-recheck sequence:
+        // either the recycle drain observes the new in-flight count, or the
+        // dispatcher observes this claim and backs out before sending.
+        if w.recycling.swap(true, Ordering::SeqCst) {
             return false;
         }
         // Cross-slot gate AFTER the per-slot flag, rolled back on refusal: the
@@ -251,7 +254,7 @@ impl OutlierState {
                 (c < self.max_recycling).then_some(c + 1)
             });
         if ticket.is_err() {
-            w.recycling.store(false, Ordering::Relaxed);
+            w.recycling.store(false, Ordering::SeqCst);
             return false;
         }
         info!("Worker {worker_idx} claimed for rolling recycle");
@@ -265,7 +268,7 @@ impl OutlierState {
     pub fn is_recycling(&self, worker_idx: usize) -> bool {
         self.workers
             .get(worker_idx)
-            .map(|w| w.recycling.load(Ordering::Relaxed))
+            .map(|w| w.recycling.load(Ordering::SeqCst))
             .unwrap_or(false)
     }
 
@@ -314,7 +317,7 @@ impl OutlierState {
     /// path.
     pub fn release_recycle(&self, worker_idx: usize) {
         if let Some(w) = self.workers.get(worker_idx) {
-            if w.recycling.swap(false, Ordering::Relaxed) {
+            if w.recycling.swap(false, Ordering::SeqCst) {
                 self.recycling_claims.fetch_sub(1, Ordering::SeqCst);
             }
         }
