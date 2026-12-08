@@ -164,6 +164,27 @@ def test_should_allow_admin_everything(rbac_ctx):
     assert res.status_code == 201
 
 
+def test_should_treat_head_as_a_read_not_a_mutation(rbac_ctx):
+    # HEAD is a GET without a body; requiring the write path's CSRF header and
+    # admin role makes every viewer's HEAD probe fail at the guard.
+    client = rbac_ctx["client"]
+    login(client, "viewer1", "viewer-pass-1")
+    res = client.head("/api/instances")
+    # The route may not implement HEAD (405), but the guard must not answer
+    # the viewer with a write-path 403.
+    assert res.status_code in (200, 405), res.text
+
+
+def test_should_not_treat_options_as_a_mutation(rbac_ctx):
+    # CORS preflight carries no cookie or custom header; it must not be
+    # answered with csrf_header_missing/forbidden.
+    client = rbac_ctx["client"]
+    login(client, "viewer1", "viewer-pass-1")
+    res = client.options("/api/instances")
+    assert res.status_code in (200, 405)
+    assert res.json().get("error") != "csrf_header_missing"
+
+
 def test_should_reject_mutation_without_csrf_header(rbac_ctx):
     client = rbac_ctx["client"]
     login(client, "op1", "op-pass-1234")

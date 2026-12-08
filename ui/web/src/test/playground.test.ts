@@ -75,6 +75,50 @@ describe('streamEvents', () => {
     expect(cb.onError).not.toHaveBeenCalled();
   });
 
+  it('should_send_the_sse_accept_header_by_default', async () => {
+    // The BFF classifies /events by route now, but the real SPA request must
+    // also ask for event-stream so upstreams and intermediaries agree.
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const cb = { onEvent: vi.fn(), onDone: vi.fn(), onError: vi.fn() };
+    streamEvents('prod', 'm', null, '{}', cb);
+    await vi.waitFor(() => expect(cb.onDone).toHaveBeenCalled());
+
+    const headers = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(headers['accept']).toBe('text/event-stream');
+  });
+
+  it('should_not_let_user_headers_override_the_sse_accept_header', async () => {
+    // Custom playground headers are merged over the transport defaults, but
+    // the transport-critical headers are re-asserted afterwards.
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const cb = { onEvent: vi.fn(), onDone: vi.fn(), onError: vi.fn() };
+    streamEvents('prod', 'm', null, '{}', cb, [{ name: 'Accept', value: 'application/json' }]);
+    await vi.waitFor(() => expect(cb.onDone).toHaveBeenCalled());
+
+    const headers = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(headers['accept']).toBe('text/event-stream');
+  });
+
   it('should_cancel_the_reader_when_done_marker_arrives', async () => {
     const cancel = vi.fn();
     const stream = new ReadableStream<Uint8Array>({

@@ -157,9 +157,13 @@ export function streamEvents(
   const started = performance.now();
 
   (async () => {
+    const headers = mergeHeaders(instanceId, extraHeaders);
+    // SSE is a transport contract, not a user preference: a custom header
+    // must not downgrade the request to a buffered JSON response.
+    headers['accept'] = 'text/event-stream';
     const res = await fetch(`/api/i/${enc(instanceId)}${modelPath(model, version, 'events')}`, {
       method: 'POST',
-      headers: mergeHeaders(instanceId, extraHeaders),
+      headers,
       body,
       signal: controller.signal,
     });

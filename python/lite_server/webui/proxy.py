@@ -55,6 +55,13 @@ def _is_transfer_route(tail: str) -> bool:
     return "upload-sessions" in segments or segments[-1] in _TRANSFER_LAST_SEGMENTS
 
 
+def _is_event_route(tail: str) -> bool:
+    # `/events` is SSE by contract. Classifying on the route (not only on the
+    # client's Accept header) means a user-supplied or rewritten Accept can
+    # not demote a live stream to the bounded unary client.
+    return tail.split("/")[-1] == "events"
+
+
 def _is_config_patch(method: str, tail: str) -> bool:
     # Model config PATCH (v2/models/{m}/versions/{v}/config) triggers a
     # synchronous reload_model upstream, minute-scale for large models.
@@ -120,7 +127,7 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
     # client (synchronous upstream reload); everything else is bounded so a
     # stalled instance can't exhaust the connection pool.
     accept = request.headers.get("accept", "")
-    if "text/event-stream" in accept or _is_transfer_route(tail):
+    if "text/event-stream" in accept or _is_event_route(tail) or _is_transfer_route(tail):
         client: httpx.AsyncClient = request.app.state.http_stream
     elif _is_config_patch(request.method, tail):
         client = request.app.state.http_long

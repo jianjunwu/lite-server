@@ -167,7 +167,11 @@ class InstanceStore:
             ]
         }
         tmp = f"{self._config_path}.tmp-{os.getpid()}"
-        Path(tmp).write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-        # The file can hold plaintext admin keys: keep it owner-only.
-        os.chmod(tmp, 0o600)
+        # The file can hold plaintext admin keys: set the mode at creation so
+        # it is never briefly world-readable. fchmod also covers a stale temp
+        # left by a previous process whose pid was reused.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(yaml.safe_dump(doc, sort_keys=False))
         os.replace(tmp, self._config_path)

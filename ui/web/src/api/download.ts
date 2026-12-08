@@ -94,24 +94,68 @@ export function downloadModelPackage(
 
   const promise = (async (): Promise<{ fileName: string }> => {
     const stored = loadState(key);
-    // Plain object, not a Headers instance: undici's Headers classifies
-    // `range` as a no-cors-forbidden name and silently drops it, which
-    // would turn every resume into a full re-download.
-    const headers: Record<string, string> = { 'x-requested-with': 'lite-ui' };
-    const adminKey = getAdminKey(instanceId);
-    if (adminKey) headers['x-admin-key'] = adminKey;
-    const resume = stored && stored.offset > 0;
-    if (resume) {
-      headers['range'] = `bytes=${stored.offset}-`;
-      headers['if-range'] = stored.etag;
+    const fileName = stored?.fileName ?? suggestedName(model, version);
+    let handle: FileSystemFileHandle | null = null;
+    let resumeFrom = 0;
+
+    // Resume is only safe when the picked file already holds exactly the
+    // stored prefix AND the stored representation is still identifiable by
+    // its ETag. Validate before the ranged request, so a mismatch never
+    // produces bytes we cannot place.
+    if (stored && stored.offset > 0 && stored.etag) {
+      try {
+        handle = await window.showSaveFilePicker!({ suggestedName: fileName });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw new ApiError(0, null, null, 'download cancelled');
+        }
+        throw err;
+      }
+      if (controller.signal.aborted) throw new ApiError(0, null, null, 'download cancelled');
+      let size = -1;
+      try {
+        size = (await handle.getFile()).size;
+      } catch {
+        size = -1;
+      }
+      if (size === stored.offset) {
+        resumeFrom = stored.offset;
+      } else {
+        // The chosen file is not the partial one we remembered (new file,
+        // different file, or truncated): forget the prefix and rewrite.
+        localStorage.removeItem(key);
+      }
     }
 
+    // A 416 answers a Range the representation no longer satisfies: drop the
+    // stale resume state and redo the request from zero exactly once.
+    let retriedFromZero = false;
     let res: Response;
-    try {
-      res = await fetch(url, { headers, signal: controller.signal });
-    } catch (err) {
-      if (controller.signal.aborted) throw new ApiError(0, null, null, 'download cancelled');
-      throw new ApiError(0, null, null, err instanceof Error ? err.message : 'network error');
+    for (;;) {
+      // Plain object, not a Headers instance: undici's Headers classifies
+      // `range` as a no-cors-forbidden name and silently drops it, which
+      // would turn every resume into a full re-download.
+      const headers: Record<string, string> = { 'x-requested-with': 'lite-ui' };
+      const adminKey = getAdminKey(instanceId);
+      if (adminKey) headers['x-admin-key'] = adminKey;
+      if (resumeFrom > 0) {
+        headers['range'] = `bytes=${resumeFrom}-`;
+        headers['if-range'] = stored!.etag;
+      }
+      try {
+        res = await fetch(url, { headers, signal: controller.signal });
+      } catch (err) {
+        if (controller.signal.aborted) throw new ApiError(0, null, null, 'download cancelled');
+        throw new ApiError(0, null, null, err instanceof Error ? err.message : 'network error');
+      }
+      if (res.status === 416 && resumeFrom > 0 && !retriedFromZero) {
+        retriedFromZero = true;
+        resumeFrom = 0;
+        localStorage.removeItem(key);
+        await res.body?.cancel().catch(() => {});
+        continue;
+      }
+      break;
     }
     if (!res.ok) {
       const body = await res.json().catch(() => null);
@@ -121,23 +165,34 @@ export function downloadModelPackage(
 
     const etag = res.headers.get('etag') ?? '';
     const total = totalFrom(res);
-    // A 206 resumes at the stored offset; a 200 (no range support, or a
-    // stale If-Range) restarts the file from byte 0.
-    let offset = res.status === 206 && resume ? stored.offset : 0;
-    const fileName = stored?.fileName ?? suggestedName(model, version);
+    // A 206 resumes at the stored offset; a 200 (no range support, a stale
+    // If-Range, or a 416 retry) replaces the file from byte 0.
+    const resuming = res.status === 206 && resumeFrom > 0;
+    let offset = resuming ? resumeFrom : 0;
+
+    if (!handle) {
+      try {
+        handle = await window.showSaveFilePicker!({ suggestedName: fileName });
+      } catch (err) {
+        // The response body is still streaming — abort and cancel it so the
+        // connection frees immediately instead of relaying the whole pack.
+        controller.abort();
+        await res.body?.cancel().catch(() => {});
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw new ApiError(0, null, null, 'download cancelled');
+        }
+        throw err;
+      }
+    }
 
     let writable: FileSystemWritableFileStream;
     try {
-      const handle = await window.showSaveFilePicker!({ suggestedName: fileName });
-      writable = await handle.createWritable({ keepExistingData: true });
+      // keepExistingData only for a validated 206: every other path must
+      // truncate, or bytes from a previous attempt remain past the new end.
+      writable = await handle.createWritable({ keepExistingData: resuming });
     } catch (err) {
-      // The response body is still streaming — abort and cancel it so the
-      // connection frees immediately instead of relaying the whole pack.
       controller.abort();
       await res.body?.cancel().catch(() => {});
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new ApiError(0, null, null, 'download cancelled');
-      }
       throw err;
     }
 
@@ -149,27 +204,36 @@ export function downloadModelPackage(
     const report = () => {
       if (total > 0) opts.onProgress?.(Math.round((offset / total) * 100), offset, total);
     };
+    const reader = res.body?.getReader();
     try {
-      const reader = res.body!.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        await writable.write({ type: 'write', position: offset, data: value });
-        offset += value.byteLength;
-        sincePersist += value.byteLength;
-        if (sincePersist >= PERSIST_EVERY_BYTES) {
-          persist();
-          sincePersist = 0;
+      if (reader) {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await writable.write({ type: 'write', position: offset, data: value });
+          offset += value.byteLength;
+          sincePersist += value.byteLength;
+          if (sincePersist >= PERSIST_EVERY_BYTES) {
+            persist();
+            sincePersist = 0;
+          }
+          report();
         }
-        report();
       }
       await writable.close();
     } catch (err) {
       // Keep the written bytes and the resume state — the next attempt
-      // picks up at `offset`. Release the handle without closing.
+      // picks up at `offset`. Release the writer and the response stream.
       persist();
       await writable.abort().catch(() => {});
+      try {
+        await reader?.cancel();
+      } catch {
+        // Already errored/closed by the network failure.
+      }
+      await res.body?.cancel().catch(() => {});
       if (controller.signal.aborted) throw new ApiError(0, null, null, 'download cancelled');
+      // A real write/network error must surface as itself, not as a cancel.
       throw err instanceof Error ? err : new Error(String(err));
     }
 

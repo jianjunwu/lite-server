@@ -97,6 +97,18 @@ instances:
     assert instances[0].base_url == "http://h:8000"
 
 
+def test_should_create_the_temp_file_owner_only_before_writing(tmp_path, monkeypatch):
+    # The temp file holds plaintext admin keys. A chmod after the write leaves
+    # a window where it is world-readable, so the mode must be set at creation.
+    path = write_yaml(tmp_path, "instances: []\n")
+    store = InstanceStore(path, {})
+    # Disable the post-write chmod: only creation-time mode can pass now.
+    monkeypatch.setattr(os, "chmod", lambda *a, **k: None)
+    store.create({"id": "a", "name": "A", "base_url": "http://h:1", "admin_key": "secret"})
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    assert mode == 0o600, f"temp file was created world-readable (mode {oct(mode)})"
+
+
 def test_should_persist_instances_yaml_with_owner_only_permissions(tmp_path):
     # The file can hold plaintext admin keys; it must not be world-readable.
     path = write_yaml(tmp_path, "instances: []\n")

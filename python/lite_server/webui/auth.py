@@ -292,6 +292,9 @@ class UserStore:
         its consumption, and the user insert are one transaction."""
         username = self._validate_username(raw.get("username"))
         password = self._validate_password(raw.get("password"))
+        # bcrypt is ~250ms of CPU; hashing inside the transaction would hold
+        # the store's global lock and stall every other request.
+        password_hash = _hash(password)
         with self._db.transaction() as conn:
             count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             if count == 0:
@@ -314,7 +317,7 @@ class UserStore:
             conn.execute(
                 "INSERT INTO users (username, password_hash, role, created_at, must_change_password)"
                 " VALUES (?, ?, ?, ?, 0)",
-                (username, _hash(password), role, _now()),
+                (username, password_hash, role, _now()),
             )
         return public_user(self.get(username))
 
@@ -848,7 +851,10 @@ def check_request(store: UserStore, enabled: bool, request: Request) -> JSONResp
                 status_code=403)
         request.state.user = {"username": session["username"], "role": role}
 
-    if request.method != "GET":
+    # Only body-carrying methods mutate. HEAD is a GET without a body, and
+    # OPTIONS is a CORS preflight (no cookie, no custom header): neither may
+    # be forced through the CSRF/admin write path.
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         # CSRF: cookie auth + custom header a cross-site form cannot send.
         if request.headers.get(CSRF_HEADER) != CSRF_VALUE:
             return JSONResponse({"error": "csrf_header_missing"}, status_code=403)
@@ -865,8 +871,11 @@ def check_request(store: UserStore, enabled: bool, request: Request) -> JSONResp
             return None
         return JSONResponse({"error": "forbidden", "required": "admin"}, status_code=403)
 
-    # GETs: any authenticated user — except the user directory, audit trail,
-    # and invite list.
+    if request.method == "OPTIONS":
+        return None
+
+    # GETs and HEADs: any authenticated user — except the user directory,
+    # audit trail, and invite list.
     if path.startswith(("/api/users", "/api/audit", "/api/invites", "/api/model-grants")) and role_rank(role) < role_rank("admin"):
         return JSONResponse({"error": "forbidden", "required": "admin"}, status_code=403)
     return None

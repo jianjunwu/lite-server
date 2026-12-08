@@ -6,11 +6,28 @@ interface WriteRec {
   data: Uint8Array;
 }
 
-function installPicker() {
+interface PickerOptions {
+  /** Size of the file already on disk; the resume paths read this first. */
+  fileSize?: number;
+  /** Fail the first write, as a disk fault would. */
+  writeError?: Error;
+}
+
+function installPicker(opts: PickerOptions = {}) {
   const writes: WriteRec[] = [];
-  const state = { closed: false, aborted: false };
+  const order: string[] = [];
+  const state = {
+    closed: false,
+    aborted: false,
+    writableOpts: [] as Array<{ keepExistingData?: boolean }>,
+  };
+  let failedWrite = false;
   const writable = {
     write: vi.fn(async (chunk: { type: string; position?: number; data: Uint8Array }) => {
+      if (opts.writeError && !failedWrite) {
+        failedWrite = true;
+        throw opts.writeError;
+      }
       writes.push({ position: chunk.position ?? -1, data: chunk.data });
     }),
     close: vi.fn(async () => {
@@ -20,11 +37,22 @@ function installPicker() {
       state.aborted = true;
     }),
   };
-  const picker = vi.fn(async (_opts?: { suggestedName?: string }) => ({
-    createWritable: async () => writable,
-  }));
+  const getFile = vi.fn(async () => {
+    order.push('getFile');
+    return { size: opts.fileSize ?? 0 } as File;
+  });
+  const picker = vi.fn(async (_opts?: { suggestedName?: string }) => {
+    order.push('pick');
+    return {
+      createWritable: async (o: { keepExistingData?: boolean }) => {
+        state.writableOpts.push(o);
+        return writable;
+      },
+      getFile,
+    };
+  });
   (window as unknown as { showSaveFilePicker: unknown }).showSaveFilePicker = picker;
-  return { writes, state, picker };
+  return { writes, state, picker, getFile, order };
 }
 
 function streamOf(parts: string[]): ReadableStream<Uint8Array> {
@@ -71,6 +99,9 @@ describe('downloadModelPackage', () => {
     expect(writes.map((w) => w.position)).toEqual([0, 5]);
     expect(writes.map((w) => new TextDecoder().decode(w.data)).join('')).toBe('0123456789');
     expect(state.closed).toBe(true);
+    // A fresh download must truncate whatever was already at the chosen path;
+    // appending would leave stale bytes past the new end.
+    expect(state.writableOpts).toEqual([{ keepExistingData: false }]);
     expect(localStorage.getItem(__test__.storageKey('prod', 'm', '1'))).toBeNull();
     expect(progress[progress.length - 1]).toEqual([100, 10, 10]);
     // No Range header on a fresh download.
@@ -79,34 +110,109 @@ describe('downloadModelPackage', () => {
   });
 
   it('should_resume_from_stored_offset_with_if_range', async () => {
-    const { writes } = installPicker();
+    const { writes, state, getFile, order } = installPicker({ fileSize: 5 });
     localStorage.setItem(
       __test__.storageKey('prod', 'm', '1'),
       JSON.stringify({ etag: '"e1"', offset: 5, fileName: 'm_v1.lma' }),
     );
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
-      okResponse(['56789'], {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      order.push('fetch');
+      return okResponse(['56789'], {
         status: 206,
         headers: {
           etag: '"e1"',
           'content-range': 'bytes 5-9/10',
           'content-length': '5',
         },
-      }),
-    );
+      });
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     const handle = downloadModelPackage('prod', 'm', '1');
     await handle.promise;
 
+    // Resume is only safe once the picked file is known to hold exactly the
+    // stored prefix; that check must happen before the ranged request.
+    expect(getFile).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['pick', 'getFile', 'fetch']);
     const reqHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
     expect(reqHeaders['range']).toBe('bytes=5-');
     expect(reqHeaders['if-range']).toBe('"e1"');
+    expect(state.writableOpts).toEqual([{ keepExistingData: true }]);
     expect(writes.map((w) => w.position)).toEqual([5]);
   });
 
+  it('should_restart_from_zero_and_truncate_when_the_target_file_size_mismatches', async () => {
+    // localStorage remembers 5 bytes, but the picked file is empty (or a
+    // different file): appending at 5 would corrupt the artifact.
+    const { writes, state, getFile, order } = installPicker({ fileSize: 0 });
+    localStorage.setItem(
+      __test__.storageKey('prod', 'm', '1'),
+      JSON.stringify({ etag: '"e1"', offset: 5, fileName: 'm_v1.lma' }),
+    );
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      order.push('fetch');
+      return okResponse(['0123456789'], { headers: { etag: '"e1"', 'content-length': '10' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    expect(getFile).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['pick', 'getFile', 'fetch']);
+    const reqHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    // No usable prefix → no ranged request at all.
+    expect('range' in reqHeaders).toBe(false);
+    expect(state.writableOpts).toEqual([{ keepExistingData: false }]);
+    expect(writes.map((w) => w.position)).toEqual([0]);
+    expect(writes.map((w) => new TextDecoder().decode(w.data)).join('')).toBe('0123456789');
+  });
+
+  it('should_retry_from_zero_once_and_truncate_when_the_server_answers_416', async () => {
+    // A 416 means the stored offset no longer addresses this representation
+    // (replaced artifact, stale state). Drop the resume state and redo the
+    // request from byte 0 — exactly once.
+    const { writes, state, order } = installPicker({ fileSize: 5 });
+    localStorage.setItem(
+      __test__.storageKey('prod', 'm', '1'),
+      JSON.stringify({ etag: '"e1"', offset: 5, fileName: 'm_v1.lma' }),
+    );
+    const staleCancel = vi.fn();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      order.push('fetch');
+      if (fetchMock.mock.calls.length === 1) {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"error":"range"}'));
+            },
+            cancel: staleCancel,
+          }),
+          { status: 416, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return okResponse(['0123456789'], { headers: { etag: '"e1"', 'content-length': '10' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const first = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    const second = (fetchMock.mock.calls[1][1] as RequestInit).headers as Record<string, string>;
+    expect(first['range']).toBe('bytes=5-');
+    expect('range' in second).toBe(false);
+    // The doomed 416 body must be released before the retry request.
+    expect(staleCancel).toHaveBeenCalled();
+    expect(state.writableOpts).toEqual([{ keepExistingData: false }]);
+    expect(writes.map((w) => w.position)).toEqual([0]);
+    expect(localStorage.getItem(__test__.storageKey('prod', 'm', '1'))).toBeNull();
+  });
+
   it('should_restart_from_zero_when_server_returns_200_to_a_ranged_request', async () => {
-    const { writes } = installPicker();
+    const { writes, state, picker } = installPicker({ fileSize: 5 });
     localStorage.setItem(
       __test__.storageKey('prod', 'm', '1'),
       JSON.stringify({ etag: '"stale"', offset: 5, fileName: 'm_v1.lma' }),
@@ -120,12 +226,15 @@ describe('downloadModelPackage', () => {
     const handle = downloadModelPackage('prod', 'm', '1');
     await handle.promise;
 
+    // The full body replaces the file: do not keep the stale 5 bytes.
+    expect(picker).toHaveBeenCalledTimes(1);
+    expect(state.writableOpts).toEqual([{ keepExistingData: false }]);
     expect(writes[0].position).toBe(0);
     expect(writes.map((w) => new TextDecoder().decode(w.data)).join('')).toBe('0123456789');
   });
 
   it('should_keep_state_for_resume_after_a_network_failure', async () => {
-    installPicker();
+    const { state } = installPicker();
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
       // One chunk, then the connection dies mid-stream.
       let sent = false;
@@ -151,6 +260,35 @@ describe('downloadModelPackage', () => {
     const stored = JSON.parse(localStorage.getItem(__test__.storageKey('prod', 'm', '1'))!);
     expect(stored.offset).toBe(5);
     expect(stored.etag).toBe('"e1"');
+    // The partial stream stays resumable and the writable is released, not
+    // left holding a file lock.
+    expect(state.aborted).toBe(true);
+    expect(state.closed).toBe(false);
+  });
+
+  it('should_surface_and_release_a_write_failure_instead_of_calling_it_cancelled', async () => {
+    const { state } = installPicker({ writeError: new Error('no space left') });
+    const cancelSpy = vi.fn();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('01234'));
+          },
+          cancel: cancelSpy,
+        }),
+        { headers: { etag: '"e1"', 'content-length': '10' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await expect(handle.promise).rejects.toThrow('no space left');
+
+    // A real disk/stream failure must not be reported as a user cancel, and
+    // both the writer and the response body must be released.
+    expect(state.aborted).toBe(true);
+    expect(cancelSpy).toHaveBeenCalled();
   });
 
   it('should_release_the_response_stream_when_the_picker_is_cancelled', async () => {

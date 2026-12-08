@@ -64,6 +64,14 @@ def test_should_record_login_success_and_failure_with_ip(ctx):
     assert success[0]["actor"] == "admin"
 
 
+def test_should_not_record_head_or_options_as_mutations(ctx):
+    login(ctx.client, "admin", "Admin-pass-1234")
+    ctx.client.head("/api/instances")
+    ctx.client.options("/api/instances")
+    rows = audit_rows(ctx.store, "http_mutation")
+    assert rows == [], f"read-only probes were audited as mutations: {[dict(r) for r in rows]}"
+
+
 def test_should_record_lockout_once(ctx):
     for _ in range(6):
         login(ctx.client, "admin", "wrong-pass-1")

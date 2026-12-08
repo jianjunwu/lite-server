@@ -1,4 +1,6 @@
-import { ApiError, apiFetch, getAdminKey, notifyBffUnauthorized, setAdminKey } from './client';
+import {
+  ApiError, apiFetch, errorMessage, getAdminKey, notifyBffUnauthorized, setAdminKey,
+} from './client';
 
 const enc = encodeURIComponent;
 
@@ -134,11 +136,14 @@ export function uploadModelFiles(
       } else {
         // XHR bypasses client.ts — report an expired BFF session here.
         notifyBffUnauthorized(xhr.status, body);
-        const message =
-          body && typeof body === 'object' && 'error' in body
-            ? String((body as { error: unknown }).error)
-            : `HTTP ${xhr.status}`;
-        reject(new ApiError(xhr.status, xhr.getResponseHeader('x-request-id'), body, message));
+        // Share the envelope parser: `error` is an object on the instance
+        // wire, and String(error) would render "[object Object]".
+        reject(new ApiError(
+          xhr.status,
+          xhr.getResponseHeader('x-request-id'),
+          body,
+          errorMessage(body, xhr.status),
+        ));
       }
     });
     xhr.addEventListener('error', () => reject(new ApiError(0, null, null, 'network error')));

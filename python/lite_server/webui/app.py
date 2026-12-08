@@ -108,7 +108,7 @@ def build_app(registry, *, web_dist=None, user_store=None, auth_enabled: bool = 
             response = deny if deny is not None else await call_next(request)
             # Audit: every mutation with its actor and outcome. /api/auth/*
             # emits specific events (login_success, user_created, ...) already.
-            if (request.method != "GET"
+            if (request.method in ("POST", "PUT", "PATCH", "DELETE")
                     and request.url.path.startswith("/api/")
                     and not request.url.path.startswith("/api/auth/")):
                 user = getattr(request.state, "user", None)

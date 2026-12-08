@@ -177,6 +177,18 @@ def test_should_not_time_out_sse_stream(registry, live):
     assert res.text == "data: one\n\ndata: two\n\n"
 
 
+def test_should_route_events_to_the_stream_client_regardless_of_accept(registry, live):
+    # The SPA's /events call is SSE by contract. A user-supplied Accept header
+    # (or a proxy that rewrites it) must not demote the route to the bounded
+    # unary client, or a slow stream surfaces as 502/truncated output.
+    app = build_app(registry, unary_timeout=0.3)
+    with httpx.Client(base_url=live(app).base_url, timeout=10) as c:
+        res = c.post("/api/i/plain/v2/models/m/events",
+                     headers={"accept": "application/json"}, content=b"{}")
+    assert res.status_code == 200
+    assert res.text == "data: one\n\ndata: two\n\n"
+
+
 def test_should_not_time_out_slow_upload_finalize(registry, live):
     # Upload routes are exempt from the unary read timeout: the instance may
     # spend minutes unpacking/committing a multi-GB artifact before responding.

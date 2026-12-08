@@ -168,6 +168,55 @@ def test_should_forbid_invite_management_for_non_admin(ctx):
     viewer.close()
 
 
+def test_should_not_hold_the_db_lock_while_hashing_the_password(tmp_path, monkeypatch):
+    """bcrypt is ~250ms of CPU. Running it inside the global DB transaction
+    lock stalls every other request (logins, SSE audit writes) for that long,
+    so registration must hash before it takes the lock."""
+    import threading
+
+    store = UserStore(
+        str(tmp_path / "auth.db"), {},
+        legacy_auth_path=str(tmp_path / "auth.yaml"),
+    )
+    started = threading.Event()
+    release = threading.Event()
+    real_hash = auth_module._hash
+
+    def slow_hash(password):
+        started.set()
+        release.wait(5)
+        return real_hash(password)
+
+    monkeypatch.setattr(auth_module, "_hash", slow_hash)
+    result = {}
+
+    def register_worker():
+        result["user"] = store.register(
+            {"username": "founder", "password": "Founder-pass-1"})
+
+    writer = threading.Thread(target=register_worker)
+    writer.start()
+    assert started.wait(2), "registration never started hashing"
+
+    progressed = threading.Event()
+
+    def read_worker():
+        store.user_count()
+        progressed.set()
+
+    reader = threading.Thread(target=read_worker)
+    reader.start()
+    try:
+        assert progressed.wait(0.5), (
+            "register() held the DB lock while bcrypt was running"
+        )
+    finally:
+        release.set()
+        writer.join(5)
+        reader.join(5)
+    assert result["user"]["username"] == "founder"
+
+
 def test_should_bootstrap_from_env_password_without_open_registration(tmp_path, upstream, live):
     store = UserStore(
         str(tmp_path / "auth.db"), {"LITE_UI_ADMIN_PASSWORD": "boot-pass-1"},

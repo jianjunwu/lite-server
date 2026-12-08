@@ -68,7 +68,7 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             self.close_connection = True
             return
-        if self.path == "/sse-slow":
+        if self.path in ("/sse-slow", "/v2/models/m/events"):
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.send_header("connection", "close")

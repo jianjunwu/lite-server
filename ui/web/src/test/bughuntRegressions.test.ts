@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mergeModelList } from '../api/merge';
 import { inferUnary } from '../api/playground';
 import { ApiError } from '../api/client';
+import { uploadModelFiles } from '../api/mutations';
 import { isVersionExistsConflict } from '../api/upload';
 import { statusKind } from '../components/StatusBadge';
 
@@ -83,6 +84,50 @@ describe('model status mapping', () => {
 
     const merged = mergeModelList(undefined, loaded);
     expect(merged[0].status).toBe('ready');
+  });
+});
+
+describe('legacy multipart error rendering', () => {
+  class FakeXhr {
+    upload = { addEventListener: vi.fn() };
+    status = 0;
+    responseText = '';
+    private handlers: Record<string, Array<() => void>> = {};
+    open = vi.fn();
+    setRequestHeader = vi.fn();
+    send = vi.fn();
+    abort = vi.fn();
+    getResponseHeader = () => null;
+
+    addEventListener(type: string, fn: () => void) {
+      (this.handlers[type] ??= []).push(fn);
+    }
+
+    emit(type: string) {
+      for (const fn of this.handlers[type] ?? []) fn();
+    }
+  }
+
+  it('should_use_the_nested_instance_message_not_object_object', async () => {
+    // The legacy multipart fallback reads `body.error` and stringifies it. On
+    // the real wire `error` is an object, so the user sees "[object Object]"
+    // instead of the instance's message.
+    const xhr = new FakeXhr();
+    // Return the captured instance from the mocked constructor, so the
+    // module under test drives the same object this test does.
+    vi.stubGlobal('XMLHttpRequest', vi.fn(() => xhr));
+    const handle = uploadModelFiles('prod', 'm', '1', [new File(['x'], 'w.bin')]);
+
+    xhr.status = 400;
+    xhr.responseText = JSON.stringify({
+      error: { type: 'invalid_request_error', code: 'invalid', message: 'files too large', param: null },
+    });
+    xhr.emit('load');
+
+    const err = await handle.promise.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as Error).message).toBe('files too large');
+    expect((err as Error).message).not.toContain('[object Object]');
   });
 });
 
