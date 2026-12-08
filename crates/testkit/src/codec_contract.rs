@@ -50,6 +50,12 @@ impl ContractReport {
 /// rather than a client codec. They are reported as skipped, never silently
 /// dropped.
 fn skip_reason(fixture: &Fixture) -> Option<&'static str> {
+    // Case-table fixtures enumerate per-case requests for their e2e drivers
+    // and name no single endpoint, so the codec registry has no path to
+    // claim. Worker-contract kinds are skipped below on their own merits.
+    if fixture.request_path().is_empty() && !fixture.cases.is_empty() {
+        return Some("case-table fixture");
+    }
     match fixture.kind.as_str() {
         "callback" | "lifecycle" | "route" | "worker" => Some("worker-contract fixture"),
         _ => match fixture.capability.as_str() {
