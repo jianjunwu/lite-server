@@ -134,3 +134,7 @@ marks the select sites. The regression tests named in the Verification
 section fail without the fixes and pass with them. The known remaining gap
 (the bidi Cancel frame racing session registration) is unchanged and still
 tracked as follow-up work, not fixed in 0.9.0.
+
+## Related
+
+[Worker exception containment and terminal cleanup](../bug-fix/2026-12-08-worker-exception-containment.md) adds panic containment to the owned CB and spawned stream tasks. The bidi Cancel-before-registration gap described above is separate and remains unchanged.

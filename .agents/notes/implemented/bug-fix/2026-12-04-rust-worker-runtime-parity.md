@@ -104,3 +104,7 @@ and public SDK additions stay source-compatible and transport-independent.
 - `cargo test -p worker-runtime --test worker_startup_contract -- --test-threads=1` (subprocess lifecycle)
 - `cargo test --test rust_worker_e2e --test worker_fallback_e2e --test worker_parity_e2e -- --test-threads=1` (C3-C4)
 - `python tools/check_worker_parity.py`
+
+## Related
+
+[Worker exception containment and terminal cleanup](2026-12-08-worker-exception-containment.md) extends the parity guarantees to continuous-batching and spawned stream-task panics, including terminal ownership and close-hook cleanup.
