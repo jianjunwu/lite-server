@@ -61,12 +61,17 @@ async fn wait_unregistered(h: &Harness, stream_id: &str) {
 }
 
 fn pending_len(h: &Harness, stream_id: &str) -> usize {
-    h.state
+    match h
+        .state
         .pending_commands
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(stream_id)
-        .map_or(0, Vec::len)
+    {
+        Some(PendingCommands::Queue(queue)) => queue.len(),
+        Some(PendingCommands::Overflowed { .. }) => 1,
+        None => 0,
+    }
 }
 
 // ===== Unknown / closed sessions: explicit error, never a silent buffer ====

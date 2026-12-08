@@ -30,15 +30,18 @@ use worker_sdk::wire::{Headers, InboundPayload, InboundRequest, Method, RequestM
 
 use super::pipeline::{
     deadline_passed, wait_for_deadline, ChunkOutcome, DecodedStream, Pipeline, RouteDecoded,
-    StreamTermination, UnaryOutcome,
+    StreamTerminal, StreamTermination, UnaryOutcome,
 };
 use super::Outbound;
 
 mod batch;
 mod bidi;
 mod lifecycle;
+mod pending;
 mod stream;
 mod unary;
+
+pub(crate) use pending::PendingCommands;
 
 /// One open stream, keyed by the core's stream id.
 pub(crate) enum ActiveStream {
@@ -104,7 +107,7 @@ pub(crate) struct RuntimeState<B: Backend> {
     /// Chunk/close frames that beat their open frame. The socket loop spawns
     /// each frame independently, so a fast client can deliver data before the
     /// open task registered its session; the open drains this queue.
-    pub(crate) pending_commands: Mutex<HashMap<String, Vec<BidiCommand>>>,
+    pub(crate) pending_commands: Mutex<HashMap<String, PendingCommands>>,
     /// Bidi opens the socket thread accepted whose session has not registered
     /// yet. A chunk for an id in this set queues behind the open; a chunk for
     /// any other unknown id is an explicit "bidi stream not found" error

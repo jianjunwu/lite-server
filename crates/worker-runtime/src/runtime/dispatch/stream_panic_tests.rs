@@ -58,11 +58,29 @@ impl Backend for PanicProbe {
         &self,
         ctx: &RequestContext,
     ) -> Result<Box<dyn BidiStreamHandler<Self::Output>>, BackendError> {
+        if ctx.meta.headers.get("x-bidi-factory-panic").is_some() {
+            panic!("bidi factory probe panic");
+        }
         Ok(Box::new(PanicBidi {
             panic_on_open: ctx.meta.headers.get("x-bidi-open-panic").is_some(),
             panic_on_chunk: ctx.meta.headers.get("x-bidi-chunk-panic").is_some(),
             panic_on_close: ctx.meta.headers.get("x-bidi-close-panic").is_some(),
         }))
+    }
+
+    fn stream_predict<'a>(
+        &'a self,
+        _input: Self::Input,
+        ctx: &'a RequestContext,
+    ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
+        if ctx.meta.headers.get("x-stream-panic").is_some() {
+            return Box::pin(futures::stream::once(async {
+                panic!("stream_predict probe panic");
+            }));
+        }
+        Box::pin(futures::stream::iter(
+            (0..3).map(|index| Ok(json!({ "chunk": index }))),
+        ))
     }
 
     async fn predict_decoupled(
@@ -161,9 +179,63 @@ impl Callback<PanicProbe> for PanicDecodeError {
     }
 }
 
+/// Typed OpenAI probe: `chat_stream` panics at the factory seam or after one
+/// chunk, selected by the top-level `gate` passthrough field. The non-panic
+/// gates exercise the close-notification parity: "chunk" completes after one
+/// chunk, "fail" yields one error, "park" never yields.
+struct PanicChat;
+
+impl worker_backend::chat::ChatBackend for PanicChat {
+    fn chat<'a>(
+        &'a self,
+        _request: ChatRequest,
+        _ctx: &'a RequestContext,
+    ) -> worker_backend::chat::OpenAiFuture<'a, worker_protocol::ChatResponse> {
+        async { Err(BackendError::not_implemented("chat")) }.boxed()
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        request: ChatRequest,
+        _ctx: &'a RequestContext,
+    ) -> BoxStream<'a, Result<worker_protocol::ChatChunk, BackendError>> {
+        match request.extra.get("gate").and_then(Value::as_str) {
+            Some("factory-panic") => panic!("chat_stream factory probe panic"),
+            Some("mid-panic") => Box::pin(futures::stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => Some((Ok(chat_chunk("zero")), 1)),
+                    _ => panic!("chat_stream chunk probe panic"),
+                }
+            })),
+            Some("chunk") => Box::pin(futures::stream::once(async {
+                Ok(chat_chunk("zero"))
+            })),
+            Some("fail") => Box::pin(futures::stream::once(async {
+                Err(BackendError::model_error(500, "typed probe failure"))
+            })),
+            Some("park") => Box::pin(futures::stream::pending()),
+            _ => Box::pin(futures::stream::empty()),
+        }
+    }
+
+    fn completion_stream<'a>(
+        &'a self,
+        request: CompletionRequest,
+        _ctx: &'a RequestContext,
+    ) -> BoxStream<'a, Result<worker_protocol::CompletionChunk, BackendError>> {
+        match request.extra.get("gate").and_then(Value::as_str) {
+            Some("fail") => Box::pin(futures::stream::once(async {
+                Err(BackendError::model_error(500, "typed probe failure"))
+            })),
+            _ => Box::pin(futures::stream::once(async {
+                Ok(completion_chunk("zero"))
+            })),
+        }
+    }
+}
+
 /// Records request state visible to the panic close notification.
 struct StateCloseRecorder(tokio::sync::mpsc::UnboundedSender<Option<String>>);
-
 #[async_trait::async_trait]
 impl Callback<PanicProbe> for StateCloseRecorder {
     async fn before_decode_request(
@@ -241,6 +313,13 @@ struct PanicHarness {
 }
 
 fn panic_harness(extra: Vec<Arc<dyn Callback<PanicProbe>>>) -> PanicHarness {
+    panic_harness_openai(extra, None)
+}
+
+fn panic_harness_openai(
+    extra: Vec<Arc<dyn Callback<PanicProbe>>>,
+    openai: Option<Arc<dyn worker_backend::chat::ChatBackend>>,
+) -> PanicHarness {
     let (close_tx, closes) = tokio::sync::mpsc::unbounded_channel();
     let mut callbacks: Vec<Arc<dyn Callback<PanicProbe>>> =
         vec![Arc::new(PanicCloseRecorder(close_tx))];
@@ -254,7 +333,7 @@ fn panic_harness(extra: Vec<Arc<dyn Callback<PanicProbe>>>) -> PanicHarness {
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashSet::new()),
         cb: tokio::sync::Mutex::new(None),
-        openai: None,
+        openai,
     });
     let (outbound, frames, zmq_context) = crate::runtime::outbound::test_channel(64);
     PanicHarness {
@@ -266,6 +345,120 @@ fn panic_harness(extra: Vec<Arc<dyn Callback<PanicProbe>>>) -> PanicHarness {
     }
 }
 
+/// Wrap a stream frame in the request envelope the socket loop decodes.
+fn socket_frame(request: pb::StreamRequest) -> pb::Request {
+    pb::Request {
+        uid: String::new(),
+        meta: None,
+        payload: Some(pb::request::Payload::Stream(request)),
+    }
+}
+
+/// Dispatch one already-enqueued frame behind the same containment the socket
+/// loop applies: a panic becomes one internal-error frame and the worker
+/// keeps serving.
+async fn dispatch_socket_frame(h: &PanicHarness, request: pb::StreamRequest) {
+    let state = Arc::clone(&h.state);
+    let outbound = h.outbound.clone();
+    let stream_id = request.stream_id.clone();
+    let outcome =
+        std::panic::AssertUnwindSafe(state.handle(&outbound, socket_frame(request)))
+            .catch_unwind()
+            .await;
+    match outcome {
+        Ok(Outcome::Reply(response)) => outbound.send(response.encode_to_vec()),
+        Ok(_) => {}
+        Err(_) => outbound.send(
+            stream_error_response(stream_id, &BackendError::internal("backend panicked"))
+                .encode_to_vec(),
+        ),
+    }
+}
+
+/// Enqueue then dispatch, the order the socket thread guarantees.
+async fn drive_socket_frame(h: &PanicHarness, request: pb::StreamRequest) {
+    let frame = socket_frame(request.clone());
+    h.state.enqueue_stream_action(&frame);
+    dispatch_socket_frame(h, request).await;
+}
+
+/// Uni-stream open with explicit payload bytes and meta headers.
+fn uni_open_with_data(data: &[u8], headers: &[(&str, &str)]) -> pb::stream_request::Action {
+    pb::stream_request::Action::Open(pb::StreamOpen {
+        data: Bytes::copy_from_slice(data),
+        meta: Some(pb::RequestMeta {
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            ..Default::default()
+        }),
+        decoupled: None,
+        bidi: None,
+    })
+}
+
+/// Typed chat open gated through the top-level `gate` passthrough field the
+/// PanicChat adapter reads.
+fn openai_chat_open(gate: Option<&str>) -> pb::stream_request::Action {
+    openai_open("chat", gate, json!({ "messages": [], "gate": gate }))
+}
+
+/// Typed completion open carrying a minimal valid CompletionRequest.
+fn openai_completion_open(gate: Option<&str>) -> pb::stream_request::Action {
+    openai_open("completions", gate, json!({ "prompt": "hi", "gate": gate }))
+}
+
+fn openai_open(operation: &str, gate: Option<&str>, mut data: Value) -> pb::stream_request::Action {
+    if gate.is_none() {
+        data.as_object_mut().unwrap().remove("gate");
+    }
+    pb::stream_request::Action::Open(pb::StreamOpen {
+        data: Bytes::from(serde_json::to_vec(&data).unwrap()),
+        meta: Some(pb::RequestMeta {
+            operation: Some(operation.to_string()),
+            ..Default::default()
+        }),
+        decoupled: None,
+        bidi: None,
+    })
+}
+
+/// Typed open with a raw body (malformed-JSON parity probes).
+fn openai_chat_open_raw(data: &[u8]) -> pb::stream_request::Action {
+    pb::stream_request::Action::Open(pb::StreamOpen {
+        data: Bytes::copy_from_slice(data),
+        meta: Some(pb::RequestMeta {
+            operation: Some("chat".to_string()),
+            ..Default::default()
+        }),
+        decoupled: None,
+        bidi: None,
+    })
+}
+
+/// Dispatch an open frame in its own task (the socket loop shape), so the
+/// test can interleave a cancel/deadline while the open is in flight.
+fn spawn_socket_open(h: &PanicHarness, request: pb::StreamRequest) {
+    let state = Arc::clone(&h.state);
+    let outbound = h.outbound.clone();
+    tokio::spawn(async move {
+        let _ =
+            std::panic::AssertUnwindSafe(state.handle(&outbound, socket_frame(request)))
+                .catch_unwind()
+                .await;
+    });
+}
+
+async fn wait_panic_registered(h: &PanicHarness, stream_id: &str) {
+    for _ in 0..250 {
+        if panic_registered(h, stream_id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("stream {stream_id} never registered");
+}
 /// Decoupled open with explicit payload bytes and meta headers.
 fn decoupled_open_with_data(
     data: &[u8],
@@ -368,12 +561,17 @@ fn assert_reclaimed(h: &PanicHarness, stream_id: &str) {
         "no in-flight open mark may survive the panic"
     );
     assert!(
-        h.state
+        match h
+            .state
             .pending_commands
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(stream_id)
-            .is_none_or(Vec::is_empty),
+        {
+            None => true,
+            Some(PendingCommands::Queue(queue)) => queue.is_empty(),
+            Some(PendingCommands::Overflowed { .. }) => false,
+        },
         "no queued frames may survive the panic"
     );
 }
@@ -642,4 +840,303 @@ async fn decoupled_panic_close_preserves_the_request_context() {
         Some("from-preprocess"),
         "panic containment must close with the live request context, not a fresh one"
     );
+}
+
+// ===== Inline uni-stream panic containment =================================
+
+#[tokio::test]
+async fn uni_stream_predict_panic_sends_one_error_terminal_and_reclaims() {
+    let mut h = panic_harness(Vec::new());
+    drive_socket_frame(
+        &h,
+        stream_request("u1", uni_open_with_data(b"{}", &[("x-stream-panic", "1")])),
+    )
+    .await;
+
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["message"], "backend panicked");
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "u1");
+    assert_no_frame(&mut h.frames).await;
+
+    // The panicked stream must not take the worker down: a fresh uni stream
+    // runs end to end.
+    drive_socket_frame(&h, stream_request("u2", uni_open_with_data(b"{}", &[]))).await;
+    for index in 0..3 {
+        assert_eq!(recv_chunk(&mut h.frames).await, json!({ "chunk": index }));
+    }
+    recv_done(&mut h.frames).await;
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Done);
+    assert_no_second_close(&mut h.closes).await;
+}
+
+#[tokio::test]
+async fn uni_stream_output_hook_panic_mid_stream_sends_one_error_and_reclaims() {
+    let mut h = panic_harness(vec![Arc::new(PanicHook {
+        panic_at: 1,
+        predict_calls: Mutex::new(0),
+    })]);
+    drive_socket_frame(&h, stream_request("u1", uni_open_with_data(b"{}", &[]))).await;
+
+    // Chunk 0 encoded cleanly; the hook panics on chunk 1 inside the inline
+    // stream pipeline.
+    assert_eq!(recv_chunk(&mut h.frames).await, json!({ "chunk": 0 }));
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["message"], "backend panicked");
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "u1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn uni_stream_close_hook_panic_does_not_double_notify() {
+    let mut h = panic_harness(vec![Arc::new(PanicOnceClose {
+        panicked: Mutex::new(false),
+    })]);
+    drive_socket_frame(&h, stream_request("u1", uni_open_with_data(b"{}", &[]))).await;
+
+    for index in 0..3 {
+        assert_eq!(recv_chunk(&mut h.frames).await, json!({ "chunk": index }));
+    }
+    // The panicking close hook cuts the stream before the Done frame: one
+    // error terminal, and the hooks must not be re-driven.
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["message"], "backend panicked");
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Done);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "u1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+// ===== Typed OpenAI stream panic containment ===============================
+
+#[tokio::test]
+async fn openai_chat_factory_panic_reclaims_and_notifies() {
+    let mut h = panic_harness_openai(Vec::new(), Some(Arc::new(PanicChat)));
+    drive_socket_frame(
+        &h,
+        stream_request("t1", openai_chat_open(Some("factory-panic"))),
+    )
+    .await;
+
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["message"], "backend panicked");
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn openai_chat_chunk_panic_after_one_chunk_reclaims() {
+    let mut h = panic_harness_openai(Vec::new(), Some(Arc::new(PanicChat)));
+    drive_socket_frame(
+        &h,
+        stream_request("t1", openai_chat_open(Some("mid-panic"))),
+    )
+    .await;
+
+    // One typed chunk shipped; the adapter panics on the next poll.
+    let frame = recv_frame(&mut h.frames).await;
+    assert!(
+        matches!(
+            frame.payload,
+            Some(pb::response::Payload::Stream(ref stream))
+                if matches!(stream.payload, Some(pb::stream_response::Payload::Chunk(_)))
+        ),
+        "expected a chat chunk, got {:?}",
+        frame.payload
+    );
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["message"], "backend panicked");
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+// ===== Typed OpenAI close-notification parity ==============================
+
+#[tokio::test]
+async fn openai_chat_stream_fires_close_done_once_on_completion() {
+    let mut h = panic_harness_openai(Vec::new(), Some(Arc::new(PanicChat)));
+    drive_socket_frame(&h, stream_request("t1", openai_chat_open(Some("chunk")))).await;
+
+    let frame = recv_frame(&mut h.frames).await;
+    assert!(
+        matches!(
+            frame.payload,
+            Some(pb::response::Payload::Stream(ref stream))
+                if matches!(stream.payload, Some(pb::stream_response::Payload::Chunk(_)))
+        ),
+        "expected a chat chunk, got {:?}",
+        frame.payload
+    );
+    recv_done(&mut h.frames).await;
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Done);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn openai_chat_stream_fires_close_error_once_on_failure() {
+    let mut h = panic_harness_openai(Vec::new(), Some(Arc::new(PanicChat)));
+    drive_socket_frame(&h, stream_request("t1", openai_chat_open(Some("fail")))).await;
+
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["message"], "typed probe failure");
+    // Python parity: a chunk error is followed by Done, then close hooks
+    // observe Error.
+    recv_done(&mut h.frames).await;
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn openai_chat_stream_fires_close_error_once_on_invalid_json() {
+    let mut h = panic_harness_openai(Vec::new(), Some(Arc::new(PanicChat)));
+    drive_socket_frame(&h, stream_request("t1", openai_chat_open_raw(b"{oops"))).await;
+
+    let error = recv_stream_error(&mut h.frames).await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid chat request"),
+        "unexpected error: {error}"
+    );
+    recv_done(&mut h.frames).await;
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn openai_chat_stream_fires_close_cancel_once_on_cancel() {
+    let mut h = panic_harness_openai(Vec::new(), Some(Arc::new(PanicChat)));
+    spawn_socket_open(&h, stream_request("t1", openai_chat_open(Some("park"))));
+    wait_panic_registered(&h, "t1").await;
+
+    // A parked typed stream ends with close(Cancel) and no terminal frame
+    // (Python `_consume_chat_stream` CancelledError parity).
+    dispatch_socket_frame(&h, stream_request("t1", cancel_action(None))).await;
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Cancel);
+    assert_no_second_close(&mut h.closes).await;
+    wait_panic_unregistered(&h, "t1").await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn openai_chat_stream_fires_close_error_once_on_deadline() {
+    let mut h = panic_harness_openai(Vec::new(), Some(Arc::new(PanicChat)));
+    let deadline_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as i64 + 50_000_000)
+        .unwrap_or_default();
+    let action = pb::stream_request::Action::Open(pb::StreamOpen {
+        data: Bytes::from(serde_json::to_vec(&json!({ "messages": [], "gate": "park" })).unwrap()),
+        meta: Some(pb::RequestMeta {
+            operation: Some("chat".to_string()),
+            deadline_unix_ns: Some(deadline_ns),
+            ..Default::default()
+        }),
+        decoupled: None,
+        bidi: None,
+    });
+    drive_socket_frame(&h, stream_request("t1", action)).await;
+
+    // The deadline cut ships the deadline frame and no Done; close hooks
+    // observe Error (StreamCloseReason::Deadline maps to "error").
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["type"], "deadline_exceeded");
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Deadline);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn openai_completion_stream_fires_close_once() {
+    let mut h = panic_harness_openai(Vec::new(), Some(Arc::new(PanicChat)));
+    drive_socket_frame(
+        &h,
+        stream_request("t1", openai_completion_open(Some("fail"))),
+    )
+    .await;
+
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["message"], "typed probe failure");
+    recv_done(&mut h.frames).await;
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn openai_close_hook_panic_after_the_terminal_does_not_double_send() {
+    let mut h = panic_harness_openai(
+        vec![Arc::new(PanicOnceClose {
+            panicked: Mutex::new(false),
+        })],
+        Some(Arc::new(PanicChat)),
+    );
+    drive_socket_frame(&h, stream_request("t1", openai_chat_open(Some("chunk")))).await;
+
+    let frame = recv_frame(&mut h.frames).await;
+    assert!(
+        matches!(
+            frame.payload,
+            Some(pb::response::Payload::Stream(ref stream))
+                if matches!(stream.payload, Some(pb::stream_response::Payload::Chunk(_)))
+        ),
+        "expected a chat chunk, got {:?}",
+        frame.payload
+    );
+    recv_done(&mut h.frames).await;
+    // The terminal shipped before the hooks ran; the panicking close hook
+    // must not trigger a second terminal or a re-driven notification.
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Done);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+// ===== Bidi factory panic containment ======================================
+
+#[tokio::test]
+async fn bidi_factory_panic_runs_the_error_tail_and_reclaims() {
+    let mut h = panic_harness(Vec::new());
+    drive_socket_frame(
+        &h,
+        stream_request(
+            "b1",
+            bidi_open_with_data(b"{}", &[("x-bidi-factory-panic", "1")]),
+        ),
+    )
+    .await;
+
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["message"], "backend panicked");
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Error);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "b1");
+    assert_no_frame(&mut h.frames).await;
+
+    // The panicked factory must not take the worker down: a fresh bidi
+    // session runs end to end.
+    drive_socket_frame(&h, stream_request("b2", bidi_open_with_data(b"{}", &[]))).await;
+    drive_panic_bidi_chunk(&h, "b2").await;
+    assert_eq!(recv_chunk(&mut h.frames).await, json!({ "echo": true }));
+    drive_panic_bidi_close(&h, "b2").await;
+    recv_done(&mut h.frames).await;
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Done);
+    assert_no_second_close(&mut h.closes).await;
 }

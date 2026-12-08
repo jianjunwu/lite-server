@@ -1,6 +1,5 @@
 //! Duplex (bidi) session dispatch.
 
-use super::stream::StreamTerminal;
 use super::*;
 
 /// Terminal signal a bidi session raises through its sender: `close()` ends
@@ -51,7 +50,13 @@ impl<B: Backend> RuntimeState<B> {
         ctx.cancellation = cancellation.clone();
 
         // Register before awaiting the backend so chunk/close frames that
-        // overtook the open can find (and enqueue behind) this session.
+        // overtook the open can find (and enqueue behind) this session. The
+        // queue detach below reads the buffer's final state, so a buffer that
+        // overflowed any time before the detach — whatever chunk/close frames
+        // interleaved with the registration — lands in the one Overflowed
+        // branch: reclaim the just-registered entry and surface the single
+        // error without starting a session that would execute a truncated
+        // conversation.
         let (commands_tx, mut commands_rx) = mpsc::channel::<BidiCommand>(16);
         self.streams
             .lock()
@@ -66,19 +71,42 @@ impl<B: Backend> RuntimeState<B> {
         // The session is registered: later chunks find it in the stream
         // table, so the in-flight mark has served its purpose.
         self.remove_opening(&stream_id);
-        let pending = self.take_pending_commands(&stream_id);
-        tracing::debug!(stream_id = %stream_id, pending = pending.len(), "bidi session registered");
-        for command in pending {
-            let _ = commands_tx.try_send(command);
+        match self.take_pending_commands(&stream_id) {
+            PendingCommands::Queue(pending) => {
+                tracing::debug!(stream_id = %stream_id, pending = pending.len(), "bidi session registered");
+                for command in pending {
+                    let _ = commands_tx.try_send(command);
+                }
+            }
+            PendingCommands::Overflowed { error_sent } => {
+                // The buffer hit its cap before the detach. Reclaim exactly
+                // like a cancel; the error ships here only when no chunk or
+                // close frame observed the poison first.
+                self.cancel_stream(&stream_id);
+                if !error_sent {
+                    outbound.send(
+                        stream_error_response(
+                            stream_id.clone(),
+                            &BackendError::internal("bidi stream command queue overflowed"),
+                        )
+                        .encode_to_vec(),
+                    );
+                }
+                return;
+            }
         }
 
         let session = {
             let backend = self.backend.read().await;
-            backend.bidi_stream(&ctx)
+            // The factory is synchronous user code: a panic is contained
+            // here, inside the stream boundary, so the early registration is
+            // reclaimed and the error tail runs instead of leaking the
+            // session into the stream table.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.bidi_stream(&ctx)))
         };
         let mut session = match session {
-            Ok(session) => session,
-            Err(error) => {
+            Ok(Ok(session)) => session,
+            Ok(Err(error)) => {
                 // Python `_handle_stream_error` parity for a rejected bidi
                 // factory: the on_error hooks run before the
                 // terminal frame (an override ships as the final chunk +
@@ -87,6 +115,20 @@ impl<B: Backend> RuntimeState<B> {
                 self.remove_stream(&stream_id);
                 self.fail_stream_open(&stream_id, request.meta, &error, false, outbound)
                     .await;
+                return;
+            }
+            Err(_) => {
+                // Python `bidi_stream failed` parity for a panicking factory:
+                // same tail as a rejection, with the internal panic error.
+                self.remove_stream(&stream_id);
+                self.fail_stream_open(
+                    &stream_id,
+                    request.meta,
+                    &BackendError::internal("backend panicked"),
+                    false,
+                    outbound,
+                )
+                .await;
                 return;
             }
         };

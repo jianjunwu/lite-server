@@ -57,6 +57,21 @@ pub(crate) enum StreamTermination {
     Deadline,
 }
 
+/// Terminal ownership shared by a stream driver (inline uni task, spawned
+/// bidi session, or decoupled driver) and its panic containment: the happy
+/// path records what it already shipped, so user code that panics
+/// mid-teardown cannot trigger a second terminal frame or a second close
+/// notification.
+#[derive(Default)]
+pub(crate) struct StreamTerminal {
+    /// A terminal frame (Done or Error) already reached the outbound
+    /// channel. A cancelled stream never sets this.
+    pub(crate) frame_sent: bool,
+    /// `on_stream_close` already ran or is running. Marked before the hooks
+    /// are driven so a panicking hook is never re-driven by containment.
+    pub(crate) close_notified: bool,
+}
+
 /// Terminal state of a regular stream plus the chunk count the caller
 /// projects into the Done frame's `tokens_generated`.
 ///
@@ -441,11 +456,34 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     /// caller whether to emit Done, nothing, or the runtime deadline frame.
     /// An `on_error` override of a failure ships as the final chunk followed
     /// by Done, while close hooks still observe Error (Python parity).
+    // Test-only convenience over `run_stream_tracked`: production stream
+    // drivers need the terminal record for panic containment, tests that
+    // assert callback order do not.
+    #[cfg(test)]
     pub(crate) async fn run_stream<F>(
+        &self,
+        request: InboundRequest,
+        ctx: &mut RequestContext,
+        emit: F,
+    ) -> Result<StreamOutcome, BackendError>
+    where
+        F: FnMut(WorkerResponse),
+    {
+        let mut terminal = StreamTerminal::default();
+        self.run_stream_tracked(request, ctx, emit, &mut terminal)
+            .await
+    }
+
+    /// `run_stream` with terminal ownership exposed: every close notification
+    /// is recorded on `terminal` before the hooks run, so a caller with panic
+    /// containment can tell an undriven close apart from a panicking hook and
+    /// never re-drive or double-drive `on_stream_close`.
+    pub(crate) async fn run_stream_tracked<F>(
         &self,
         mut request: InboundRequest,
         ctx: &mut RequestContext,
         mut emit: F,
+        terminal: &mut StreamTerminal,
     ) -> Result<StreamOutcome, BackendError>
     where
         F: FnMut(WorkerResponse),
@@ -462,32 +500,34 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 Ok(CallbackFlow::Continue) => {}
                 Ok(CallbackFlow::Respond(response)) => {
                     emit(merge_ctx_headers(response, ctx));
-                    self.notify_stream_close(ctx, StreamCloseReason::Done).await;
+                    self.notify_close_tracked(terminal, ctx, StreamCloseReason::Done)
+                        .await;
                     return Ok(StreamOutcome {
                         termination: StreamTermination::Done,
                         tokens_generated,
                     });
                 }
-                Err(error) => return self.fail_stream(ctx, error, &mut emit).await,
+                Err(error) => return self.fail_stream(ctx, error, &mut emit, terminal).await,
             }
         }
 
         let mut input = match self.backend.decode_request(request, ctx).await {
             Ok(input) => input,
-            Err(error) => return self.fail_stream(ctx, error, &mut emit).await,
+            Err(error) => return self.fail_stream(ctx, error, &mut emit, terminal).await,
         };
         for callback in self.callbacks {
             match callback.after_decode_request(&mut input, ctx).await {
                 Ok(CallbackFlow::Continue) => {}
                 Ok(CallbackFlow::Respond(response)) => {
                     emit(merge_ctx_headers(response, ctx));
-                    self.notify_stream_close(ctx, StreamCloseReason::Done).await;
+                    self.notify_close_tracked(terminal, ctx, StreamCloseReason::Done)
+                        .await;
                     return Ok(StreamOutcome {
                         termination: StreamTermination::Done,
                         tokens_generated,
                     });
                 }
-                Err(error) => return self.fail_stream(ctx, error, &mut emit).await,
+                Err(error) => return self.fail_stream(ctx, error, &mut emit, terminal).await,
             }
         }
 
@@ -517,7 +557,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 biased;
                 item = stream.next() => item,
                 _ = ctx.cancellation.cancelled() => {
-                    self.notify_stream_close(ctx, StreamCloseReason::Cancel)
+                    self.notify_close_tracked(terminal, ctx, StreamCloseReason::Cancel)
                         .await;
                     return Ok(StreamOutcome {
                         termination: StreamTermination::Cancelled,
@@ -529,7 +569,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     // parity): the caller emits the deadline stream error
                     // frame; the close reason is `Error`, and the on_error
                     // hooks stay silent (no exception was raised).
-                    self.notify_stream_close(ctx, StreamCloseReason::Error)
+                    self.notify_close_tracked(terminal, ctx, StreamCloseReason::Error)
                         .await;
                     return Ok(StreamOutcome {
                         termination: StreamTermination::Deadline,
@@ -541,7 +581,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 break;
             };
             if ctx.is_cancelled() {
-                self.notify_stream_close(ctx, StreamCloseReason::Cancel)
+                self.notify_close_tracked(terminal, ctx, StreamCloseReason::Cancel)
                     .await;
                 return Ok(StreamOutcome {
                     termination: StreamTermination::Cancelled,
@@ -550,7 +590,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
             let output = match item {
                 Ok(output) => output,
-                Err(error) => return self.fail_stream(ctx, error, &mut emit).await,
+                Err(error) => return self.fail_stream(ctx, error, &mut emit, terminal).await,
             };
             match self.process_chunk(output, ctx).await {
                 Ok(ChunkOutcome::Emit(response)) => {
@@ -567,7 +607,8 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     // early frame counts as one chunk (Python parity).
                     emit(response);
                     tokens_generated += 1;
-                    self.notify_stream_close(ctx, StreamCloseReason::Done).await;
+                    self.notify_close_tracked(terminal, ctx, StreamCloseReason::Done)
+                        .await;
                     return Ok(StreamOutcome {
                         termination: StreamTermination::Done,
                         tokens_generated,
@@ -578,7 +619,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     // still observe that the stream ended through an error —
                     // and its recovered path passes no tokens.
                     emit(response);
-                    self.notify_stream_close(ctx, StreamCloseReason::Error)
+                    self.notify_close_tracked(terminal, ctx, StreamCloseReason::Error)
                         .await;
                     return Ok(StreamOutcome {
                         termination: StreamTermination::Done,
@@ -586,13 +627,13 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     });
                 }
                 Err(error) => {
-                    self.notify_stream_close(ctx, StreamCloseReason::Error)
+                    self.notify_close_tracked(terminal, ctx, StreamCloseReason::Error)
                         .await;
                     return Err(error);
                 }
             }
             if deadline_passed(&ctx.meta) {
-                self.notify_stream_close(ctx, StreamCloseReason::Error)
+                self.notify_close_tracked(terminal, ctx, StreamCloseReason::Error)
                     .await;
                 return Ok(StreamOutcome {
                     termination: StreamTermination::Deadline,
@@ -600,7 +641,8 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 });
             }
         }
-        self.notify_stream_close(ctx, StreamCloseReason::Done).await;
+        self.notify_close_tracked(terminal, ctx, StreamCloseReason::Done)
+            .await;
         Ok(StreamOutcome {
             termination: StreamTermination::Done,
             tokens_generated,
@@ -615,20 +657,21 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         ctx: &RequestContext,
         error: BackendError,
         emit: &mut F,
+        terminal: &mut StreamTerminal,
     ) -> Result<StreamOutcome, BackendError>
     where
         F: FnMut(WorkerResponse),
     {
         if let Some(replacement) = self.notify_error(ctx, &error).await {
             emit(replacement);
-            self.notify_stream_close(ctx, StreamCloseReason::Error)
+            self.notify_close_tracked(terminal, ctx, StreamCloseReason::Error)
                 .await;
             return Ok(StreamOutcome {
                 termination: StreamTermination::Done,
                 tokens_generated: 0,
             });
         }
-        self.notify_stream_close(ctx, StreamCloseReason::Error)
+        self.notify_close_tracked(terminal, ctx, StreamCloseReason::Error)
             .await;
         Err(error)
     }
@@ -641,6 +684,20 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         for callback in self.callbacks {
             callback.on_stream_close(ctx, reason).await;
         }
+    }
+
+    /// `notify_stream_close` with terminal ownership for panic containment:
+    /// the record is marked before the first hook runs, so containment can
+    /// tell an undriven close apart from a panicking hook and never
+    /// re-drive or double-drive `on_stream_close`.
+    async fn notify_close_tracked(
+        &self,
+        terminal: &mut StreamTerminal,
+        ctx: &RequestContext,
+        reason: StreamCloseReason,
+    ) {
+        terminal.close_notified = true;
+        self.notify_stream_close(ctx, reason).await;
     }
 
     /// Decode each item, run the batch predict stage, then run every item

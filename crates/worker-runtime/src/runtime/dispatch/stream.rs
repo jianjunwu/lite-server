@@ -2,20 +2,6 @@
 
 use super::*;
 
-/// Terminal ownership shared by a spawned stream task (bidi session,
-/// decoupled driver) and its panic containment: the happy path records
-/// what it already shipped, so a user hook that panics mid-teardown cannot
-/// trigger a second terminal frame or a second close notification.
-#[derive(Default)]
-pub(super) struct StreamTerminal {
-    /// A terminal frame (Done or Error) already reached the outbound
-    /// channel. A cancelled stream never sets this.
-    pub(super) frame_sent: bool,
-    /// `on_stream_close` already ran or is running. Marked before the hooks
-    /// are driven so a panicking hook is never re-driven by containment.
-    pub(super) close_notified: bool,
-}
-
 impl<B: Backend> RuntimeState<B> {
     pub(super) async fn handle_stream(
         self: &Arc<Self>,
@@ -44,9 +30,13 @@ impl<B: Backend> RuntimeState<B> {
                 // A bidi session consumes it; while the open is still in
                 // flight the queue keeps the close for it. Every other active
                 // stream shape treats close as a cancel, and a close for an
-                // unknown stream is a quiet no-op (Python parity).
+                // unknown stream is a quiet no-op (Python parity). A close
+                // that observes an overflowed buffer reports the one explicit
+                // error; the poison stays until the open reclaims it.
                 match self.frame_target(&stream_id) {
-                    StreamFrameTarget::Bidi | StreamFrameTarget::Opening => {
+                    StreamFrameTarget::Bidi => self.flush_pending_commands(&stream_id),
+                    StreamFrameTarget::Opening => {
+                        self.report_pending_overflow(&stream_id, outbound);
                         self.flush_pending_commands(&stream_id);
                     }
                     StreamFrameTarget::Active => self.cancel_stream(&stream_id),
@@ -61,9 +51,20 @@ impl<B: Backend> RuntimeState<B> {
                 // a live session now, or let a still-opening session drain it.
                 // A chunk for a stream that is not (or no longer) a bidi
                 // session is an explicit error, never a silent buffer
-                // (Python `_handle_stream_chunk_async` parity).
+                // (Python `_handle_stream_chunk_async` parity). An overflowed
+                // buffer ends the stream instead of executing a truncated
+                // conversation: one error, then the session (if any) is
+                // reclaimed like a cancel.
                 match self.frame_target(&stream_id) {
-                    StreamFrameTarget::Bidi | StreamFrameTarget::Opening => {
+                    StreamFrameTarget::Bidi => {
+                        if !self.report_pending_overflow(&stream_id, outbound) {
+                            self.flush_pending_commands(&stream_id);
+                        } else {
+                            self.cancel_stream(&stream_id);
+                        }
+                    }
+                    StreamFrameTarget::Opening => {
+                        self.report_pending_overflow(&stream_id, outbound);
                         self.flush_pending_commands(&stream_id);
                     }
                     StreamFrameTarget::Active | StreamFrameTarget::Unknown => {
@@ -161,72 +162,6 @@ impl<B: Backend> RuntimeState<B> {
         });
     }
 
-    /// Append one chunk/close frame to a stream's ordered queue.
-    ///
-    /// This runs on the socket thread, before any per-frame task is spawned,
-    /// so frames keep the order the worker received them in. A bidi open is
-    /// marked in flight here too — the only in-order point — so a chunk that
-    /// overtakes the open queues behind it instead of failing as unknown.
-    /// The open drains the queue once its session exists; later frames are
-    /// flushed by their own handler.
-    pub(crate) fn enqueue_stream_action(&self, request: &pb::Request) {
-        let Some(pb::request::Payload::Stream(stream)) = &request.payload else {
-            return;
-        };
-        if let Some(pb::stream_request::Action::Open(open)) = &stream.action {
-            if open.bidi.unwrap_or(false) {
-                self.opening
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(stream.stream_id.clone());
-            }
-            return;
-        }
-        let command = match &stream.action {
-            Some(pb::stream_request::Action::Chunk(chunk)) => {
-                BidiCommand::Chunk(BidiChunk::raw(chunk.data.clone()))
-            }
-            Some(pb::stream_request::Action::Close(_)) => BidiCommand::Close,
-            _ => return,
-        };
-        let mut pending = self
-            .pending_commands
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let queue = pending.entry(stream.stream_id.clone()).or_default();
-        // A buffered frame is only a reordering artifact; cap the queue so a
-        // malformed client cannot grow it without bound.
-        if queue.len() < 64 {
-            queue.push(command);
-        }
-    }
-
-    /// Deliver buffered frames to a session that registered after they were
-    /// queued (no-op while no session exists yet).
-    pub(super) fn flush_pending_commands(&self, stream_id: &str) {
-        let commands = {
-            let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            match streams.get(stream_id) {
-                Some(ActiveStream::Bidi { commands, .. }) => Some(commands.clone()),
-                _ => None,
-            }
-        };
-        let Some(commands) = commands else {
-            return;
-        };
-        for command in self.take_pending_commands(stream_id) {
-            let _ = commands.try_send(command);
-        }
-    }
-
-    pub(super) fn take_pending_commands(&self, stream_id: &str) -> Vec<BidiCommand> {
-        self.pending_commands
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(stream_id)
-            .unwrap_or_default()
-    }
-
     pub(super) fn remove_stream(&self, stream_id: &str) {
         self.streams
             .lock()
@@ -308,42 +243,91 @@ impl<B: Backend> RuntimeState<B> {
                 },
             );
 
+        let mut terminal = StreamTerminal::default();
         let mut ctx = self.request_context(request.meta.clone());
         ctx.mode = RequestMode::Stream;
         ctx.cancellation = cancellation.clone();
+        let run = {
+            let state = Arc::clone(self);
+            let out = outbound.clone();
+            let cancellation = cancellation.clone();
+            let sid = stream_id.clone();
+            let terminal = &mut terminal;
+            let ctx = &mut ctx;
+            std::panic::AssertUnwindSafe(async move {
+                // The stream borrows the backend for its lifetime, so it holds the
+                // read guard until the last chunk is emitted.
+                let backend = state.backend.read().await;
+                let pipeline = Pipeline::new(&*backend, state.callbacks.as_slice(), &state.metrics);
+                let result = pipeline
+                    .run_stream_tracked(
+                        request,
+                        ctx,
+                        |response| {
+                            out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                        },
+                        terminal,
+                    )
+                    .await;
+                drop(backend);
 
-        // The stream borrows the backend for its lifetime, so it holds the
-        // read guard until the last chunk is emitted.
-        let backend = self.backend.read().await;
-        let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
-        let out = outbound.clone();
-        let sid = stream_id.clone();
-        let result = pipeline
-            .run_stream(request, &mut ctx, |response| {
-                out.send(stream_chunk_frame(&sid, response).encode_to_vec());
+                match result {
+                    Ok(outcome) => match outcome.termination {
+                        StreamTermination::Done if cancellation.is_cancelled() => {}
+                        StreamTermination::Done => {
+                            let metrics =
+                                pb_stream_metrics(&state.metrics, outcome.tokens_generated);
+                            out.send(stream_done_frame(&sid, metrics).encode_to_vec());
+                            terminal.frame_sent = true;
+                        }
+                        // A cancelled stream ends without a terminal frame: the server
+                        // already closed its side (python parity).
+                        StreamTermination::Cancelled => {}
+                        StreamTermination::Deadline => {
+                            out.send(stream_deadline_error_frame(&sid).encode_to_vec());
+                            terminal.frame_sent = true;
+                        }
+                    },
+                    Err(error) => {
+                        out.send(stream_error_response(sid.clone(), &error).encode_to_vec());
+                        terminal.frame_sent = true;
+                    }
+                }
+                state.remove_stream(&sid);
             })
-            .await;
-        drop(backend);
-
-        match result {
-            Ok(outcome) => match outcome.termination {
-                StreamTermination::Done if cancellation.is_cancelled() => {}
-                StreamTermination::Done => {
-                    let metrics = pb_stream_metrics(&self.metrics, outcome.tokens_generated);
-                    outbound.send(stream_done_frame(&stream_id, metrics).encode_to_vec());
+        };
+        if run.catch_unwind().await.is_err() {
+            // Panic containment, the inline twin of the spawned-task
+            // containment in the bidi/decoupled shapes: reclaim the stream
+            // like a cancel, ship the terminal the panic interrupted — unless
+            // one already went out or the core cancelled first — and fire
+            // the close hooks exactly once. The close re-drive runs behind
+            // its own containment: a hook that panics again must not escape
+            // into the socket loop's request boundary and ship a second
+            // error frame.
+            let cancelled = cancellation.is_cancelled();
+            self.cancel_stream(&stream_id);
+            if !terminal.frame_sent && !cancelled {
+                outbound.send(
+                    stream_error_response(
+                        stream_id.clone(),
+                        &BackendError::internal("backend panicked"),
+                    )
+                    .encode_to_vec(),
+                );
+            }
+            if !terminal.close_notified {
+                let notify = std::panic::AssertUnwindSafe(notify_stream_close(
+                    self,
+                    &ctx,
+                    StreamCloseReason::Error,
+                ))
+                .catch_unwind();
+                if notify.await.is_err() {
+                    tracing::warn!(stream_id = %stream_id, "on_stream_close hook panicked during panic containment");
                 }
-                // A cancelled stream ends without a terminal frame: the server
-                // already closed its side (python parity).
-                StreamTermination::Cancelled => {}
-                StreamTermination::Deadline => {
-                    outbound.send(stream_deadline_error_frame(&stream_id).encode_to_vec());
-                }
-            },
-            Err(error) => {
-                outbound.send(stream_error_response(stream_id.clone(), &error).encode_to_vec());
             }
         }
-        self.remove_stream(&stream_id);
     }
 
     /// Terminal handling for a stream open whose body failed to parse
@@ -462,66 +446,125 @@ impl<B: Backend> RuntimeState<B> {
                     cancellation: cancellation.clone(),
                 },
             );
+        let mut terminal = StreamTerminal::default();
         let mut ctx = self.request_context(meta);
         ctx.mode = RequestMode::Stream;
         ctx.cancellation = cancellation.clone();
+        let run = {
+            let adapter = adapter.clone();
+            let out = outbound.clone();
+            let cancellation = cancellation.clone();
+            let sid = stream_id.clone();
+            let terminal = &mut terminal;
+            let ctx = &ctx;
+            std::panic::AssertUnwindSafe(async move {
+                let end = match operation.as_str() {
+                    "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
+                        Ok(request) => {
+                            let stream = adapter.chat_stream(request, ctx);
+                            drive_openai_stream(stream, ctx, &sid, &out, "chat chunk").await
+                        }
+                        Err(error) => {
+                            out.send(
+                                stream_error_response(
+                                    sid.clone(),
+                                    &BackendError::bad_request(format!(
+                                        "invalid chat request: {error}"
+                                    )),
+                                )
+                                .encode_to_vec(),
+                            );
+                            OpenAiStreamEnd::Failed
+                        }
+                    },
+                    "completions" => match serde_json::from_slice::<CompletionRequest>(&data) {
+                        Ok(request) => {
+                            let stream = adapter.completion_stream(request, ctx);
+                            drive_openai_stream(stream, ctx, &sid, &out, "completion chunk").await
+                        }
+                        Err(error) => {
+                            out.send(
+                                stream_error_response(
+                                    sid.clone(),
+                                    &BackendError::bad_request(format!(
+                                        "invalid completion request: {error}"
+                                    )),
+                                )
+                                .encode_to_vec(),
+                            );
+                            OpenAiStreamEnd::Failed
+                        }
+                    },
+                    other => {
+                        out.send(
+                            stream_error_response(
+                                sid.clone(),
+                                &BackendError::not_implemented(other),
+                            )
+                            .encode_to_vec(),
+                        );
+                        OpenAiStreamEnd::Failed
+                    }
+                };
 
-        let end = match operation.as_str() {
-            "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
-                Ok(request) => {
-                    let stream = adapter.chat_stream(request, &ctx);
-                    drive_openai_stream(stream, &ctx, &stream_id, outbound, "chat chunk").await
+                // Python parity for the typed loops: a chunk error is followed by
+                // Done, while a cancelled or deadline-cut stream emits nothing more.
+                // The typed Done carries no metrics (Python sends a bare
+                // `_make_stream_done`), so custom metrics stay buffered for the next
+                // inference response.
+                if matches!(end, OpenAiStreamEnd::Completed | OpenAiStreamEnd::Failed)
+                    && !cancellation.is_cancelled()
+                {
+                    out.send(stream_done_frame(&sid, None).encode_to_vec());
+                    terminal.frame_sent = true;
                 }
-                Err(error) => {
-                    outbound.send(
-                        stream_error_response(
-                            stream_id.clone(),
-                            &BackendError::bad_request(format!("invalid chat request: {error}")),
-                        )
-                        .encode_to_vec(),
-                    );
-                    OpenAiStreamEnd::Failed
-                }
-            },
-            "completions" => match serde_json::from_slice::<CompletionRequest>(&data) {
-                Ok(request) => {
-                    let stream = adapter.completion_stream(request, &ctx);
-                    drive_openai_stream(stream, &ctx, &stream_id, outbound, "completion chunk")
-                        .await
-                }
-                Err(error) => {
-                    outbound.send(
-                        stream_error_response(
-                            stream_id.clone(),
-                            &BackendError::bad_request(format!(
-                                "invalid completion request: {error}"
-                            )),
-                        )
-                        .encode_to_vec(),
-                    );
-                    OpenAiStreamEnd::Failed
-                }
-            },
-            other => {
-                outbound.send(
-                    stream_error_response(stream_id.clone(), &BackendError::not_implemented(other))
-                        .encode_to_vec(),
-                );
-                OpenAiStreamEnd::Failed
-            }
+                // Python `_consume_chat_stream` / `_consume_completion_stream`
+                // parity: `on_stream_close` fires exactly once on every exit
+                // of a started typed stream (the parse sits inside the
+                // consumer's try, so an invalid body observes Error too).
+                // Marked before the hooks run so a panicking close hook is
+                // never re-driven by the panic containment below.
+                let reason = match end {
+                    OpenAiStreamEnd::Completed => StreamCloseReason::Done,
+                    OpenAiStreamEnd::Failed => StreamCloseReason::Error,
+                    OpenAiStreamEnd::Cancelled => StreamCloseReason::Cancel,
+                    OpenAiStreamEnd::DeadlineCut => StreamCloseReason::Deadline,
+                };
+                terminal.close_notified = true;
+                notify_stream_close(self, ctx, reason).await;
+                self.remove_stream(&sid);
+            })
         };
-
-        // Python parity for the typed loops: a chunk error is followed by
-        // Done, while a cancelled or deadline-cut stream emits nothing more.
-        // The typed Done carries no metrics (Python sends a bare
-        // `_make_stream_done`), so custom metrics stay buffered for the next
-        // inference response.
-        if matches!(end, OpenAiStreamEnd::Completed | OpenAiStreamEnd::Failed)
-            && !cancellation.is_cancelled()
-        {
-            outbound.send(stream_done_frame(&stream_id, None).encode_to_vec());
+        if run.catch_unwind().await.is_err() {
+            // Panic containment, the typed twin of the uni-stream containment
+            // above: reclaim the stream like a cancel, ship the interrupted
+            // terminal unless the core cancelled first, and fire the close
+            // hooks exactly once behind their own containment. Normal typed
+            // exits mark close_notified before driving their hooks, so a
+            // panicking hook is never re-driven here.
+            let cancelled = cancellation.is_cancelled();
+            self.cancel_stream(&stream_id);
+            if !terminal.frame_sent && !cancelled {
+                outbound.send(
+                    stream_error_response(
+                        stream_id.clone(),
+                        &BackendError::internal("backend panicked"),
+                    )
+                    .encode_to_vec(),
+                );
+            }
+            if !terminal.close_notified {
+                let notify = std::panic::AssertUnwindSafe(notify_stream_close(
+                    self,
+                    &ctx,
+                    StreamCloseReason::Error,
+                ))
+                .catch_unwind();
+                if notify.await.is_err() {
+                    tracing::warn!(stream_id = %stream_id, "on_stream_close hook panicked during panic containment");
+                }
+            }
         }
-        self.remove_stream(&stream_id);
     }
 
     /// Open a model-controlled 1:N stream (`predict_decoupled`).
@@ -944,4 +987,5 @@ mod tests {
     include!("stream_open_parse_tests.rs");
     include!("stream_bidi_open_tests.rs");
     include!("stream_panic_tests.rs");
+    include!("stream_overflow_tests.rs");
 }
