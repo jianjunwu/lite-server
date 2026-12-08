@@ -14,6 +14,23 @@ use super::*;
 /// drop behind the client's back).
 const MAX_PENDING_STREAM_COMMANDS: usize = 64;
 
+/// The one explicit error a poisoned buffer ships, whichever frame first
+/// observes it (open, chunk, or close).
+pub(crate) const PENDING_OVERFLOW_MESSAGE: &str = "bidi stream command queue overflowed";
+
+/// What a flush did with a stream's buffered frames.
+pub(crate) enum FlushPending {
+    /// No live bidi session is registered under this id.
+    NoSession,
+    /// Every buffered frame reached the session command channel.
+    Delivered,
+    /// The session command channel could not take every frame. The buffer
+    /// is poisoned and the session must be cancelled: a truncated
+    /// conversation must never run. `send_error` is true for exactly one
+    /// observer of the poison.
+    Overflowed { send_error: bool },
+}
+
 /// Chunk/close frames buffered for one stream id.
 pub(crate) enum PendingCommands {
     /// Frames waiting for the open to register its session.
@@ -83,22 +100,55 @@ impl<B: Backend> RuntimeState<B> {
 
     /// Deliver buffered frames to a session that registered after they were
     /// queued (no-op while no session exists yet).
-    pub(super) fn flush_pending_commands(&self, stream_id: &str) {
-        let commands = {
-            let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            match streams.get(stream_id) {
-                Some(ActiveStream::Bidi { commands, .. }) => Some(commands.clone()),
-                _ => None,
+    ///
+    /// Take and delivery are one critical section, under the lock order the
+    /// rest of the runtime uses (`streams` then `pending_commands`), so two
+    /// concurrent flushers cannot interleave their batches and reorder a
+    /// conversation the socket thread queued in receive order. Delivery is
+    /// `try_send` only: a full channel is an overflow decision, never a
+    /// blocking wait that could deadlock the lock holder.
+    pub(super) fn flush_pending_commands(&self, stream_id: &str) -> FlushPending {
+        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ActiveStream::Bidi { commands, .. }) = streams.get(stream_id) else {
+            return FlushPending::NoSession;
+        };
+        let mut pending = self
+            .pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match pending.remove(stream_id) {
+            None => FlushPending::Delivered,
+            Some(PendingCommands::Queue(queue)) => {
+                for command in queue {
+                    match commands.try_send(command) {
+                        Ok(()) => {}
+                        // The session task dropped its receiver: the entry is
+                        // being reclaimed, so drop the tail quietly.
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return FlushPending::NoSession;
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // Poison the id under the lock so a concurrent
+                            // frame observes it as already reported and does
+                            // not ship a second error.
+                            pending.insert(
+                                stream_id.to_string(),
+                                PendingCommands::Overflowed { error_sent: true },
+                            );
+                            return FlushPending::Overflowed { send_error: true };
+                        }
+                    }
+                }
+                FlushPending::Delivered
             }
-        };
-        let Some(commands) = commands else {
-            return;
-        };
-        let PendingCommands::Queue(pending) = self.take_pending_commands(stream_id) else {
-            return;
-        };
-        for command in pending {
-            let _ = commands.try_send(command);
+            Some(PendingCommands::Overflowed { error_sent }) => {
+                let send_error = !error_sent;
+                pending.insert(
+                    stream_id.to_string(),
+                    PendingCommands::Overflowed { error_sent: true },
+                );
+                FlushPending::Overflowed { send_error }
+            }
         }
     }
 
@@ -131,7 +181,7 @@ impl<B: Backend> RuntimeState<B> {
         outbound.send(
             stream_error_response(
                 stream_id.to_string(),
-                &BackendError::internal("bidi stream command queue overflowed"),
+                &BackendError::internal(PENDING_OVERFLOW_MESSAGE),
             )
             .encode_to_vec(),
         );

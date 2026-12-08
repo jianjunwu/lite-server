@@ -71,29 +71,36 @@ impl<B: Backend> RuntimeState<B> {
         // The session is registered: later chunks find it in the stream
         // table, so the in-flight mark has served its purpose.
         self.remove_opening(&stream_id);
-        match self.take_pending_commands(&stream_id) {
-            PendingCommands::Queue(pending) => {
-                tracing::debug!(stream_id = %stream_id, pending = pending.len(), "bidi session registered");
-                for command in pending {
-                    let _ = commands_tx.try_send(command);
-                }
-            }
-            PendingCommands::Overflowed { error_sent } => {
-                // The buffer hit its cap before the detach. Reclaim exactly
-                // like a cancel; the error ships here only when no chunk or
-                // close frame observed the poison first.
+        // Detach the buffer through the same locked flush later frames use:
+        // taking the queue and delivering it must be one critical section,
+        // or a concurrent flush could ship a newer frame ahead of the
+        // buffered prefix. A prefix that does not fit the session command
+        // channel is refused like a buffer overflow — a truncated
+        // conversation must never run.
+        match self.flush_pending_commands(&stream_id) {
+            FlushPending::Overflowed { send_error } => {
+                tracing::debug!(stream_id = %stream_id, "bidi session buffer overflowed at open");
                 self.cancel_stream(&stream_id);
-                if !error_sent {
+                if send_error {
                     outbound.send(
                         stream_error_response(
                             stream_id.clone(),
-                            &BackendError::internal("bidi stream command queue overflowed"),
+                            &BackendError::internal(PENDING_OVERFLOW_MESSAGE),
                         )
                         .encode_to_vec(),
                     );
                 }
                 return;
             }
+            FlushPending::NoSession | FlushPending::Delivered => {}
+        }
+        // A cancel that raced the registration (core first-frame timeout)
+        // removed the entry and flipped this token; do not start user code
+        // for a session the core already abandoned. No terminal frame and no
+        // close hook: the session never opened.
+        if cancellation.is_cancelled() {
+            self.remove_stream(&stream_id);
+            return;
         }
 
         let session = {
@@ -163,11 +170,20 @@ impl<B: Backend> RuntimeState<B> {
         let drain_sid = stream_id.clone();
         let drain_tokens = Arc::clone(&tokens_generated);
         let (terminal_tx, mut terminal_rx) = mpsc::channel::<BidiTerminal>(1);
+        // The session task signals the exact moment it stops accepting new
+        // events (after `on_close` returned and its own sender dropped). The
+        // drain then flushes whatever `on_close` queued and exits, so a model
+        // that retains a `BidiSender` clone cannot park a clean close: the
+        // SDK contract says clones never keep a session alive.
+        let (drain_stop_tx, mut drain_stop_rx) = mpsc::channel::<()>(1);
         let mut drain = tokio::spawn(async move {
             // The first terminal signal wins: a close still flushes the
             // on_close balance, and a later error must not cut that
             // flush short by ending the drain.
             let mut terminal_seen = false;
+            // Once the session stops, only deliver the already-queued tail;
+            // pushes from retained clones after that point are dropped.
+            let mut stopping = false;
             loop {
                 // # Cancel Safety
                 //
@@ -179,12 +195,25 @@ impl<B: Backend> RuntimeState<B> {
                 // emits no terminal frame). This task owns no cleanup of
                 // its own: `on_close` and the close notification run in
                 // the session task.
-                let event = tokio::select! {
-                    _ = drain_cancel.cancelled() => return None,
-                    event = output_rx.recv() => match event {
-                        Some(event) => event,
-                        None => return None,
-                    },
+                let event = if stopping {
+                    match output_rx.try_recv() {
+                        Ok(event) => event,
+                        Err(_) => return None,
+                    }
+                } else {
+                    tokio::select! {
+                        _ = drain_cancel.cancelled() => return None,
+                        _ = drain_stop_rx.recv() => {
+                            // Flush the balance queued before the stop on the
+                            // next iterations, then end.
+                            stopping = true;
+                            continue;
+                        }
+                        event = output_rx.recv() => match event {
+                            Some(event) => event,
+                            None => return None,
+                        },
+                    }
                 };
                 if drain_cancel.is_cancelled() {
                     return None;
@@ -424,6 +453,11 @@ impl<B: Backend> RuntimeState<B> {
                     // Dropping the sender lets the encoder task finish flushing.
                     drop(session);
                     drop(sender);
+                    // Signal the stop only after `on_close` returned and the
+                    // session's own sender dropped: everything it queued is
+                    // already in the channel, so the drain flushes that tail
+                    // and exits without waiting for retained clones.
+                    let _ = drain_stop_tx.try_send(());
                     if !drain_joined {
                         let drain_error = match drain.await {
                             Ok(error) => error,

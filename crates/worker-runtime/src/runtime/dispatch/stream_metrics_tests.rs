@@ -295,6 +295,51 @@ async fn bidi_on_open_sender_counts_chunks_sent_after_open() {
     assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Done);
 }
 
+/// A sender clone the model keeps past `on_open` must not park a clean
+/// close: the runtime stops accepting new events after `on_close`, still
+/// ships the final chunk `on_close` queued, and ends with exactly one Done.
+#[tokio::test]
+async fn bidi_retained_sender_clone_does_not_park_a_clean_close() {
+    let mut h = harness();
+    h.state
+        .handle_stream(
+            stream_request(
+                "retain-close",
+                bidi_open_with_headers(&[("x-bidi-retain-open", "1"), ("x-bidi-close", "1")]),
+            ),
+            &h.outbound,
+        )
+        .await;
+
+    drive_bidi_close(&h, "retain-close").await;
+
+    assert_eq!(
+        recv_chunk(&mut h.frames).await,
+        json!({ "final": true }),
+        "the final chunk on_close queued still reaches the wire"
+    );
+    let (_, metrics) = recv_done_metrics(&mut h.frames).await;
+    assert_eq!(done_tokens(&metrics), 1);
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Done);
+
+    // The session is gone; a retained clone can no longer push into it.
+    let stash = h
+        .state
+        .backend
+        .read()
+        .await
+        .bidi_stash
+        .lock()
+        .unwrap()
+        .take()
+        .expect("on_open stashed a clone");
+    assert!(
+        stash.send(json!({ "late": true })).await.is_err(),
+        "retained clones do not keep the session alive"
+    );
+    assert_no_frame(&mut h.frames).await;
+}
+
 #[tokio::test]
 async fn bidi_on_chunk_early_counts_the_early_frame() {
     let events = Arc::new(Mutex::new(Vec::new()));

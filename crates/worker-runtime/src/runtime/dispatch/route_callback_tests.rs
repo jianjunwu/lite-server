@@ -112,7 +112,7 @@ impl Backend for RouteProbe {
     async fn handle_route(
         &self,
         request: RouteRequest,
-        _ctx: &RouteContext,
+        ctx: &RouteContext,
     ) -> Result<RouteResponse, BackendError> {
         self.events
             .lock()
@@ -153,6 +153,27 @@ impl Backend for RouteProbe {
             }
             "/probe/empty_stream" => {
                 Ok(RouteResponse::Stream(Box::pin(futures::stream::empty())))
+            }
+            "/probe/infinite" => {
+                // A never-ending route stream: only a cancel can stop it.
+                // The watcher proves the handler's own `RouteContext`
+                // observes the cancel, not just the runtime's iteration.
+                let events = Arc::clone(&self.events);
+                let cancellation = ctx.cancellation.clone();
+                tokio::spawn(async move {
+                    cancellation.cancelled().await;
+                    events.lock().unwrap().push("handler:cancelled".to_string());
+                });
+                Ok(RouteResponse::Stream(Box::pin(futures::stream::unfold(
+                    0u64,
+                    |n| async move {
+                        // A small delay keeps the bounded test outbound from
+                        // filling before the test issues its cancel.
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        let response = WorkerResponse::json(&json!({ "n": n })).ok()?;
+                        Some((Ok(response), n + 1))
+                    },
+                ))))
             }
             other => Err(BackendError::not_found(format!("no route {other}"))),
         }

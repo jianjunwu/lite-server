@@ -34,10 +34,9 @@ impl<B: Backend> RuntimeState<B> {
                 // that observes an overflowed buffer reports the one explicit
                 // error; the poison stays until the open reclaims it.
                 match self.frame_target(&stream_id) {
-                    StreamFrameTarget::Bidi => self.flush_pending_commands(&stream_id),
+                    StreamFrameTarget::Bidi => self.flush_pending_or_overflow(&stream_id, outbound),
                     StreamFrameTarget::Opening => {
                         self.report_pending_overflow(&stream_id, outbound);
-                        self.flush_pending_commands(&stream_id);
                     }
                     StreamFrameTarget::Active => self.cancel_stream(&stream_id),
                     StreamFrameTarget::Unknown => {
@@ -56,16 +55,9 @@ impl<B: Backend> RuntimeState<B> {
                 // conversation: one error, then the session (if any) is
                 // reclaimed like a cancel.
                 match self.frame_target(&stream_id) {
-                    StreamFrameTarget::Bidi => {
-                        if !self.report_pending_overflow(&stream_id, outbound) {
-                            self.flush_pending_commands(&stream_id);
-                        } else {
-                            self.cancel_stream(&stream_id);
-                        }
-                    }
+                    StreamFrameTarget::Bidi => self.flush_pending_or_overflow(&stream_id, outbound),
                     StreamFrameTarget::Opening => {
                         self.report_pending_overflow(&stream_id, outbound);
-                        self.flush_pending_commands(&stream_id);
                     }
                     StreamFrameTarget::Active | StreamFrameTarget::Unknown => {
                         self.take_pending_commands(&stream_id);
@@ -95,6 +87,27 @@ impl<B: Backend> RuntimeState<B> {
             .unwrap_or_else(|e| e.into_inner())
             .remove(stream_id);
         self.remove_opening(stream_id);
+    }
+
+    /// Flush buffered frames and settle an overflow in one place: the first
+    /// observer ships the one explicit error, and the session (if any) is
+    /// reclaimed like a cancel — a stream whose buffer could not be
+    /// delivered never continues with a truncated conversation. The error
+    /// goes out after the buffers are settled, never under their locks
+    /// (`Outbound::send` can block).
+    fn flush_pending_or_overflow(&self, stream_id: &str, outbound: &Outbound) {
+        if let FlushPending::Overflowed { send_error } = self.flush_pending_commands(stream_id) {
+            self.cancel_stream(stream_id);
+            if send_error {
+                outbound.send(
+                    stream_error_response(
+                        stream_id.to_string(),
+                        &BackendError::internal(PENDING_OVERFLOW_MESSAGE),
+                    )
+                    .encode_to_vec(),
+                );
+            }
+        }
     }
 
     /// Where a chunk/close frame goes. The streams map and the opening set
@@ -153,7 +166,11 @@ impl<B: Backend> RuntimeState<B> {
                 // the same exemption.
                 if !matches!(
                     streams.get(&stream_id),
-                    Some(ActiveStream::Uni { .. } | ActiveStream::Decoupled { .. })
+                    Some(
+                        ActiveStream::Uni { .. }
+                            | ActiveStream::Decoupled { .. }
+                            | ActiveStream::Route { .. }
+                    )
                 ) {
                     return;
                 }

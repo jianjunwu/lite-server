@@ -180,6 +180,27 @@ impl<B: Backend> RuntimeState<B> {
         // that skip streaming chunks still validate complete route responses.
         ctx.mode = RequestMode::Route;
 
+        // A route stream is keyed by the request uid (the core's stream id
+        // for routes) and must be cancellable before the first frame: the
+        // core can cancel on its first-frame timeout while the handler is
+        // still running. Register before any user code runs, and let an RAII
+        // guard reclaim the entry on every exit, including a panic.
+        let cancellation = Cancellation::default();
+        ctx.cancellation = cancellation.clone();
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                uid.clone(),
+                ActiveStream::Route {
+                    cancellation: cancellation.clone(),
+                },
+            );
+        let _registration = RouteRegistration {
+            state: self,
+            uid: uid.clone(),
+        };
+
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
 
@@ -231,7 +252,7 @@ impl<B: Backend> RuntimeState<B> {
             headers: route_request.headers.clone(),
             server: server_proxy(&self.config),
             metrics: self.metrics.clone(),
-            cancellation: Cancellation::default(),
+            cancellation: cancellation.clone(),
             state: ctx.state.clone(),
         };
 
@@ -246,7 +267,24 @@ impl<B: Backend> RuntimeState<B> {
             }
             Ok(worker_sdk::route::RouteResponse::Stream(mut stream)) => {
                 let mut started = false;
-                while let Some(item) = stream.next().await {
+                loop {
+                    // A cancel stops iteration between items: the core owns
+                    // the terminal, so no Done/Error ships; the close hook
+                    // observes Cancel and the RAII guard reclaims the
+                    // registration when this returns.
+                    let item = tokio::select! {
+                        _ = cancellation.cancelled() => {
+                            drop(stream);
+                            pipeline
+                                .notify_stream_close(&ctx, StreamCloseReason::Cancel)
+                                .await;
+                            return Outcome::Consumed;
+                        }
+                        item = stream.next() => item,
+                    };
+                    let Some(item) = item else {
+                        break;
+                    };
                     match item {
                         Ok(response) => {
                             if !started {
@@ -299,6 +337,19 @@ impl<B: Backend> RuntimeState<B> {
     }
 }
 
+/// Reclaims a custom route's cancellation registration on every exit path
+/// (unary reply, stream end, cancel, or a panic in user code).
+struct RouteRegistration<'a, B: Backend> {
+    state: &'a RuntimeState<B>,
+    uid: String,
+}
+
+impl<B: Backend> Drop for RouteRegistration<'_, B> {
+    fn drop(&mut self) {
+        self.state.remove_stream(&self.uid);
+    }
+}
+
 /// Build the loopback proxy for a route handler.
 ///
 /// Without `--server-http` there is no core address to dial: hand the handler
@@ -317,6 +368,7 @@ fn server_proxy(
 #[cfg(test)]
 mod tests {
     include!("route_callback_tests.rs");
+    include!("route_cancel_tests.rs");
     include!("route_server_proxy_tests.rs");
 
     use super::*;

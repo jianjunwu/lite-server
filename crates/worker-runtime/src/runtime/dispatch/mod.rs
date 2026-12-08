@@ -41,7 +41,7 @@ mod pending;
 mod stream;
 mod unary;
 
-pub(crate) use pending::PendingCommands;
+pub(crate) use pending::{FlushPending, PendingCommands, PENDING_OVERFLOW_MESSAGE};
 
 /// One open stream, keyed by the core's stream id.
 pub(crate) enum ActiveStream {
@@ -54,6 +54,11 @@ pub(crate) enum ActiveStream {
     },
     /// Model-controlled `predict_decoupled`; a cancel flips the token.
     Decoupled { cancellation: Cancellation },
+    /// A custom-route response stream; keyed by the request uid (the core's
+    /// stream id for routes) and registered before the handler runs, since a
+    /// cancel can arrive on the first-frame timeout. A cancel flips the
+    /// token, which stops the iteration.
+    Route { cancellation: Cancellation },
 }
 
 impl ActiveStream {
@@ -61,7 +66,8 @@ impl ActiveStream {
         match self {
             Self::Uni { cancellation }
             | Self::Bidi { cancellation, .. }
-            | Self::Decoupled { cancellation } => cancellation,
+            | Self::Decoupled { cancellation }
+            | Self::Route { cancellation } => cancellation,
         }
     }
 }
