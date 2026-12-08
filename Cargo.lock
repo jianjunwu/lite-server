@@ -335,7 +335,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bench-client"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -589,7 +589,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "client-protocol"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "ids",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "codec-kserve"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "client-protocol",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "codec-native"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "client-protocol",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "codec-openai"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "client-protocol",
@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "ids"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "proptest",
 ]
@@ -2027,7 +2027,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lite-server"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2122,7 +2122,7 @@ dependencies = [
 
 [[package]]
 name = "lite-server-worker"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "serde_json",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "lite-server-worker-protocol"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "worker-protocol",
 ]
@@ -2148,7 +2148,7 @@ checksum = "92daf443525c4cce67b150400bc2316076100ce0b3686209eb8cf3c31612e6f0"
 
 [[package]]
 name = "liteserver-proto"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -3871,7 +3871,7 @@ dependencies = [
 
 [[package]]
 name = "testkit"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4472,7 +4472,7 @@ dependencies = [
 
 [[package]]
 name = "transport-common"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "arc-swap",
  "client-protocol",
@@ -4493,7 +4493,7 @@ dependencies = [
 
 [[package]]
 name = "transport-grpc"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "transport-http"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -5387,7 +5387,7 @@ dependencies = [
 
 [[package]]
 name = "worker-backend"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5401,7 +5401,7 @@ dependencies = [
 
 [[package]]
 name = "worker-protocol"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5409,7 +5409,7 @@ dependencies = [
 
 [[package]]
 name = "worker-runtime"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5434,7 +5434,7 @@ dependencies = [
 
 [[package]]
 name = "worker-sdk"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",

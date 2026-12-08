@@ -5,65 +5,10 @@ All notable public changes to lite-server. The format follows
 [Semantic Versioning](https://semver.org/). Pre-release tags on the 0.9.0 line
 are `v0.9.0-rc0`, `v0.9.0-rc1`, and `v0.9.0-rc2`.
 
-## [Unreleased]
+## [0.9.0] — 2026-12-08
 
-Fixes already on the 0.9.0 line after `v0.9.0-rc2`, not yet in a tagged
-release.
-
-### Fixed
-
-- Worker runtime stream lifecycle: stream-task panics are contained at the
-  task boundary instead of unwinding the runtime, stream termination has a
-  single owner, and a finished stream releases its slot cleanly.
-- Bidi command buffering no longer drops frames silently: the session
-  channel tolerates the full reorder buffer, overflow becomes one explicit
-  terminal error, close observes a poisoned buffer, and concurrent flushes
-  keep socket receive order.
-- A clean bidi close completes even when the model retains a `BidiSender`
-  clone, and preserves output queued by `on_close`.
-- Python worker request handling: failed requests now clean up their state,
-  and custom-route handling is offloaded so it cannot stall the inference loop.
-- Custom route streams honor client cancellation in both worker runtimes;
-  custom asynchronous stream sources (including SDK `close()` coroutines) are
-  closed deterministically, and `Response.background` now runs after the
-  response is actually sent.
-- Continuous batching stops cleanly with active sequences: the step thread is
-  joined before teardown, the event loop is closed by its owning thread, and
-  the ZeroMQ socket has a single-threaded I/O owner.
-- A single-worker rolling recycle waits for its replacement (or fails fast with
-  a retryable 503) instead of sending into a draining peer, and graceful drain
-  accounting can no longer miss a submission that already selected the queue.
-- Unknown explicit versions and canary-pin misses are gated behind the
-  unknown-model authentication response on every inference transport, and
-  unstructured worker exception text is sanitized on streaming responses the
-  same way as on unary responses.
-- Cleartext HTTP and Unix-socket shutdown now closes idle keep-alive and h2c
-  connections immediately while still draining in-flight exchanges.
-- WebUI downloads truncate on restart, validate the selected partial file
-  before resuming, and recover from an unsatisfiable range; `/events` always
-  uses the streaming proxy client; registration hashing no longer holds the
-  auth database lock; the instances file is created owner-only; and HEAD /
-  OPTIONS no longer require write access.
-- Continuous-batching and hot-reload lifecycle hardening, plus tighter wire
-  ownership on the engine hot path.
-
-### Changed
-
-- Documentation now states the real worker crash policy: a crash marks the slot
-  dead and routes around it without an automatic respawn; setting
-  `health_check_kill_threshold > 0` is the opt-in kill-and-respawn self-healing
-  path. See [architecture](docs/architecture.md) and the
-  [Rust worker guide](docs/rust-worker.md).
-- Workspace license metadata is unified on MIT; `tools/check_workspace.py` now
-  verifies the Cargo workspace and `pyproject.toml` licenses agree.
-- The release workflow gates GitHub Release and PyPI publishing on the
-  same-workflow Rust, flaky, Python, and protobuf generation checks in addition
-  to wheel builds.
-
-## [0.9.0] — release candidate (not yet published)
-
-Tagged as `v0.9.0-rc0`, `v0.9.0-rc1`, and `v0.9.0-rc2`. The final `0.9.0`
-release has not been published.
+First stable release on the 0.9.0 line. It includes every fix landed after
+`v0.9.0-rc2`.
 
 ### Breaking changes
 
@@ -134,9 +79,53 @@ The complete old → new reference is in
 - The benchmark CLI defaults to the Rust engine when the packaged binary is
   available and the selected mode is supported, falling back to Python
   otherwise.
+- Documentation now states the real worker crash policy: a crash marks the slot
+  dead and routes around it without an automatic respawn; setting
+  `health_check_kill_threshold > 0` is the opt-in kill-and-respawn self-healing
+  path. See [architecture](docs/architecture.md) and the
+  [Rust worker guide](docs/rust-worker.md).
+- Workspace license metadata is unified on MIT; `tools/check_workspace.py` now
+  verifies the Cargo workspace and `pyproject.toml` licenses agree.
+- The release workflow gates GitHub Release and PyPI publishing on the
+  same-workflow Rust, flaky, Python, and protobuf generation checks in addition
+  to wheel builds.
 
 ### Fixed
 
+- Worker runtime stream lifecycle: stream-task panics are contained at the
+  task boundary instead of unwinding the runtime, stream termination has a
+  single owner, and a finished stream releases its slot cleanly.
+- Bidi command buffering no longer drops frames silently: the session
+  channel tolerates the full reorder buffer, overflow becomes one explicit
+  terminal error, close observes a poisoned buffer, and concurrent flushes
+  keep socket receive order.
+- A clean bidi close completes even when the model retains a `BidiSender`
+  clone, and preserves output queued by `on_close`.
+- Python worker request handling: failed requests now clean up their state,
+  and custom-route handling is offloaded so it cannot stall the inference loop.
+- Custom route streams honor client cancellation in both worker runtimes;
+  custom asynchronous stream sources (including SDK `close()` coroutines) are
+  closed deterministically, and `Response.background` now runs after the
+  response is actually sent.
+- Continuous batching stops cleanly with active sequences: the step thread is
+  joined before teardown, the event loop is closed by its owning thread, and
+  the ZeroMQ socket has a single-threaded I/O owner.
+- A single-worker rolling recycle waits for its replacement (or fails fast with
+  a retryable 503) instead of sending into a draining peer, and graceful drain
+  accounting can no longer miss a submission that already selected the queue.
+- Unknown explicit versions and canary-pin misses are gated behind the
+  unknown-model authentication response on every inference transport, and
+  unstructured worker exception text is sanitized on streaming responses the
+  same way as on unary responses.
+- Cleartext HTTP and Unix-socket shutdown now closes idle keep-alive and h2c
+  connections immediately while still draining in-flight exchanges.
+- WebUI downloads truncate on restart, validate the selected partial file
+  before resuming, and recover from an unsatisfiable range; `/events` always
+  uses the streaming proxy client; registration hashing no longer holds the
+  auth database lock; the instances file is created owner-only; and HEAD /
+  OPTIONS no longer require write access.
+- Continuous-batching and hot-reload lifecycle hardening, plus tighter wire
+  ownership on the engine hot path.
 - Dependency advisories: `serde_json` and `webpki-roots` bumped past the
   published advisories.
 - Benchmark campaign profiles validate Rust engine combinations before a run;
