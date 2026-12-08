@@ -32,7 +32,9 @@ fn public_paths_and_constructors_are_stable() {
     let _protocol = ApiProtocol::Legacy;
 
     // Non-exhaustive error/status enums: a downstream match must carry a
-    // wildcard arm, and a known variant must not fall through to it.
+    // wildcard arm, and a known variant must not fall through to it. The
+    // wildcard arm is the contract under test, so `matches!` would hide it.
+    #[allow(clippy::match_like_matches_macro)]
     let matched = match worker_sdk::ErrorKind::Unavailable {
         worker_sdk::ErrorKind::Unavailable => true,
         _ => false,
