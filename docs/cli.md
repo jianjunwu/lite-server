@@ -177,7 +177,7 @@ lite-server benchmark --model <MODEL> [OPTIONS]
 | `--grace-period` | float | 30.0 | After the deadline, wait at most N seconds for in-flight requests to drain |
 | `--rate` | float | — | Constant arrival rate in req/s (open-loop); eliminates coordinated omission at the load generator |
 | `--processes` | int | 1 | Split the client across N OS processes (each its own event loop + connection pool, one core per process). Concurrency/requests are split evenly; `--rate` is divided by N. Raw samples are merged exactly in the parent |
-| `--engine` | python\|rust\|auto | python | Measurement engine: `rust` runs the `lite-server-bench` binary, `auto` uses it when available and falls back to Python. The Rust surface is unary HTTP/gRPC, SSE/WS streams, and bidi over ws/grpc/h2; it always uses a single process |
+| `--engine` | python\|rust\|auto | auto | Measurement engine: `rust` runs the `lite-server-bench` binary, `auto` uses it when available and the mode is supported, otherwise falls back to Python. The Rust surface is unary HTTP/gRPC, SSE/WS streams, and bidi over ws/grpc/h2; it always uses a single process |
 | `--latency-threshold` | float | — | During concurrency sweep, stop early when p99 exceeds MS |
 | `--payload` | string | `{"input": 1.0}` | Inline JSON request body |
 | `--payload-file` | path | — | JSON file with request body; repeatable, round-robin |
@@ -206,7 +206,7 @@ lite-server benchmark --model <MODEL> [OPTIONS]
 
 **Rust benchmark client** (`--engine rust|auto`):
 
-The Rust engine lives in the internal `crates/bench-client` crate (binary `lite-server-bench`). It is not shipped in the Python wheel; build it with `cargo build -p bench-client --release`, put it on `PATH`, or set `LITESERVER_BENCH_BIN`. `--engine auto` falls back to Python when the binary is absent or the selected mode is outside its surface. `--engine rust` is a hard error instead.
+The Rust engine lives in the internal `crates/bench-client` crate (binary `lite-server-bench`). Release wheels ship the platform-matched binary as package data and install a `lite-server-bench` console script; source/editable installs use `cargo build -p bench-client --release`. Resolution order is `LITESERVER_BENCH_BIN`, the wheel-packaged binary, `PATH`, then the repository's `target/release` / `target/debug` outputs. `--engine auto` (the default) falls back to Python when the binary is absent or the selected mode is outside its surface. `--engine rust` is a hard error instead.
 
 - Covered: unary HTTP, unary gRPC, SSE streams, WebSocket streams, and bidi sessions over WebSocket, gRPC, and h2 (including the h2 LPM framing).
 - Not covered by the Rust engine: `--payload-random`, `--processes > 1`, remote tokenizer ids (a local tokenizer file is required), h2/grpc *streaming* (StreamInfer), and `--transport grpc` unary benchmark paths exposed only through streaming flags.
@@ -422,7 +422,7 @@ Resource metrics are generic (CPU/RAM, non-GPU) via the Prometheus
 | `--duration` | float | 30.0 | Trial duration in seconds |
 | `--requests` | int | — | Run exactly N requests per trial (mutually exclusive with `--duration`) |
 | `--processes` | int | 1 | Split each trial's client across N OS processes; the worker pool is created once and reused across every trial (benchmark passthrough; see `benchmark --processes`). Requires the Python engine |
-| `--engine` | python\|rust\|auto | python | Measurement engine for each trial; `rust` uses the `lite-server-bench` binary for the covered transports and requires `--processes 1` |
+| `--engine` | python\|rust\|auto | auto | Measurement engine for each trial; `rust` uses the `lite-server-bench` binary for the covered transports and requires `--processes 1` |
 | `--export` | dir | — | Write per-trial JSON checkpoints + summary.json + report.md to DIR |
 | `--resume` | dir | — | Re-analyze a complete checkpoint with new constraints, or continue an interrupted run (campaign hash must match) |
 | `--reload-timeout` | float | 120.0 | Seconds to wait for Ready after ReloadModel |

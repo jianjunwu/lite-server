@@ -91,11 +91,11 @@ def main(argv=None):
                                    "process); raw samples are merged exactly in the "
                                    "parent")
     bench_parser.add_argument("--engine", choices=["auto", "python", "rust"],
-                              default="python",
-                              help="Benchmark engine: auto uses the Rust binary when "
-                                   "available for unary HTTP, SSE/WS streaming, or "
-                                   "bidi over ws/grpc/h2 and falls back to Python "
-                                   "(default: python)")
+                              default="auto",
+                              help="Benchmark engine: auto uses the packaged or "
+                                   "locally built Rust binary for unary HTTP, "
+                                   "SSE/WS streaming, or bidi over ws/grpc/h2 and "
+                                   "falls back to Python (default: auto)")
     bench_parser.add_argument("--latency-threshold", type=float, default=None,
                               help="During concurrency sweep, stop early when p99 "
                                    "exceeds MS milliseconds (perf_analyzer convention)")
@@ -315,10 +315,11 @@ def main(argv=None):
                                 help="Split each trial's client across N OS processes "
                                      "(benchmark passthrough)")
     profile_parser.add_argument("--engine", choices=["auto", "python", "rust"],
-                                default="python",
-                                help="Benchmark engine: auto uses the Rust binary when "
-                                     "available for unary HTTP or SSE streaming and "
-                                     "falls back to Python (default: python)")
+                                default="auto",
+                                help="Benchmark engine: auto uses the packaged or "
+                                     "locally built Rust binary when the mode is "
+                                     "supported and falls back to Python "
+                                     "(default: auto)")
     profile_parser.add_argument("--grace-period", type=float, default=30.0)
     profile_parser.add_argument("--goodput", default=None, metavar="EXPR",
                                 help="SLO expression, e.g. 'ttft:500 tpot:50 e2el:2000'")
