@@ -275,7 +275,7 @@ jobs:
               curl -fsSL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-${PB_ARCH}.zip"
               unzip -oq /tmp/protoc.zip -d /opt/protoc && /opt/protoc/bin/protoc --version
               rustup show
-              bash tools/stage_bench_binary.sh
+              bash tools/stage_bench_binary.sh ${{ matrix.target }}
             interpreter: /opt/miniconda/bin/python3.10
           # Linux aarch64
           - os: ubuntu-24.04
@@ -290,7 +290,7 @@ jobs:
               curl -fsSL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-${PB_ARCH}.zip"
               unzip -oq /tmp/protoc.zip -d /opt/protoc && /opt/protoc/bin/protoc --version
               rustup show
-              bash tools/stage_bench_binary.sh
+              bash tools/stage_bench_binary.sh ${{ matrix.target }}
             interpreter: python3.10
           # macOS x86_64 (disabled: macos-13 runner scarce)
           # - os: macos-13
