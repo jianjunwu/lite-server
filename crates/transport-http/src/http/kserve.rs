@@ -7,11 +7,14 @@
 //! adapter.
 
 use crate::error::AppError;
+use crate::http::api_error::ProtocolError;
 use crate::http::handlers::RequestBody;
 use crate::http::protocol_adapter::render_protocol_response;
 use crate::protocol::kserve_codec::{
-    encode_binary_output, parse_binary_output_request_head, BinaryOutputRequest,
+    encode_binary_output, is_kserve_envelope, parameters::scheduling_parameters,
+    parse_binary_output_request_head, parse_binary_output_request_value, BinaryOutputRequest,
 };
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use serde_json::Value;
 
@@ -19,21 +22,128 @@ use serde_json::Value;
 /// proto layer; this is a guardrail only).
 const CONVERT_BODY_LIMIT: usize = 512 * 1024 * 1024;
 
-/// Parse the `binary_data_output` feature out of a request body.
-pub(crate) fn parse_binary_output_request(
+/// KServe unary ingress preparation, run once per unary request before the
+/// deadline / hint / wire-meta readers see the headers: scheduling
+/// parameters from the request head are injected into the owned header map
+/// (an existing header always wins), then the `binary_data_output` response
+/// feature is parsed. The JSON head is decoded once and shared by both
+/// readers, so adding scheduling aliases does not double unary codec work.
+/// A non-KServe protocol is a no-op (zero cost off the KServe path). Returns
+/// the response-conversion request, if any.
+pub(crate) fn prepare_unary_request(
+    protocol: crate::protocol::ApiProtocol,
     body: &RequestBody,
+    headers: &mut HeaderMap,
     model_name: &str,
     model_version: Option<String>,
 ) -> Option<BinaryOutputRequest> {
-    let head: Option<&[u8]> = match body {
+    if protocol != crate::protocol::ApiProtocol::Kserve {
+        return None;
+    }
+    let head = request_json_head(body)?;
+    let Ok(value) = serde_json::from_slice::<Value>(head) else {
+        return None;
+    };
+    if !is_kserve_envelope(&value) {
+        return None;
+    }
+    inject_scheduling_headers(&value, headers);
+    parse_binary_output_request_value(&value, model_name, model_version)
+}
+
+/// Unary egress counterpart of [`prepare_unary_request`]: run the
+/// `binary_data_output` response conversion when the request asked for it.
+pub(crate) async fn finalize_unary_response(
+    resp: Response,
+    binary_output: Option<BinaryOutputRequest>,
+    protocol: crate::protocol::ApiProtocol,
+) -> Result<Response, ProtocolError> {
+    match binary_output {
+        Some(req) => convert_response(resp, &req)
+            .await
+            .map_err(|error| ProtocolError { error, protocol }),
+        None => Ok(resp),
+    }
+}
+
+/// Map KServe `parameters` onto the scheduling headers the deadline,
+/// request-hint, and wire-meta readers already consume. Injection never
+/// overwrites: an explicit header is the operator-controlled, proxy-visible
+/// channel and stays authoritative over the request body. Malformed values
+/// were already dropped by the codec; a value that cannot become a legal
+/// header value is dropped here. The body is never rewritten.
+fn inject_scheduling_headers(head: &Value, headers: &mut HeaderMap) {
+    let params = scheduling_parameters(head);
+    if params.is_empty() {
+        return;
+    }
+    if let Some(micros) = params.timeout_micros {
+        if let Some(value) = timeout_header_value(micros) {
+            insert_absent(headers, crate::deadline::HTTP_TIMEOUT_HEADER, value);
+        }
+    }
+    if let Some(priority) = params.priority {
+        if let Some(value) = triton_priority_header_value(priority) {
+            insert_absent(headers, "x-lite-priority", value);
+        }
+    }
+    if let Some(sequence_id) = params.sequence_id {
+        // A string that cannot legally appear in a header value is ignored.
+        if let Ok(value) = HeaderValue::from_str(&sequence_id) {
+            insert_absent(headers, "x-sequence-id", value);
+        }
+    }
+}
+
+fn insert_absent(headers: &mut HeaderMap, name: &'static str, value: HeaderValue) {
+    if !headers.contains_key(name) {
+        headers.insert(name, value);
+    }
+}
+
+/// Triton timeout microseconds → the relative-seconds float
+/// `x-lite-timeout` carries. Integer arithmetic keeps the conversion exact
+/// (1µs = "0.000001") and safe across the whole positive int64 range.
+fn timeout_header_value(micros: i64) -> Option<HeaderValue> {
+    let secs = micros / 1_000_000;
+    let frac = micros % 1_000_000;
+    HeaderValue::from_str(&format!("{secs}.{frac:06}")).ok()
+}
+
+/// Triton priority (non-negative, smaller = more urgent) → the internal
+/// queue priority (higher dispatches first, client values clamped ≤ 0).
+/// Triton 0 and 1 collapse onto the internal default 0 — nothing to inject.
+/// 2 and above map to `-(priority - 1)`, saturating at `i32::MIN`, so larger
+/// Triton values queue strictly behind smaller ones while an unauthenticated
+/// client can still only deprioritize itself, never preempt default traffic.
+fn triton_priority_header_value(priority: i64) -> Option<HeaderValue> {
+    if priority < 2 {
+        return None;
+    }
+    // 1 - priority cannot overflow: priority >= 2 keeps it in [i32::MIN, -1]
+    // after the clamp, and even i64::MAX stays above i64::MIN.
+    let internal = (1 - priority).max(i64::from(i32::MIN));
+    HeaderValue::from_str(&internal.to_string()).ok()
+}
+
+fn request_json_head(body: &RequestBody) -> Option<&[u8]> {
+    match body {
         RequestBody::Json(bytes) => Some(bytes.as_ref()),
         RequestBody::TritonBinary {
             body,
             json_head_len,
         } => Some(&body[..*json_head_len]),
         RequestBody::Raw(..) => None,
-    };
-    parse_binary_output_request_head(head, model_name, model_version)
+    }
+}
+
+/// Parse the `binary_data_output` feature out of a request body.
+pub(crate) fn parse_binary_output_request(
+    body: &RequestBody,
+    model_name: &str,
+    model_version: Option<String>,
+) -> Option<BinaryOutputRequest> {
+    parse_binary_output_request_head(request_json_head(body), model_name, model_version)
 }
 
 /// Whether the request carries a binary-output flag (SSE rejects the combo).
@@ -159,6 +269,202 @@ mod tests {
         };
         let r = parse_binary_output_request(&tb, "m1", None).expect("head flag must parse");
         assert_eq!(r.binary_outputs.as_deref(), Some(&["o1".to_string()][..]));
+    }
+
+    // ===== Scheduling parameter injection =====
+
+    fn injected(head: &str, headers: &mut HeaderMap) {
+        let value = serde_json::from_str(head).unwrap();
+        inject_scheduling_headers(&value, headers);
+    }
+
+    fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    #[test]
+    fn timeout_micros_render_as_exact_decimal_seconds() {
+        let mut headers = HeaderMap::new();
+        injected(
+            r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"timeout":1}}"#,
+            &mut headers,
+        );
+        assert_eq!(
+            header(&headers, "x-lite-timeout"),
+            Some("0.000001"),
+            "1us must convert exactly"
+        );
+
+        let mut headers = HeaderMap::new();
+        injected(r#"{"parameters":{"timeout":2500000}}"#, &mut headers);
+        assert_eq!(header(&headers, "x-lite-timeout"), Some("2.500000"));
+
+        let mut headers = HeaderMap::new();
+        injected(
+            &format!(r#"{{"parameters":{{"timeout":{}}}}}"#, i64::MAX),
+            &mut headers,
+        );
+        let rendered = header(&headers, "x-lite-timeout").expect("large timeout injected");
+        assert_eq!(rendered, "9223372036854.775807");
+        let secs: f64 = rendered.parse().expect("header parses as seconds");
+        assert!(secs.is_finite() && secs > 0.0);
+        // The engine deadline reader accepts it as a client-specified budget.
+        let deadline = crate::deadline::resolve_from_http(&headers, 0.0);
+        assert!(deadline.client_specified);
+        assert!(deadline.unix_ns.is_some());
+    }
+
+    #[test]
+    fn priority_maps_onto_the_lower_only_internal_range() {
+        let cases: [(i64, Option<&str>); 5] = [
+            (0, None),
+            (1, None),
+            (2, Some("-1")),
+            (3, Some("-2")),
+            (i64::MAX, Some("-2147483648")),
+        ];
+        for (priority, expected) in cases {
+            let mut headers = HeaderMap::new();
+            injected(
+                &format!(r#"{{"parameters":{{"priority":{priority}}}}}"#),
+                &mut headers,
+            );
+            assert_eq!(
+                header(&headers, "x-lite-priority"),
+                expected,
+                "triton priority {priority}"
+            );
+            if let Some(value) = expected {
+                let internal: i32 = value.parse().unwrap();
+                assert!(
+                    internal <= 0,
+                    "a body parameter must never preempt default traffic"
+                );
+                // The hint reader and the queue's clamp both accept the value.
+                let hints = crate::request_context::RequestHints::from_http(&headers);
+                assert_eq!(hints.priority, Some(internal));
+            }
+        }
+    }
+
+    #[test]
+    fn sequence_id_string_and_number_become_the_affinity_header() {
+        let mut headers = HeaderMap::new();
+        injected(r#"{"parameters":{"sequence_id":"seq-a"}}"#, &mut headers);
+        assert_eq!(header(&headers, "x-sequence-id"), Some("seq-a"));
+
+        let mut headers = HeaderMap::new();
+        injected(r#"{"parameters":{"sequence_id":42}}"#, &mut headers);
+        assert_eq!(header(&headers, "x-sequence-id"), Some("42"));
+
+        // Header-illegal strings and absent-equivalents inject nothing.
+        for head in [
+            r#"{"parameters":{"sequence_id":"bad\nvalue"}}"#,
+            r#"{"parameters":{"sequence_id":""}}"#,
+            r#"{"parameters":{"sequence_id":0}}"#,
+        ] {
+            let mut headers = HeaderMap::new();
+            injected(head, &mut headers);
+            assert_eq!(header(&headers, "x-sequence-id"), None, "head {head}");
+        }
+    }
+
+    #[test]
+    fn an_existing_header_always_wins_over_the_body() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-lite-timeout", HeaderValue::from_static("30"));
+        headers.insert("x-lite-priority", HeaderValue::from_static("-7"));
+        headers.insert("x-sequence-id", HeaderValue::from_static("hdr"));
+        injected(
+            r#"{"parameters":{"timeout":1,"priority":3,"sequence_id":"body"}}"#,
+            &mut headers,
+        );
+        assert_eq!(header(&headers, "x-lite-timeout"), Some("30"));
+        assert_eq!(header(&headers, "x-lite-priority"), Some("-7"));
+        assert_eq!(header(&headers, "x-sequence-id"), Some("hdr"));
+    }
+
+    #[test]
+    fn injection_reads_the_triton_binary_head_and_leaves_the_body_untouched() {
+        let head = r#"{"inputs":[{"name":"a","shape":[2],"datatype":"FP32","parameters":{"binary_data_size":8}}],"parameters":{"timeout":1000000,"sequence_id":"bin"}}"#;
+        let mut body_bytes = head.as_bytes().to_vec();
+        body_bytes.extend_from_slice(&[7u8; 8]);
+        let body = RequestBody::TritonBinary {
+            body: Bytes::from(body_bytes.clone()),
+            json_head_len: head.len(),
+        };
+        let mut headers = HeaderMap::new();
+        let _ = prepare_unary_request(
+            crate::protocol::ApiProtocol::Kserve,
+            &body,
+            &mut headers,
+            "m1",
+            None,
+        );
+        assert_eq!(header(&headers, "x-lite-timeout"), Some("1.000000"));
+        assert_eq!(header(&headers, "x-sequence-id"), Some("bin"));
+        assert_eq!(
+            body.bytes().as_ref(),
+            body_bytes.as_slice(),
+            "the request body must never be rewritten"
+        );
+    }
+
+    #[test]
+    fn raw_bodies_and_parameter_free_heads_inject_nothing() {
+        let mut headers = HeaderMap::new();
+        let raw = RequestBody::Raw(
+            Bytes::from_static(b"\x01\x02"),
+            "application/octet-stream".into(),
+        );
+        let plain = RequestBody::Json(Bytes::from_static(
+            br#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}]}"#,
+        ));
+        for body in [&raw, &plain] {
+            let _ = prepare_unary_request(
+                crate::protocol::ApiProtocol::Kserve,
+                body,
+                &mut headers,
+                "m1",
+                None,
+            );
+        }
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn prepare_unary_request_combines_injection_and_binary_output_parsing() {
+        let body = RequestBody::Json(Bytes::from_static(
+            br#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true,"sequence_id":"combo"}}"#,
+        ));
+        let mut headers = HeaderMap::new();
+        let binary = prepare_unary_request(
+            crate::protocol::ApiProtocol::Kserve,
+            &body,
+            &mut headers,
+            "m1",
+            None,
+        )
+        .expect("binary flag parses");
+        assert!(binary.binary_outputs.is_none());
+        assert_eq!(header(&headers, "x-sequence-id"), Some("combo"));
+    }
+
+    #[test]
+    fn prepare_unary_request_is_a_no_op_off_the_kserve_path() {
+        let body = RequestBody::Json(Bytes::from_static(
+            br#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true,"sequence_id":"combo"}}"#,
+        ));
+        let mut headers = HeaderMap::new();
+        let binary = prepare_unary_request(
+            crate::protocol::ApiProtocol::Legacy,
+            &body,
+            &mut headers,
+            "m1",
+            None,
+        );
+        assert!(binary.is_none(), "non-KServe requests arm no conversion");
+        assert!(headers.is_empty(), "non-KServe requests inject nothing");
     }
 
     // ===== Encoding =====

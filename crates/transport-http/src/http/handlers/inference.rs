@@ -1,6 +1,7 @@
 use super::*;
 use crate::application::ir::ProtocolCodec;
 use crate::http::context::{HttpContext, HttpProtocolHint};
+use crate::http::kserve::{finalize_unary_response, prepare_unary_request};
 use crate::http::state::AppState;
 use crate::registry::types::ModelType;
 use crate::request_context::{ProtocolHint, RequestContext};
@@ -272,7 +273,7 @@ pub async fn run_infer(
     model_name: String,
     version: Option<String>,
     route: String,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: RequestBody,
     cx: RequestContext,
     hint: ProtocolHint,
@@ -292,14 +293,13 @@ pub async fn run_infer(
     // Envelope resolution runs only when the header pre-filter is absent; a
     // strong header signal short-circuits, keeping binary/raw paths free.
     let protocol = crate::protocol::detect::resolve(hint.0, &body.bytes());
-    // A KServe request with the binary_data_output flag switches on
-    // response conversion. Off by default (zero cost off the KServe path); the
-    // double condition prevents a collision with a model's own schema.
-    let binary_output = if protocol == crate::protocol::ApiProtocol::Kserve {
-        crate::http::kserve::parse_binary_output_request(&body, &model_name, version.clone())
-    } else {
-        None
-    };
+    // KServe unary ingress preparation (a no-op off the KServe path):
+    // scheduling parameters from the request head are injected into the
+    // owned headers (an explicit header always wins) BEFORE the deadline,
+    // hint, and wire-meta readers in do_infer, and the binary_data_output
+    // response conversion is armed.
+    let binary_output =
+        prepare_unary_request(protocol, &body, &mut headers, &model_name, version.clone());
     let resp = do_infer(
         state,
         model_name,
@@ -313,12 +313,7 @@ pub async fn run_infer(
     )
     .await
     .map_err(|error| ProtocolError { error, protocol })?;
-    if let Some(req) = binary_output {
-        return crate::http::kserve::convert_response(resp, &req)
-            .await
-            .map_err(|error| ProtocolError { error, protocol });
-    }
-    Ok(resp)
+    finalize_unary_response(resp, binary_output, protocol).await
 }
 /// Typed OpenAI unary entry point.
 ///

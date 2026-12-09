@@ -13,7 +13,10 @@
 /// - `direct_worker_id` pins dispatch to one worker.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RequestHints {
-    /// Scheduling priority (lower = higher priority).
+    /// Scheduling priority. Internally a LARGER value dispatches first
+    /// (ties FIFO); client-supplied values are clamped to <= 0 at the queue,
+    /// so an unauthenticated client can only deprioritize itself behind the
+    /// default (0) traffic, never preempt it.
     pub priority: Option<i32>,
     /// Generic content-affinity key. `sequence_id` is its special case; when
     /// both are present the explicit `sequence_id` wins.

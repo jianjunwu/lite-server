@@ -54,7 +54,7 @@ exercise:
 - Only after both evaluations conclude does the HTTP surface change:
   populated metadata is already conformant, and `sequence_start`/`sequence_end`
   request parameters would join the KServe parameters surface (see
-  [the scheduling parameters proposal](2026-12-09-kserve-scheduling-parameters.md))
+  [the scheduling parameters note](../../implemented/feature/2026-12-09-kserve-scheduling-parameters.md))
   with a `sequence` extension claim only when the semantics actually exist.
 
 ## Alternatives considered

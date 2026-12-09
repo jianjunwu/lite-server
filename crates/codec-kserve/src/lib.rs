@@ -7,6 +7,7 @@
 //! these pure functions.
 
 pub mod error;
+pub mod parameters;
 pub mod render;
 
 use crate::error::CodecError;
@@ -351,6 +352,38 @@ pub fn parse_binary_output_request_head(
     let Ok(v) = serde_json::from_slice::<Value>(json_head) else {
         return None;
     };
+    if !is_kserve_envelope(&v) {
+        return None;
+    }
+    parse_binary_output_request_value(&v, model_name, model_version)
+}
+
+/// Value-level counterpart of [`KserveCodec::detect_body`] for callers that
+/// already decoded the head. Null fields are incomplete, matching the
+/// `Option<RawValue>` probe exactly.
+pub fn is_kserve_envelope(value: &Value) -> bool {
+    let complete = |input: &Value| {
+        ["name", "shape", "datatype"]
+            .iter()
+            .all(|key| input.get(*key).is_some_and(|v| !v.is_null()))
+    };
+    value
+        .get("inputs")
+        .and_then(Value::as_array)
+        .is_some_and(|inputs| !inputs.is_empty() && inputs.iter().all(complete))
+}
+
+/// Parse `binary_data_output` from an already-decoded KServe envelope.
+///
+/// The caller has already established the envelope shape. Sharing this
+/// value-level entry point lets the unary adapter read scheduling parameters
+/// and binary-output flags from one JSON parse instead of decoding the head
+/// twice on every request.
+pub fn parse_binary_output_request_value(
+    v: &Value,
+    model_name: &str,
+    model_version: Option<String>,
+) -> Option<BinaryOutputRequest> {
     let top_flag = v
         .get("parameters")
         .and_then(|p| p.get("binary_data_output"))
@@ -698,6 +731,25 @@ mod tests {
         assert!(!KSERVE_CODEC.detect_body(br#"{"inputs":[{"name":"x","shape":[1]}]}"#));
         assert!(!KSERVE_CODEC.detect_body(br#"{"input":21}"#));
         assert!(!KSERVE_CODEC.detect_body(b"not-json"));
+    }
+
+    #[test]
+    fn value_envelope_probe_matches_the_byte_probe() {
+        for head in [
+            &br#"{"inputs":[{"name":"x","shape":[1],"datatype":"FP32"}]}"#[..],
+            &br#"{"inputs":[]}"#[..],
+            &br#"{"inputs":[{"name":"x","shape":[1]}]}"#[..],
+            &br#"{"inputs":[{"name":null,"shape":[1],"datatype":"FP32"}]}"#[..],
+            &br#"{"inputs":[{"name":"x","shape":null,"datatype":"FP32"}]}"#[..],
+            &br#"{"input":21}"#[..],
+        ] {
+            let value: Value = serde_json::from_slice(head).unwrap();
+            assert_eq!(
+                is_kserve_envelope(&value),
+                KSERVE_CODEC.detect_body(head),
+                "value probe must match byte probe for {head:?}"
+            );
+        }
     }
 
     #[test]

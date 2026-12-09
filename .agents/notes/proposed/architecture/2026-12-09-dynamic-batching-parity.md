@@ -30,7 +30,7 @@ covering:
 - **Semantic gaps.** Whether the queue honors a strict latency bound
   (`max_queue_delay_microseconds` semantics), how batch formation interacts
   with the priority rules from
-  [the scheduling parameters proposal](../feature/2026-12-09-kserve-scheduling-parameters.md),
+  [the scheduling parameters note](../../implemented/feature/2026-12-09-kserve-scheduling-parameters.md),
   and what happens at batch-size boundaries under mixed-version traffic.
 - **Guarantee gaps.** Whether anything like `GUARANTEED_SUCCESS` (never
   reject a request the scheduler accepted) maps onto lite-server's admission

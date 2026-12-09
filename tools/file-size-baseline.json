@@ -67,7 +67,7 @@
     },
     "crates/transport-http/src/http/handlers/inference.rs": {
       "expires": "0.10.0",
-      "lines": 1408,
+      "lines": 1401,
       "owner": "H8a"
     },
     "crates/transport-http/src/http/handlers/mod.rs": {

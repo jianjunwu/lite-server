@@ -9,6 +9,7 @@ from the reference protocols, for ecosystem clients to compare against.
 - [Content-Type Dispatch](#content-type-dispatch)
 - [Raw Bytes / Tensor Requests](#raw-bytes--tensor-requests)
 - [Triton Binary Tensor Data Extension](#triton-binary-tensor-data-extension)
+- [Scheduling Parameters](#scheduling-parameters)
 - [openai-compact](#openai-compact)
 - [Model Statistics](#model-statistics)
 - [Known Deviations from KServe V2 / Triton](#known-deviations-from-kserve-v2--triton)
@@ -257,6 +258,55 @@ def encode_response(self, output, ctx):
     return build_response({"output0": output}, request_id=ctx.meta.request_id)
 ```
 
+## Scheduling Parameters
+
+Unary `/v2/models/{name}/infer` (and the `/generate` alias) honors the
+scheduling controls Triton clients place in the request's top-level
+`parameters` object — both in a plain JSON envelope and in the JSON head of
+a Triton Binary request:
+
+| `parameters` field | Type | Maps to | Semantics |
+|---|---|---|---|
+| `timeout` | int64, **microseconds** | `x-lite-timeout` (relative seconds, float) | Per-request deadline budget: `1` = 1µs = `0.000001` s. Must be positive; zero/negative values are ignored. |
+| `priority` | int64, non-negative | `x-lite-priority` (internal queue priority) | See the mapping below. |
+| `sequence_id` | string or uint64 | `x-sequence-id` | Cross-request worker affinity. Empty string and `0` mean absent; a uint64 is rendered to its decimal string. |
+
+Rules:
+
+- **An explicit header always wins.** A parameter is only mapped when the
+  corresponding header is absent — headers are the operator-controlled,
+  proxy-visible channel and stay authoritative over the request body.
+- **Best-effort, never a rejection.** A field of the wrong JSON type, out of
+  range, or unrepresentable as a header value is ignored (that hint is
+  absent); the request itself is processed normally.
+- **Unary only.** Streaming endpoints, batch dispatch, and gRPC are
+  unchanged; the parameters are read exactly where the equivalent headers
+  are read (deadline resolution, request hints, and the worker wire
+  metadata), so the body parameter and the header behave identically
+  downstream.
+- The `/v2` server metadata `extensions` list declares `parameters`.
+  `schedule_policy` and `sequence` are **not** declared: the queue policy is
+  not client-configurable and `sequence_start`/`sequence_end` state-machine
+  semantics do not exist (only routing affinity), so advertising either
+  would be a false claim.
+
+**Priority mapping (safety deviation).** Triton orders priority with
+*smaller = more urgent* and supports multiple levels; the internal queue
+dispatches *larger first* and clamps client-supplied values to ≤ 0 so an
+unauthenticated client can only deprioritize itself, never preempt default
+traffic. The mapping collapses Triton's two highest levels onto the default
+and saturates the rest downward:
+
+| Triton `priority` | Internal priority | Effect |
+|---|---|---|
+| 0 or 1 | 0 (default) | plain FIFO with default traffic |
+| 2 | −1 | behind default traffic |
+| 3 | −2 | behind priority 2 |
+| … | `-(priority - 1)`, saturating at `i32::MIN` | strictly behind smaller values |
+
+Full Triton priority-level semantics are not claimed — the table above is
+the contract.
+
 ## openai-compact
 
 OpenAI API-compatible compact subset, 5 endpoints (root `/v1`):
@@ -390,6 +440,7 @@ HTTP protocols, for ecosystem clients to compare against.
 | ⑧a | **built-in `generate`/`generate_stream` shadow same-named custom `@route`** | These paths are built-in routes; a model declaring a custom `@route` named `generate` / `generate_stream` no longer reaches the fallback dispatcher on those paths. Rename the custom route if you relied on it. |
 | ⑨ | **`/v1/rerank` not implemented** | Not an OpenAI API (KServe's own extension); openai-compact is exactly 5 endpoints (chat/completions/embeddings/models/models/{model}). |
 | ⑩ | **translation layer lives on the worker side** | The server thin-forwards /v1 (body parsed only for `model`/`stream` routing+demux and SSE frame encoding); chat request parsing / completion·chunk·embeddings construction live in the worker-side helper `lite_server/helpers/openai.py` (chat→tensor is model semantics; the server cannot translate generically). |
+| ⑪ | **request `parameters` priority is a lossy, lower-only mapping** | Triton priority levels collapse onto the internal lower-only client range: 0/1 merge into the default and 2+ saturate to `-(priority-1)`; full Triton priority-level semantics are not claimed. Unary-only; an explicit `x-lite-priority` header wins — see [Scheduling Parameters](#scheduling-parameters). |
 
 ## Body Size Limit
 

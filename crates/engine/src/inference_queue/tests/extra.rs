@@ -936,3 +936,28 @@ async fn batch_dispatch_sends_each_body_exactly_once() {
         );
     }
 }
+
+/// The KServe `parameters.priority` mapping lands on the queue's lower-only
+/// client range: default traffic (no header) dispatches first, and larger
+/// Triton priorities (mapped to strictly smaller internal values) queue
+/// strictly behind smaller ones.
+#[tokio::test]
+async fn kserve_mapped_priorities_queue_behind_default_traffic() {
+    let (tx, rx) = priority_channel(8);
+    let default = hint_item("default", meta_with_headers(&[]));
+    let triton_p2 = hint_item("triton-2", meta_with_headers(&[("x-lite-priority", "-1")]));
+    let triton_p3 = hint_item("triton-3", meta_with_headers(&[("x-lite-priority", "-2")]));
+    let p0 = item_priority(&default);
+    let p2 = item_priority(&triton_p2);
+    let p3 = item_priority(&triton_p3);
+    assert!(
+        p0 > p2 && p2 > p3,
+        "mapped values must strictly decrease: {p0} {p2} {p3}"
+    );
+    tx.try_send(triton_p3, p3).unwrap();
+    tx.try_send(triton_p2, p2).unwrap();
+    tx.try_send(default, p0).unwrap();
+    assert_eq!(rx.recv().await.unwrap().uid, "default");
+    assert_eq!(rx.recv().await.unwrap().uid, "triton-2");
+    assert_eq!(rx.recv().await.unwrap().uid, "triton-3");
+}
