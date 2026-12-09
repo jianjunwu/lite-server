@@ -361,8 +361,8 @@ async fn batch_decode_early_only_short_circuits_that_item() {
     assert_eq!(normal, json!({"input": 2}));
     assert_eq!(
         results[0].as_ref().unwrap().headers.get("x-ctx"),
-        Some("callback"),
-        "the early item keeps the existing batch header merge"
+        None,
+        "batch items keep only their explicit headers (Python `_handle_batch`)"
     );
 }
 

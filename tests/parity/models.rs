@@ -468,10 +468,9 @@ async fn assert_early_return_parity(client: &reqwest::Client, base: &str, grpc_p
                     .await;
                     assert_eq!(responses.len(), items.len(), "{model}/{name} item count");
                     for item in responses {
-                        // Batch items carry the pipeline status ("Ok"), not
-                        // the HTTP-shaped status code: the runtimes already
-                        // differ on that numeric field for successful items,
-                        // independently of early return.
+                        // Batch items carry the pipeline status ("Ok"); the
+                        // HTTP-shaped status_code stays proto3-zero for a
+                        // normal item on both runtimes.
                         assert_eq!(
                             item.status.as_ref().map(|status| status.code.as_str()),
                             Some("Ok"),
@@ -491,6 +490,21 @@ async fn assert_early_return_parity(client: &reqwest::Client, base: &str, grpc_p
                                 actual,
                                 value.as_str(),
                                 "{model}/{name} item header {header}: {:?}",
+                                item.headers
+                            );
+                        }
+                        for header in expect["absent_headers"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                        {
+                            let header = header.as_str().expect("absent header name");
+                            assert!(
+                                !item
+                                    .headers
+                                    .iter()
+                                    .any(|(key, _)| key.eq_ignore_ascii_case(header)),
+                                "{model}/{name} item unexpectedly carries {header}: {:?}",
                                 item.headers
                             );
                         }

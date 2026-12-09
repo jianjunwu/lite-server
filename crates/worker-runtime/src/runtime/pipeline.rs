@@ -751,7 +751,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 match callback.before_decode_request(&mut request, ctx).await {
                     Ok(CallbackFlow::Continue) => {}
                     Ok(CallbackFlow::Respond(response)) => {
-                        short_circuit = Some(Ok(merge_ctx_headers(response, ctx)));
+                        // Python `_handle_batch` ships a successful item with
+                        // only its explicit response headers; ctx headers are
+                        // not merged into batch items.
+                        short_circuit = Some(Ok(response));
                         break;
                     }
                     Err(error) => {
@@ -768,7 +771,9 @@ impl<'a, B: Backend> Pipeline<'a, B> {
 
             match self.backend.decode_request(request, ctx).await {
                 Ok(StageOutcome::Early(response)) => {
-                    results[index] = Some(Ok(merge_ctx_headers(response, ctx)));
+                    // Python `_handle_batch` parity: batch items keep only
+                    // their explicit response headers.
+                    results[index] = Some(Ok(response));
                 }
                 Ok(StageOutcome::Value(mut input)) => {
                     let mut rejected = None;
@@ -776,7 +781,9 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                         match callback.after_decode_request(&mut input, ctx).await {
                             Ok(CallbackFlow::Continue) => {}
                             Ok(CallbackFlow::Respond(response)) => {
-                                rejected = Some(Ok(merge_ctx_headers(response, ctx)));
+                                // Python `_handle_batch` parity: batch items
+                                // keep only their explicit response headers.
+                                rejected = Some(Ok(response));
                                 break;
                             }
                             Err(error) => {

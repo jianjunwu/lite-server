@@ -153,6 +153,33 @@
           "x-early-return": "after_predict"
         }
       }
+    },
+    {
+      "name": "batch_before_decode",
+      "shape": "batch",
+      "headers": {
+        "x-early-hook": "before_decode_request"
+      },
+      "items": [
+        {
+          "input": 1
+        },
+        {
+          "input": 2
+        }
+      ],
+      "expect": {
+        "status": 200,
+        "body": {
+          "early": "before_decode_request"
+        },
+        "headers": {
+          "x-early-return": "before_decode_request"
+        },
+        "absent_headers": [
+          "x-callback-events"
+        ]
+      }
     }
   ]
 }
