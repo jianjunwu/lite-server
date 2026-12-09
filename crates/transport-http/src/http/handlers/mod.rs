@@ -353,6 +353,8 @@ pub mod upload_sessions;
 pub use upload_sessions::*;
 pub mod config;
 pub use config::*;
+pub mod config_active;
+pub use config_active::*;
 pub mod stats;
 pub use stats::*;
 pub mod logging;

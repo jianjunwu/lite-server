@@ -177,6 +177,12 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         // Admin: model version config read and merge-patch write
         .route("/v2/models/:model_name/versions/:version/config",
             get(model_version_config_handler).patch(model_version_config_patch_handler))
+        // Admin: unversioned config read resolves the ACTIVE version — a
+        // deliberate deviation from Triton's highest-numbered rule
+        // (docs/protocol.md ④). `config` is a reserved built-in tail: a
+        // same-named custom @route is shadowed, as on the versioned path.
+        // No unversioned PATCH — writes name their version explicitly.
+        .route("/v2/models/:model_name/config", get(model_config_active_handler))
         // Admin: effective server config read with source labels. No
         // model segment → access_log_target None → classify_http_path Admin
         // (fail-closed to loopback when access_control is unconfigured).
@@ -454,6 +460,7 @@ mod tests {
         ("/v2/models/m/versions/1/reload", &["POST"]),
         ("/v2/models/m/versions/1/activate", &["POST"]),
         ("/v2/models/m/versions/1/config", &["GET", "PATCH"]),
+        ("/v2/models/m/config", &["GET"]),
         ("/v2/models/m/routing", &["PUT"]),
         ("/v2/server/config", &["GET"]),
         ("/v2/logging", &["GET", "POST"]),
@@ -549,6 +556,14 @@ mod tests {
     async fn test_route_table_contract_default_features() {
         let app = create_routes(test_state(Config::default()));
         assert_route_table(&app, EXPECTED_ROUTES).await;
+
+        // The unversioned config path is read-only: writes stay on the
+        // explicit versioned route, so PATCH here is the standard 405.
+        assert_eq!(
+            status(&app, "PATCH", "/v2/models/m/config").await,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "no unversioned config PATCH may be mounted"
+        );
 
         // Negative probes: unmounted paths still hit the 404 fallback.
         for (method, path) in [
@@ -651,6 +666,8 @@ mod tests {
         assert_eq!(access_log_target("/v2/models/m/health"), None);
         assert_eq!(access_log_target("/v2/models/m/stats"), None);
         assert_eq!(access_log_target("/v2/models/m/versions/2/stats"), None);
+        assert_eq!(access_log_target("/v2/models/m/config"), None);
+        assert_eq!(access_log_target("/v2/models/m/versions/2/config"), None);
         assert_eq!(access_log_target("/v2/models/m/routing"), None);
         assert_eq!(access_log_target("/v2/models/m/versions"), None);
         assert_eq!(access_log_target("/v2/models/m/versions/2/ready"), None);

@@ -237,6 +237,8 @@ See [examples/README.md](examples/README.md) for learning path and usage details
 | GET | `/v2/models/{name}/versions/{v}/health` | Per-worker health status (specific version) |
 | GET | `/v2/models/{name}/stats` | Triton model statistics (all loaded versions) |
 | GET | `/v2/models/{name}/versions/{v}/stats` | Triton model statistics (specific version) |
+| GET | `/v2/models/{name}/config` | Active version's config.yaml (redacted, ETag; read-only) |
+| GET/PATCH | `/v2/models/{name}/versions/{v}/config` | Read / merge-patch a version's config.yaml |
 | GET | `/v2/models/{name}/compare` | Compare model versions |
 | DELETE | `/v2/models/{name}/versions/{v}` | Delete model version |
 | POST | `/v2/repository/models/{name}/versions/{v}/load` | Load model version |
@@ -262,7 +264,7 @@ See [examples/README.md](examples/README.md) for learning path and usage details
 | GET | `/metrics/timeline/{name}/versions/{v}` | Per-model-version metric timeline |
 | GET | `/metrics/alerts` | Alert rules and status |
 
-**Custom routes** declared with `@route` on `LitAPI` methods are served under `/v2/models/{name}/<tail>`. System tails (`infer`, `events`, `stream`, `ready`, `health`, `stats`, `reload`, `versions`, `compare`) are reserved and cannot be overridden. `livez`, `readyz`, `startupz` are root-level probes outside the model namespace, so they do not conflict with custom routes.
+**Custom routes** declared with `@route` on `LitAPI` methods are served under `/v2/models/{name}/<tail>`. System tails (`infer`, `events`, `stream`, `ready`, `health`, `stats`, `config`, `reload`, `versions`, `compare`) are reserved and cannot be overridden. `livez`, `readyz`, `startupz` are root-level probes outside the model namespace, so they do not conflict with custom routes.
 
 ## Configuration
 

@@ -566,8 +566,12 @@ pub fn access_log_target(path: &str) -> Option<(&str, Option<&str>)> {
         // versioned form is already Admin via the `["versions", ..]` arm.
         // `stats` (GET /v2/models/:m/stats, Triton model statistics) is the
         // same shape: a read-only ADMIN leaf that must never fall into the
-        // public inference class.
-        ["ready" | "health" | "routing" | "activate" | "compare" | "reload" | "stats"] => None,
+        // public inference class. So is `config` (GET /v2/models/:m/config,
+        // the active version's redacted config.yaml) — it exposes the model's
+        // configuration and must stay behind the admin fail-closed default.
+        ["ready" | "health" | "routing" | "activate" | "compare" | "reload" | "stats" | "config"] => {
+            None
+        }
         // Anything else under /v2/models/{m}/ is a custom @route tail.
         _ => Some((model, None)),
     }
@@ -973,6 +977,27 @@ mod tests {
         );
         assert_eq!(access_log_target("/v2/models/m/stats"), None);
         assert_eq!(access_log_target("/v2/models/m/versions/1/stats"), None);
+    }
+
+    // The model config endpoints are admin leaves like stats: classified as
+    // Inference they would be public under the unconfigured default and leak
+    // the model's (redacted) config.yaml to any caller. The bare form
+    // resolves the active version; the versioned form was already Admin via
+    // the `["versions", ..]` arm — both are pinned here.
+    #[test]
+    fn classify_config_is_admin_not_inference() {
+        use crate::access_control::classify_http_path;
+        assert_eq!(
+            classify_http_path("/v2/models/m/config"),
+            EndpointClass::Admin,
+            "bare /config must not fall into the public inference class"
+        );
+        assert_eq!(
+            classify_http_path("/v2/models/m/versions/1/config"),
+            EndpointClass::Admin
+        );
+        assert_eq!(access_log_target("/v2/models/m/config"), None);
+        assert_eq!(access_log_target("/v2/models/m/versions/1/config"), None);
     }
 
     // ===== admin_denies_non_loopback helper =====
