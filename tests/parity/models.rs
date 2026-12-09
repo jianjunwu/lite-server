@@ -372,6 +372,212 @@ async fn grpc_batch_items(port: u16, model: &str, items: Vec<bytes::Bytes>) -> V
         .collect()
 }
 
+/// Hook-level early return: both runtimes must stop the callback chain at the
+/// selected hook and return the same wire response. The fixture pins each
+/// shape (unary, stream, route, batch) on both runtimes.
+async fn assert_early_return_parity(client: &reqwest::Client, base: &str, grpc_port: u16) {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/early_return.json"))
+        .expect("early_return fixture is valid JSON");
+    for case in fixture["cases"].as_array().expect("fixture cases") {
+        let name = case["name"].as_str().expect("case name");
+        let expect = &case["expect"];
+        let expected_status = expect["status"].as_u64().expect("expect status") as u16;
+        match case["shape"].as_str().expect("case shape") {
+            "unary" => {
+                for model in ["py_echo", "rust_echo"] {
+                    let response = with_probe_headers(
+                        client
+                            .post(format!("{base}/v2/models/{model}/infer"))
+                            .json(&case["request"]["body"]),
+                        &case["request"]["headers"],
+                    )
+                    .send()
+                    .await
+                    .expect("early unary request");
+                    assert_eq!(
+                        response.status().as_u16(),
+                        expected_status,
+                        "{model}/{name} status"
+                    );
+                    assert_probe_headers(&response, &expect["headers"], model, name);
+                    let body: Value = response.json().await.expect("early unary body");
+                    assert_eq!(body, expect["body"], "{model}/{name} body");
+                }
+            }
+            "stream" => {
+                for model in ["py_echo", "rust_echo"] {
+                    let chunks = probe_stream(
+                        client,
+                        base,
+                        &format!("/v2/models/{model}/events"),
+                        &case["request"]["body"],
+                        &case["request"]["headers"],
+                    )
+                    .await;
+                    assert_eq!(
+                        Value::Array(chunks),
+                        expect["chunks"],
+                        "{model}/{name} stream chunks"
+                    );
+                }
+            }
+            "route" => {
+                for model in ["py_routes", "rust_routes"] {
+                    let path = case["request"]["path"]
+                        .as_str()
+                        .expect("route path")
+                        .replace("{model}", model);
+                    let response = with_probe_headers(
+                        client.get(format!("{base}{path}")),
+                        &case["request"]["headers"],
+                    )
+                    .send()
+                    .await
+                    .expect("early route request");
+                    assert_eq!(
+                        response.status().as_u16(),
+                        expected_status,
+                        "{model}/{name} status"
+                    );
+                    assert_probe_headers(&response, &expect["headers"], model, name);
+                    let body: Value = response.json().await.expect("early route body");
+                    assert_eq!(body, expect["body"], "{model}/{name} body");
+                }
+            }
+            "batch" => {
+                let items: Vec<bytes::Bytes> = case["items"]
+                    .as_array()
+                    .expect("batch items")
+                    .iter()
+                    .map(|item| bytes::Bytes::from(serde_json::to_vec(item).expect("item JSON")))
+                    .collect();
+                let mut headers = std::collections::HashMap::new();
+                for (header, value) in case["headers"].as_object().expect("batch headers") {
+                    headers.insert(
+                        header.clone(),
+                        value.as_str().expect("header value").to_string(),
+                    );
+                }
+                for model in ["py_echo", "rust_echo"] {
+                    let responses = grpc_batch_items_raw(
+                        grpc_port,
+                        model,
+                        items.clone(),
+                        headers.clone(),
+                    )
+                    .await;
+                    assert_eq!(responses.len(), items.len(), "{model}/{name} item count");
+                    for item in responses {
+                        // Batch items carry the pipeline status ("Ok"), not
+                        // the HTTP-shaped status code: the runtimes already
+                        // differ on that numeric field for successful items,
+                        // independently of early return.
+                        assert_eq!(
+                            item.status.as_ref().map(|status| status.code.as_str()),
+                            Some("Ok"),
+                            "{model}/{name} item status: {:?}",
+                            item.status
+                        );
+                        let body: Value =
+                            serde_json::from_slice(&item.data).expect("early batch item JSON");
+                        assert_eq!(body, expect["body"], "{model}/{name} item body");
+                        for (header, value) in expect["headers"].as_object().expect("headers") {
+                            let actual = item
+                                .headers
+                                .iter()
+                                .find(|(key, _)| key.eq_ignore_ascii_case(header))
+                                .map(|(_, value)| value.as_str());
+                            assert_eq!(
+                                actual,
+                                value.as_str(),
+                                "{model}/{name} item header {header}: {:?}",
+                                item.headers
+                            );
+                        }
+                    }
+                }
+            }
+            other => panic!("unknown early_return shape {other}"),
+        }
+    }
+}
+
+fn with_probe_headers(
+    mut request: reqwest::RequestBuilder,
+    headers: &Value,
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers.as_object().into_iter().flatten() {
+        request = request.header(name, value.as_str().expect("header value"));
+    }
+    request
+}
+
+fn assert_probe_headers(
+    response: &reqwest::Response,
+    expected: &Value,
+    model: &str,
+    case: &str,
+) {
+    for (name, value) in expected.as_object().expect("expect headers") {
+        assert_eq!(
+            response.headers().get(name).and_then(|value| value.to_str().ok()),
+            value.as_str(),
+            "{model}/{case} header {name}"
+        );
+    }
+}
+
+async fn probe_stream(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: &Value,
+    headers: &Value,
+) -> Vec<Value> {
+    let response = with_probe_headers(client.post(format!("{base}{path}")).json(body), headers)
+        .send()
+        .await
+        .expect("early stream request");
+    let status = response.status();
+    let text = response.text().await.expect("early stream body");
+    assert_eq!(status, 200, "{path}: {text}");
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).expect("SSE JSON frame"))
+        .collect()
+}
+
+async fn grpc_batch_items_raw(
+    port: u16,
+    model: &str,
+    items: Vec<bytes::Bytes>,
+    headers: std::collections::HashMap<String, String>,
+) -> Vec<pb::InferResponse> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match LiteServerClient::connect(format!("http://127.0.0.1:{port}")).await {
+            Ok(client) => break client,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("connect gRPC: {error}"),
+        }
+    };
+    let request = tonic::Request::new(BatchInferRequest {
+        model_name: model.to_string(),
+        version: "1".to_string(),
+        items,
+        headers,
+    });
+    client
+        .batch_infer(request)
+        .await
+        .expect("batch infer")
+        .into_inner()
+        .items
+}
+
 /// Write the main echo model pair (Python + Rust), including the shared
 /// custom-config block each runtime parses from its version config.yaml.
 fn write_echo_models(repo: &std::path::Path) {
@@ -441,12 +647,24 @@ class Audit(Callback):
 
     def before_decode_request(self, ctx):
         self._mark(ctx, "before_decode_request")
+        if ctx.meta.headers.get("x-early-hook") == "before_decode_request":
+            # Hook-level early return (parity: the Rust echo-worker's
+            # CallbackFlow::Respond). The probe header keeps it opt-in.
+            return ctx.respond(
+                {"early": "before_decode_request"},
+                headers={"x-early-return": "before_decode_request"},
+            )
 
     def after_decode_request(self, ctx):
         self._mark(ctx, "after_decode_request")
 
     def after_predict(self, ctx):
         self._mark(ctx, "after_predict")
+        if ctx.meta.headers.get("x-early-hook") == "after_predict":
+            return ctx.respond(
+                {"early": "after_predict"},
+                headers={"x-early-return": "after_predict"},
+            )
 
     def after_encode_response(self, ctx):
         self._mark(ctx, "after_encode_response")
@@ -776,6 +994,17 @@ from lite_server import Callback, LitAPI, route
 
 class Audit(Callback):
     stream_closes = 0
+
+    def before_decode_request(self, ctx):
+        # Route hook-level early return. The probe header keeps the status
+        # and lifecycle routes on their normal path; the audit header is
+        # always attached so route ctx-header merging is observable.
+        ctx.response_headers["x-callback-events"] = "before_decode_request"
+        if ctx.meta.headers.get("x-early-hook") == "before_decode_request":
+            return ctx.respond(
+                {"early": "before_decode_request"},
+                headers={"x-early-return": "before_decode_request"},
+            )
 
     def on_stream_close(self, ctx, reason):
         # Match the Rust echo-worker's lifecycle counter without relying on

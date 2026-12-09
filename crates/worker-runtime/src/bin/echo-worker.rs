@@ -7,6 +7,8 @@
 // `#[path]` keeps test probes out of Cargo's src/bin autodiscovery.
 #[path = "echo-worker/cb_probe.rs"]
 mod cb_probe;
+#[path = "echo-worker/early_return_probe.rs"]
+mod early_return_probe;
 #[path = "echo-worker/stdout_probe.rs"]
 mod stdout_probe;
 
@@ -983,7 +985,10 @@ impl Callback<Echo> for EchoCallbacks {
         ctx: &mut RequestContext,
     ) -> Result<CallbackFlow, BackendError> {
         mark(ctx, "before_decode_request");
-        Ok(CallbackFlow::Continue)
+        early_return_probe::early(
+            ctx.meta.headers.get("x-early-hook"),
+            "before_decode_request",
+        )
     }
 
     async fn after_decode_request(
@@ -1001,7 +1006,7 @@ impl Callback<Echo> for EchoCallbacks {
         ctx: &mut RequestContext,
     ) -> Result<CallbackFlow, BackendError> {
         mark(ctx, "after_predict");
-        Ok(CallbackFlow::Continue)
+        early_return_probe::early(ctx.meta.headers.get("x-early-hook"), "after_predict")
     }
 
     async fn after_encode_response(

@@ -98,6 +98,15 @@ levels = ["C0", "C1", "C2", "C3", "C4"]
 exceptions = []
 
 [[capability]]
+id = "early_return"
+python = "Callback hooks return ctx.respond() / Response"
+rust = "Callback hooks return CallbackFlow::Respond"
+flag = "CALLBACKS"
+fixtures = ["callback_audit", "early_return"]
+levels = ["C0", "C1", "C2", "C3", "C4"]
+exceptions = ["early_return_stage_methods", "early_return_encode_response"]
+
+[[capability]]
 id = "custom_metrics"
 python = "LitAPI.metrics / custom metric specs"
 rust = "MetricsHandle custom metrics"

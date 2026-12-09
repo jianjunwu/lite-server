@@ -59,6 +59,14 @@ CLOSED_EXCEPTIONS = {
     "runtime_dynamic_python_code",
     "model_py_compat",
     "analyze_tooling",
+    # Hook-level early return is pinned by the early_return capability; the
+    # stage-method channel (decode_request/predict returning a response
+    # directly) is not ported yet and this exception is removed when it is.
+    "early_return_stage_methods",
+    # Python skips after_encode_response when encode_response itself returns
+    # a Response; Rust keeps the terminal chain so validation and audit
+    # cannot be silently bypassed.
+    "early_return_encode_response",
 }
 FIXTURE_KINDS = {
     "http",

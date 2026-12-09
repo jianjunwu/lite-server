@@ -862,6 +862,10 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
         "before_decode_request,after_decode_request,after_predict,after_encode_response"
     );
 
+    // Hook-level early return: both runtimes short-circuit at the same hook
+    // for unary, stream, route, and batch shapes.
+    assert_early_return_parity(&client, &base, grpc_port).await;
+
     // ctx.stage / ctx.stream_stats probes: identical tags and totals.
     assert_context_stage_stats_parity(&client, &base, grpc_port).await;
 
