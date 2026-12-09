@@ -838,6 +838,171 @@ mod tests {
         assert_eq!(sanitize_hostname("node_01.example-2"), "node_01.example-2");
     }
 
+    /// A trailing dot parses as an EMPTY extension; the guard must not emit a
+    /// dangling separator (`server-node01.`). The name keeps its stem only.
+    #[test]
+    fn with_hostname_drops_empty_extension_from_trailing_dot() {
+        assert_eq!(with_hostname("server.", "node01"), "server-node01");
+    }
+
+    #[test]
+    fn with_hostname_keeps_multi_part_stem_before_extension() {
+        assert_eq!(
+            with_hostname("archive.tar.gz", "node01"),
+            "archive.tar-node01.gz"
+        );
+    }
+
+    // ===== normalize_log_level =====
+
+    /// The Python/benchmark `warning` alias must map to tracing's `warn` at
+    /// any casing; an un-normalized directive is dropped by EnvFilter and the
+    /// server's own WARN logs go silent.
+    #[test]
+    fn normalize_log_level_maps_warning_case_insensitively() {
+        for input in ["warning", "WARNING", "Warning", "wArNiNg"] {
+            assert_eq!(
+                normalize_log_level(input),
+                "warn",
+                "{input} must map to warn"
+            );
+        }
+    }
+
+    /// Everything that is not the exact `warning` alias passes through
+    /// untouched — including directives that merely CONTAIN the word — so we
+    /// never rewrite a value we don't own.
+    #[test]
+    fn normalize_log_level_leaves_everything_else_unchanged() {
+        for input in [
+            "warn",
+            "info",
+            "debug",
+            "error",
+            "trace",
+            "off",
+            "lite_server=warning",
+            "lite_server=debug,engine=warn",
+        ] {
+            assert_eq!(normalize_log_level(input), input);
+        }
+    }
+
+    // ===== SizeRotatingAppender behaviour =====
+
+    /// Unique temp dir per invocation so parallel test runs never share files.
+    fn unique_log_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lite-server-sra-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `write` must report the FULL buffer length, even when a single call is
+    /// larger than max_size or lands right after a rotation.
+    #[test]
+    fn size_appender_write_returns_full_buffer_length() {
+        let dir = unique_log_dir("wlen");
+        let path = dir.join("test.log");
+        let mut appender = SizeRotatingAppender::new(path, 8, 2).unwrap();
+
+        let buf = b"hello world"; // 11 bytes > max_size: still one write call
+        assert_eq!(appender.write(buf).unwrap(), buf.len());
+
+        // The oversized write left the file above max_size, so this call
+        // rotates first; the reported length contract must still hold.
+        assert_eq!(appender.write(b"xy").unwrap(), 2);
+        assert_eq!(appender.write(b"abc").unwrap(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rotation triggers only when a write would EXCEED max_size: a write
+    /// landing exactly at max_size does not rotate, and the next non-empty
+    /// write shifts the current log to `.1`.
+    #[test]
+    fn size_appender_rotates_only_when_exceeding_max_size() {
+        let dir = unique_log_dir("threshold");
+        let path = dir.join("test.log");
+        let mut appender = SizeRotatingAppender::new(path.clone(), 10, 2).unwrap();
+
+        appender.write_all(b"0123456789").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0123456789");
+        assert!(
+            !dir.join("test.1.log").exists(),
+            "a file at exactly max_size must not rotate"
+        );
+
+        appender.write_all(b"X").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "X");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("test.1.log")).unwrap(),
+            "0123456789"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Across repeated rotations backups shift `.1 -> .2` and the content of
+    /// the current log and every surviving backup must be exactly the bytes
+    /// written in that generation; generations older than backup_count are gone.
+    #[test]
+    fn size_appender_backup_chain_contents_across_rotations() {
+        let dir = unique_log_dir("chain");
+        let path = dir.join("app.log");
+        let mut appender = SizeRotatingAppender::new(path.clone(), 5, 2).unwrap();
+
+        for entry in ["gen1-", "gen2", "gen3", "gen4"] {
+            appender.write_all(entry.as_bytes()).unwrap();
+        }
+        appender.flush().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "gen4");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("app.1.log")).unwrap(),
+            "gen3"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("app.2.log")).unwrap(),
+            "gen2"
+        );
+        assert!(
+            !dir.join("app.3.log").exists(),
+            "backup_count=2 keeps at most two backups"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `backup_count` caps the backup chain: with backup_count=1 only `.1`
+    /// exists no matter how many rotations happened.
+    #[test]
+    fn size_appender_honors_backup_count_one() {
+        let dir = unique_log_dir("bc1");
+        let path = dir.join("app.log");
+        let mut appender = SizeRotatingAppender::new(path.clone(), 4, 1).unwrap();
+
+        for entry in ["aaa", "bbb", "ccc"] {
+            appender.write_all(entry.as_bytes()).unwrap();
+        }
+        appender.flush().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ccc");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("app.1.log")).unwrap(),
+            "bbb"
+        );
+        assert!(
+            !dir.join("app.2.log").exists(),
+            "backup_count=1 must not keep a second backup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ===== defect reproduction tests =====
     //
     // Each test asserts CORRECT behaviour that the current code violates.
