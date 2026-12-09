@@ -135,7 +135,7 @@ impl Callback<UnaryOnlyProbe> for FallbackProbe {
     async fn after_encode_response(
         &self,
         _response: &mut WorkerResponse,
-        _ctx: &RequestContext,
+        _ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         self.events.lock().unwrap().push("after_encode_response".to_string());
         Ok(())

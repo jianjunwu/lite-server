@@ -67,7 +67,7 @@ impl Callback<Probe> for WireHook {
     async fn after_encode_response(
         &self,
         response: &mut WorkerResponse,
-        _ctx: &RequestContext,
+        _ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         let call = bump(&self.encode_calls);
         self.events
@@ -314,7 +314,7 @@ impl Callback<Probe> for OverrideHook {
     async fn after_encode_response(
         &self,
         _response: &mut WorkerResponse,
-        _ctx: &RequestContext,
+        _ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         let call = bump(&self.encode_calls);
         self.events

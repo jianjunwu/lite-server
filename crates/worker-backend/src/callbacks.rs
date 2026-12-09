@@ -68,10 +68,15 @@ pub trait Callback<B: Backend>: Send + Sync {
         Ok(CallbackFlow::Continue)
     }
 
+    /// Terminal response hook. Runs after `encode_response` and after the
+    /// runtime has encoded the response but before `ctx.response_headers`
+    /// are merged in, so a hook may mutate the response and the context
+    /// (Python parity: `Pipeline.finalize` merges ctx headers last, with
+    /// explicit response headers winning).
     async fn after_encode_response(
         &self,
         _response: &mut WorkerResponse,
-        _ctx: &RequestContext,
+        _ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         Ok(())
     }

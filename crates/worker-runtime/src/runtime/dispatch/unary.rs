@@ -258,7 +258,7 @@ impl<B: Backend> RuntimeState<B> {
 
         match backend.handle_route(route_request, &route_ctx).await {
             Ok(worker_sdk::route::RouteResponse::Unary(response)) => {
-                match pipeline.route_after_encode(response, &ctx).await {
+                match pipeline.route_after_encode(response, &mut ctx).await {
                     Ok(response) => {
                         Outcome::Reply(ok_response(uid, response, pb_metrics(&self.metrics)))
                     }

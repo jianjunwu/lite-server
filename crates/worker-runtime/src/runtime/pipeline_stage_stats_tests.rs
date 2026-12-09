@@ -199,7 +199,7 @@ impl Callback<StageBackend> for StageProbe {
     async fn after_encode_response(
         &self,
         _response: &mut WorkerResponse,
-        ctx: &RequestContext,
+        ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         self.push("after_encode_response", ctx);
         Ok(())

@@ -964,7 +964,7 @@ impl Callback<Echo> for EchoCallbacks {
     async fn after_encode_response(
         &self,
         response: &mut WorkerResponse,
-        ctx: &RequestContext,
+        ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         let current = ctx
             .response_headers

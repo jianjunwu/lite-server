@@ -278,7 +278,7 @@ impl Callback<RouteProbe> for RouteHook {
     async fn after_encode_response(
         &self,
         response: &mut WorkerResponse,
-        _ctx: &RequestContext,
+        _ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         self.events
             .lock()
@@ -481,6 +481,50 @@ async fn route_runs_before_decode_handler_after_encode_in_order() {
             "b:after_encode",
         ],
         "registration order, no after_decode_request/after_predict for routes"
+    );
+}
+
+/// Terminal-only probe: writes a ctx header in `after_encode_response`,
+/// proving route responses merge ctx headers after the terminal chain.
+struct RouteTerminalCtx;
+
+#[async_trait::async_trait]
+impl Callback<RouteProbe> for RouteTerminalCtx {
+    async fn after_encode_response(
+        &self,
+        response: &mut WorkerResponse,
+        ctx: &mut RequestContext,
+    ) -> Result<(), BackendError> {
+        assert!(
+            response.headers.get("x-terminal-ctx").is_none(),
+            "after_encode_response runs before the ctx header merge"
+        );
+        ctx.response_headers
+            .insert("x-terminal-ctx".to_string(), "1".to_string());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn route_terminal_hook_ctx_header_reaches_the_response() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = route_harness(&events, vec![Arc::new(RouteTerminalCtx)]);
+
+    let single = single_of(
+        drive_route(
+            &h,
+            "POST",
+            "/probe/echo",
+            br#"{"input": 1}"#,
+            &[("content-type", "application/json")],
+        )
+        .await,
+    );
+
+    assert_eq!(
+        single.headers.get("x-terminal-ctx").map(String::as_str),
+        Some("1"),
+        "a terminal hook's ctx header reaches the route response"
     );
 }
 

@@ -142,7 +142,7 @@ impl Callback<StageEcho> for StageRecorder {
     async fn after_encode_response(
         &self,
         _response: &mut WorkerResponse,
-        _ctx: &RequestContext,
+        _ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         self.events.lock().unwrap().push("after_encode_response");
         self.after_encode_calls.fetch_add(1, Ordering::SeqCst);

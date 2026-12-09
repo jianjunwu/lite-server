@@ -321,7 +321,7 @@ impl<B: Backend> Callback<B> for JsonSchemaValidator {
     async fn after_encode_response(
         &self,
         response: &mut WorkerResponse,
-        ctx: &RequestContext,
+        ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         let Some(output) = &self.output else {
             return Ok(());
@@ -445,10 +445,9 @@ mod tests {
         response: &mut WorkerResponse,
         mode: RequestMode,
     ) -> Result<(), BackendError> {
+        let mut ctx = ctx(mode);
         futures::executor::block_on(Callback::<Probe>::after_encode_response(
-            validator,
-            response,
-            &ctx(mode),
+            validator, response, &mut ctx,
         ))
     }
 

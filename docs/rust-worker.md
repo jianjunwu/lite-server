@@ -729,8 +729,10 @@ before_teardown / after_teardown                    (lifecycle)
   `&mut` stage values plus `&mut RequestContext` and return
   `CallbackFlow::Continue` or `CallbackFlow::Respond(WorkerResponse)` for early
   exit (the terminal `after_encode_response` chain still runs, as in Python).
-  `after_encode_response` instead receives `&mut WorkerResponse` with
-  `&RequestContext` and returns `Result<(), BackendError>`.
+  `after_encode_response` instead receives `&mut WorkerResponse` plus
+  `&mut RequestContext` and returns `Result<(), BackendError>`. It runs
+  before `ctx.response_headers` are merged into the response (explicit
+  response headers win), matching Python `Pipeline.finalize`.
 - `after_batch` / `after_unbatch` see the whole batch
   (`&mut [RequestContext]` aligned positionally with the inputs).
 - `on_stream_close(ctx, reason)` runs once per stream with

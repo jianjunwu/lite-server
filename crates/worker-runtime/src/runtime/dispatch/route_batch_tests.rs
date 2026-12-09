@@ -54,6 +54,38 @@ async fn batch_item_error_merges_the_item_ctx_headers() {
     );
 }
 
+/// Terminal probe that tags every item's ctx, so the batch regression can
+/// prove a successful item still ships without those headers.
+struct BatchTerminalCtx;
+
+#[async_trait::async_trait]
+impl Callback<RouteProbe> for BatchTerminalCtx {
+    async fn after_encode_response(
+        &self,
+        _response: &mut WorkerResponse,
+        ctx: &mut RequestContext,
+    ) -> Result<(), BackendError> {
+        ctx.response_headers
+            .insert("x-terminal-ctx".to_string(), "1".to_string());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn batch_success_items_do_not_merge_terminal_hook_ctx_headers() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = route_harness(&events, vec![Arc::new(BatchTerminalCtx)]);
+
+    let batch = drive_batch(&h, vec![batch_item("ok", br#"{"id": "ok"}"#)]).await;
+
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].status_code, 0);
+    assert!(
+        !batch.items[0].headers.contains_key("x-terminal-ctx"),
+        "Python parity: a successful batch item keeps only its explicit headers"
+    );
+}
+
 /// Records every `on_error` with the ctx's request id (the batch item uid)
 /// so the tests can attribute notifications to item contexts. Can fail the
 /// `after_batch` batch hook on demand, and can replace any error with a

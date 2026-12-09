@@ -168,14 +168,14 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     }
 
     /// Encode one already-produced output through the same tail as unary
-    /// (`encode_response` + `after_encode_response` + ctx headers). Model-
-    /// controlled streams (bidi/decoupled) call this per pushed output.
+    /// (`encode_response` + `after_encode_response`, then ctx headers). The
+    /// context is mutable so terminal hooks can contribute response headers.
     /// An error overridden by an `on_error` hook comes back as
     /// [`ChunkOutcome::Recovered`]: the replacement is the final chunk.
     pub(crate) async fn encode_output(
         &self,
         output: B::Output,
-        ctx: &RequestContext,
+        ctx: &mut RequestContext,
     ) -> Result<ChunkOutcome, BackendError> {
         match self.backend.encode_response(output, ctx).await {
             Ok(response) => self.finish_encoded(response, ctx).await,
@@ -222,7 +222,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
     pub(crate) async fn route_after_encode(
         &self,
         response: WorkerResponse,
-        ctx: &RequestContext,
+        ctx: &mut RequestContext,
     ) -> Result<WorkerResponse, BackendError> {
         match self.finish_encoded(response, ctx).await {
             Ok(ChunkOutcome::Emit(response))
@@ -232,17 +232,18 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         }
     }
 
-    /// Shared post-encode tail: ctx headers merge into the encoded
-    /// response, then `after_encode_response` hooks run in registration
-    /// order. A hook failure fires `on_error` and propagates, unless a
-    /// `on_error` override replaces it — the replacement ships as the final
-    /// chunk ([`ChunkOutcome::Recovered`]).
+    /// Shared post-encode tail: `after_encode_response` hooks run in
+    /// registration order over the unmerged response, then ctx headers merge
+    /// in (Python `Pipeline.finalize` parity — the merge happens after the
+    /// terminal chain, and explicit response headers win). A hook failure
+    /// fires `on_error` and propagates, unless an `on_error` override
+    /// replaces it — the replacement ships as the final chunk
+    /// ([`ChunkOutcome::Recovered`]).
     async fn finish_encoded(
         &self,
-        response: WorkerResponse,
-        ctx: &RequestContext,
+        mut response: WorkerResponse,
+        ctx: &mut RequestContext,
     ) -> Result<ChunkOutcome, BackendError> {
-        let mut response = merge_ctx_headers(response, ctx);
         for callback in self.callbacks {
             if let Err(error) = callback.after_encode_response(&mut response, ctx).await {
                 return match self.notify_error(ctx, &error).await {
@@ -251,7 +252,7 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 };
             }
         }
-        Ok(ChunkOutcome::Emit(response))
+        Ok(ChunkOutcome::Emit(merge_ctx_headers(response, ctx)))
     }
 
     /// Run the per-output tail shared by every streaming shape:
@@ -956,6 +957,9 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                 return Err(error);
             }
         }
+        // Deliberately no ctx header merge: Python `_handle_batch` ships a
+        // successful item with only its explicit response headers, so adding
+        // the merge here would create a divergence rather than fix one.
         Ok(response)
     }
 

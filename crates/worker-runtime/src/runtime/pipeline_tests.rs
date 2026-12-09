@@ -125,7 +125,7 @@ impl Callback<Echo> for Recorder {
     async fn after_encode_response(
         &self,
         response: &mut WorkerResponse,
-        _ctx: &RequestContext,
+        _ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         self.events.lock().unwrap().push("after_encode_response");
         response.headers.insert("x-encoded", "1");
@@ -194,6 +194,114 @@ async fn unary_runs_hooks_in_order_and_merges_their_outputs() {
             "after_predict",
             "after_encode_response"
         ]
+    );
+}
+
+/// Terminal-hook probe for the header merge-order tests: it can add a ctx
+/// header, add an explicit response header, and/or replace the response.
+struct TerminalHook {
+    ctx_header: Option<(&'static str, &'static str)>,
+    response_header: Option<(&'static str, &'static str)>,
+    replace_body: Option<Value>,
+}
+
+#[async_trait::async_trait]
+impl Callback<Echo> for TerminalHook {
+    async fn after_encode_response(
+        &self,
+        response: &mut WorkerResponse,
+        ctx: &mut RequestContext,
+    ) -> Result<(), BackendError> {
+        if let Some((name, value)) = self.ctx_header {
+            assert!(
+                response.headers.get(name).is_none(),
+                "after_encode_response runs before the ctx header merge"
+            );
+            ctx.response_headers
+                .insert(name.to_string(), value.to_string());
+        }
+        if let Some((name, value)) = self.response_header {
+            response.headers.insert(name.to_string(), value.to_string());
+        }
+        if let Some(body) = &self.replace_body {
+            *response = WorkerResponse::json(body)
+                .map_err(|error| BackendError::internal(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn terminal_hook_ctx_headers_reach_the_unary_response() {
+    let hook = Arc::new(TerminalHook {
+        ctx_header: Some(("x-terminal", "1")),
+        response_header: None,
+        replace_body: None,
+    });
+    let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![hook];
+    let backend = Echo;
+    let metrics = MetricsHandle::new();
+    let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+    let mut ctx = RequestContext::default();
+
+    let response = pipeline
+        .run_unary(request(json!({"input": 1})), &mut ctx)
+        .await
+        .expect("unary");
+    assert_eq!(
+        response.headers.get("x-terminal"),
+        Some("1"),
+        "a header added by the terminal hook's ctx reaches the final response"
+    );
+}
+
+#[tokio::test]
+async fn explicit_response_headers_win_over_terminal_hook_ctx_headers() {
+    let hook = Arc::new(TerminalHook {
+        ctx_header: Some(("x-order", "ctx")),
+        response_header: Some(("x-order", "response")),
+        replace_body: None,
+    });
+    let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![hook];
+    let backend = Echo;
+    let metrics = MetricsHandle::new();
+    let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+    let mut ctx = RequestContext::default();
+
+    let response = pipeline
+        .run_unary(request(json!({"input": 1})), &mut ctx)
+        .await
+        .expect("unary");
+    assert_eq!(
+        response.headers.get("x-order"),
+        Some("response"),
+        "explicit response headers win over ctx headers"
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_hook_replacing_the_response_still_gets_ctx_headers() {
+    let hook = Arc::new(TerminalHook {
+        ctx_header: Some(("x-terminal", "1")),
+        response_header: None,
+        replace_body: Some(json!({"replaced": true})),
+    });
+    let callbacks: Vec<Arc<dyn Callback<Echo>>> = vec![hook];
+    let backend = Echo;
+    let metrics = MetricsHandle::new();
+    let pipeline = Pipeline::new(&backend, &callbacks, &metrics);
+    let mut ctx = RequestContext::default();
+
+    let response = pipeline
+        .run_unary(request(json!({"input": 1})), &mut ctx)
+        .await
+        .expect("unary");
+    let body: Value = serde_json::from_slice(&response.content).unwrap();
+    assert_eq!(body, json!({"replaced": true}));
+    assert_eq!(
+        response.headers.get("x-terminal"),
+        Some("1"),
+        "the ctx merge applies to the hook-replaced response too"
     );
 }
 
@@ -332,7 +440,7 @@ impl Callback<Echo> for ChunkHook {
     async fn after_encode_response(
         &self,
         response: &mut WorkerResponse,
-        _ctx: &RequestContext,
+        _ctx: &mut RequestContext,
     ) -> Result<(), BackendError> {
         let call = bump(&self.encode_calls);
         self.events
