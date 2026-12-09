@@ -236,6 +236,31 @@ jobs:
           print("pb2_grpc import OK under grpcio", grpc.__version__)
           PY
 
+  # The checks.yml repository gates also guard publishing here. A tag push
+  # triggers Checks too, but the release job never waits on that separate
+  # workflow: v0.9.0 was published while Checks was red on the file-size
+  # ratchet. Re-run the cheap deterministic gates in this workflow so a tag
+  # can only release from a commit that satisfies them.
+  repo-gates:
+    name: Repository gates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install TOML parser (Python 3.10)
+        run: python -m pip install tomli
+      - name: Run repository gates
+        run: |
+          python tools/check_file_size.py
+          python tools/check_architecture.py
+          python tools/check_workspace.py
+          python tools/check_comment_language.py
+          python tools/check_e2e_ports.py
+          python tools/verify_agent_notes.py
+          python tools/check_worker_parity.py
+
   get-version:
     runs-on: ubuntu-24.04
     outputs:
@@ -411,9 +436,9 @@ jobs:
   release:
     name: Release
     # Gate the irreversible publish step on the same-workflow test jobs, so a
-    # tag run can only release wheels whose Rust, flaky, Python, and protobuf
-    # gencode checks all passed.
-    needs: [get-version, build-wheels, cargo-test, cargo-test-flaky, python-test, proto-smoke]
+    # tag run can only release wheels whose Rust, flaky, Python, protobuf
+    # gencode, and repository gates all passed.
+    needs: [get-version, build-wheels, cargo-test, cargo-test-flaky, python-test, proto-smoke, repo-gates]
     runs-on: ubuntu-24.04
     # Manual approval gate: tag pushes still auto-build all wheels, but the
     # GitHub Release is NOT created until a reviewer approves this job. Bound
