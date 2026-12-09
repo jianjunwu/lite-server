@@ -238,6 +238,21 @@ mod tests {
     }
 
     #[test]
+    fn single_origin_model_cors_without_global_does_not_warn() {
+        let repo = test_dir("cors-model-single");
+        let cfg = loopback_cfg(&repo); // no server.cors; only the model policy
+        write_model(
+            &repo,
+            "m",
+            "1",
+            "name: m\npolicies:\n  cors:\n    allow_origins: [\"https://a.example\"]\n",
+        );
+        assert!(startup_preflight(&cfg)
+            .iter()
+            .all(|w| !w.starts_with("M2:")));
+    }
+
+    #[test]
     fn warns_ip_rate_limit_only_without_trusted_proxies() {
         let repo = test_dir("rl");
         let mut cfg = loopback_cfg(&repo);
@@ -291,6 +306,32 @@ mod tests {
         assert!(startup_preflight(&cfg)
             .iter()
             .all(|w| !w.starts_with("M4:")));
+    }
+
+    #[test]
+    fn warns_remote_admin_mixed_bind_http_loopback_grpc_remote() {
+        // Each loopback bind alone would not warn; the remote gRPC bind must
+        // still trigger the migration warning.
+        let repo = test_dir("admin-mixed-grpc-remote");
+        let mut cfg = loopback_cfg(&repo);
+        cfg.grpc.host = Some("0.0.0.0".to_string());
+        assert!(
+            startup_preflight(&cfg).iter().any(|w| w.starts_with("M4:")),
+            "HTTP loopback + gRPC remote bind must warn"
+        );
+    }
+
+    #[test]
+    fn warns_remote_admin_mixed_bind_http_remote_grpc_loopback() {
+        let repo = test_dir("admin-mixed-http-remote");
+        let mut cfg = Config::default();
+        cfg.model_repository.path = repo.to_string_lossy().into_owned();
+        cfg.server.host = "0.0.0.0".to_string();
+        cfg.grpc.host = Some("127.0.0.1".to_string());
+        assert!(
+            startup_preflight(&cfg).iter().any(|w| w.starts_with("M4:")),
+            "HTTP remote bind + gRPC loopback must warn"
+        );
     }
 
     #[test]
