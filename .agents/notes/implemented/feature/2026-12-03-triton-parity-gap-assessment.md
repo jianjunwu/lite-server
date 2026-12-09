@@ -44,7 +44,7 @@ and [the error-contract note](../../implemented/process/2026-12-03-error-and-rus
   management endpoints.
 - lite-server surfaces checked: `src/proto/liteserver.proto` (services
   `LiteServer`, `Admin`), `crates/transport-http/src/http/routes.rs`, and
-  [the protocol deviations](../../../../docs/protocol.md#intentional-deviations-from-kserve-v2--triton).
+  [the protocol deviations](../../../../docs/protocol.md#known-deviations-from-kserve-v2--triton).
 
 Classification vocabulary: **equivalent** (a Triton client gets the same
 shape/behavior), **partial** (a related capability exists but not the Triton
@@ -166,7 +166,7 @@ These are different by design and should be documented, not "fixed":
 | Custom gRPC service instead of Triton's | intentional deviation | document-only unless the compat layer is approved |
 
 The current deviation table lives in
-[the protocol document](../../../../docs/protocol.md#intentional-deviations-from-kserve-v2--triton).
+[the protocol document](../../../../docs/protocol.md#known-deviations-from-kserve-v2--triton).
 Deviation ④ ("`/statistics` and `/config` not implemented") was stale for
 `/config`: the versioned config route exists in
 `crates/transport-http/src/http/routes.rs`. This assessment corrected that
@@ -203,6 +203,32 @@ forcing one wave.
 **Do nothing and rely on `docs/protocol.md`.** Rejected: the current doc is
 incomplete (no gRPC matrix) and stale for `/config`, so it cannot answer the
 compatibility question. A pinned report is the durable record.
+
+## Follow-up
+
+The matrix above is the pinned historical assessment. Against the later
+Triton reference `e2a4750b`, these HTTP gaps were implemented with their
+documented limitations:
+
+- [Triton model statistics](2026-12-09-triton-model-statistics.md): model and
+  version `/stats` endpoints with measured outcome/queue/worker timing;
+  unobserved fields remain explicitly zero or empty.
+- [KServe scheduling parameters](2026-12-09-kserve-scheduling-parameters.md):
+  unary `timeout`, `sequence_id`, and a safety-limited priority mapping;
+  `schedule_policy` and `sequence` remain unclaimed.
+- [Runtime logging control](2026-12-09-runtime-logging-control.md):
+  `GET/POST /v2/logging` for the Rust core, with reload, audit, and
+  environment-override safeguards.
+- [Active-version model config](2026-12-09-active-version-model-config.md):
+  the unversioned GET resolves the active version rather than Triton's
+  highest-numbered version and does not claim `model_configuration`.
+- [Repository index readiness](2026-12-09-repository-index-readiness.md):
+  optional ready filtering and additive state/reason fields while preserving
+  the wrapped response, so `model_repository` remains unclaimed.
+
+The `/v2` metadata now advertises `binary_tensor_data`, `statistics`,
+`parameters`, and `logging` only. The individual notes are authoritative for
+the implemented field subsets and intentional deviations.
 
 ## Verification
 

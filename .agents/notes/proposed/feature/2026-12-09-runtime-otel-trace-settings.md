@@ -5,7 +5,7 @@ Status: proposed
 ## Problem
 
 Triton exposes `POST /v2/trace/setting` to adjust tracing (sampling rate,
-exporter endpoint, and related settings) on a running server. lite-server's
+trace file/level/count, and related settings) on a running server. lite-server's
 OpenTelemetry support is compiled in only with the `telemetry` feature and
 configured entirely at startup; there is no way to raise the sampling rate
 while investigating a live latency issue without a config edit and a restart —

@@ -86,6 +86,14 @@ numbers, not text.
 Triton facts are HTTP-only. Reusing the existing gRPC response preserves wire
 compatibility and avoids a worker-protocol-adjacent change for no client benefit.
 
+## Verification
+
+- `tests/triton_stats_e2e.rs` boots real servers for zero-traffic,
+  success/failure, multi-version, and unknown-model/version cases.
+- `python/tests/test_triton_conformance.py` also exercises
+  `get_inference_statistics` through the official `tritonclient.http` client;
+  this optional conformance test runs when its dependency is installed.
+
 ## Consequences
 
 The endpoint reports honest numbers: every returned count and nanosecond
@@ -104,5 +112,3 @@ placeholders so clients do not read them as zero-cost measurements.
   custom `@route` at that path is shadowed by the built-in route (the
   warmup example was the known case and was renamed); `docs/protocol.md`
   records the reservation.
-- The unversioned `/v2/models/:m/config` form remains unimplemented
-  (recorded in `docs/protocol.md` deviation ④) and is tracked separately.

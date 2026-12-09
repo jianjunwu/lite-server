@@ -154,6 +154,29 @@ def test_triton_binary_tensor_extension(server):
     )
 
 
+def test_model_statistics(server):
+    client, _port = server
+    a = np.array([[1.0]], dtype=np.float32)
+    b = np.array([[2.0]], dtype=np.float32)
+    input_a = httpclient.InferInput("a", [1, 1], "FP32")
+    input_a.set_data_from_numpy(a)
+    input_b = httpclient.InferInput("b", [1, 1], "FP32")
+    input_b.set_data_from_numpy(b)
+    output = httpclient.InferRequestedOutput("output0", binary_data=True)
+    client.infer("binary_sum", [input_a, input_b], outputs=[output])
+
+    statistics = client.get_inference_statistics("binary_sum")
+    row = next(
+        item
+        for item in statistics["model_stats"]
+        if item["name"] == "binary_sum" and item["version"] == "1"
+    )
+    assert row["inference_count"] >= 1
+    assert row["execution_count"] >= 1
+    assert row["last_inference"] > 0
+    assert row["inference_stats"]["success"]["count"] >= 1
+
+
 def test_raw_octet_stream_tensor(server):
     _client, port = server
     body = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32).tobytes()
