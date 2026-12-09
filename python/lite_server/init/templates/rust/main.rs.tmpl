@@ -28,12 +28,13 @@ impl Backend for Model {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         match request.payload {
-            InboundPayload::Json(value) => Ok(value),
+            InboundPayload::Json(value) => Ok(value.into()),
             InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
+                .map(StageOutcome::Value)
                 .map_err(|e| BackendError::bad_request(format!("payload must be JSON: {e}"))),
-            InboundPayload::TritonBinary { head, .. } => Ok(head),
+            InboundPayload::TritonBinary { head, .. } => Ok(head.into()),
         }
     }
 
@@ -41,8 +42,8 @@ impl Backend for Model {
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
-        Ok(input)
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        Ok(input.into())
     }
 
     async fn encode_response(

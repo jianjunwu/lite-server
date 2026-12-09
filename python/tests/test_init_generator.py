@@ -527,6 +527,8 @@ class TestRustTemplate:
         assert "lite-server-worker" in cargo
         main = (root / "src" / "main.rs").read_text()
         assert "impl Backend for Model" in main
+        assert "StageOutcome<Self::Input>" in main
+        assert "StageOutcome<Self::Output>" in main
         assert "WorkerBuilder::new(Model).run()" in main
 
         config = (root / "model_repo" / "my_model" / "1" / "config.yaml").read_text()
