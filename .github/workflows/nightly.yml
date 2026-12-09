@@ -16,12 +16,22 @@ jobs:
   mutants:
     name: mutation testing (full)
     # Pin 24.04: ubuntu-26.04's libzmq SIGSEGVs the Rust test process in ZMQ
-    # paths; the baseline runs the full lib suite.
+    # paths, which the library tests exercise.
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # The full fleet keeps a large target tree alive per mutant. The stock
+      # image leaves only ~14 GB free and the 2026-12-08 run died with ENOSPC
+      # partway through, so drop preinstalled SDKs this job never uses first.
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h /
+      - name: Install the pinned toolchain
+        run: rustup show
       - name: Install system dependencies (Linux)
         run: sudo apt-get update && sudo apt-get install -y libzmq3-dev protobuf-compiler
       # The baseline's scanner/watcher tests shell out to `python3 -m
@@ -33,7 +43,24 @@ jobs:
         run: pip install -e ".[dev,validation]"
       - uses: taiki-e/install-action@cargo-mutants
       - name: Run mutation testing
-        # No fixed --timeout: it would also bound the baseline, which runs
-        # the full lib + e2e suite. With only a multiplier the baseline is
-        # unbounded and each mutant is capped at 2x the baseline test time.
-        run: cargo mutants --jobs 2 --timeout-multiplier 2
+        # Per-mutant runs are limited to library tests: the root package's e2e
+        # suite boots real servers for every mutant (~6.5 min each), which put
+        # the 423-mutant sweep past 20 hours and well beyond the timeout. The
+        # baseline and e2e correctness stay in build-wheels. With only a
+        # multiplier, the baseline (also --lib scoped) is unbounded and each
+        # mutant is capped at 2x the baseline test time.
+        #
+        # Exit code 2 means surviving mutants, which the full-repo sweep will
+        # always report for untested startup/logging paths; that is the nightly
+        # signal, not a failure. Usage errors, timeouts, a failing baseline, or
+        # an internal error still fail the job.
+        run: |
+          set +e
+          cargo mutants --jobs 4 --timeout-multiplier 2 -- --lib
+          status=$?
+          set -e
+          if [ "$status" -eq 2 ]; then
+            echo "::warning::cargo-mutants reported surviving mutants; see the job log and mutants.out"
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
