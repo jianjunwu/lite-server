@@ -16,7 +16,7 @@
 ```
 model_repo/
   warmup_echo/v1/
-    model.py          — 统计假推理调用（input 42），暴露 /stats 路由
+    model.py          — 统计假推理调用（input 42），暴露 /warmup-stats 路由
     warmup/input.json — 假请求体
 server.yaml           — 加载模型（预热策略在 config.yaml 里）
 ```
@@ -39,7 +39,8 @@ done
 # => {"ready": true,  ...}             （预热完成）
 
 # 2. 模型看到恰好配置次数的假推理：
-curl -s http://localhost:8000/v2/models/warmup_echo/stats
+#    （/stats 是内置的 Triton 统计路由，自定义路由改用 /warmup-stats）
+curl -s http://localhost:8000/v2/models/warmup_echo/warmup-stats
 # => {"warmup_count": 2}
 
 # 3. 正常推理不受影响：

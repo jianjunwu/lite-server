@@ -903,7 +903,7 @@ def check_21():
 def check_22():
     """Warmup: the model recorded exactly the configured dummy inferences,
     proving the version warmed up before serving."""
-    st, r = http_json("GET", "/v2/models/warmup_echo/stats")
+    st, r = http_json("GET", "/v2/models/warmup_echo/warmup-stats")
     if not (st == 200 and isinstance(r, dict) and r.get("warmup_count") == 2):
         return False, f"expected warmup_count=2, got HTTP {st} -> {r}"
     # and normal inference still works

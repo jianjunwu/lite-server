@@ -21,7 +21,7 @@ Run **dummy inferences before serving**: a version stays `WarmingUp`
 ```
 model_repo/
   warmup_echo/v1/
-    model.py          — counts dummy calls (input 42), exposes /stats route
+    model.py          — counts dummy calls (input 42), exposes /warmup-stats route
     warmup/input.json — the dummy request body
 server.yaml           — loads the model (warmup policy lives in config.yaml)
 ```
@@ -44,7 +44,9 @@ done
 # => {"ready": true,  ...}        (warmup done)
 
 # 2. The model saw exactly the configured number of dummy inferences:
-curl -s http://localhost:8000/v2/models/warmup_echo/stats
+#    (/stats is the built-in Triton statistics route, so the custom route
+#    lives at /warmup-stats)
+curl -s http://localhost:8000/v2/models/warmup_echo/warmup-stats
 # => {"warmup_count": 2}
 
 # 3. A normal inference is unaffected:

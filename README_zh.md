@@ -221,6 +221,8 @@ maturin build --release  # 发布 wheel
 | GET | `/v2/models/{name}/versions/{v}/ready` | 就绪检查（指定版本） |
 | GET | `/v2/models/{name}/health` | 各 worker 健康状态（路由选中版本） |
 | GET | `/v2/models/{name}/versions/{v}/health` | 各 worker 健康状态（指定版本） |
+| GET | `/v2/models/{name}/stats` | Triton 模型统计（所有已加载版本） |
+| GET | `/v2/models/{name}/versions/{v}/stats` | Triton 模型统计（指定版本） |
 | GET | `/v2/models/{name}/compare` | 比较模型版本 |
 | DELETE | `/v2/models/{name}/versions/{v}` | 删除模型版本 |
 | POST | `/v2/repository/models/{name}/versions/{v}/load` | 加载模型版本 |
@@ -245,7 +247,7 @@ maturin build --release  # 发布 wheel
 | GET | `/metrics/timeline/{name}/versions/{v}` | 单模型单版本指标时间线 |
 | GET | `/metrics/alerts` | 告警规则与状态 |
 
-**自定义路由**通过 `LitAPI` 方法上的 `@route` 装饰器声明，挂在 `/v2/models/{name}/<tail>` 下。系统保留字（`infer`、`events`、`stream`、`ready`、`health`、`reload`、`versions`、`compare`）不可覆盖。`livez`、`readyz`、`startupz` 是根路径探针，不在模型命名空间下，因此不与自定义路由冲突。
+**自定义路由**通过 `LitAPI` 方法上的 `@route` 装饰器声明，挂在 `/v2/models/{name}/<tail>` 下。系统保留字（`infer`、`events`、`stream`、`ready`、`health`、`stats`、`reload`、`versions`、`compare`）不可覆盖。`livez`、`readyz`、`startupz` 是根路径探针，不在模型命名空间下，因此不与自定义路由冲突。
 
 ## 配置
 

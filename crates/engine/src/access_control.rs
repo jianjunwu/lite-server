@@ -564,7 +564,10 @@ pub fn access_log_target(path: &str) -> Option<(&str, Option<&str>)> {
         // `_` arm → Some → classify_http_path returns Inference → unconfigured
         // inference is public → remote unauthenticated reload (DoS). The
         // versioned form is already Admin via the `["versions", ..]` arm.
-        ["ready" | "health" | "routing" | "activate" | "compare" | "reload"] => None,
+        // `stats` (GET /v2/models/:m/stats, Triton model statistics) is the
+        // same shape: a read-only ADMIN leaf that must never fall into the
+        // public inference class.
+        ["ready" | "health" | "routing" | "activate" | "compare" | "reload" | "stats"] => None,
         // Anything else under /v2/models/{m}/ is a custom @route tail.
         _ => Some((model, None)),
     }
@@ -949,6 +952,27 @@ mod tests {
             classify_http_path("/v2/models/m/versions/1/reload"),
             EndpointClass::Admin
         );
+    }
+
+    // The Triton model-statistics endpoints are admin leaves: classified as
+    // Inference they would be public under the unconfigured default and leak
+    // per-model traffic counters to any caller. Both the bare and the
+    // versioned form must classify as Admin (fail-closed to loopback when
+    // access_control is unconfigured).
+    #[test]
+    fn classify_stats_is_admin_not_inference() {
+        use crate::access_control::classify_http_path;
+        assert_eq!(
+            classify_http_path("/v2/models/m/stats"),
+            EndpointClass::Admin,
+            "bare /stats must not fall into the public inference class"
+        );
+        assert_eq!(
+            classify_http_path("/v2/models/m/versions/1/stats"),
+            EndpointClass::Admin
+        );
+        assert_eq!(access_log_target("/v2/models/m/stats"), None);
+        assert_eq!(access_log_target("/v2/models/m/versions/1/stats"), None);
     }
 
     // ===== admin_denies_non_loopback helper =====

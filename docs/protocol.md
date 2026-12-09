@@ -10,6 +10,7 @@ from the reference protocols, for ecosystem clients to compare against.
 - [Raw Bytes / Tensor Requests](#raw-bytes--tensor-requests)
 - [Triton Binary Tensor Data Extension](#triton-binary-tensor-data-extension)
 - [openai-compact](#openai-compact)
+- [Model Statistics](#model-statistics)
 - [Known Deviations from KServe V2 / Triton](#known-deviations-from-kserve-v2--triton)
 - [Body Size Limit](#body-size-limit)
 - [Error Codes](#error-codes)
@@ -314,6 +315,63 @@ class ChatModel(LitAPI):
 - `model` lives in the body (not the path) → access log classifies /v1 as
   inference with the path as target; no per-model access log.
 
+## Model Statistics
+
+Triton-compatible per-model inference statistics (the paths tritonclient's
+statistics calls target):
+
+| Endpoint | Description |
+|---|---|
+| `GET /v2/models/{name}/stats` | Statistics for **every loaded version** of the model |
+| `GET /v2/models/{name}/versions/{v}/stats` | Statistics for one version |
+
+An unknown model or version is the standard **404** (the unversioned form
+never answers an unknown model with an empty `model_stats` list). The
+response is the Triton envelope:
+
+```json
+{"model_stats": [{
+  "name": "my-model", "version": "1",
+  "last_inference": 1765267200000,
+  "inference_count": 12, "execution_count": 12,
+  "inference_stats": {
+    "success":       {"count": 10, "ns": 812000000},
+    "fail":          {"count": 2,  "ns": 90000000},
+    "queue":         {"count": 12, "ns": 45000000},
+    "compute_input": {"count": 0,  "ns": 0},
+    "compute_infer": {"count": 12, "ns": 700000000},
+    "compute_output":{"count": 0,  "ns": 0},
+    "cache_hit":     {"count": 0,  "ns": 0},
+    "cache_miss":    {"count": 0,  "ns": 0}
+  },
+  "response_stats": {}, "batch_stats": [], "memory_usage": []
+}]}
+```
+
+Semantics to rely on:
+
+- `success` / `fail` / `queue` / `compute_infer` are **real measurements**
+  (terminal-outcome duration split, queue wait, worker round-trip) — see
+  [docs/observability.md](observability.md) for the exact metric each number
+  is read from. `compute_infer` is counted **per worker attempt**: a retried
+  request contributes one sample per attempt, so it is not per-request
+  latency.
+- **Unobserved fields are not measurements.** `compute_input`,
+  `compute_output`, `cache_hit`, `cache_miss` are always
+  `{"count": 0, "ns": 0}`, and `response_stats` / `batch_stats` /
+  `memory_usage` are always empty — lite-server does not instrument those
+  stages. Clients must not read them as actual zero-cost measurements.
+- `last_inference` is the epoch-milliseconds timestamp of the most recent
+  request end; `0` means no completed request has been recorded for the
+  currently loaded version.
+- `stats` is a reserved built-in tail under `/v2/models/{name}/`: a custom
+  `@route` declared at the same path is shadowed by the built-in route (same
+  rule as `generate` / `generate_stream`, deviation ⑧a). Rename the custom
+  route (the warmup example uses `/warmup-stats`).
+- The endpoints are classified **Admin** in access control: with no
+  `access_control` configuration they are loopback-only, like every other
+  admin surface.
+
 ## Known Deviations from KServe V2 / Triton
 
 Records the **intentional deviations** from the KServe V2 dataplane / Triton
@@ -324,7 +382,7 @@ HTTP protocols, for ecosystem clients to compare against.
 | ① | **KServe binary responses carry no Content-Type** | KServe `encode()` writes only the `Inference-Header-Content-Length` header; we keep `application/octet-stream` (Triton convention) — see [Triton Binary Tensor Data Extension](#triton-binary-tensor-data-extension). |
 | ② | **KServe CloudEvents envelope not implemented** | Neither structured nor binary CloudEvents wrapping; the Triton JSON-head + binary-tail channel is the target (tritonclient end-to-end). |
 | ③ | **KServe model not ready → 503 (optional alignment)** | KServe checks ready before infer and returns 503; our ready-gate semantics already exist and are not force-aligned. |
-| ④ | **Triton `/statistics` endpoint and unversioned `/config` not implemented** | `GET /v2/models/:m/statistics` is a non-goal, so tritonclient `get_inference_statistics` will 404. The **versioned** `GET /v2/models/:m/versions/:v/config` exists but returns the repository `config.yaml` tree (plus a `PATCH` extension), not Triton's `ModelConfig`; the unversioned `/v2/models/:m/config` form is not mounted. |
+| ④ | **Unversioned `/config` not implemented; no `/statistics` alias** | Triton model statistics are implemented at `GET /v2/models/:m/stats` and `GET /v2/models/:m/versions/:v/stats` (see [Model Statistics](#model-statistics)) — the only paths Triton and tritonclient use; a `/statistics` alias is a non-goal. The **versioned** `GET /v2/models/:m/versions/:v/config` exists but returns the repository `config.yaml` tree (plus a `PATCH` extension), not Triton's `ModelConfig`; the unversioned `/v2/models/:m/config` form is not mounted. |
 | ⑤ | **Error body duality** | KServe-mode requests (`Inference-Header-Content-Length` present, or a KServe envelope body) get the flat `{"error": "<message>"}` shape for 4xx/5xx; non-KServe requests keep the OpenAI style `{"error":{type,message,code,param}}` — rendered by the `codec-*` crates and dispatched through the codec registry. |
 | ⑥ | **bare load does not trigger post-upload loading** | `POST /v2/repository/models/:m/load` aliases the active version (idempotent 200); the post-upload flow must versioned load/activate first. |
 | ⑦ | **worker `get_metadata()` callback not landed** | `/v2/models/:m` metadata returns empty `inputs`/`outputs` (legal degradation; tritonclient does not require non-empty); a worker callback is a later optional enhancement. |

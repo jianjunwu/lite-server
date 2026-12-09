@@ -1,7 +1,7 @@
 //! Transport-neutral model-statistics facts (Triton parity).
 //!
 //! `model_stats` assembles the numbers behind the admin stats surfaces —
-//! gRPC `GetModelStats` today, the HTTP `/stats` routes next — from the
+//! gRPC `GetModelStats` and the HTTP `/stats` routes — from the
 //! engine's metric series, so every transport renders the same facts
 //! instead of re-reading Prometheus vectors. Version resolution is
 //! literally `model_worker_ejections` (reused, not re-implemented): an

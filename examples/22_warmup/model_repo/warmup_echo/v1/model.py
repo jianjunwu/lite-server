@@ -23,6 +23,6 @@ class WarmupEchoAPI(LitAPI):
     def encode_response(self, output, ctx=None):
         return {"output": output}
 
-    @route.get("/stats")
+    @route.get("/warmup-stats")
     def stats(self, ctx):
         return {"warmup_count": self.warmup_count}

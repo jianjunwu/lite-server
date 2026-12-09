@@ -34,7 +34,7 @@ per-model opt-in response cache:
   budgets, and no caching of streaming responses, error responses, or
   sequence-affine requests.
 - **Observability.** Hit/miss counters per model; the model statistics surface
-  (see [the model statistics proposal](2026-12-09-triton-model-statistics.md))
+  (see [the model statistics note](../../implemented/feature/2026-12-09-triton-model-statistics.md))
   gains honest `cache_hit`/`cache_miss` values only when the cache ships —
   until then those fields stay documented as unobserved.
 - **Invalidation.** Version unload purges that version's entries; there is no

@@ -121,6 +121,11 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         // Admin: model health (per-worker status)
         .route("/v2/models/:model_name/health", get(model_health_handler))
         .route("/v2/models/:model_name/versions/:version/health", get(model_health_version_handler))
+        // Admin: Triton model statistics (all loaded versions / one version).
+        // `stats` is a reserved built-in segment: a same-named custom @route
+        // is shadowed, exactly like the built-in dataplane tails.
+        .route("/v2/models/:model_name/stats", get(model_stats_handler))
+        .route("/v2/models/:model_name/versions/:version/stats", get(model_stats_version_handler))
         // Admin: repository index
         .route("/v2/repository/index", post(repository_index_handler))
         // Admin: config↔disk drift report (read-only)
@@ -439,6 +444,8 @@ mod tests {
         ("/v2/models/m/versions/1/ready", &["GET"]),
         ("/v2/models/m/health", &["GET"]),
         ("/v2/models/m/versions/1/health", &["GET"]),
+        ("/v2/models/m/stats", &["GET"]),
+        ("/v2/models/m/versions/1/stats", &["GET"]),
         ("/v2/models/m/reload", &["POST"]),
         ("/v2/models/m/versions/1/reload", &["POST"]),
         ("/v2/models/m/versions/1/activate", &["POST"]),
@@ -637,6 +644,8 @@ mod tests {
     fn test_access_log_target_skips_admin_and_non_model_paths() {
         assert_eq!(access_log_target("/v2/models/m/ready"), None);
         assert_eq!(access_log_target("/v2/models/m/health"), None);
+        assert_eq!(access_log_target("/v2/models/m/stats"), None);
+        assert_eq!(access_log_target("/v2/models/m/versions/2/stats"), None);
         assert_eq!(access_log_target("/v2/models/m/routing"), None);
         assert_eq!(access_log_target("/v2/models/m/versions"), None);
         assert_eq!(access_log_target("/v2/models/m/versions/2/ready"), None);

@@ -19,6 +19,8 @@ the metrics, the label semantics, the bucket changes, and the semantic notes
 |---|---|---|
 | `liteserver_requests_total` | `model, version, status` | **Not** gated by `features.streaming_metrics`. HTTP streaming (SSE/WS/h2-bidi) now records close-point and early-rejection. Disconnected streams keep `2xx` + a separate cancel counter. |
 | `liteserver_request_duration_seconds` | `model, version` | Buckets extended with `30/60/120` — minute-scale stream durations no longer fall into `+Inf`. **Semantics:** with streaming counted, this histogram mixes unary and stream e2e durations; long streams dominate the tail. Same for `/metrics/timeline` p99 and Admin `GetModelStats.avg_duration_ms`. |
+| `liteserver_request_outcome_duration_seconds` | `model, version, outcome` | End-to-end duration split by terminal outcome (`outcome` is the closed enum `success` \| `fail`: 2xx/3xx → success, 4xx/5xx → fail). Observed at the same recording point as `liteserver_request_duration_seconds`; buckets mirror it. Backs the `/stats` `success`/`fail` blocks. |
+| `liteserver_last_inference_timestamp_millis` | `model, version` | Gauge: epoch milliseconds of the most recent request end. Backs the `/stats` `last_inference` field; a version unload purges the series, so a reload resets it to "never". |
 | `lite_server_http_request_body_bytes` | `content_type, route` | HTTP request body size histogram. `content_type` = `json` \| `raw` \| `triton_binary` — `triton_binary` covers Triton Binary Tensor Data Extension requests (`Inference-Header-Content-Length` > 0). `route` = matched-path pattern. Buckets 1 KB–256 MB. |
 | `liteserver_http_connections` | `transport` | Open HTTP connections (`transport`: `tcp`/`tls`/`uds`). Connection-level resource signal — idle keep-alive connections, TLS handshakes, and slowloris holds are visible here, not in request metrics. Not gated. |
 | `liteserver_callback_dispatch_dropped_total` | `reason` | Callback dispatches dropped by the concurrency cap (`reason="concurrency"`, 64 in-flight) or cut by `callbacks.timeout_secs` (`reason="timeout"`). Callbacks are fire-and-forget; this counter makes the loss visible. Not gated. |
@@ -79,6 +81,33 @@ after every load). Rolling recycles surface as
 `liteserver_worker_respawns_total{reason="rolling_recycle"}` plus a transient
 per-worker ejection. Respawn re-warm failures additionally count
 `liteserver_worker_respawn_failures_total{reason="warmup"}`.
+
+### Model statistics endpoint (`/stats`)
+
+`GET /v2/models/{name}/stats` (all loaded versions) and
+`GET /v2/models/{name}/versions/{v}/stats` (one version) render the Triton
+statistics envelope; gRPC `GetModelStats` reads the same in-process facts.
+Every returned number is read from an existing series — nothing is derived
+or estimated:
+
+| `/stats` field | Source |
+|---|---|
+| `inference_count` | Σ `liteserver_requests_total` across the status families for the version. |
+| `success.count` / `success.ns` | `liteserver_request_outcome_duration_seconds{outcome="success"}` sample count / sum. |
+| `fail.count` / `fail.ns` | `liteserver_request_outcome_duration_seconds{outcome="fail"}` sample count / sum. |
+| `queue.count` / `queue.ns` | `liteserver_queue_wait_seconds` sample count / sum (submission → first dispatch). |
+| `compute_infer.count` / `compute_infer.ns` | `liteserver_inference_duration_seconds` sample count / sum (queue dispatch → worker response). **Per attempt:** a retried request contributes one sample per attempt, so this is not per-request latency. |
+| `execution_count` | `liteserver_batch_size` sample count (one sample per executed batch). |
+| `last_inference` | `liteserver_last_inference_timestamp_millis` (0 when the series does not exist yet). |
+
+`compute_input`, `compute_output`, `cache_hit`, `cache_miss`,
+`response_stats`, `batch_stats`, and `memory_usage` are **not observed** by
+lite-server and are rendered as zero values / empty containers — the zeros
+are placeholders for the Triton envelope shape, not measurements.
+Nanosecond totals are saturating conversions of the histograms' f64 second
+sums (never negative). The series follow the standard label discipline:
+unrecognized model names collapse to the bounded `~unknown~` label instead of
+creating per-name series, and a version unload purges them.
 
 ### Streaming metrics
 
