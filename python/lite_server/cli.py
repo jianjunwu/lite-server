@@ -383,6 +383,23 @@ def main(argv=None):
     web_parser.add_argument("--web-dist", default=None,
                             help="Path to the built SPA (default: wheel-bundled assets, env LITE_UI_WEB_DIST)")
 
+    # status / models: thin read-only admin HTTP clients (logic in cli_admin)
+    for cmd, help_text in (
+        ("status", "Check server liveness/readiness (KServe V2 health)"),
+        ("models", "List model inventory, versions, and active versions"),
+    ):
+        admin_parser = subparsers.add_parser(cmd, help=help_text)
+        admin_parser.add_argument("--url", default="http://127.0.0.1:8000",
+                                  help="Server base URL (default: http://127.0.0.1:8000)")
+        admin_parser.add_argument("--json", action="store_true",
+                                  help="Emit JSON instead of the human rendering")
+        admin_parser.add_argument("--timeout", type=float, default=None,
+                                  help="Request timeout in seconds (default: 5)")
+        admin_parser.add_argument("--header", "-H", action="append", default=None,
+                                  metavar='"NAME: VALUE"',
+                                  help="Extra request header, repeatable "
+                                       "(curl -H style)")
+
     args = parser.parse_args(argv)
 
     if args.command == "serve":
@@ -403,9 +420,27 @@ def main(argv=None):
         return _cmd_init(args)
     elif args.command == "web":
         return _cmd_web(args)
+    elif args.command == "status":
+        return _cmd_status(args)
+    elif args.command == "models":
+        return _cmd_models(args)
     else:
         parser.print_help()
         return 0
+
+
+def _cmd_status(args):
+    """Server liveness/readiness: thin shell over cli_admin."""
+    from lite_server import cli_admin
+
+    return cli_admin.cmd_status(args)
+
+
+def _cmd_models(args):
+    """Model inventory: thin shell over cli_admin."""
+    from lite_server import cli_admin
+
+    return cli_admin.cmd_models(args)
 
 
 def _cmd_web(args):
