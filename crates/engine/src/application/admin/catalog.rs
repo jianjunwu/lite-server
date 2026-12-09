@@ -337,11 +337,6 @@ impl AdminUseCase {
         }
         Ok(out)
     }
-
-    /// The on-disk repository index over the configured repository root.
-    pub async fn repository_index(&self) -> Vec<RepositoryEntry> {
-        scan_repository(&self.repo_path).await
-    }
 }
 
 /// Scan the repository root for servable versions and `.lma` artifacts.

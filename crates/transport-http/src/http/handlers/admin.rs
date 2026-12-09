@@ -268,31 +268,6 @@ pub async fn model_health_version_handler(
     model_health_json(&state, &model_name, &version).map_err(ApiError::from)
 }
 
-// ===== Repository Index =====
-
-pub async fn repository_index_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let models: Vec<Value> = state
-        .admin()
-        .repository_index()
-        .await
-        .into_iter()
-        .map(|e| {
-            let mut row = json!({
-                "name": e.name,
-                "version": e.version,
-                "path": e.path,
-                "has_config": e.has_config,
-                "type": e.kind.as_str(),
-            });
-            if let Some(source) = e.artifact_source {
-                row["artifact_source"] = json!(source);
-            }
-            row
-        })
-        .collect();
-    Json(json!({"models": models}))
-}
-
 // ===== Load Model =====
 
 /// Bare load aliases to the active version — admin ops do not follow weighted

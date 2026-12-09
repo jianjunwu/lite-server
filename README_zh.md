@@ -230,7 +230,7 @@ maturin build --release  # 发布 wheel
 | POST | `/v2/repository/models/{name}/versions/{v}/load` | 加载模型版本 |
 | POST | `/v2/repository/models/{name}/unload` | 卸载活跃版本 |
 | POST | `/v2/repository/models/{name}/versions/{v}/unload` | 卸载指定版本 |
-| POST | `/v2/repository/index` | 索引模型仓库 |
+| POST | `/v2/repository/index` | 索引模型仓库并报告就绪状态（`state`/`reason`；可选 `{"ready": bool}` 过滤） |
 | POST | `/v2/repository/models/{name}/versions/{v}/upload` | 上传模型文件（.lma 或原始文件） |
 | GET | `/v2/repository/models/{name}/versions/{v}/download` | 下载模型文件 |
 | GET | `/v2/repository/models/{name}/versions/{v}/files` | 列出版本目录文件 |

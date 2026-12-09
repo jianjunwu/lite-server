@@ -16,6 +16,7 @@ mod downloads;
 mod health;
 mod lifecycle;
 mod openai;
+mod repository_index;
 mod stats;
 mod uploads;
 
@@ -37,6 +38,7 @@ pub use lifecycle::{
     versions_to_delete_keep, DriftDiskEntry, DriftMissingEntry,
 };
 pub use openai::{OpenAiModelDetail, OpenAiModelSummary};
+pub use repository_index::{RepositoryIndexEntry, RepositoryIndexState};
 pub use stats::{OutcomeFacts, VersionStatsFacts, WorkerStatsFacts};
 pub use uploads::{
     acquire_file_op_permit, commit_staging, declared_unpacked_bytes, enforce_unpacked_size_cap,

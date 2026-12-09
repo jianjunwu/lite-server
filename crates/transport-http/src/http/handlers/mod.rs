@@ -333,6 +333,8 @@ pub mod health;
 pub use health::*;
 pub mod admin;
 pub use admin::*;
+pub mod repository;
+pub use repository::*;
 pub mod openai_compact;
 pub use openai_compact::*;
 pub mod inference;

@@ -244,7 +244,7 @@ See [examples/README.md](examples/README.md) for learning path and usage details
 | POST | `/v2/repository/models/{name}/versions/{v}/load` | Load model version |
 | POST | `/v2/repository/models/{name}/unload` | Unload active version |
 | POST | `/v2/repository/models/{name}/versions/{v}/unload` | Unload specific version |
-| POST | `/v2/repository/index` | Index model repository |
+| POST | `/v2/repository/index` | Index model repository with readiness (`state`/`reason`; optional `{"ready": bool}` filter) |
 | POST | `/v2/repository/models/{name}/versions/{v}/upload` | Upload model files (.lma or raw) |
 | GET | `/v2/repository/models/{name}/versions/{v}/download` | Download model files |
 | GET | `/v2/repository/models/{name}/versions/{v}/files` | List version directory contents |

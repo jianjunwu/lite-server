@@ -13,6 +13,7 @@ from the reference protocols, for ecosystem clients to compare against.
 - [openai-compact](#openai-compact)
 - [Model Statistics](#model-statistics)
 - [Runtime Logging Control](#runtime-logging-control)
+- [Repository Index](#repository-index)
 - [Known Deviations from KServe V2 / Triton](#known-deviations-from-kserve-v2--triton)
 - [Body Size Limit](#body-size-limit)
 - [Error Codes](#error-codes)
@@ -485,6 +486,48 @@ Semantics to rely on:
 
 This is **not** full Triton logging semantics — see deviation ⑫.
 
+## Repository Index
+
+`POST /v2/repository/index` lists every servable version and `.lma`
+artifact found on disk, joined with the registry lifecycle. The response
+keeps lite-server's wrapped shape:
+
+```json
+{"models": [
+  {"name": "mymodel", "version": "1", "path": "/repo/mymodel/1",
+   "has_config": true, "type": "litapi",
+   "state": "READY", "reason": ""},
+  {"name": "mymodel", "version": null, "path": "/repo/mymodel.lma",
+   "has_config": false, "type": "artifact",
+   "artifact_source": "/repo/mymodel.lma",
+   "state": "UNAVAILABLE", "reason": "not loaded"}
+]}
+```
+
+`state`/`reason` vocabulary:
+
+- `READY` (reason `""`): the version's registry status `is_serving()` —
+  `Ready` **or** `Impaired`. An impaired version still takes traffic (some
+  workers ejected, the rest serving); per-worker health detail lives on the
+  health endpoints, not here.
+- `UNAVAILABLE` with a snake_case lifecycle word (`pending`, `loading`,
+  `warming_up`, `degraded`, `failed`, `unloading`): a registered version in
+  a non-serving state.
+- `UNAVAILABLE` with reason `not loaded`: a version directory present on
+  disk but not registered, or an `.lma` artifact. An artifact row never
+  inherits a state from a same-named active version — presence on disk is
+  not evidence of a loaded, serving version.
+
+The optional request body is Triton's ready filter: an **empty (or
+whitespace-only) body means no filter**, exactly like every historical
+caller; a non-empty body must be a strict JSON object whose only field is
+an optional boolean `ready` (`{"ready": true}` returns only `READY` rows;
+`false`/absent returns everything). `null`, bare strings/numbers,
+wrong-typed or unknown fields, and malformed JSON are **400**.
+
+The `/v2` server-metadata `extensions` list does **not** declare
+`model_repository` — see deviation ⑬.
+
 ## Known Deviations from KServe V2 / Triton
 
 Records the **intentional deviations** from the KServe V2 dataplane / Triton
@@ -505,6 +548,7 @@ HTTP protocols, for ecosystem clients to compare against.
 | ⑩ | **translation layer lives on the worker side** | The server thin-forwards /v1 (body parsed only for `model`/`stream` routing+demux and SSE frame encoding); chat request parsing / completion·chunk·embeddings construction live in the worker-side helper `lite_server/helpers/openai.py` (chat→tensor is model semantics; the server cannot translate generically). |
 | ⑪ | **request `parameters` priority is a lossy, lower-only mapping** | Triton priority levels collapse onto the internal lower-only client range: 0/1 merge into the default and 2+ saturate to `-(priority-1)`; full Triton priority-level semantics are not claimed. Unary-only; an explicit `x-lite-priority` header wins — see [Scheduling Parameters](#scheduling-parameters). |
 | ⑫ | **`/v2/logging` covers a field subset, not full Triton logging semantics** | Only `log_file` (read-only), `log_info`, `log_warning`, `log_error`, `log_verbose_level`, `log_format` (= `default`) are served; combinations a leveled filter cannot express are 400, `log_file`/`log_format` writes are 501, and updates are runtime-only (never persisted) — see [Runtime Logging Control](#runtime-logging-control). |
+| ⑬ | **repository index keeps its wrapped shape; no `model_repository` extension** | `POST /v2/repository/index` answers `{"models":[...]}` with lite-server's per-row fields (`path`/`has_config`/`type`/`artifact_source` plus the Triton-style `state`/`reason`), not Triton's bare array of `{name, version, state, reason}`; the ready filter body is supported. Because the extension promises the bare-array shape, the `/v2` metadata `extensions` list does not declare `model_repository` — see [Repository Index](#repository-index). |
 
 ## Body Size Limit
 

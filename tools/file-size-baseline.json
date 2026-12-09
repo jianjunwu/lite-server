@@ -47,7 +47,7 @@
     },
     "crates/transport-http/src/http/handlers/admin.rs": {
       "expires": "0.10.0",
-      "lines": 1581,
+      "lines": 1559,
       "owner": "H15"
     },
     "crates/transport-http/src/http/handlers/bidi.rs": {
