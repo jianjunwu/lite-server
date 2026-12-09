@@ -124,6 +124,133 @@ lite-server config-check server.yaml
 
 ---
 
+### `status` — Server Health Probe
+
+```bash
+lite-server status [--url URL] [--json] [--timeout SECONDS] [-H 'Name: value']
+```
+
+Read-only health probe for scripts and CI. GETs `/v2/health/live` and
+`/v2/health/ready` and reports both. Exits `0` only when the server answers
+live **and** ready; an unready server exits `1` with the probe results, while
+transport, authentication, and malformed-response failures produce a one-line
+error on stderr.
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--url` | string | http://127.0.0.1:8000 | Server URL |
+| `--json` | flag | off | Machine-readable report on stdout |
+| `--timeout` | float | 5.0 | Per-request timeout in seconds |
+| `-H` | string | — | Extra request header, repeatable (`-H 'Name: value'`); see Authentication below |
+
+Human output prints one `live`/`ready` line pair; `--json` prints a single
+JSON object:
+
+```json
+{"live": true, "ready": true,
+ "live_status": 200, "ready_status": 200,
+ "live_detail": {"status": "alive"},
+ "ready_detail": {"status": "ready", "models": ["echo"]}}
+```
+
+`live`/`ready` are booleans; `live_status`/`ready_status` are the HTTP status
+codes; `live_detail`/`ready_detail` carry the decoded JSON response body. A
+non-200 response with a non-JSON body has a `null` detail. A transport or
+authentication failure, or malformed JSON in a 200 response, produces an
+error instead of a JSON report.
+
+**Exit codes**: `0` live and ready · `1` any other outcome · `2` argument
+error (malformed `-H`, invalid `--timeout` or `--url`).
+
+```bash
+# CI gate: fail the step unless the local server is fully up
+lite-server status || exit 1
+
+# Against a remote instance, JSON for scripting
+lite-server status --url https://inference.internal:8000 --json
+```
+
+---
+
+### `models` — Model Inventory
+
+```bash
+lite-server models [--url URL] [--json] [--timeout SECONDS] [-H 'Name: value']
+```
+
+Read-only inventory. POSTs `/v2/repository/index` with `{}` and joins each
+model's `active_version` from `GET /health`, so unloaded on-disk versions and
+`.lma` artifact rows are listed too (`UNAVAILABLE` / `not loaded`). Nothing is
+loaded, unloaded, or mutated.
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--url` | string | http://127.0.0.1:8000 | Server URL |
+| `--json` | flag | off | Machine-readable report on stdout |
+| `--timeout` | float | 5.0 | Per-request timeout in seconds |
+| `-H` | string | — | Extra request header, repeatable (`-H 'Name: value'`); see Authentication below |
+
+Human output is a fixed-column table; `*` marks the active version:
+
+```
+NAME     VERSION  STATE        ACTIVE  TYPE    REASON
+echo     1        READY        *       litapi  -
+staged   1        UNAVAILABLE          litapi  not loaded
+```
+
+`-` fills a missing value.
+
+`--json` groups repository-index rows (each row is the index row without the
+model `name`) under one entry per model:
+
+```json
+{"models": [
+  {"name": "echo", "active_version": "1",
+   "versions": [{"version": "1", "path": "/repo/echo/1", "has_config": true,
+                 "type": "litapi", "state": "READY", "reason": ""}]},
+  {"name": "staged", "active_version": null,
+   "versions": [{"version": "1", "path": "/repo/staged/1", "has_config": true,
+                 "type": "litapi", "state": "UNAVAILABLE",
+                 "reason": "not loaded"}]}
+]}
+```
+
+A model with nothing on disk does not appear; `active_version` is `null` when
+the model is present but has no serving version.
+
+**Exit codes**: `0` inventory retrieved · `1` runtime error (unreachable,
+401/403, malformed response) · `2` argument error (malformed `-H`, invalid
+`--timeout` or `--url`).
+
+```bash
+# What's on this instance, and which version is active?
+lite-server models
+
+# Scripted drift check against a keyed deployment
+LITE_SERVER_ADMIN_KEY="$ADMIN_KEY" LITE_SERVER_ADMIN_KEY_HEADER=x-admin-key \
+  lite-server models --json > inventory.json
+```
+
+---
+
+### Authentication for `status` / `models`
+
+Both commands are read-only. Environment variables are the recommended way to
+supply credentials; there is deliberately no dedicated `--api-key` flag:
+
+| Source | Behavior |
+|--------|----------|
+| `LITE_SERVER_ADMIN_KEY` | The admin secret. Unset = no credential sent. |
+| `LITE_SERVER_ADMIN_KEY_HEADER` | Header name carrying the secret (default `authorization`). With `authorization` the value is sent as `Bearer <key>` (RFC 6750); any other header sends the raw secret — a custom-header `key` mode on the server is full-value comparison. |
+| `-H 'Name: value'` | An explicit header whose name matches the selected header **overrides** the environment-derived value. Like any command-line argument, a literal secret passed this way may appear in shell history or process listings. |
+
+`models` reads the admin endpoint class (`/v2/repository/index`), so a keyed
+deployment requires credentials through one of the mechanisms above; `status`
+reads the health endpoint class, which is public unless
+`access_control.health` is keyed.
+
+---
+
 ### `web` — Launch the Web Console
 
 ```bash
@@ -558,3 +685,5 @@ For model config:
 | Variable | Description |
 |----------|-------------|
 | `RUST_LOG` | Rust tracing filter (advanced) |
+| `LITE_SERVER_ADMIN_KEY` | Admin secret for `status` / `models` (sent only when set) |
+| `LITE_SERVER_ADMIN_KEY_HEADER` | Header name for the admin secret (default `authorization` → `Bearer`; any other name sends the raw secret) |

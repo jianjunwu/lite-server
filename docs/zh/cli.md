@@ -124,6 +124,127 @@ lite-server config-check server.yaml
 
 ---
 
+### `status` — 服务器健康探测
+
+```bash
+lite-server status [--url URL] [--json] [--timeout SECONDS] [-H 'Name: value']
+```
+
+面向脚本与 CI 的只读健康探测。依次 GET `/v2/health/live` 与
+`/v2/health/ready` 并同时报告两者。仅当服务器 live **且** ready 时退出
+`0`；服务器未就绪时退出 `1` 并输出探测结果；传输、认证或响应格式错误
+则在 stderr 输出一行错误说明。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `--url` | string | http://127.0.0.1:8000 | 服务器 URL |
+| `--json` | flag | off | 在 stdout 输出机器可读报告 |
+| `--timeout` | float | 5.0 | 单请求超时（秒） |
+| `-H` | string | — | 附加请求头，可重复（`-H 'Name: value'`）；见下文"认证" |
+
+人类可读输出打印 `live`/`ready` 两行；`--json` 输出单个 JSON 对象：
+
+```json
+{"live": true, "ready": true,
+ "live_status": 200, "ready_status": 200,
+ "live_detail": {"status": "alive"},
+ "ready_detail": {"status": "ready", "models": ["echo"]}}
+```
+
+`live`/`ready` 为布尔值；`live_status`/`ready_status` 为两次探测的 HTTP
+状态码；`live_detail`/`ready_detail` 为服务端响应解析后的 JSON 正文。
+非 200 响应的正文不是 JSON 时，对应 detail 为 `null`。传输或认证失败，
+以及 200 响应携带 malformed JSON 时，输出错误说明而不是 JSON 报告。
+
+**退出码**：`0` live 且 ready · `1` 其他一切情况 · `2` 参数错误（`-H`
+格式非法、`--timeout` 或 `--url` 非法）。
+
+```bash
+# CI 门禁：本地服务器未完全就绪则令步骤失败
+lite-server status || exit 1
+
+# 远程实例，JSON 便于脚本处理
+lite-server status --url https://inference.internal:8000 --json
+```
+
+---
+
+### `models` — 模型清单
+
+```bash
+lite-server models [--url URL] [--json] [--timeout SECONDS] [-H 'Name: value']
+```
+
+只读清单。以 `{}` POST `/v2/repository/index`，再经 `GET /health` 并入每
+个模型的 `active_version`，因此未加载的磁盘版本与 `.lma` 制品行也会被
+列出（`UNAVAILABLE` / `not loaded`）。不做任何加载、卸载或变更。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `--url` | string | http://127.0.0.1:8000 | 服务器 URL |
+| `--json` | flag | off | 在 stdout 输出机器可读报告 |
+| `--timeout` | float | 5.0 | 单请求超时（秒） |
+| `-H` | string | — | 附加请求头，可重复（`-H 'Name: value'`）；见下文"认证" |
+
+人类可读输出为固定列表格；`*` 标记 active 版本：
+
+```
+NAME     VERSION  STATE        ACTIVE  TYPE    REASON
+echo     1        READY        *       litapi  -
+staged   1        UNAVAILABLE          litapi  not loaded
+```
+
+缺省值以 `-` 填充。
+
+`--json` 按模型分组，每个模型一条记录；`versions` 中的行是去掉模型
+`name` 字段的 repository-index 行：
+
+```json
+{"models": [
+  {"name": "echo", "active_version": "1",
+   "versions": [{"version": "1", "path": "/repo/echo/1", "has_config": true,
+                 "type": "litapi", "state": "READY", "reason": ""}]},
+  {"name": "staged", "active_version": null,
+   "versions": [{"version": "1", "path": "/repo/staged/1", "has_config": true,
+                 "type": "litapi", "state": "UNAVAILABLE",
+                 "reason": "not loaded"}]}
+]}
+```
+
+磁盘上不存在的内容不会出现；模型在盘上但无服务中版本时
+`active_version` 为 `null`。
+
+**退出码**：`0` 清单获取成功 · `1` 运行期错误（不可达、401/403、响应
+格式异常） · `2` 参数错误（`-H` 格式非法、`--timeout` 或 `--url` 非法）。
+
+```bash
+# 本实例上有哪些模型，哪个版本处于 active？
+lite-server models
+
+#  keyed 部署下的脚本化清点
+LITE_SERVER_ADMIN_KEY="$ADMIN_KEY" LITE_SERVER_ADMIN_KEY_HEADER=x-admin-key \
+  lite-server models --json > inventory.json
+```
+
+---
+
+### `status` / `models` 的认证
+
+两个命令均为只读。推荐使用环境变量提供凭据，刻意不提供专门的
+`--api-key` 参数：
+
+| 来源 | 行为 |
+|------|------|
+| `LITE_SERVER_ADMIN_KEY` | admin 密钥。未设置 = 不发送任何凭据。 |
+| `LITE_SERVER_ADMIN_KEY_HEADER` | 承载密钥的请求头名（默认 `authorization`）。`authorization` 时按 `Bearer <key>`（RFC 6750）发送；其他头名则发送原始密钥——服务端自定义头的 `key` 模式为全值比较。 |
+| `-H 'Name: value'` | 名字与所选头一致的显式 `-H` **覆盖**环境变量给出的值。与其他命令行参数一样，以此方式直接传入的密钥可能出现在 shell 历史或进程列表中。 |
+
+`models` 读取 admin 端点类（`/v2/repository/index`），因此在 keyed 部
+署中需要通过上述任一方式提供凭据；`status` 读取 health 端点类，除非
+`access_control.health` 配置了密钥，否则默认为 public。
+
+---
+
 ### `benchmark` — 运行基准测试
 
 ```bash
@@ -506,3 +627,5 @@ lite-server init --model-only my_model
 | 变量 | 说明 |
 |------|------|
 | `RUST_LOG` | Rust tracing 过滤器（高级用法） |
+| `LITE_SERVER_ADMIN_KEY` | `status` / `models` 的 admin 密钥（仅设置后发送） |
+| `LITE_SERVER_ADMIN_KEY_HEADER` | admin 密钥的请求头名（默认 `authorization` → `Bearer`；其他名字发送原始密钥） |

@@ -5,6 +5,25 @@ All notable public changes to lite-server. The format follows
 [Semantic Versioning](https://semver.org/). Pre-release tags on the 0.9.0 line
 are `v0.9.0-rc0`, `v0.9.0-rc1`, and `v0.9.0-rc2`.
 
+## [Unreleased]
+
+### Added
+
+- **CLI read-only probes: `lite-server status` and `lite-server models`.**
+  `status` GETs `/v2/health/live` + `/v2/health/ready` and exits `0` only
+  when both are true (otherwise `1`; `--json` for machine output with
+  `live`/`ready`/`live_status`/`ready_status`/`live_detail`/`ready_detail`).
+  `models` prints the repository index joined with each model's active
+  version — including unloaded and `.lma` artifact rows — as a
+  `NAME VERSION STATE ACTIVE TYPE REASON` table (`*` marks the active
+  version) or as `{models: [...]}` JSON. Both default to
+  `http://127.0.0.1:8000`, accept `--url`/`--timeout`/`-H`, and take the
+  admin secret from `LITE_SERVER_ADMIN_KEY` (header selectable via
+  `LITE_SERVER_ADMIN_KEY_HEADER`: `authorization` sends `Bearer`, a custom
+  header sends the raw secret; an explicit `-H` for the selected header
+  overrides the environment). Both commands are read-only. See
+  [docs/cli.md](docs/cli.md).
+
 ## [0.9.1] — 2026-12-09
 
 Rust worker authoring parity for stage-level early return, plus the terminal
