@@ -5,6 +5,34 @@ All notable public changes to lite-server. The format follows
 [Semantic Versioning](https://semver.org/). Pre-release tags on the 0.9.0 line
 are `v0.9.0-rc0`, `v0.9.0-rc1`, and `v0.9.0-rc2`.
 
+## [0.9.1] — 2026-12-09
+
+Rust worker authoring parity for stage-level early return, plus the terminal
+hook context/merge-order fix. No worker protobuf, HTTP, or gRPC wire change.
+
+### Breaking changes
+
+- **Rust worker authoring API (M26).** `Backend::decode_request` and
+  `Backend::predict` now return `Result<StageOutcome<T>, BackendError>`;
+  `StageOutcome::Early(WorkerResponse)` short-circuits the pipeline like
+  Python's `Response` return, and `StageOutcome::Value` continues it.
+  `Callback::after_encode_response` now receives `&mut RequestContext` and
+  runs before `ctx.response_headers` are merged. Ordinary stages migrate with
+  `Ok(value.into())`; see [docs/migration.md](docs/migration.md) M26.
+
+### Added
+
+- Stage-level early return in the Rust worker across unary, streaming, bidi,
+  decoupled, and batch shapes, with Python/Rust C4 parity coverage
+  (`early_return`).
+
+### Fixed
+
+- Response headers from `ctx.response_headers` merge after the terminal
+  `after_encode_response` chain with explicit response headers winning, the
+  Python `Pipeline.finalize` order; terminal-hook context headers now also
+  reach unary error responses.
+
 ## [0.9.0] — 2026-12-08
 
 First stable release on the 0.9.0 line. It includes every fix landed after

@@ -434,12 +434,13 @@ also passed.
   pathological configuration.
 - **Post-encode error headers**: when `after_encode_response` rejects, the
   Python error response threads every audit event accumulated on
-  `ctx.response_headers`, while the Rust runtime can only thread the
-  pre-encode ones (`Callback::after_encode_response` takes `&RequestContext`,
-  so the Rust audit callback records into the response being built, which
-  the rejection discards). Pre-existing pipeline asymmetry surfaced — not
-  introduced — by the validator; the fixture documents it and deliberately
-  leaves that header outside the parity assertions for the invalid-output case.
+  `ctx.response_headers`. At the time of this note the Rust runtime could only
+  thread the pre-encode ones, because the terminal hook received
+  `&RequestContext` and its audit callback recorded into the response being
+  built, which the rejection discarded. Resolved in 0.9.1:
+  `Callback::after_encode_response` now takes `&mut RequestContext` and unary
+  error frames thread `ctx.response_headers` (see
+  [worker stage early return](2026-12-09-worker-early-return-parity.md)).
 - **Public struct growth (again)**: `RequestContext::mode` breaks downstream
   struct literals without `..Default::default()`, same trade as the
   `WorkerConfig` field above.

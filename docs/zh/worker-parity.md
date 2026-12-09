@@ -20,6 +20,7 @@
 | `custom_metrics` | LitAPI.metrics / 自定义指标声明 | MetricsHandle 自定义指标 | `CUSTOM_METRICS` | C0, C1, C3, C4 | - |
 | `custom_routes` | @route 处理器 + ctx.server | Backend::routes / handle_route + ServerProxy registry() / metrics() / inference() 视图 | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
 | `decoupled` | LitAPI.predict_decoupled + ResponseSender | Backend::predict_decoupled + ResponseSender | `DECOUPLED` | C1, C2, C3, C4 | - |
+| `early_return` | 回调钩子与 decode_request/predict 返回 ctx.respond() / Response | 回调钩子返回 CallbackFlow::Respond；decode_request/predict 返回 StageOutcome::Early | `CALLBACKS` | C0, C1, C2, C3, C4 | early_return_encode_response |
 | `error_status` | HTTPException status/code/headers 映射 | BackendError status/code/headers 映射 | `NONE` | C0, C1, C2, C3, C4 | - |
 | `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3, C4 | file_changed_source_reload |
 | `json_schema_validation` | lite_server.callbacks.JsonSchemaValidator | worker_backend::JsonSchemaValidator（json-schema feature） | `NONE` | C0, C4 | - |

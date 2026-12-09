@@ -194,12 +194,13 @@ impl Backend for Model {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         match request.payload {
-            InboundPayload::Json(value) => Ok(value),
+            InboundPayload::Json(value) => Ok(value.into()),
             InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
+                .map(StageOutcome::Value)
                 .map_err(|e| BackendError::bad_request(format!("payload must be JSON: {e}"))),
-            InboundPayload::TritonBinary { head, .. } => Ok(head),
+            InboundPayload::TritonBinary { head, .. } => Ok(head.into()),
         }
     }
 
@@ -207,8 +208,8 @@ impl Backend for Model {
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
-        Ok(input)
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        Ok(input.into())
     }
 
     async fn encode_response(
@@ -313,7 +314,8 @@ pipeline value types) and `BatchedInput`/`BatchedOutput` (`()` when batching
 is unsupported). `const CAPABILITIES: CapabilitySet` is the authoritative
 capability declaration, validated against config at load and advertised in
 the handshake; `fn metadata() -> WorkerMetadata` optionally declares
-KServe-style input/output tensor metadata. `decode_request`, `predict`,
+KServe-style input/output tensor metadata. `decode_request` and `predict`
+return `Result<StageOutcome<_>, BackendError>` (a value or an early response);
 `encode_response`, the batch methods, `predict_decoupled`, `prefill`, `step`,
 `encode_sequence`, `handle_route`, `setup`, `teardown`, and `on_file_changed`
 are `async fn` returning `Result<_, BackendError>`. `stream_predict` instead
@@ -330,7 +332,58 @@ after_decode_request callbacks
 after_predict callbacks
   → encode_response(output: Output, ctx) -> WorkerResponse
 after_encode_response callbacks
+  (ctx.response_headers merge last; explicit response headers win)
 ```
+
+### Early return
+
+`decode_request` and `predict` return `StageOutcome<T>`: `Value(T)` continues
+the pipeline; `Early(WorkerResponse)` ships that response immediately.
+`StageOutcome` implements `From<T>`, so an ordinary stage returns
+`Ok(value.into())`; `Ok(StageOutcome::Value(value))` is equivalent. An early
+return is a success, not an error — it never fires `on_error`, and metrics
+reported before it still reach the response.
+
+What it skips depends on the stage, matching Python's `Response` returns and
+`ctx.respond()`:
+
+- From `decode_request`: the remaining decode hooks, `predict`,
+  `encode_response`, and `after_encode_response`. `ctx.response_headers`
+  still merge into the early response.
+- From `predict`: `after_predict`, `encode_response`, and
+  `after_encode_response`. ctx headers still merge.
+- In a batch, an early `decode_request` short-circuits only that item; an
+  early `predict` in the per-item fallback likewise produces that item's
+  final response and skips postprocess. Batch items always ship their
+  explicit response headers only — `ctx.response_headers` are not merged
+  (Python `_handle_batch` parity).
+- In a uni-stream, a decode-stage early ships one chunk and closes with
+  `Done` reporting zero generated tokens; a decoupled open counts the
+  response as its only chunk, matching the Python call sites.
+
+A cache hit is the canonical case:
+
+```rust
+async fn decode_request(
+    &self,
+    request: InboundRequest,
+    _ctx: &RequestContext,
+) -> Result<StageOutcome<Self::Input>, BackendError> {
+    let input = match request.payload {
+        InboundPayload::Json(value) => value,
+        InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
+            .map_err(|e| BackendError::bad_request(format!("payload must be JSON: {e}")))?,
+        InboundPayload::TritonBinary { head, .. } => head,
+    };
+    if let Some(cached) = self.cache.get(&input) {
+        return Ok(StageOutcome::Early(cached));
+    }
+    Ok(input.into())
+}
+```
+
+Stage-level early return has no separate capability flag; it is available to
+every backend that serves the request.
 
 The trait also has defaulted methods for batch (`batch`/`predict_batch`/
 `unbatch`), streaming (`stream_predict`), decoupled streaming
@@ -984,7 +1037,7 @@ async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError
     Ok(())
 }
 
-async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<Self::Output, BackendError> {
+async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<StageOutcome<Self::Output>, BackendError> {
     let start = std::time::Instant::now();
     let output = self.run_model(input).await?;
     if let Some(id) = self.hits {
@@ -1001,7 +1054,7 @@ async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<Self
         memory_total_bytes: Some(8.0e9),
         temperature_celsius: None,
     });
-    Ok(output)
+    Ok(output.into())
 }
 ```
 
@@ -1107,6 +1160,11 @@ Smaller divergences, kept deliberately:
 - `step` and `encode_sequence` are separate methods (Python reuses
   `encode_response`) because the continuous-batching input is the token list,
   not the typed `Output`.
+- Python's `encode_response` may return a `Response` to bypass the terminal
+  `after_encode_response` chain; Rust's `encode_response` returns
+  `WorkerResponse`, so the terminal chain always runs. This keeps validation
+  and audit hooks effective; it is the `early_return_encode_response` parity
+  exception.
 
 Everything else — capability semantics, error mapping, stream framing,
 batching arity, metric naming — is parity-tested; see
@@ -1314,21 +1372,22 @@ impl Backend for Adder {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         match request.payload {
-            InboundPayload::Json(value) => Ok(value),
+            InboundPayload::Json(value) => Ok(value.into()),
             InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
+                .map(StageOutcome::Value)
                 .map_err(|e| BackendError::bad_request(format!("payload must be JSON: {e}"))),
-            InboundPayload::TritonBinary { head, .. } => Ok(head),
+            InboundPayload::TritonBinary { head, .. } => Ok(head.into()),
         }
     }
 
-    async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<Self::Output, BackendError> {
+    async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<StageOutcome<Self::Output>, BackendError> {
         if let Some(id) = self.requests {
             ctx.metrics.report_metric(id, 1.0);
         }
         let value = input["value"].as_i64().unwrap_or(0);
-        Ok(serde_json::json!({ "result": value + self.offset }))
+        Ok(StageOutcome::Value(serde_json::json!({ "result": value + self.offset })))
     }
 
     async fn encode_response(&self, output: Self::Output, _ctx: &RequestContext) -> Result<WorkerResponse, BackendError> {
@@ -1344,7 +1403,14 @@ impl Backend for Adder {
         for (index, item) in input.into_iter().enumerate() {
             let item_ctx = ctx.requests.get(index).or_else(|| ctx.requests.first())
                 .ok_or_else(|| BackendError::internal("batch context is empty"))?;
-            outputs.push(self.predict(item, item_ctx).await?);
+            // A declared predict_batch cannot express an early response; fail
+            // loudly instead of silently dropping it.
+            match self.predict(item, item_ctx).await? {
+                StageOutcome::Value(output) => outputs.push(output),
+                StageOutcome::Early(_) => {
+                    return Err(BackendError::internal("early return is not supported by predict_batch"));
+                }
+            }
         }
         Ok(outputs)
     }

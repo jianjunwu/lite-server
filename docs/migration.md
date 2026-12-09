@@ -36,6 +36,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M23 | 0.9.0 | Rust worker authoring API: `WorkerConfig` gains `settings: ModelConfig` and `RequestContext` gains `mode: RequestMode` (update struct literals); response/tensor helpers, `BatchOps`, and opt-in `json-schema`/`ndarray` features are added; no HTTP/gRPC/worker wire change |
 | M24 | 0.9.0 | Rust worker authoring API: `Backend::step` loses its batch-level `_ctx: &RequestContext` parameter (Python parity: `step` takes no ctx); `ActiveSequence` gains per-sequence `ctx`, `meta()`/`state()` accessors, and the `generated` token history; no HTTP/gRPC/worker wire change |
 | M25 | 0.9.0 | Rust worker authoring API aligned with Python: `stream`→`stream_predict`, `bidi`→`bidi_stream`/`BidiStreamHandler`, `DecoupledSender`→`ResponseSender`, `ActiveSequence`→`CBSequence`, `RouteSpec`→`RouteDef`, `WorkerResponse.data`→`content`, `Headers::get_all`→`getlist`, `register`/`report`/`report_accelerator`→`*_metric(s)`, `map_error` removed (`on_error` returns `Option<WorkerResponse>`), `ctx.config` is the parsed YAML, and modules move to Python-shaped paths; no protobuf/HTTP/gRPC schema change, but Rust 404/503/501 wire error types change |
+| M26 | 0.9.1 | Rust worker authoring API: `decode_request`/`predict` return `Result<StageOutcome<T>, BackendError>` (`Ok(x)` → `Ok(x.into())`); an `Early(WorkerResponse)` skips the remaining stages/hooks; `after_encode_response` takes `&mut RequestContext` and runs before ctx header merge; no protobuf/HTTP/gRPC schema change |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -978,3 +979,79 @@ worker error types change because they now match the Python/core table:
 `service_unavailable` (was `server_error`), and 501 becomes
 `not_implemented` (was `not_implemented_error`); the corresponding stream
 gRPC codes follow (`NOT_FOUND`, `UNAVAILABLE`, `FAILED_PRECONDITION`).
+
+## M26 — Rust worker stage early return and terminal hook context (0.9.1)
+
+**What changed:** Python's pipeline lets `decode_request` and `predict`
+return a `Response` (or call `ctx.respond()`) to short-circuit the request —
+a cache hit is the canonical case. The Rust worker now has the same typed
+signal: both stages return `Result<StageOutcome<T>, BackendError>`, where
+`StageOutcome::Value(T)` continues the pipeline and
+`StageOutcome::Early(WorkerResponse)` ships that response as the result. An
+early return is a success, never an error: `on_error` does not fire, and
+metrics reported before it still reach the response.
+
+The terminal hook now observes the response before the context headers are
+merged: `Callback::after_encode_response` receives `&mut WorkerResponse` and
+`&mut RequestContext` and runs ahead of the `ctx.response_headers` merge, so
+explicit response headers win. This matches Python's `Pipeline.finalize`.
+
+| Old | New |
+|---|---|
+| `decode_request(...) -> Result<Self::Input, BackendError>` | `Result<StageOutcome<Self::Input>, BackendError>` |
+| `predict(...) -> Result<Self::Output, BackendError>` | `Result<StageOutcome<Self::Output>, BackendError>` |
+| `after_encode_response(&mut WorkerResponse, &RequestContext)` | `after_encode_response(&mut WorkerResponse, &mut RequestContext)` |
+
+**Migrate:** a stage that never short-circuits only changes its signature and
+wraps the value. `StageOutcome` implements `From<T>`, so `Ok(value)` becomes
+`Ok(value.into())` (or `Ok(StageOutcome::Value(value))`):
+
+```rust
+// 0.9.0
+async fn decode_request(&self, request: InboundRequest, _ctx: &RequestContext)
+    -> Result<Self::Input, BackendError>
+{
+    let input = parse(request.payload)?;
+    Ok(input)
+}
+
+// 0.9.1
+async fn decode_request(&self, request: InboundRequest, ctx: &RequestContext)
+    -> Result<StageOutcome<Self::Input>, BackendError>
+{
+    let input = parse(request.payload)?;
+    if let Some(cached) = self.cache.get(&input) {
+        return Ok(StageOutcome::Early(cached));
+    }
+    Ok(input.into())
+}
+```
+
+A declared `predict_batch` cannot represent an early response, so it must
+reject `StageOutcome::Early` explicitly instead of dropping it.
+
+**Semantics:**
+
+- Early from `decode_request` skips the remaining decode hooks, `predict`,
+  `encode_response`, and `after_encode_response`; ctx headers still merge.
+- Early from `predict` skips `after_predict`, `encode_response`, and
+  `after_encode_response`; ctx headers still merge.
+- In a batch, an early item is final and skips postprocess. Batch items
+  always carry their explicit response headers only; `ctx.response_headers`
+  are not merged (Python `_handle_batch` parity).
+- In a uni-stream, a decode-stage early ships one chunk and closes with
+  `Done` reporting zero generated tokens; a decoupled open counts the
+  response as its only chunk.
+- Python's `encode_response` can return a `Response` and thereby skip the
+  terminal chain; Rust's `encode_response` always returns a
+  `WorkerResponse`, so the chain always runs. This is the recorded
+  `early_return_encode_response` parity exception (Rust keeps late
+  validation/audit hooks effective).
+
+**Who is affected:** Rust worker authors; every `decode_request`/`predict`
+implementation and any `after_encode_response` callback that mutates the
+context must be updated (compile errors point at each). Python authors are
+unaffected.
+
+**Wire impact:** none — the worker protobuf contract, HTTP, and gRPC surfaces
+are unchanged.

@@ -344,6 +344,7 @@ before_decode_request → decode_request → after_decode_request → predict �
 ### Early Return 与参数校验
 
 - **Early return**（如缓存命中）：在任意钩子中调用 `ctx.respond(body, status_code=..., headers=...)` 或返回一个 `Response`。后续阶段和之前链上的剩余钩子被跳过。终链 `after_encode_response` 例外：即使已有钩子 `respond(...)`，所有注册的钩子仍会执行——其后没有阶段，respond 只是附加响应头而非短路（保证后续的校验/审计钩子不因注册顺序失效）。
+- Rust 后端用 `decode_request`/`predict` 返回 `StageOutcome::Early(WorkerResponse)` 表达同样的短路（普通值为 `Ok(value.into())`），钩子则返回 `CallbackFlow::Respond`。终点 `after_encode_response` 链接收 `&mut RequestContext`，并在合并 `ctx.response_headers` 之前运行，因此两端晚到的审计钩子看到的都是未合并的响应；显式响应头优先。
 - **参数校验 / 拒绝**：在任意钩子中抛出 `HTTPException`（`BadRequestError`、`UnauthorizedError` 等）。客户端收到对应状态码的结构化错误 — 数据钩子的异常**不会**被吞掉。
 - 生命周期钩子（`before_setup` / `after_setup` / `before_teardown` / `after_teardown`）和 `on_error` 保持异常隔离：失败只记日志，不传播（`on_error` 自身的异常也不会掩盖原始错误）。
 - **错误替换**：`on_error(ctx, exc)` 可以返回一个 `Response` 来替换客户端看到的错误；返回 `None` 则保留原始错误。Rust 回调形状相同：`on_error(ctx, error) -> Result<Option<WorkerResponse>, BackendError>`（最后一个 `Some` 生效；返回的 `Err` 只记日志，绝不掩盖原始错误）。

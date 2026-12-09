@@ -34,6 +34,7 @@
 | M23 | 0.9.0 | Rust worker 作者 API：`WorkerConfig` 新增 `settings: ModelConfig`，`RequestContext` 新增 `mode: RequestMode`（需更新结构体字面量）；新增 Response/tensor helpers、`BatchOps` 与可选 `json-schema`/`ndarray` feature；HTTP/gRPC/worker wire 均不变 |
 | M24 | 0.9.0 | Rust worker 作者 API：`Backend::step` 移除 batch 级 `_ctx: &RequestContext` 参数（对齐 Python：`step` 不接收 ctx）；`ActiveSequence` 新增逐序列 `ctx`、`meta()`/`state()` 访问器与 `generated` token 历史；HTTP/gRPC/worker wire 均不变 |
 | M25 | 0.9.0 | Rust worker 作者 API 对齐 Python：`stream`→`stream_predict`、`bidi`→`bidi_stream`/`BidiStreamHandler`、`DecoupledSender`→`ResponseSender`、`ActiveSequence`→`CBSequence`、`RouteSpec`→`RouteDef`、`WorkerResponse.data`→`content`、`Headers::get_all`→`getlist`、`register`/`report`/`report_accelerator`→`*_metric(s)`；删除 `map_error`（`on_error` 返回 `Option<WorkerResponse>`）；`ctx.config` 为解析后的 YAML；模块迁至 Python 形状路径；protobuf/HTTP/gRPC schema 不变，但 Rust 404/503/501 的 wire 错误类型变化 |
+| M26 | 0.9.1 | Rust worker 作者 API：`decode_request`/`predict` 返回 `Result<StageOutcome<T>, BackendError>`（`Ok(x)` → `Ok(x.into())`）；`Early(WorkerResponse)` 跳过剩余阶段/钩子；`after_encode_response` 接收 `&mut RequestContext`，并在合并 ctx 响应头之前运行；protobuf/HTTP/gRPC schema 不变 |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -855,3 +856,73 @@ async fn step(&mut self, active: &mut [ActiveSequence<Input>])
 `server_error`）、501 变为 `not_implemented`（原 `not_implemented_error`）；
 对应的流式 gRPC code 随之变化（`NOT_FOUND`、`UNAVAILABLE`、
 `FAILED_PRECONDITION`）。
+
+## M26 — Rust worker 阶段提前返回与终点钩子上下文（0.9.1）
+
+**变更内容：** Python 管线允许 `decode_request` 与 `predict` 返回
+`Response`（或调用 `ctx.respond()`）以短路请求——缓存命中是典型场景。
+Rust worker 现在有同类型的信号：两个阶段都返回
+`Result<StageOutcome<T>, BackendError>`，其中 `StageOutcome::Value(T)`
+继续管线，`StageOutcome::Early(WorkerResponse)` 以该响应作为结果。
+提前返回是成功而非错误：不触发 `on_error`，之前上报的指标仍会进入响应。
+
+终点钩子现在在合并上下文响应头之前观察响应：
+`Callback::after_encode_response` 接收 `&mut WorkerResponse` 与
+`&mut RequestContext`，并在 `ctx.response_headers` 合并之前运行，显式响应头
+优先。这与 Python 的 `Pipeline.finalize` 一致。
+
+| 旧 | 新 |
+|---|---|
+| `decode_request(...) -> Result<Self::Input, BackendError>` | `Result<StageOutcome<Self::Input>, BackendError>` |
+| `predict(...) -> Result<Self::Output, BackendError>` | `Result<StageOutcome<Self::Output>, BackendError>` |
+| `after_encode_response(&mut WorkerResponse, &RequestContext)` | `after_encode_response(&mut WorkerResponse, &mut RequestContext)` |
+
+**迁移方式：** 从不短路的阶段只需改签名并包装返回值。`StageOutcome`
+实现了 `From<T>`，因此 `Ok(value)` 改为 `Ok(value.into())`
+（或 `Ok(StageOutcome::Value(value))`）：
+
+```rust
+// 0.9.0
+async fn decode_request(&self, request: InboundRequest, _ctx: &RequestContext)
+    -> Result<Self::Input, BackendError>
+{
+    let input = parse(request.payload)?;
+    Ok(input)
+}
+
+// 0.9.1
+async fn decode_request(&self, request: InboundRequest, ctx: &RequestContext)
+    -> Result<StageOutcome<Self::Input>, BackendError>
+{
+    let input = parse(request.payload)?;
+    if let Some(cached) = self.cache.get(&input) {
+        return Ok(StageOutcome::Early(cached));
+    }
+    Ok(input.into())
+}
+```
+
+声明的 `predict_batch` 无法表达提前响应，必须显式拒绝
+`StageOutcome::Early`，不能静默丢弃。
+
+**语义：**
+
+- `decode_request` 提前会跳过剩余的 decode 钩子、`predict`、
+  `encode_response` 与 `after_encode_response`；ctx 响应头仍会合并。
+- `predict` 提前会跳过 `after_predict`、`encode_response` 与
+  `after_encode_response`；ctx 响应头仍会合并。
+- 在 batch 中，提前项是最终结果并跳过 postprocess。batch 项始终只携带
+  显式响应头，不合并 `ctx.response_headers`（与 Python `_handle_batch`
+  一致）。
+- 在 uni-stream 中，decode 阶段提前只发送一个 chunk，并以 `Done` 结束
+  （生成 token 数为 0）；decoupled 开流提前会把该响应计为唯一 chunk。
+- Python 的 `encode_response` 可返回 `Response` 从而跳过终点链；Rust 的
+  `encode_response` 始终返回 `WorkerResponse`，因此终点链总会运行。这是
+  已记录的 `early_return_encode_response` parity 例外（Rust 保证晚到的
+  校验/审计钩子生效）。
+
+**影响人群：** Rust worker 作者；每个 `decode_request`/`predict` 实现以及
+任何会修改上下文的 `after_encode_response` 回调都需要更新（编译错误会
+逐处指出）。Python 作者不受影响。
+
+**Wire 影响：** 无——worker protobuf 契约、HTTP 与 gRPC 接口均不变。

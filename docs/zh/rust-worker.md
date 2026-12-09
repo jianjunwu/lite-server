@@ -179,12 +179,13 @@ impl Backend for Model {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         match request.payload {
-            InboundPayload::Json(value) => Ok(value),
+            InboundPayload::Json(value) => Ok(value.into()),
             InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
+                .map(StageOutcome::Value)
                 .map_err(|e| BackendError::bad_request(format!("payload must be JSON: {e}"))),
-            InboundPayload::TritonBinary { head, .. } => Ok(head),
+            InboundPayload::TritonBinary { head, .. } => Ok(head.into()),
         }
     }
 
@@ -192,8 +193,8 @@ impl Backend for Model {
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
-        Ok(input)
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        Ok(input.into())
     }
 
     async fn encode_response(
@@ -292,11 +293,12 @@ use lite_server_worker::prelude::*;
 管线的值类型）和 `BatchedInput`/`BatchedOutput`（不支持批处理时为 `()`）。
 `const CAPABILITIES: CapabilitySet` 是权威的能力声明，加载时对照配置校验
 并在握手中宣告；`fn metadata() -> WorkerMetadata` 可选地声明 KServe 风格的
-输入/输出张量元数据。`decode_request`、`predict`、`encode_response`、各
-batch 方法、`predict_decoupled`、`prefill`、`step`、`encode_sequence`、
-`handle_route`、`setup`、`teardown` 与 `on_file_changed` 都是返回
-`Result<_, BackendError>` 的 `async fn`。`stream_predict` 则返回装有结果的
-`BoxStream`，`bidi_stream` 同步返回 handler；`metadata`、`routes` 与
+输入/输出张量元数据。`decode_request` 与 `predict` 返回
+`Result<StageOutcome<_>, BackendError>`（一个值或一个提前响应）；
+`encode_response`、各 batch 方法、`predict_decoupled`、`prefill`、`step`、
+`encode_sequence`、`handle_route`、`setup`、`teardown` 与 `on_file_changed`
+都是返回 `Result<_, BackendError>` 的 `async fn`。`stream_predict` 则返回装有
+结果的 `BoxStream`，`bidi_stream` 同步返回 handler；`metadata`、`routes` 与
 `has_finished` 也是同步方法。
 
 单个 unary 请求的管线顺序：
@@ -309,7 +311,54 @@ after_decode_request 回调
 after_predict 回调
   → encode_response(output: Output, ctx) -> WorkerResponse
 after_encode_response 回调
+  （最后合并 ctx.response_headers；显式响应头优先）
 ```
+
+### 提前返回（Early return）
+
+`decode_request` 与 `predict` 返回 `StageOutcome<T>`：`Value(T)` 继续管线，
+`Early(WorkerResponse)` 立即以该响应结束请求。`StageOutcome` 实现了
+`From<T>`，所以普通阶段写 `Ok(value.into())` 即可，
+`Ok(StageOutcome::Value(value))` 等价。提前返回是成功而非错误——不会触发
+`on_error`，之前上报的指标仍会进入响应。
+
+跳过哪些内容取决于阶段，与 Python 的 `Response` 返回值及 `ctx.respond()`
+一致：
+
+- 从 `decode_request` 返回：跳过剩余的 decode 钩子、`predict`、
+  `encode_response` 与 `after_encode_response`；`ctx.response_headers`
+  仍会合并进提前响应。
+- 从 `predict` 返回：跳过 `after_predict`、`encode_response` 与
+  `after_encode_response`；ctx 响应头仍会合并。
+- 在 batch 中，decode 阶段提前只短路该项；per-item fallback 的提前
+  `predict` 同样产出该项的最终响应并跳过 postprocess。batch 项始终只携带
+  显式响应头，不合并 `ctx.response_headers`（与 Python `_handle_batch` 一致）。
+- 在 uni-stream 中，decode 阶段提前只发送一个 chunk，并以 `Done` 结束
+  （生成 token 数为 0）；decoupled 开流提前会把该响应计为唯一 chunk，
+  与 Python 各调用点一致。
+
+缓存命中是典型场景：
+
+```rust
+async fn decode_request(
+    &self,
+    request: InboundRequest,
+    _ctx: &RequestContext,
+) -> Result<StageOutcome<Self::Input>, BackendError> {
+    let input = match request.payload {
+        InboundPayload::Json(value) => value,
+        InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
+            .map_err(|e| BackendError::bad_request(format!("payload must be JSON: {e}")))?,
+        InboundPayload::TritonBinary { head, .. } => head,
+    };
+    if let Some(cached) = self.cache.get(&input) {
+        return Ok(StageOutcome::Early(cached));
+    }
+    Ok(input.into())
+}
+```
+
+阶段级提前返回没有独立的能力开关；每个能服务该请求的后端都可使用。
 
 该 trait 还为 batch（`batch`/`predict_batch`/`unbatch`）、流式
 （`stream_predict`）、解耦流式（`predict_decoupled` 配 `ResponseSender`）、
@@ -670,8 +719,10 @@ before_teardown / after_teardown                    （生命周期）
   `&mut` 引用加 `&mut RequestContext`，返回 `CallbackFlow::Continue` 或
   `CallbackFlow::Respond(WorkerResponse)` 实现提前返回（终点
   `after_encode_response` 链仍会运行，与 Python 一致）。
-  `after_encode_response` 则接收 `&mut WorkerResponse` 和 `&RequestContext`，
-  返回 `Result<(), BackendError>`。
+  `after_encode_response` 则接收 `&mut WorkerResponse` 和
+  `&mut RequestContext`，返回 `Result<(), BackendError>`。它在
+  `ctx.response_headers` 合并进响应**之前**运行（显式响应头优先），
+  与 Python 的 `Pipeline.finalize` 一致。
 - `after_batch` / `after_unbatch` 看到整个 batch
   （`&mut [RequestContext]`，与输入按位置对齐）。
 - `on_stream_close(ctx, reason)` 每个流运行一次，`reason` 为
@@ -905,7 +956,7 @@ async fn setup(&mut self, ctx: &mut SetupContext<'_>) -> Result<(), BackendError
     Ok(())
 }
 
-async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<Self::Output, BackendError> {
+async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<StageOutcome<Self::Output>, BackendError> {
     let start = std::time::Instant::now();
     let output = self.run_model(input).await?;
     if let Some(id) = self.hits {
@@ -922,7 +973,7 @@ async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<Self
         memory_total_bytes: Some(8.0e9),
         temperature_celsius: None,
     });
-    Ok(output)
+    Ok(output.into())
 }
 ```
 
@@ -1011,6 +1062,10 @@ benchmark、web 工具留在 Python 侧，不属于 worker 能力。
 - `step` 与 `encode_sequence` 是独立方法（Python 复用
   `encode_response`），因为连续批处理的输入是 token 列表而不是类型化的
   `Output`。
+- Python 的 `encode_response` 可返回 `Response` 以跳过终点
+  `after_encode_response` 链；Rust 的 `encode_response` 返回
+  `WorkerResponse`，因此终点链总会运行。这保证校验/审计钩子始终生效，
+  即 `early_return_encode_response` parity 例外。
 
 其余一切——能力语义、错误映射、流式帧、批处理 arity、指标命名——都经过
 parity 测试；见 [worker-parity.md](worker-parity.md)。
@@ -1204,21 +1259,22 @@ impl Backend for Adder {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         match request.payload {
-            InboundPayload::Json(value) => Ok(value),
+            InboundPayload::Json(value) => Ok(value.into()),
             InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
+                .map(StageOutcome::Value)
                 .map_err(|e| BackendError::bad_request(format!("payload must be JSON: {e}"))),
-            InboundPayload::TritonBinary { head, .. } => Ok(head),
+            InboundPayload::TritonBinary { head, .. } => Ok(head.into()),
         }
     }
 
-    async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<Self::Output, BackendError> {
+    async fn predict(&self, input: Self::Input, ctx: &RequestContext) -> Result<StageOutcome<Self::Output>, BackendError> {
         if let Some(id) = self.requests {
             ctx.metrics.report_metric(id, 1.0);
         }
         let value = input["value"].as_i64().unwrap_or(0);
-        Ok(serde_json::json!({ "result": value + self.offset }))
+        Ok(StageOutcome::Value(serde_json::json!({ "result": value + self.offset })))
     }
 
     async fn encode_response(&self, output: Self::Output, _ctx: &RequestContext) -> Result<WorkerResponse, BackendError> {
@@ -1234,7 +1290,13 @@ impl Backend for Adder {
         for (index, item) in input.into_iter().enumerate() {
             let item_ctx = ctx.requests.get(index).or_else(|| ctx.requests.first())
                 .ok_or_else(|| BackendError::internal("batch context is empty"))?;
-            outputs.push(self.predict(item, item_ctx).await?);
+            // 声明的 predict_batch 无法表达提前响应；显式报错而不是静默丢弃。
+            match self.predict(item, item_ctx).await? {
+                StageOutcome::Value(output) => outputs.push(output),
+                StageOutcome::Early(_) => {
+                    return Err(BackendError::internal("early return is not supported by predict_batch"));
+                }
+            }
         }
         Ok(outputs)
     }
