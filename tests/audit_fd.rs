@@ -511,6 +511,7 @@ mod fd_c {
             rate_limiter: Arc::new(RateLimiter::default()),
             tls: None,
             cli_overrides: lite_server::config::CliOverrides::default(),
+            log_control: None,
         };
         let handle = tokio::spawn(async move {
             let _ = start_http_server(options, shutdown_rx).await;

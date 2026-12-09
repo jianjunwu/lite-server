@@ -181,6 +181,10 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         // model segment → access_log_target None → classify_http_path Admin
         // (fail-closed to loopback when access_control is unconfigured).
         .route("/v2/server/config", get(server_config_handler))
+        // Admin: Triton runtime logging control (Rust core filters only;
+        // runtime-only, never persisted). Same Admin classification, so the
+        // fail-closed default and the cross-site CSRF guard apply.
+        .route("/v2/logging", get(logging_get_handler).post(logging_post_handler))
         // Admin: weighted/canary routing weights
         .route("/v2/models/:model_name/routing", put(set_routing_handler));
 
@@ -452,6 +456,7 @@ mod tests {
         ("/v2/models/m/versions/1/config", &["GET", "PATCH"]),
         ("/v2/models/m/routing", &["PUT"]),
         ("/v2/server/config", &["GET"]),
+        ("/v2/logging", &["GET", "POST"]),
         ("/v2/repository/index", &["POST"]),
         ("/v2/repository/drift", &["GET"]),
         ("/v2/repository/models/m/load", &["POST"]),
@@ -659,7 +664,8 @@ mod tests {
         assert_eq!(access_log_target("/v2/models/m"), None); // model metadata
         assert_eq!(access_log_target("/v2/models/m/versions/2"), None); // versioned metadata
         assert_eq!(access_log_target("/v2/repository/models/m/load"), None); // bare load
-                                                                             // generate belongs to the inference family (streaming logs like /events)
+        assert_eq!(access_log_target("/v2/logging"), None);
+        // generate belongs to the inference family (streaming logs like /events)
         assert_eq!(
             access_log_target("/v2/models/m/generate"),
             Some(("m", None))

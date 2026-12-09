@@ -37,7 +37,7 @@ pub async fn v2_server_metadata_handler() -> Json<Value> {
     Json(json!({
         "name": "lite-server",
         "version": env!("CARGO_PKG_VERSION"),
-        "extensions": ["binary_tensor_data", "statistics", "parameters"],
+        "extensions": ["binary_tensor_data", "statistics", "parameters", "logging"],
     }))
 }
 

@@ -104,9 +104,11 @@ server:
   cors: null
 
 logging:
-  level: info                  # Log level: trace, debug, info, warn, error
+  level: info                  # Log level: trace, debug, info, warn, error. Runtime-adjustable
+                               # for the Rust core via GET/POST /v2/logging (never persisted;
+                               # a valid RUST_LOG locks the endpoint with 409)
   info_output: null            # Separate file for info-level logs
-  error_output: null           # Separate file for error-level logs
+  error_output: null           # Separate file for error-level logs (error-only, not runtime-adjustable)
   rotation: none               # none, size, daily, hourly
   max_size: 100                # Max log file size in MB (rotation=size)
   backup_count: 7              # Number of rotated log files to keep

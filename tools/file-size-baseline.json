@@ -70,11 +70,6 @@
       "lines": 1401,
       "owner": "H8a"
     },
-    "crates/transport-http/src/http/handlers/mod.rs": {
-      "expires": "0.10.0",
-      "lines": 1017,
-      "owner": "H15"
-    },
     "crates/transport-http/src/http/handlers/stream.rs": {
       "expires": "0.10.0",
       "lines": 4879,

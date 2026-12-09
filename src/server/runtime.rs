@@ -36,6 +36,10 @@ pub struct LiteServer {
     /// CLI overrides captured at startup, forwarded to the HTTP/gRPC
     /// AppState for `/v2/server/config` source labels.
     cli_overrides: crate::config::CliOverrides,
+    /// Runtime log-level control from `logging::init`, forwarded to the HTTP
+    /// AppState for `/v2/logging`. `None` when an external subscriber owns
+    /// the process (or the server was built without `logging::init`).
+    log_control: Option<Arc<dyn transport_common::log_control::LogLevelControl>>,
 }
 
 impl LiteServer {
@@ -104,6 +108,7 @@ impl LiteServer {
             inference_queue,
             callback_runner,
             cli_overrides: crate::config::CliOverrides::default(),
+            log_control: None,
         }
     }
 
@@ -111,6 +116,17 @@ impl LiteServer {
     /// fields they forced as "cli".
     pub fn with_cli_overrides(mut self, overrides: crate::config::CliOverrides) -> Self {
         self.cli_overrides = overrides;
+        self
+    }
+
+    /// Hand the runtime log-level control (from `logging::init`) to the HTTP
+    /// adapter for `/v2/logging`. `None` leaves the endpoint reporting 503.
+    pub fn with_log_control(
+        mut self,
+        control: Option<Arc<crate::logging::RuntimeLogControl>>,
+    ) -> Self {
+        self.log_control =
+            control.map(|c| c as Arc<dyn transport_common::log_control::LogLevelControl>);
         self
     }
 
@@ -450,6 +466,7 @@ impl LiteServer {
                 rate_limiter: rate_limiter.clone(),
                 tls: http_tls.clone(),
                 cli_overrides: self.cli_overrides.clone(),
+                log_control: self.log_control.clone(),
             },
             http_shutdown_rx,
         ));

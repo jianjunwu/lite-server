@@ -6,6 +6,7 @@
 //! on top of this shared base.
 
 pub mod admission;
+pub mod log_control;
 pub mod rate_limit;
 pub mod shutdown;
 pub mod state;

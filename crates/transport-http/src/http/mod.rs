@@ -546,6 +546,10 @@ pub struct HttpServerOptions {
     pub tls: Option<Arc<crate::tls::TlsConfigStore>>,
     /// CLI overrides captured at startup (server config source labels).
     pub cli_overrides: crate::config::CliOverrides,
+    /// Runtime log-level control for `/v2/logging`, owned by the composition
+    /// root's subscriber. `None` when the root does not own the process
+    /// subscriber — the endpoint then reports 503.
+    pub log_control: Option<Arc<dyn transport_common::log_control::LogLevelControl>>,
 }
 
 /// # Errors
@@ -571,6 +575,7 @@ pub async fn start_http_server(
         rate_limiter,
         tls,
         cli_overrides,
+        log_control,
     } = options;
     let repo_path = PathBuf::from(&config.model_repository.path);
     // RateLimiter construction moved up to server/mod.rs (shared by HTTP/gRPC +
@@ -588,6 +593,7 @@ pub async fn start_http_server(
     state.shutdown_state = shutdown_state.clone();
     state.draining = draining.clone();
     state.cli_overrides = cli_overrides;
+    state.log_control = log_control;
     let state_admission = state.admission.clone();
 
     // Resolve endpoint-class access control (value_env/value_file read here so

@@ -66,6 +66,11 @@ pub struct AppState {
     /// Direct worker-stream use case. Transport adapters open streams through
     /// this seam instead of reaching for the worker manager.
     pub stream_use_case: engine::application::stream_use_case::StreamUseCase,
+    /// Runtime log-level control injected by the composition root when it
+    /// owns the process tracing subscriber. `None` (the default, including
+    /// every test-constructed state) makes `/v2/logging` report 503 instead
+    /// of pretending to control a subscriber it does not own.
+    pub log_control: Option<Arc<dyn crate::log_control::LogLevelControl>>,
 }
 
 impl AppState {
@@ -140,6 +145,7 @@ impl AppState {
             openai_auth: None,
             protocols,
             stream_use_case,
+            log_control: None,
         }
     }
 

@@ -46,6 +46,7 @@ pub mod request_context {
     pub use transport_http::http::context::context_middleware;
 }
 pub use engine::sequence;
+pub use transport_common::log_control;
 pub use transport_common::rate_limit;
 pub use transport_grpc::proto;
 pub use transport_http::protocol;
@@ -222,7 +223,7 @@ pub fn run_server(
         let _rt_guard = rt.enter();
         telemetry::init(&cfg.telemetry)
     };
-    let _log_guard = logging::init(
+    let (_log_guard, log_control) = logging::init(
         &cfg.logging.level,
         cfg.logging.info_output.as_deref(),
         cfg.logging.error_output.as_deref(),
@@ -241,7 +242,9 @@ pub fn run_server(
     }
     info!("Model repo: {}", cfg.model_repository.path);
 
-    let server = server::LiteServer::from_resolved(resolved).with_cli_overrides(cli_overrides);
+    let server = server::LiteServer::from_resolved(resolved)
+        .with_cli_overrides(cli_overrides)
+        .with_log_control(log_control);
 
     rt.block_on(async {
         server.run(shutdown_rx).await.map_err(|e| {

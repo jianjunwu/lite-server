@@ -89,9 +89,11 @@ server:
   cors: null
 
 logging:
-  level: info                  # 日志级别：trace, debug, info, warn, error
+  level: info                  # 日志级别：trace, debug, info, warn, error。可通过
+                               # GET/POST /v2/logging 在运行时调整（仅 Rust core，不持久化；
+                               # 有效的 RUST_LOG 会锁定该端点并返回 409）
   info_output: null            # info 级别日志的独立文件
-  error_output: null           # error 级别日志的独立文件
+  error_output: null           # error 级别日志的独立文件（仅 error，不受运行时调整影响）
   rotation: none               # none, size, daily, hourly
   max_size: 100                # 最大日志文件大小（MB），rotation=size 时生效
   backup_count: 7              # 保留的轮转日志文件数

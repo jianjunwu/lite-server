@@ -250,6 +250,7 @@ See [examples/README.md](examples/README.md) for learning path and usage details
 | POST | `/v2/models/{name}/versions/{v}/reload` | Hot reload (specific version) |
 | POST | `/v2/models/{name}/versions/{v}/activate` | Activate version (hard cutover) |
 | PUT | `/v2/models/{name}/routing` | Set traffic weights atomically (`{"weights":{"v1":90,"v2":10}}`) |
+| GET/POST | `/v2/logging` | Runtime log-level control for the Rust core (Triton fields; runtime-only, Admin-classified) |
 | GET | `/health` | Health summary (JSON: per-version status grouped by model) |
 | GET | `/livez` | Liveness probe (always 200) |
 | GET | `/readyz` | Readiness probe (503 until a model can serve) |

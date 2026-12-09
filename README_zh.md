@@ -236,6 +236,7 @@ maturin build --release  # 发布 wheel
 | POST | `/v2/models/{name}/versions/{v}/reload` | 热重载（指定版本） |
 | POST | `/v2/models/{name}/versions/{v}/activate` | 激活版本（硬切换） |
 | PUT | `/v2/models/{name}/routing` | 原子设置流量权重（`{"weights":{"v1":90,"v2":10}}`） |
+| GET/POST | `/v2/logging` | Rust core 运行时日志级别控制（Triton 字段；不持久化，Admin 权限类） |
 | GET | `/health` | 健康检查（按模型分组的 JSON） |
 | GET | `/livez` | 存活探针（始终 200） |
 | GET | `/readyz` | 就绪探针（有模型可服务前返回 503） |

@@ -287,7 +287,7 @@ fn main() {
                 let _rt_guard = rt.enter();
                 lite_server::telemetry::init(&cfg.telemetry)
             };
-            let _log_guard = lite_server::logging::init(
+            let (_log_guard, log_control) = lite_server::logging::init(
                 &cfg.logging.level,
                 cfg.logging.info_output.as_deref(),
                 cfg.logging.error_output.as_deref(),
@@ -316,7 +316,9 @@ fn main() {
 
             // The runtime is built before telemetry init above because OTLP
             // exporter construction needs a reactor context.
-            let server = LiteServer::from_resolved(resolved).with_cli_overrides(cli_overrides);
+            let server = LiteServer::from_resolved(resolved)
+                .with_cli_overrides(cli_overrides)
+                .with_log_control(log_control);
             if let Err(e) = rt.block_on(server.run(None)) {
                 error!("Server error: {}", e);
                 std::process::exit(1);

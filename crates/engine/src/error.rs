@@ -74,6 +74,13 @@ pub enum AppError {
     #[error("capability not implemented: {0}")]
     NotImplemented(String),
 
+    /// The capability exists but is unavailable in this process (HTTP 503,
+    /// gRPC Unavailable) — e.g. the runtime logging control when an
+    /// externally installed tracing subscriber owns the process. The detail
+    /// is server-generated guidance, safe to surface.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+
     #[error("transport error: {0}")]
     Transport(String),
 
@@ -327,6 +334,15 @@ impl AppError {
                 message: "capability not implemented",
                 retry: RetryClass::NotRetryable,
             },
+            AppError::Unavailable(_) => ErrorMapping {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "unavailable",
+                error_type: "server_error",
+                message: "service unavailable",
+                // A missing in-process capability (e.g. an externally owned
+                // subscriber) does not heal by retrying.
+                retry: RetryClass::NotRetryable,
+            },
             AppError::Transport(_) => ErrorMapping {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal_error",
@@ -491,6 +507,8 @@ impl AppError {
             AppError::Unauthorized(detail) => detail.clone(),
             // Server-generated, names only model/version/capability.
             AppError::NotImplemented(detail) => detail.clone(),
+            // Server-generated availability guidance (no internal state).
+            AppError::Unavailable(detail) => detail.clone(),
             // Server-generated, names only model/version/slot — safe like Conflict.
             AppError::WorkerRecycling(detail) => detail.clone(),
             _ => self.pub_error_message().to_string(),
@@ -731,6 +749,22 @@ mod tests {
         assert_eq!(err.retry_class(), RetryClass::NotRetryable);
     }
 
+    /// `Unavailable` is the in-process-capability 503 (e.g. the runtime
+    /// logging control under an externally owned subscriber): server-generated
+    /// detail passes through, and the condition does not heal by retrying.
+    #[test]
+    fn unavailable_maps_to_503_with_passthrough_detail() {
+        let err = AppError::Unavailable("runtime logging control is unavailable".to_string());
+        assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.error_code(), "unavailable");
+        assert_eq!(err.retry_class(), RetryClass::NotRetryable);
+        assert_eq!(
+            err.client_message(),
+            "runtime logging control is unavailable"
+        );
+        assert_eq!(err.pub_error_message(), "service unavailable");
+    }
+
     #[test]
     fn test_pub_error_message_variants() {
         assert_eq!(
@@ -822,6 +856,7 @@ mod tests {
             AppError::WorkerRecycling("m".into()),
             AppError::StreamingCapacityExceeded("m".into()),
             AppError::Unauthorized("m".into()),
+            AppError::Unavailable("m".into()),
         ]
     }
 
@@ -846,6 +881,8 @@ mod tests {
             AppError::Conflict(_) => RetryClass::NotRetryable,
             AppError::Config(_) => RetryClass::NotRetryable,
             AppError::NotImplemented(_) => RetryClass::NotRetryable,
+            // A missing in-process capability does not heal by retrying.
+            AppError::Unavailable(_) => RetryClass::NotRetryable,
             AppError::Transport(_) => RetryClass::NotRetryable,
             AppError::Backend(_) => RetryClass::NotRetryable,
             AppError::Io(_) => RetryClass::NotRetryable,

@@ -30,7 +30,7 @@ control for the Rust core:
 - Updates are runtime-only and never persisted to config; a restart returns to
   the configured values.
 - The same re-serve and ownership discipline as the logging control applies
-  (see [the runtime logging proposal](2026-12-09-runtime-logging-control.md)):
+  (see [the runtime logging control note](../../implemented/feature/2026-12-09-runtime-logging-control.md)):
   one process-level provider, no fake-success handles, fail-closed admin
   classification, and a control-plane audit record per change.
 - Worker (Python) tracing is out of scope; the endpoint governs the Rust core

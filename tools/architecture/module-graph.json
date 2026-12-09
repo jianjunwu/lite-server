@@ -738,6 +738,10 @@
       "telemetry"
     ],
     [
+      "logging",
+      "transport_common"
+    ],
+    [
       "preflight",
       "access_control"
     ],
@@ -784,6 +788,10 @@
     [
       "server",
       "inference_queue"
+    ],
+    [
+      "server",
+      "logging"
     ],
     [
       "server",
@@ -904,6 +912,10 @@
     [
       "transport_common::state",
       "transport_common::admission"
+    ],
+    [
+      "transport_common::state",
+      "transport_common::log_control"
     ],
     [
       "transport_common::state",
@@ -1051,6 +1063,10 @@
     ],
     [
       "transport_http::admission",
+      "transport_common"
+    ],
+    [
+      "transport_http::http",
       "transport_common"
     ],
     [

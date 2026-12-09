@@ -232,8 +232,8 @@ handlers and gRPC Admin, same record shape). Read-only endpoints
 
 | Field | Meaning |
 |---|---|
-| `action` | `load` / `unload` / `reload` / `delete` / `activate` / `set_routing` |
-| `model`, `version` | The target model (version `None` for `set_routing`) |
+| `action` | `load` / `unload` / `reload` / `delete` / `activate` / `set_routing` / `logging_update` |
+| `model`, `version` | The target model (version `None` for `set_routing`; `logging_update` is server-scoped and records `-`) |
 | `request_id` | Correlated request id (UUID-v4 fallback on the gRPC Admin side) |
 | `client_ip` | Peer address (XFF-cleansed when behind trusted proxies) |
 | `principal` | mTLS client principal, when TLS mutual auth is configured |
@@ -257,6 +257,31 @@ RUST_LOG=warn,lite_server::audit=info
 # WRONG: no global level -> nothing but audit records is emitted
 RUST_LOG=lite_server::audit=info
 ```
+
+### Runtime log level control (`/v2/logging`)
+
+`GET/POST /v2/logging` (the `logging` extension; Triton field shape — see
+[docs/protocol.md](protocol.md)) adjusts the **Rust core's** log level on a
+running server without a restart. Scope and limits:
+
+- **Rust core only.** The control moves the core's main filter and the
+  info-file filter together; the error file stays error-only, and worker
+  (Python) logging is unaffected.
+- **Runtime-only.** Changes are never persisted — a restart returns to the
+  configured `logging.level`.
+- **`RUST_LOG` lock.** When a valid `RUST_LOG` supplied the effective
+  filter, GET and POST both answer 409: the environment variable is the
+  operator's authority and a network client must not silently rewrite it.
+  An invalid `RUST_LOG` that fell back to the configured level leaves the
+  endpoint writable.
+- **Audit cannot be silenced.** Every filter the control installs re-pins
+  `lite_server::audit=info`, and every successful POST writes a
+  `logging_update` audit record — including an update that turns logging
+  `off`.
+- The endpoint is Admin-classified (fail-closed to loopback by default) and
+  covered by the admin CSRF guard; with an externally installed tracing
+  subscriber it reports 503 instead of pretending to control foreign
+  filters.
 
 ### Timeline endpoint
 

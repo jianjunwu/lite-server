@@ -5,6 +5,11 @@ use std::sync::{Arc, Mutex};
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
+pub mod control;
+
+pub use control::RuntimeLogControl;
+use transport_common::log_control::LogLevel;
+
 /// Guard that must be held to keep background log flush threads alive.
 #[derive(Debug)]
 pub struct LogGuard {
@@ -84,7 +89,8 @@ fn default_directives(level: &str) -> String {
     format!("{server},tokio=warn,hyper=warn,{AUDIT_DIRECTIVE}")
 }
 
-/// Build the `EnvFilter` [`init`] installs.
+/// Build the `EnvFilter` [`init`] installs, and report whether a VALID
+/// `RUST_LOG` supplied it.
 ///
 /// `rust_log` is the value of `EnvFilter::DEFAULT_ENV` when set (`None` when
 /// unset). `RUST_LOG` wins over the configured `level` — pre-existing
@@ -92,8 +98,13 @@ fn default_directives(level: &str) -> String {
 /// operator setting `logging.level: debug` in config.yaml and `RUST_LOG=warn`
 /// in the environment previously had no way to see which one took effect.
 ///
+/// The returned bool is the runtime-control lock: only a valid `RUST_LOG`
+/// makes the environment the authority (`/v2/logging` then answers 409); an
+/// invalid `RUST_LOG` falls back to the configured level, which stays
+/// adjustable.
+///
 /// `eprintln!` rather than a `warn!`: no subscriber is installed yet here.
-fn build_filter(level: &str, rust_log: Option<&str>) -> EnvFilter {
+fn build_filter(level: &str, rust_log: Option<&str>) -> (EnvFilter, bool) {
     match rust_log {
         Some(env) => {
             eprintln!(
@@ -106,17 +117,17 @@ fn build_filter(level: &str, rust_log: Option<&str>) -> EnvFilter {
             // wholesale and keep the configured level instead (fail loud,
             // not quiet).
             match EnvFilter::try_new(format!("{env},{AUDIT_DIRECTIVE}")) {
-                Ok(filter) => filter,
+                Ok(filter) => (filter, true),
                 Err(e) => {
                     eprintln!(
                         "logging: RUST_LOG is invalid ({e}); ignoring it and using the \
                          configured logging.level ('{level}') instead"
                     );
-                    EnvFilter::new(default_directives(level))
+                    (EnvFilter::new(default_directives(level)), false)
                 }
             }
         }
-        None => EnvFilter::new(default_directives(level)),
+        None => (EnvFilter::new(default_directives(level)), false),
     }
 }
 
@@ -135,11 +146,21 @@ pub fn init(
     // Optional OTel layer (`telemetry.enabled` + feature). Attached in the
     // same `.init()` so tracing spans bridge to OTel spans when telemetry is on.
     otel_layer: Option<crate::telemetry::BoxedLayer>,
-) -> LogGuard {
+) -> (LogGuard, Option<Arc<RuntimeLogControl>>) {
+    // Re-serve: the first init already installed the process subscriber and
+    // its filters are still live. Hand out the SAME control — a freshly
+    // built one would hold reload handles into a subscriber that was never
+    // installed and report updates that do nothing. The returned guard is a
+    // noop for the same reason: the first call's writers are the installed
+    // ones.
+    if let Some(existing) = control::installed() {
+        return (LogGuard::noop(), Some(existing));
+    }
+
     // Normalize the level alias before building the filter (see helper).
     let level = normalize_log_level(level);
 
-    let filter = build_filter(
+    let (filter, env_locked) = build_filter(
         &level,
         std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref(),
     );
@@ -147,28 +168,50 @@ pub fn init(
     // stdout layer (always)
     let stdout_layer = fmt::layer().with_target(true).with_thread_ids(true);
 
+    // The main filter is reloadable so `/v2/logging` can adjust verbosity at
+    // runtime; the reload handle is erased into the control's closure.
+    let (main_filter_layer, main_handle) = tracing_subscriber::reload::Layer::new(filter.clone());
+    let main_reload: Box<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync> =
+        Box::new(move |new_filter| main_handle.reload(new_filter).map_err(|e| e.to_string()));
+
     let mut info_guard = None;
-    let info_layer = if let Some(path) = info_output {
+    // The info-file sink rides its own reloadable copy of the filter, mutated
+    // in place per update; `RuntimeLogControl` moves it together with the
+    // main filter.
+    let (info_layer, info_reload) = if let Some(path) = info_output {
         match create_writer(path, rotation, max_size, backup_count, include_hostname) {
             Ok((writer, guard)) => {
                 info_guard = Some(guard);
-                Some(
+                let (layer, handle) = tracing_subscriber::reload::Layer::new(
                     fmt::layer()
                         .with_writer(writer)
                         .with_ansi(false)
-                        .with_filter(filter.clone()),
-                )
+                        .with_filter(filter),
+                );
+                // `Handle::reload` cannot swap a `Filtered` layer wholesale —
+                // the replacement would carry no registered FilterId and
+                // panic on first use (tracing#1629). Mutate the filter in
+                // place instead, which keeps the registration.
+                let reload: Box<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync> =
+                    Box::new(move |new_filter| {
+                        handle
+                            .modify(|layer| *layer.filter_mut() = new_filter)
+                            .map_err(|e| e.to_string())
+                    });
+                (Some(layer), Some(reload))
             }
             Err(e) => {
                 eprintln!("Failed to create info log file '{}': {}", path, e);
-                None
+                (None, None)
             }
         }
     } else {
-        None
+        (None, None)
     };
 
     let mut error_guard = None;
+    // The error file is NOT reloadable: it stays error-only whatever the
+    // runtime level becomes.
     let error_filter = EnvFilter::new("error");
     let error_layer = if let Some(path) = error_output {
         match create_writer(path, rotation, max_size, backup_count, include_hostname) {
@@ -200,21 +243,40 @@ pub fn init(
     // Idempotent: the tracing global subscriber is a process singleton.
     // `.init()` panics on a second call, which would crash a process that calls
     // serve() again (e.g. stop_server() then restart, or an embedder re-entering
-    // serve after a graceful stop). Ignore SetGlobalDefaultError so the first
-    // subscriber stays installed; a later call's log level is not reapplied
-    // (acceptable for re-serve).
-    let _ = tracing_subscriber::registry()
+    // serve after a graceful stop). A failed try_init means the global
+    // subscriber was already taken — by our own first install (re-serve,
+    // handled above) or by an embedder's external subscriber.
+    let installed = tracing_subscriber::registry()
         .with(otel)
-        .with(filter)
+        .with(main_filter_layer)
         .with(stdout_layer)
         .with(info_layer)
         .with(error_layer)
-        .try_init();
+        .try_init()
+        .is_ok();
 
-    LogGuard {
-        _info_guard: info_guard,
-        _error_guard: error_guard,
-    }
+    // The control reports the configured level when it is a plain level
+    // token; an exotic configured value (one EnvFilter accepted lossily)
+    // leaves the filter untouched and only the REPORTED level falls back.
+    let initial_level = LogLevel::parse(&level).unwrap_or(LogLevel::Info);
+    let log_file = info_output.map(str::to_string);
+    let control = control::resolve_installed(installed, || {
+        RuntimeLogControl::new(
+            initial_level,
+            env_locked,
+            log_file,
+            main_reload,
+            info_reload,
+        )
+    });
+
+    (
+        LogGuard {
+            _info_guard: info_guard,
+            _error_guard: error_guard,
+        },
+        control,
+    )
 }
 
 /// Sanitize a hostname into filename-safe characters: keep `[A-Za-z0-9._-]`,
@@ -539,7 +601,10 @@ mod tests {
 
     /// Run `emit` on a fresh thread with `filter` installed as the default
     /// subscriber and return every event target captured while it ran.
-    fn capture_targets(filter: EnvFilter, emit: impl FnOnce() + Send + 'static) -> Vec<String> {
+    pub(super) fn capture_targets(
+        filter: EnvFilter,
+        emit: impl FnOnce() + Send + 'static,
+    ) -> Vec<String> {
         let seen = Targets::default();
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::registry().with(seen.clone().with_filter(filter)),
@@ -567,9 +632,12 @@ mod tests {
         for (label, filter) in [
             (
                 "the configured level excludes info",
-                build_filter("warn", None),
+                build_filter("warn", None).0,
             ),
-            ("RUST_LOG excludes info", build_filter("info", Some("warn"))),
+            (
+                "RUST_LOG excludes info",
+                build_filter("info", Some("warn")).0,
+            ),
         ] {
             let targets = capture_targets(filter, || {
                 crate::audit::control_plane(
@@ -601,10 +669,10 @@ mod tests {
     #[test]
     fn server_workspace_targets_are_enabled_at_the_configured_level() {
         for (label, filter) in [
-            ("the default filter", build_filter("info", None)),
+            ("the default filter", build_filter("info", None).0),
             (
                 "the invalid-RUST_LOG fallback filter",
-                build_filter("info", Some("lite_server=debu")),
+                build_filter("info", Some("lite_server=debu")).0,
             ),
         ] {
             let targets = capture_targets(filter, || {
@@ -636,21 +704,65 @@ mod tests {
     /// RUST_LOG wholesale and fell back to the configured level; restore that.
     #[test]
     fn invalid_rust_log_falls_back_to_the_configured_level() {
-        let filter = build_filter("debug", Some("lite_server=debu"));
+        let (filter, env_locked) = build_filter("debug", Some("lite_server=debu"));
         assert_eq!(
             filter.max_level_hint(),
             Some(tracing::level_filters::LevelFilter::DEBUG),
             "an invalid RUST_LOG must fall back to the configured level, not ERROR"
         );
+        assert!(
+            !env_locked,
+            "the fallback filter comes from config, so runtime control stays writable"
+        );
     }
 
     #[test]
     fn valid_rust_log_still_takes_precedence_over_the_configured_level() {
-        let filter = build_filter("warn", Some("debug"));
+        let (filter, env_locked) = build_filter("warn", Some("debug"));
         assert_eq!(
             filter.max_level_hint(),
             Some(tracing::level_filters::LevelFilter::DEBUG),
             "a valid RUST_LOG must keep overriding the configured level"
+        );
+        assert!(
+            env_locked,
+            "a valid RUST_LOG is the operator's authority — runtime control locks"
+        );
+    }
+
+    #[test]
+    fn no_rust_log_builds_the_configured_filter_unlocked() {
+        let (filter, env_locked) = build_filter("warn", None);
+        assert!(!env_locked);
+        let targets = capture_targets(filter, || {
+            tracing::warn!(target: "engine::probe", "probe");
+            tracing::info!(target: "engine::probe", "probe");
+        });
+        assert!(
+            targets.iter().any(|t| t == "engine::probe"),
+            "warn passes the configured warn filter: {targets:?}"
+        );
+        assert_eq!(
+            targets.iter().filter(|t| *t == "engine::probe").count(),
+            1,
+            "info is filtered out at the configured warn level: {targets:?}"
+        );
+    }
+
+    /// The lib test process already has a global subscriber (the testkit
+    /// always-on one — installed here explicitly so this test does not
+    /// depend on which test ran first), so `init` must report the process as
+    /// externally owned: no control, never a fake-success handle. Serialized
+    /// against any future test that drives `init`, since both touch the
+    /// process-global subscriber state.
+    #[test]
+    #[serial_test::serial(logging_init)]
+    fn init_under_an_external_subscriber_yields_no_control() {
+        testkit::test_tracing::ensure_always_on_subscriber();
+        let (_guard, control) = init("info", None, None, "none", 1, 1, false, None);
+        assert!(
+            control.is_none(),
+            "an externally owned global subscriber must yield no control"
         );
     }
 

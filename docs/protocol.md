@@ -12,6 +12,7 @@ from the reference protocols, for ecosystem clients to compare against.
 - [Scheduling Parameters](#scheduling-parameters)
 - [openai-compact](#openai-compact)
 - [Model Statistics](#model-statistics)
+- [Runtime Logging Control](#runtime-logging-control)
 - [Known Deviations from KServe V2 / Triton](#known-deviations-from-kserve-v2--triton)
 - [Body Size Limit](#body-size-limit)
 - [Error Codes](#error-codes)
@@ -422,6 +423,68 @@ Semantics to rely on:
   `access_control` configuration they are loopback-only, like every other
   admin surface.
 
+## Runtime Logging Control
+
+Triton-shaped runtime control over the **Rust core's** log level (the
+`logging` extension in the `/v2` server metadata):
+
+| Endpoint | Description |
+|---|---|
+| `GET /v2/logging` | The full current logging state |
+| `POST /v2/logging` | Partial update; the response is the full merged state |
+
+The state speaks the Triton field subset:
+
+```json
+{"log_file": "", "log_info": true, "log_warning": true,
+ "log_error": true, "log_verbose_level": 0, "log_format": "default"}
+```
+
+Each level maps to exactly one field quadruple:
+
+| Level | `log_info` | `log_warning` | `log_error` | `log_verbose_level` |
+|---|---|---|---|---|
+| trace | true | true | true | 2 |
+| debug | true | true | true | 1 |
+| info | true | true | true | 0 |
+| warn | false | true | true | 0 |
+| error | false | false | true | 0 |
+| off | false | false | false | 0 |
+
+Semantics to rely on:
+
+- **Partial merge.** A POST may carry any subset of fields; the rest inherit
+  the current state. `log_verbose_level` ≥ 2 normalizes onto trace/2 (the
+  response reports 2).
+- **Unrepresentable combinations are 400**, never approximated: a severity
+  gap (e.g. `log_info: true` with `log_warning: false`), verbose logging
+  with a severity switched off, a negative verbose level, an unknown field,
+  or a field of the wrong JSON type (including an explicit `null`).
+- **Startup-only fields.** `log_file` reports the configured
+  `logging.info_output` (empty string when logging to stdout only). Any
+  network update containing `log_file` is **501**, even when it echoes the
+  current value. `log_format` is always `default`; any other value is **501**.
+- **A valid `RUST_LOG` locks the endpoint**: both GET and POST answer
+  **409**, because the environment variable is the operator's explicit
+  authority. An invalid `RUST_LOG` that fell back to the configured level
+  leaves the endpoint writable.
+- **503** when the process tracing subscriber was not installed by
+  lite-server (an embedder's own subscriber owns the process).
+- **Runtime-only.** Changes take effect immediately on the core's main and
+  info-file filters (the error file stays error-only) and are never
+  persisted — a restart returns to the configured `logging.level`. Worker
+  (Python) logging is unaffected.
+- Every successful POST writes a `logging_update` record to the
+  control-plane audit trail (see
+  [docs/observability.md](observability.md)); the audit target is pinned to
+  `info` in every filter, so even an `off` update cannot erase its own
+  record.
+- The endpoint is classified **Admin** (fail-closed to loopback when
+  `access_control` is unconfigured), and unsafe cross-site requests are
+  refused by the same CSRF guard as every admin mutation.
+
+This is **not** full Triton logging semantics — see deviation ⑫.
+
 ## Known Deviations from KServe V2 / Triton
 
 Records the **intentional deviations** from the KServe V2 dataplane / Triton
@@ -441,6 +504,7 @@ HTTP protocols, for ecosystem clients to compare against.
 | ⑨ | **`/v1/rerank` not implemented** | Not an OpenAI API (KServe's own extension); openai-compact is exactly 5 endpoints (chat/completions/embeddings/models/models/{model}). |
 | ⑩ | **translation layer lives on the worker side** | The server thin-forwards /v1 (body parsed only for `model`/`stream` routing+demux and SSE frame encoding); chat request parsing / completion·chunk·embeddings construction live in the worker-side helper `lite_server/helpers/openai.py` (chat→tensor is model semantics; the server cannot translate generically). |
 | ⑪ | **request `parameters` priority is a lossy, lower-only mapping** | Triton priority levels collapse onto the internal lower-only client range: 0/1 merge into the default and 2+ saturate to `-(priority-1)`; full Triton priority-level semantics are not claimed. Unary-only; an explicit `x-lite-priority` header wins — see [Scheduling Parameters](#scheduling-parameters). |
+| ⑫ | **`/v2/logging` covers a field subset, not full Triton logging semantics** | Only `log_file` (read-only), `log_info`, `log_warning`, `log_error`, `log_verbose_level`, `log_format` (= `default`) are served; combinations a leveled filter cannot express are 400, `log_file`/`log_format` writes are 501, and updates are runtime-only (never persisted) — see [Runtime Logging Control](#runtime-logging-control). |
 
 ## Body Size Limit
 
