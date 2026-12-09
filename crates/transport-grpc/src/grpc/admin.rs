@@ -18,7 +18,6 @@ use crate::access_control::AccessControl;
 use crate::app::state::AppState;
 use crate::callback::Protocol;
 use crate::error::AppError;
-use crate::metrics::prometheus;
 use crate::proto::liteserver as pb;
 use crate::registry::types::VersionStatus;
 use crate::request_context::RequestContext;
@@ -541,57 +540,34 @@ impl Admin for GrpcAdminService {
         if let Some(v) = req.get_ref().version.as_deref() {
             crate::validation::version_id(v).map_err(to_status)?;
         }
-        let targets = self
+        // Shared facts (engine application layer) — version resolution and
+        // every number match the HTTP stats surface by construction.
+        let facts = self
             .app_state
             .admin()
-            .model_worker_ejections(&model_name, req.get_ref().version.as_deref())
+            .model_stats(&model_name, req.get_ref().version.as_deref())
             .map_err(to_status)?;
 
-        let mut stats = Vec::with_capacity(targets.len());
-        for target in targets {
-            let version = target.version;
-            // inference_count = Σ REQUESTS_TOTAL across status families.
-            let mut inference_count = 0u64;
-            for fam in ["2xx", "3xx", "4xx", "5xx"] {
-                inference_count += prometheus::REQUESTS_TOTAL
-                    .with_label_values(&[&model_name, &version, fam])
-                    .get() as u64;
-            }
-            let hist = prometheus::REQUEST_DURATION.with_label_values(&[&model_name, &version]);
-            let samples = hist.get_sample_count();
-            let avg_duration_ms = if samples > 0 {
-                hist.get_sample_sum() / samples as f64 * 1000.0
-            } else {
-                0.0
-            };
-            let queue_depth = prometheus::QUEUE_DEPTH
-                .with_label_values(&[&model_name, &version])
-                .get() as i64;
-
-            let workers: Vec<pb::WorkerStats> = target
-                .ejected
-                .iter()
-                .enumerate()
-                .map(|(i, ejected)| {
-                    let worker_inferences =
-                        prometheus::worker_inference_count(&model_name, &version, i);
-                    pb::WorkerStats {
-                        worker_id: i as u32,
-                        healthy: !ejected,
-                        inference_count: worker_inferences,
-                    }
-                })
-                .collect();
-
-            stats.push(pb::ModelStats {
+        let stats = facts
+            .into_iter()
+            .map(|f| pb::ModelStats {
                 model: model_name.clone(),
-                version: version.clone(),
-                inference_count,
-                avg_duration_ms,
-                queue_depth,
-                workers,
-            });
-        }
+                version: f.version,
+                inference_count: f.inference_count,
+                avg_duration_ms: f.avg_duration_ms,
+                queue_depth: f.queue_depth,
+                workers: f
+                    .workers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| pb::WorkerStats {
+                        worker_id: i as u32,
+                        healthy: w.healthy,
+                        inference_count: w.inference_count,
+                    })
+                    .collect(),
+            })
+            .collect();
         Ok(Response::new(pb::GetModelStatsResponse { stats }))
     }
 
@@ -1159,6 +1135,7 @@ mod tests {
     use crate::callback::CallbackRunner;
     use crate::config::{Config, ModelConfig};
     use crate::inference_queue::InferenceQueue;
+    use crate::metrics::prometheus;
     use crate::registry::types::ModelType;
     use crate::registry::ModelRegistry;
     use crate::worker::WorkerManager;

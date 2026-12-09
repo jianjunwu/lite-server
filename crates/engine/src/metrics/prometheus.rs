@@ -419,15 +419,6 @@ lazy_static! {
         &["model", "version"]
     ).unwrap();
 
-    /// Queue wait time (submission → first dispatch, including batching wait).
-    pub static ref QUEUE_WAIT_SECONDS: HistogramVec = HistogramVec::new(
-        HistogramOpts::new(
-            "liteserver_queue_wait_seconds",
-            "Time a request waits in the queue before first dispatch"
-        ).buckets(vec![0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5]),
-        &["model", "version"]
-    ).unwrap();
-
     /// HTTP request body size histogram (Content-Type dispatch
     /// observability). `content_type` = "json" | "raw" | "triton_binary";
     /// `route` = matched-path pattern. Buckets cover 1 KB to 256 MB
@@ -609,6 +600,8 @@ pub fn register_metrics() -> Result<(), prometheus::Error> {
     INFO.with_label_values(&[env!("CARGO_PKG_VERSION")])
         .set(1.0);
     REGISTRY.register(Box::new(CALLBACK_DISPATCH_DROPPED.clone()))?;
+    // Outcome-split duration + last-inference stats families.
+    super::request_stats::register(&REGISTRY)?;
     // Vendor-neutral accelerator families (fixed names, device+accel
     // labels; empty until a worker reports — registration is ungated, the
     // record path is gated on features.accelerator_metrics).
@@ -966,6 +959,9 @@ pub fn record_request_end(model: &str, version: &str, status: &str, duration_sec
     REQUEST_DURATION
         .with_label_values(&[model, version])
         .observe(duration_secs);
+    // Outcome-split duration + last-inference stamp — the same recording
+    // point, so the admin stats facts can never drift from the aggregate.
+    super::request_stats::record_request_outcome(model, version, status, duration_secs);
     super::aggregator::TIMELINE.record_latency(model, version, duration_secs);
     // OTel metrics overlay (no-op unless telemetry.metrics_enabled +
     // feature). Exemplar-ready plumbing; opentelemetry_sdk 0.30 stubs exemplars.
@@ -1057,13 +1053,6 @@ fn mirror_gie_queued(model: &str, version: &str, delta: f64) {
 }
 
 // ===== Autoscaling signal metrics =====
-
-/// Queue wait time sample (submission → first dispatch).
-pub fn observe_queue_wait(model: &str, version: &str, secs: f64) {
-    QUEUE_WAIT_SECONDS
-        .with_label_values(&[model, version])
-        .observe(secs);
-}
 
 /// Worker saturation (concurrent in-flight batch count of the hottest worker).
 pub fn set_worker_saturation(model: &str, version: &str, value: f64) {
@@ -1392,6 +1381,9 @@ pub fn remove_version_metrics(model: &str, version: &str) {
         ["model", "version"]
     );
     purge!(BATCH_SIZE, "liteserver_batch_size", ["model", "version"]);
+    // Outcome-split + last-inference stats series (fixed label shapes —
+    // removed directly, no gather enumeration needed).
+    super::request_stats::purge_version(model, version);
     // Sub-model unload ages out its ensemble step-latency series
     // (ensemble/step/depth values enumerated via gather).
     purge!(
@@ -1567,6 +1559,15 @@ pub(crate) fn custom_family_registered_for_test(key: &str) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(key)
 }
+
+// The queue-wait / worker round-trip / batch-size series and the
+// outcome-split + last-inference stats families live in
+// `metrics::request_stats` (beside the readers the admin stats facts use);
+// re-exported here so existing `prometheus::` paths keep working.
+pub use super::request_stats::{
+    observe_batch_size, observe_inference_duration, observe_queue_wait, BATCH_SIZE,
+    INFERENCE_DURATION, QUEUE_WAIT_SECONDS,
+};
 
 pub fn record_version_switch(model: &str, from: &str, to: &str) {
     VERSION_SWITCHES_TOTAL
@@ -1803,39 +1804,6 @@ pub fn record_stream_rejected(
     STREAM_REJECTED_TOTAL
         .with_label_values(&[model, version, reason])
         .inc();
-}
-
-// Pre-defined worker metrics (liteserver compatible)
-lazy_static! {
-    pub static ref INFERENCE_DURATION: HistogramVec = HistogramVec::new(
-        HistogramOpts::new(
-            "liteserver_inference_duration_seconds",
-            "Worker round-trip latency (queue dispatch → response)"
-        )
-        .buckets(vec![
-            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0
-        ]),
-        &["model", "version"]
-    )
-    .unwrap();
-    pub static ref BATCH_SIZE: HistogramVec = HistogramVec::new(
-        HistogramOpts::new("liteserver_batch_size", "Actual batch size processed")
-            .buckets(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]),
-        &["model", "version"]
-    )
-    .unwrap();
-}
-
-pub fn observe_inference_duration(model: &str, version: &str, secs: f64) {
-    INFERENCE_DURATION
-        .with_label_values(&[model, version])
-        .observe(secs);
-}
-
-pub fn observe_batch_size(model: &str, version: &str, size: usize) {
-    BATCH_SIZE
-        .with_label_values(&[model, version])
-        .observe(size as f64);
 }
 
 // ===== Custom metrics from Python workers =====
