@@ -1022,6 +1022,7 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Result<pb::Request, BackendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use worker_backend::StageOutcome;
 
     include!("cb_loop_tests.rs");
 

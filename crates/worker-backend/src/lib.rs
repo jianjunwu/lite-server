@@ -10,7 +10,7 @@ pub mod chat;
 #[cfg(feature = "json-schema")]
 mod json_schema;
 
-pub use backend::Backend;
+pub use backend::{Backend, StageOutcome};
 pub use batch::BatchOps;
 pub use callbacks::{Callback, CallbackFlow, StreamCloseReason};
 pub use chat::ChatBackend;

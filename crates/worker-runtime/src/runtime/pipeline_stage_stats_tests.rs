@@ -47,10 +47,10 @@ impl Backend for StageBackend {
         &self,
         request: InboundRequest,
         ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         self.log("decode_request", ctx);
         let InboundPayload::Json(value) = request.payload else {
-            return Ok(Value::Null);
+            return Ok(StageOutcome::Value(Value::Null));
         };
         if value
             .get("decode_fail")
@@ -59,19 +59,19 @@ impl Backend for StageBackend {
         {
             return Err(BackendError::bad_request("decode rejected"));
         }
-        Ok(value)
+        Ok(StageOutcome::Value(value))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
         self.log("predict", ctx);
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
             return Err(BackendError::model_error(422, "rejected by model").with_code("rejected"));
         }
-        Ok(input)
+        Ok(StageOutcome::Value(input))
     }
 
     async fn encode_response(

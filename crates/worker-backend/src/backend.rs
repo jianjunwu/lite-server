@@ -21,6 +21,26 @@ use worker_sdk::route::{RouteContext, RouteDef, RouteRequest, RouteResponse};
 use worker_sdk::sender::{BidiStreamHandler, CBSequence, ResponseSender, SequenceId};
 use worker_sdk::wire::{InboundRequest, WorkerResponse};
 
+/// Result of a model pipeline stage.
+///
+/// Python parity: `decode_request` and `predict` may return a `Response`
+/// instead of their declared value, which short-circuits the pipeline with
+/// that response. `StageOutcome` is the typed form of that signal.
+///
+/// `From<T>` lets ordinary implementations keep returning `Ok(value)`.
+pub enum StageOutcome<T> {
+    /// Continue to the next pipeline stage.
+    Value(T),
+    /// Ship this response as the result; later stages are skipped.
+    Early(WorkerResponse),
+}
+
+impl<T> From<T> for StageOutcome<T> {
+    fn from(value: T) -> Self {
+        Self::Value(value)
+    }
+}
+
 /// The single worker SDK trait.
 ///
 /// Not object-safe by design; the runtime is generic over `B`.
@@ -66,17 +86,23 @@ pub trait Backend: Send + Sync + 'static {
 
     // Core pipeline
 
+    /// Decode the inbound request. Returning [`StageOutcome::Early`] is a
+    /// model-driven short-circuit: the pipeline ships that response and skips
+    /// the remaining decode hooks, predict, and encode stages.
     fn decode_request(
         &self,
         request: InboundRequest,
         ctx: &RequestContext,
-    ) -> impl Future<Output = Result<Self::Input, BackendError>> + Send;
+    ) -> impl Future<Output = Result<StageOutcome<Self::Input>, BackendError>> + Send;
 
+    /// Run inference for one decoded input. Returning [`StageOutcome::Early`]
+    /// ships that response and skips `after_predict`, encode, and
+    /// `after_encode_response`.
     fn predict(
         &self,
         input: Self::Input,
         ctx: &RequestContext,
-    ) -> impl Future<Output = Result<Self::Output, BackendError>> + Send;
+    ) -> impl Future<Output = Result<StageOutcome<Self::Output>, BackendError>> + Send;
 
     fn encode_response(
         &self,

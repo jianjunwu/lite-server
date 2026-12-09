@@ -5,6 +5,8 @@
 //! payloads are JSON-encoded as a byte array so they round-trip losslessly.
 
 // `#[path]` keeps test probes out of Cargo's src/bin autodiscovery.
+#[path = "echo-worker/bidi_probe.rs"]
+mod bidi_probe;
 #[path = "echo-worker/cb_probe.rs"]
 mod cb_probe;
 #[path = "echo-worker/early_return_probe.rs"]
@@ -15,11 +17,12 @@ mod stdout_probe;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bidi_probe::EchoBidi;
 use futures::stream::BoxStream;
 use futures::FutureExt;
 use serde_json::{json, Value};
 use worker_backend::chat::OpenAiFuture;
-use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend};
+use worker_backend::{Backend, Callback, CallbackFlow, ChatBackend, StageOutcome};
 use worker_protocol::{
     CapabilitySet, ChatChoice, ChatChunk, ChatChunkChoice, ChatDelta, ChatMessage, ChatRequest,
     ChatResponse, ChatUsage, CompletionChoice, CompletionChunk, CompletionRequest,
@@ -27,10 +30,10 @@ use worker_protocol::{
     OpenAiCapabilities, TensorMetadata, WorkerMetadata,
 };
 use worker_sdk::{
-    encode_tensor, AcceleratorReading, BackendError, BidiChunk, BidiOpen, BidiSender,
-    BidiStreamHandler, CBSequence, InboundPayload, InboundRequest, Method, MetricId, MetricKind,
-    RequestContext, ResponseSender, RouteContext, RouteDef, RouteRequest, RouteResponse,
-    SequenceId, SetupContext, StreamStatsSnapshot, WorkerResponse,
+    encode_tensor, AcceleratorReading, BackendError, BidiStreamHandler, CBSequence, InboundPayload,
+    InboundRequest, Method, MetricId, MetricKind, RequestContext, ResponseSender, RouteContext,
+    RouteDef, RouteRequest, RouteResponse, SequenceId, SetupContext, StreamStatsSnapshot,
+    WorkerResponse,
 };
 
 #[derive(Default)]
@@ -141,22 +144,32 @@ impl Backend for Echo {
     async fn decode_request(
         &self,
         request: InboundRequest,
-        _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+        ctx: &RequestContext,
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        if let Some(response) =
+            early_return_probe::stage(ctx.meta.headers.get("x-early-stage"), "decode_request")?
+        {
+            return Ok(StageOutcome::Early(response));
+        }
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             InboundPayload::TritonBinary { head, .. } => head,
             InboundPayload::Raw { bytes, .. } => json!({
                 "raw": bytes.iter().copied().collect::<Vec<u8>>(),
             }),
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        if let Some(response) =
+            early_return_probe::stage(ctx.meta.headers.get("x-early-stage"), "predict")?
+        {
+            return Ok(StageOutcome::Early(response));
+        }
         if input.get("panic").and_then(Value::as_bool).unwrap_or(false) {
             // Deliberate failure-isolation probe: the runtime must contain
             // this panic at the request boundary and keep serving.
@@ -204,13 +217,13 @@ impl Backend for Echo {
         {
             // json_schema parity probe: deliberately violates the compiled
             // output schema (Python parity: the echo model returns the same).
-            return Ok(json!({ "probe_result": 42 }));
+            return Ok(StageOutcome::Value(json!({ "probe_result": 42 })));
         }
         // Response-helper probes pass through untouched so encode_response
         // can build the helper response (parity: the Python model returns
         // PlainTextResponse/HTMLResponse/RedirectResponse/encode_tensor).
         if input.get("respond").is_some() || input.get("tensor").is_some() {
-            return Ok(input);
+            return Ok(StageOutcome::Value(input));
         }
         let mut output = match input.get("input").and_then(Value::as_i64) {
             Some(value) => json!({ "output": value.saturating_mul(2) }),
@@ -283,7 +296,7 @@ impl Backend for Echo {
                 object.insert("stream_stats".to_string(), value);
             }
         }
-        Ok(output)
+        Ok(StageOutcome::Value(output))
     }
 
     async fn on_file_changed(
@@ -398,7 +411,14 @@ impl Backend for Echo {
                 .get(index)
                 .or_else(|| ctx.requests.first())
                 .ok_or_else(|| BackendError::internal("batch context is empty"))?;
-            let mut output = self.predict(item, request_ctx).await?;
+            let mut output = match self.predict(item, request_ctx).await? {
+                StageOutcome::Value(output) => output,
+                StageOutcome::Early(_) => {
+                    return Err(BackendError::internal(
+                        "early return is not supported by predict_batch",
+                    ));
+                }
+            };
             // Prove aggregation reached the same `predict_batch` call.
             if let Some(object) = output.as_object_mut() {
                 object.insert(
@@ -610,7 +630,7 @@ impl Backend for UnaryEcho {
         &self,
         request: InboundRequest,
         ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         self.0.decode_request(request, ctx).await
     }
 
@@ -618,7 +638,7 @@ impl Backend for UnaryEcho {
         &self,
         input: Self::Input,
         ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
         self.0.predict(input, ctx).await
     }
 
@@ -628,74 +648,6 @@ impl Backend for UnaryEcho {
         ctx: &RequestContext,
     ) -> Result<WorkerResponse, BackendError> {
         self.0.encode_response(output, ctx).await
-    }
-}
-
-/// Bidi session used by the e2e tests: echoes the open payload, every client
-/// chunk, and a final marker on close.
-#[derive(Default)]
-struct EchoBidi {
-    /// Set by the `__hold__` magic chunk: a sender clone the session keeps
-    /// without ever sending through it. Contract tests use it to prove a
-    /// cancel/close still reaps the session — the runtime's drain must not
-    /// wait for this clone.
-    held: Option<BidiSender<Value>>,
-}
-
-#[async_trait::async_trait]
-impl BidiStreamHandler<Value> for EchoBidi {
-    async fn on_open(
-        &mut self,
-        initial_data: BidiOpen,
-        sender: &BidiSender<Value>,
-    ) -> Result<(), BackendError> {
-        let value = match initial_data.payload {
-            InboundPayload::Json(value) => value,
-            InboundPayload::Raw { bytes, .. } => serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())),
-            InboundPayload::TritonBinary { head, .. } => head,
-        };
-        sender.send(json!({ "open": value })).await
-    }
-
-    async fn on_chunk(
-        &mut self,
-        chunk: BidiChunk,
-        sender: &BidiSender<Value>,
-    ) -> Result<(), BackendError> {
-        let value: Value = serde_json::from_slice(&chunk.data)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&chunk.data).into_owned()));
-        let text = value.get("text").cloned().unwrap_or(value);
-        // Magic payloads let the protocol contract tests drive the
-        // model-initiated close/error paths.
-        if text == json!("__close__") {
-            return sender.close().await;
-        }
-        if text == json!("__error__") {
-            return sender
-                .error(BackendError::bad_request("bidi failed by model"))
-                .await;
-        }
-        if text == json!("__close_error__") {
-            // Back-to-back terminal signals: the second one races the session
-            // loop still consuming the first.
-            sender.close().await?;
-            return sender
-                .error(BackendError::bad_request("bidi failed by model"))
-                .await;
-        }
-        if text == json!("__hold__") {
-            // Keep a sender clone without sending: the session outlives its
-            // last chunk, so only the runtime's cancellation/close teardown
-            // can release the output channel.
-            self.held = Some(sender.clone());
-            return Ok(());
-        }
-        sender.send(json!({ "chunk": text })).await
-    }
-
-    async fn on_close(&mut self, sender: &BidiSender<Value>) -> Result<(), BackendError> {
-        sender.send(json!({ "closed": true })).await
     }
 }
 

@@ -7,7 +7,7 @@
 
 use lite_server_worker::{
     Backend, BackendError, CapabilitySet, InboundPayload, InboundRequest, ProtocolCapabilities,
-    RequestContext, SetupContext, WorkerBuilder, WorkerResponse,
+    RequestContext, SetupContext, StageOutcome, WorkerBuilder, WorkerResponse,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -97,7 +97,7 @@ impl Backend for RegexScan {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         match request.payload {
             InboundPayload::Json(value) => Self::text_from_value(&value),
             InboundPayload::Raw { bytes, .. } => {
@@ -108,14 +108,15 @@ impl Backend for RegexScan {
             }
             InboundPayload::TritonBinary { head, .. } => Self::text_from_value(&head),
         }
+        .map(StageOutcome::Value)
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
-        self.scan(&input)
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        self.scan(&input).map(StageOutcome::Value)
     }
 
     async fn encode_response(

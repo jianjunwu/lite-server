@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use worker_backend::backend::Backend;
+use worker_backend::backend::{Backend, StageOutcome};
 use worker_backend::callbacks::{Callback, CallbackFlow, StreamCloseReason};
 use worker_sdk::context::{BatchContext, PipelineStage, RequestContext, StreamStats};
 use worker_sdk::error::BackendError;
@@ -332,7 +332,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
         }
         let mut input = match self.backend.decode_request(request, ctx).await {
-            Ok(input) => input,
+            Ok(StageOutcome::Value(input)) => input,
+            Ok(StageOutcome::Early(response)) => {
+                return Ok(DecodedStream::Early(merge_ctx_headers(response, ctx)));
+            }
             Err(error) => return self.decode_error(ctx, error, allow_override).await,
         };
         for callback in self.callbacks {
@@ -402,7 +405,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         }
 
         let mut input = match self.backend.decode_request(request, ctx).await {
-            Ok(input) => input,
+            Ok(StageOutcome::Value(input)) => input,
+            Ok(StageOutcome::Early(response)) => {
+                return Ok(UnaryOutcome::Clean(merge_ctx_headers(response, ctx)));
+            }
             Err(error) => {
                 return match self.notify_error(ctx, &error).await {
                     Some(replacement) => Ok(UnaryOutcome::Overridden(replacement)),
@@ -429,7 +435,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         // the backend call so `on_error` sees it on a failure.
         ctx.stage = Some(PipelineStage::Predict);
         let output = match self.backend.predict(input, ctx).await {
-            Ok(output) => output,
+            Ok(StageOutcome::Value(output)) => output,
+            Ok(StageOutcome::Early(response)) => {
+                return Ok(UnaryOutcome::Clean(merge_ctx_headers(response, ctx)));
+            }
             Err(error) => {
                 return match self.notify_error(ctx, &error).await {
                     Some(replacement) => Ok(UnaryOutcome::Overridden(replacement)),
@@ -512,7 +521,16 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         }
 
         let mut input = match self.backend.decode_request(request, ctx).await {
-            Ok(input) => input,
+            Ok(StageOutcome::Value(input)) => input,
+            Ok(StageOutcome::Early(response)) => {
+                emit(merge_ctx_headers(response, ctx));
+                self.notify_close_tracked(terminal, ctx, StreamCloseReason::Done)
+                    .await;
+                return Ok(StreamOutcome {
+                    termination: StreamTermination::Done,
+                    tokens_generated,
+                });
+            }
             Err(error) => return self.fail_stream(ctx, error, &mut emit, terminal).await,
         };
         for callback in self.callbacks {
@@ -748,7 +766,10 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
 
             match self.backend.decode_request(request, ctx).await {
-                Ok(mut input) => {
+                Ok(StageOutcome::Early(response)) => {
+                    results[index] = Some(Ok(merge_ctx_headers(response, ctx)));
+                }
+                Ok(StageOutcome::Value(mut input)) => {
                     let mut rejected = None;
                     for callback in self.callbacks {
                         match callback.after_decode_request(&mut input, ctx).await {
@@ -807,7 +828,12 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             .await;
             for (index, prediction) in predictions {
                 match prediction {
-                    Ok(output) => outputs.push((index, output)),
+                    Ok(StageOutcome::Value(output)) => outputs.push((index, output)),
+                    // Python parity: a batch item's early response is final;
+                    // it skips postprocess and keeps only its own headers.
+                    Ok(StageOutcome::Early(response)) => {
+                        results[index] = Some(Ok(response));
+                    }
                     Err(error) => {
                         // Python batch responses ignore error replacements:
                         // hooks still run for observation, but the item
@@ -983,4 +1009,5 @@ mod tests {
     include!("pipeline_tests.rs");
     include!("pipeline_batch_tests.rs");
     include!("pipeline_stage_stats_tests.rs");
+    include!("pipeline_early_return_tests.rs");
 }

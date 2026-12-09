@@ -20,21 +20,21 @@
 //! #         &self,
 //! #         request: InboundRequest,
 //! #         _ctx: &RequestContext,
-//! #     ) -> Result<Self::Input, BackendError> {
-//! #         match request.payload {
-//! #             InboundPayload::Json(value) => Ok(value),
-//! #             InboundPayload::TritonBinary { head, .. } => Ok(head),
-//! #             InboundPayload::Raw { bytes, .. } => Ok(
-//! #                 serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()),
+//! #     ) -> Result<StageOutcome<Self::Input>, BackendError> {
+//! #         Ok(StageOutcome::Value(match request.payload {
+//! #             InboundPayload::Json(value) => value,
+//! #             InboundPayload::TritonBinary { head, .. } => head,
+//! #             InboundPayload::Raw { bytes, .. } => serde_json::Value::String(
+//! #                 String::from_utf8_lossy(&bytes).into_owned(),
 //! #             ),
-//! #         }
+//! #         }))
 //! #     }
 //! #     async fn predict(
 //! #         &self,
 //! #         input: Self::Input,
 //! #         _ctx: &RequestContext,
-//! #     ) -> Result<Self::Output, BackendError> {
-//! #         Ok(input)
+//! #     ) -> Result<StageOutcome<Self::Output>, BackendError> {
+//! #         Ok(StageOutcome::Value(input))
 //! #     }
 //! #     async fn encode_response(
 //! #         &self,
@@ -63,7 +63,7 @@
 
 /// Python `lite_server.api`: the backend trait and stream senders.
 pub mod api {
-    pub use worker_backend::Backend;
+    pub use worker_backend::{Backend, StageOutcome};
     pub use worker_sdk::{BidiStreamHandler, ResponseSender};
 }
 
@@ -105,7 +105,7 @@ pub use worker_sdk::{kserve, metrics, scrape, sender, wire};
 
 pub use worker_backend::chat::OpenAiFuture;
 pub use worker_backend::{
-    Backend, BatchOps, Callback, CallbackFlow, ChatBackend, StreamCloseReason,
+    Backend, BatchOps, Callback, CallbackFlow, ChatBackend, StageOutcome, StreamCloseReason,
 };
 #[cfg(feature = "json-schema")]
 pub use worker_backend::{JsonSchemaError, JsonSchemaValidator};
@@ -149,7 +149,7 @@ pub mod prelude {
 
     pub use worker_backend::chat::OpenAiFuture;
     pub use worker_backend::{
-        Backend, BatchOps, Callback, CallbackFlow, ChatBackend, StreamCloseReason,
+        Backend, BatchOps, Callback, CallbackFlow, ChatBackend, StageOutcome, StreamCloseReason,
     };
     pub use worker_protocol::{
         CapabilitySet, ChatChunk, ChatRequest, ChatResponse, CompletionChunk, CompletionRequest,

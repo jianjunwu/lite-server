@@ -368,11 +368,13 @@ fn server_proxy(
 #[cfg(test)]
 mod tests {
     include!("route_callback_tests.rs");
+    include!("route_batch_tests.rs");
     include!("route_cancel_tests.rs");
     include!("route_server_proxy_tests.rs");
 
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use worker_backend::StageOutcome;
     use worker_protocol::CapabilitySet;
     use worker_sdk::wire::WorkerResponse;
 
@@ -389,17 +391,17 @@ mod tests {
             &self,
             _request: InboundRequest,
             _ctx: &RequestContext,
-        ) -> Result<Self::Input, BackendError> {
-            Ok(())
+        ) -> Result<StageOutcome<Self::Input>, BackendError> {
+            Ok(StageOutcome::Value(()))
         }
 
         async fn predict(
             &self,
             _input: Self::Input,
             _ctx: &RequestContext,
-        ) -> Result<Self::Output, BackendError> {
+        ) -> Result<StageOutcome<Self::Output>, BackendError> {
             self.0.store(true, Ordering::SeqCst);
-            Ok(())
+            Ok(StageOutcome::Value(()))
         }
 
         async fn encode_response(

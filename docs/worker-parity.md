@@ -16,7 +16,7 @@ Generated from `tests/parity/worker-parity.toml` by
 | `custom_metrics` | LitAPI.metrics / custom metric specs | MetricsHandle custom metrics | `CUSTOM_METRICS` | C0, C1, C3, C4 | - |
 | `custom_routes` | @route handlers + ctx.server | Backend::routes / handle_route + ServerProxy registry() / metrics() / inference() views | `CUSTOM_ROUTES` | C1, C2, C3, C4 | - |
 | `decoupled` | LitAPI.predict_decoupled + ResponseSender | Backend::predict_decoupled + ResponseSender | `DECOUPLED` | C1, C2, C3, C4 | - |
-| `early_return` | Callback hooks return ctx.respond() / Response | Callback hooks return CallbackFlow::Respond | `CALLBACKS` | C0, C1, C2, C3, C4 | early_return_stage_methods, early_return_encode_response |
+| `early_return` | Callback hooks and decode_request/predict return ctx.respond() / Response | Callback hooks return CallbackFlow::Respond; decode_request/predict return StageOutcome::Early | `CALLBACKS` | C0, C1, C2, C3, C4 | early_return_encode_response |
 | `error_status` | HTTPException status/code/headers mapping | BackendError status/code/headers mapping | `NONE` | C0, C1, C2, C3, C4 | - |
 | `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3, C4 | file_changed_source_reload |
 | `json_schema_validation` | lite_server.callbacks.JsonSchemaValidator | worker_backend::JsonSchemaValidator (json-schema feature) | `NONE` | C0, C4 | - |

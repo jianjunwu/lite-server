@@ -7,12 +7,18 @@
       "name": "unary_after_predict",
       "shape": "unary",
       "request": {
-        "body": {"input": 5},
-        "headers": {"x-early-hook": "after_predict"}
+        "body": {
+          "input": 5
+        },
+        "headers": {
+          "x-early-hook": "after_predict"
+        }
       },
       "expect": {
         "status": 200,
-        "body": {"early": "after_predict"},
+        "body": {
+          "early": "after_predict"
+        },
         "headers": {
           "x-early-return": "after_predict",
           "x-callback-events": "before_decode_request,after_decode_request,after_predict"
@@ -20,15 +26,87 @@
       }
     },
     {
-      "name": "stream_before_decode",
-      "shape": "stream",
+      "name": "unary_decode_request",
+      "shape": "unary",
       "request": {
-        "body": {"input": 5},
-        "headers": {"x-early-hook": "before_decode_request"}
+        "body": {
+          "input": 5
+        },
+        "headers": {
+          "x-early-stage": "decode_request"
+        }
       },
       "expect": {
         "status": 200,
-        "chunks": [{"early": "before_decode_request"}]
+        "body": {
+          "early": "decode_request"
+        },
+        "headers": {
+          "x-early-return": "decode_request",
+          "x-callback-events": "before_decode_request"
+        }
+      }
+    },
+    {
+      "name": "unary_predict",
+      "shape": "unary",
+      "request": {
+        "body": {
+          "input": 5
+        },
+        "headers": {
+          "x-early-stage": "predict"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "early": "predict"
+        },
+        "headers": {
+          "x-early-return": "predict",
+          "x-callback-events": "before_decode_request,after_decode_request"
+        }
+      }
+    },
+    {
+      "name": "stream_decode_request",
+      "shape": "stream",
+      "request": {
+        "body": {
+          "input": 5
+        },
+        "headers": {
+          "x-early-stage": "decode_request"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "chunks": [
+          {
+            "early": "decode_request"
+          }
+        ]
+      }
+    },
+    {
+      "name": "stream_before_decode",
+      "shape": "stream",
+      "request": {
+        "body": {
+          "input": 5
+        },
+        "headers": {
+          "x-early-hook": "before_decode_request"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "chunks": [
+          {
+            "early": "before_decode_request"
+          }
+        ]
       }
     },
     {
@@ -37,11 +115,15 @@
       "request": {
         "method": "GET",
         "path": "/v2/models/{model}/echo/status",
-        "headers": {"x-early-hook": "before_decode_request"}
+        "headers": {
+          "x-early-hook": "before_decode_request"
+        }
       },
       "expect": {
         "status": 200,
-        "body": {"early": "before_decode_request"},
+        "body": {
+          "early": "before_decode_request"
+        },
         "headers": {
           "x-early-return": "before_decode_request",
           "x-callback-events": "before_decode_request"
@@ -51,12 +133,25 @@
     {
       "name": "batch_after_predict",
       "shape": "batch",
-      "headers": {"x-early-hook": "after_predict"},
-      "items": [{"input": 1}, {"input": 2}],
+      "headers": {
+        "x-early-hook": "after_predict"
+      },
+      "items": [
+        {
+          "input": 1
+        },
+        {
+          "input": 2
+        }
+      ],
       "expect": {
         "status": 200,
-        "body": {"early": "after_predict"},
-        "headers": {"x-early-return": "after_predict"}
+        "body": {
+          "early": "after_predict"
+        },
+        "headers": {
+          "x-early-return": "after_predict"
+        }
       }
     }
   ]

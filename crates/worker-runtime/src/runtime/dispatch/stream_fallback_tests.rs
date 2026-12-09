@@ -24,23 +24,23 @@ impl Backend for UnaryOnlyProbe {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
             return Err(BackendError::model_error(422, "predict rejected").with_code("rejected"));
         }
         let value = input.get("input").and_then(Value::as_i64).unwrap_or(0);
-        Ok(json!({ "output": value * 2 }))
+        Ok(StageOutcome::Value(json!({ "output": value * 2 })))
     }
 
     async fn encode_response(
@@ -72,19 +72,19 @@ impl Backend for BrokenStreamProbe {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
-        Ok(input)
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        Ok(StageOutcome::Value(input))
     }
 
     async fn encode_response(

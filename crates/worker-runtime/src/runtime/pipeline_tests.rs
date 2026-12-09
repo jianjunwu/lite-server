@@ -28,22 +28,22 @@ impl Backend for Echo {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
             return Err(BackendError::model_error(422, "rejected by model").with_code("rejected"));
         }
-        Ok(input)
+        Ok(StageOutcome::Value(input))
     }
 
     async fn encode_response(

@@ -38,19 +38,19 @@ impl Backend for CbStepBackend {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
-        Ok(input)
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        Ok(StageOutcome::Value(input))
     }
 
     async fn encode_response(
@@ -335,19 +335,19 @@ impl Backend for CbPanicStepBackend {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
-        Ok(input)
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        Ok(StageOutcome::Value(input))
     }
 
     async fn encode_response(

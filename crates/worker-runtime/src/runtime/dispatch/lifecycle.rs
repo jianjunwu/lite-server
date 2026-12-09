@@ -169,5 +169,7 @@ impl<B: Backend> RuntimeState<B> {
 
 #[cfg(test)]
 mod tests {
+    use worker_backend::StageOutcome;
+
     include!("lifecycle_tests.rs");
 }

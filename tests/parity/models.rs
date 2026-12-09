@@ -689,6 +689,16 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
         self._hits = self.register_metric("parity_hits", "counter")
         self._custom = self.config.get("custom")
 
+    def decode_request(self, request, ctx=None):
+        if ctx is not None and ctx.meta.headers.get("x-early-stage") == "decode_request":
+            # Model-stage early return (parity: the Rust echo-worker returns
+            # StageOutcome::Early). Opt-in through the probe header.
+            return ctx.respond(
+                {"early": "decode_request"},
+                headers={"x-early-return": "decode_request"},
+            )
+        return request
+
     def metadata(self):
         return {
             "inputs": [{"name": "input", "datatype": "INT64", "shape": [-1]}],
@@ -706,6 +716,17 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
         )
 
     def predict(self, x, ctx=None):
+        if (
+            ctx is not None
+            and not isinstance(ctx, list)
+            and ctx.meta.headers.get("x-early-stage") == "predict"
+        ):
+            # Model-stage early return (parity: the Rust echo-worker returns
+            # StageOutcome::Early from predict).
+            return ctx.respond(
+                {"early": "predict"},
+                headers={"x-early-return": "predict"},
+            )
         self._report()
         if isinstance(x, list):
             outputs = []

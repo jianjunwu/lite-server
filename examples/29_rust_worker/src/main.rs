@@ -60,7 +60,7 @@ impl Backend for RustEcho {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         let value = match request.payload {
             InboundPayload::Json(value) => value,
             InboundPayload::Raw { bytes, .. } => {
@@ -70,15 +70,15 @@ impl Backend for RustEcho {
             }
             InboundPayload::TritonBinary { head, .. } => head,
         };
-        Self::input_from_value(&value)
+        Self::input_from_value(&value).map(StageOutcome::Value)
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
-        self.evaluate(input)
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        self.evaluate(input).map(StageOutcome::Value)
     }
 
     async fn encode_response(

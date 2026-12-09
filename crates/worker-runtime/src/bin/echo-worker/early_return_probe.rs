@@ -8,6 +8,12 @@
 use worker_backend::CallbackFlow;
 use worker_sdk::{BackendError, WorkerResponse};
 
+fn response(name: &str) -> Result<WorkerResponse, BackendError> {
+    WorkerResponse::json(&serde_json::json!({ "early": name }))
+        .map_err(|error| BackendError::internal(error.to_string()))
+        .map(|response| response.with_header("x-early-return", name))
+}
+
 /// Continue the chain unless the request selected `name`, in which case the
 /// hook short-circuits with the same JSON body and header the Python model
 /// returns.
@@ -15,8 +21,19 @@ pub(super) fn early(requested: Option<&str>, name: &str) -> Result<CallbackFlow,
     if requested != Some(name) {
         return Ok(CallbackFlow::Continue);
     }
-    let response = WorkerResponse::json(&serde_json::json!({ "early": name }))
-        .map_err(|error| BackendError::internal(error.to_string()))?
-        .with_header("x-early-return", name);
-    Ok(CallbackFlow::Respond(response))
+    Ok(CallbackFlow::Respond(response(name)?))
+}
+
+/// Model-stage counterpart of [`early`]: requests opt in through
+/// `x-early-stage`, and a match means the stage returns the response instead
+/// of its value (Python parity: `decode_request` / `predict` returning a
+/// `Response`).
+pub(super) fn stage(
+    requested: Option<&str>,
+    name: &str,
+) -> Result<Option<WorkerResponse>, BackendError> {
+    if requested != Some(name) {
+        return Ok(None);
+    }
+    response(name).map(Some)
 }

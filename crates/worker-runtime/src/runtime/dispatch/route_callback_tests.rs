@@ -42,24 +42,24 @@ impl Backend for RouteProbe {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
             return Err(BackendError::model_error(422, "predict rejected")
                 .with_code("rejected")
                 .with_headers(Self::reject_headers()));
         }
-        Ok(input)
+        Ok(StageOutcome::Value(input))
     }
 
     async fn encode_response(
@@ -96,7 +96,14 @@ impl Backend for RouteProbe {
                 .requests
                 .get(index)
                 .ok_or_else(|| BackendError::internal("batch context is empty"))?;
-            outputs.push(self.predict(item, item_ctx).await?);
+            match self.predict(item, item_ctx).await? {
+                StageOutcome::Value(output) => outputs.push(output),
+                StageOutcome::Early(_) => {
+                    return Err(BackendError::internal(
+                        "early return is not supported by predict_batch",
+                    ));
+                }
+            }
         }
         Ok(outputs)
     }
@@ -731,142 +738,6 @@ async fn unary_error_frame_merges_ctx_headers_with_error_precedence() {
     );
 }
 
-#[tokio::test]
-async fn batch_item_error_merges_the_item_ctx_headers() {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let tagging = Arc::new(RouteHook {
-        label: "a",
-        events: Arc::clone(&events),
-        respond: false,
-        fail_before_decode: false,
-        tag_item: true,
-    });
-    let h = route_harness(&events, vec![tagging]);
-
-    let batch = pb::BatchRequest {
-        items: vec![
-            pb::BatchItem {
-                uid: "item-ok".to_string(),
-                data: Bytes::from_static(br#"{"id": "ok"}"#),
-            },
-            pb::BatchItem {
-                uid: "item-bad".to_string(),
-                data: Bytes::from_static(br#"{"id": "bad", "fail_encode": true}"#),
-            },
-        ],
-    };
-    let response = h
-        .state
-        .handle_batch(
-            "batch-uid".to_string(),
-            Some(&route_meta("POST", "/v2/models/probe/infer", &[])),
-            batch,
-        )
-        .await;
-
-    let Some(pb::response::Payload::Batch(batch)) = response.payload else {
-        panic!("expected a batch response");
-    };
-    assert_eq!(batch.items.len(), 2);
-    let ok = &batch.items[0];
-    assert_eq!(ok.status_code, 0);
-    assert!(
-        !ok.headers.contains_key("x-item"),
-        "successful batch items keep their existing wire shape"
-    );
-    let bad = &batch.items[1];
-    assert_eq!(bad.status_code, 500);
-    assert_eq!(
-        bad.headers.get("x-item").map(String::as_str),
-        Some("bad"),
-        "the failed item carries the headers its own ctx accumulated"
-    );
-}
-
-/// Records every `on_error` with the ctx's request id (the batch item uid)
-/// so the tests can attribute notifications to item contexts. Can fail the
-/// `after_batch` batch hook on demand, and can replace any error with a
-/// canned response through `on_error`.
-struct ErrorProbe {
-    events: Arc<Mutex<Vec<String>>>,
-    fail_after_batch: bool,
-    override_body: Option<Value>,
-}
-
-#[async_trait::async_trait]
-impl Callback<RouteProbe> for ErrorProbe {
-    async fn after_batch(
-        &self,
-        _ctxs: &mut [RequestContext],
-        _batched: &mut Vec<Value>,
-    ) -> Result<(), BackendError> {
-        if self.fail_after_batch {
-            return Err(BackendError::internal("after_batch rejected"));
-        }
-        Ok(())
-    }
-
-    async fn on_error(
-        &self,
-        ctx: &RequestContext,
-        _error: &BackendError,
-    ) -> Result<Option<WorkerResponse>, BackendError> {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("on_error:{}", ctx.meta.request_id));
-        let Some(body) = &self.override_body else {
-            return Ok(None);
-        };
-        WorkerResponse::json(body)
-            .map(Some)
-            .map_err(|error| BackendError::internal(error.to_string()))
-    }
-}
-
-fn error_probe_harness(events: &Arc<Mutex<Vec<String>>>, fail_after_batch: bool) -> RouteHarness {
-    route_harness(
-        events,
-        vec![Arc::new(ErrorProbe {
-            events: Arc::clone(events),
-            fail_after_batch,
-            override_body: None,
-        })],
-    )
-}
-
-fn error_override_harness(events: &Arc<Mutex<Vec<String>>>, override_body: Value) -> RouteHarness {
-    route_harness(
-        events,
-        vec![Arc::new(ErrorProbe {
-            events: Arc::clone(events),
-            fail_after_batch: false,
-            override_body: Some(override_body),
-        })],
-    )
-}
-
-fn batch_item(uid: &str, data: &'static [u8]) -> pb::BatchItem {
-    pb::BatchItem {
-        uid: uid.to_string(),
-        data: Bytes::from_static(data),
-    }
-}
-
-async fn drive_batch(h: &RouteHarness, items: Vec<pb::BatchItem>) -> pb::BatchResponse {
-    let response = h
-        .state
-        .handle_batch(
-            "batch-uid".to_string(),
-            Some(&route_meta("POST", "/v2/models/probe/infer", &[])),
-            pb::BatchRequest { items },
-        )
-        .await;
-    let Some(pb::response::Payload::Batch(batch)) = response.payload else {
-        panic!("expected a batch response");
-    };
-    batch
-}
 
 #[tokio::test]
 async fn route_expired_deadline_returns_504_before_body_callbacks_and_handler() {

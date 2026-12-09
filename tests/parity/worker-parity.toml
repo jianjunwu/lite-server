@@ -99,12 +99,12 @@ exceptions = []
 
 [[capability]]
 id = "early_return"
-python = "Callback hooks return ctx.respond() / Response"
-rust = "Callback hooks return CallbackFlow::Respond"
+python = "Callback hooks and decode_request/predict return ctx.respond() / Response"
+rust = "Callback hooks return CallbackFlow::Respond; decode_request/predict return StageOutcome::Early"
 flag = "CALLBACKS"
 fixtures = ["callback_audit", "early_return"]
 levels = ["C0", "C1", "C2", "C3", "C4"]
-exceptions = ["early_return_stage_methods", "early_return_encode_response"]
+exceptions = ["early_return_encode_response"]
 
 [[capability]]
 id = "custom_metrics"

@@ -32,18 +32,18 @@ impl Backend for PanicProbe {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
         if request.meta.headers.get("x-decode-panic").is_some() {
             panic!("decode probe panic");
         }
-        Ok(match request.payload {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
-    async fn predict(&self, input: Self::Input, _ctx: &RequestContext) -> Result<Self::Output, BackendError> {
-        Ok(input)
+    async fn predict(&self, input: Self::Input, _ctx: &RequestContext) -> Result<StageOutcome<Self::Output>, BackendError> {
+        Ok(StageOutcome::Value(input))
     }
 
     async fn encode_response(

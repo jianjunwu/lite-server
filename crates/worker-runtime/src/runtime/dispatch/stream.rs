@@ -996,6 +996,8 @@ async fn drive_openai_stream<T: serde::Serialize>(
 
 #[cfg(test)]
 mod tests {
+    use worker_backend::StageOutcome;
+
     include!("stream_tests.rs");
     include!("stream_callback_tests.rs");
     include!("stream_metrics_tests.rs");

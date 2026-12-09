@@ -4,7 +4,7 @@
 //! endpoint as the Python worker and emits the v2 handshake.
 //!
 //! ```no_run
-//! use worker_backend::Backend;
+//! use worker_backend::{Backend, StageOutcome};
 //! use worker_runtime::WorkerBuilder;
 //!
 //! # struct Echo;
@@ -22,21 +22,21 @@
 //! #         &self,
 //! #         request: worker_sdk::InboundRequest,
 //! #         _ctx: &worker_sdk::RequestContext,
-//! #     ) -> Result<Self::Input, worker_sdk::BackendError> {
-//! #         match request.payload {
-//! #             worker_sdk::InboundPayload::Json(value) => Ok(value),
-//! #             worker_sdk::InboundPayload::TritonBinary { head, .. } => Ok(head),
-//! #             worker_sdk::InboundPayload::Raw { bytes, .. } => Ok(
-//! #                 serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned()),
+//! #     ) -> Result<StageOutcome<Self::Input>, worker_sdk::BackendError> {
+//! #         Ok(StageOutcome::Value(match request.payload {
+//! #             worker_sdk::InboundPayload::Json(value) => value,
+//! #             worker_sdk::InboundPayload::TritonBinary { head, .. } => head,
+//! #             worker_sdk::InboundPayload::Raw { bytes, .. } => serde_json::Value::String(
+//! #                 String::from_utf8_lossy(&bytes).into_owned(),
 //! #             ),
-//! #         }
+//! #         }))
 //! #     }
 //! #     async fn predict(
 //! #         &self,
 //! #         input: Self::Input,
 //! #         _ctx: &worker_sdk::RequestContext,
-//! #     ) -> Result<Self::Output, worker_sdk::BackendError> {
-//! #         Ok(input)
+//! #     ) -> Result<StageOutcome<Self::Output>, worker_sdk::BackendError> {
+//! #         Ok(StageOutcome::Value(input))
 //! #     }
 //! #     async fn encode_response(
 //! #         &self,

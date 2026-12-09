@@ -585,6 +585,7 @@ pub fn model_version_dir(root: &std::path::Path, model: &str, version: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use worker_backend::StageOutcome;
     use worker_sdk::error::BackendError;
     use worker_sdk::wire::{InboundRequest, WorkerResponse};
 
@@ -606,16 +607,16 @@ mod tests {
             &self,
             _request: InboundRequest,
             _ctx: &worker_sdk::context::RequestContext,
-        ) -> Result<Self::Input, BackendError> {
-            Ok(())
+        ) -> Result<StageOutcome<Self::Input>, BackendError> {
+            Ok(StageOutcome::Value(()))
         }
 
         async fn predict(
             &self,
             _input: Self::Input,
             _ctx: &worker_sdk::context::RequestContext,
-        ) -> Result<Self::Output, BackendError> {
-            Ok(())
+        ) -> Result<StageOutcome<Self::Output>, BackendError> {
+            Ok(StageOutcome::Value(()))
         }
 
         async fn encode_response(

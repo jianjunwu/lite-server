@@ -50,18 +50,18 @@ impl Backend for FallbackBatch {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
         self.predict_calls.fetch_add(1, Ordering::SeqCst);
         let started = self.started.fetch_add(1, Ordering::SeqCst) + 1;
         if self.gate_total > 0 {
@@ -81,7 +81,7 @@ impl Backend for FallbackBatch {
             return Err(BackendError::model_error(422, "item rejected").with_code("rejected"));
         }
         let value = input.get("input").and_then(Value::as_i64).unwrap_or(0);
-        Ok(json!({ "output": value * 2 }))
+        Ok(StageOutcome::Value(json!({ "output": value * 2 })))
     }
 
     async fn encode_response(
@@ -125,20 +125,20 @@ impl Backend for NativeBatch {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
         self.predict_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(input)
+        Ok(StageOutcome::Value(input))
     }
 
     async fn encode_response(
@@ -202,20 +202,20 @@ impl Backend for BrokenBatch {
         &self,
         request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(match request.payload {
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
             InboundPayload::Json(value) => value,
             _ => Value::Null,
-        })
+        }))
     }
 
     async fn predict(
         &self,
         input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
         self.predict_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(input)
+        Ok(StageOutcome::Value(input))
     }
 
     async fn encode_response(

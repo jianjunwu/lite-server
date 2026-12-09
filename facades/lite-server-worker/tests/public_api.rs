@@ -86,16 +86,22 @@ impl lite_server_worker::Backend for PublicApiBackend {
         &self,
         _request: lite_server_worker::InboundRequest,
         _ctx: &lite_server_worker::RequestContext,
-    ) -> Result<Self::Input, lite_server_worker::BackendError> {
-        Ok(serde_json::Value::Null)
+    ) -> Result<lite_server_worker::StageOutcome<Self::Input>, lite_server_worker::BackendError>
+    {
+        Ok(lite_server_worker::StageOutcome::Value(
+            serde_json::Value::Null,
+        ))
     }
 
     async fn predict(
         &self,
         _input: Self::Input,
         _ctx: &lite_server_worker::RequestContext,
-    ) -> Result<Self::Output, lite_server_worker::BackendError> {
-        Ok(serde_json::Value::Null)
+    ) -> Result<lite_server_worker::StageOutcome<Self::Output>, lite_server_worker::BackendError>
+    {
+        Ok(lite_server_worker::StageOutcome::Value(
+            serde_json::Value::Null,
+        ))
     }
 
     async fn encode_response(

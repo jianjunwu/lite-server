@@ -23,16 +23,16 @@ impl Backend for ServerProxyProbe {
         &self,
         _request: InboundRequest,
         _ctx: &RequestContext,
-    ) -> Result<Self::Input, BackendError> {
-        Ok(())
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(()))
     }
 
     async fn predict(
         &self,
         _input: Self::Input,
         _ctx: &RequestContext,
-    ) -> Result<Self::Output, BackendError> {
-        Ok(())
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        Ok(StageOutcome::Value(()))
     }
 
     async fn encode_response(

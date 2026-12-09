@@ -346,6 +346,7 @@ impl<B: Backend> Callback<B> for JsonSchemaValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::StageOutcome;
     use serde_json::json;
     use worker_sdk::wire::{Headers, InboundPayload, RequestMeta};
 
@@ -362,16 +363,16 @@ mod tests {
             &self,
             _request: InboundRequest,
             _ctx: &RequestContext,
-        ) -> Result<Self::Input, BackendError> {
-            Ok(Value::Null)
+        ) -> Result<StageOutcome<Self::Input>, BackendError> {
+            Ok(StageOutcome::Value(Value::Null))
         }
 
         async fn predict(
             &self,
             _input: Self::Input,
             _ctx: &RequestContext,
-        ) -> Result<Self::Output, BackendError> {
-            Ok(Value::Null)
+        ) -> Result<StageOutcome<Self::Output>, BackendError> {
+            Ok(StageOutcome::Value(Value::Null))
         }
 
         async fn encode_response(
