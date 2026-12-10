@@ -23,138 +23,19 @@
 //!   and are indistinguishable (crates/transport-http/src/http/handlers/stream.rs → crates/engine/src/error.rs vs
 //!   reason=idle_timeout/deadline).
 //!
-//! Real server subprocess + model fixtures (same shape as tests/audit_ensemble_stream.rs);
-//! port block 23200-23299.
+//! Real server subprocess + model fixtures on OS-assigned port 0 with
+//! bound-file endpoint discovery.
 
+mod common;
+
+use common::server_harness::{RunningServer, ServerConfig, TestDir};
 use serde_json::{json, Value};
-use serial_test::serial;
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::time::sleep;
-
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
-//
-// Harness (same shape as tests/audit_ensemble_stream.rs; test targets do not share code)
-//
-
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
-}
-
-/// Port block 23200-23299 (audit_resleak_streaming owns 23100-23199).
-fn next_test_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(23200);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 23300, "audit port range 23200-23299 exhausted");
-    p
-}
-
-fn start_server(args: &[&str]) -> Child {
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-    for arg in args {
-        cmd.arg(arg);
-    }
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    cmd.spawn().expect("Failed to start server")
-}
-
-fn stop_server(mut child: Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-struct ServerGuard(Option<Child>);
-
-impl ServerGuard {
-    fn start(args: &[&str]) -> Self {
-        ServerGuard(Some(start_server(args)))
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            stop_server(child);
-        }
-    }
-}
-
-fn kill_stale_on_port(port: u16) {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{}", port)])
-        .output();
-    if let Ok(out) = output {
-        let pids = String::from_utf8_lossy(&out.stdout);
-        for pid_str in pids.lines() {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                let ps = Command::new("ps")
-                    .args(["-p", &pid.to_string(), "-o", "comm="])
-                    .output();
-                if let Ok(ps_out) = ps {
-                    let comm = String::from_utf8_lossy(&ps_out.stdout);
-                    if comm.contains("lite-server") {
-                        unsafe {
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 fn http_client() -> reqwest::Client {
     // The macOS system proxy routes loopback through the proxy — disable it explicitly.
     reqwest::Client::builder().no_proxy().build().unwrap()
-}
-
-async fn wait_for_server(port: u16, timeout_secs: u64) {
-    let client = http_client();
-    let url = format!("http://127.0.0.1:{}/health", port);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("Server did not start within {} seconds", timeout_secs);
 }
 
 async fn wait_model_ready(base: &str, model: &str, timeout_secs: u64) -> bool {
@@ -377,64 +258,10 @@ const ENS_MIMO_SLOW_YAML: &str = r#"ensemble:
         pre: "$pre.pre"
 "#;
 
-fn write_server_yaml(
-    repo: &std::path::Path,
-    http_port: u16,
-    grpc: Option<u16>,
-    extra: &str,
-    models: &[&str],
-) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "lite-server-audit-sep-yaml-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("server.yaml");
-    let (grpc_port_line, grpc_block) = match grpc {
-        Some(p) => (
-            format!("  grpc_port: {p}\n"),
-            "grpc:\n  enabled: true\n\n".to_string(),
-        ),
-        None => (String::new(), "grpc:\n  enabled: false\n\n".to_string()),
-    };
-    let load_list = models
-        .iter()
-        .map(|m| format!("    - {m}\n"))
-        .collect::<String>();
-    std::fs::write(
-        &path,
-        format!(
-            "server:\n  http_port: {http_port}\n{grpc_port_line}  timeout: 30.0\n{extra}\n\n\
-             {grpc_block}\
-             metrics:\n  enabled: false\n\n\
-             model_repository:\n  path: {}\n\n\
-             orchestration:\n  control_mode: explicit\n  load_models:\n{load_list}",
-            repo.display()
-        ),
-    )
-    .unwrap();
-    path
-}
-
-/// Boot a server with a minimal fixture repo; returns (base, grpc_port, guard, repo).
-async fn boot_minimal(
-    extra: &str,
-    grpc: bool,
-    models: &[&str],
-) -> (String, Option<u16>, ServerGuard, std::path::PathBuf) {
-    let http_port = next_test_port();
-    let grpc_port = if grpc { Some(next_test_port()) } else { None };
-    kill_stale_on_port(http_port);
-    if let Some(p) = grpc_port {
-        kill_stale_on_port(p);
-    }
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-audit-sep-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+/// Boot a server with a minimal fixture repo on OS-assigned port 0.
+async fn boot_minimal(extra: &str, grpc: bool, models: &[&str]) -> RunningServer {
+    let dir = TestDir::with_label("strepend");
+    let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     for m in models {
         match *m {
@@ -448,15 +275,12 @@ async fn boot_minimal(
             other => panic!("unknown fixture {other}"),
         }
     }
-    let server_yaml = write_server_yaml(&repo, http_port, grpc_port, extra, models);
-    let guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    (
-        format!("http://127.0.0.1:{}", http_port),
-        grpc_port,
-        guard,
-        repo,
-    )
+    ServerConfig::new(&repo)
+        .grpc(grpc)
+        .extra_server_yaml(extra)
+        .load_models(models)
+        .start_in(dir)
+        .await
 }
 
 //
@@ -471,14 +295,15 @@ async fn boot_minimal(
 /// dropped on the `?` path). Witness: tail_mark logs one line per worker
 /// stream invocation; a correct "reject BEFORE open" never touches the worker.
 #[tokio::test]
-#[serial]
 async fn test_audit_p10_reject_after_open_leaks_worker_stream() {
-    let (base, _gp, _guard, repo) = boot_minimal(
+    let server = boot_minimal(
         "  max_concurrent_streaming_dags: 1",
         false,
         &["pre", "tail_mark", "ens_mark"],
     )
     .await;
+    let base = server.http_url();
+    let repo = server.repo().to_path_buf();
     wait_ready_all(&base, &["pre", "tail_mark", "ens_mark"]).await;
     let log_path = repo.join("tail_mark.log");
 
@@ -543,23 +368,19 @@ async fn test_audit_p10_reject_after_open_leaks_worker_stream() {
 /// Current code sends `{"error": "<string>"}` (no code) and a default
 /// (code-less) close frame (crates/transport-http/src/http/handlers/stream.rs).
 #[tokio::test]
-#[serial]
 async fn test_audit_ws_aggregation_idle_timeout_close_contract() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _gp, _guard, _repo) = boot_minimal(
+    let server = boot_minimal(
         "  decoupled_idle_timeout_secs: 1.0",
         false,
         &["pre", "tail_slow", "ens_ws_slow"],
     )
     .await;
+    let base = server.http_url();
     wait_ready_all(&base, &["pre", "tail_slow", "ens_ws_slow"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{http_port}/v2/models/ens_ws_slow/stream");
+    let ws_url = server.ws_url("/v2/models/ens_ws_slow/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -616,19 +437,14 @@ async fn test_audit_ws_aggregation_idle_timeout_close_contract() {
 /// `{error:{code,message}}`. Current code sends `{"error": "<string>"}` and a
 /// default close (reader → writer → close path in crates/transport-http/src/http/handlers/stream.rs).
 #[tokio::test]
-#[serial]
 async fn test_audit_ws_multi_round_close_contract() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _gp, _guard, _repo) =
-        boot_minimal("", false, &["pre", "tail_slow", "ens_ws_slow"]).await;
+    let server = boot_minimal("", false, &["pre", "tail_slow", "ens_ws_slow"]).await;
+    let base = server.http_url();
     wait_ready_all(&base, &["pre", "tail_slow", "ens_ws_slow"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{http_port}/v2/models/ens_ws_slow/stream");
+    let ws_url = server.ws_url("/v2/models/ens_ws_slow/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -690,17 +506,15 @@ async fn test_audit_ws_multi_round_close_contract() {
 
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_grpc_bidi_multi_round_invalid_argument() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::{bidi_chunk, BidiChunk, BidiData, BidiOpen};
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_minimal("", true, &["pre", "tail_slow", "ens_mimo_slow"]).await;
+    let server = boot_minimal("", true, &["pre", "tail_slow", "ens_mimo_slow"]).await;
+    let base = server.http_url();
     wait_ready_all(&base, &["pre", "tail_slow", "ens_mimo_slow"]).await;
-    let grpc_port = grpc_port.unwrap();
 
-    let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{grpc_port}"))
+    let channel = tonic::transport::Endpoint::from_shared(server.grpc_url())
         .expect("grpc endpoint")
         .connect()
         .await
@@ -776,14 +590,13 @@ async fn test_audit_grpc_bidi_multi_round_invalid_argument() {
 
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_h2_bidi_multi_round_error_frame() {
     use futures::StreamExt;
     use lite_server::proto::liteserver as pb;
     use lite_server::streaming::lpm;
 
-    let (base, _gp, _guard, _repo) =
-        boot_minimal("", false, &["pre", "tail_slow", "ens_mimo_slow"]).await;
+    let server = boot_minimal("", false, &["pre", "tail_slow", "ens_mimo_slow"]).await;
+    let base = server.http_url();
     wait_ready_all(&base, &["pre", "tail_slow", "ens_mimo_slow"]).await;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, reqwest::Error>>(16);
@@ -868,19 +681,15 @@ async fn test_audit_h2_bidi_multi_round_error_frame() {
 /// bare `socket.close().await` — the client gets neither error JSON nor close code, so
 /// "model missing" and "network jitter" are indistinguishable.
 #[tokio::test]
-#[serial]
 async fn test_audit_ws_early_reject_must_send_error_json_and_coded_close() {
     use futures::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _gp, _guard, _repo) = boot_minimal("", false, &["pre"]).await;
+    let server = boot_minimal("", false, &["pre"]).await;
+    let base = server.http_url();
     wait_ready_all(&base, &["pre"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
     // "ghost" is not in the repo: resolve_version fails → early reject.
-    let ws_url = format!("ws://127.0.0.1:{http_port}/v2/models/ghost/stream");
+    let ws_url = server.ws_url("/v2/models/ghost/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -936,23 +745,19 @@ async fn test_audit_ws_early_reject_must_send_error_json_and_coded_close() {
 /// "N connections = N times the memory" shape the design intends to prevent. The h2 side does it
 /// right: only a complete Data frame updates last_activity (crates/transport-http/src/http/handlers/bidi.rs).
 #[tokio::test]
-#[serial]
 async fn test_audit_ws_aggregation_ping_must_not_reset_idle_reclaim() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _gp, _guard, _repo) = boot_minimal(
+    let server = boot_minimal(
         "  decoupled_idle_timeout_secs: 1.0",
         false,
         &["pre", "tail_slow", "ens_ws_slow"],
     )
     .await;
+    let base = server.http_url();
     wait_ready_all(&base, &["pre", "tail_slow", "ens_ws_slow"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{http_port}/v2/models/ens_ws_slow/stream");
+    let ws_url = server.ws_url("/v2/models/ens_ws_slow/stream");
     let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -1012,23 +817,19 @@ async fn test_audit_ws_aggregation_ping_must_not_reset_idle_reclaim() {
 /// and InferenceTimeout's code is always "timeout" (crates/engine/src/error.rs) — the two timeouts are
 /// indistinguishable on the same connection.
 #[tokio::test]
-#[serial]
 async fn test_audit_ws_aggregation_idle_close_reason_must_distinguish_idle() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _gp, _guard, _repo) = boot_minimal(
+    let server = boot_minimal(
         "  decoupled_idle_timeout_secs: 1.0",
         false,
         &["pre", "tail_slow", "ens_ws_slow"],
     )
     .await;
+    let base = server.http_url();
     wait_ready_all(&base, &["pre", "tail_slow", "ens_ws_slow"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{http_port}/v2/models/ens_ws_slow/stream");
+    let ws_url = server.ws_url("/v2/models/ens_ws_slow/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");

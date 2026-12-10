@@ -30,18 +30,22 @@
 //! Harness mirrors tests/audit_fd.rs `fd_c`: an in-process
 //! `start_http_server` on a unix socket, driven with raw socket bytes.
 
+mod common;
+
 /// Drive the real server in-process over a unix socket
 /// (lite_server::http::start_http_server).
 #[cfg(unix)]
 mod keepalive_server {
+    use crate::common::server_harness::TestDir;
     use lite_server::callback::CallbackRunner;
     use lite_server::config::Config;
-    use lite_server::http::{start_http_server, HttpServerOptions};
+    use lite_server::http::{start_http_server, HttpListener, HttpServerOptions};
     use lite_server::inference_queue::InferenceQueue;
     use lite_server::rate_limit::RateLimiter;
     use lite_server::registry::ModelRegistry;
     use lite_server::server::ShutdownState;
     use lite_server::worker::WorkerManager;
+    use std::net::SocketAddr;
     use std::path::Path;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -64,15 +68,6 @@ mod keepalive_server {
         registry: Arc<ModelRegistry>,
         worker_manager: Arc<WorkerManager>,
         inference_queue: Arc<InferenceQueue>,
-    }
-
-    fn sock_path(tag: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "lite-audit-resleak-{tag}-{}.sock",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        path
     }
 
     fn build_deps(sock: &Path, ka: f32) -> TestDeps {
@@ -98,34 +93,17 @@ mod keepalive_server {
         }
     }
 
-    /// TCP-path deps: plaintext TCP on an ephemeral port (host is not
+    /// TCP-path deps: plaintext TCP on OS-assigned port 0 (host is not
     /// unix:… so start_http_server takes the serve_tcp branch).
-    fn build_deps_tcp(ka: f32, port: u16) -> TestDeps {
+    fn build_deps_tcp(ka: f32) -> TestDeps {
         let mut deps = build_deps(Path::new("/unused.sock"), ka);
         deps.config.server.host = "127.0.0.1".to_string();
-        deps.config.server.http_port = port;
+        deps.config.server.http_port = 0;
         deps
     }
 
-    fn free_tcp_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let port = listener.local_addr().expect("local_addr").port();
-        drop(listener);
-        port
-    }
-
-    async fn spawn_test_server(
-        sock: &Path,
-        deps: TestDeps,
-    ) -> (
-        tokio::sync::oneshot::Sender<()>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let listener = lite_server::http::HttpListener::bind(&deps.config.server)
-            .await
-            .expect("bind test listener");
-        let options = HttpServerOptions {
+    fn server_options(deps: TestDeps, listener: HttpListener) -> HttpServerOptions {
+        HttpServerOptions {
             config: deps.config,
             listener,
             registry: deps.registry,
@@ -139,7 +117,21 @@ mod keepalive_server {
             tls: None,
             cli_overrides: lite_server::config::CliOverrides::default(),
             log_control: None,
-        };
+        }
+    }
+
+    async fn spawn_test_server(
+        sock: &Path,
+        deps: TestDeps,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let listener = HttpListener::bind(&deps.config.server)
+            .await
+            .expect("bind test listener");
+        let options = server_options(deps, listener);
         let handle = tokio::spawn(async move {
             let _ = start_http_server(options, shutdown_rx).await;
         });
@@ -155,34 +147,24 @@ mod keepalive_server {
         (shutdown_tx, handle)
     }
 
-    /// Spawn the test server on plaintext TCP. The listener is pre-bound, so
-    /// the port is already owned; readiness is probed by connecting.
+    /// Spawn the test server on plaintext TCP bound to port 0. The bound
+    /// listener is handed to the server directly, so no port is ever
+    /// released and re-acquired; the resolved address comes from `local_addr`.
     async fn spawn_test_server_tcp(
-        port: u16,
         deps: TestDeps,
     ) -> (
+        SocketAddr,
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let listener = lite_server::http::HttpListener::bind(&deps.config.server)
+        let listener = HttpListener::bind(&deps.config.server)
             .await
             .expect("bind test listener");
-        let options = HttpServerOptions {
-            config: deps.config,
-            listener,
-            registry: deps.registry,
-            worker_manager: deps.worker_manager,
-            inference_queue: deps.inference_queue,
-            shutdown_state: Arc::new(ShutdownState::new()),
-            draining: Arc::new(AtomicBool::new(false)),
-            callback_runner: Arc::new(CallbackRunner::new()),
-            has_hot_reload: Arc::new(AtomicBool::new(false)),
-            rate_limiter: Arc::new(RateLimiter::default()),
-            tls: None,
-            cli_overrides: lite_server::config::CliOverrides::default(),
-            log_control: None,
-        };
+        let addr = listener
+            .local_addr()
+            .expect("TCP listener must report local_addr");
+        let options = server_options(deps, listener);
         let handle = tokio::spawn(async move {
             let _ = start_http_server(options, shutdown_rx).await;
         });
@@ -193,7 +175,7 @@ mod keepalive_server {
         // test depends on the probe connection being fully done).
         let mut ready = false;
         for _ in 0..200 {
-            if let Ok(mut probe) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            if let Ok(mut probe) = tokio::net::TcpStream::connect(addr).await {
                 if probe
                     .write_all(
                         b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -220,8 +202,8 @@ mod keepalive_server {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(ready, "test server did not bind 127.0.0.1:{port}");
-        (shutdown_tx, handle)
+        assert!(ready, "test server did not bind {addr}");
+        (addr, shutdown_tx, handle)
     }
 
     /// Read one HTTP/1.1 response (head + body) on an existing connection and
@@ -280,7 +262,8 @@ mod keepalive_server {
     /// Currently FAILS: the post-idle read times out instead of returning EOF.
     #[tokio::test]
     async fn test_k1_idle_keepalive_connection_must_be_reaped() {
-        let sock = sock_path("k1");
+        let dir = TestDir::with_label("k1");
+        let sock = dir.join("s.sock");
         // A positive keepalive window must be honored.
         let (shutdown_tx, server) = spawn_test_server(&sock, build_deps(&sock, 1.0)).await;
 
@@ -312,7 +295,6 @@ mod keepalive_server {
 
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-        let _ = std::fs::remove_file(&sock);
 
         let n = match outcome {
             Ok(Ok(n)) => n,
@@ -342,18 +324,17 @@ mod keepalive_server {
     /// "tcp"}` gauge must track the connection — +1 while open, back to
     /// baseline once the reaper closes it.
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(http_connections)]
     async fn test_k1_idle_keepalive_connection_must_be_reaped_tcp() {
-        let port = free_tcp_port();
         let gauge = || {
             lite_server::metrics::prometheus::HTTP_CONNECTIONS
                 .with_label_values(&["tcp"])
                 .get()
         };
         let gauge_baseline = gauge();
-        let (shutdown_tx, server) = spawn_test_server_tcp(port, build_deps_tcp(1.0, port)).await;
+        let (addr, shutdown_tx, server) = spawn_test_server_tcp(build_deps_tcp(1.0)).await;
 
-        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        let mut stream = tokio::net::TcpStream::connect(addr)
             .await
             .expect("connect to test server");
         let mut rx_buf: Vec<u8> = Vec::new();
@@ -421,7 +402,8 @@ mod keepalive_server {
     /// Currently FAILS: a SETTINGS frame (first byte 0x04) arrives within 2 s.
     #[tokio::test]
     async fn test_k2_keepalive_zero_must_reject_h2_prior_knowledge() {
-        let sock = sock_path("k2");
+        let dir = TestDir::with_label("k2");
+        let sock = dir.join("s.sock");
         // Ka = 0 is the `Connection: close` middleware branch.
         let (shutdown_tx, server) = spawn_test_server(&sock, build_deps(&sock, 0.0)).await;
 
@@ -461,7 +443,6 @@ mod keepalive_server {
 
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-        let _ = std::fs::remove_file(&sock);
 
         match outcome {
             // No bytes within the budget, or EOF without a single frame: the
@@ -486,10 +467,9 @@ mod keepalive_server {
     /// held open, a second connection must be closed at accept (EOF/reset on
     /// first read), while the first keeps serving.
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(http_connections)]
     async fn test_d7_max_connections_closes_over_cap_at_accept() {
-        let port = free_tcp_port();
-        let mut deps = build_deps_tcp(30.0, port);
+        let mut deps = build_deps_tcp(30.0);
         deps.config.server.max_connections = 1;
         let gauge = || {
             lite_server::metrics::prometheus::HTTP_CONNECTIONS
@@ -497,7 +477,7 @@ mod keepalive_server {
                 .get()
         };
         let gauge_baseline = gauge();
-        let (shutdown_tx, server) = spawn_test_server_tcp(port, deps).await;
+        let (addr, shutdown_tx, server) = spawn_test_server_tcp(deps).await;
         // The readiness probe opens and closes a connection — with the cap at
         // 1, c1 must not race the probe's server-side teardown. Wait for the
         // gauge to settle back to baseline first.
@@ -508,7 +488,7 @@ mod keepalive_server {
 
         // Connection 1: a full request (proves the connection works), then
         // held open (keep-alive window is 30s — far past this test).
-        let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        let mut c1 = tokio::net::TcpStream::connect(addr)
             .await
             .expect("connect 1");
         let mut rx_buf = Vec::new();
@@ -519,7 +499,7 @@ mod keepalive_server {
         assert_eq!(status, 200, "connection 1 must serve");
 
         // Connection 2: over the cap — must be closed at accept.
-        let mut c2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        let mut c2 = tokio::net::TcpStream::connect(addr)
             .await
             .expect("connect 2 (TCP handshake succeeds; close happens at the app layer)");
         let mut probe = [0u8; 16];
@@ -556,13 +536,13 @@ mod keepalive_server {
     /// Currently FAILS: nothing bounds the body read, so the read stays
     /// silent for the whole probe window.
     #[tokio::test]
+    #[serial_test::serial(http_connections)]
     async fn test_l2_request_body_idle_timeout_reclaims_slowloris() {
-        let port = free_tcp_port();
-        let mut deps = build_deps_tcp(0.0, port);
+        let mut deps = build_deps_tcp(0.0);
         deps.config.server.request_body_timeout_secs = 1.0;
-        let (shutdown_tx, server) = spawn_test_server_tcp(port, deps).await;
+        let (addr, shutdown_tx, server) = spawn_test_server_tcp(deps).await;
 
-        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        let mut stream = tokio::net::TcpStream::connect(addr)
             .await
             .expect("connect to test server");
         // Headers complete; body stalls after 2 of 100 declared bytes.

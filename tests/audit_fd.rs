@@ -27,6 +27,8 @@
 //! The in-crate repros need private access and live in
 //! the corresponding `#[cfg(test)] mod tests` blocks.
 
+mod common;
+
 mod fd_a {
     //! `grpc.http2_max_frame_size` is forwarded to the h2 builder without
     //! any range check (crates/transport-grpc/src/grpc/mod.rs make_builder). h2 0.4.14 hard-asserts
@@ -58,6 +60,7 @@ mod fd_b {
     //! (inference handler surface). Regression lock: it failed before the fix.
     //! Harness mirrors tests/audit_middleware.rs and the handler tests.
 
+    use crate::common::server_harness::TestDir;
     use bytes::Bytes;
     use lite_server::callback::CallbackRunner;
     use lite_server::config::{AuthPolicy, Config, ModelConfig, ModelPolicies};
@@ -78,17 +81,8 @@ mod fd_b {
     use std::sync::Arc;
     use std::time::Duration;
 
-    fn test_endpoint(name: &str) -> String {
-        format!(
-            "ipc://{}",
-            std::env::temp_dir()
-                .join(format!(
-                    "lite-server-audit-fd-b-{}-{}.sock",
-                    name,
-                    std::process::id()
-                ))
-                .display()
-        )
+    fn test_endpoint(dir: &TestDir) -> String {
+        format!("ipc://{}", dir.join("w.sock").display())
     }
 
     fn test_cx(request_id: &str, client_ip: &str) -> RequestContext {
@@ -248,7 +242,8 @@ mod fd_b {
     #[tokio::test]
     async fn test_f02_bad_worker_json_declared_json_is_502_not_200() {
         let (state, queue) = build_state();
-        let endpoint = test_endpoint("f02");
+        let dir = TestDir::with_label("fdb");
+        let endpoint = test_endpoint(&dir);
         let _worker = spawn_bad_json_worker(endpoint.clone());
         register_ready(&state.registry, "m", "1");
         state
@@ -431,6 +426,7 @@ mod fd_b {
 /// exists to unit-test.
 #[cfg(unix)]
 mod fd_c {
+    use crate::common::server_harness::TestDir;
     use lite_server::callback::CallbackRunner;
     use lite_server::config::{Config, ModelConfig};
     use lite_server::http::{start_http_server, HttpServerOptions};
@@ -456,13 +452,6 @@ mod fd_c {
         registry: Arc<ModelRegistry>,
         worker_manager: Arc<WorkerManager>,
         inference_queue: Arc<InferenceQueue>,
-    }
-
-    fn sock_path(tag: &str) -> std::path::PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("lite-audit-fd-c-{tag}-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        path
     }
 
     fn build_deps(sock: &Path, registry: Option<Arc<ModelRegistry>>) -> TestDeps {
@@ -578,7 +567,8 @@ mod fd_c {
     /// Currently FAILS: the 101 carries `Connection: close`.
     #[tokio::test]
     async fn test_f04_ws_upgrade_101_must_keep_connection_upgrade_when_keepalive_disabled() {
-        let sock = sock_path("f04");
+        let dir = TestDir::with_label("f04");
+        let sock = dir.join("s.sock");
         let (shutdown_tx, server) = spawn_test_server(&sock, build_deps(&sock, None)).await;
 
         let request = concat!(
@@ -594,7 +584,6 @@ mod fd_c {
 
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-        let _ = std::fs::remove_file(&sock);
 
         assert_eq!(
             status, 101_u16,
@@ -618,7 +607,8 @@ mod fd_c {
     /// Currently FAILS: the request returns 500.
     #[tokio::test]
     async fn test_f06_oversized_body_on_matched_custom_route_should_be_413() {
-        let sock = sock_path("f06a");
+        let dir = TestDir::with_label("f06a");
+        let sock = dir.join("s.sock");
         let registry = Arc::new(ModelRegistry::new());
         registry
             .register(
@@ -654,7 +644,6 @@ mod fd_c {
 
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-        let _ = std::fs::remove_file(&sock);
 
         assert_eq!(
             status, 413_u16,
@@ -669,7 +658,8 @@ mod fd_c {
     /// Currently FAILS: the request returns 500.
     #[tokio::test]
     async fn test_f06_oversized_body_on_unmatched_route_should_be_404() {
-        let sock = sock_path("f06b");
+        let dir = TestDir::with_label("f06b");
+        let sock = dir.join("s.sock");
         let registry = Arc::new(ModelRegistry::new());
         registry
             .register(
@@ -695,7 +685,6 @@ mod fd_c {
 
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-        let _ = std::fs::remove_file(&sock);
 
         assert_eq!(
             status, 404_u16,
@@ -821,6 +810,7 @@ mod fd_e {
     //! (lives in crates/transport-grpc/src/grpc/admin.rs mod tests — it
     //! needs the private gRPC admin harness).
 
+    use crate::common::server_harness::TestDir;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use lite_server::callback::CallbackRunner;
@@ -880,11 +870,8 @@ mod fd_e {
         // WorkerZmqClient on the same endpoint: its actor bind fails.
         let ctx = zmq::Context::new();
         let occupier = ctx.socket(zmq::PAIR).unwrap();
-        let endpoint = format!(
-            "ipc:///tmp/lite-server-f14-{}-{}.sock",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        );
+        let dir = TestDir::with_label("f14");
+        let endpoint = format!("ipc://{}", dir.join("w.sock").display());
         occupier.bind(&endpoint).unwrap();
 
         let client = lite_server::transport::zmq::WorkerZmqClient::new(endpoint.clone());
@@ -929,11 +916,8 @@ mod fd_e {
     #[test]
     fn test_f15_pair_stale_frames_not_replayed_to_replacing_peer() {
         let ctx = zmq::Context::new();
-        let endpoint = format!(
-            "ipc:///tmp/lite-server-f15-{}-{}.sock",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        );
+        let dir = TestDir::with_label("f15");
+        let endpoint = format!("ipc://{}", dir.join("w.sock").display());
         let bound = ctx.socket(zmq::PAIR).unwrap();
         bound.set_linger(0).unwrap();
         bound.bind(&endpoint).unwrap();

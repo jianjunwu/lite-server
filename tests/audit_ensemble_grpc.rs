@@ -7,132 +7,12 @@
 //! defect exists, and turn green as a regression lock after the fix. Tests only; no
 //! implementation changes.
 
+mod common;
+
+use common::server_harness::{ServerConfig, TestDir};
 use serde_json::{json, Value};
-use serial_test::serial;
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::time::sleep;
-
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
-//
-// Helpers (same shape as tests/integration_test.rs; test targets do not share code)
-//
-
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
-}
-
-/// Port block 20400-20499 (above integration_test.rs's 19000 block and
-/// rust_worker_e2e's 20300 block, below audit_ensemble_stream's 20500 block).
-fn next_test_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(20400);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 20500, "grpc audit port range 20400-20499 exhausted");
-    p
-}
-
-fn start_server(args: &[&str]) -> Child {
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-    for arg in args {
-        cmd.arg(arg);
-    }
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    cmd.spawn().expect("Failed to start server")
-}
-
-fn stop_server(mut child: Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-struct ServerGuard(Option<Child>);
-
-impl ServerGuard {
-    fn start(args: &[&str]) -> Self {
-        ServerGuard(Some(start_server(args)))
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            stop_server(child);
-        }
-    }
-}
-
-fn kill_stale_on_port(port: u16) {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{}", port)])
-        .output();
-    if let Ok(out) = output {
-        let pids = String::from_utf8_lossy(&out.stdout);
-        for pid_str in pids.lines() {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                let ps = Command::new("ps")
-                    .args(["-p", &pid.to_string(), "-o", "comm="])
-                    .output();
-                if let Ok(ps_out) = ps {
-                    let comm = String::from_utf8_lossy(&ps_out.stdout);
-                    if comm.contains("lite-server") {
-                        unsafe {
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn wait_for_server(port: u16, timeout_secs: u64) {
-    let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{}/health", port);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("Server did not start within {} seconds", timeout_secs);
-}
 
 async fn wait_model_ready(base: &str, model: &str, timeout_secs: u64) -> bool {
     let client = reqwest::Client::new();
@@ -175,8 +55,8 @@ async fn load_model(base: &str, model: &str, version: &str) {
 }
 
 #[cfg(unix)]
-async fn grpc_tcp_channel(grpc_port: u16) -> tonic::transport::Channel {
-    tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", grpc_port))
+async fn grpc_tcp_channel(grpc_addr: std::net::SocketAddr) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
         .expect("grpc endpoint")
         .connect()
         .await
@@ -248,44 +128,18 @@ ensemble:
 
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_data_grpc_ensemble_binary_input_drops_declared_content_type() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
-    let repo = std::env::temp_dir().join(format!("lite-server-audit-ensct-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("ensct");
+    let repo = dir.join("repo");
     write_ct_echo_model(&repo);
     write_ct_ensemble(&repo);
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-audit-ensct-yaml-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            metrics_port = metrics_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo).grpc(true).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "ct_echo", "1").await;
     load_model(&base, "ens_ct", "1").await;
 
@@ -314,7 +168,7 @@ async fn test_audit_data_grpc_ensemble_binary_input_drops_declared_content_type(
     );
 
     // gRPC: the proto headers map declares the same content-type.
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(server.grpc_addr()).await;
     let mut client = LiteServerClient::new(channel);
     let resp = client
         .infer(InferRequest {
@@ -331,14 +185,12 @@ async fn test_audit_data_grpc_ensemble_binary_input_drops_declared_content_type(
     assert_eq!(
         got["out"].as_str(),
         Some("image/png"),
-        "parity 缺陷(infer.rs:100-107):gRPC ensemble 二进制入口硬编码 \
-         application/octet-stream,丢弃 proto headers 声明的 content-type;HTTP 侧 \
-         Raw(bytes, ct) 保留声明值。worker 实际看到: {}",
+        "parity defect (infer.rs): the gRPC ensemble binary entry hardcodes \
+         application/octet-stream and drops the content-type declared in proto headers, \
+         whereas the HTTP Raw(bytes, ct) path preserves the declared value. \
+         The worker actually saw: {}",
         got
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -366,48 +218,24 @@ ensemble:
 
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_grpc_http_ensemble_parity_and_dag_not_found_mapping() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
-    let repo = std::env::temp_dir().join(format!("lite-server-cgap-ens-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("enspar");
+    let repo = dir.join("repo");
     write_ct_echo_model(&repo);
     write_ct_ensemble(&repo);
     write_missing_sub_ensemble(&repo);
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-cgap-ens-yaml-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            metrics_port = metrics_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo).grpc(true).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "ct_echo", "1").await;
     load_model(&base, "ens_ct", "1").await;
     load_model(&base, "ens_missing", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(server.grpc_addr()).await;
     let mut client = LiteServerClient::new(channel);
     let json_payload = serde_json::to_vec(&json!({"x": 1})).unwrap();
 
@@ -438,7 +266,7 @@ async fn test_grpc_http_ensemble_parity_and_dag_not_found_mapping() {
 
     assert_eq!(
         http_json, grpc_json,
-        "HTTP 与 gRPC 对同一 ensemble 模型产出必须一致"
+        "HTTP and gRPC must produce identical output for the same ensemble model"
     );
 
     // 2) DAG error mapping: sub-model missing → gRPC NotFound / HTTP 404.
@@ -459,7 +287,7 @@ async fn test_grpc_http_ensemble_parity_and_dag_not_found_mapping() {
     assert_eq!(
         err.code(),
         tonic::Code::Unavailable,
-        "DAG 子模型未加载 → ModelNotReady → Unavailable(须与 HTTP 503 parity); got: {err:?}"
+        "unloaded DAG sub-model maps to ModelNotReady → Unavailable (parity with HTTP 503); got: {err:?}"
     );
 
     let http_resp = reqwest::Client::new()
@@ -469,10 +297,7 @@ async fn test_grpc_http_ensemble_parity_and_dag_not_found_mapping() {
         .send()
         .await
         .expect("http infer missing");
-    assert_eq!(http_resp.status(), 503, "HTTP 侧 503 parity 基准");
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(http_resp.status(), 503, "HTTP 503 parity baseline");
 }
 
 //
@@ -576,64 +401,30 @@ fn write_batch_ensembles(repo: &std::path::Path) {
 
 /// Boot a server with the fixtures (explicit loads via the API).
 #[cfg(unix)]
-async fn boot_batch_server() -> (String, u16, ServerGuard, std::path::PathBuf) {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-audit-ensbatch-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+async fn boot_batch_server() -> common::server_harness::RunningServer {
+    let dir = TestDir::with_label("ensbatch");
+    let repo = dir.join("repo");
     write_batch_echo(&repo);
     write_batch_stream_tail(&repo);
     write_batch_ensembles(&repo);
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-audit-ensbatch-yaml-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            metrics_port = metrics_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    (
-        format!("http://127.0.0.1:{}", http_port),
-        grpc_port,
-        guard,
-        repo,
-    )
+    ServerConfig::new(&repo).grpc(true).start_in(dir).await
 }
 
 /// Batch × ensemble happy — elements run in parallel and the response
 /// preserves request order; each element = the DAG's unary output.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_d30_batch_ensemble_elements_ordered() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::BatchInferRequest;
     use std::collections::HashMap;
 
-    let (base, grpc_port, _guard, _repo) = boot_batch_server().await;
+    let server = boot_batch_server().await;
+    let base = server.http_url();
     load_model(&base, "ens_batch", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(server.grpc_addr()).await;
     let mut client = LiteServerClient::new(channel);
     let req = tonic::Request::new(BatchInferRequest {
         model_name: "ens_batch".to_string(),
@@ -671,16 +462,16 @@ async fn test_audit_d30_batch_ensemble_elements_ordered() {
 /// batch semantics); the mapped unary-row code rides the message.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_d30_batch_ensemble_element_error_mapped() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::BatchInferRequest;
     use std::collections::HashMap;
 
-    let (base, grpc_port, _guard, _repo) = boot_batch_server().await;
+    let server = boot_batch_server().await;
+    let base = server.http_url();
     load_model(&base, "ens_batch", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(server.grpc_addr()).await;
     let mut client = LiteServerClient::new(channel);
     let req = tonic::Request::new(BatchInferRequest {
         model_name: "ens_batch".to_string(),
@@ -714,16 +505,16 @@ async fn test_audit_d30_batch_ensemble_element_error_mapped() {
 /// element-level streaming).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_d30_batch_ensemble_streaming_dag_invalid_argument() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::BatchInferRequest;
     use std::collections::HashMap;
 
-    let (base, grpc_port, _guard, _repo) = boot_batch_server().await;
+    let server = boot_batch_server().await;
+    let base = server.http_url();
     load_model(&base, "ens_batch_stream", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(server.grpc_addr()).await;
     let mut client = LiteServerClient::new(channel);
     let req = tonic::Request::new(BatchInferRequest {
         model_name: "ens_batch_stream".to_string(),
@@ -747,16 +538,16 @@ async fn test_audit_d30_batch_ensemble_streaming_dag_invalid_argument() {
 /// row), not the misleading "no workers available" Unavailable.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_grpc_decoupled_ensemble_friendly_error() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::DecoupledInferRequest;
     use std::collections::HashMap;
 
-    let (base, grpc_port, _guard, _repo) = boot_batch_server().await;
+    let server = boot_batch_server().await;
+    let base = server.http_url();
     load_model(&base, "ens_batch", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(server.grpc_addr()).await;
     let mut client = LiteServerClient::new(channel);
     let req = tonic::Request::new(DecoupledInferRequest {
         model_name: "ens_batch".to_string(),
@@ -866,45 +657,19 @@ ensemble:
 
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_grpc_http_json_passthrough_root_parity() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
-    let repo = std::env::temp_dir().join(format!("lite-server-audit-fix5-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("ensfix5");
+    let repo = dir.join("repo");
     write_fix5_echo_model(&repo);
     write_fix5_decl_child(&repo);
     write_fix5_pt_parent(&repo);
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-audit-fix5-yaml-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            metrics_port = metrics_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo).grpc(true).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "fix5_echo", "1").await;
     load_model(&base, "ens_fix5_child", "1").await;
     load_model(&base, "ens_fix5_parent", "1").await;
@@ -931,7 +696,7 @@ async fn test_grpc_http_json_passthrough_root_parity() {
     );
 
     // gRPC: the same request shape (JSON content-type) must succeed consistently.
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(server.grpc_addr()).await;
     let mut client = LiteServerClient::new(channel);
     let result = client
         .infer(InferRequest {
@@ -958,7 +723,4 @@ async fn test_grpc_http_json_passthrough_root_parity() {
         got.to_string().contains("hello"),
         "gRPC response must match the HTTP baseline, got: {got}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

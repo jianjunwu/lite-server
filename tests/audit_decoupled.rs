@@ -20,6 +20,9 @@
 //!   observes a clean end-of-stream (None) with no terminal frame and no
 //!   error, and the close is recorded as 2xx (WorkerEof→2xx, mapping).
 
+mod common;
+
+use common::server_harness::TestDir;
 use lite_server::proto::liteserver as pb;
 use lite_server::streaming;
 use lite_server::transport::zmq::WorkerZmqClient;
@@ -47,7 +50,9 @@ impl std::io::Write for BufWriter {
 
 /// Install a process-global fmt subscriber writing into a shared buffer.
 /// Global default is set once, before any actor activity — no scoped-default
-/// callsite-interest flakiness.
+/// callsite-interest flakiness. The buffer is append-only and every test
+/// asserts on its own UUID stream_id, so parallel tests never clear or
+/// cross-match each other's records and need no global lock.
 fn log_buffer() -> Arc<Mutex<Vec<u8>>> {
     static BUF: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
     BUF.get_or_init(|| {
@@ -71,20 +76,19 @@ fn captured(buf: &Arc<Mutex<Vec<u8>>>) -> String {
 // Fake worker helpers
 //
 
-fn test_endpoint(tag: &str) -> String {
+/// Bind address for a per-test fake worker socket. Unix uses an ipc path
+/// inside the test's unique `TestDir`; Windows has no ipc transport, so it
+/// binds an OS-assigned localhost wildcard and the caller resolves the
+/// concrete address from `WorkerZmqClient::resolved_endpoint` (ZMQ_LAST_ENDPOINT).
+fn test_bind_endpoint(dir: &TestDir) -> String {
     #[cfg(unix)]
     {
-        let sock = std::env::temp_dir().join(format!(
-            "lite-server-audit-decoupled-{}-{}.sock",
-            tag,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&sock);
-        format!("ipc://{}", sock.display())
+        format!("ipc://{}", dir.join("w.sock").display())
     }
     #[cfg(windows)]
     {
-        format!("tcp://127.0.0.1:{}", 35000 + (std::process::id() % 1000))
+        let _ = dir;
+        "tcp://127.0.0.1:*".to_string()
     }
 }
 
@@ -162,9 +166,14 @@ fn ping_req(uid: &str) -> pb::Request {
 async fn test_audit_resource_cancel_leaves_stream_route_orphaned() {
     let buf = log_buffer();
     let sid = format!("audit-route-leak-{}", uuid::Uuid::new_v4());
-    let endpoint = test_endpoint("routeleak");
+    let dir = TestDir::with_label("routeleak");
+    let client = WorkerZmqClient::new(test_bind_endpoint(&dir));
+    let endpoint = client
+        .resolved_endpoint()
+        .await
+        .expect("bound endpoint must resolve");
 
-    let (ep, sid_w) = (endpoint.clone(), sid.clone());
+    let (ep, sid_w) = (endpoint, sid.clone());
     let worker = std::thread::spawn(move || {
         let ctx = zmq::Context::new();
         let s = ctx.socket(zmq::PAIR).expect("worker socket");
@@ -204,9 +213,6 @@ async fn test_audit_resource_cancel_leaves_stream_route_orphaned() {
             }
         }
     });
-
-    let client = WorkerZmqClient::new(endpoint);
-    tokio::time::sleep(Duration::from_millis(200)).await; // bind + connect
 
     // 1. Open the decoupled stream; the route is registered on send success.
     let mut chunk_rx = client
@@ -275,10 +281,15 @@ async fn test_audit_resource_cancel_leaves_stream_route_orphaned() {
 async fn test_audit_backpressure_slow_consumer_silent_chunk_loss() {
     log_buffer(); // keep actor warns out of the global subscriber-less void
     let sid = format!("audit-trunc-{}", uuid::Uuid::new_v4());
-    let endpoint = test_endpoint("trunc");
+    let dir = TestDir::with_label("trunc");
+    let client = WorkerZmqClient::new(test_bind_endpoint(&dir));
+    let endpoint = client
+        .resolved_endpoint()
+        .await
+        .expect("bound endpoint must resolve");
     const CHUNKS: u32 = 200;
 
-    let (ep, sid_w) = (endpoint.clone(), sid.clone());
+    let (ep, sid_w) = (endpoint, sid.clone());
     let worker = std::thread::spawn(move || {
         let ctx = zmq::Context::new();
         let s = ctx.socket(zmq::PAIR).expect("worker socket");
@@ -321,9 +332,6 @@ async fn test_audit_backpressure_slow_consumer_silent_chunk_loss() {
             }
         }
     });
-
-    let client = WorkerZmqClient::new(endpoint);
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let mut chunk_rx = client
         .send_stream(

@@ -14,139 +14,19 @@
 //! | Admission slot released when headers are produced; streaming bypasses max_inflight | crates/transport-http/src/http/mod.rs _guard spans only next.run |
 //! | 64-slot channel truncates bursts with a synthetic Error frame | crates/engine/src/transport/zmq.rs STREAM_CHANNEL_SIZE=64; overflow -> truncate + Error + route removal |
 //!
-//! Real server subprocess + Python LitAPI fixtures (same harness shape as
-//! tests/audit_stream_endpoints.rs); port range 23100-23199.
+//! Real server subprocess + Python LitAPI fixtures on OS-assigned port 0
+//! with bound-file endpoint discovery.
 
+mod common;
+
+use common::server_harness::{RunningServer, ServerConfig, TestDir};
 use serde_json::json;
-use serial_test::serial;
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::time::sleep;
-
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
-//
-// Harness (same shape as tests/audit_stream_endpoints.rs; test targets do not
-// share code)
-//
-
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
-}
-
-/// Port segment 23100-23199.
-fn next_test_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(23100);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 23200, "audit port range 23100-23199 exhausted");
-    p
-}
-
-fn start_server(args: &[&str]) -> Child {
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-    for arg in args {
-        cmd.arg(arg);
-    }
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    cmd.spawn().expect("Failed to start server")
-}
-
-fn stop_server(mut child: Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-struct ServerGuard(Option<Child>);
-
-impl ServerGuard {
-    fn start(args: &[&str]) -> Self {
-        ServerGuard(Some(start_server(args)))
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            stop_server(child);
-        }
-    }
-}
-
-fn kill_stale_on_port(port: u16) {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{}", port)])
-        .output();
-    if let Ok(out) = output {
-        let pids = String::from_utf8_lossy(&out.stdout);
-        for pid_str in pids.lines() {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                let ps = Command::new("ps")
-                    .args(["-p", &pid.to_string(), "-o", "comm="])
-                    .output();
-                if let Ok(ps_out) = ps {
-                    let comm = String::from_utf8_lossy(&ps_out.stdout);
-                    if comm.contains("lite-server") {
-                        unsafe {
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 fn http_client() -> reqwest::Client {
     // macOS system proxy would forward loopback into the proxy — disable it.
     reqwest::Client::builder().no_proxy().build().unwrap()
-}
-
-async fn wait_for_server(port: u16, timeout_secs: u64) {
-    let client = http_client();
-    let url = format!("http://127.0.0.1:{}/health", port);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("Server did not start within {} seconds", timeout_secs);
 }
 
 async fn wait_model_ready(base: &str, model: &str, timeout_secs: u64) -> bool {
@@ -284,50 +164,10 @@ class BurstAPI(LitAPI):
     );
 }
 
-/// Write a per-test server YAML; `extra` is injected verbatim into the
-/// `server:` section (e.g. "  timeout: 2.0\n").
-fn write_server_yaml(
-    repo: &std::path::Path,
-    http_port: u16,
-    extra: &str,
-    models: &[&str],
-) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "lite-server-audit-rl-yaml-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("server.yaml");
-    let load_list = models
-        .iter()
-        .map(|m| format!("    - {m}\n"))
-        .collect::<String>();
-    std::fs::write(
-        &path,
-        format!(
-            "server:\n  http_port: {http_port}\n{extra}\n\n\
-             grpc:\n  enabled: false\n\n\
-             metrics:\n  enabled: false\n\n\
-             model_repository:\n  path: {}\n\n\
-             orchestration:\n  control_mode: explicit\n  load_models:\n{load_list}",
-            repo.display()
-        ),
-    )
-    .unwrap();
-    path
-}
-
-/// Boot a fresh server + fixture repo; returns (http base, guard, repo).
-async fn boot(extra: &str, models: &[&str]) -> (String, ServerGuard, std::path::PathBuf) {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-audit-rl-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+/// Boot a fresh server + fixture repo on OS-assigned port 0.
+async fn boot(timeout: f64, extra: &str, models: &[&str]) -> RunningServer {
+    let dir = TestDir::with_label("rlstream");
+    let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     for m in models {
         match *m {
@@ -337,16 +177,12 @@ async fn boot(extra: &str, models: &[&str]) -> (String, ServerGuard, std::path::
             other => panic!("unknown fixture {other}"),
         }
     }
-    let server_yaml = write_server_yaml(&repo, http_port, extra, models);
-    let guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    (format!("http://127.0.0.1:{}", http_port), guard, repo)
-}
-
-fn port_of(base: &str) -> u16 {
-    base.trim_start_matches("http://127.0.0.1:")
-        .parse()
-        .unwrap()
+    ServerConfig::new(&repo)
+        .timeout(timeout)
+        .extra_server_yaml(extra)
+        .load_models(models)
+        .start_in(dir)
+        .await
 }
 
 /// Current value of `liteserver_streaming_connections{model,protocol}` (labels
@@ -395,19 +231,14 @@ async fn wait_gauge(base: &str, model: &str, protocol: &str, want: f64, timeout_
 //
 
 #[tokio::test]
-#[serial]
 async fn test_k3_ws_no_server_ping_keepalive() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _guard, _repo) = boot(
-        "  timeout: 30.0\n  stream_keepalive_interval_secs: 1.0",
-        &["stall"],
-    )
-    .await;
+    let server = boot(30.0, "  stream_keepalive_interval_secs: 1.0", &["stall"]).await;
+    let base = server.http_url();
     wait_ready_all(&base, &["stall"]).await;
-    let http_port = port_of(&base);
-    let ws_url = format!("ws://127.0.0.1:{http_port}/v2/models/stall/stream");
+    let ws_url = server.ws_url("/v2/models/stall/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -443,19 +274,14 @@ async fn test_k3_ws_no_server_ping_keepalive() {
 /// Negative: stream_keepalive_interval_secs = 0 disables keepalive frames —
 /// no Ping may arrive on an idle stream.
 #[tokio::test]
-#[serial]
 async fn test_k3_ws_keepalive_disabled_sends_no_ping() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _guard, _repo) = boot(
-        "  timeout: 30.0\n  stream_keepalive_interval_secs: 0.0",
-        &["stall"],
-    )
-    .await;
+    let server = boot(30.0, "  stream_keepalive_interval_secs: 0.0", &["stall"]).await;
+    let base = server.http_url();
     wait_ready_all(&base, &["stall"]).await;
-    let http_port = port_of(&base);
-    let ws_url = format!("ws://127.0.0.1:{http_port}/v2/models/stall/stream");
+    let ws_url = server.ws_url("/v2/models/stall/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -482,15 +308,11 @@ async fn test_k3_ws_keepalive_disabled_sends_no_ping() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_k4_sse_no_keepalive_comment() {
     use futures::StreamExt;
 
-    let (base, _guard, _repo) = boot(
-        "  timeout: 30.0\n  stream_keepalive_interval_secs: 1.0",
-        &["stall"],
-    )
-    .await;
+    let server = boot(30.0, "  stream_keepalive_interval_secs: 1.0", &["stall"]).await;
+    let base = server.http_url();
     wait_ready_all(&base, &["stall"]).await;
     let resp = http_client()
         .post(format!("{base}/v2/models/stall/events"))
@@ -537,20 +359,20 @@ async fn test_k4_sse_no_keepalive_comment() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_l1_ws_send_no_deadline_holds_connection() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _guard, _repo) = boot("  timeout: 2.0", &["flood"]).await;
+    let server = boot(2.0, "", &["flood"]).await;
+    let base = server.http_url();
     wait_ready_all(&base, &["flood"]).await;
-    let http_port = port_of(&base);
     // Arm the overall stream deadline (2s) from the client side so the recv
     // loop HAS a deadline to enforce — the claim is that it cannot fire while
     // the send is blocked. Build the handshake request first (which generates
     // Sec-WebSocket-Key & co.), then add the timeout header on top.
-    let mut request = format!("ws://127.0.0.1:{http_port}/v2/models/flood/stream")
+    let mut request = server
+        .ws_url("/v2/models/flood/stream")
         .into_client_request()
         .expect("build ws request");
     request.headers_mut().insert(
@@ -609,13 +431,14 @@ async fn test_l1_ws_send_no_deadline_holds_connection() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_rn6_idle_zero_never_reclaims_stalled_stream() {
-    let (base, _guard, _repo) = boot(
-        "  decoupled_idle_timeout_secs: 0\n  timeout: 30.0\n  stream_keepalive_interval_secs: 1.0",
+    let server = boot(
+        30.0,
+        "  decoupled_idle_timeout_secs: 0\n  stream_keepalive_interval_secs: 1.0",
         &["stall"],
     )
     .await;
+    let base = server.http_url();
     wait_ready_all(&base, &["stall"]).await;
     let resp = http_client()
         .post(format!("{base}/v2/models/stall/events"))
@@ -675,13 +498,14 @@ async fn test_rn6_idle_zero_never_reclaims_stalled_stream() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_rn13_admission_slot_held_for_stream_lifetime() {
-    let (base, _guard, _repo) = boot(
-        "  max_inflight: 1\n  timeout: 30.0\n  stream_keepalive_interval_secs: 1.0",
+    let server = boot(
+        30.0,
+        "  max_inflight: 1\n  stream_keepalive_interval_secs: 1.0",
         &["stall"],
     )
     .await;
+    let base = server.http_url();
     wait_ready_all(&base, &["stall"]).await;
     let open_stream = || {
         http_client()
@@ -741,19 +565,19 @@ async fn test_rn13_admission_slot_held_for_stream_lifetime() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_rn13_ws_admission_slot_held_for_stream_lifetime() {
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _guard, _repo) = boot(
-        "  max_inflight: 1\n  timeout: 30.0\n  stream_keepalive_interval_secs: 1.0",
+    let server = boot(
+        30.0,
+        "  max_inflight: 1\n  stream_keepalive_interval_secs: 1.0",
         &["stall"],
     )
     .await;
+    let base = server.http_url();
     wait_ready_all(&base, &["stall"]).await;
-    let http_port = port_of(&base);
-    let ws_url = format!("ws://127.0.0.1:{http_port}/v2/models/stall/stream");
+    let ws_url = server.ws_url("/v2/models/stall/stream");
 
     // Phase 1: the slot is held while stream 1 is alive → second upgrade 503.
     let (mut ws1, _) = tokio_tungstenite::connect_async(&ws_url)
@@ -810,15 +634,16 @@ async fn test_rn13_ws_admission_slot_held_for_stream_lifetime() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_rn13_h2_bidi_admission_slot_held_for_session_lifetime() {
     use lite_server::proto::liteserver::{bidi_chunk, BidiChunk, BidiOpen};
 
-    let (base, _guard, _repo) = boot(
-        "  max_inflight: 1\n  timeout: 30.0\n  decoupled_idle_timeout_secs: 2.0",
+    let server = boot(
+        30.0,
+        "  max_inflight: 1\n  decoupled_idle_timeout_secs: 2.0",
         &["stall"],
     )
     .await;
+    let base = server.http_url();
     wait_ready_all(&base, &["stall"]).await;
 
     let h2 = reqwest::Client::builder()
@@ -907,16 +732,11 @@ async fn test_rn13_h2_bidi_admission_slot_held_for_session_lifetime() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_rn14_burst_truncated_by_64_slot_channel() {
     use futures::StreamExt;
 
-    let (base, _guard, _repo) = boot(
-        "  timeout: 30.0
-  stream_channel_size: 1024",
-        &["burst500"],
-    )
-    .await;
+    let server = boot(30.0, "  stream_channel_size: 1024", &["burst500"]).await;
+    let base = server.http_url();
     wait_ready_all(&base, &["burst500"]).await;
     let resp = http_client()
         .post(format!("{base}/v2/models/burst500/events"))

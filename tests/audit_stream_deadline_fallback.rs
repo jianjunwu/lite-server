@@ -18,146 +18,14 @@
 //! (documented default 30s, docs/configuration.md:19), every long stream exceeding that value
 //! is silently truncated on the worker side, directly contradicting the gateway's policy intent.
 //!
-//! Real server subprocess + model fixtures (same shape as tests/audit_ensemble_stream.rs);
-//! port block 23300-23399.
+//! Real server subprocess + model fixtures on OS-assigned port 0 with
+//! bound-file endpoint discovery.
 
+mod common;
+
+use common::server_harness::{ServerConfig, TestDir};
 use serde_json::{json, Value};
-use serial_test::serial;
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
-use tokio::time::sleep;
-
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
-//
-// Harness (same shape as tests/audit_ensemble_stream.rs; test targets do not share code)
-//
-
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
-}
-
-/// Port block 23300-23399.
-fn next_test_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(23300);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 23400, "audit port range 23300-23399 exhausted");
-    p
-}
-
-fn start_server(args: &[&str], log_path: &std::path::Path) -> Child {
-    let mut cmd = Command::new(lite_server_bin());
-    let log = std::fs::File::create(log_path).expect("create server log");
-    cmd.arg("serve")
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log))
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-    for arg in args {
-        cmd.arg(arg);
-    }
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    cmd.spawn().expect("Failed to start server")
-}
-
-fn stop_server(mut child: Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-struct ServerGuard(Option<Child>);
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            stop_server(child);
-        }
-    }
-}
-
-fn kill_stale_on_port(port: u16) {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{}", port)])
-        .output();
-    if let Ok(out) = output {
-        let pids = String::from_utf8_lossy(&out.stdout);
-        for pid_str in pids.lines() {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                let ps = Command::new("ps")
-                    .args(["-p", &pid.to_string(), "-o", "comm="])
-                    .output();
-                if let Ok(ps_out) = ps {
-                    let comm = String::from_utf8_lossy(&ps_out.stdout);
-                    if comm.contains("lite-server") {
-                        unsafe {
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn wait_for_server(port: u16, timeout_secs: u64, log_path: &std::path::Path) {
-    let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{}/health", port);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    let tail = std::fs::read_to_string(log_path)
-        .map(|s| {
-            s.lines()
-                .rev()
-                .take(50)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_else(|e| format!("<log unreadable: {e}>"));
-    panic!(
-        "Server did not start within {} seconds\n--- server log tail ({}) ---\n{}",
-        timeout_secs,
-        log_path.display(),
-        tail
-    );
-}
 
 async fn wait_model_ready(base: &str, model: &str, timeout_secs: u64) -> bool {
     let client = reqwest::Client::new();
@@ -176,7 +44,7 @@ async fn wait_model_ready(base: &str, model: &str, timeout_secs: u64) -> bool {
                 }
             }
         }
-        sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     false
 }
@@ -221,21 +89,29 @@ class SlowGenAPI(LitAPI):
     .unwrap();
 }
 
-fn write_server_yaml(repo: &std::path::Path, http_port: u16, extra: &str) -> std::path::PathBuf {
-    let path = repo.join("server.yaml");
-    std::fs::write(
-        &path,
-        format!(
-            "server:\n  http_port: {http_port}\n{extra}\n\
-             grpc:\n  enabled: false\n\n\
-             metrics:\n  enabled: false\n\n\
-             model_repository:\n  path: {}\n\n\
-             orchestration:\n  control_mode: explicit\n  load_models:\n    - slowgen\n",
-            repo.display()
-        ),
-    )
-    .unwrap();
-    path
+/// Boot a per-test repo on port 0 with the given models loaded at startup.
+async fn boot(
+    timeout_secs: f64,
+    with_ensemble: bool,
+) -> (String, common::server_harness::RunningServer) {
+    let dir = TestDir::with_label("deadline");
+    let repo = dir.join("repo");
+    write_slowgen(&repo);
+    if with_ensemble {
+        write_ensemble(&repo, "ensslow", ENS_SLOW_YAML);
+    }
+    let models: &[&str] = if with_ensemble {
+        &["slowgen", "ensslow"]
+    } else {
+        &["slowgen"]
+    };
+    let server = ServerConfig::new(&repo)
+        .timeout(timeout_secs)
+        .load_models(models)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
+    (base, server)
 }
 
 //
@@ -250,29 +126,12 @@ fn write_server_yaml(repo: &std::path::Path, http_port: u16, extra: &str) -> std
 /// Current behavior: the worker truncates at 2s based on meta.deadline_unix_ns, and the client
 /// receives an error frame after roughly the 4th chunk, silently truncating the stream.
 #[tokio::test]
-#[serial]
 async fn test_audit_data_server_timeout_fallback_truncates_long_stream() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-audit-deadline-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
-    std::fs::create_dir_all(&repo).unwrap();
-    write_slowgen(&repo);
-    let server_yaml = write_server_yaml(&repo, http_port, "  timeout: 2.0\n");
-    let log_path = repo.join("server.log");
-    let _guard = ServerGuard(Some(start_server(
-        &["--config", &server_yaml.to_string_lossy()],
-        &log_path,
-    )));
-    wait_for_server(http_port, 30, &log_path).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let (base, server) = boot(2.0, false).await;
     assert!(
         wait_model_ready(&base, "slowgen", 30).await,
-        "slowgen must load"
+        "slowgen must load\n--- server log tail ---\n{}",
+        server.log_tail(50)
     );
 
     // No x-lite-timeout header: the client specified NO deadline, so the stream
@@ -322,28 +181,6 @@ const ENS_SLOW_YAML: &str = r#"ensemble:
         text: "$request.text"
 "#;
 
-fn write_server_yaml_multi(
-    repo: &std::path::Path,
-    http_port: u16,
-    extra: &str,
-    models: &str,
-) -> std::path::PathBuf {
-    let path = repo.join("server.yaml");
-    std::fs::write(
-        &path,
-        format!(
-            "server:\n  http_port: {http_port}\n{extra}\n\
-             grpc:\n  enabled: false\n\n\
-             metrics:\n  enabled: false\n\n\
-             model_repository:\n  path: {}\n\n\
-             orchestration:\n  control_mode: explicit\n  load_models:\n{models}",
-            repo.display()
-        ),
-    )
-    .unwrap();
-    path
-}
-
 async fn read_sse_body(base: &str, model: &str, extra_headers: &[(&str, &str)]) -> String {
     let client = reqwest::Client::new();
     let mut req = client
@@ -364,29 +201,12 @@ async fn read_sse_body(base: &str, model: &str, extra_headers: &[(&str, &str)]) 
 /// truncated at ~1s (error frame contains the deadline), proving the client_specified value
 /// is still propagated via meta and enforced by the worker/gateway.
 #[tokio::test]
-#[serial]
 async fn test_audit_guard_client_timeout_still_truncates_stream() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-audit-deadline-guard-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
-    std::fs::create_dir_all(&repo).unwrap();
-    write_slowgen(&repo);
-    let server_yaml = write_server_yaml(&repo, http_port, "  timeout: 2.0\n");
-    let log_path = repo.join("server.log");
-    let _guard = ServerGuard(Some(start_server(
-        &["--config", &server_yaml.to_string_lossy()],
-        &log_path,
-    )));
-    wait_for_server(http_port, 30, &log_path).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let (base, server) = boot(2.0, false).await;
     assert!(
         wait_model_ready(&base, "slowgen", 30).await,
-        "slowgen must load"
+        "slowgen must load\n--- server log tail ---\n{}",
+        server.log_tail(50)
     );
 
     let start = std::time::Instant::now();
@@ -413,35 +233,12 @@ async fn test_audit_guard_client_timeout_still_truncates_stream() {
 /// semantics) + a streaming tail (client-gated); all 6 chunks must arrive — the tail's step
 /// meta does not carry the fallback value.
 #[tokio::test]
-#[serial]
 async fn test_audit_data_ensemble_tail_stream_not_truncated_by_fallback() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-audit-deadline-ens-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
-    std::fs::create_dir_all(&repo).unwrap();
-    write_slowgen(&repo);
-    write_ensemble(&repo, "ensslow", ENS_SLOW_YAML);
-    let server_yaml = write_server_yaml_multi(
-        &repo,
-        http_port,
-        "  timeout: 2.0\n",
-        "    - slowgen\n    - ensslow\n",
-    );
-    let log_path = repo.join("server.log");
-    let _guard = ServerGuard(Some(start_server(
-        &["--config", &server_yaml.to_string_lossy()],
-        &log_path,
-    )));
-    wait_for_server(http_port, 30, &log_path).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let (base, server) = boot(2.0, true).await;
     assert!(
         wait_model_ready(&base, "ensslow", 30).await,
-        "ensslow must load"
+        "ensslow must load\n--- server log tail ---\n{}",
+        server.log_tail(50)
     );
 
     let body = read_sse_body(&base, "ensslow", &[]).await;
@@ -461,35 +258,12 @@ async fn test_audit_data_ensemble_tail_stream_not_truncated_by_fallback() {
 /// after gating via EnsembleExecOpts.deadline_client_specified, must still become the streaming
 /// step's base value, truncating at ~1s.
 #[tokio::test]
-#[serial]
 async fn test_audit_guard_ensemble_tail_client_timeout_still_truncates() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-audit-deadline-ensg-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
-    std::fs::create_dir_all(&repo).unwrap();
-    write_slowgen(&repo);
-    write_ensemble(&repo, "ensslow", ENS_SLOW_YAML);
-    let server_yaml = write_server_yaml_multi(
-        &repo,
-        http_port,
-        "  timeout: 30.0\n",
-        "    - slowgen\n    - ensslow\n",
-    );
-    let log_path = repo.join("server.log");
-    let _guard = ServerGuard(Some(start_server(
-        &["--config", &server_yaml.to_string_lossy()],
-        &log_path,
-    )));
-    wait_for_server(http_port, 30, &log_path).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let (base, server) = boot(30.0, true).await;
     assert!(
         wait_model_ready(&base, "ensslow", 30).await,
-        "ensslow must load"
+        "ensslow must load\n--- server log tail ---\n{}",
+        server.log_tail(50)
     );
 
     let body = read_sse_body(&base, "ensslow", &[("x-lite-timeout", "1")]).await;
