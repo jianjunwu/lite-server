@@ -287,6 +287,7 @@ lite-server-core（主进程）
 
 - 服务端维护 per-process 的 `SequenceRegistry`（`sequence_id → (model, version, worker_id)`）。命中且该 worker 仍注册、未被驱逐→粘到该 worker；未命中/被驱逐→回退正常调度。**可用性优先于粘性**——回退从不拒绝请求。
 - 队列路径在派发时结合实时负载与健康解析亲和：粘性 worker 过载（负载超过 `server.balance_abs_threshold` / `balance_rel_threshold`）→回退 power-of-two 选择；worker 下线→其 sequence 经 rendezvous hashing 重分布（平滑重哈希，迁移有界、无热点）。流式仅用核心粘性（无 per-worker 负载信号）。
+- 组批时，已注册 sequence 亲和指向不同 worker 的请求会分批执行；未注册的 sequence 和指向同一 worker 的映射仍可合批。派发始终记录每个 sequence 的实际处理 worker，包括重试和负载回退。
 - **不带** `sequence_id` 的请求调度与现状**完全一致**——该特性纯可选。
 
 ### Envelope hints（B3）：priority / affinity_key / direct_worker_id

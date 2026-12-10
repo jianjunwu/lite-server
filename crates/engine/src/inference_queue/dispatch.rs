@@ -2,8 +2,9 @@ use super::recycle::record_dispatch_fields;
 use super::{
     batch_affinity, batch_direct_pin, check_queue_timeout, check_worker_budget,
     compute_adaptive_timeout, deliver_batch_responses, drop_if_waiter_gone, fail_batch_items,
-    pick_worker, reject_expired_batch_items, update_worker_saturation, BalanceConfig, BatchError,
-    OutlierState, PriorityReceiver, QueueDepthGuard, QueueItem, RespawnSignal, WorkerBudget,
+    pick_worker, registered_sequence_worker, reject_expired_batch_items, update_worker_saturation,
+    BalanceConfig, BatchError, OutlierState, PriorityReceiver, QueueDepthGuard, QueueItem,
+    RespawnSignal, WorkerBudget,
 };
 use crate::error::AppError;
 use crate::metrics::prometheus;
@@ -711,6 +712,70 @@ pub(super) async fn send_batch_with_retry(
     }
 }
 
+/// The collector's batching state: the buffered items plus everything that
+/// must reset together on a flush — the batching timers and the sequence-
+/// affinity guard. Keeping them in one struct makes every flush path reset
+/// the whole state instead of relying on each call site to clear fields.
+struct OpenBatch {
+    items: Vec<QueueItem>,
+    deadline: Option<tokio::time::Instant>,
+    /// Earliest queue-timeout expiry among the buffered items. When REJECT is
+    /// armed and batch_timeout is longer than queue_timeout, the batch would
+    /// otherwise sit past the items' queue deadline: the flush must also wake
+    /// at this expiry and let the dispatch entry filter reject aged items.
+    queue_expiry: Option<tokio::time::Instant>,
+    /// Incremental sequence-affinity guard: the worker the registry maps the
+    /// batch's registered sequences to (`None` while no buffered item has a
+    /// registered mapping). Dispatch records every sequence in a batch onto
+    /// the batch's single worker, so a candidate mapped to a different worker
+    /// must not join — one sequence would migrate in this very request.
+    /// Tracked incrementally so the hot path costs at most one registry
+    /// lookup per candidate instead of a scan of the open batch.
+    registered_sequence_worker: Option<usize>,
+}
+
+impl OpenBatch {
+    fn new(max_batch_size: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(max_batch_size),
+            deadline: None,
+            queue_expiry: None,
+            registered_sequence_worker: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Flush the open batch into its own dispatch task and reset the whole
+    /// batching state so the next item starts a clean batch.
+    fn flush(
+        &mut self,
+        dispatch: &Arc<BatchDispatch>,
+        worker_inflight: &[Arc<AtomicUsize>],
+        request_timeout: Duration,
+        max_retries: usize,
+    ) {
+        let current_batch = std::mem::take(&mut self.items);
+        let dispatch = dispatch.clone();
+        let worker_inflight = worker_inflight.to_vec();
+        crate::task_scope::spawn_observed("queue-dispatch", async move {
+            send_batch_with_retry(
+                current_batch,
+                &dispatch,
+                &worker_inflight,
+                request_timeout,
+                max_retries,
+            )
+            .await;
+        });
+        self.deadline = None;
+        self.queue_expiry = None;
+        self.registered_sequence_worker = None;
+    }
+}
+
 /// Background task that collects requests into batches and dispatches them.
 pub(super) async fn batch_collector(
     rx: PriorityReceiver,
@@ -760,15 +825,9 @@ pub(super) async fn batch_collector(
         return;
     }
 
-    let mut batch: Vec<QueueItem> = Vec::with_capacity(max_batch_size);
-    let mut deadline: Option<tokio::time::Instant> = None;
-    // Earliest queue-timeout expiry among the buffered items. When REJECT is
-    // armed and batch_timeout is longer than queue_timeout, the batch would
-    // otherwise sit past the items' queue deadline: the flush must also wake
-    // at this expiry and let the dispatch entry filter reject aged items.
+    let mut open = OpenBatch::new(max_batch_size);
     let queue_reject = dispatch.queue_timeout > Duration::ZERO
         && dispatch.queue_timeout_action == crate::config::QueueTimeoutAction::Reject;
-    let mut queue_expiry: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
@@ -797,39 +856,50 @@ pub(super) async fn batch_collector(
                 // warmup/live boundary instead; warmup items still batch
                 // among themselves (groups are pin-unanimous), and
                 // live+live behavior is unchanged.
-                if !batch.is_empty() && batch[0].is_warmup != item.is_warmup {
-                    let current_batch = std::mem::take(&mut batch);
-                    let dispatch = dispatch.clone();
-                    let worker_inflight = worker_inflight.clone();
-                    crate::task_scope::spawn_observed("queue-dispatch", async move {
-                        send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
-                    });
-                    deadline = None;
-                    queue_expiry = None;
+                if !open.is_empty() && open.items[0].is_warmup != item.is_warmup {
+                    open.flush(&dispatch, &worker_inflight, request_timeout, max_retries);
+                }
+                // Sequence-affinity conflict: joining `item` would merge two
+                // sequences whose registered handlers are different workers,
+                // and dispatch records every sequence in a batch onto the
+                // batch's single worker — one of them would migrate in this
+                // very request. Flush the open batch and let the candidate
+                // start a new one. Candidates without a registered mapping
+                // never vote, and same-worker mappings agree, so ordinary
+                // affinity traffic still batches.
+                let candidate_worker = registered_sequence_worker(
+                    &item,
+                    &dispatch.sequence_registry,
+                    &dispatch.model_name,
+                    &dispatch.version,
+                );
+                if !open.is_empty()
+                    && matches!(
+                        (open.registered_sequence_worker, candidate_worker),
+                        (Some(current), Some(candidate)) if current != candidate
+                    )
+                {
+                    open.flush(&dispatch, &worker_inflight, request_timeout, max_retries);
+                }
+                if open.registered_sequence_worker.is_none() {
+                    open.registered_sequence_worker = candidate_worker;
                 }
                 if queue_reject {
                     let expiry =
                         tokio::time::Instant::from(item.enqueued_at + dispatch.queue_timeout);
-                    queue_expiry = Some(match queue_expiry {
+                    open.queue_expiry = Some(match open.queue_expiry {
                         Some(e) if e <= expiry => e,
                         _ => expiry,
                     });
                 }
-                batch.push(item);
-                if batch.len() >= max_batch_size {
-                    let current_batch = std::mem::take(&mut batch);
-                    let dispatch = dispatch.clone();
-                    let worker_inflight = worker_inflight.clone();
-                    crate::task_scope::spawn_observed("queue-dispatch", async move {
-                        send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
-                    });
-                    deadline = None;
-                    queue_expiry = None;
-                } else if deadline.is_none() {
+                open.items.push(item);
+                if open.items.len() >= max_batch_size {
+                    open.flush(&dispatch, &worker_inflight, request_timeout, max_retries);
+                } else if open.deadline.is_none() {
                     let timeout = if adaptive {
                         let queue_depth = rx.len();
                         compute_adaptive_timeout(
-                            batch.len(),
+                            open.items.len(),
                             queue_depth,
                             max_batch_size,
                             base_timeout,
@@ -839,11 +909,11 @@ pub(super) async fn batch_collector(
                     } else {
                         base_timeout
                     };
-                    deadline = Some(tokio::time::Instant::now() + timeout);
+                    open.deadline = Some(tokio::time::Instant::now() + timeout);
                 }
             }
             _ = async {
-                match (deadline, queue_expiry) {
+                match (open.deadline, open.queue_expiry) {
                     (Some(d), Some(q)) => {
                         tokio::time::sleep_until(if q < d { q } else { d }).await;
                     }
@@ -851,13 +921,13 @@ pub(super) async fn batch_collector(
                     (None, Some(q)) => tokio::time::sleep_until(q).await,
                     (None, None) => std::future::pending::<()>().await,
                 }
-            }, if deadline.is_some() || queue_expiry.is_some() => {
-                if !batch.is_empty() {
+            }, if open.deadline.is_some() || open.queue_expiry.is_some() => {
+                if !open.is_empty() {
                     // The wake is the earlier of the batch_timeout and the
                     // earliest buffered item's queue-timeout expiry; label
                     // which one fired so the log is not mistaken for a full
                     // batch_timeout flush.
-                    let queue_first = match (deadline, queue_expiry) {
+                    let queue_first = match (open.deadline, open.queue_expiry) {
                         (Some(d), Some(q)) => q <= d,
                         (None, Some(_)) => true,
                         _ => false,
@@ -865,38 +935,19 @@ pub(super) async fn batch_collector(
                     debug!(
                         model = %dispatch.model_name,
                         version = %dispatch.version,
-                        batch_size = batch.len(),
+                        batch_size = open.items.len(),
                         reason = if queue_first { "queue timeout" } else { "batch timeout" },
                         "batch flush"
                     );
-                    let current_batch = std::mem::take(&mut batch);
-                    let dispatch = dispatch.clone();
-                    let worker_inflight = worker_inflight.clone();
-                    crate::task_scope::spawn_observed("queue-dispatch", async move {
-                        send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
-                    });
+                    open.flush(&dispatch, &worker_inflight, request_timeout, max_retries);
                 }
-                deadline = None;
-                queue_expiry = None;
             }
             else => break,
         }
     }
 
     // Drain remaining items
-    if !batch.is_empty() {
-        let current_batch = std::mem::take(&mut batch);
-        let dispatch = dispatch.clone();
-        let worker_inflight = worker_inflight.clone();
-        crate::task_scope::spawn_observed("queue-dispatch", async move {
-            send_batch_with_retry(
-                current_batch,
-                &dispatch,
-                &worker_inflight,
-                request_timeout,
-                max_retries,
-            )
-            .await;
-        });
+    if !open.is_empty() {
+        open.flush(&dispatch, &worker_inflight, request_timeout, max_retries);
     }
 }

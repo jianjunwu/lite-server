@@ -153,6 +153,25 @@ pub(super) fn batch_affinity(
     })
 }
 
+/// The registry-mapped worker for the item's own `sequence_id` (the proto3
+/// zero value normalizes to absent). Returns `None` when the item carries no
+/// `sequence_id` or the registry has no live mapping for this
+/// `(model, version)` — such items never vote in the collector's
+/// batch-formation conflict check. The collector keeps the open batch's
+/// worker as incremental state and compares each candidate against it, so
+/// the hot path costs one lookup per candidate at most.
+pub(super) fn registered_sequence_worker(
+    item: &QueueItem,
+    reg: &SequenceRegistry,
+    model: &str,
+    version: &str,
+) -> Option<usize> {
+    let seq = crate::sequence::normalize_sequence_id(
+        item.meta.as_ref().and_then(|m| m.sequence_id.as_deref()),
+    )?;
+    reg.lookup(seq, model, version)
+}
+
 /// Worker selection. Non-affinity (`affinity == None`) is **identical** to
 /// [`pick_worker_least_loaded`] (acceptance: requests without `sequence_id`
 /// route exactly as before). Affinity dispatch honors the preferred worker when

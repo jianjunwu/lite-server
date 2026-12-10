@@ -1,6 +1,8 @@
 use super::*;
 use crate::inference_queue::recycle::record_dispatch_fields;
 
+mod seq_conflict;
+
 #[test]
 fn model_version_key_format() {
     assert_eq!(model_version_key("my_model", "1"), "my_model\x001");

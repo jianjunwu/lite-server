@@ -676,7 +676,7 @@ impl InferenceQueue {
 mod picking;
 pub(crate) use picking::rendezvous_pick;
 pub use picking::BalanceConfig;
-use picking::{batch_affinity, pick_worker};
+use picking::{batch_affinity, pick_worker, registered_sequence_worker};
 #[cfg(test)]
 use picking::{pick_worker_least_loaded, Affinity};
 

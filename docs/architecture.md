@@ -365,6 +365,7 @@ By default requests are routed statelessly: unary `Infer` through the per-(model
 
 - The server keeps a per-process `SequenceRegistry` mapping `sequence_id → (model, version, worker_id)`. A hit biases the next same-`sequence_id` request onto that worker when it is still registered and not ejected; a miss/ejection falls back to normal selection. Availability always wins over stickiness — fallback never rejects.
 - For the queue path, affinity is resolved at dispatch with live load/health, so an overloaded sticky worker (load beyond `server.balance_abs_threshold` / `balance_rel_threshold`) falls back to power-of-two selection, and a worker going offline redistributes its sequences via rendezvous hashing (smooth rehash — bounded movement, no hotspot). Streaming uses core stickiness only (it has no per-worker load signal).
+- Batch formation keeps requests with conflicting registered sequence affinities in separate batches. Unmapped sequences and mappings that agree on one worker can still share a batch; dispatch records the worker that actually served each sequence, including retries and load-driven fallback.
 - Requests **without** a `sequence_id` route exactly as before — the feature is strictly opt-in.
 
 ### Envelope Hints (B3): priority / affinity_key / direct_worker_id
