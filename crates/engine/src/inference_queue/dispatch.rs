@@ -526,7 +526,13 @@ pub(super) async fn do_send_batch(
                             single: Some((single_resp, resp.metrics)),
                         })
                     } else {
-                        if let Some(queue_item) = batch.pop() {
+                        if let Some(mut queue_item) = batch.pop() {
+                            if let Some(reservation) = queue_item.sequence_reservation.take() {
+                                // A successful unary response commits the
+                                // boundary; error and abandoned paths roll it
+                                // back when the item drops.
+                                reservation.success();
+                            }
                             let _ = queue_item.response_tx.send(pb::Response {
                                 uid: queue_item.uid,
                                 payload: Some(pb::response::Payload::Single(single_resp)),

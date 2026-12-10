@@ -192,6 +192,7 @@ async fn test_begin_drain_rejects_new_but_completes_inflight() {
                 queue_depth_guard: None,
                 request_span: None,
                 cancellation: None,
+                sequence_reservation: None,
             },
         )
         .unwrap();
@@ -214,6 +215,7 @@ async fn test_begin_drain_rejects_new_but_completes_inflight() {
                 queue_depth_guard: None,
                 request_span: None,
                 cancellation: None,
+                sequence_reservation: None,
             },
         )
         .unwrap_err();

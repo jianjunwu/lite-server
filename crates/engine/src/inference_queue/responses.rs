@@ -71,7 +71,7 @@ pub(super) fn deliver_batch_responses(
         .collect();
 
     let mut all_ok = true;
-    for queue_item in batch.drain(..) {
+    for mut queue_item in batch.drain(..) {
         let resp_item = resp_map.get(&queue_item.uid);
         let item_failed = resp_item.is_none()
             || crate::worker::protocol::status_is_error(
@@ -79,6 +79,12 @@ pub(super) fn deliver_batch_responses(
             );
         if item_failed {
             all_ok = false;
+        } else if let Some(reservation) = queue_item.sequence_reservation.take() {
+            // The worker answered this item ok, so the boundary transition it
+            // was admitted for is proven to have landed. A failed or missing
+            // item keeps the reservation on the item, whose drop rolls the
+            // transition back.
+            reservation.success();
         }
         let single_resp = batch_item_to_single_response(queue_item.uid, resp_item);
         let _ = queue_item.response_tx.send(single_resp);
@@ -177,9 +183,34 @@ mod tests {
                 queue_depth_guard: None,
                 request_span: None,
                 cancellation: None,
+                sequence_reservation: None,
             },
             rx,
         )
+    }
+
+    fn item_with_reservation(
+        uid: &str,
+        reservation: crate::sequence_lifecycle::SequenceReservation,
+    ) -> (QueueItem, oneshot::Receiver<pb::Response>) {
+        let (mut item, rx) = item(uid);
+        item.sequence_reservation = Some(reservation);
+        (item, rx)
+    }
+
+    fn start_reservation(
+        lc: &Arc<crate::sequence_lifecycle::SequenceLifecycle>,
+        id: &str,
+    ) -> crate::sequence_lifecycle::SequenceReservation {
+        lc.admit(&crate::sequence_lifecycle::SequenceRequest {
+            model: "m",
+            version: "1",
+            sequence_id: Some(id),
+            start: true,
+            end: false,
+        })
+        .unwrap()
+        .expect("start reservation")
     }
 
     fn ok_batch_item(uid: &str) -> pb::BatchItemResponse {
@@ -305,5 +336,103 @@ mod tests {
         assert_eq!(*recorded.borrow(), 1);
         r2.try_recv()
             .expect("the live waiter still receives its item");
+    }
+
+    /// A per-item ok response consumes that item's sequence reservation with
+    /// success: the boundary transition commits, so a later start for the
+    /// same id sees the open sequence instead of admitting again.
+    #[test]
+    fn per_item_ok_commits_the_sequence_reservation() {
+        let lc = Arc::new(crate::sequence_lifecycle::SequenceLifecycle::new(
+            std::time::Duration::from_secs(3600),
+            8,
+        ));
+        let (i1, _r1) = item_with_reservation("c1", start_reservation(&lc, "seq-c1"));
+        let (i2, _r2) = item_with_reservation("c2", start_reservation(&lc, "seq-c2"));
+        let mut batch = vec![i1, i2];
+        let batch_resp = pb::BatchResponse {
+            items: vec![ok_batch_item("c1"), ok_batch_item("c2")],
+            ..Default::default()
+        };
+        let recorded: RefCell<usize> = RefCell::new(0);
+        let recorder = |_: Option<&pb::Metrics>| *recorded.borrow_mut() += 1;
+
+        let all_ok = deliver_batch_responses(&mut batch, batch_resp, None, &recorder);
+
+        assert!(all_ok);
+        for id in ["seq-c1", "seq-c2"] {
+            assert_eq!(
+                lc.admit(&crate::sequence_lifecycle::SequenceRequest {
+                    model: "m",
+                    version: "1",
+                    sequence_id: Some(id),
+                    start: true,
+                    end: false,
+                })
+                .err(),
+                Some(crate::sequence_lifecycle::SequenceLifecycleError::SequenceAlreadyOpen),
+                "an ok response must commit the start for {id}"
+            );
+        }
+    }
+
+    /// A failed or missing per-item response leaves the reservation on the
+    /// item; draining the batch drops it, rolling the transition back so the
+    /// id is fully unknown again and a retry can start cleanly.
+    #[test]
+    fn per_item_failure_rolls_back_the_sequence_reservation() {
+        let lc = Arc::new(crate::sequence_lifecycle::SequenceLifecycle::new(
+            std::time::Duration::from_secs(3600),
+            8,
+        ));
+        let (i1, mut r1) = item_with_reservation("f1", start_reservation(&lc, "seq-f1"));
+        // f2 is omitted from the batch response entirely (missing item).
+        let (i2, mut r2) = item_with_reservation("f2", start_reservation(&lc, "seq-f2"));
+        let mut batch = vec![i1, i2];
+        let batch_resp = pb::BatchResponse {
+            items: vec![pb::BatchItemResponse {
+                uid: "f1".to_string(),
+                data: Bytes::from_static(b"bad"),
+                status: Some(pb::Status {
+                    code: "Error".to_string(),
+                    message: "boom".to_string(),
+                }),
+                status_code: 500,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let recorded: RefCell<usize> = RefCell::new(0);
+        let recorder = |_: Option<&pb::Metrics>| *recorded.borrow_mut() += 1;
+
+        let all_ok = deliver_batch_responses(&mut batch, batch_resp, None, &recorder);
+
+        assert!(!all_ok);
+        assert!(batch.is_empty(), "delivery drains the batch either way");
+        // Both waiters got their own (error) responses.
+        assert!(matches!(
+            r1.try_recv().unwrap().payload,
+            Some(pb::response::Payload::Single(ref s)) if s.status_code == 500
+        ));
+        assert!(matches!(
+            r2.try_recv().unwrap().payload,
+            Some(pb::response::Payload::Single(ref s))
+                if s.status.as_ref().map(|st| st.message.as_str())
+                    == Some("missing in batch response")
+        ));
+        for id in ["seq-f1", "seq-f2"] {
+            assert!(
+                lc.admit(&crate::sequence_lifecycle::SequenceRequest {
+                    model: "m",
+                    version: "1",
+                    sequence_id: Some(id),
+                    start: true,
+                    end: false,
+                })
+                .unwrap()
+                .is_some(),
+                "a failed item must roll the start back for {id}"
+            );
+        }
     }
 }

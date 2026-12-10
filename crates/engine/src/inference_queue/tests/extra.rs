@@ -3,6 +3,7 @@ use crate::inference_queue::recycle::record_dispatch_fields;
 
 mod retry_recovery;
 mod seq_conflict;
+mod seq_lifecycle;
 
 #[test]
 fn model_version_key_format() {
@@ -273,6 +274,7 @@ fn dispatch_records_worker_and_attempt_on_the_request_span() {
             queue_depth_guard: None,
             request_span: Some(span.clone()),
             cancellation: None,
+            sequence_reservation: None,
         };
         record_dispatch_fields(&item, 2, 3);
     })
@@ -654,6 +656,7 @@ pub(super) fn wire_item(uid: &str) -> (QueueItem, oneshot::Receiver<pb::Response
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         },
         rx,
     )
@@ -1012,6 +1015,7 @@ fn wire_item_with_body(uid: &str, body: Bytes) -> (QueueItem, oneshot::Receiver<
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         },
         rx,
     )

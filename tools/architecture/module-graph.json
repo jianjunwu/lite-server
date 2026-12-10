@@ -327,6 +327,14 @@
     ],
     [
       "engine::application",
+      "engine::sequence"
+    ],
+    [
+      "engine::application",
+      "engine::sequence_lifecycle"
+    ],
+    [
+      "engine::application",
       "engine::task_scope"
     ],
     [
@@ -480,6 +488,10 @@
     [
       "engine::inference_queue",
       "engine::sequence"
+    ],
+    [
+      "engine::inference_queue",
+      "engine::sequence_lifecycle"
     ],
     [
       "engine::inference_queue",

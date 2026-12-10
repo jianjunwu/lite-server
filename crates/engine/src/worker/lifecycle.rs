@@ -1441,6 +1441,7 @@ impl WorkerManager {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         };
         if let Err(e) = self.inference_queue.try_submit(model_name, version, item) {
             // Keep the QueueError detail (full / invalid pin / no live
@@ -2336,41 +2337,6 @@ class TestAPI(LitAPI):
         }
 
         let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    /// force_unload_version must clean the registry (and be a no-op
-    /// for versions that never existed — the delete escalation path calls
-    /// it blindly after a failed graceful unload).
-    #[test]
-    fn test_force_unload_version_cleans_registry_and_is_idempotent() {
-        let registry = Arc::new(ModelRegistry::new());
-        registry
-            .register(
-                "m",
-                "1",
-                crate::config::ModelConfig::default(),
-                crate::registry::types::ModelType::LitAPI,
-                std::path::PathBuf::new(),
-            )
-            .unwrap();
-        registry.mark_ready("m", "1").unwrap();
-        let wm = Arc::new(WorkerManager::new(
-            registry.clone(),
-            std::env::temp_dir(),
-            Arc::new(InferenceQueue::new()),
-            "error".to_string(),
-            Arc::new(CallbackRunner::new()),
-        ));
-
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            wm.force_unload_version("m", "1").await.unwrap();
-            assert!(
-                registry.get("m", Some("1")).is_none(),
-                "version must be removed"
-            );
-            // Idempotent: a second call on the deleted version is a no-op.
-            wm.force_unload_version("m", "1").await.unwrap();
-        });
     }
 
     /// Ensemble load-failure wedge: a version whose

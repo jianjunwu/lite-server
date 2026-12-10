@@ -26,6 +26,7 @@ use crate::error::AppError;
 use crate::inference_queue::{QueueError, QueueItem};
 use crate::registry::types::ModelVersion;
 use crate::request_context::RequestContext;
+use crate::sequence_lifecycle::{SequenceLifecycleError, SequenceRequest};
 use bytes::Bytes;
 use liteserver_proto::liteserver as pb;
 
@@ -175,12 +176,14 @@ impl InferUseCase {
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Validation`] for an invalid resolved version,
+    /// Returns [`AppError::Validation`] for an invalid resolved version or a
+    /// sequence boundary flag without a `sequence_id`,
     /// [`AppError::ModelNotFound`] when the version left the registry,
     /// [`AppError::ModelNotReady`] when no live worker can take the
-    /// request, [`AppError::QueueFull`] on admission overflow,
-    /// [`AppError::InferenceTimeout`] when the deadline fires, and
-    /// [`AppError::BadGateway`] when the worker transport fails.
+    /// request, [`AppError::QueueFull`] on admission overflow (queue or
+    /// sequence lifecycle), [`AppError::Conflict`] on a sequence lifecycle
+    /// state violation, [`AppError::InferenceTimeout`] when the deadline
+    /// fires, and [`AppError::BadGateway`] when the worker transport fails.
     pub async fn execute(
         &self,
         t1: &RequestContext,
@@ -243,6 +246,29 @@ impl InferUseCase {
                 .as_nanos()
         );
         let meta = build_request_meta_resolved(t1, t2, t3, payload, operation);
+        // Sequence lifecycle admission precedes the queue submission: a
+        // client-declared boundary holds a reservation that commits only when
+        // the worker's response proves the transition landed. Admission runs
+        // before the submit, and the reservation rides the QueueItem, so a
+        // submission failure drops the item — and with it the reservation,
+        // rolling the transition back with no explicit unwind path.
+        let sequence_reservation = {
+            let lifecycle = self.deps.inference_queue.sequence_registry().lifecycle();
+            match lifecycle.admit(&SequenceRequest {
+                model: t2.model.as_str(),
+                version: t2.version.as_str(),
+                sequence_id: crate::sequence::normalize_sequence_id(meta.sequence_id.as_deref()),
+                start: meta.sequence_start.unwrap_or(false),
+                end: meta.sequence_end.unwrap_or(false),
+            }) {
+                Ok(reservation) => reservation,
+                Err(err) => {
+                    let error = sequence_lifecycle_error(err);
+                    self.record_failure(t2, started_at, &error);
+                    return Err(error);
+                }
+            }
+        };
         let (response_tx, response_rx) = oneshot::channel();
         let item = QueueItem {
             uid,
@@ -255,6 +281,7 @@ impl InferUseCase {
             queue_depth_guard: None,
             request_span: Some(tracing::Span::current()),
             cancellation: Some(t3.cancellation().clone()),
+            sequence_reservation,
         };
 
         match self
@@ -356,6 +383,33 @@ fn status_family(status: u16) -> &'static str {
     }
 }
 
+/// Map a lifecycle admission rejection onto the client-facing error. The
+/// messages describe the contract violation without echoing the
+/// `sequence_id` or any internal registry state — the detail string is the
+/// message the client receives.
+fn sequence_lifecycle_error(err: SequenceLifecycleError) -> AppError {
+    match err {
+        SequenceLifecycleError::MissingSequenceId => AppError::Validation(
+            "sequence_start or sequence_end requires a non-empty sequence_id".to_string(),
+        ),
+        SequenceLifecycleError::AtCapacity => {
+            AppError::QueueFull("sequence lifecycle capacity reached".to_string())
+        }
+        SequenceLifecycleError::SequenceNotOpen => {
+            AppError::Conflict("no open sequence for the given sequence_id".to_string())
+        }
+        SequenceLifecycleError::SequenceAlreadyOpen => {
+            AppError::Conflict("the sequence is already open for the given sequence_id".to_string())
+        }
+        SequenceLifecycleError::SequenceInProgress => AppError::Conflict(
+            "a start or end is already in progress for the given sequence_id".to_string(),
+        ),
+        SequenceLifecycleError::SequenceClosed => {
+            AppError::Conflict("the sequence is closed for the given sequence_id".to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,7 +423,14 @@ mod tests {
     use std::path::PathBuf;
 
     fn use_case(registry: Arc<ModelRegistry>, canary_override: bool) -> InferUseCase {
-        let queue = Arc::new(InferenceQueue::new());
+        use_case_with_queue(registry, canary_override, Arc::new(InferenceQueue::new()))
+    }
+
+    fn use_case_with_queue(
+        registry: Arc<ModelRegistry>,
+        canary_override: bool,
+        queue: Arc<InferenceQueue>,
+    ) -> InferUseCase {
         let callback_runner = Arc::new(CallbackRunner::new());
         let worker_manager = Arc::new(WorkerManager::new(
             registry.clone(),
@@ -507,5 +568,220 @@ mod tests {
         );
         assert!(uc.active_auth_policy("ghost").is_none());
         assert!(uc.active_capabilities("m").is_none());
+    }
+
+    // ===== Sequence lifecycle admission =====
+
+    fn t1() -> RequestContext {
+        RequestContext {
+            request_id: crate::request_context::RequestId::try_new("rid-seq").unwrap(),
+            client_ip: "10.0.0.7".to_string(),
+            trace_cx: opentelemetry::Context::new(),
+            protocol: crate::callback::Protocol::Http,
+            principal: None,
+        }
+    }
+
+    fn t2_with_sequence(
+        sequence_id: Option<&str>,
+        sequence_start: Option<bool>,
+        sequence_end: Option<bool>,
+    ) -> ResolvedRequest {
+        use crate::application::ir::{
+            ClientProtocol, EnvelopeMeta, EnvelopePayload, InferEnvelope, NativeEnvelope,
+            ProtocolHeaders,
+        };
+        let mut headers = ProtocolHeaders::default();
+        if let Some(id) = sequence_id {
+            headers.insert("x-sequence-id", id);
+        }
+        // The KServe protocol is the only public ingress that populates the
+        // sequence markers, so the admission tests model exactly that path.
+        let protocol = ClientProtocol::Kserve;
+        ResolvedRequest::resolve(
+            crate::application::resolved_request::ResolvedRequestParts::builder(
+                crate::request_context::RequestId::try_new("rid-seq").unwrap(),
+                "10.0.0.7".to_string(),
+                protocol,
+                ids::ModelId::try_new("m").unwrap(),
+                ids::VersionId::try_new("1").unwrap(),
+                ids::RouteId::try_new("/predict").unwrap(),
+                ModelConfig::default(),
+                InferEnvelope::new(
+                    EnvelopeMeta {
+                        path: "/predict".to_string(),
+                        protocol,
+                        headers,
+                        sequence_start,
+                        sequence_end,
+                        ..Default::default()
+                    },
+                    EnvelopePayload::Native(NativeEnvelope {
+                        payload: Bytes::from_static(b"{}"),
+                        content_type: None,
+                    }),
+                ),
+            )
+            .build(),
+        )
+    }
+
+    fn t3() -> ExecutionContext {
+        ExecutionContext::new(
+            crate::application::execution_context::ExecutionContextParts::builder().build(),
+        )
+    }
+
+    fn lifecycle_of(queue: &InferenceQueue) -> Arc<crate::sequence_lifecycle::SequenceLifecycle> {
+        queue.sequence_registry().lifecycle().clone()
+    }
+
+    fn admit_and_commit(lc: &Arc<crate::sequence_lifecycle::SequenceLifecycle>, id: &str) {
+        lc.admit(&SequenceRequest {
+            model: "m",
+            version: "1",
+            sequence_id: Some(id),
+            start: true,
+            end: false,
+        })
+        .unwrap()
+        .expect("start reservation")
+        .success();
+    }
+
+    #[tokio::test]
+    async fn sequence_start_without_id_is_validation() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        let queue = Arc::new(InferenceQueue::new());
+        let uc = use_case_with_queue(registry, false, queue.clone());
+        let t2 = t2_with_sequence(None, Some(true), None);
+
+        let err = uc
+            .execute(&t1(), &t2, &t3(), Bytes::from_static(b"{}"), Instant::now())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
+        assert!(
+            lifecycle_of(&queue).is_empty(),
+            "a rejected admission must not leave lifecycle state behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn sequence_end_without_open_sequence_is_conflict() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        let queue = Arc::new(InferenceQueue::new());
+        let uc = use_case_with_queue(registry, false, queue);
+        let t2 = t2_with_sequence(Some("seq-1"), None, Some(true));
+
+        let err = uc
+            .execute(&t1(), &t2, &t3(), Bytes::from_static(b"{}"), Instant::now())
+            .await
+            .unwrap_err();
+
+        let AppError::Conflict(msg) = err else {
+            panic!("expected Conflict, got {err:?}");
+        };
+        assert!(
+            !msg.contains("seq-1"),
+            "the client-facing message must not echo the sequence id: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_start_on_open_sequence_is_conflict() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        let queue = Arc::new(InferenceQueue::new());
+        admit_and_commit(&lifecycle_of(&queue), "seq-1");
+        let uc = use_case_with_queue(registry, false, queue);
+        let t2 = t2_with_sequence(Some("seq-1"), Some(true), None);
+
+        let err = uc
+            .execute(&t1(), &t2, &t3(), Bytes::from_static(b"{}"), Instant::now())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn plain_request_on_closed_sequence_is_conflict() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        let queue = Arc::new(InferenceQueue::new());
+        let lc = lifecycle_of(&queue);
+        admit_and_commit(&lc, "seq-1");
+        // Close the open sequence directly; the request below carries no
+        // boundary flags, so it must hit the Closed state, not admit.
+        lc.admit(&SequenceRequest {
+            model: "m",
+            version: "1",
+            sequence_id: Some("seq-1"),
+            start: false,
+            end: true,
+        })
+        .unwrap()
+        .expect("end reservation")
+        .success();
+        let uc = use_case_with_queue(registry, false, queue);
+        let t2 = t2_with_sequence(Some("seq-1"), None, None);
+
+        let err = uc
+            .execute(&t1(), &t2, &t3(), Bytes::from_static(b"{}"), Instant::now())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_at_capacity_maps_to_queue_full() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        // Two-entry lifecycle: seed both slots with live sequences.
+        let queue = Arc::new(InferenceQueue::with_sequence(
+            Arc::new(crate::sequence::SequenceRegistry::new(
+                std::time::Duration::from_secs(3600),
+                2,
+            )),
+            crate::inference_queue::BalanceConfig::default(),
+        ));
+        admit_and_commit(&lifecycle_of(&queue), "seq-1");
+        admit_and_commit(&lifecycle_of(&queue), "seq-2");
+        let uc = use_case_with_queue(registry, false, queue);
+        let t2 = t2_with_sequence(Some("seq-3"), Some(true), None);
+
+        let err = uc
+            .execute(&t1(), &t2, &t3(), Bytes::from_static(b"{}"), Instant::now())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AppError::QueueFull(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn queue_submit_failure_rolls_back_the_reservation() {
+        let registry = Arc::new(ModelRegistry::new());
+        register_ready(&registry, "m", &["1"]);
+        // No model registered on the queue: admission succeeds, the submit
+        // fails, and dropping the item must roll the start back.
+        let queue = Arc::new(InferenceQueue::new());
+        let uc = use_case_with_queue(registry, false, queue.clone());
+        let t2 = t2_with_sequence(Some("seq-1"), Some(true), None);
+
+        let err = uc
+            .execute(&t1(), &t2, &t3(), Bytes::from_static(b"{}"), Instant::now())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AppError::ModelNotReady(_)), "got {err:?}");
+        assert!(
+            lifecycle_of(&queue).is_empty(),
+            "the dropped item's reservation must roll the start back"
+        );
     }
 }

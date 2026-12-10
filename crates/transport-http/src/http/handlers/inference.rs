@@ -41,6 +41,9 @@ pub(crate) fn client_protocol(
 /// endpoints keep non-semantic fields in `extra`. The Triton sequence
 /// lifecycle flags are populated ONLY for the KServe protocol — native and
 /// OpenAI envelopes always carry `None` there.
+// allow: the envelope builder is the single assembly site for the codec
+// inputs; the sequence flags ride along only on this KServe ingress.
+#[allow(clippy::too_many_arguments)]
 fn build_infer_envelope(
     registry: &crate::application::ir::CodecRegistry,
     protocol: crate::protocol::ApiProtocol,
@@ -160,6 +163,22 @@ pub(crate) fn ensemble_input_from_body(
             })
         }
     }
+}
+
+/// An ensemble fans out to per-step worker requests whose own metadata the
+/// DAG owns; a client-declared sequence boundary on the ensemble envelope
+/// itself cannot be enforced against a single worker, so an explicit marker
+/// is rejected before any DAG execution. Absent/false markers and a plain
+/// `sequence_id` keep the historical behavior.
+fn reject_ensemble_sequence_boundary(
+    meta: &crate::application::ir::EnvelopeMeta,
+) -> Result<(), AppError> {
+    if meta.sequence_start == Some(true) || meta.sequence_end == Some(true) {
+        return Err(AppError::Validation(
+            "sequence_start/sequence_end are not supported on ensemble requests".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// # Errors
@@ -587,6 +606,9 @@ async fn do_infer(
 
         // Handle ensemble
         if resolved.ensemble {
+            reject_ensemble_sequence_boundary(&resolved.envelope.meta).inspect_err(|e| {
+                record_reject(true, &resolved_version, e);
+            })?;
             let ensemble_input = match ensemble_input_from_body(&body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1329,57 +1351,7 @@ mod rejection_metrics_tests {
 
 #[cfg(test)]
 mod d44_egress_tests {
-    use super::*;
-
-    /// The ensemble egress injects the output step's status and headers,
-    /// reusing the same `BLOCKED_RESPONSE_HEADERS` policy as the direct unary
-    /// path — a worker may add headers but never override `content-type`.
-    #[test]
-    fn step_metadata_injects_status_and_filters_blocked_headers() {
-        let mut resp = Json(json!({"ok": true})).into_response();
-        let meta = crate::ensemble::StepResponseMeta {
-            status_code: 201,
-            headers: [
-                ("x-tenant-id".to_string(), "acme".to_string()),
-                // Server-owned: must be dropped, not overwritten.
-                ("content-type".to_string(), "text/evil".to_string()),
-            ]
-            .into(),
-        };
-        apply_step_meta(&mut resp, Some(&meta));
-
-        assert_eq!(resp.status().as_u16(), 201);
-        assert_eq!(
-            resp.headers().get("x-tenant-id").unwrap(),
-            "acme",
-            "a worker-supplied header must reach the client"
-        );
-        assert_eq!(
-            resp.headers().get("content-type").unwrap(),
-            "application/json",
-            "content-type is server-owned (BLOCKED_RESPONSE_HEADERS)"
-        );
-    }
-
-    /// `status_code: 0` means "the worker supplied none" — the transport
-    /// keeps its own status. `None` metadata is a complete no-op.
-    #[test]
-    fn absent_metadata_leaves_the_response_untouched() {
-        let mut resp = Json(json!({"ok": true})).into_response();
-        apply_step_meta(
-            &mut resp,
-            Some(&crate::ensemble::StepResponseMeta::default()),
-        );
-        assert_eq!(resp.status().as_u16(), 200);
-
-        let mut resp = Json(json!({"ok": true})).into_response();
-        apply_step_meta(&mut resp, None);
-        assert_eq!(resp.status().as_u16(), 200);
-        assert_eq!(
-            resp.headers().get("content-type").unwrap(),
-            "application/json"
-        );
-    }
+    include!("inference_egress_tests.rs");
 }
 
 #[cfg(test)]

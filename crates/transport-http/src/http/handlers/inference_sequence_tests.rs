@@ -48,3 +48,40 @@ fn build_infer_envelope_sets_sequence_flags_only_for_kserve() {
         assert_eq!(envelope.meta.sequence_end, None);
     }
 }
+
+
+fn meta(
+    sequence_start: Option<bool>,
+    sequence_end: Option<bool>,
+) -> crate::application::ir::EnvelopeMeta {
+    crate::application::ir::EnvelopeMeta {
+        sequence_start,
+        sequence_end,
+        ..Default::default()
+    }
+}
+
+/// An explicit boundary marker on the ensemble envelope is a client error
+/// before any DAG step executes; false/absent markers and a plain
+/// sequence_id are untouched.
+#[test]
+fn ensemble_rejects_explicit_sequence_boundary_only() {
+    for (start, end) in [(Some(true), None), (None, Some(true)), (Some(true), Some(false))] {
+        let err = reject_ensemble_sequence_boundary(&meta(start, end)).unwrap_err();
+        assert!(
+            matches!(err, AppError::Validation(_)),
+            "start={start:?} end={end:?} must be rejected, got {err:?}"
+        );
+    }
+    for (start, end) in [
+        (None, None),
+        (Some(false), None),
+        (None, Some(false)),
+        (Some(false), Some(false)),
+    ] {
+        assert!(
+            reject_ensemble_sequence_boundary(&meta(start, end)).is_ok(),
+            "start={start:?} end={end:?} must keep the historical behavior"
+        );
+    }
+}

@@ -324,6 +324,7 @@ impl GrpcService {
             queue_depth_guard: None,
             request_span: Some(tracing::Span::current()),
             cancellation: Some(cancellation),
+            sequence_reservation: None,
         };
         let resp = match self.worker_manager.inference_queue().try_submit(
             model_name,

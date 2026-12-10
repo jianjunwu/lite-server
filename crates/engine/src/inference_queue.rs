@@ -82,6 +82,15 @@ pub struct QueueItem {
     /// it prunes closed response channels. Internal and test traffic leaves it
     /// `None`.
     pub cancellation: Option<CancellationToken>,
+    /// Sequence lifecycle admission reservation, attached by
+    /// [`crate::application::infer_use_case::InferUseCase`] for a
+    /// client-declared sequence boundary. Delivery consumes it with
+    /// `SequenceReservation::success` once the item's own response proves the
+    /// transition landed; every other exit (failed/missing response, queue
+    /// rejection, abandoned item) drops it, rolling the transition back so a
+    /// failed attempt never strands a sequence half-transitioned. `None` for
+    /// items that needed no transition (plain traffic, warmup, probes).
+    pub sequence_reservation: Option<crate::sequence_lifecycle::SequenceReservation>,
 }
 
 impl QueueItem {
@@ -870,6 +879,7 @@ mod tests {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         };
         (item, rx)
     }
@@ -1237,6 +1247,7 @@ mod tests {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         };
         // Bytes::clone shares the same underlying buffer
         let cloned_data = item.data.clone();
@@ -1309,6 +1320,7 @@ mod tests {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         };
 
         // Cloning the item's data is zero-copy
@@ -1357,6 +1369,7 @@ mod tests {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         };
         tx.try_send(item, 0).unwrap();
 
@@ -1471,6 +1484,7 @@ mod tests {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         };
         // Cloning meta should be a refcount bump, not a deep copy
         let meta_clone = item.meta.clone();
@@ -3446,6 +3460,7 @@ mod tests {
                     queue_depth_guard: None,
                     request_span: None,
                     cancellation: None,
+                    sequence_reservation: None,
                 },
             )
             .unwrap();
@@ -3573,6 +3588,7 @@ mod tests {
                     queue_depth_guard: None,
                     request_span: None,
                     cancellation: None,
+                    sequence_reservation: None,
                 },
             )
             .unwrap();
@@ -3711,83 +3727,7 @@ mod tests {
 
     // ===== Priority queue + queue-timeout REJECT =====
 
-    fn b1_item(uid: &str, priority_header: Option<i32>) -> QueueItem {
-        let (response_tx, _response_rx) = oneshot::channel();
-        let mut headers = std::collections::HashMap::<String, String>::new();
-        if let Some(p) = priority_header {
-            headers.insert("x-lite-priority".to_string(), p.to_string());
-        }
-        QueueItem {
-            uid: uid.to_string(),
-            data: Bytes::new(),
-            meta: Some(Arc::new(pb::RequestMeta {
-                headers,
-                ..Default::default()
-            })),
-            response_tx,
-            inflight_guard: None,
-            enqueued_at: Instant::now(),
-            is_warmup: false,
-            queue_depth_guard: None,
-            request_span: None,
-            cancellation: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn b1_priority_channel_dispatches_highest_priority_first() {
-        let (tx, rx) = priority_channel(8);
-        // Push in mixed order; high must come out first.
-        tx.try_send(b1_item("low", Some(0)), 0).unwrap();
-        tx.try_send(b1_item("high", Some(9)), 9).unwrap();
-        tx.try_send(b1_item("mid", Some(5)), 5).unwrap();
-        assert_eq!(rx.recv().await.unwrap().uid, "high");
-        assert_eq!(rx.recv().await.unwrap().uid, "mid");
-        assert_eq!(rx.recv().await.unwrap().uid, "low");
-    }
-
-    #[tokio::test]
-    async fn b1_priority_channel_fifo_tiebreak_within_same_priority() {
-        let (tx, rx) = priority_channel(8);
-        tx.try_send(b1_item("a", Some(1)), 1).unwrap();
-        tx.try_send(b1_item("b", Some(1)), 1).unwrap();
-        tx.try_send(b1_item("c", Some(1)), 1).unwrap();
-        assert_eq!(rx.recv().await.unwrap().uid, "a");
-        assert_eq!(rx.recv().await.unwrap().uid, "b");
-        assert_eq!(rx.recv().await.unwrap().uid, "c");
-    }
-
-    #[tokio::test]
-    async fn b1_priority_channel_cap_returns_full() {
-        let (tx, rx) = priority_channel(1);
-        tx.try_send(b1_item("x", None), 0).unwrap();
-        assert_eq!(rx.len(), 1);
-        assert!(matches!(
-            tx.try_send(b1_item("y", None), 0),
-            Err(QueueError::Full)
-        ));
-    }
-
-    #[tokio::test]
-    async fn b1_priority_channel_close_returns_none_after_drain() {
-        let (tx, rx) = priority_channel(8);
-        tx.try_send(b1_item("x", None), 0).unwrap();
-        drop(tx); // last sender gone → close
-        assert!(rx.recv().await.is_some(), "drain remaining item");
-        assert!(
-            rx.recv().await.is_none(),
-            "closed channel must return None once drained"
-        );
-    }
-
-    #[test]
-    fn b1_item_priority_reads_header_default_zero() {
-        // Client-controlled positive values clamp to 0 (self-deprioritize
-        // only); negative values pass through; absent header defaults to 0.
-        assert_eq!(item_priority(&b1_item("x", Some(7))), 0);
-        assert_eq!(item_priority(&b1_item("x", Some(-3))), -3);
-        assert_eq!(item_priority(&b1_item("x", None)), 0);
-    }
+    mod priority;
 
     fn enqueued_ago(uid: &str, ago: Duration) -> QueueItem {
         let (response_tx, response_rx) = oneshot::channel();
@@ -3803,6 +3743,7 @@ mod tests {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         }
     }
 
@@ -3820,6 +3761,7 @@ mod tests {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         };
         let opt = check_queue_timeout(
             item,
@@ -3985,6 +3927,7 @@ mod tests {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         };
         tx.try_send(item, 0).unwrap();
         let collector = tokio::spawn(batch_collector(
@@ -4325,6 +4268,7 @@ mod tests {
                     queue_depth_guard: None,
                     request_span: None,
                     cancellation: None,
+                    sequence_reservation: None,
                 }];
                 send_batch_with_retry(batch, dispatch, inflight, Duration::from_millis(150), 2)
                     .await;
@@ -4449,6 +4393,7 @@ mod tests {
             queue_depth_guard: None,
             request_span: None,
             cancellation: None,
+            sequence_reservation: None,
         }];
         let err = do_send_batch(
             &mut batch,
