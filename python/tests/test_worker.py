@@ -1144,6 +1144,31 @@ class TestMetaFromProto:
         meta = inference._meta_from_proto(meta_pb)
         assert meta.deadline_unix_ns is None
 
+    def test_sequence_fields_map_by_presence(self):
+        """Typed sequence id and lifecycle markers ride the meta when present;
+        an explicit sequence_start=False is a real value, not absent."""
+        from lite_server.proto import RequestMeta as ProtoMeta
+
+        meta_pb = ProtoMeta(
+            route="/predict", headers={}, client_ip="", request_id="r", timestamp_ns=0,
+            sequence_id="seq-typed",
+            sequence_start=False,
+            sequence_end=True,
+        )
+        meta = inference._meta_from_proto(meta_pb)
+        assert meta.sequence_id == "seq-typed"
+        assert meta.sequence_start is False, "explicit False must survive"
+        assert meta.sequence_end is True
+
+    def test_sequence_fields_default_to_none_when_absent(self):
+        from lite_server.proto import RequestMeta as ProtoMeta
+
+        meta_pb = ProtoMeta(route="/predict", headers={}, client_ip="", request_id="r", timestamp_ns=0)
+        meta = inference._meta_from_proto(meta_pb)
+        assert meta.sequence_id is None
+        assert meta.sequence_start is None
+        assert meta.sequence_end is None
+
 
 class TestStdoutProtection:
     """C-level writes to fd 1 during model loading must not pollute the handshake."""
@@ -2431,6 +2456,101 @@ class TestBatchPredict:
         )
         assert data_by_uid["i2"] == b"\x00\x01raw bytes", (
             "bytes body must pass through verbatim"
+        )
+
+    def test_batch_items_with_distinct_sequence_meta_get_their_own_ctx(self):
+        """Each batch item carrying its own wire meta gets a ctx built from
+        that meta — one item's sequence data never leaks into a batchmate's
+        view; an item without meta falls back to the outer batch meta; the
+        item uid always wins as the ctx request id (Rust handle_batch
+        parity), so no two items share the outer request id."""
+        class MetaEchoModel(LitAPI):
+            def predict(self, x, ctx=None):
+                return {
+                    "request_id": ctx.meta.request_id,
+                    "sequence_id": ctx.meta.sequence_id,
+                    "sequence_start": ctx.meta.sequence_start,
+                    "sequence_end": ctx.meta.sequence_end,
+                }
+
+        pipe = Pipeline.build(MetaEchoModel(), [])
+        outer = ProtoRequestMeta(
+            route="/predict", request_id="outer", sequence_id="outer-seq",
+        )
+        batch = BatchRequest(items=[
+            BatchItem(
+                uid="i1",
+                data=json.dumps({"input": 1}).encode(),
+                meta=ProtoRequestMeta(
+                    route="/predict", request_id="logical-1",
+                    sequence_id="seq-i1", sequence_start=True,
+                ),
+            ),
+            # Item meta present but carrying only an end marker: the absent
+            # fields stay None even though the outer meta names a sequence.
+            BatchItem(
+                uid="i2",
+                data=json.dumps({"input": 2}).encode(),
+                meta=ProtoRequestMeta(
+                    route="/predict", request_id="logical-2", sequence_end=True,
+                ),
+            ),
+            # No item meta at all: the outer batch meta applies, except the
+            # request id — the uid wins here too.
+            BatchItem(uid="i3", data=json.dumps({"input": 3}).encode()),
+        ])
+        meta = inference._meta_from_proto(outer)
+        resp = asyncio.run(
+            inference._handle_batch(pipe, "bm", batch, meta, MetaEchoModel(), log)
+        )
+        bodies = {item.uid: json.loads(item.data) for item in resp.batch.items}
+        # The wire metas name logical requests ("logical-1"/"logical-2") and
+        # the outer id ("outer") is shared by every meta-less item — the item
+        # uid must win for ctx attribution on every item.
+        assert bodies["i1"]["request_id"] == "i1", "item uid wins over its own meta"
+        assert bodies["i1"]["sequence_id"] == "seq-i1"
+        assert bodies["i1"]["sequence_start"] is True
+        assert bodies["i1"]["sequence_end"] is None
+        assert bodies["i2"] == {
+            "request_id": "i2", "sequence_id": None,
+            "sequence_start": None, "sequence_end": True,
+        }
+        assert bodies["i3"] == {
+            "request_id": "i3", "sequence_id": "outer-seq",
+            "sequence_start": None, "sequence_end": None,
+        }
+        assert len({b["request_id"] for b in bodies.values()}) == 3, (
+            "every item ctx must carry its own uid as the request id"
+        )
+
+    def test_batch_item_meta_without_sequence_fields_stays_unsequenced(self):
+        """An item meta that merely exists must not inherit the outer
+        sequence: presence of item meta switches the ctx to the item's own
+        view, and its absent sequence fields decode as None."""
+
+        class SeqEchoModel(LitAPI):
+            def predict(self, x, ctx=None):
+                return {"sequence_id": ctx.meta.sequence_id}
+
+        pipe = Pipeline.build(SeqEchoModel(), [])
+        batch = BatchRequest(items=[
+            BatchItem(
+                uid="i1",
+                data=json.dumps({"input": 1}).encode(),
+                meta=ProtoRequestMeta(route="/predict", request_id="r1"),
+            ),
+        ])
+        meta = inference._meta_from_proto(
+            ProtoRequestMeta(
+                route="/predict", request_id="outer", sequence_id="outer-seq",
+            )
+        )
+        resp = asyncio.run(
+            inference._handle_batch(pipe, "bs", batch, meta, SeqEchoModel(), log)
+        )
+        body = json.loads(resp.batch.items[0].data)
+        assert body["sequence_id"] is None, (
+            "the item's own meta wins; the outer sequence must not leak in"
         )
 
     def test_async_batch_predict_full_path(self):

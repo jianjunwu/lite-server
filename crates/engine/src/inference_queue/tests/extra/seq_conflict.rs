@@ -218,3 +218,87 @@ fn registered_sequence_worker_maps_only_the_items_own_live_sequence() {
     // A mapping registered under another (model, version) does not vote here.
     assert_eq!(check(&seq_item("d", "seq-d")), None);
 }
+
+/// Multi-item dispatch metadata: an item's own meta rides the wire only when
+/// the item carries sequence identity or a lifecycle marker; every item's
+/// payload is stripped exactly like a single request; the outer batch meta
+/// stays first-item so workers on the old contract see no change.
+#[tokio::test]
+async fn batch_items_carry_only_their_own_sequence_meta() {
+    let transport = Arc::new(BatchResponseTransport::default());
+    let dispatch = Arc::new(test_dispatch(vec![transport.clone()], "seq_meta"));
+    let inflight = mk_inflight(&[0]);
+
+    let (a, ra) = hint_item_rx(
+        "meta-a",
+        Arc::new(pb::RequestMeta {
+            sequence_id: Some("seq-a".to_string()),
+            payload: Bytes::from_static(b"legacy-payload"),
+            ..Default::default()
+        }),
+    );
+    let (b, rb) = hint_item_rx(
+        "meta-b",
+        Arc::new(pb::RequestMeta {
+            sequence_start: Some(true),
+            sequence_end: Some(false),
+            ..Default::default()
+        }),
+    );
+    let (c, rc) = hint_item_rx("meta-c", meta_with_headers(&[]));
+
+    send_batch_with_retry(
+        vec![a, b, c],
+        &dispatch,
+        &inflight,
+        Duration::from_secs(30),
+        0,
+    )
+    .await;
+    for (rx, uid) in [(ra, "meta-a"), (rb, "meta-b"), (rc, "meta-c")] {
+        let resp = rx
+            .await
+            .unwrap_or_else(|_| panic!("{uid} waiter must be answered"));
+        assert!(matches!(
+            resp.payload,
+            Some(pb::response::Payload::Single(ref s)) if s.status_code == 200
+        ));
+    }
+
+    let seen = transport.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "the three items dispatch as one batch");
+    let Some(pb::request::Payload::Batch(batch_req)) = &seen[0].payload else {
+        panic!("expected a Batch payload");
+    };
+    // Outer meta: first-item compatibility, payload stripped.
+    let outer = seen[0].meta.as_ref().expect("outer batch meta present");
+    assert_eq!(outer.sequence_id.as_deref(), Some("seq-a"));
+    assert!(
+        outer.payload.is_empty(),
+        "outer meta payload must be stripped"
+    );
+
+    let item_meta = |uid: &str| {
+        batch_req
+            .items
+            .iter()
+            .find(|item| item.uid == uid)
+            .unwrap_or_else(|| panic!("{uid} in the batch"))
+            .meta
+            .clone()
+    };
+    let a_meta = item_meta("meta-a").expect("sequenced item carries its meta");
+    assert_eq!(a_meta.sequence_id.as_deref(), Some("seq-a"));
+    assert!(
+        a_meta.payload.is_empty(),
+        "item meta payload must be stripped like a single request"
+    );
+    let b_meta = item_meta("meta-b").expect("lifecycle-marked item carries its meta");
+    assert_eq!(b_meta.sequence_start, Some(true));
+    assert_eq!(b_meta.sequence_end, Some(false));
+    assert_eq!(b_meta.sequence_id, None);
+    assert!(
+        item_meta("meta-c").is_none(),
+        "an unsequenced item keeps meta=None (the historical batch shape)"
+    );
+}

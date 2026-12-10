@@ -546,6 +546,14 @@
       "ids"
     ],
     [
+      "engine::sequence",
+      "engine::sequence_lifecycle"
+    ],
+    [
+      "engine::sequence_lifecycle",
+      "engine::sequence"
+    ],
+    [
       "engine::streaming",
       "engine::inference_queue"
     ],

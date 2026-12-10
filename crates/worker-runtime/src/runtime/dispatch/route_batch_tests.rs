@@ -159,6 +159,59 @@ fn batch_item(uid: &str, data: &'static [u8]) -> pb::BatchItem {
     }
 }
 
+/// Multi-item metadata: an item carrying its own wire meta builds its ctx
+/// from it (sequence identity + lifecycle markers), an item without one
+/// inherits the outer batch meta, and the item uid always wins as the request
+/// id — the meta's own request_id names the logical request, not the item.
+#[tokio::test]
+async fn batch_items_use_their_own_meta_else_the_outer_base() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = route_harness(&events, vec![]);
+
+    let mut outer = route_meta("POST", "/v2/models/probe/infer", &[]);
+    outer.sequence_id = Some("outer-seq".to_string());
+    let mut own_meta = route_meta("POST", "/v2/models/probe/infer", &[]);
+    own_meta.sequence_id = Some("item-seq".to_string());
+    own_meta.sequence_start = Some(true);
+    own_meta.request_id = "logical-request-id".to_string();
+
+    let mut with_meta = batch_item("item-1", br#"{"include_meta": true}"#);
+    with_meta.meta = Some(own_meta);
+    let without_meta = batch_item("item-2", br#"{"include_meta": true}"#);
+
+    let response = h
+        .state
+        .handle_batch(
+            "batch-uid".to_string(),
+            Some(&outer),
+            pb::BatchRequest {
+                items: vec![with_meta, without_meta],
+            },
+        )
+        .await;
+    let Some(pb::response::Payload::Batch(batch)) = response.payload else {
+        panic!("expected a batch response");
+    };
+    assert_eq!(batch.items.len(), 2);
+
+    let body = |item: &pb::BatchItemResponse| -> Value {
+        serde_json::from_slice(&item.data).expect("item body JSON")
+    };
+    let first = body(&batch.items[0]);
+    assert_eq!(first["request_id"], "item-1", "item uid wins as request id");
+    assert_eq!(first["sequence_id"], "item-seq");
+    assert_eq!(first["sequence_start"], true);
+    assert_eq!(first["sequence_end"], Value::Null, "absent marker stays absent");
+
+    let second = body(&batch.items[1]);
+    assert_eq!(second["request_id"], "item-2", "item uid wins as request id");
+    assert_eq!(
+        second["sequence_id"], "outer-seq",
+        "a meta-less item inherits the outer batch meta"
+    );
+    assert_eq!(second["sequence_start"], Value::Null);
+}
+
 async fn drive_batch(h: &RouteHarness, items: Vec<pb::BatchItem>) -> pb::BatchResponse {
     let response = h
         .state

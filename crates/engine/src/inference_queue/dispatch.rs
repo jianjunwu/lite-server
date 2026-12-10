@@ -392,12 +392,29 @@ pub(super) async fn do_send_batch(
             })),
         }
     } else {
+        // Per-item meta rides only when the item itself carries sequence
+        // identity or lifecycle markers — unsequenced items keep the
+        // historical None so a batch mixes old-worker (meta-less) and new-
+        // worker items without inventing metadata. Payload stripping matches
+        // the single-request boundary: the body already rides the data field.
         let items: Vec<pb::BatchItem> = batch
             .iter()
             .map(|item| pb::BatchItem {
                 uid: item.uid.clone(),
                 data: item.data.clone(),
-                ..Default::default()
+                meta: item
+                    .meta
+                    .as_deref()
+                    .filter(|m| {
+                        crate::sequence::normalize_sequence_id(m.sequence_id.as_deref()).is_some()
+                            || m.sequence_start.is_some()
+                            || m.sequence_end.is_some()
+                    })
+                    .cloned()
+                    .map(|mut m| {
+                        crate::worker::protocol::strip_meta_payload(&mut m);
+                        m
+                    }),
             })
             .collect();
         pb::Request {

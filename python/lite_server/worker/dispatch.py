@@ -9,6 +9,7 @@ import asyncio
 import logging
 import time
 import traceback
+from dataclasses import replace
 from typing import Any
 
 from lite_server import _json
@@ -458,9 +459,19 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
     # per-item before_decode_request → decode → after_decode_request
     # Missing Content-Type defaults to JSON via .get's default;
     # meta.headers is the read-only Headers class — no mutation.
+    # An item carrying its own wire meta (sequence identity/lifecycle markers)
+    # gets a ctx built from that meta; items without one share the outer batch
+    # meta, exactly as before the per-item field existed. The item uid always
+    # wins as the request id (Rust handle_batch parity): the meta's own
+    # request_id names the logical request, while ctx attribution is per item.
     content_type = meta.headers.get("content-type", "application/json")
     for item in batch.items:
-        ctx = RequestContext(meta=meta, request={}, mode="batch")
+        item_meta = _meta_from_proto(item.meta) if item.HasField("meta") else meta
+        ctx = RequestContext(
+            meta=replace(item_meta, request_id=item.uid),
+            request={},
+            mode="batch",
+        )
         try:
             if _is_json_content_type(content_type):
                 ctx.request = _parse_json_payload(item.data)

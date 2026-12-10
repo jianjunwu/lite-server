@@ -318,6 +318,49 @@ async fn assert_cb_sequence_context_parity(client: &reqwest::Client, base: &str)
     }
 }
 
+/// Triton sequence-lifecycle parity: the KServe `parameters` markers
+/// (`sequence_start` / `sequence_end`, plus `sequence_id`) ride the envelope
+/// meta to the worker wire meta and surface through both echo models' typed
+/// `include_meta` probe — start, middle, end, and a marker-less request each
+/// pin their exact values on both runtimes. The dynamic multi-item batch
+/// case is pinned by the engine/worker-runtime/Python unit tests: with
+/// `max_batch_size` at 1 there is no deterministic way to force two unary
+/// requests into one batch frame here.
+async fn assert_sequence_lifecycle_parity(client: &reqwest::Client, base: &str) {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/sequence_lifecycle.json"))
+        .expect("sequence_lifecycle fixture is valid JSON");
+    let envelope = fixture["envelope"].clone();
+    for case in fixture["cases"].as_array().expect("fixture cases") {
+        let name = case["name"].as_str().expect("case name");
+        let mut body = envelope.clone();
+        // An empty parameters object is omitted: the marker-less case must
+        // not send a parameters key the echo would reflect back.
+        if let Some(parameters) = case["parameters"].as_object().filter(|p| !p.is_empty()) {
+            body["parameters"] = Value::Object(parameters.clone());
+        }
+        for model in ["py_echo", "rust_echo"] {
+            let response = client
+                .post(format!("{base}/v2/models/{model}/infer"))
+                .json(&body)
+                .send()
+                .await
+                .expect("sequence lifecycle request");
+            assert_eq!(
+                response.status(),
+                200,
+                "{model}/{name}: {:?}",
+                response.text().await
+            );
+            let wire: Value = response.json().await.expect("sequence lifecycle JSON");
+            assert_eq!(
+                wire,
+                case["expect"],
+                "{model}/{name} sequence lifecycle diverged"
+            );
+        }
+    }
+}
+
 /// Poll the `include_stream_stats` probe until the close hook has recorded
 /// the last uni-stream's stats.
 async fn poll_stream_stats(client: &reqwest::Client, base: &str, model: &str) -> Value {
@@ -808,7 +851,12 @@ class Model(ChatAPI, CompletionAPI, EmbeddingAPI, LitAPI):
         if x.get("include_config"):
             output["config"] = self._custom
         if x.get("include_meta"):
-            output["sequence_id"] = ctx.meta.headers.get("x-sequence-id")
+            # Typed meta probe (parity: the Rust echo backend echoes the same
+            # ctx.meta fields): the sequence identity and lifecycle markers
+            # come from the wire meta, never from the x-sequence-id header.
+            output["sequence_id"] = ctx.meta.sequence_id
+            output["sequence_start"] = ctx.meta.sequence_start
+            output["sequence_end"] = ctx.meta.sequence_end
             output["header"] = ctx.meta.headers.get("x-parity-meta")
         if x.get("include_stage"):
             # Stage probe (parity: the Rust echo backend echoes ctx.stage);

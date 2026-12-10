@@ -299,6 +299,22 @@ levels = ["C0", "C1", "C3", "C4"]
 exceptions = []
 
 [[capability]]
+id = "sequence_lifecycle"
+# Triton sequence-lifecycle markers: the KServe parameters.sequence_start /
+# sequence_end booleans ride the envelope meta to the worker wire meta and
+# surface through the typed ctx.meta fields (start/middle/end) on both
+# runtimes. The dynamic multi-item batch case is pinned by the engine
+# dispatch and worker-runtime/Python batch mapping unit tests — the e2e
+# harness cannot force two unary requests into one batch frame
+# deterministically (max_batch_size stays 1 so the unary paths are not hidden).
+python = "ctx.meta sequence_id / sequence_start / sequence_end"
+rust = "RequestMeta sequence_id / sequence_start / sequence_end"
+flag = "NONE"
+fixtures = ["sequence_lifecycle"]
+levels = ["C0", "C3", "C4"]
+exceptions = []
+
+[[capability]]
 id = "context_stage_stats"
 # ctx.stage / ctx.stream_stats: the pipeline stage tag is set before each
 # stage runs (error hooks read it), and a uni-stream's chunk/byte totals are

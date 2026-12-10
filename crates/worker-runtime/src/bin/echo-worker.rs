@@ -259,6 +259,8 @@ impl Backend for Echo {
                     "sequence_id".to_string(),
                     json!(ctx.meta.sequence_id.clone()),
                 );
+                object.insert("sequence_start".to_string(), json!(ctx.meta.sequence_start));
+                object.insert("sequence_end".to_string(), json!(ctx.meta.sequence_end));
                 object.insert(
                     "header".to_string(),
                     json!(ctx.meta.headers.get("x-parity-meta")),

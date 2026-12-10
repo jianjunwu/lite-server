@@ -575,7 +575,16 @@ async fn python_and_rust_workers_produce_the_same_openai_wire() {
     assert_eq!(rust["sequence_id"], "seq-42");
     assert_eq!(python["header"], "shared");
     assert_eq!(rust["header"], "shared");
+    assert_eq!(
+        python["sequence_start"],
+        Value::Null,
+        "a native request carries no lifecycle markers"
+    );
     assert_eq!(python, rust, "sequence/meta wire diverged");
+
+    // Triton sequence-lifecycle markers: start/middle/end through the KServe
+    // parameters, pinned by the shared fixture on both runtimes.
+    assert_sequence_lifecycle_parity(&client, &base).await;
 
     // Native stream: ordered chunks.
     let python = stream(

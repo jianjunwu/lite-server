@@ -181,6 +181,18 @@ def _meta_from_proto(meta_pb) -> RequestMeta:
     deadline_unix_ns = (
         meta_pb.deadline_unix_ns if meta_pb.HasField("deadline_unix_ns") else None
     )
+    # The sequence fields are optional on the wire and mapped by presence:
+    # an explicit sequence_start=False is a real value (not-a-boundary) and
+    # must survive as False, not collapse into None.
+    sequence_id = (
+        meta_pb.sequence_id if meta_pb.HasField("sequence_id") else None
+    )
+    sequence_start = (
+        meta_pb.sequence_start if meta_pb.HasField("sequence_start") else None
+    )
+    sequence_end = (
+        meta_pb.sequence_end if meta_pb.HasField("sequence_end") else None
+    )
     return RequestMeta(
         route=meta_pb.route,
         headers=Headers(dict(meta_pb.headers)),
@@ -190,6 +202,9 @@ def _meta_from_proto(meta_pb) -> RequestMeta:
         method=meta_pb.method or "POST",
         query=dict(meta_pb.query),
         deadline_unix_ns=deadline_unix_ns,
+        sequence_id=sequence_id,
+        sequence_start=sequence_start,
+        sequence_end=sequence_end,
     )
 
 

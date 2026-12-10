@@ -27,9 +27,17 @@ impl<B: Backend> RuntimeState<B> {
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
         for (index, item) in batch.items.iter().enumerate() {
+            // An item carrying its own wire meta (sequence identity/lifecycle
+            // markers) builds its ctx from that meta; items without one inherit
+            // the outer batch meta (Python `_handle_batch` parity). The item
+            // uid always wins as the request id — meta from the core names the
+            // logical request, the worker attributes per item.
             let meta = RequestMeta {
                 request_id: item.uid.clone(),
-                ..base.clone()
+                ..match item.meta.as_ref() {
+                    Some(item_meta) => request_meta(&self.config, Some(item_meta)),
+                    None => base.clone(),
+                }
             };
             // The item ctx exists before the body parse so a malformed item
             // can still drive on_error with its own context (Python

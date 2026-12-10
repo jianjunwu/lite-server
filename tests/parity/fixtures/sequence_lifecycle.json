@@ -1,0 +1,71 @@
+{
+  "id": "sequence_lifecycle",
+  "kind": "http",
+  "capability": "sequence_lifecycle",
+  "comment": "Triton sequence-lifecycle markers: the KServe parameters.sequence_start / sequence_end booleans ride the envelope meta to the worker wire meta and surface through the echo models' typed include_meta probe (ctx.meta.sequence_id / sequence_start / sequence_end), never through the x-sequence-id header. start/middle/end each pin their own marker values on both runtimes. The dynamic multi-item batch case (two sequenced unary requests merged into one batch frame, each carrying its own meta) is pinned by the engine dispatch test batch_items_carry_only_their_own_sequence_meta and the worker-runtime/Python batch mapping tests: the e2e harness has no deterministic way to force two unary requests into one batch (max_batch_size stays 1 so the CB/unary paths are not hidden).",
+  "envelope": {
+    "inputs": [{"name": "input", "shape": [1], "datatype": "INT64", "data": [1]}],
+    "include_meta": true
+  },
+  "cases": [
+    {
+      "name": "start",
+      "parameters": {"sequence_id": "seq-k", "sequence_start": true},
+      "expect": {
+        "output": {
+          "inputs": [{"name": "input", "shape": [1], "datatype": "INT64", "data": [1]}],
+          "include_meta": true,
+          "parameters": {"sequence_id": "seq-k", "sequence_start": true}
+        },
+        "sequence_id": "seq-k",
+        "sequence_start": true,
+        "sequence_end": null,
+        "header": null
+      }
+    },
+    {
+      "name": "middle",
+      "parameters": {"sequence_id": "seq-k"},
+      "expect": {
+        "output": {
+          "inputs": [{"name": "input", "shape": [1], "datatype": "INT64", "data": [1]}],
+          "include_meta": true,
+          "parameters": {"sequence_id": "seq-k"}
+        },
+        "sequence_id": "seq-k",
+        "sequence_start": null,
+        "sequence_end": null,
+        "header": null
+      }
+    },
+    {
+      "name": "end",
+      "parameters": {"sequence_id": "seq-k", "sequence_end": true},
+      "expect": {
+        "output": {
+          "inputs": [{"name": "input", "shape": [1], "datatype": "INT64", "data": [1]}],
+          "include_meta": true,
+          "parameters": {"sequence_id": "seq-k", "sequence_end": true}
+        },
+        "sequence_id": "seq-k",
+        "sequence_start": null,
+        "sequence_end": true,
+        "header": null
+      }
+    },
+    {
+      "name": "unsequenced",
+      "parameters": {},
+      "expect": {
+        "output": {
+          "inputs": [{"name": "input", "shape": [1], "datatype": "INT64", "data": [1]}],
+          "include_meta": true
+        },
+        "sequence_id": null,
+        "sequence_start": null,
+        "sequence_end": null,
+        "header": null
+      }
+    }
+  ]
+}

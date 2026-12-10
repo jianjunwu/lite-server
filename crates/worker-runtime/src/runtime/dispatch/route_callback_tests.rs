@@ -52,12 +52,23 @@ impl Backend for RouteProbe {
     async fn predict(
         &self,
         input: Self::Input,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
     ) -> Result<StageOutcome<Self::Output>, BackendError> {
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
             return Err(BackendError::model_error(422, "predict rejected")
                 .with_code("rejected")
                 .with_headers(Self::reject_headers()));
+        }
+        if input.get("include_meta").and_then(Value::as_bool).unwrap_or(false) {
+            // Typed sequence-meta echo probe (Python echo-model parity):
+            // the batch meta tests pin that each item's ctx sees its own
+            // wire meta, with the item uid always winning as request id.
+            return Ok(StageOutcome::Value(json!({
+                "request_id": ctx.meta.request_id,
+                "sequence_id": ctx.meta.sequence_id,
+                "sequence_start": ctx.meta.sequence_start,
+                "sequence_end": ctx.meta.sequence_end,
+            })));
         }
         Ok(StageOutcome::Value(input))
     }

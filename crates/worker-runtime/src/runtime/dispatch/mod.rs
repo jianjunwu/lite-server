@@ -453,8 +453,12 @@ fn request_meta(
         deadline_unix_ns: meta.and_then(|m| m.deadline_unix_ns),
         sequence_id: meta.and_then(|m| m.sequence_id.clone()),
         operation: meta.and_then(|m| m.operation.clone()),
-        sequence_start: None,
-        sequence_end: None,
+        // Triton sequence-lifecycle markers: presence on the wire is the
+        // signal (an explicit `false` means not-a-boundary, not absent).
+        // Admission/finalization semantics stay core-side; the runtime only
+        // carries them into the backend's view of the request.
+        sequence_start: meta.and_then(|m| m.sequence_start),
+        sequence_end: meta.and_then(|m| m.sequence_end),
     }
 }
 
@@ -1027,55 +1031,7 @@ mod tests {
     use worker_backend::StageOutcome;
 
     include!("cb_loop_tests.rs");
-
-    #[test]
-    fn request_meta_projects_every_wire_field() {
-        let mut headers = HashMap::new();
-        headers.insert("traceparent".to_string(), "00-abc-def-01".to_string());
-        let mut query = HashMap::new();
-        query.insert("q".to_string(), "1".to_string());
-        let mut path_params = HashMap::new();
-        path_params.insert("model".to_string(), "echo".to_string());
-        let raw = pb::RequestMeta {
-            request_id: "req-1".to_string(),
-            route: "/v2/models/echo/infer".to_string(),
-            headers,
-            client_ip: "127.0.0.1".to_string(),
-            timestamp_ns: 42,
-            method: "PATCH".to_string(),
-            query,
-            path_params,
-            sequence_id: Some("seq-7".to_string()),
-            deadline_unix_ns: Some(1234),
-            operation: Some("chat".to_string()),
-            ..Default::default()
-        };
-        let config = worker_sdk::context::WorkerConfig {
-            model: "echo".to_string(),
-            version: Some("1".to_string()),
-            ..Default::default()
-        };
-
-        let meta = request_meta(&config, Some(&raw));
-        assert_eq!(meta.request_id, "req-1");
-        assert_eq!(meta.model, "echo");
-        assert_eq!(meta.version.as_deref(), Some("1"));
-        assert_eq!(meta.route, "/v2/models/echo/infer");
-        assert_eq!(
-            meta.headers.get("traceparent"),
-            Some("00-abc-def-01"),
-            "traceparent must ride the header map"
-        );
-        assert_eq!(meta.method, Method::Patch);
-        assert_eq!(meta.query.get("q").map(String::as_str), Some("1"));
-        assert_eq!(
-            meta.path_params.get("model").map(String::as_str),
-            Some("echo")
-        );
-        assert_eq!(meta.sequence_id.as_deref(), Some("seq-7"));
-        assert_eq!(meta.deadline_unix_ns, Some(1234));
-        assert_eq!(meta.operation.as_deref(), Some("chat"));
-    }
+    include!("meta_tests.rs");
 
     #[test]
     fn json_content_types_match_the_core_rule() {

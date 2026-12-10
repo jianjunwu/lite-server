@@ -90,6 +90,17 @@ class RequestMeta:
     # check it cooperatively to stop at the deadline; the framework also checks
     # it in the streaming consume loop. None = unbounded (behavior unchanged).
     deadline_unix_ns: Optional[int] = None
+    # Typed sequence affinity: the normalized sequence id from the wire meta
+    # (HTTP x-sequence-id / KServe parameters.sequence_id / gRPC field), or
+    # None when the request carries no sequence. Batch items get their own
+    # meta, so one item's sequence never leaks into a batchmate's view.
+    sequence_id: Optional[str] = None
+    # Triton sequence-lifecycle markers from the KServe unary
+    # parameters.sequence_start / sequence_end booleans. None = the request
+    # is not a sequence boundary; an explicit False means not-a-boundary,
+    # which differs from the marker being absent on the wire.
+    sequence_start: Optional[bool] = None
+    sequence_end: Optional[bool] = None
 
     def __post_init__(self) -> None:
         # Coerce a plain dict into the declared Headers type at the single
