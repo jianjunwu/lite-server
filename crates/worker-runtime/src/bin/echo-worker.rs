@@ -389,14 +389,32 @@ impl Backend for Echo {
         input: Self::Input,
         _ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
-        // `{"chunks": n}` controls the count; the default is 3.
+        // `{"chunks": n}` controls the count; the default is 3. An optional
+        // `chunk_delay_ms` paces the generator so a core-side first_chunk
+        // cancel deterministically lands mid-stream on an otherwise instant
+        // generator (test probe; production shapes omit it).
         let count = input
             .get("chunks")
             .and_then(Value::as_u64)
             .unwrap_or(3)
             .min(1024) as usize;
-        Box::pin(futures::stream::iter(
-            (0..count).map(move |index| Ok(json!({ "chunk": index }))),
+        let delay = input
+            .get("chunk_delay_ms")
+            .and_then(Value::as_u64)
+            .map(std::time::Duration::from_millis);
+        Box::pin(futures::stream::unfold(
+            (0usize, count, delay),
+            move |(index, count, delay)| async move {
+                if index >= count {
+                    return None;
+                }
+                if index > 0 {
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                Some((Ok(json!({ "chunk": index })), (index + 1, count, delay)))
+            },
         ))
     }
 

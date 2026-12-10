@@ -67,7 +67,7 @@ fn next_test_port() -> u16 {
     p
 }
 
-fn unique_repo(model: &str, extra_config: &str) -> PathBuf {
+fn unique_repo(model: &str, extra_config: &str, warmup_body: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -79,7 +79,7 @@ fn unique_repo(model: &str, extra_config: &str) -> PathBuf {
     let version_dir = repo.join(model).join("1");
     std::fs::create_dir_all(version_dir.join("bin")).unwrap();
     std::fs::create_dir_all(version_dir.join("warmup")).unwrap();
-    std::fs::write(version_dir.join("warmup/input.json"), "{\"input\": 1}\n").unwrap();
+    std::fs::write(version_dir.join("warmup/input.json"), warmup_body).unwrap();
     std::fs::write(version_dir.join("worker.toml"), "name = \"echo\"\n").unwrap();
     // Only emit a default when the caller did not override it: duplicate
     // YAML keys are a parse error.
@@ -208,9 +208,16 @@ async fn wait_model_ready(base: &str, model: &str) {
     panic!("model {model} did not become ready");
 }
 
-async fn boot_with(model: &str, extra_config: &str) -> (TestServer, String, PathBuf) {
+/// Default dummy warmup body for models that do not customize it.
+const DEFAULT_WARMUP_BODY: &str = "{\"input\": 1}\n";
+
+async fn boot_with_warmup(
+    model: &str,
+    extra_config: &str,
+    warmup_body: &str,
+) -> (TestServer, String, PathBuf) {
     let port = next_test_port();
-    let repo = unique_repo(model, extra_config);
+    let repo = unique_repo(model, extra_config, warmup_body);
     let server = start_server(&[
         "--port",
         &port.to_string(),
@@ -236,6 +243,10 @@ async fn boot_with(model: &str, extra_config: &str) -> (TestServer, String, Path
     (server, base, repo)
 }
 
+async fn boot_with(model: &str, extra_config: &str) -> (TestServer, String, PathBuf) {
+    boot_with_warmup(model, extra_config, DEFAULT_WARMUP_BODY).await
+}
+
 async fn boot(model: &str) -> (TestServer, String) {
     let (server, base, _repo) = boot_with(model, "").await;
     (server, base)
@@ -244,7 +255,7 @@ async fn boot(model: &str) -> (TestServer, String) {
 async fn boot_with_grpc(model: &str, extra_config: &str) -> (TestServer, String, u16) {
     let port = next_test_port();
     let grpc_port = next_test_port();
-    let repo = unique_repo(model, extra_config);
+    let repo = unique_repo(model, extra_config, DEFAULT_WARMUP_BODY);
     let server = start_server(&[
         "--port",
         &port.to_string(),
@@ -872,6 +883,110 @@ async fn rust_worker_reruns_full_warmup_after_respawn() {
         Some(3),
         "one client inference must add exactly one predict after re-warm: {state}"
     );
+
+    drop(server);
+}
+
+async fn lifecycle_state(base: &str, model: &str) -> Value {
+    reqwest::Client::new()
+        .get(format!("{base}/v2/models/{model}/echo/lifecycle"))
+        .send()
+        .await
+        .expect("lifecycle route request")
+        .json()
+        .await
+        .expect("lifecycle route JSON")
+}
+
+/// Poll the lifecycle route until `stream_closes` reaches `expected`. The
+/// worker's close callback fires after the engine may already report Ready
+/// (the first_chunk cancel in particular races the ready transition), so the
+/// exact execution count is a convergence, not a single read.
+async fn wait_stream_closes(base: &str, model: &str, expected: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let lifecycle = lifecycle_state(base, model).await;
+        if lifecycle["stream_closes"].as_u64() == Some(expected) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stream warmup never reached {expected} closes: {lifecycle}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Shared assertions for a streaming-warmup model: exactly `iterations`
+/// stream sessions ran before serving (one close per session, and no client
+/// stream ever reaches this model), and the `completion` mode discriminates
+/// cancel from drain — the paced echo stream (3 chunks, 50 ms apart) lets a
+/// `first_chunk` cancel deterministically land mid-stream (last closed
+/// stream: 1 chunk) while `drain` consumes all 3.
+async fn assert_stream_warmup(base: &str, model: &str, expected_chunks: u64) {
+    wait_stream_closes(base, model, 2).await;
+
+    // The unary probe echoes the last closed stream's stats. Warmup dummies
+    // never touch `predict`, so the two counters stay cleanly separated.
+    let (status, body) = infer_json(
+        base,
+        model,
+        json!({"input": 3, "include_stream_stats": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["output"], json!(6));
+    assert_eq!(
+        body["stream_stats"]["chunks"],
+        json!(expected_chunks),
+        "last warmup stream must record {expected_chunks} chunk(s): {body}"
+    );
+
+    let state = predict_state(base, model).await;
+    assert_eq!(
+        state["predicts"],
+        json!(1),
+        "only the unary probe reached predict: {state}"
+    );
+    let lifecycle = lifecycle_state(base, model).await;
+    assert_eq!(
+        lifecycle["stream_closes"],
+        json!(2),
+        "no extra stream sessions after warmup: {lifecycle}"
+    );
+}
+
+/// Dummy warmup body shared by both stream-warmup tests: the generator
+/// paces chunks 50 ms apart so the core's `first_chunk` cancel has a
+/// deterministic window to land mid-stream.
+const PACED_WARMUP_BODY: &str = "{\"input\": 1, \"chunk_delay_ms\": 50}\n";
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_stream_warmup_first_chunk_cancels_after_first_frame() {
+    let (server, base, _repo) = boot_with_warmup(
+        "rust_swarmup_first_chunk",
+        "stream: true\npolicies:\n  warmup:\n    enabled: true\n    samples:\n      - input_ref: warmup/input.json\n        iterations: 2\n        mode: stream\n        completion: first_chunk\n",
+        PACED_WARMUP_BODY,
+    )
+    .await;
+
+    assert_stream_warmup(&base, "rust_swarmup_first_chunk", 1).await;
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_stream_warmup_drain_consumes_to_done() {
+    let (server, base, _repo) = boot_with_warmup(
+        "rust_swarmup_drain",
+        "stream: true\npolicies:\n  warmup:\n    enabled: true\n    samples:\n      - input_ref: warmup/input.json\n        iterations: 2\n        mode: stream\n        completion: drain\n",
+        PACED_WARMUP_BODY,
+    )
+    .await;
+
+    assert_stream_warmup(&base, "rust_swarmup_drain", 3).await;
 
     drop(server);
 }
