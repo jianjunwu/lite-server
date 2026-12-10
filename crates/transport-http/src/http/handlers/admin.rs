@@ -52,13 +52,20 @@ pub async fn v2_server_metadata_handler() -> Json<Value> {
 async fn model_metadata_impl(state: &AppState, model_name: &str) -> Result<Json<Value>, AppError> {
     crate::validation::model_id(model_name)?;
     let meta = state.admin().model_metadata(model_name)?;
-    Ok(Json(json!({
+    Ok(render_model_metadata(meta))
+}
+
+/// Shared wire shape for the bare and versioned metadata paths: KServe
+/// requires name/versions/platform/inputs/outputs; `state` is not a spec
+/// field and is not returned.
+fn render_model_metadata(meta: crate::application::admin::ModelMetadata) -> Json<Value> {
+    Json(json!({
         "name": meta.name,
         "versions": meta.versions,
         "platform": model_type_to_platform(&meta.model_type),
         "inputs": meta.declared.inputs,
         "outputs": meta.declared.outputs,
-    })))
+    }))
 }
 
 /// # Errors
@@ -72,7 +79,9 @@ pub async fn model_metadata_handler(
 }
 
 /// Versioned model metadata (the spec path includes the optional versions
-/// segment).
+/// segment). The requested version supplies platform/inputs/outputs even
+/// when it is not the active one; `versions` still lists every loaded
+/// version.
 ///
 /// # Errors
 /// Returns `AppError::Validation` when the model name or version is invalid,
@@ -84,17 +93,10 @@ pub async fn model_metadata_version_handler(
 ) -> Result<Json<Value>, ApiError> {
     crate::validation::model_id(&model_name)?;
     crate::validation::version_id(&version)?;
-    if !state.admin().has_version(&model_name, &version) {
-        Err(AppError::ModelNotFound(format!("{model_name}/{version}")))?;
-    }
-    let json = model_metadata_impl(&state, &model_name).await?;
-    // The requested version must exist in the versions list (versioned path
-    // semantics)
-    let versions = json["versions"].as_array().cloned().unwrap_or_default();
-    if !versions.iter().any(|v| v == &json!(version)) {
-        Err(AppError::ModelNotFound(format!("{model_name}/{version}")))?;
-    }
-    Ok(json)
+    let meta = state
+        .admin()
+        .model_metadata_versioned(&model_name, &version)?;
+    Ok(render_model_metadata(meta))
 }
 
 // ===== List Models =====

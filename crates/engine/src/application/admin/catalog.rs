@@ -155,6 +155,34 @@ impl AdminUseCase {
         })
     }
 
+    /// Versioned variant of [`AdminUseCase::model_metadata`]: the
+    /// requested version supplies `model_type` and `declared` even when
+    /// it is not the active one, while `versions` still lists every
+    /// loaded version. Errors `ModelNotFound` when the version is not
+    /// loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::ModelNotFound`] when the requested version of
+    /// the model is not loaded.
+    pub fn model_metadata_versioned(
+        &self,
+        model_name: &str,
+        version: &str,
+    ) -> Result<ModelMetadata, AppError> {
+        let versions = self.registry.list_versions(model_name);
+        let requested = self
+            .registry
+            .get(model_name, Some(version))
+            .ok_or_else(|| AppError::ModelNotFound(format!("{model_name}/{version}")))?;
+        Ok(ModelMetadata {
+            name: model_name.to_string(),
+            versions: versions.iter().map(|mv| mv.version.to_string()).collect(),
+            model_type: requested.model_type.clone(),
+            declared: requested.metadata.clone().unwrap_or_default(),
+        })
+    }
+
     /// Whether an explicit (model, version) is loaded — the versioned
     /// metadata path's existence gate.
     #[must_use]

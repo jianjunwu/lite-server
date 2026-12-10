@@ -70,6 +70,44 @@ async fn model_metadata_version_handler_returns_declared_tensors() {
 }
 
 #[tokio::test]
+async fn model_metadata_version_handler_follows_the_requested_version() {
+    let state = super::audit_tests::test_state("meta_req_ver");
+    state.registry.mark_ready("meta_req_ver", "1").unwrap();
+    state.registry.mark_ready("meta_req_ver", "2").unwrap();
+    assert!(state
+        .registry
+        .activate_version("meta_req_ver", "2")
+        .unwrap());
+    let mut standby = declared();
+    standby.inputs[0].name = "standby_input".to_string();
+    state
+        .registry
+        .record_worker_metadata("meta_req_ver", "1", standby);
+    state
+        .registry
+        .record_worker_metadata("meta_req_ver", "2", declared());
+    let Json(body) = model_metadata_version_handler(
+        State(state),
+        Path(("meta_req_ver".to_string(), "1".to_string())),
+    )
+    .await
+    .unwrap();
+    // The requested (inactive) version's own declaration wins over the
+    // active version's.
+    assert_eq!(body["inputs"][0]["name"], "standby_input");
+    assert_eq!(body["outputs"][0]["name"], "output");
+    // The full versions list is preserved regardless of the request.
+    let mut versions: Vec<String> = body["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    versions.sort();
+    assert_eq!(versions, vec!["1".to_string(), "2".to_string()]);
+}
+
+#[tokio::test]
 async fn model_metadata_prefers_the_active_versions_declaration() {
     let state = super::audit_tests::test_state("meta_active");
     state.registry.mark_ready("meta_active", "1").unwrap();
