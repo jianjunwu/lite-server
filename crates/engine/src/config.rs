@@ -1024,7 +1024,8 @@ pub struct WarmupSample {
     pub iterations: u32,
     /// Target route. Default `/predict` = the inference pipeline via the
     /// queue; any other absolute path is dispatched as a RouteCall directly
-    /// to the pinned worker (custom `@route` handlers).
+    /// to the pinned worker (custom `@route` handlers), preferring POST when
+    /// declared and otherwise using the route's first declared method.
     pub route: String,
     /// Extra request headers carried on the sample's RequestMeta.
     pub headers: std::collections::HashMap<String, String>,

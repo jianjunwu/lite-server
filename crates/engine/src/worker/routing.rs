@@ -49,6 +49,24 @@ impl WorkerManager {
     }
 }
 
+/// Pick the dispatch method for a route-call warmup sample: POST first for
+/// multi-method routes (preserves the legacy probe behavior), otherwise the
+/// first declaration. An undeclared path keeps the POST default — the worker
+/// answers it with a 404 that fails the sample loudly.
+pub(crate) fn select_warmup_route_method(decls: &[RouteDecl], route: &str) -> String {
+    decls
+        .iter()
+        .find(|decl| decl.route == route)
+        .and_then(|decl| {
+            decl.methods
+                .iter()
+                .find(|method| method.as_str() == "POST")
+                .or_else(|| decl.methods.first())
+                .cloned()
+        })
+        .unwrap_or_else(|| "POST".to_string())
+}
+
 /// Pick a random worker index.
 pub fn pick_worker_random(num_workers: usize) -> usize {
     use rand::Rng;
@@ -351,6 +369,44 @@ mod tests {
     }
 
     // ===== route table tests =====
+
+    fn decl(route: &str, methods: &[&str]) -> RouteDecl {
+        RouteDecl {
+            route: route.to_string(),
+            methods: methods.iter().map(|method| method.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn warmup_route_method_uses_the_declared_get() {
+        let decls = vec![decl("/status", &["GET"])];
+        assert_eq!(select_warmup_route_method(&decls, "/status"), "GET");
+    }
+
+    #[test]
+    fn warmup_route_method_prefers_post_on_multi_method_routes() {
+        for methods in [&["GET", "POST"][..], &["POST", "GET"][..]] {
+            let decls = vec![decl("/form", methods)];
+            assert_eq!(
+                select_warmup_route_method(&decls, "/form"),
+                "POST",
+                "POST must win for {methods:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn warmup_route_method_falls_back_to_first_declaration() {
+        let decls = vec![decl("/put", &["PUT"])];
+        assert_eq!(select_warmup_route_method(&decls, "/put"), "PUT");
+    }
+
+    #[test]
+    fn warmup_route_method_defaults_to_post_for_undeclared_paths() {
+        let decls = vec![decl("/status", &["GET"])];
+        assert_eq!(select_warmup_route_method(&decls, "/no_such_route"), "POST");
+        assert_eq!(select_warmup_route_method(&[], "/status"), "POST");
+    }
 
     #[tokio::test]
     async fn test_route_table_upsert_get_clear_and_reserved_skip() {

@@ -20,11 +20,9 @@ use crate::registry::types::*;
 use crate::streaming::StreamCancelGuard;
 use crate::transport::zmq::WorkerZmqClient;
 use crate::worker::protocol::*;
-use crate::worker::warmup_fallback_budget;
+use crate::worker::{select_warmup_route_method, warmup_fallback_budget};
 use futures::StreamExt;
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -1528,13 +1526,18 @@ impl WorkerManager {
             version,
             uuid::Uuid::new_v4()
         );
+        // The worker matches method + path, so dispatch with the route's
+        // declared method; undeclared paths keep the POST default and fail
+        // loudly with 404.
+        let routes = self.get_routes(model_name, version).await;
+        let method = select_warmup_route_method(&routes, &sample.route);
         let timestamp_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
         let meta = liteserver_proto::liteserver::RequestMeta {
             route: sample.route.clone(),
-            method: "POST".to_string(),
+            method,
             request_id: uid.clone(),
             client_ip: "127.0.0.1".to_string(),
             timestamp_ns,
@@ -4515,8 +4518,9 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// A sample may target a custom @route — the handler runs (its lazy
-    /// state initialized) BEFORE the version goes Ready.
+    /// A sample may target a custom @route — including a GET-only handler,
+    /// which must receive its declared method rather than the legacy POST
+    /// probe — and the handler runs BEFORE the version goes Ready.
     #[cfg(unix)]
     #[tokio::test]
     async fn warmup_custom_route_is_exercised() {
@@ -4540,7 +4544,7 @@ class TestAPI(LitAPI):
     def encode_response(self, output):
         return output
 
-    @route.post("/warm_route")
+    @route.get("/warm_route")
     def warm_route(self, ctx):
         with open({marker:?}, "a") as f:
             f.write("r\n")

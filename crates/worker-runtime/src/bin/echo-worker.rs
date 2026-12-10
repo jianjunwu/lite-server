@@ -58,6 +58,11 @@ struct Echo {
     /// Rust-only `/echo/predicts` route so e2e tests can assert exact warmup
     /// execution counts before and after readiness.
     predicts: std::sync::atomic::AtomicU64,
+    /// Incremented by every `/echo/status` route call. Served on the
+    /// Rust-only `/echo/predicts` route so e2e tests can assert exact
+    /// custom-route warmup counts without the counted route doubling as the
+    /// observation channel.
+    status_hits: std::sync::atomic::AtomicU64,
     /// Stats of the last closed uni-stream, recorded by the stream-close
     /// callback and echoed by the `include_stream_stats` probe (Python
     /// parity: the echo model's `Audit.last_stream_stats`).
@@ -575,6 +580,8 @@ impl Backend for Echo {
     ) -> Result<RouteResponse, BackendError> {
         match (request.method, request.path.as_str()) {
             (Method::Get, "/echo/status") => {
+                self.status_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let response = WorkerResponse::json(&json!({"status": "ok"}))
                     .map_err(|error| BackendError::internal(error.to_string()))?;
                 Ok(RouteResponse::Unary(response))
@@ -593,6 +600,7 @@ impl Backend for Echo {
             (Method::Get, "/echo/predicts") => {
                 let response = WorkerResponse::json(&json!({
                     "predicts": self.predicts.load(std::sync::atomic::Ordering::SeqCst),
+                    "status_hits": self.status_hits.load(std::sync::atomic::Ordering::SeqCst),
                     // Process identity: lets e2e tests detect a respawned
                     // replacement deterministically instead of inferring it
                     // from timing.

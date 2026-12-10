@@ -615,7 +615,8 @@ policies:
       - input_ref: warmup/batch1.json   # dummy request-body JSON, relative to the model dir
         iterations: 3            #   dummy inferences for this sample (default 1)
         route: /predict          #   target route (default /predict); any other absolute path
-                                 #   invokes a custom @route handler directly on the pinned worker
+                                 #   invokes a custom @route handler directly on the pinned worker,
+                                 #   preferring POST when declared, otherwise the first declared method
         headers: {}              #   extra request headers carried on this sample
         mode: unary              #   unary (default) | stream (uni-stream via StreamOpen)
         completion: first_chunk  #   stream only: first_chunk (default; cancel after the first

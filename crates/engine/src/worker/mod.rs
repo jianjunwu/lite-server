@@ -13,6 +13,7 @@ pub mod stream_port;
 mod win_job;
 
 pub use hooks::execute_hook;
+pub(crate) use routing::select_warmup_route_method;
 pub use routing::{pick_streaming_worker, PickError};
 pub use routing::{pick_worker_random, pick_worker_skip_ejected};
 

@@ -522,7 +522,8 @@ policies:
       - input_ref: warmup/batch1.json   # dummy 请求体 JSON 路径，相对模型目录
         iterations: 3            #   该样本的 dummy 推理次数（默认 1）
         route: /predict          #   目标路由（默认 /predict）；其他绝对路径 = 在 pin 的
-                                 #   worker 上直接调用自定义 @route handler
+                                 #   worker 上直接调用自定义 @route handler；声明了 POST 时优先
+                                 #   使用 POST，否则使用首个声明的方法
         headers: {}              #   该样本携带的额外请求头
         mode: unary              #   unary（默认）| stream（经 StreamOpen 的 uni-stream）
         completion: first_chunk  #   仅 stream：first_chunk（默认；首 chunk 后取消，成本有界）
