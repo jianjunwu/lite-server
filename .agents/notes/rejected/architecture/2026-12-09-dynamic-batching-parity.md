@@ -1,6 +1,6 @@
 # Agent Note: Dynamic batching parity evaluation
 
-Status: proposed
+Status: rejected — no concrete Triton migration requirement justifies a standalone scheduler parity evaluation
 
 ## Problem
 
