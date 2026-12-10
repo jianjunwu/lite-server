@@ -12,6 +12,7 @@
 //! capacity cap (`server.max_sequences`); a 60s background sweep reaps expired
 //! entries (see `LiteServer::run`).
 
+use crate::sequence_lifecycle::SequenceLifecycle;
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +29,7 @@ pub fn normalize_sequence_id(seq: Option<&str>) -> Option<&str> {
 /// TTL + LRU capacity. Per-process (multi-instance routing is not shared).
 pub struct SequenceRegistry {
     map: DashMap<Arc<str>, SequenceEntry>,
+    lifecycle: Arc<SequenceLifecycle>,
     ttl: Duration,
     max_entries: usize,
 }
@@ -44,9 +46,15 @@ impl SequenceRegistry {
     pub fn new(ttl: Duration, max_entries: usize) -> Self {
         Self {
             map: DashMap::new(),
+            lifecycle: Arc::new(SequenceLifecycle::new(ttl, max_entries)),
             ttl,
             max_entries: max_entries.max(1),
         }
+    }
+
+    /// Lifecycle state machine sharing this registry's TTL and capacity.
+    pub fn lifecycle(&self) -> &Arc<SequenceLifecycle> {
+        &self.lifecycle
     }
 
     /// Record (or refresh) the worker that served `sequence_id` for
@@ -105,7 +113,7 @@ impl SequenceRegistry {
     /// by oldest `last_used`. Returns the number removed.
     pub fn cleanup(&self) -> usize {
         let now = Instant::now();
-        let mut removed = 0;
+        let mut removed = self.lifecycle.cleanup();
         self.map.retain(|_, e| {
             let keep = now.duration_since(e.last_used) < self.ttl;
             if !keep {
@@ -212,6 +220,31 @@ mod tests {
         assert_eq!(reg.len(), 2);
         assert_eq!(reg.lookup("a", "m", "v1"), Some(0));
         assert_eq!(reg.lookup("b", "m", "v1"), Some(1));
+    }
+
+    #[test]
+    fn lifecycle_is_shared_and_counted_in_cleanup() {
+        use crate::sequence_lifecycle::SequenceRequest;
+        let reg = SequenceRegistry::new(Duration::from_millis(1), 4);
+        let lc = reg.lifecycle().clone();
+        let start = lc
+            .admit(&SequenceRequest {
+                model: "m",
+                version: "v1",
+                sequence_id: Some("s1"),
+                start: true,
+                end: false,
+            })
+            .unwrap()
+            .expect("start reservation");
+        start.success();
+        // Lifecycle entries live outside the affinity map.
+        assert_eq!(reg.len(), 0);
+        assert_eq!(lc.len(), 1);
+        std::thread::sleep(Duration::from_millis(8));
+        // cleanup() reaps expired lifecycle entries into its removed count.
+        assert_eq!(reg.cleanup(), 1);
+        assert!(lc.is_empty());
     }
 
     #[test]
