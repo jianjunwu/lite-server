@@ -2971,15 +2971,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(download_tmp)]
     async fn download_model_full_packs_fresh_when_no_artifact() {
         // No retained artifact anywhere → the version dir is packed into a
         // temp .lma and streamed; the stream must reassemble into a package
         // that unpacks back to the original tree (round-trip), and the
         // terminal frame must describe exactly those bytes. (Temp-dir
-        // cleanup itself is unit-tested via DownloadCleanup in files.rs;
-        // asserting against the shared global temp here would race parallel
-        // tests.)
+        // cleanup itself is unit-tested in engine's downloads tests; the
+        // pack temp root here is a UUID-named dir in the system temp.)
         let repo = unique_repo("fresh-pack");
         make_disk_version(&repo, "mymodel", "1").await;
         let (port, shutdown_tx, _handle) = spawn_admin_grpc_server_with_repo(

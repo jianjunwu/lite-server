@@ -39,6 +39,8 @@ pub mod genai_attrs;
 use crate::config::TelemetryConfig;
 // Re-exported so transport adapters can name `extract_*` return types without
 // a direct opentelemetry dependency.
+use once_cell::sync::OnceCell;
+use opentelemetry::metrics::{Counter, Histogram};
 pub use opentelemetry::Context;
 use std::collections::HashMap;
 
@@ -215,8 +217,7 @@ pub fn inject(headers: &mut HashMap<String, String>) {
 /// so that — once the SDK populates exemplar reservoirs — the data point carries a
 /// trace_id (metrics→trace jump). Overlay on the prometheus pipeline; no-op when
 /// telemetry is off (the global meter is a no-op).
-static REQUEST_DURATION: once_cell::sync::OnceCell<opentelemetry::metrics::Histogram<f64>> =
-    once_cell::sync::OnceCell::new();
+static REQUEST_DURATION: OnceCell<Histogram<f64>> = OnceCell::new();
 
 pub fn record_request_duration(status_family: &str, seconds: f64) {
     use opentelemetry::KeyValue;
@@ -607,17 +608,62 @@ mod otel {
 #[cfg(feature = "telemetry")]
 pub use otel::{init, shutdown};
 
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! Test-only restoration of the process-global OTel propagator and meter
+    //! provider. Production `init`/`shutdown` intentionally leave the global
+    //! handles installed; unit tests that install them must restore the prior
+    //! state so parallel no-op-propagator tests stay isolated.
+    use opentelemetry::metrics::{Meter, MeterProvider};
+    use opentelemetry::trace::noop::NoopTextMapPropagator;
+    use std::sync::Arc;
+
+    struct SharedMeterProvider(Arc<dyn MeterProvider + Send + Sync>);
+
+    impl MeterProvider for SharedMeterProvider {
+        fn meter_with_scope(&self, scope: opentelemetry::InstrumentationScope) -> Meter {
+            self.0.meter_with_scope(scope)
+        }
+    }
+
+    pub(crate) struct OtelGlobalsGuard {
+        previous_meter: Arc<dyn MeterProvider + Send + Sync>,
+    }
+
+    impl OtelGlobalsGuard {
+        pub(crate) fn capture() -> Self {
+            let previous_meter = opentelemetry::global::meter_provider();
+            Self { previous_meter }
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    fn clear_slot<T>(slot: &std::sync::RwLock<Option<T>>) {
+        *slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    impl Drop for OtelGlobalsGuard {
+        fn drop(&mut self) {
+            opentelemetry::global::set_text_map_propagator(NoopTextMapPropagator::new());
+            opentelemetry::global::set_meter_provider(SharedMeterProvider(
+                self.previous_meter.clone(),
+            ));
+            #[cfg(feature = "telemetry")]
+            {
+                clear_slot(&super::otel::TRACER_PROVIDER);
+                clear_slot(&super::otel::METER_PROVIDER);
+            }
+        }
+    }
+}
+
 /// OTel streaming mirror recording — no-op safe (without an SDK or with
 /// telemetry off, the global meter is a no-op, so calls cost nothing). Same
 /// pattern as record_request_duration.
-static STREAM_TTFT: once_cell::sync::OnceCell<opentelemetry::metrics::Histogram<f64>> =
-    once_cell::sync::OnceCell::new();
-static STREAM_TBT: once_cell::sync::OnceCell<opentelemetry::metrics::Histogram<f64>> =
-    once_cell::sync::OnceCell::new();
-static STREAM_DURATION: once_cell::sync::OnceCell<opentelemetry::metrics::Histogram<f64>> =
-    once_cell::sync::OnceCell::new();
-static STREAM_CHUNKS: once_cell::sync::OnceCell<opentelemetry::metrics::Counter<u64>> =
-    once_cell::sync::OnceCell::new();
+static STREAM_TTFT: OnceCell<Histogram<f64>> = OnceCell::new();
+static STREAM_TBT: OnceCell<Histogram<f64>> = OnceCell::new();
+static STREAM_DURATION: OnceCell<Histogram<f64>> = OnceCell::new();
+static STREAM_CHUNKS: OnceCell<Counter<u64>> = OnceCell::new();
 
 pub fn record_stream_ttft(protocol: &str, seconds: f64) {
     use opentelemetry::KeyValue;
@@ -685,6 +731,7 @@ mod tests {
     // ===== inject / extract: always-available, no-op without a propagator =====
 
     #[test]
+    #[serial_test::serial(otel)]
     fn inject_is_noop_without_propagator() {
         // No global propagator set in default tests → inject writes nothing.
         let mut headers = HashMap::from([("x-keep".to_string(), "v".to_string())]);
@@ -820,7 +867,9 @@ mod tests {
     /// silently discarded — the entire second server run exported nothing.
     #[cfg(feature = "telemetry")]
     #[tokio::test]
+    #[serial_test::serial(otel)]
     async fn reinit_after_shutdown_installs_a_fresh_provider() {
+        let _otel = test_support::OtelGlobalsGuard::capture();
         let cfg = crate::config::TelemetryConfig {
             enabled: true,
             // Never actually dialed: the exporter builds lazily; spans just
@@ -866,6 +915,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(otel)]
     fn extract_returns_empty_context_without_propagator() {
         use opentelemetry::trace::TraceContextExt;
         let mut h = http::HeaderMap::new();
@@ -876,25 +926,32 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(otel)]
     fn extract_with_returns_empty_context_without_propagator() {
         use opentelemetry::trace::TraceContextExt;
         let cx = extract_with(|_| None);
         assert!(!cx.span().span_context().is_valid());
     }
 
-    /// When the W3C tracecontext propagator IS installed (feature on + enabled),
-    /// inject/extract round-trip a traceparent and the worker headers carry it.
     #[cfg(feature = "telemetry")]
-    #[test]
-    fn inject_extract_roundtrip_with_propagator() {
+    fn install_w3c_propagator() {
         use opentelemetry::propagation::TextMapCompositePropagator;
-        use opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
         use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
-        // Install the composite propagator for this test (process-global).
         opentelemetry::global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
             Box::new(TraceContextPropagator::new()),
             Box::new(BaggagePropagator::new()),
         ]));
+    }
+
+    /// When the W3C tracecontext propagator IS installed (feature on + enabled),
+    /// inject/extract round-trip a traceparent and the worker headers carry it.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    #[serial_test::serial(otel)]
+    fn inject_extract_roundtrip_with_propagator() {
+        let _otel = test_support::OtelGlobalsGuard::capture();
+        install_w3c_propagator();
+        use opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
 
         // Build a real span as the "current" context, inject into headers.
         let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
@@ -924,14 +981,11 @@ mod tests {
     /// denies all, so no entry may enter the Context.
     #[cfg(feature = "telemetry")]
     #[test]
+    #[serial_test::serial(otel)]
     fn inbound_baggage_is_not_allowlisted() {
+        let _otel = test_support::OtelGlobalsGuard::capture();
+        install_w3c_propagator();
         use opentelemetry::baggage::BaggageExt;
-        use opentelemetry::propagation::TextMapCompositePropagator;
-        use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
-        opentelemetry::global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
-            Box::new(TraceContextPropagator::new()),
-            Box::new(BaggagePropagator::new()),
-        ]));
 
         let mut inbound = http::HeaderMap::new();
         inbound.insert(
@@ -944,8 +998,8 @@ mod tests {
         let items: Vec<String> = cx.baggage().iter().map(|(k, _)| k.to_string()).collect();
         assert!(
             items.is_empty(),
-            "未过 allowlist 的入站 baggage 必须被清洗（空 allowlist 下全拒），\
-             实际原样透传 {items:?}"
+            "non-allowlisted inbound baggage must be scrubbed (empty allowlist denies all), \
+             got {items:?}"
         );
     }
 
@@ -954,14 +1008,11 @@ mod tests {
     /// a bogus one.
     #[cfg(feature = "telemetry")]
     #[test]
+    #[serial_test::serial(otel)]
     fn extract_discards_invalid_traceparent() {
-        use opentelemetry::propagation::TextMapCompositePropagator;
+        let _otel = test_support::OtelGlobalsGuard::capture();
+        install_w3c_propagator();
         use opentelemetry::trace::TraceContextExt;
-        use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
-        opentelemetry::global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
-            Box::new(TraceContextPropagator::new()),
-            Box::new(BaggagePropagator::new()),
-        ]));
 
         // All-zero trace id is the W3C "invalid" sentinel → must not produce a span.
         let mut inbound = http::HeaderMap::new();
@@ -1060,12 +1111,12 @@ mod otel_health_tests {
         assert_eq!(
             crate::metrics::prometheus::OTEL_SPANS_EXPORTED_TOTAL.get(),
             ok0 + 2,
-            "成功按 batch 大小计数"
+            "successes are counted by batch size"
         );
         assert_eq!(
             crate::metrics::prometheus::OTEL_EXPORT_FAILURES_TOTAL.get(),
             fails0 + 1,
-            "失败按批次计数"
+            "failures are counted per batch"
         );
     }
 
@@ -1155,17 +1206,17 @@ mod otel_health_tests {
                 .find(|(k, _)| k == n)
                 .map(|(_, v)| v.clone())
         };
-        let trace_id = get("trace_id").expect("link_parent 须 record trace_id");
+        let trace_id = get("trace_id").expect("link_parent must record trace_id");
         assert_eq!(
             trace_id.trim_matches('"').len(),
             32,
-            "trace_id 为 32 hex: {trace_id}"
+            "trace_id must be 32 hex chars: {trace_id}"
         );
-        let span_id = get("span_id").expect("link_parent 须 record span_id");
+        let span_id = get("span_id").expect("link_parent must record span_id");
         assert_eq!(
             span_id.trim_matches('"').len(),
             16,
-            "span_id 为 16 hex: {span_id}"
+            "span_id must be 16 hex chars: {span_id}"
         );
     }
 

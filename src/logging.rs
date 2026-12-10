@@ -770,8 +770,7 @@ mod tests {
     /// Without poisoning recovery, this test panics on the second .lock().unwrap().
     #[test]
     fn size_rotating_appender_survives_mutex_poisoning() {
-        let dir = std::env::temp_dir().join(format!("lite-server-log-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestLogDir::new("poison");
         let path = dir.join("test.log");
 
         let appender = SizeRotatingAppender::new(path.clone(), 1024 * 1024, 7).unwrap();
@@ -792,9 +791,6 @@ mod tests {
         // Flush must still succeed after poisoning
         let result = a.flush();
         assert!(result.is_ok(), "flush should succeed after mutex poisoning");
-
-        // Cleanup
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -899,6 +895,30 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Temp dir removed on drop so a panicking test cannot leave log files
+    /// behind under a reused PID.
+    struct TestLogDir(PathBuf);
+
+    impl TestLogDir {
+        fn new(tag: &str) -> Self {
+            Self(unique_log_dir(tag))
+        }
+    }
+
+    impl std::ops::Deref for TestLogDir {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestLogDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// `write` must report the FULL buffer length, even when a single call is
@@ -1013,9 +1033,7 @@ mod tests {
     /// a misconfiguration — it should be rejected at construction time.
     #[test]
     fn test_data_max_size_zero_should_be_rejected() {
-        let dir =
-            std::env::temp_dir().join(format!("lite-server-maxsize-zero-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestLogDir::new("maxsize-zero");
         let path = dir.join("test.log");
 
         let result = SizeRotatingAppender::new(path, 0, 3);
@@ -1023,8 +1041,6 @@ mod tests {
             result.is_err(),
             "max_size=0 is a misconfiguration and must be rejected at construction"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `backup_count=0` combined with rotation renames the current log to
@@ -1033,9 +1049,7 @@ mod tests {
     /// is a misconfiguration and should be rejected at construction time.
     #[test]
     fn test_data_backup_count_zero_should_be_rejected() {
-        let dir =
-            std::env::temp_dir().join(format!("lite-server-backup-zero-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestLogDir::new("backup-zero");
         let path = dir.join("test.log");
 
         let result = SizeRotatingAppender::new(path, 10, 0);
@@ -1043,8 +1057,6 @@ mod tests {
             result.is_err(),
             "backup_count=0 is a misconfiguration and must be rejected at construction"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Overflow: `max_size` is multiplied by 1024*1024 in create_writer — a
@@ -1052,11 +1064,7 @@ mod tests {
     /// (release).
     #[test]
     fn test_data_max_size_overflow_should_be_rejected() {
-        let dir = std::env::temp_dir().join(format!(
-            "lite-server-maxsize-overflow-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestLogDir::new("maxsize-overflow");
         let path = dir.join("test.log");
 
         let result = create_writer(path.to_str().unwrap(), "size", usize::MAX, 3, false);
@@ -1064,14 +1072,11 @@ mod tests {
             result.is_err(),
             "max_size that overflows MB->bytes conversion must be rejected"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cleanup_old_logs_removes_oldest_beyond_backup_count() {
-        let dir = std::env::temp_dir().join(format!("lite-server-cleanup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestLogDir::new("cleanup");
         for day in 1..=5 {
             std::fs::write(dir.join(format!("app.log.2024-01-0{}", day)), b"x").unwrap();
         }
@@ -1083,14 +1088,11 @@ mod tests {
         assert!(!dir.join("app.log.2024-01-03").exists());
         assert!(dir.join("app.log.2024-01-04").exists());
         assert!(dir.join("app.log.2024-01-05").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cleanup_old_logs_keeps_all_when_within_backup_count() {
-        let dir =
-            std::env::temp_dir().join(format!("lite-server-cleanup-keep-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestLogDir::new("cleanup-keep");
         for day in 1..=3 {
             std::fs::write(dir.join(format!("app.log.2024-01-0{}", day)), b"x").unwrap();
         }
@@ -1100,14 +1102,11 @@ mod tests {
         assert!(dir.join("app.log.2024-01-01").exists());
         assert!(dir.join("app.log.2024-01-02").exists());
         assert!(dir.join("app.log.2024-01-03").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn create_writer_includes_hostname_when_enabled() {
-        let dir =
-            std::env::temp_dir().join(format!("lite-server-hostname-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestLogDir::new("hostname");
         let path = dir.join("server.log");
 
         let (_writer, _guard) = create_writer(path.to_str().unwrap(), "none", 1, 1, true).unwrap();
@@ -1132,7 +1131,6 @@ mod tests {
                 );
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The cleanup thread spawns at most once per
@@ -1140,24 +1138,19 @@ mod tests {
     /// serve()/stop/serve() cycles must not accumulate immortal threads.
     #[test]
     fn spawn_log_cleanup_is_idempotent_per_output() {
-        let dir = std::env::temp_dir().join(format!(
-            "lite-server-logcleanup-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let dir = TestLogDir::new("logcleanup");
         let interval = std::time::Duration::from_secs(24 * 3600);
         assert!(
-            spawn_log_cleanup(dir.clone(), "info.log".to_string(), 3, interval),
+            spawn_log_cleanup(dir.to_path_buf(), "info.log".to_string(), 3, interval),
             "the first call spawns the thread"
         );
         assert!(
-            !spawn_log_cleanup(dir.clone(), "info.log".to_string(), 3, interval),
+            !spawn_log_cleanup(dir.to_path_buf(), "info.log".to_string(), 3, interval),
             "a serve()-restart repeat must NOT spawn a second thread"
         );
         assert!(
-            spawn_log_cleanup(dir.clone(), "error.log".to_string(), 3, interval),
+            spawn_log_cleanup(dir.to_path_buf(), "error.log".to_string(), 3, interval),
             "a different file output is a different registration"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,62 @@
 use super::super::*;
 use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Unique temp directory removed on drop (including on panic).
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "lite-server-cfg-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Restores the previous value of a process-global env var on drop, so a
+/// panicking assertion cannot leak state into parallel tests. Pair with
+/// `#[serial_test::serial(policy_env)]`.
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+
+    fn unset(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 #[test]
 fn test_server_tunables_yaml_roundtrip() {
@@ -253,11 +310,11 @@ fn test_auth_policy_defaults() {
 }
 
 #[test]
+#[serial_test::serial(policy_env)]
 fn test_auth_keys_env_expansion() {
-    std::env::set_var("LITE_TEST_POLICY_KEY", "sk-from-env");
-    let dir = std::env::temp_dir().join("lite-server-policy-env-test");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.yaml");
+    let _env = EnvVarGuard::set("LITE_TEST_POLICY_KEY", "sk-from-env");
+    let dir = TempDir::new("policy-env");
+    let path = dir.path().join("config.yaml");
     std::fs::write(
         &path,
         "policies:\n  auth:\n    keys: [\"${LITE_TEST_POLICY_KEY}\", \"sk-static\"]\n",
@@ -266,15 +323,14 @@ fn test_auth_keys_env_expansion() {
     let cfg = load_model_config(&path).unwrap();
     let auth = cfg.policies.auth.unwrap();
     assert_eq!(auth.keys, vec!["sk-from-env", "sk-static"]);
-    std::env::remove_var("LITE_TEST_POLICY_KEY");
 }
 
 #[test]
+#[serial_test::serial(policy_env)]
 fn test_auth_keys_env_expansion_fail_closed() {
-    std::env::remove_var("LITE_TEST_POLICY_MISSING");
-    let dir = std::env::temp_dir().join("lite-server-policy-env-fail-test");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.yaml");
+    let _env = EnvVarGuard::unset("LITE_TEST_POLICY_MISSING");
+    let dir = TempDir::new("policy-env-fail");
+    let path = dir.path().join("config.yaml");
     std::fs::write(
         &path,
         "policies:\n  auth:\n    keys: [\"${LITE_TEST_POLICY_MISSING}\"]\n",
@@ -326,9 +382,8 @@ fn test_metrics_bind_host_follows_metrics_host_then_the_http_host() {
 /// and nothing anywhere reports a problem.
 #[test]
 fn test_misspelled_auth_field_fails_the_load() {
-    let dir = std::env::temp_dir().join("lite-server-policy-typo-test");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.yaml");
+    let dir = TempDir::new("policy-typo");
+    let path = dir.path().join("config.yaml");
     // `key` (singular) instead of `keys`.
     std::fs::write(&path, "policies:\n  auth:\n    key: [\"sk-prod\"]\n").unwrap();
 
@@ -365,12 +420,12 @@ fn test_misspelled_auth_field_fails_the_load() {
 /// (`access_control.rs:239`) explicitly rejects `Ok(v) if v.is_empty()` —
 /// so this is a gap in the per-model path, not a deliberate policy.
 #[test]
+#[serial_test::serial(policy_env)]
 fn test_auth_keys_env_expansion_rejects_a_set_but_empty_variable() {
     const VAR: &str = "LITE_TEST_POLICY_EMPTY";
-    std::env::set_var(VAR, "");
-    let dir = std::env::temp_dir().join("lite-server-policy-env-empty-test");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.yaml");
+    let _env = EnvVarGuard::set(VAR, "");
+    let dir = TempDir::new("policy-env-empty");
+    let path = dir.path().join("config.yaml");
     std::fs::write(
         &path,
         format!("policies:\n  auth:\n    keys: [\"${{{VAR}}}\"]\n"),
@@ -378,7 +433,6 @@ fn test_auth_keys_env_expansion_rejects_a_set_but_empty_variable() {
     .unwrap();
 
     let outcome = load_model_config(&path);
-    std::env::remove_var(VAR);
 
     match outcome {
         Ok(cfg) => panic!(
@@ -419,9 +473,8 @@ fn test_unix_socket_path_returns_none_for_tcp_host() {
 
 #[test]
 fn test_load_config_with_unix_host_and_timeouts() {
-    let dir = std::env::temp_dir().join("lite-server-config-test-unix");
-    let _ = fs::create_dir_all(&dir);
-    let path = dir.join("server.yaml");
+    let dir = TempDir::new("unix-host");
+    let path = dir.path().join("server.yaml");
     fs::write(
             &path,
             "server:\n  host: unix:/tmp/test.sock\n  graceful_timeout: 60.0\n  keepalive_timeout: 10.0\n",
@@ -432,8 +485,6 @@ fn test_load_config_with_unix_host_and_timeouts() {
     assert_eq!(cfg.server.host, "unix:/tmp/test.sock");
     assert_eq!(cfg.server.graceful_timeout, 60.0);
     assert_eq!(cfg.server.keepalive_timeout, 10.0);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 // --- CLI overrides for new fields ---
@@ -977,8 +1028,8 @@ fn unknown_model_config_key_is_ignored_but_warns() {
 
 #[test]
 fn load_config_read_error_carries_the_path() {
-    let path = std::env::temp_dir().join("lite-server-e5-missing-config.yaml");
-    let _ = std::fs::remove_file(&path);
+    let dir = TempDir::new("missing-config");
+    let path = dir.path().join("missing.yaml");
     let err = load_config(path.to_str().unwrap()).unwrap_err();
     match err {
         ConfigError::Read { path: reported, .. } => {
@@ -990,9 +1041,8 @@ fn load_config_read_error_carries_the_path() {
 
 #[test]
 fn load_config_parse_error_carries_path_and_source() {
-    let dir = std::env::temp_dir().join("lite-server-e5-parse-config");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.yaml");
+    let dir = TempDir::new("parse-config");
+    let path = dir.path().join("config.yaml");
     std::fs::write(&path, "server: [unterminated\n").unwrap();
     let err = load_config(path.to_str().unwrap()).unwrap_err();
     match err {
@@ -1014,9 +1064,8 @@ fn load_config_parse_error_carries_path_and_source() {
 
 #[test]
 fn resolved_config_applies_cli_over_precedence_from_a_file() {
-    let dir = std::env::temp_dir().join("lite-server-h11a-resolve");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.yaml");
+    let dir = TempDir::new("resolve");
+    let path = dir.path().join("config.yaml");
     std::fs::write(&path, "server:\n  http_port: 8123\n  timeout: 12.5\n").unwrap();
 
     let cli = CliOverrides {

@@ -170,11 +170,34 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    fn test_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("lite-server-preflight-{name}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    /// Unique per-run repo dir, removed on drop so parallel runs and panics
+    /// never leave or reuse a shared `lite-server-preflight-*` path.
+    struct TestRepo(std::path::PathBuf);
+
+    impl TestRepo {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "lite-server-preflight-{tag}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for TestRepo {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn write_model(repo: &Path, model: &str, version: &str, yaml: &str) {
@@ -192,14 +215,14 @@ mod tests {
 
     #[test]
     fn clean_config_has_no_warnings() {
-        let repo = test_dir("clean");
+        let repo = TestRepo::new("clean");
         let cfg = loopback_cfg(&repo);
         assert!(startup_preflight(&cfg).is_empty());
     }
 
     #[test]
     fn warns_multi_origin_cors_server_and_model() {
-        let repo = test_dir("cors");
+        let repo = TestRepo::new("cors");
         let mut cfg = loopback_cfg(&repo);
         cfg.server.cors = Some(CorsPolicy {
             allow_origins: vec!["https://a.example".into(), "https://b.example".into()],
@@ -226,7 +249,7 @@ mod tests {
 
     #[test]
     fn single_origin_cors_does_not_warn() {
-        let repo = test_dir("cors-single");
+        let repo = TestRepo::new("cors-single");
         let mut cfg = loopback_cfg(&repo);
         cfg.server.cors = Some(CorsPolicy {
             allow_origins: vec!["https://a.example".into()],
@@ -239,7 +262,7 @@ mod tests {
 
     #[test]
     fn single_origin_model_cors_without_global_does_not_warn() {
-        let repo = test_dir("cors-model-single");
+        let repo = TestRepo::new("cors-model-single");
         let cfg = loopback_cfg(&repo); // no server.cors; only the model policy
         write_model(
             &repo,
@@ -254,7 +277,7 @@ mod tests {
 
     #[test]
     fn warns_ip_rate_limit_only_without_trusted_proxies() {
-        let repo = test_dir("rl");
+        let repo = TestRepo::new("rl");
         let mut cfg = loopback_cfg(&repo);
         write_model(
             &repo,
@@ -279,7 +302,7 @@ mod tests {
 
     #[test]
     fn route_key_rate_limit_does_not_warn() {
-        let repo = test_dir("rl-route");
+        let repo = TestRepo::new("rl-route");
         let cfg = loopback_cfg(&repo);
         write_model(
             &repo,
@@ -294,7 +317,7 @@ mod tests {
 
     #[test]
     fn warns_remote_admin_bind_open() {
-        let repo = test_dir("admin");
+        let repo = TestRepo::new("admin");
         let mut cfg = Config::default(); // host defaults to 0.0.0.0 = remotely reachable
         cfg.model_repository.path = repo.to_string_lossy().into_owned();
         assert!(
@@ -312,7 +335,7 @@ mod tests {
     fn warns_remote_admin_mixed_bind_http_loopback_grpc_remote() {
         // Each loopback bind alone would not warn; the remote gRPC bind must
         // still trigger the migration warning.
-        let repo = test_dir("admin-mixed-grpc-remote");
+        let repo = TestRepo::new("admin-mixed-grpc-remote");
         let mut cfg = loopback_cfg(&repo);
         cfg.grpc.host = Some("0.0.0.0".to_string());
         assert!(
@@ -323,7 +346,7 @@ mod tests {
 
     #[test]
     fn warns_remote_admin_mixed_bind_http_remote_grpc_loopback() {
-        let repo = test_dir("admin-mixed-http-remote");
+        let repo = TestRepo::new("admin-mixed-http-remote");
         let mut cfg = Config::default();
         cfg.model_repository.path = repo.to_string_lossy().into_owned();
         cfg.server.host = "0.0.0.0".to_string();
@@ -336,7 +359,7 @@ mod tests {
 
     #[test]
     fn no_m4_when_admin_access_control_configured() {
-        let repo = test_dir("admin-ac");
+        let repo = TestRepo::new("admin-ac");
         let mut cfg = Config::default(); // 0.0.0.0 remote
         cfg.model_repository.path = repo.to_string_lossy().into_owned();
         cfg.access_control.admin.http = Some(crate::config::EndpointControl::Public);
@@ -348,7 +371,7 @@ mod tests {
 
     #[test]
     fn uds_bind_does_not_warn_m4() {
-        let repo = test_dir("admin-uds");
+        let repo = TestRepo::new("admin-uds");
         let mut cfg = Config::default();
         cfg.server.host = "unix:/tmp/lite-server-preflight.sock".to_string();
         cfg.model_repository.path = repo.to_string_lossy().into_owned();

@@ -72,7 +72,9 @@ fn build_step_meta_matches_single_builder_output() {
 /// would make two sequential injections legitimately differ.
 #[cfg(feature = "telemetry")]
 #[test]
+#[serial_test::serial(otel)]
 fn step_meta_traceparent_matches_legacy_manual_injection() {
+    let _otel = crate::telemetry::test_support::OtelGlobalsGuard::capture();
     use opentelemetry::propagation::TextMapCompositePropagator;
     use opentelemetry::trace::{Span as _, TraceContextExt, Tracer, TracerProvider as _};
     use opentelemetry_sdk::propagation::TraceContextPropagator;

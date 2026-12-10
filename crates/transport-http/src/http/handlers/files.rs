@@ -1918,11 +1918,7 @@ mod upload_download_tests {
     }
 
     /// Whole-directory .lma downloads must also carry Content-Length.
-    /// serial(download_tmp): this test creates a `lite-server-download-*`
-    /// dir in the SHARED system temp; the semaphore-leak test scans that
-    /// prefix — they must not interleave.
     #[tokio::test]
-    #[serial_test::serial(download_tmp)]
     async fn test_download_lma_has_content_length() {
         let tmp =
             std::env::temp_dir().join(format!("lite-server-dl-lma-cl-{}", std::process::id()));
@@ -2712,9 +2708,7 @@ mod upload_download_tests {
     /// (starvation protection). The hold window is tiny so parallel tests
     /// queue briefly rather than failing.
     #[tokio::test]
-    // serial(download_tmp): exhausts the GLOBAL file-op semaphore — must
-    // not interleave with the other permit-holding / tmp-scanning tests.
-    #[serial_test::serial(download_tmp)]
+    #[serial_test::serial(file_op_sem)]
     async fn test_file_op_semaphore_bounds_concurrency() {
         let timeout = std::time::Duration::from_secs(120);
         let permits = [
@@ -3012,15 +3006,14 @@ mod upload_download_tests {
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 
-    /// Resource assumption: the download handler creates its pack temp dir
-    /// BEFORE acquiring the file-op semaphore, and the acquire's `?`
-    /// early-return has no cleanup — a semaphore-timeout rejection leaks a
-    /// `lite-server-download-*` dir (cleanup is mandated
-    /// on every early-return). Exhaust the permits, then a download with a
-    /// tiny acquire timeout is refused; no new temp dir may remain.
+    /// Exhausting the file-op semaphore must reject the HTTP download
+    /// instead of queueing indefinitely. Temp-dir cleanup on this early
+    /// return is pinned hermetically in engine's
+    /// `downloads::tests::semaphore_timeout_cleans_pack_temp_dir` (no shared
+    /// system-temp prefix scan here).
     #[tokio::test]
-    #[serial_test::serial(download_tmp)]
-    async fn test_download_semaphore_timeout_leaves_no_tmp_residue() {
+    #[serial_test::serial(file_op_sem)]
+    async fn test_download_semaphore_timeout_is_500() {
         let tmp =
             std::env::temp_dir().join(format!("lite-server-dl-semleak-{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&tmp).await;
@@ -3034,14 +3027,6 @@ mod upload_download_tests {
         config.tunables.unpack_timeout_secs = 0.05;
         let state = test_app_state_with_config(tmp.clone(), config);
         let app = test_router(state);
-
-        let temp = std::env::temp_dir();
-        let before: std::collections::BTreeSet<String> = std::fs::read_dir(&temp)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.starts_with("lite-server-download-"))
-            .collect();
 
         // Hold all four permits so the handler's acquire times out.
         let permits = [
@@ -3075,26 +3060,6 @@ mod upload_download_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "acquire timeout must reject the download"
         );
-
-        // The cleanup guard's removal is spawned from Drop, so poll briefly.
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
-        loop {
-            let after: std::collections::BTreeSet<String> = std::fs::read_dir(&temp)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| n.starts_with("lite-server-download-"))
-                .collect();
-            let leaked: Vec<String> = after.difference(&before).cloned().collect();
-            if leaked.is_empty() {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "semaphore-timeout rejection leaked temp dirs: {leaked:?}"
-            );
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-        }
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }

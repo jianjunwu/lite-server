@@ -65,6 +65,20 @@ impl AdminUseCase {
         version: &str,
         file: Option<&str>,
     ) -> Result<DownloadSource, AppError> {
+        self.resolve_download_source_in(model_name, version, file, &std::env::temp_dir())
+            .await
+    }
+
+    /// [`Self::resolve_download_source`] with an explicit temp root for the
+    /// on-the-fly pack dir, so tests can assert cleanup inside an isolated
+    /// directory instead of scanning the shared system temp.
+    async fn resolve_download_source_in(
+        &self,
+        model_name: &str,
+        version: &str,
+        file: Option<&str>,
+        temp_root: &std::path::Path,
+    ) -> Result<DownloadSource, AppError> {
         let model_dir = crate::validation::resolve_model_dir(&self.repo_path, model_name, version)?;
 
         if !model_dir.exists() {
@@ -158,8 +172,7 @@ impl AdminUseCase {
             }
         }
 
-        let tmp_dir =
-            std::env::temp_dir().join(format!("lite-server-download-{}", uuid::Uuid::new_v4()));
+        let tmp_dir = temp_root.join(format!("lite-server-download-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&tmp_dir)
             .await
             .map_err(AppError::Io)?;
@@ -367,5 +380,135 @@ impl AdminUseCase {
         }
 
         Ok(files)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::admin::acquire_file_op_permit;
+    use crate::callback::CallbackRunner;
+    use crate::config::{CliOverrides, Config};
+    use crate::inference_queue::InferenceQueue;
+    use crate::registry::ModelRegistry;
+    use crate::worker::WorkerManager;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "lite-server-download-test-{tag}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn use_case(repo: &Path, config: Config) -> AdminUseCase {
+        let registry = Arc::new(ModelRegistry::new());
+        let queue = Arc::new(InferenceQueue::new());
+        let callback_runner = Arc::new(CallbackRunner::new());
+        let worker_manager = Arc::new(WorkerManager::new(
+            registry.clone(),
+            repo.to_path_buf(),
+            queue,
+            "warn".to_string(),
+            callback_runner.clone(),
+        ));
+        AdminUseCase::new(
+            registry,
+            worker_manager,
+            config,
+            repo.to_path_buf(),
+            CliOverrides::default(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            callback_runner,
+        )
+    }
+
+    fn pack_dirs(root: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("lite-server-download-"))
+            })
+            .collect()
+    }
+
+    /// Exhausting the global file-op semaphore rejects the download after the
+    /// pack temp dir was created; the cleanup guard must still remove it.
+    #[tokio::test]
+    #[serial_test::serial(file_op_sem)]
+    async fn semaphore_timeout_cleans_pack_temp_dir() {
+        let tmp = TempDir::new("sem-timeout");
+        let repo = tmp.path().join("repo");
+        let temp_root = tmp.path().join("temp");
+        std::fs::create_dir_all(repo.join("mymodel").join("1")).unwrap();
+        std::fs::create_dir_all(&temp_root).unwrap();
+        std::fs::write(
+            repo.join("mymodel").join("1").join("model.py"),
+            "def predict(x): return x\n",
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.tunables.unpack_timeout_secs = 0.05;
+        let uc = use_case(&repo, config);
+
+        // Hold all four permits so the acquire times out before spawning pack.
+        let permits = [
+            acquire_file_op_permit(std::time::Duration::from_secs(120))
+                .await
+                .expect("p1"),
+            acquire_file_op_permit(std::time::Duration::from_secs(120))
+                .await
+                .expect("p2"),
+            acquire_file_op_permit(std::time::Duration::from_secs(120))
+                .await
+                .expect("p3"),
+            acquire_file_op_permit(std::time::Duration::from_secs(120))
+                .await
+                .expect("p4"),
+        ];
+        let err = uc
+            .resolve_download_source_in("mymodel", "1", None, &temp_root)
+            .await
+            .map(|_| ())
+            .expect_err("exhausted semaphore must reject the download");
+        drop(permits);
+        assert!(
+            matches!(err, AppError::Internal(ref msg) if msg.contains("capacity exhausted")),
+            "unexpected error: {err}"
+        );
+
+        // DownloadCleanup spawns removal on drop; poll briefly.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !pack_dirs(&temp_root).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "semaphore-timeout rejection leaked temp dirs: {:?}",
+                pack_dirs(&temp_root)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 }

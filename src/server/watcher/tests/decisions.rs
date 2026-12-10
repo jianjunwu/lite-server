@@ -101,6 +101,7 @@ fn ignored_and_unclassifiable_paths_have_no_side_effects() {
     std::fs::create_dir_all(&version_dir).unwrap();
     std::fs::write(version_dir.join("model.py"), "x = 1\n").unwrap();
 
+    testkit::test_tracing::ensure_always_on_subscriber();
     let messages = run_capturing_logs(|| {
         let tmp = tmp.clone();
         let version_dir = version_dir.clone();
@@ -241,6 +242,7 @@ async fn hot_reload_patterns_gate_skips_non_matching_files() {
     let mut last_reload = std::collections::HashMap::new();
     let flag = AtomicBool::new(true);
 
+    testkit::test_tracing::ensure_always_on_subscriber();
     let (subscriber, messages) = capture_subscriber();
     let _guard = tracing::subscriber::set_default(subscriber);
 
@@ -329,6 +331,7 @@ async fn hot_reload_cooldown_skips_recent_and_fires_at_boundary() {
     // A reload "just happened": within the 10s cooldown.
     last_reload.insert(key.clone(), Instant::now());
 
+    testkit::test_tracing::ensure_always_on_subscriber();
     let (subscriber, messages) = capture_subscriber();
     let _guard = tracing::subscriber::set_default(subscriber);
 
@@ -418,6 +421,7 @@ async fn manual_mode_removed_version_unloads_directly() {
     let trigger: Option<mpsc::Sender<()>> = None;
     let mut last_reload = std::collections::HashMap::new();
     let flag = AtomicBool::new(true);
+    testkit::test_tracing::ensure_always_on_subscriber();
     let (subscriber, messages) = capture_subscriber();
     let _guard = tracing::subscriber::set_default(subscriber);
 
