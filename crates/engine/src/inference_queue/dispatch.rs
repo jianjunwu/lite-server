@@ -79,9 +79,11 @@ pub(super) struct BatchTunables {
 /// Retryable 503 failure for "the version has no routable worker right now".
 /// Mirrors the numeric-status convention used by the empty/all-dead guards so
 /// adapters render HTTP 503 / gRPC Unavailable instead of a dropped channel.
+/// `worker_idx` is None: no worker was tried, so the retry exclusion set must
+/// stay untouched.
 fn no_routable_worker(message: &str) -> BatchError {
     BatchError {
-        worker_idx: 0,
+        worker_idx: None,
         code: "Error".to_string(),
         message: message.to_string(),
         single: Some((
@@ -98,17 +100,18 @@ fn no_routable_worker(message: &str) -> BatchError {
     }
 }
 
-/// Deadline for waiting out a recycle claim. The client's own budget
-/// (request_timeout counted from enqueue) wins when configured; otherwise the
-/// replacement window bounds the wait so a lost respawn can never park a
-/// request on the transport backstop.
-fn replacement_deadline(
+/// Deadline for waiting out a recycle claim. The replacement window is
+/// anchored at the wait's entry (`replacement_deadline` — recomputing
+/// `now + wait` every poll would slide the window forward and the wait would
+/// never expire when no client budget bounds it); each pass only recomputes
+/// the surviving items' own budgets (request_timeout counted from enqueue)
+/// and takes the earlier of the two.
+fn wait_deadline(
     batch: &[QueueItem],
-    replacement_wait: Duration,
+    replacement_deadline: Instant,
     request_timeout: Duration,
 ) -> Instant {
-    let now = Instant::now();
-    let mut deadline = now + replacement_wait;
+    let mut deadline = replacement_deadline;
     if request_timeout > Duration::ZERO {
         for item in batch {
             let item_deadline = item.enqueued_at + request_timeout;
@@ -138,6 +141,9 @@ async fn await_routable_worker(
     queue_timeout: Duration,
 ) -> Result<usize, BatchError> {
     let mut warned_invalid_pin = false;
+    // Anchor the replacement window at entry (see `wait_deadline`): sliding it
+    // every poll would let the wait outlive the configured window.
+    let replacement_deadline = Instant::now() + dispatch.replacement_wait_timeout;
     loop {
         // A client that gave up (deadline/response channel closed/cancel
         // token) must not hold a worker slot once one appears.
@@ -229,8 +235,7 @@ async fn await_routable_worker(
         // wait — their earlier request_timeout deadline would fail the
         // fresh items before their own budget elapsed. This runs only on
         // the no-worker-yet path, never when selection succeeds.
-        let deadline =
-            replacement_deadline(batch, dispatch.replacement_wait_timeout, request_timeout);
+        let deadline = wait_deadline(batch, replacement_deadline, request_timeout);
         let now = Instant::now();
         if now >= deadline {
             return Err(no_routable_worker(
@@ -275,7 +280,7 @@ pub(super) async fn do_send_batch(
     // channel.
     if inflight.is_empty() {
         return Err(BatchError {
-            worker_idx: 0,
+            worker_idx: None,
             code: "Error".to_string(),
             message: "no workers available".to_string(),
             single: Some((
@@ -296,7 +301,7 @@ pub(super) async fn do_send_batch(
     // Same structured-503 convention as the 0-worker guard above.
     if outlier.all_dead() {
         return Err(BatchError {
-            worker_idx: 0,
+            worker_idx: None,
             code: "Error".to_string(),
             message: "all workers have exited".to_string(),
             single: Some((
@@ -454,7 +459,7 @@ pub(super) async fn do_send_batch(
                         // Per-item responses (real errors included) were
                         // already delivered above — nothing left to retry.
                         Err(BatchError {
-                            worker_idx,
+                            worker_idx: Some(worker_idx),
                             code: "Error".to_string(),
                             message: "one or more batch items failed".to_string(),
                             single: None,
@@ -481,7 +486,7 @@ pub(super) async fn do_send_batch(
                         inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
                         update_worker_saturation(model_name, version, inflight);
                         Err(BatchError {
-                            worker_idx,
+                            worker_idx: Some(worker_idx),
                             code: "Error".to_string(),
                             message: "request-level error".to_string(),
                             single: None,
@@ -497,7 +502,7 @@ pub(super) async fn do_send_batch(
                             prometheus::inc_worker_ejection(model_name, version);
                         }
                         Err(BatchError {
-                            worker_idx,
+                            worker_idx: Some(worker_idx),
                             code: st.code,
                             message: st.message,
                             single: Some((single_resp, resp.metrics)),
@@ -528,7 +533,7 @@ pub(super) async fn do_send_batch(
                         prometheus::inc_worker_ejection(model_name, version);
                     }
                     Err(BatchError {
-                        worker_idx,
+                        worker_idx: Some(worker_idx),
                         code: "Error".to_string(),
                         message: "unexpected response type".to_string(),
                         single: None,
@@ -570,7 +575,7 @@ pub(super) async fn do_send_batch(
                 prometheus::inc_worker_ejection(model_name, version);
             }
             Err(BatchError {
-                worker_idx,
+                worker_idx: Some(worker_idx),
                 code,
                 message,
                 single,
@@ -694,6 +699,12 @@ pub(super) async fn send_batch_with_retry(
                 if batch.is_empty() {
                     return; // per-item responses already delivered — nothing to retry
                 }
+                // Only a real worker failure excludes that worker from the
+                // retry routing; synthetic routing errors name no worker and
+                // must not shrink the candidate set.
+                if let Some(failed_idx) = e.worker_idx {
+                    excluded.push(failed_idx);
+                }
                 warn!(
                     model = %model_name,
                     version = %version,
@@ -701,7 +712,6 @@ pub(super) async fn send_batch_with_retry(
                     worker_idx = e.worker_idx,
                     "batch failed, retrying on another worker"
                 );
-                excluded.push(e.worker_idx);
                 last_err = Some(e);
             }
         }

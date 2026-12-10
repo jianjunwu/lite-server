@@ -1,6 +1,7 @@
 use super::*;
 use crate::inference_queue::recycle::record_dispatch_fields;
 
+mod retry_recovery;
 mod seq_conflict;
 
 #[test]

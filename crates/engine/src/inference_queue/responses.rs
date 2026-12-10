@@ -86,11 +86,14 @@ pub(super) fn deliver_batch_responses(
     all_ok
 }
 
-/// Failure of one dispatch attempt against a specific worker. The failed
-/// items are left in the batch so the caller can retry them elsewhere.
+/// Failure of one dispatch attempt. The failed items are left in the batch so
+/// the caller can retry them elsewhere. `worker_idx` is `Some` only when a
+/// real worker was tried and failed (the retry exclusion set names it);
+/// synthetic routing errors (no routable worker, empty pool, all dead) name
+/// no worker and must not poison the exclusion set.
 #[derive(Debug)]
 pub(super) struct BatchError {
-    pub(super) worker_idx: usize,
+    pub(super) worker_idx: Option<usize>,
     pub(super) code: String,
     pub(super) message: String,
     /// The original error response, forwarded verbatim when retries
