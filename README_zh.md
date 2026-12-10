@@ -111,7 +111,7 @@ worker 项目，或使用 `--wizard` 进入交互式设置。详见
 ### 流量与可靠性
 
 - **过载保护** — 全局 `max_inflight` 上限以 `503 + Retry-After` 拒绝超量推理（健康检查与管理面保持可达）
-- **优先级队列** — `x-lite-priority` 请求头（数值越高越先调度）与 per-model `queue_timeout` + `reject` 动作
+- **优先级队列** — `x-lite-priority` 请求头（客户端正值 clamp 到 0，负值仅自我降级）与 per-model `queue_timeout` + `reject` 动作
 - **请求截止时间** — `x-lite-timeout`（HTTP）/ `grpc-timeout` 约束等待；超时返回 `504`，并跨 ensemble DAG 传播
 - **序列粘性路由** — `x-sequence-id` 将客户端序列固定到单个 worker（`sequence_ttl_secs` / `max_sequences`；带负载均衡阈值的软固定）
 

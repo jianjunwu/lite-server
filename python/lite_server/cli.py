@@ -50,7 +50,7 @@ def main(argv=None):
     serve_parser.add_argument("--ejection-timeout", type=float, help="Seconds a worker stays ejected before auto-recovery")
     serve_parser.add_argument("--ejection-max-percent", type=int, help="Max %% of workers ejectable at once (1-100)")
     serve_parser.add_argument("--ejection-max-timeout", type=float, help="Upper bound for per-worker ejection backoff (seconds)")
-    serve_parser.add_argument("--max-retries", type=int, help="Retry a failed batch on a different worker up to N times (0=disable)")
+    serve_parser.add_argument("--max-retries", type=int, help="Total dispatch attempts for a failed batch (0/1 = first attempt only; retries use another worker)")
     serve_parser.add_argument("--startup-timeout", type=float, help="Max seconds to wait for a worker ready handshake")
     serve_parser.add_argument("--health-check-timeout", type=float, help="Seconds per health-check probe before timeout")
     serve_parser.add_argument("--health-check-kill-threshold", type=int, help="Consecutive probe failures before kill + respawn (0=never)")

@@ -79,7 +79,7 @@ lite-server serve [选项]
 | `--ejection-error-threshold` | int | 3 | 连续错误 N 次后剔除 worker（0 = 禁用） |
 | `--ejection-timeout` | float | 30.0 | 被剔除 worker 自动恢复前的秒数 |
 | `--ejection-max-percent` | int | 50 | 同一时刻最多可剔除的 worker 比例（1-100） |
-| `--max-retries` | int | 3 | 失败 batch 换 worker 重试次数（0 = 禁用） |
+| `--max-retries` | int | 3 | 失败 batch 的跨 worker 总尝试次数（0/1 = 仅首次尝试） |
 | `--startup-timeout` | float | 60.0 | 等待 worker ready 握手的最大秒数 |
 | `--health-check-timeout` | float | 5.0 | 单次健康探测超时（秒） |
 | `--worker-kill-timeout` | float | 10.0 | 杀死 worker 后等待 OS 回收的秒数 |

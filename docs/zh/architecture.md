@@ -181,7 +181,7 @@ sender.close()  ──►  DecoupledResponse{is_final=true}（终结帧）
 ### 自适应批处理
 
 当 `adaptive_batching: true` 时，batch_timeout 会根据队列深度动态调整：
-系统从 `batch_timeout`（高负载上限）向 `min_batch_timeout`（低负载下限）滑动。流量突增时立即发送已有 batch 而不等待满超时，兼顾吞吐与延迟。
+系统在 `batch_timeout`（流量稀疏时的基础等待）与 `min_batch_timeout`（队列有压力时的下限）之间滑动。`batch_timeout` 约束的是流量稀疏时等待 batch 填满的时间，不是高负载下的严格上限：collector 的 biased 接收循环优先 `rx.recv()`，持续 backlog 下 batch 会一直累积到 `max_batch_size` 并按大小 flush。流量突增时提前发送已有 batch 而非等满超时，兼顾吞吐与延迟。
 
 ### 持续批处理
 
@@ -295,8 +295,10 @@ lite-server-core（主进程）
 unary infer（HTTP + gRPC）另识别三个可选调度 hint，经 header（HTTP）或 proto
 `headers` map（gRPC）携带：
 
-- **`x-lite-priority: <int>`**——多级优先级队列（P-FLOW B1）；值越大越先派发
-  （并列 FIFO）。缺省 = 0 = 纯 FIFO。
+- **`x-lite-priority: <int>`**——多级优先级队列（P-FLOW B1）。堆按值越大越先派发
+  （并列 FIFO）排序；缺省 = 0 = 纯 FIFO。header 由客户端控制，正值会被 clamp 到 0：
+  客户端只能用负值把请求排到默认流量之后（自我降级），不能抢占默认优先级流量；
+  正值档位保留给服务端内部调度。
 - **`x-lite-affinity-key: <string>`**——无状态内容亲和路由：key 经 rendezvous
   哈希落到存活 worker，同一 key 确定性落同一 worker（无需服务端注册表；
   worker 离开时平滑再分布）。`sequence_id` 是其特例且优先；与 `sequence_id`
@@ -543,10 +545,13 @@ lite-server 通过 `orchestration.control_mode` 控制模型版本的生命周�
   `ResourceExhausted`（gRPC，tonic 固定映射）。默认 64 MiB（67,108,864）；
   `null` = 平台默认（axum 2MB / tonic 4MB）。
 - **多级优先级队列**（B1）：每个 per-version 队列是按请求 `x-lite-priority` header
-  （越大越先派发，同优先级 FIFO）排序的优先级堆。无 header（默认 0）时退化为普通 FIFO，
-  行为不变。**排队超时 REJECT**（`queue_timeout_secs` + `queue_timeout_action: reject`）
-  对等待超 deadline 的请求返回 `503` / gRPC `Unavailable`；`delay`（默认）交给
-  `request_timeout` 兜底。
+  排序的优先级堆——堆内值越大越先派发（同优先级 FIFO），但客户端传入的正值会被
+  clamp 到 0，未认证客户端只能用负值自我降级，无法抢占默认流量。无 header（默认 0）时
+  退化为普通 FIFO，行为不变。**排队超时 REJECT**（`queue_timeout_secs` +
+  `queue_timeout_action: reject`）对「首次 worker 执行前」排队时长（入队计时）超过
+  deadline 的请求逐条返回 `503` / gRPC `Unavailable`——覆盖 channel 等待、batch 缓冲
+  以及等待替补 worker 的时间；`delay`（默认）交给 `request_timeout` 兜底。一旦已尝试
+  执行，后续重试与退避由 `request_timeout` 与重试策略约束，不再受排队 deadline 管辖。
 - **取消传播**：任一流上客户端断连 → fire-and-forget `Cancel`（`send_raw`）通知
   worker 停止并释放资源。ensemble 子 step 共享一个取消：每层**在当前 task 内驱动**
   （单步层直接 await，多步层经 `FuturesUnordered`——不再每 step spawn），parent

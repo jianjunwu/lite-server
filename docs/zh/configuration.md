@@ -383,7 +383,10 @@ backend_executable: null       # 仅 backend=rust：supervisor 拉起/重启的 
 
 # 动态 Batching
 max_batch_size: 1              # 每批最大请求数（1 = 不批处理）
-batch_timeout: 0.0             # 等待 batch 填满的最大秒数（0 = 不等待）
+batch_timeout: 0.0             # 流量稀疏时等待 batch 填满的最大秒数（0 = 不等待）。
+                               # 不是高负载下的严格上限：biased collector 优先收队列，
+                               # 持续 backlog 下 batch 会累积到 max_batch_size 按大小
+                               # flush；0 也不保证 backlog 下逐条立即发送。
 adaptive_batching: false       # 根据队列压力动态调整 batch 超时
 min_batch_timeout: 0.001       # adaptive_batching 启用时的最小 batch 超时
 adaptive_queue_threshold: 10   # 自适应 batching 的队列深度阈值
@@ -409,12 +412,15 @@ devices: null                  # 设备分配。支持的形式:
 workers_per_device: null       # 每设备 worker 数（null = 1）
 max_queue_size: 1000           # 每个 worker 的最大待处理请求数
 request_timeout: 0.0           # 单请求硬超时（秒），0 = 禁用
-# 过载队列控制。每请求用 `x-lite-priority` header
-# （整数；越大越先派发，默认 0）指定优先级。
-queue_timeout_secs: 0.0        # 请求在队列中最长等待秒数，超过则按 queue_timeout_action
-                               # 处理（0 = 禁用，默认）。
+# 过载队列控制。每请求用 `x-lite-priority` header（整数，默认 0）。
+# 客户端正值会被 clamp 到 0——负值把请求排到默认流量之后（自我降级），
+# 客户端无法抢占默认优先级流量。
+queue_timeout_secs: 0.0        # 入队计时（enqueue age）的最长秒数，覆盖 channel 等待、
+                               # batch 缓冲与等待替补 worker，直到首次 worker 执行尝试
+                               # 为止（0 = 禁用，默认）。已尝试执行后，重试与退避由
+                               # request_timeout 与重试策略管辖。
 queue_timeout_action: delay    # delay（默认；交给 request_timeout 兜底）| reject
-                               # （超过 queue_timeout_secs 返回 503 / gRPC Unavailable）
+                               # （超时请求逐条返回 503 / gRPC Unavailable）
 max_requests: 0                # 滚动回收：每个 worker 各自处理 N 个请求后重启
                                # （0 = 禁用）；回收期间其他 worker 继续服务。
                                # 流式请求同样计数（每次开流计 1，ensemble 按 DAG
@@ -445,7 +451,10 @@ recycle_stream_grace_ms: 2000  # 回收流 drain 超时后的宽限窗口（毫�
 health_check_interval: 15.0    # 主动健康检查间隔（秒），0 = 禁用
 
 # Worker 韧性（Resilience）
-max_retries: 3                 # 失败的 batch 换其它 worker 重试次数（0 = 禁用）
+max_retries: 3                 # 失败 batch 的跨 worker 总尝试次数：首次尝试 + 换其它
+                               # worker 重试。0 或 1 = 仅首次尝试（不重试）；2 = 首次
+                               # +1 次重试；3（默认）= 首次 +2 次重试。单 worker 时没有
+                               # 其它 worker 可换，无论该值多少都只执行首次尝试。
 ejection_error_threshold: 3    # 连续错误达到此次数后剔除 worker（0 = 禁用剔除）
 ejection_timeout: 30.0         # 熔断基础退避秒数；连续熔断按 ×2 指数增长
                                #（每次退避期满进入半开：一次成功即闭合，一次失败即更久重熔断）
@@ -659,7 +668,7 @@ lite-server serve [参数]
 | `--ejection-timeout` | 熔断基础退避（秒） | `model_defaults.ejection_timeout` |
 | `--ejection-max-timeout` | 熔断器退避上限（秒） | `model_defaults.ejection_max_timeout` |
 | `--ejection-max-percent` | 最多剔除的 worker 比例 | `model_defaults.ejection_max_percent` |
-| `--max-retries` | 失败 batch 换 worker 重试 | `model_defaults.max_retries` |
+| `--max-retries` | 失败 batch 的总派发次数（首次 + 其它 worker 重试；0/1 = 仅首次） | `model_defaults.max_retries` |
 | `--startup-timeout` | worker ready 握手超时（秒） | `model_defaults.startup_timeout` |
 | `--health-check-timeout` | 健康探测超时（秒） | `model_defaults.health_check_timeout` |
 | `--health-check-kill-threshold` | 连续探测失败 N 次后杀死并重启 worker（0=禁用） | `model_defaults.health_check_kill_threshold` |

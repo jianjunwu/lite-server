@@ -9,7 +9,9 @@
 - `server.max_inflight: 2` —— 同时最多 2 个推理在途。超限请求立即返回 `503` 并带 `Retry-After: 1` 头（health/admin 端点不受影响——负载下探活仍可用）。默认 `0` = 不限制。
 - `queue_timeout_secs` + `queue_timeout_action: reject`（按模型）——排队超过 1 秒的请求返回 `503 (queue_full)` + `Retry-After`。
 - `x-lite-timeout` —— 客户端自定义相对 deadline（秒，浮点）。服务器到点停止等待并返回 `504 Gateway Timeout`。gRPC 侧用标准 `grpc-timeout` metadata 达到同样效果。
-- `x-lite-priority` —— 整数请求头（越大越先调度，默认 0），用于优先级队列（下方命令演示）。
+- `x-lite-priority` —— 整数请求头（默认 0），用于优先级队列。客户端正值会被
+  clamp 到 0——只能用负值把请求排到默认流量之后（自我降级），不能抢占默认流量
+  （下方命令演示）。
 
 ## 目录结构
 
@@ -55,8 +57,9 @@ curl -s -w "\nHTTP %{http_code}\n" -X POST http://localhost:8000/v2/models/slow_
   -d '{"input": 1}'
 # => HTTP 504 Gateway Timeout（立即返回，不等 0.8 秒）
 
-# 4. 优先级队列：两个排队请求，x-lite-priority 高的先调度。
-#    先发 2 个慢请求占满槽位，再排一个低优先级和一个高优先级：
+# 4. 优先级队列：两个排队请求，负优先级会被排到默认流量之后
+#    （正值会被 clamp 到 0）。先发 2 个慢请求占满槽位，再排一个默认
+#    优先级和一个降级的：
 curl -s -o /dev/null -X POST http://localhost:8000/v2/models/slow_echo/infer \
   -H 'Content-Type: application/json' -d '{"input": 1}' &
 curl -s -o /dev/null -X POST http://localhost:8000/v2/models/slow_echo/infer \
@@ -65,9 +68,9 @@ sleep 0.05
 ( time curl -s -o /dev/null -X POST http://localhost:8000/v2/models/slow_echo/infer \
     -H 'Content-Type: application/json' -H 'x-lite-priority: 0' -d '{"input": 1}' ) 2>&1 &
 ( time curl -s -o /dev/null -X POST http://localhost:8000/v2/models/slow_echo/infer \
-    -H 'Content-Type: application/json' -H 'x-lite-priority: 5' -d '{"input": 1}' ) 2>&1 &
+    -H 'Content-Type: application/json' -H 'x-lite-priority: -5' -d '{"input": 1}' ) 2>&1 &
 wait
-# priority=5 的请求先完成，priority=0 的后完成。
+# priority=0 的请求先完成，priority=-5 的后完成。
 ```
 
 ## 说明

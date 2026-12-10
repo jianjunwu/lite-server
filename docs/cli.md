@@ -79,7 +79,7 @@ These flags set global defaults that override per-model `config.yaml` values.
 | `--ejection-error-threshold` | int | 3 | Consecutive errors before a worker is ejected (0 = disabled) |
 | `--ejection-timeout` | float | 30.0 | Seconds an ejected worker stays out before auto-recovery |
 | `--ejection-max-percent` | int | 50 | Max % of workers ejectable at once (1-100) |
-| `--max-retries` | int | 3 | Retry a failed batch on another worker up to N times (0 = disabled) |
+| `--max-retries` | int | 3 | Total dispatch attempts for a failed batch across workers (0/1 = first attempt only) |
 | `--startup-timeout` | float | 60.0 | Max seconds to wait for a worker ready handshake |
 | `--health-check-timeout` | float | 5.0 | Seconds per health-check probe before timeout |
 | `--worker-kill-timeout` | float | 10.0 | Seconds to wait for the OS to reap a killed worker |

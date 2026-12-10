@@ -438,7 +438,13 @@ backend_executable: null       # backend=rust only: worker binary the supervisor
 
 # Batching
 max_batch_size: 1              # Max requests per batch (1 = no batching)
-batch_timeout: 0.0             # Max seconds to wait for batch to fill (0 = no waiting)
+batch_timeout: 0.0             # Max seconds to wait for a forming batch to fill when
+                               # traffic is sparse (0 = no waiting). Not a strict
+                               # high-load upper bound: the biased collector drains
+                               # the queue first, so under a sustained backlog a
+                               # batch keeps filling to max_batch_size and flushes
+                               # on size; 0 does not force per-request dispatch
+                               # while the queue keeps producing items.
 adaptive_batching: false       # Dynamically adjust batch timeout based on queue pressure
 min_batch_timeout: 0.001       # Minimum batch timeout when adaptive_batching is enabled
 adaptive_queue_threshold: 10   # Queue depth threshold for adaptive batching
@@ -476,11 +482,20 @@ request_timeout: 0.0           # Per-request hard timeout in seconds (0 = disabl
                                # recovery path answers or fails it. Set a non-zero
                                # value if callers cannot tolerate unbounded waits.
 # Overload queue control. Per request, set the
-# `x-lite-priority` header (integer; higher = dispatched first, default 0).
-queue_timeout_secs: 0.0        # Max seconds a request may wait in the queue before
-                               # queue_timeout_action applies (0 = disabled, default).
+# `x-lite-priority` header (integer, default 0). Client-supplied positive
+# values are clamped to 0 — negative values deprioritize the request behind
+# default traffic; a client can never preempt default-priority traffic.
+queue_timeout_secs: 0.0        # Max enqueue age (seconds) before
+                               # queue_timeout_action applies: covers the
+                               # channel wait, batch buffering, and waiting
+                               # for a replacement worker, up to the FIRST
+                               # worker execution attempt (0 = disabled,
+                               # default). Once an execution attempt has been
+                               # made, retries/backoff are governed by
+                               # request_timeout and the retry policy.
 queue_timeout_action: delay    # delay (default; let request_timeout govern) | reject
-                               # (return 503 / gRPC Unavailable once queue_timeout_secs elapses)
+                               # (each expired request returns 503 /
+                               # gRPC Unavailable once queue_timeout_secs elapses)
 max_requests: 0                # Rolling recycle: each worker restarts after serving N
                                # requests (0 = disabled); siblings keep serving.
                                # Streaming requests count too: one per stream open
@@ -518,7 +533,13 @@ recycle_stream_grace_ms: 2000  # Grace window (ms) after the recycle stream-drai
 health_check_interval: 15.0    # Active health check interval in seconds (0 = disabled)
 
 # Worker Resilience
-max_retries: 3                 # Retry a failed batch on another worker (0 = disable)
+max_retries: 3                 # Total dispatch attempts for a failed batch across
+                               # workers: the first attempt plus retries on OTHER
+                               # workers. 0 or 1 = first attempt only (no retry);
+                               # 2 = first attempt + 1 retry; 3 (default) = first
+                               # attempt + 2 retries. With a single worker there is
+                               # no other worker to retry on, so only the first
+                               # attempt happens regardless of this value.
 ejection_error_threshold: 3    # Consecutive errors before ejecting a worker (0 = disable)
 ejection_timeout: 30.0         # Base seconds an ejected worker stays out; backoff grows
                                # ×2 per consecutive ejection (half-open probe after each
@@ -816,7 +837,7 @@ lite-server serve [flags]
 | `--ejection-timeout` | Ejected worker base backoff (s) | `model_defaults.ejection_timeout` |
 | `--ejection-max-timeout` | Circuit-breaker backoff cap (s) | `model_defaults.ejection_max_timeout` |
 | `--ejection-max-percent` | Max % workers ejectable | `model_defaults.ejection_max_percent` |
-| `--max-retries` | Retry a failed batch on another worker | `model_defaults.max_retries` |
+| `--max-retries` | Total dispatch attempts for a failed batch (first attempt + retries on other workers; 0/1 = first attempt only) | `model_defaults.max_retries` |
 | `--startup-timeout` | Worker ready-handshake timeout (s) | `model_defaults.startup_timeout` |
 | `--health-check-timeout` | Health probe timeout (s) | `model_defaults.health_check_timeout` |
 | `--health-check-kill-threshold` | Probe failures before kill + respawn (0=disable) | `model_defaults.health_check_kill_threshold` |

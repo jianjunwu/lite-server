@@ -49,7 +49,7 @@ def _render_config_yaml() -> str:
         "# health_check_interval: 15.0  # Active health check interval (0 = disabled)",
         "",
         "# ===== Worker Resilience =====",
-        "# max_retries: 3                # retry a failed batch on another worker (0=disable)",
+        "# max_retries: 3                # total dispatch attempts incl. first (0/1 = first only); retries use another worker",
         "# ejection_error_threshold: 3   # consecutive errors to eject a worker (0=disable)",
         "# ejection_timeout: 30.0        # seconds before an ejected worker auto-recovers",
         "# ejection_max_percent: 50      # max % of workers ejected at once",
@@ -115,7 +115,7 @@ CONFIG_YAML_EXAMPLE = textwrap.dedent("""\
     # queue_timeout_action: delay  # delay | reject (reject = 503 once queue wait elapses)
 
     # ===== Worker Resilience =====
-    # max_retries: 3                # Retry a failed batch on another worker up to N times (0 = disable)
+    # max_retries: 3                # Total dispatch attempts incl. first (0/1 = first only); retries use another worker
     # ejection_error_threshold: 3   # Consecutive errors before a worker is ejected (0 = disable)
     # ejection_timeout: 30.0        # Seconds an ejected worker stays out before auto-recovery
     # ejection_max_timeout: 300.0   # Cap for the per-worker circuit-breaker backoff

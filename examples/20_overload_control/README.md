@@ -19,8 +19,10 @@ deadline header.
 - `x-lite-timeout` — client-specified relative deadline (seconds, float).
   The server stops waiting at the deadline and returns `504 Gateway Timeout`.
   On gRPC the standard `grpc-timeout` metadata does the same.
-- `x-lite-priority` — integer request header (higher = dispatched first,
-  default 0) for priority queues (demonstrated in the commands below).
+- `x-lite-priority` — integer request header (default 0) for priority queues.
+  Client-supplied positive values are clamped to 0 — a client can only
+  *de*prioritize itself with negative values, never preempt default traffic
+  (demonstrated in the commands below).
 
 ## Layout
 
@@ -66,9 +68,10 @@ curl -s -w "\nHTTP %{http_code}\n" -X POST http://localhost:8000/v2/models/slow_
   -d '{"input": 1}'
 # => HTTP 504 Gateway Timeout (fast — no 0.8s wait)
 
-# 4. Priority queue: two queued requests, the higher x-lite-priority is
-#    dispatched first. Fire 2 slow requests to fill the slots, then queue a
-#    low-priority and a high-priority one:
+# 4. Priority queue: two queued requests, the negative-priority one is
+#    dispatched BEHIND default traffic (positive values clamp to 0).
+#    Fire 2 slow requests to fill the slots, then queue a default-priority
+#    and a deprioritized one:
 curl -s -o /dev/null -X POST http://localhost:8000/v2/models/slow_echo/infer \
   -H 'Content-Type: application/json' -d '{"input": 1}' &
 curl -s -o /dev/null -X POST http://localhost:8000/v2/models/slow_echo/infer \
@@ -77,9 +80,9 @@ sleep 0.05
 ( time curl -s -o /dev/null -X POST http://localhost:8000/v2/models/slow_echo/infer \
     -H 'Content-Type: application/json' -H 'x-lite-priority: 0' -d '{"input": 1}' ) 2>&1 &
 ( time curl -s -o /dev/null -X POST http://localhost:8000/v2/models/slow_echo/infer \
-    -H 'Content-Type: application/json' -H 'x-lite-priority: 5' -d '{"input": 1}' ) 2>&1 &
+    -H 'Content-Type: application/json' -H 'x-lite-priority: -5' -d '{"input": 1}' ) 2>&1 &
 wait
-# The priority-5 request completes before the priority-0 one.
+# The priority-0 request completes before the priority -5 one.
 ```
 
 ## Notes

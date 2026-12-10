@@ -185,7 +185,14 @@ Request C ──┘    or batch_timeout)  or batch_timeout)
 ### Adaptive Batching
 
 When `adaptive_batching: true`, batch_timeout adjusts dynamically based on queue depth:
-the system slides between `batch_timeout` (upper bound under high load) and `min_batch_timeout` (lower bound under low load). A traffic burst sends the current batch immediately rather than waiting for the full timeout, balancing throughput and latency.
+the system slides between `batch_timeout` (the base wait, used when traffic is sparse)
+and `min_batch_timeout` (the floor under queue pressure). `batch_timeout` bounds how
+long the collector waits for a forming batch to fill when arrivals are slow — it is
+not a strict upper bound under high load: the collector's biased receive loop gives
+`rx.recv()` precedence over the timer, so under a sustained backlog a batch keeps
+accumulating until it reaches `max_batch_size` and flushes on size. A traffic burst
+sends the current batch earlier rather than waiting for the full timeout, balancing
+throughput and latency.
 
 ### Continuous Batching
 
@@ -373,8 +380,12 @@ By default requests are routed statelessly: unary `Infer` through the per-(model
 Unary infer (HTTP + gRPC) honors three more opt-in scheduling hints, carried as
 headers (HTTP) or the proto `headers` map (gRPC):
 
-- **`x-lite-priority: <int>`** — multi-level priority queue (P-FLOW B1); higher
-  values dispatch first (ties FIFO). Absent = 0 = plain FIFO.
+- **`x-lite-priority: <int>`** — multi-level priority queue (P-FLOW B1). The
+  heap dispatches higher values first (ties FIFO); absent = 0 = plain FIFO.
+  The header is client-controlled, so client-supplied positive values are
+  clamped to 0: a client can only *de*prioritize itself with negative values
+  (further back in the queue), never preempt default-priority traffic.
+  Positive slots stay reserved for server-internal scheduling.
 - **`x-lite-affinity-key: <string>`** — stateless content-affinity routing: the
   key is rendezvous-hashed onto the live workers, so the same key deterministically
   lands on the same worker without any server-side registry (smooth redistribution
@@ -645,12 +656,17 @@ cascade-fail under pressure (§4.0.9). P-FLOW lands these:
   `413` (HTTP) / `ResourceExhausted` (gRPC, tonic's fixed mapping). Default
   64 MiB (67,108,864); `null` = platform default (axum 2MB / tonic 4MB).
 - **Multi-level priority queue** (B1): each per-version queue is a priority heap
-  keyed by the request's `x-lite-priority` header (higher = dispatched first,
-  ties FIFO). With the header absent (default 0) the queue is plain FIFO, so
-  behaviour is unchanged. **Queue timeout REJECT** (`queue_timeout_secs` +
-  `queue_timeout_action: reject`) returns `503` / gRPC `Unavailable` for a
-  request that waits past the deadline; `delay` (default) leaves it to
-  `request_timeout`.
+  keyed by the request's `x-lite-priority` header — the heap dispatches higher
+  values first (ties FIFO), but client-supplied positive values are clamped to
+  0, so an unauthenticated client can only deprioritize itself with negative
+  values, never preempt default traffic. With the header absent (default 0) the
+  queue is plain FIFO, so behaviour is unchanged. **Queue timeout REJECT**
+  (`queue_timeout_secs` + `queue_timeout_action: reject`) returns `503` /
+  gRPC `Unavailable` for a request whose enqueue age passes the deadline
+  before its first worker execution (channel wait, batch buffering, and the
+  replacement-worker wait); `delay` (default) leaves it to `request_timeout`.
+  Once an execution attempt has been made, retries and backoff are bounded by
+  `request_timeout` and the retry policy, not the queue deadline.
 - **Cancel propagation**: client disconnect on any stream → a fire-and-forget
   `Cancel` (`send_raw`) tells the worker to stop and release resources. Ensemble
   sub-steps share one cancel: each layer is driven **in-task** (single-step

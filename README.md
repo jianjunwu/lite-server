@@ -112,7 +112,7 @@ curl -X POST http://localhost:8000/v2/models/my_model/infer \
 ### Traffic & Reliability
 
 - **Overload protection** — global `max_inflight` cap rejects excess inference with `503 + Retry-After` (health/admin stay reachable)
-- **Priority queue** — `x-lite-priority` header (higher = dispatched first) and per-model `queue_timeout` with `reject` action
+- **Priority queue** — `x-lite-priority` header (client values clamp to <= 0; negative values only deprioritize) and per-model `queue_timeout` with `reject` action
 - **Per-request deadlines** — `x-lite-timeout` (HTTP) / `grpc-timeout` bound the wait; expiry returns `504`, propagated across ensemble DAGs
 - **Sequence-sticky routing** — `x-sequence-id` pins a client sequence to one worker (`sequence_ttl_secs` / `max_sequences`; soft pin with load-balancing thresholds)
 
