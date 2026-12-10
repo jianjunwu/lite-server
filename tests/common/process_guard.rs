@@ -74,10 +74,11 @@ impl TestServer {
             let _ = child.wait();
         }
     }
-}
 
-impl Drop for TestServer {
-    fn drop(&mut self) {
+    /// Stop the core and sweep repo-scoped workers now instead of waiting
+    /// for Drop, so a restart test can reuse the same repository.
+    #[allow(dead_code)]
+    pub fn stop(&mut self) {
         if let Some(child) = self.child.take() {
             stop_server(child, &self.repo);
         } else {
@@ -85,6 +86,12 @@ impl Drop for TestServer {
             // detached workers still need repository-scoped cleanup.
             kill_repo_processes(&self.repo);
         }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

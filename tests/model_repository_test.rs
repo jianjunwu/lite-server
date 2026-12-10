@@ -7,159 +7,29 @@
 //! `test_upload_lma_reports_load_failure` guard the `.lma` upload fix;
 //! the raw round-trips guard byte-identical download and LMA unpack.
 
+mod common;
+
+use common::server_harness::{python_bin, RunningServer, ServerConfig, TestDir};
 use serde_json::json;
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 use tokio::time::sleep;
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
-fn lite_server_bin() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/lite-server-core")
+async fn boot_repo(repo: &Path, dir: TestDir) -> RunningServer {
+    std::fs::create_dir_all(repo).unwrap();
+    ServerConfig::new(repo).host("0.0.0.0").start_in(dir).await
 }
 
-/// Per-process monotonic port allocator over block 20000-20099 (same scheme
-/// as integration_test.rs): no two concurrent tests share a port, so
-/// `kill_stale_servers` can only ever hit this test's own stale server from a
-/// previously crashed run.
-fn next_test_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(20000);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 20100, "repository port range 20000-20099 exhausted");
-    p
-}
-
-fn kill_stale_servers(port: u16) {
-    #[cfg(unix)]
-    {
-        let output = std::process::Command::new("lsof")
-            .args(["-t", "-i", &format!("tcp:{}", port)])
-            .output();
-        if let Ok(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if let Ok(pid) = line.trim().parse::<i32>() {
-                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-            }
-        }
-    }
-}
-
-struct ServerGuard(std::process::Child);
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let pid = self.0.id() as i32;
-            let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.0.kill();
-        }
-        let _ = self.0.wait();
-    }
-}
-
-fn start_server(args: &[&str]) -> ServerGuard {
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        // Nobody reads the child's stdout: a pipe would fill its 64KB buffer
-        // and block the server on write (same rationale as integration_test.rs).
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-
-    for arg in args {
-        cmd.arg(arg);
-    }
-
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-
-    ServerGuard(cmd.spawn().expect("Failed to start server"))
-}
-
-async fn wait_for_server(port: u16, timeout_secs: u64) {
-    let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{}/health", port);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-    panic!("Server did not start within {} seconds", timeout_secs);
-}
-
-fn write_server_yaml(
-    tmp: &std::path::Path,
-    port: u16,
-    repo: &std::path::Path,
-) -> std::path::PathBuf {
-    write_server_yaml_mode(tmp, port, repo, "explicit", 30)
-}
-
-/// control_mode/poll_interval parameterized variant: auto-mode tests need
-/// a short resync interval and an explicit load_models entry.
-fn write_server_yaml_mode(
-    tmp: &std::path::Path,
-    port: u16,
-    repo: &std::path::Path,
-    control_mode: &str,
-    poll_interval: u64,
-) -> std::path::PathBuf {
-    // Auto mode reconciles only models listed in load_models; explicit mode
-    // is manual-control (no load list).
-    let load_block = if control_mode == "auto" {
-        "  load_models:\n    - mymodel\n"
-    } else {
-        ""
-    };
-    let content = format!(
-        r#"
-server:
-  host: 0.0.0.0
-  http_port: {}
-  log_level: warn
-metrics:
-  enabled: false
-grpc:
-  enabled: false
-model_repository:
-  path: {}
-orchestration:
-  control_mode: {}
-  poll_interval: {}
-{}"#,
-        port,
-        repo.to_string_lossy(),
-        control_mode,
-        poll_interval,
-        load_block,
-    );
-    let yaml = tmp.join("server.yaml");
-    std::fs::write(&yaml, content).unwrap();
-    yaml
+async fn boot_auto(repo: &Path, dir: TestDir) -> RunningServer {
+    std::fs::create_dir_all(repo).unwrap();
+    ServerConfig::new(repo)
+        .host("0.0.0.0")
+        .control_mode("auto")
+        .orchestration_extra("  poll_interval: 1")
+        .load_models(&["mymodel"])
+        .start_in(dir)
+        .await
 }
 
 /// Build a multipart body carrying the given file parts as raw bytes
@@ -212,7 +82,7 @@ fn pack_lma(
     version: &str,
     output_dir: &std::path::Path,
 ) -> std::path::PathBuf {
-    let output = Command::new("python")
+    let output = Command::new(python_bin())
         .args([
             "-m",
             "lite_server.cli",
@@ -260,17 +130,12 @@ class TestAPI(LitAPI):
 /// real load outcome in `loaded`.
 #[tokio::test]
 async fn test_upload_lma_places_files_and_loads_model() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-upload-lma-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
     // Pack a real (loadable) model.
-    let src = tmp.join("src").join("mymodel");
+    let src = dir.path().join("src").join("mymodel");
     let v1 = src.join("1");
     std::fs::create_dir_all(&v1).unwrap();
     std::fs::write(v1.join("model.py"), MODEL_PY).unwrap();
@@ -279,16 +144,11 @@ async fn test_upload_lma_places_files_and_loads_model() {
         "max_batch_size: 1\nbatch_timeout: 0.0\n",
     )
     .unwrap();
-    let lma = pack_lma(&src, "1", &tmp);
+    let lma = pack_lma(&src, "1", dir.path());
     let lma_bytes = std::fs::read(&lma).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let resp = upload_files(
         &base,
         "mymodel",
@@ -341,39 +201,27 @@ async fn test_upload_lma_places_files_and_loads_model() {
     assert_eq!(infer.status(), 200);
     let infer_body: serde_json::Value = infer.json().await.unwrap();
     assert_eq!(infer_body["result"], 10);
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// When auto-load after upload fails, the response must say so
 /// (loaded=false + load_error) instead of echoing the ?load= query param.
 #[tokio::test]
 async fn test_upload_lma_reports_load_failure() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-upload-loadfail-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
     // Version directory without model.py or ensemble config — the load must
     // fail immediately with "neither model.py nor ensemble config found".
-    let src = tmp.join("src").join("mymodel");
+    let src = dir.path().join("src").join("mymodel");
     let v1 = src.join("1");
     std::fs::create_dir_all(&v1).unwrap();
     std::fs::write(v1.join("data.txt"), "not a model").unwrap();
-    let lma = pack_lma(&src, "1", &tmp);
+    let lma = pack_lma(&src, "1", dir.path());
     let lma_bytes = std::fs::read(&lma).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let resp = upload_files(
         &base,
         "mymodel",
@@ -394,29 +242,17 @@ async fn test_upload_lma_reports_load_failure() {
         .as_str()
         .expect("load_error must be present and a string");
     assert!(!load_error.is_empty());
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Raw upload → single-file download must return byte-identical content.
 #[tokio::test]
 async fn test_raw_upload_single_file_download_byte_identical() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-raw-roundtrip-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let content: &[u8] = b"def predict(x): return x * 3\n";
     let resp = upload_files(&base, "mymodel", "1", false, &[("model.py", content)]).await;
     let status = resp.status();
@@ -448,30 +284,18 @@ async fn test_raw_upload_single_file_download_byte_identical() {
         content,
         "downloaded bytes must match the uploaded file"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Raw upload → whole-directory .lma download → CLI unpack must
 /// validate and reproduce the uploaded files.
 #[tokio::test]
 async fn test_raw_upload_lma_download_unpack_matches_manifest() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-lma-roundtrip-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let model_py: &[u8] = b"def predict(x): return x\n";
     let config_yaml: &[u8] = b"max_batch_size: 1\n";
     let resp = upload_files(
@@ -500,13 +324,13 @@ async fn test_raw_upload_lma_download_unpack_matches_manifest() {
 
     // Save the artifact and unpack it via the CLI — _cmd_unpack runs
     // validate() before extracting, so exit 0 proves checksum integrity.
-    let down_dir = tmp.join("down");
+    let down_dir = server.dir().join("down");
     std::fs::create_dir_all(&down_dir).unwrap();
     let lma_path = down_dir.join("mymodel_v1.lma");
     std::fs::write(&lma_path, &lma_bytes).unwrap();
 
     let unpacked_dir = down_dir.join("unpacked");
-    let output = Command::new("python")
+    let output = Command::new(python_bin())
         .args([
             "-m",
             "lite_server.cli",
@@ -539,8 +363,6 @@ async fn test_raw_upload_lma_download_unpack_matches_manifest() {
     let files = manifest["files"].as_object().unwrap();
     assert!(files.contains_key("1/model.py"));
     assert!(files.contains_key("1/config.yaml"));
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 // ===== delete-version coverage =====
@@ -616,22 +438,12 @@ fn any_process_matches(needle: &str) -> bool {
 /// cleanly — proving no orphan worker still holds the ZMQ socket.
 #[tokio::test]
 async fn test_delete_loaded_version_stops_worker_and_removes_files() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-del-loaded-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let config_yaml: &[u8] = b"max_batch_size: 1\nbatch_timeout: 0.0\n";
     let resp = upload_files(
         &base,
@@ -744,8 +556,6 @@ async fn test_delete_loaded_version_stops_worker_and_removes_files() {
         wait_until_ready(&base, "mymodel", "1", 30).await,
         "re-uploaded version must become ready"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Deleting the active version with ?force=true must fall back to
@@ -753,22 +563,12 @@ async fn test_delete_loaded_version_stops_worker_and_removes_files() {
 /// accepted because it just deletes today).
 #[tokio::test]
 async fn test_delete_active_version_with_force_falls_back_to_other_ready() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-del-active-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let config_yaml: &[u8] = b"max_batch_size: 1\nbatch_timeout: 0.0\n";
     for version in ["1", "2"] {
         let resp = upload_files(
@@ -832,28 +632,18 @@ async fn test_delete_active_version_with_force_falls_back_to_other_ready() {
         ready_json["active_version"], "2",
         "active version must fall back to the other ready version: {ready_json}"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Deleting the active version without ?force=true must be refused
 /// with 409 (accident protection); ?force=true proceeds.
 #[tokio::test]
 async fn test_delete_active_version_requires_force() {
-    let tmp =
-        std::env::temp_dir().join(format!("lite-server-repo-del-force-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let config_yaml: &[u8] = b"max_batch_size: 1\nbatch_timeout: 0.0\n";
     let resp = upload_files(
         &base,
@@ -905,28 +695,18 @@ async fn test_delete_active_version_requires_force() {
         !repo.join("mymodel").join("1").exists(),
         "forced delete must remove the dir"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Batch retire with `{"keep": N}` deletes the lowest versions,
 /// semver-lenient (10 > 2 > 1), keeping the N highest.
 #[tokio::test]
 async fn test_delete_versions_keep_preserves_latest() {
-    let tmp =
-        std::env::temp_dir().join(format!("lite-server-repo-del-keep-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let model_py: &[u8] = b"def predict(x): return x\n";
     for version in ["1", "2", "10"] {
         let resp = upload_files(&base, "mymodel", version, false, &[("model.py", model_py)]).await;
@@ -962,30 +742,18 @@ async fn test_delete_versions_keep_preserves_latest() {
     );
     assert!(repo.join("mymodel").join("2").exists(), "v2 must be kept");
     assert!(repo.join("mymodel").join("10").exists(), "v10 must be kept");
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// A batch containing the active version without force must report
 /// it in `failed` (with the force explanation) while deleting the rest.
 #[tokio::test]
 async fn test_delete_versions_list_reports_partial_failure_for_active() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-del-batch-active-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let config_yaml: &[u8] = b"max_batch_size: 1\nbatch_timeout: 0.0\n";
     for version in ["1", "2"] {
         let resp = upload_files(
@@ -1044,30 +812,18 @@ async fn test_delete_versions_list_reports_partial_failure_for_active() {
         repo.join("mymodel").join("1").exists(),
         "active version must remain on disk"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Invalid batch requests are 400 (keep must be >= 1; each listed
 /// version must pass validate_version; one of keep/versions is required).
 #[tokio::test]
 async fn test_delete_versions_invalid_request_is_400() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-del-batch-400-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     for body in [
         json!({"keep": 0}),
@@ -1082,8 +838,6 @@ async fn test_delete_versions_invalid_request_is_400() {
             .expect("batch delete request failed");
         assert_eq!(resp.status(), 400, "request {body} must be 400");
     }
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Model-level delete — force required while an active version exists;
@@ -1091,15 +845,12 @@ async fn test_delete_versions_invalid_request_is_400() {
 /// (.artifacts/<name>_v*.lma + root <name>_v*.lma).
 #[tokio::test]
 async fn test_delete_model_removes_directory_and_linked_artifacts() {
-    let tmp =
-        std::env::temp_dir().join(format!("lite-server-repo-del-model-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
     // v1 via .lma (keeps it in .artifacts), v2 raw.
-    let src = tmp.join("src").join("mymodel");
+    let src = dir.path().join("src").join("mymodel");
     let v1 = src.join("1");
     std::fs::create_dir_all(&v1).unwrap();
     std::fs::write(v1.join("model.py"), MODEL_PY).unwrap();
@@ -1108,16 +859,11 @@ async fn test_delete_model_removes_directory_and_linked_artifacts() {
         "max_batch_size: 1\nbatch_timeout: 0.0\n",
     )
     .unwrap();
-    let lma = pack_lma(&src, "1", &tmp);
+    let lma = pack_lma(&src, "1", dir.path());
     let lma_bytes = std::fs::read(&lma).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let resp = upload_files(
         &base,
         "mymodel",
@@ -1220,22 +966,17 @@ async fn test_delete_model_removes_directory_and_linked_artifacts() {
         idx_json["models"].as_array().unwrap().is_empty(),
         "index must not list the deleted model: {idx_json}"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Full loop — upload .lma → download .lma → delete → re-upload the
 /// downloaded artifact → files land without nesting and match the originals.
 #[tokio::test]
 async fn test_lma_upload_download_reupload_round_trip() {
-    let tmp =
-        std::env::temp_dir().join(format!("lite-server-repo-lma-loop-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let src = tmp.join("src").join("mymodel");
+    let src = dir.path().join("src").join("mymodel");
     let v1 = src.join("1");
     std::fs::create_dir_all(&v1).unwrap();
     std::fs::write(v1.join("model.py"), MODEL_PY).unwrap();
@@ -1244,16 +985,11 @@ async fn test_lma_upload_download_reupload_round_trip() {
         "max_batch_size: 1\nbatch_timeout: 0.0\n",
     )
     .unwrap();
-    let lma = pack_lma(&src, "1", &tmp);
+    let lma = pack_lma(&src, "1", dir.path());
     let lma_bytes = std::fs::read(&lma).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let resp = upload_files(
         &base,
         "mymodel",
@@ -1316,22 +1052,17 @@ async fn test_lma_upload_download_reupload_round_trip() {
     let re_uploaded =
         std::fs::read_to_string(repo.join("mymodel").join("1").join("model.py")).unwrap();
     assert_eq!(re_uploaded, MODEL_PY, "content must survive the round trip");
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Model-level upload — the version comes from the package manifest,
 /// and ?load=true must bring the model up ready.
 #[tokio::test]
 async fn test_model_level_upload_lma_loads_model() {
-    let tmp =
-        std::env::temp_dir().join(format!("lite-server-repo-ml-upload-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let src = tmp.join("src").join("mymodel");
+    let src = dir.path().join("src").join("mymodel");
     let v2 = src.join("2");
     std::fs::create_dir_all(&v2).unwrap();
     std::fs::write(v2.join("model.py"), MODEL_PY).unwrap();
@@ -1340,16 +1071,11 @@ async fn test_model_level_upload_lma_loads_model() {
         "max_batch_size: 1\nbatch_timeout: 0.0\n",
     )
     .unwrap();
-    let lma = pack_lma(&src, "2", &tmp);
+    let lma = pack_lma(&src, "2", dir.path());
     let lma_bytes = std::fs::read(&lma).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let boundary = "----ml-upload-boundary";
     let client = reqwest::Client::new();
     let resp = client
@@ -1394,27 +1120,18 @@ async fn test_model_level_upload_lma_loads_model() {
     assert_eq!(infer.status(), 200);
     let infer_body: serde_json::Value = infer.json().await.unwrap();
     assert_eq!(infer_body["result"], 10);
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// The drift endpoint exists and reports empty groups on a fresh repo
 /// (read-only; detailed semantics covered by mod tests).
 #[tokio::test]
 async fn test_drift_endpoint_returns_empty_groups_on_fresh_repo() {
-    let tmp = std::env::temp_dir().join(format!("lite-server-repo-drift-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{}/v2/repository/drift", base))
@@ -1425,29 +1142,17 @@ async fn test_drift_endpoint_returns_empty_groups_on_fresh_repo() {
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["configured_missing"], json!([]), "{v}");
     assert_eq!(v["on_disk_unconfigured"], json!([]), "{v}");
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Deleting a model that never existed is an idempotent success.
 #[tokio::test]
 async fn test_delete_model_nonexistent_is_idempotent() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-del-model-idem-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     let resp = client
         .delete(format!("{}/v2/models/ghost", base))
@@ -1459,29 +1164,17 @@ async fn test_delete_model_nonexistent_is_idempotent() {
         200,
         "delete of nonexistent model must succeed"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Deleting a version that never existed is an idempotent success.
 #[tokio::test]
 async fn test_delete_nonexistent_version_is_idempotent() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-del-idempotent-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_repo(&repo, dir).await;
+    let base = server.http_url();
     for _ in 0..2 {
         let resp = delete_version(&base, "ghost", "9", false).await;
         let status = resp.status();
@@ -1492,8 +1185,6 @@ async fn test_delete_nonexistent_version_is_idempotent() {
             body
         );
     }
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// In auto mode the watcher must not resurrect a version deleted via
@@ -1501,11 +1192,8 @@ async fn test_delete_nonexistent_version_is_idempotent() {
 /// to load.
 #[tokio::test]
 async fn test_delete_in_auto_mode_does_not_resurrect() {
-    let tmp =
-        std::env::temp_dir().join(format!("lite-server-repo-del-auto-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
     // Place the model on disk BEFORE the server starts so the watcher
@@ -1519,13 +1207,8 @@ async fn test_delete_in_auto_mode_does_not_resurrect() {
     )
     .unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml_mode(&tmp, port, &repo, "auto", 1);
-    let _server = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = boot_auto(&repo, dir).await;
+    let base = server.http_url();
     assert!(
         wait_until_ready(&base, "mymodel", "1", 30).await,
         "watcher must load the model"
@@ -1559,8 +1242,6 @@ async fn test_delete_in_auto_mode_does_not_resurrect() {
         !repo.join("mymodel").join("1").exists(),
         "dir must not reappear"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Deleting a version must remove the linked artifacts — the
@@ -1569,17 +1250,12 @@ async fn test_delete_in_auto_mode_does_not_resurrect() {
 /// auto-unpack.
 #[tokio::test]
 async fn test_delete_version_removes_linked_artifacts_and_survives_restart() {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-repo-del-linked-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    let repo = tmp.join("repo");
+    let dir = TestDir::new();
+    let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
     // Pack a real model and upload the .lma (keeps it in .artifacts).
-    let src = tmp.join("src").join("mymodel");
+    let src = dir.path().join("src").join("mymodel");
     let v1 = src.join("1");
     std::fs::create_dir_all(&v1).unwrap();
     std::fs::write(v1.join("model.py"), MODEL_PY).unwrap();
@@ -1588,16 +1264,11 @@ async fn test_delete_version_removes_linked_artifacts_and_survives_restart() {
         "max_batch_size: 1\nbatch_timeout: 0.0\n",
     )
     .unwrap();
-    let lma = pack_lma(&src, "1", &tmp);
+    let lma = pack_lma(&src, "1", dir.path());
     let lma_bytes = std::fs::read(&lma).unwrap();
 
-    let port = next_test_port();
-    kill_stale_servers(port);
-    let yaml = write_server_yaml(&tmp, port, &repo);
-    let server_a = start_server(&["--config", yaml.to_str().unwrap()]);
-    wait_for_server(port, 30).await;
-
-    let base = format!("http://127.0.0.1:{}", port);
+    let server_a = boot_repo(&repo, dir).await;
+    let base = server_a.http_url();
     let resp = upload_files(
         &base,
         "mymodel",
@@ -1645,15 +1316,11 @@ async fn test_delete_version_removes_linked_artifacts_and_survives_restart() {
     // Restart against the same repo in auto mode: with the linked
     // artifacts gone, the fresh `seen` set must find nothing to unpack —
     // no resurrection.
-    drop(server_a);
-    let port_b = next_test_port();
-    kill_stale_servers(port_b);
-    let yaml_b = write_server_yaml_mode(&tmp, port_b, &repo, "auto", 1);
-    let _server_b = start_server(&["--config", yaml_b.to_str().unwrap()]);
-    wait_for_server(port_b, 30).await;
+    let dir = server_a.into_dir();
+    let server_b = boot_auto(&repo, dir).await;
     sleep(Duration::from_secs(3)).await;
 
-    let base_b = format!("http://127.0.0.1:{}", port_b);
+    let base_b = server_b.http_url();
     let client = reqwest::Client::new();
     let ready = client
         .get(format!("{}/v2/models/mymodel/versions/1/ready", base_b))
@@ -1669,6 +1336,4 @@ async fn test_delete_version_removes_linked_artifacts_and_survives_restart() {
         !repo.join("mymodel").join("1").exists(),
         "version dir must not reappear after restart"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -6,114 +6,14 @@
 //! infer, HTTP mTLS accept/reject, gRPC TLS Infer + Health, gRPC mTLS reject,
 //! SIGHUP-driven hot rotation, and the single-rustls-version guard.
 
+mod common;
+
+use common::server_harness::{project_root, write_python_model, ServerConfig, TestDir};
 use serde_json::{json, Value};
-use serial_test::serial;
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 use tokio::time::sleep;
-
-//
-// Server process helpers (same discipline as integration_test.rs)
-//
-
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn lite_server_bin() -> std::path::PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
-}
-
-fn start_server(args: &[&str]) -> std::process::Child {
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .current_dir(project_root())
-        // A pipe nobody reads fills its 64KB buffer and blocks the server;
-        // null keeps the orphaned-server footprint minimal too.
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    for arg in args {
-        cmd.arg(arg);
-    }
-    #[cfg(unix)]
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    cmd.spawn().expect("Failed to start server")
-}
-
-fn stop_server(mut child: std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-/// RAII guard that kills the server on drop — including on panic, so a failing
-/// test never orphans a server holding the runner's stderr pipe open.
-struct ServerGuard(Option<std::process::Child>);
-
-impl ServerGuard {
-    fn start(args: &[&str]) -> Self {
-        ServerGuard(Some(start_server(args)))
-    }
-
-    #[cfg(unix)]
-    fn send_sighup(&self) {
-        if let Some(child) = &self.0 {
-            unsafe {
-                libc::kill(child.id() as i32, libc::SIGHUP);
-            }
-        }
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            stop_server(child);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn kill_stale_on_port(port: u16) {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{}", port)])
-        .output();
-    if let Ok(out) = output {
-        let pids = String::from_utf8_lossy(&out.stdout);
-        for pid_str in pids.lines() {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                let ps = Command::new("ps")
-                    .args(["-p", &pid.to_string(), "-o", "comm="])
-                    .output();
-                if let Ok(ps_out) = ps {
-                    let comm = String::from_utf8_lossy(&ps_out.stdout);
-                    if comm.contains("lite-server") {
-                        unsafe {
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 #[cfg(unix)]
 fn established_tcp(pid: u32) -> usize {
@@ -136,19 +36,9 @@ fn established_tcp(pid: u32) -> usize {
     }
 }
 
-//
-// Model repo: single doubling model (test_model/1)
-//
-
 const MODEL: &str = "test_model";
 
-fn create_test_model_repo() -> std::path::PathBuf {
-    let tmp = std::env::temp_dir().join(format!("lite-server-tls-repo-{}", std::process::id()));
-    let model_dir = tmp.join("test_model/1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(
-        model_dir.join("model.py"),
-        r#"from lite_server import LitAPI
+const MODEL_PY: &str = r#"from lite_server import LitAPI
 
 
 class TestAPI(LitAPI):
@@ -163,21 +53,7 @@ class TestAPI(LitAPI):
 
     def encode_response(self, output):
         return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        model_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-    tmp
-}
-
-fn test_model_repo() -> &'static std::path::PathBuf {
-    static REPO: OnceLock<std::path::PathBuf> = OnceLock::new();
-    REPO.get_or_init(create_test_model_repo)
-}
+"#;
 
 //
 // rcgen PKI helpers
@@ -228,7 +104,7 @@ impl TestPki {
     }
 }
 
-fn write_0600(dir: &std::path::Path, name: &str, content: &str) -> String {
+fn write_0600(dir: &Path, name: &str, content: &str) -> String {
     let path = dir.join(name);
     std::fs::write(&path, content).unwrap();
     #[cfg(unix)]
@@ -239,18 +115,8 @@ fn write_0600(dir: &std::path::Path, name: &str, content: &str) -> String {
     path.to_string_lossy().to_string()
 }
 
-fn tls_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "lite-server-tls-e2e-{}-{}",
-        tag,
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 //
-// HTTPS client helpers (reqwest + native-tls against the rustls server)
+// HTTPS client helpers (reqwest + rustls against the rustls server)
 //
 
 fn https_client(ca_pem: &str, identity_pem: Option<&str>) -> reqwest::Client {
@@ -260,25 +126,6 @@ fn https_client(ca_pem: &str, identity_pem: Option<&str>) -> reqwest::Client {
         builder = builder.identity(reqwest::Identity::from_pem(id.as_bytes()).expect("identity"));
     }
     builder.build().expect("reqwest client")
-}
-
-async fn wait_for_https_server(client: &reqwest::Client, port: u16, timeout_secs: u64) {
-    let url = format!("https://127.0.0.1:{}/health", port);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("HTTPS server did not start within {} seconds", timeout_secs);
 }
 
 async fn load_model_https(client: &reqwest::Client, base: &str, model: &str, version: &str) {
@@ -342,10 +189,10 @@ fn grpc_tls_config(
 }
 
 async fn grpc_channel(
-    port: u16,
+    addr: std::net::SocketAddr,
     tls: tonic::transport::ClientTlsConfig,
 ) -> Result<tonic::transport::Channel, tonic::transport::Error> {
-    tonic::transport::Endpoint::from_shared(format!("https://127.0.0.1:{}", port))
+    tonic::transport::Endpoint::new(format!("https://{}", addr))
         .expect("grpc endpoint")
         .tls_config(tls)
         .expect("tls config")
@@ -389,50 +236,35 @@ async fn assert_grpc_infer_and_health(channel: tonic::transport::Channel) {
     );
 }
 
-//
-// Tests
-//
-
 /// HTTP one-way TLS: /health + infer succeed; gRPC TLS Infer succeeds
 /// (including grpc.health.v1). One server instance covers both sides, and
 /// verifies that plaintext is no longer available.
 #[tokio::test]
-#[serial]
 async fn test_tls_one_way_http_and_grpc() {
-    let http_port = 18120u16;
-    let grpc_port = 18121u16;
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_python_model(&repo, MODEL, MODEL_PY);
     let pki = TestPki::new("tls-e2e-ca");
-    let dir = tls_dir("oneway");
     let (cert_pem, key_pem) = pki.sign_server();
-    let cert = write_0600(&dir, "server.crt", &cert_pem);
-    let key = write_0600(&dir, "server.key", &key_pem);
-    let repo = test_model_repo();
-    let yaml = dir.join("server.yaml");
-    std::fs::write(
-        &yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18122\n  log_level: warn\n  tls_cert_path: {cert}\n  tls_key_path: {key}\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\n  tls_cert_path: {cert}\n  tls_key_path: {key}\nmodel_repository:\n  path: {}\n",
-            repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
+    let cert = write_0600(dir.path(), "server.crt", &cert_pem);
+    let key = write_0600(dir.path(), "server.key", &key_pem);
 
-    let _server = ServerGuard::start(&["--config", &yaml.to_string_lossy()]);
     let client = https_client(&pki.ca_pem, None);
-    wait_for_https_server(&client, http_port, 20).await;
-    let base = format!("https://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .tls(&cert, &key)
+        .health_client(client.clone())
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
 
     // HTTP: health + infer over one-way TLS.
     load_model_https(&client, &base, MODEL, "1").await;
     assert_https_infer(&client, &base).await;
 
     // Plaintext HTTP against the TLS port must fail.
-    let plain = reqwest::Client::new();
-    let plaintext = plain
-        .get(format!("http://127.0.0.1:{}/health", http_port))
+    let plaintext = reqwest::Client::new()
+        .get(format!("http://{}/health", server.http_addr()))
         .timeout(Duration::from_secs(2))
         .send()
         .await;
@@ -442,48 +274,37 @@ async fn test_tls_one_way_http_and_grpc() {
     );
 
     // gRPC: Infer + Health over one-way TLS.
-    let channel = grpc_channel(grpc_port, grpc_tls_config(&pki, None))
+    let channel = grpc_channel(server.grpc_addr(), grpc_tls_config(&pki, None))
         .await
         .expect("gRPC TLS connect");
     assert_grpc_infer_and_health(channel).await;
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// HTTP mTLS: succeeds with a valid certificate / rejected without one; gRPC
 /// mTLS rejects the handshake without a client certificate and Infer succeeds
 /// with one.
 #[tokio::test]
-#[serial]
 async fn test_mtls_http_and_grpc() {
-    let http_port = 18123u16;
-    let grpc_port = 18124u16;
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_python_model(&repo, MODEL, MODEL_PY);
     let pki = TestPki::new("mtls-e2e-ca");
-    let dir = tls_dir("mtls");
     let (cert_pem, key_pem) = pki.sign_server();
-    let cert = write_0600(&dir, "server.crt", &cert_pem);
-    let key = write_0600(&dir, "server.key", &key_pem);
-    let ca = write_0600(&dir, "ca.crt", &pki.ca_pem);
-    let repo = test_model_repo();
-    let yaml = dir.join("server.yaml");
-    std::fs::write(
-        &yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18125\n  log_level: warn\n  tls_cert_path: {cert}\n  tls_key_path: {key}\n  mtls_ca_path: {ca}\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\n  tls_cert_path: {cert}\n  tls_key_path: {key}\n  mtls_ca_path: {ca}\nmodel_repository:\n  path: {}\n",
-            repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
+    let cert = write_0600(dir.path(), "server.crt", &cert_pem);
+    let key = write_0600(dir.path(), "server.key", &key_pem);
+    let ca = write_0600(dir.path(), "ca.crt", &pki.ca_pem);
 
-    let _server = ServerGuard::start(&["--config", &yaml.to_string_lossy()]);
     let (client_cert, client_key) = pki.sign_client("spiffe://e2e/client");
     let identity_pem = format!("{}{}", client_cert, client_key);
     let mtls_client = https_client(&pki.ca_pem, Some(&identity_pem));
-    wait_for_https_server(&mtls_client, http_port, 20).await;
-    let base = format!("https://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .tls(&cert, &key)
+        .mtls_ca(&ca)
+        .health_client(mtls_client.clone())
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
 
     // HTTP: no client certificate → handshake rejected.
     let no_cert = https_client(&pki.ca_pem, None);
@@ -503,7 +324,7 @@ async fn test_mtls_http_and_grpc() {
 
     // gRPC: no client certificate → connection or first RPC must fail
     // (TLS 1.3 may surface the rejection at handshake or on first read).
-    let no_cert_result = grpc_channel(grpc_port, grpc_tls_config(&pki, None)).await;
+    let no_cert_result = grpc_channel(server.grpc_addr(), grpc_tls_config(&pki, None)).await;
     match no_cert_result {
         Err(_) => {} // handshake-time rejection
         Ok(channel) => {
@@ -522,50 +343,40 @@ async fn test_mtls_http_and_grpc() {
 
     // gRPC: valid client certificate → Infer + Health.
     let channel = grpc_channel(
-        grpc_port,
+        server.grpc_addr(),
         grpc_tls_config(&pki, Some((client_cert, client_key))),
     )
     .await
     .expect("gRPC mTLS connect with client cert");
     assert_grpc_infer_and_health(channel).await;
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// SIGHUP triggers hot rotation — a client that trusts only the new CA fails
 /// the handshake before rotation and succeeds after SIGHUP, with no restart.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_tls_cert_rotation_via_sighup() {
-    let http_port = 18126u16;
-    kill_stale_on_port(http_port);
-
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
     let old_pki = TestPki::new("rotation-old-ca");
     let new_pki = TestPki::new("rotation-new-ca");
-    let dir = tls_dir("rotation");
     let (cert1, key1) = old_pki.sign_server();
-    let cert = write_0600(&dir, "server.crt", &cert1);
-    let key = write_0600(&dir, "server.key", &key1);
-    let repo = test_model_repo();
-    let yaml = dir.join("server.yaml");
-    std::fs::write(
-        &yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: 18127\n  metrics_port: 18128\n  log_level: warn\n  tls_cert_path: {cert}\n  tls_key_path: {key}\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\n",
-            repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
+    let cert = write_0600(dir.path(), "server.crt", &cert1);
+    let key = write_0600(dir.path(), "server.key", &key1);
 
-    let server = ServerGuard::start(&["--config", &yaml.to_string_lossy()]);
     let old_client = https_client(&old_pki.ca_pem, None);
-    wait_for_https_server(&old_client, http_port, 20).await;
+    let server = ServerConfig::new(&repo)
+        .tls(&cert, &key)
+        .health_client(old_client)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
 
     // A client trusting only the NEW CA is rejected before rotation.
     let new_client = https_client(&new_pki.ca_pem, None);
     let before = new_client
-        .get(format!("https://127.0.0.1:{}/health", http_port))
+        .get(format!("{}/health", base))
         .timeout(Duration::from_secs(2))
         .send()
         .await;
@@ -575,7 +386,9 @@ async fn test_tls_cert_rotation_via_sighup() {
     let (cert2, key2) = new_pki.sign_server();
     std::fs::write(&cert, &cert2).unwrap();
     std::fs::write(&key, &key2).unwrap();
-    server.send_sighup();
+    unsafe {
+        libc::kill(server.pid() as i32, libc::SIGHUP);
+    }
 
     // The new cert must go live without a restart (reload is synchronous on
     // SIGHUP; poll briefly for the swap to land).
@@ -583,7 +396,7 @@ async fn test_tls_cert_rotation_via_sighup() {
     let mut rotated = false;
     while tokio::time::Instant::now() < deadline {
         if let Ok(resp) = new_client
-            .get(format!("https://127.0.0.1:{}/health", http_port))
+            .get(format!("{}/health", base))
             .timeout(Duration::from_secs(1))
             .send()
             .await
@@ -606,13 +419,11 @@ async fn test_tls_cert_rotation_via_sighup() {
     // new handshakes only).
     let stale_client = https_client(&old_pki.ca_pem, None);
     let after = stale_client
-        .get(format!("https://127.0.0.1:{}/health", http_port))
+        .get(format!("{}/health", base))
         .timeout(Duration::from_secs(2))
         .send()
         .await;
     assert!(after.is_err(), "old-CA client must fail after rotation");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Guard: exactly one rustls version may exist in the dependency tree (multiple
@@ -641,7 +452,7 @@ fn test_rustls_single_version_in_tree() {
     assert_eq!(
         versions.len(),
         1,
-        "exactly one rustls version must exist in the dependency tree (评审 2.4); found {:?}\n{}",
+        "exactly one rustls version must exist in the dependency tree; found {:?}\n{}",
         versions,
         stdout
     );
@@ -658,68 +469,49 @@ fn test_rustls_single_version_in_tree() {
 /// process exit inside the 3s assertion window — a prompt graceful shutdown is.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_tls_graceful_shutdown_completes_promptly_when_idle() {
-    let http_port = 18129u16;
-    let grpc_port = 18130u16;
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
-    let pki = TestPki::new("tls-grace-ca");
-    let dir = tls_dir("grace");
-    let (cert_pem, key_pem) = pki.sign_server();
-    let cert = write_0600(&dir, "server.crt", &cert_pem);
-    let key = write_0600(&dir, "server.key", &key_pem);
+    let dir = TestDir::new();
     let empty_repo = dir.join("empty_repo");
     std::fs::create_dir_all(&empty_repo).unwrap();
-    let yaml = dir.join("server.yaml");
-    std::fs::write(
-        &yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18131\n  log_level: warn\n  graceful_timeout: 10.0\n  tls_cert_path: {cert}\n  tls_key_path: {key}\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\n",
-            empty_repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
+    let pki = TestPki::new("tls-grace-ca");
+    let (cert_pem, key_pem) = pki.sign_server();
+    let cert = write_0600(dir.path(), "server.crt", &cert_pem);
+    let key = write_0600(dir.path(), "server.key", &key_pem);
 
-    let mut child = start_server(&["--config", &yaml.to_string_lossy()]);
     let client = https_client(&pki.ca_pem, None);
-    wait_for_https_server(&client, http_port, 20).await;
+    let mut server = ServerConfig::new(&empty_repo)
+        .extra_server_yaml("  graceful_timeout: 10.0")
+        .tls(&cert, &key)
+        .health_client(client.clone())
+        .start_in(dir)
+        .await;
 
     // The bug is with ZERO open connections — not an idle pooled keep-alive.
-    // Drop the reqwest client so its pooled connection closes, then wait for
-    // the server to see no established TCP connections at all.
+    // Drop both client handles so their pooled connection closes, then wait
+    // for the server to see no established TCP connections at all.
+    server.clear_health_client();
     drop(client);
     let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while established_tcp(child.id()) > 0 {
+    while established_tcp(server.pid()) > 0 {
         if tokio::time::Instant::now() > close_deadline {
             panic!("server connections did not close before SIGTERM");
         }
         sleep(Duration::from_millis(100)).await;
     }
 
-    // SIGTERM, then measure how long until the process exits.
-    let start = std::time::Instant::now();
+    // SIGTERM, then wait for the process to exit within the 3s window.
     unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
+        libc::kill(server.pid() as i32, libc::SIGTERM);
     }
-    let mut exited = false;
-    loop {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            exited = true;
-            break;
-        }
-        if start.elapsed() > Duration::from_secs(3) {
-            break;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    stop_server(child); // SIGKILL the process group (no-op if exited)
+    let exited = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(3))
+        .await
+        .is_some();
     assert!(
         exited,
         "TLS HTTP server did not exit within 3s of SIGTERM with 0 open \
          connections and 0 pending requests — graceful shutdown must complete \
          promptly (observed: it waits out server.graceful_timeout instead)"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

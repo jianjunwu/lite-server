@@ -97,7 +97,7 @@
     },
     "tests/model_repository_test.rs": {
       "expires": "0.10.0",
-      "lines": 1412,
+      "lines": 1134,
       "owner": "E6"
     }
   },

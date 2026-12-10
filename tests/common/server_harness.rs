@@ -90,6 +90,13 @@ fn python_interpreter() -> Option<PathBuf> {
     None
 }
 
+/// Interpreter for CLI fixture helpers (`init` / `pack` / `unpack`), matching
+/// the one passed to worker subprocesses.
+#[allow(dead_code)]
+pub fn python_bin() -> PathBuf {
+    python_interpreter().unwrap_or_else(|| PathBuf::from("python"))
+}
+
 /// Bounds only the spawn-to-ready window so libtest's default thread pool
 /// cannot launch dozens of core + Python worker trees simultaneously. The
 /// permit is released before the test body runs, so streaming, cancellation,
@@ -275,10 +282,14 @@ pub struct ServerConfig {
     threads: Option<usize>,
     log_level: String,
     tls: Option<TlsPaths>,
+    health_client: Option<reqwest::Client>,
     extra_server_yaml: String,
+    control_mode: String,
     orchestration_models: Vec<String>,
     orchestration_extra: String,
     extra_yaml: String,
+    config_file: Option<PathBuf>,
+    working_dir: Option<PathBuf>,
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     announce_timeout: Duration,
@@ -300,10 +311,14 @@ impl ServerConfig {
             threads: None,
             log_level: "warn".to_string(),
             tls: None,
+            health_client: None,
             extra_server_yaml: String::new(),
+            control_mode: "explicit".to_string(),
             orchestration_models: Vec::new(),
             orchestration_extra: String::new(),
             extra_yaml: String::new(),
+            config_file: None,
+            working_dir: None,
             args: Vec::new(),
             env: Vec::new(),
             announce_timeout: DEFAULT_ANNOUNCE_TIMEOUT,
@@ -382,9 +397,23 @@ impl ServerConfig {
         self
     }
 
+    /// Client used for `/health` and model-ready polling; TLS/mTLS servers
+    /// pass a client that trusts their CA (and holds a client cert for mTLS)
+    /// so certificate verification stays enabled.
+    pub fn health_client(mut self, client: reqwest::Client) -> Self {
+        self.health_client = Some(client);
+        self
+    }
+
     /// Pre-indented YAML keys inserted under the `server:` block.
     pub fn extra_server_yaml(mut self, yaml: impl Into<String>) -> Self {
         self.extra_server_yaml = yaml.into();
+        self
+    }
+
+    /// Orchestration `control_mode` (`explicit`, `auto`, or `all`).
+    pub fn control_mode(mut self, mode: impl Into<String>) -> Self {
+        self.control_mode = mode.into();
         self
     }
 
@@ -403,6 +432,19 @@ impl ServerConfig {
     /// Additional top-level YAML appended after the generated blocks.
     pub fn extra_yaml(mut self, yaml: impl Into<String>) -> Self {
         self.extra_yaml = yaml.into();
+        self
+    }
+
+    /// Boot from an existing YAML file (for example a patched `lite-server
+    /// init` project config) instead of generating `server.yaml`.
+    pub fn config_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_file = Some(path.into());
+        self
+    }
+
+    /// Override the core's working directory (defaults to the project root).
+    pub fn working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.working_dir = Some(dir.into());
         self
     }
 
@@ -457,15 +499,24 @@ impl ServerConfig {
     }
 
     fn spawn_inner(self, dir: TestDir) -> RunningServer {
-        let config_path = self.write_yaml(&dir);
+        let config_path = match &self.config_file {
+            Some(path) => path.clone(),
+            None => self.write_yaml(&dir),
+        };
         let bound_path = dir.join("bound.json");
+        // A restart reuses the directory; clear the previous boot's
+        // announcement so readiness never polls the dead server's port.
+        if bound_path.exists() {
+            std::fs::remove_file(&bound_path).expect("clear stale bound announcement");
+        }
         let log_path = dir.join("server.log");
         let log = std::fs::File::create(&log_path).expect("create server log");
+        let cwd = self.working_dir.clone().unwrap_or_else(project_root);
         let mut cmd = Command::new(lite_server_bin());
         cmd.arg("serve")
             .arg("--config")
             .arg(&config_path)
-            .current_dir(project_root())
+            .current_dir(cwd)
             .stdout(Stdio::null())
             .stderr(Stdio::from(log))
             .env("LITESERVER_DIE_WITH_PARENT", "1")
@@ -498,7 +549,8 @@ impl ServerConfig {
             repo: self.repo,
             log_path,
             bound_path,
-            dir,
+            dir: Some(dir),
+            health_client: self.health_client,
             announce_timeout: self.announce_timeout,
             health_timeout: self.health_timeout,
             child_pid: pid,
@@ -547,10 +599,13 @@ impl ServerConfig {
             self.repo.display()
         ));
 
-        if !self.orchestration_models.is_empty() || !self.orchestration_extra.trim().is_empty() {
+        if self.control_mode != "explicit"
+            || !self.orchestration_models.is_empty()
+            || !self.orchestration_extra.trim().is_empty()
+        {
             yaml.push_str("\norchestration:\n");
             push_block(&mut yaml, &self.orchestration_extra);
-            yaml.push_str("  control_mode: explicit\n");
+            yaml.push_str(&format!("  control_mode: {}\n", self.control_mode));
             if !self.orchestration_models.is_empty() {
                 yaml.push_str("  load_models:\n");
                 for model in &self.orchestration_models {
@@ -606,7 +661,8 @@ pub struct RunningServer {
     repo: PathBuf,
     log_path: PathBuf,
     bound_path: PathBuf,
-    dir: TestDir,
+    dir: Option<TestDir>,
+    health_client: Option<reqwest::Client>,
     announce_timeout: Duration,
     health_timeout: Duration,
     child_pid: u32,
@@ -653,7 +709,15 @@ impl RunningServer {
     }
 
     pub fn dir(&self) -> &Path {
-        self.dir.path()
+        self.dir.as_ref().expect("server dir present").path()
+    }
+
+    /// Stop the server and hand back its `TestDir`, for restart tests that
+    /// mutate the same repository between boots.
+    #[allow(dead_code)]
+    pub fn into_dir(mut self) -> TestDir {
+        self.guard.stop();
+        self.dir.take().expect("server dir present")
     }
 
     pub fn repo(&self) -> &Path {
@@ -666,6 +730,13 @@ impl RunningServer {
 
     pub fn guard_mut(&mut self) -> &mut TestServer {
         &mut self.guard
+    }
+
+    /// Drop the stored health client and its connection pool, for tests that
+    /// need the server to observe zero open TCP connections.
+    #[allow(dead_code)]
+    pub fn clear_health_client(&mut self) {
+        self.health_client = None;
     }
 
     /// Last `lines` lines of the core's stderr log for failure diagnostics.
@@ -735,7 +806,7 @@ impl RunningServer {
                 self.log_tail(LOG_TAIL_LINES)
             );
         }
-        let client = reqwest::Client::new();
+        let client = self.health_client.clone().unwrap_or_default();
         let url = format!("{}/health", self.http_url());
         let deadline = tokio::time::Instant::now() + self.health_timeout;
         while tokio::time::Instant::now() < deadline {
@@ -796,7 +867,7 @@ impl RunningServer {
             }
             return false;
         }
-        let client = reqwest::Client::new();
+        let client = self.health_client.clone().unwrap_or_default();
         let url = format!("{}/v2/models/{model}/ready", self.http_url());
         let deadline = tokio::time::Instant::now() + timeout;
         while tokio::time::Instant::now() < deadline {
