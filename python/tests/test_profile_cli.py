@@ -3,15 +3,11 @@ for preflight/grid failures, --recover. The end-to-end smoke lives in
 test_profile_smoke.py (real in-process server)."""
 
 import logging
-import socket
-import threading
-import time
 from pathlib import Path
-from urllib import request
 
 import pytest
 
-from lite_server import serve, stop_server
+from conftest import refusing_endpoint
 from lite_server.cli import main
 
 MODEL_PY = """from lite_server import LitAPI
@@ -30,12 +26,6 @@ class TestAPI(LitAPI):
     def encode_response(self, output):
         return output
 """
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @pytest.fixture
@@ -57,12 +47,12 @@ class TestProfileCli:
             main(["profile", "--repo", str(repo), "--dry-run"])
 
     def test_preflight_failure_exits_2(self, repo):
-        # Nothing listening on the admin port → preflight refuses
-        port = _free_port()
-        rc = main([
-            "profile", "--model", "m", "--repo", str(repo),
-            "--admin-url", f"http://127.0.0.1:{port}", "--dry-run",
-        ])
+        # Nothing serving HTTP on the held port → preflight refuses
+        with refusing_endpoint() as dead_url:
+            rc = main([
+                "profile", "--model", "m", "--repo", str(repo),
+                "--admin-url", dead_url, "--dry-run",
+            ])
         assert rc == 2
 
     def test_undeclared_batching_swept_key_exits_2(self, repo):
@@ -77,12 +67,12 @@ class TestProfileCli:
     def test_quick_search_dry_run_reports_grid(self, repo):
         # Quick search with --dry-run: preflight gate fails first against a
         # dead admin port — exit 2 from the gate, not the mode.
-        dead_port = _free_port()
-        rc = main([
-            "profile", "--model", "m", "--repo", str(repo),
-            "--admin-url", f"http://127.0.0.1:{dead_port}",
-            "--search-mode", "quick", "--dry-run",
-        ])
+        with refusing_endpoint() as dead_url:
+            rc = main([
+                "profile", "--model", "m", "--repo", str(repo),
+                "--admin-url", dead_url,
+                "--search-mode", "quick", "--dry-run",
+            ])
         assert rc == 2
 
     def test_quick_search_with_resume_refused(self, repo, tmp_path):

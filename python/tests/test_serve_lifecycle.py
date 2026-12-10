@@ -13,41 +13,20 @@ These run with no model loaded (control_mode explicit, empty repo) so they are
 fast and isolated.
 """
 
-import socket
+import os
 import threading
 import time
-from urllib import request
 
 import pytest
 
+from conftest import in_process_server, make_bound_file, wait_for_bound_file
 from lite_server import serve, stop_server
 
 
-def _free_port() -> int:
-    """Return a port currently unused on localhost."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _wait_for_health(port: int, timeout: float = 30.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            req = request.Request(f"http://127.0.0.1:{port}/health", method="GET")
-            with request.urlopen(req, timeout=2) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:
-            pass
-        time.sleep(0.2)
-    return False
-
-
-def _serve_kwargs(port: int) -> dict:
-    """Minimal serve() kwargs: HTTP only, no models, short graceful timeout."""
+def _serve_kwargs() -> dict:
+    """Minimal serve() kwargs: HTTP on port 0, no models, short graceful timeout."""
     return dict(
-        port=port,
+        port=0,
         host="127.0.0.1",
         no_metrics=True,
         no_grpc=True,
@@ -59,56 +38,40 @@ def _serve_kwargs(port: int) -> dict:
     )
 
 
-def _start_serve(port: int) -> threading.Thread:
-    t = threading.Thread(target=serve, kwargs=_serve_kwargs(port), daemon=True)
-    t.start()
-    return t
-
-
 class TestServeReentry:
     """A second serve() while one is running fails fast with a clear error."""
 
-    def test_second_serve_is_rejected(self):
-        port1 = _free_port()
-        port2 = _free_port()
-        t = _start_serve(port1)
-        try:
-            assert _wait_for_health(port1, 30), "first serve() did not start"
+    def test_second_serve_is_rejected(self, bound_file, tmp_path):
+        second_bound = make_bound_file(tmp_path, "second-bound.json")
+        with in_process_server(bound_file, health_timeout=30.0, **_serve_kwargs()) as (first, _t):
+            # Point the rejected reentry attempt at a separate announcement
+            # path so even a guard regression cannot overwrite the first
+            # server's bound file.
+            os.environ["LITESERVER_BOUND_FILE"] = str(second_bound)
             with pytest.raises(RuntimeError, match="already running"):
-                serve(**_serve_kwargs(port2))
-        finally:
-            stop_server()
-            t.join(timeout=15)
+                serve(**_serve_kwargs())
+            assert not second_bound.exists()
+            assert wait_for_bound_file(bound_file).http_port == first.http_port
 
 
 class TestStopServer:
     """stop_server() triggers graceful shutdown of a blocked serve()."""
 
-    def test_stop_unblocks_serve_and_is_idempotent(self):
-        port = _free_port()
-        t = _start_serve(port)
-        try:
-            assert _wait_for_health(port, 30), "serve() did not start"
+    def test_stop_unblocks_serve_and_is_idempotent(self, bound_file):
+        with in_process_server(bound_file, health_timeout=30.0, **_serve_kwargs()) as (_bound, t):
             assert stop_server() is True, "stop_server() must signal the running serve()"
             t.join(timeout=10)
             assert not t.is_alive(), "serve() did not return after stop_server()"
             # Idempotent: a second call finds nothing running and does not raise.
             assert stop_server() is False
-        finally:
-            stop_server()
-            t.join(timeout=10)
 
 
 class TestGilRelease:
     """serve() releases the GIL so a second Python thread makes progress
     while serve() is blocked on its caller thread."""
 
-    def test_serve_releases_gil(self):
-        port = _free_port()
-        t = _start_serve(port)
-        try:
-            assert _wait_for_health(port, 30), "serve() did not start"
-
+    def test_serve_releases_gil(self, bound_file):
+        with in_process_server(bound_file, health_timeout=30.0, **_serve_kwargs()):
             progress = []
 
             def worker():
@@ -127,6 +90,3 @@ class TestGilRelease:
                 f"second Python thread made no GIL progress (only "
                 f"{len(progress)}/50 iterations) — serve() did not release the GIL"
             )
-        finally:
-            stop_server()
-            t.join(timeout=10)

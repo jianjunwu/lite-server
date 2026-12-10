@@ -254,28 +254,41 @@ class UpstreamServer:
 
 
 class LiveServer:
-    """Runs an ASGI app under uvicorn in a background thread on a free port."""
+    """Runs an ASGI app under uvicorn in a background thread on an owned port-0 socket."""
 
     def __init__(self, app):
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        self.port = sock.getsockname()[1]
-        sock.close()
+        # Hold the bound socket for the server's lifetime and hand it directly
+        # to uvicorn: no other process can claim the port between bind and serve.
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
         config = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning")
         self.server = uvicorn.Server(config)
-        self.thread = threading.Thread(target=self.server.run, daemon=True)
-        self.thread.start()
-        for _ in range(500):
-            if self.server.started:
-                break
-            time.sleep(0.02)
-        else:
-            raise RuntimeError("uvicorn failed to start")
+        self.thread = threading.Thread(
+            target=self.server.run,
+            kwargs={"sockets": [self.sock]},
+            daemon=True,
+        )
+        try:
+            self.thread.start()
+            for _ in range(500):
+                if self.server.started:
+                    break
+                if not self.thread.is_alive():
+                    raise RuntimeError("uvicorn exited before startup completed")
+                time.sleep(0.02)
+            else:
+                raise RuntimeError("uvicorn failed to start")
+        except BaseException:
+            self.stop()
+            raise
         self.base_url = f"http://127.0.0.1:{self.port}"
 
     def stop(self):
         self.server.should_exit = True
         self.thread.join(timeout=5)
+        self.sock.close()
 
 
 @pytest.fixture

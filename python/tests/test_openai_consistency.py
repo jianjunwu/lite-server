@@ -9,17 +9,15 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import sys
 import textwrap
-import threading
 import time
 import urllib.error
 import urllib.request
 
 import pytest
 
-from lite_server import serve, stop_server
+from conftest import in_process_server, make_bound_file, wait_until
 
 MODEL_PY = textwrap.dedent(
     '''\
@@ -47,24 +45,6 @@ MODEL_PY = textwrap.dedent(
 )
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def _wait_until(predicate, timeout: float = 60.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            if predicate():
-                return True
-        except Exception:
-            pass
-        time.sleep(0.25)
-    return False
-
-
 @pytest.fixture(scope="module")
 def server(tmp_path_factory, request):
     previous_python = os.environ.get("LITESERVER_PYTHON")
@@ -79,6 +59,7 @@ def server(tmp_path_factory, request):
     request.addfinalizer(restore)
 
     directory = tmp_path_factory.mktemp("openai-consistency")
+    bound_file = make_bound_file(directory)
     repo = directory / "model_repo"
     for model in ("policy", "slow"):
         version_dir = repo / model / "1"
@@ -101,13 +82,12 @@ def server(tmp_path_factory, request):
         encoding="utf-8",
     )
 
-    port = _free_port()
     config = directory / "server.yaml"
     config.write_text(
         "\n".join(
             [
                 "server:",
-                f"  http_port: {port}",
+                "  http_port: 0",
                 "model_repository:",
                 f"  path: {repo}",
                 "orchestration:",
@@ -120,45 +100,34 @@ def server(tmp_path_factory, request):
         ),
         encoding="utf-8",
     )
-    thread = threading.Thread(
-        target=serve,
-        kwargs=dict(
-            config=str(config),
-            port=port,
-            host="127.0.0.1",
-            no_metrics=True,
-            no_grpc=True,
-            graceful_timeout=2.0,
-            shutdown_stream_grace_ms=0,
-            log_level="warn",
-        ),
-        daemon=True,
-    )
-    thread.start()
-
-    ready = _wait_until(
-        lambda: urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/v2/health/ready", timeout=2
-        ).status
-        == 200
-        and urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/v2/models/policy/ready", timeout=2
-        ).status
-        == 200
-        and urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/v2/models/slow/ready", timeout=2
-        ).status
-        == 200
-    )
-    if not ready:
-        stop_server()
-        thread.join(timeout=10)
-        pytest.fail("server did not become ready with the OpenAI models loaded")
-    try:
-        yield port
-    finally:
-        stop_server()
-        thread.join(timeout=15)
+    with in_process_server(
+        bound_file,
+        config=str(config),
+        port=0,
+        host="127.0.0.1",
+        no_metrics=True,
+        no_grpc=True,
+        graceful_timeout=2.0,
+        shutdown_stream_grace_ms=0,
+        log_level="warn",
+    ) as (bound, _thread):
+        ready = wait_until(
+            lambda: urllib.request.urlopen(
+                f"{bound.http_url}/v2/health/ready", timeout=2
+            ).status
+            == 200
+            and urllib.request.urlopen(
+                f"{bound.http_url}/v2/models/policy/ready", timeout=2
+            ).status
+            == 200
+            and urllib.request.urlopen(
+                f"{bound.http_url}/v2/models/slow/ready", timeout=2
+            ).status
+            == 200
+        )
+        if not ready:
+            pytest.fail("server did not become ready with the OpenAI models loaded")
+        yield bound.http_port
 
 
 def _chat(port: int, model: str, text: str, headers=None, timeout: float = 10.0):

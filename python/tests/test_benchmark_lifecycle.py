@@ -13,6 +13,14 @@ from urllib import request
 
 import pytest
 
+from conftest import (
+    bound_file_env,
+    make_bound_file,
+    wait_for_bound_file,
+    wait_for_http,
+    wait_for_model_ready,
+)
+
 RUN_SCRIPT = Path(__file__).resolve().parent.parent.parent / "benchmarks" / "scripts" / "run_liteserver.py"
 MODEL_REPO = Path(__file__).resolve().parent.parent.parent / "benchmarks" / "models"
 
@@ -26,27 +34,6 @@ def _clean_env() -> dict:
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
     return env
-
-
-def _free_port() -> int:
-    """Return a port currently unused on localhost."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _wait_for_health(port: int, timeout: float = 60.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            req = request.Request(f"http://127.0.0.1:{port}/health", method="GET")
-            with request.urlopen(req, timeout=2) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:
-            pass
-        time.sleep(0.2)
-    return False
 
 
 def _drain_stream(stream, collector: list):
@@ -81,7 +68,7 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 class TestBenchmarkLifecycle:
     def test_sigterm_cleans_up_child_process(self, tmp_path):
         """SIGTERM to run_liteserver.py should also terminate lite-server serve."""
-        port = _free_port()
+        bound_file = make_bound_file(tmp_path)
 
         # Copy model repo to a temp dir to isolate from concurrent test runs.
         # Use copytree with ignore to exclude __pycache__ which can carry
@@ -93,7 +80,7 @@ class TestBenchmarkLifecycle:
             [
                 sys.executable,
                 str(RUN_SCRIPT),
-                "--port", str(port),
+                "--port", "0",
                 "--workers", "1",
                 "--duration", "60",
                 "--model-repo", str(tmp_repo),
@@ -101,7 +88,7 @@ class TestBenchmarkLifecycle:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            env=_clean_env(),
+            env=bound_file_env(bound_file, base=_clean_env()),
         )
 
         stderr_lines: list[str] = []
@@ -109,14 +96,19 @@ class TestBenchmarkLifecycle:
         stderr_drainer.start()
 
         try:
-            # Wait for server to be ready
-            assert _wait_for_health(port), (
-                f"lite-server failed to start on port {port}\n"
-                f"stderr:\n{''.join(stderr_lines[-50:])}"
-            )
+            # The wrapper still polls --port 0, but the core announces its real
+            # ephemeral port so the test can verify the live server before SIGTERM.
+            try:
+                bound = wait_for_bound_file(bound_file, timeout=60.0, proc=proc)
+            except AssertionError as exc:
+                pytest.fail(f"{exc}\nstderr:\n{''.join(stderr_lines[-50:])}")
+            port = bound.http_port
+            wait_for_http(f"{bound.http_url}/health", timeout=60.0, proc=proc)
+            wait_for_model_ready(bound.http_url, "sleep_1ms_model", timeout=60.0, proc=proc)
 
             # Verify server is actually responding
-            assert _wait_for_health(port, timeout=1), "health endpoint not responding"
+            with request.urlopen(f"{bound.http_url}/health", timeout=1) as resp:
+                assert resp.status == 200, "health endpoint not responding"
 
             # Send SIGTERM to run_liteserver.py
             proc.send_signal(signal.SIGTERM)
@@ -132,7 +124,7 @@ class TestBenchmarkLifecycle:
             still_alive = False
             while time.time() < deadline:
                 try:
-                    req = request.Request(f"http://127.0.0.1:{port}/health", method="GET")
+                    req = request.Request(f"{bound.http_url}/health", method="GET")
                     with request.urlopen(req, timeout=1) as resp:
                         if resp.status == 200:
                             time.sleep(0.3)
@@ -149,6 +141,7 @@ class TestBenchmarkLifecycle:
             # Kill the whole tree: a startup hang or failed assert must not
             # leak orphan servers into later runs.
             _kill_tree(proc)
+            stderr_drainer.join(timeout=5)
 
 
 class TestPortConflictStartup:
@@ -166,14 +159,15 @@ class TestPortConflictStartup:
     """
 
     def test_grpc_port_conflict_fails_fast_not_wedge(self, tmp_path):
-        port = _free_port()
-        grpc_port = _free_port()
+        bound_file = make_bound_file(tmp_path)
 
-        # Occupy the gRPC port — a second lite-server (or any other service).
+        # Hold the gRPC port for the whole test — a second lite-server (or any
+        # other service) cannot steal it between allocation and bind.
         hog = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         hog.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        hog.bind(("127.0.0.1", grpc_port))
+        hog.bind(("127.0.0.1", 0))
         hog.listen(1)
+        grpc_port = hog.getsockname()[1]
 
         # Model repo with orchestration auto-load: the worker (and its ZMQ
         # actor) must be up before the gRPC bind error unwinds run().
@@ -182,8 +176,8 @@ class TestPortConflictStartup:
         cfg = tmp_repo / "server.yaml"
         cfg.write_text(
             "server:\n"
-            f"  host: 127.0.0.1\n  http_port: {port}\n  grpc_port: {grpc_port}\n"
-            "  metrics_port: 18299\n  log_level: warn\n"
+            f"  host: 127.0.0.1\n  http_port: 0\n  grpc_port: {grpc_port}\n"
+            "  metrics_port: 0\n  log_level: warn\n"
             "metrics:\n  enabled: false\n"
             "grpc:\n  enabled: true\n"
             "orchestration:\n"
@@ -199,7 +193,7 @@ class TestPortConflictStartup:
             [sys.executable, "-m", "lite_server.cli", "serve", "--config", str(cfg)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            env=_clean_env(),
+            env=bound_file_env(bound_file, base=_clean_env()),
         )
         try:
             try:
@@ -228,6 +222,7 @@ class TestPortConflictStartup:
 
             hog.close()
             assert proc.returncode != 0, "server must exit non-zero on a port conflict"
+            assert not bound_file.exists(), "failed gRPC bind must not announce a partial server"
             stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
             assert "Server error" in stderr, f"expected a startup error; got: {stderr[-500:]}"
         finally:

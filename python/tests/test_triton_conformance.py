@@ -13,10 +13,7 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import sys
-import threading
-import time
 import urllib.request
 from pathlib import Path
 
@@ -26,7 +23,7 @@ import pytest
 pytest.importorskip("tritonclient.http")
 import tritonclient.http as httpclient  # noqa: E402
 
-from lite_server import serve, stop_server  # noqa: E402
+from conftest import in_process_server, make_bound_file, wait_until  # noqa: E402
 
 MODEL_REPO = (
     Path(__file__).resolve().parents[2]
@@ -34,24 +31,6 @@ MODEL_REPO = (
     / "25_kserve_v2"
     / "model_repo"
 )
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def _wait_until(predicate, timeout: float = 60.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            if predicate():
-                return True
-        except Exception:
-            pass
-        time.sleep(0.25)
-    return False
 
 
 @pytest.fixture(scope="module")
@@ -69,14 +48,14 @@ def server(tmp_path_factory, request):
             os.environ["LITESERVER_PYTHON"] = previous_python
 
     request.addfinalizer(restore_python)
-    port = _free_port()
     directory = tmp_path_factory.mktemp("triton-conformance")
+    bound_file = make_bound_file(directory)
     config = directory / "server.yaml"
     config.write_text(
         "\n".join(
             [
                 "server:",
-                f"  http_port: {port}",
+                "  http_port: 0",
                 "model_repository:",
                 f"  path: {MODEL_REPO}",
                 "orchestration:",
@@ -89,37 +68,28 @@ def server(tmp_path_factory, request):
         ),
         encoding="utf-8",
     )
-    thread = threading.Thread(
-        target=serve,
-        kwargs=dict(
-            config=str(config),
-            port=port,
-            host="127.0.0.1",
-            no_metrics=True,
-            no_grpc=True,
-            graceful_timeout=2.0,
-            shutdown_stream_grace_ms=0,
-            log_level="warn",
-        ),
-        daemon=True,
-    )
-    thread.start()
-    client = httpclient.InferenceServerClient(url=f"127.0.0.1:{port}")
-    ready = _wait_until(
-        lambda: client.is_server_live()
-        and client.is_server_ready()
-        and client.is_model_ready("binary_sum")
-        and client.is_model_ready("raw_tensor")
-    )
-    if not ready:
-        stop_server()
-        thread.join(timeout=10)
-        pytest.fail("server did not become ready with both models loaded")
-    try:
+    with in_process_server(
+        bound_file,
+        config=str(config),
+        port=0,
+        host="127.0.0.1",
+        no_metrics=True,
+        no_grpc=True,
+        graceful_timeout=2.0,
+        shutdown_stream_grace_ms=0,
+        log_level="warn",
+    ) as (bound, _thread):
+        port = bound.http_port
+        client = httpclient.InferenceServerClient(url=f"127.0.0.1:{port}")
+        ready = wait_until(
+            lambda: client.is_server_live()
+            and client.is_server_ready()
+            and client.is_model_ready("binary_sum")
+            and client.is_model_ready("raw_tensor")
+        )
+        if not ready:
+            pytest.fail("server did not become ready with both models loaded")
         yield client, port
-    finally:
-        stop_server()
-        thread.join(timeout=15)
 
 
 def test_server_and_models_are_ready(server):

@@ -17,14 +17,11 @@ directory on PATH (``uv run pytest`` does this automatically).
 from __future__ import annotations
 
 import json
-import socket
-import threading
-import time
-import urllib.request
 
 import pytest
 
-from lite_server import cli, serve, stop_server
+from conftest import http_status, in_process_server, make_bound_file, wait_until
+from lite_server import cli
 
 ADMIN_SECRET = "cli-status-e2e-admin-secret"
 ADMIN_HEADER = "x-admin-key"
@@ -57,35 +54,6 @@ MODEL_CONFIG = (
 )
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def _get(url: str, header: tuple[str, str] | None = None) -> int:
-    request = urllib.request.Request(url)
-    if header is not None:
-        request.add_header(*header)
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status
-    except urllib.error.HTTPError as e:
-        return e.code
-
-
-def _wait_until(predicate, timeout: float = 60.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            if predicate():
-                return True
-        except Exception:
-            pass
-        time.sleep(0.25)
-    return False
-
-
 class _Server:
     def __init__(self, port: int):
         self.port = port
@@ -95,6 +63,7 @@ class _Server:
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
     directory = tmp_path_factory.mktemp("cli-status-e2e")
+    bound_file = make_bound_file(directory)
     repo = directory / "model_repo"
     # echo: loaded via orchestration.load_models. staged: on disk but never
     # loaded, so the repository index must report it UNAVAILABLE / not loaded.
@@ -103,13 +72,12 @@ def server(tmp_path_factory):
         version_dir.mkdir(parents=True)
         (version_dir / "model.py").write_text(MODEL_PY, encoding="utf-8")
         (version_dir / "config.yaml").write_text(MODEL_CONFIG, encoding="utf-8")
-    port = _free_port()
     config = directory / "server.yaml"
     config.write_text(
         "\n".join(
             [
                 "server:",
-                f"  http_port: {port}",
+                "  http_port: 0",
                 "model_repository:",
                 f"  path: {repo}",
                 "orchestration:",
@@ -124,40 +92,30 @@ def server(tmp_path_factory):
         ),
         encoding="utf-8",
     )
-    thread = threading.Thread(
-        target=serve,
-        kwargs=dict(
-            config=str(config),
-            port=port,
-            host="127.0.0.1",
-            no_metrics=True,
-            no_grpc=True,
-            graceful_timeout=2.0,
-            shutdown_stream_grace_ms=0,
-            log_level="warn",
-        ),
-        daemon=True,
-    )
-    thread.start()
-    # /v2/health/ready is Health class (public by default); the per-model
-    # ready check is Admin class and needs the configured key.
-    ready = _wait_until(
-        lambda: _get(f"http://127.0.0.1:{port}/v2/health/ready") == 200
-        and _get(
-            f"http://127.0.0.1:{port}/v2/models/echo/ready",
-            (ADMIN_HEADER, ADMIN_SECRET),
+    with in_process_server(
+        bound_file,
+        config=str(config),
+        port=0,
+        host="127.0.0.1",
+        no_metrics=True,
+        no_grpc=True,
+        graceful_timeout=2.0,
+        shutdown_stream_grace_ms=0,
+        log_level="warn",
+    ) as (bound, _thread):
+        # /v2/health/ready is Health class (public by default); the per-model
+        # ready check is Admin class and needs the configured key.
+        ready = wait_until(
+            lambda: http_status(f"{bound.http_url}/v2/health/ready") == 200
+            and http_status(
+                f"{bound.http_url}/v2/models/echo/ready",
+                {ADMIN_HEADER: ADMIN_SECRET},
+            )
+            == 200
         )
-        == 200
-    )
-    if not ready:
-        stop_server()
-        thread.join(timeout=10)
-        pytest.fail("server did not become ready with the echo model loaded")
-    try:
-        yield _Server(port)
-    finally:
-        stop_server()
-        thread.join(timeout=15)
+        if not ready:
+            pytest.fail("server did not become ready with the echo model loaded")
+        yield _Server(bound.http_port)
 
 
 def _run_cli_capture(capsys, caplog, *argv) -> tuple[int, str, str]:

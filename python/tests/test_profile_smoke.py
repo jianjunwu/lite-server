@@ -9,16 +9,12 @@ zero side effects, and the preflight gates against a live server.
 """
 
 import json
-import socket
-import threading
-import time
-from pathlib import Path
 from urllib import request
 
 import httpx
 import pytest
 
-from lite_server import serve, stop_server
+from conftest import in_process_server, wait_for_model_ready
 from lite_server.profile.checkpoint import campaign_hash
 from lite_server.profile.engine import ProfileEngine
 from lite_server.profile.grid import GridSpec
@@ -52,41 +48,8 @@ class TestAPI(LitAPI):
 """
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _wait_http(url: str, timeout: float = 30.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            with request.urlopen(url, timeout=2) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:
-            pass
-        time.sleep(0.2)
-    return False
-
-
-def _wait_ready(port: int, model: str, version: str, timeout: float = 60.0) -> None:
-    deadline = time.time() + timeout
-    url = f"http://127.0.0.1:{port}/v2/models/{model}/versions/{version}/ready"
-    while time.time() < deadline:
-        try:
-            with request.urlopen(url, timeout=2) as resp:
-                if resp.status == 200:
-                    return
-        except Exception:
-            pass
-        time.sleep(0.3)
-    raise AssertionError(f"model {model} {version} never became ready")
-
-
 @pytest.fixture
-def live_server(tmp_path):
+def live_server(tmp_path, bound_file):
     """Real in-process server with a max_batch_size-echo model loaded."""
     repo = tmp_path / "model_repo"
     version_dir = repo / "m" / "1"
@@ -97,42 +60,35 @@ def live_server(tmp_path):
         "accelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
         encoding="utf-8",
     )
-    port = _free_port()
-    metrics_port = _free_port()
-    t = threading.Thread(
-        target=serve,
-        kwargs=dict(
-            port=port,
-            host="127.0.0.1",
-            model_repo=str(repo),
-            metrics_port=metrics_port,
-            no_grpc=True,
-            graceful_timeout=2.0,
-            # Backstop only: default grace (2000ms) does not fit the 2s window.
-            shutdown_stream_grace_ms=0,
-            log_level="warn",
-        ),
-        daemon=True,
-    )
-    t.start()
-    assert _wait_http(f"http://127.0.0.1:{port}/health"), "server did not start"
-    # Explicit Admin load (control_mode default is explicit — deterministic;
-    # versioned load lives under /v2/repository/models/...)
-    req = request.Request(
-        f"http://127.0.0.1:{port}/v2/repository/models/m/versions/1/load",
-        method="POST",
-    )
-    with request.urlopen(req, timeout=30) as resp:
-        assert resp.status == 200
-    _wait_ready(port, "m", "1")
-    yield {
-        "repo": repo,
-        "port": port,
-        "admin_url": f"http://127.0.0.1:{port}",
-        "metrics_url": f"http://127.0.0.1:{metrics_port}",
-    }
-    stop_server()
-    t.join(timeout=15)
+    with in_process_server(
+        bound_file,
+        port=0,
+        host="127.0.0.1",
+        model_repo=str(repo),
+        metrics_port=0,
+        no_grpc=True,
+        graceful_timeout=2.0,
+        # Backstop only: default grace (2000ms) does not fit the 2s window.
+        shutdown_stream_grace_ms=0,
+        log_level="warn",
+        health_timeout=30.0,
+    ) as (bound, _thread):
+        port = bound.http_port
+        # Explicit Admin load (control_mode default is explicit — deterministic;
+        # versioned load lives under /v2/repository/models/...)
+        req = request.Request(
+            f"{bound.http_url}/v2/repository/models/m/versions/1/load",
+            method="POST",
+        )
+        with request.urlopen(req, timeout=30) as resp:
+            assert resp.status == 200
+        wait_for_model_ready(bound.http_url, "m", "1")
+        yield {
+            "repo": repo,
+            "port": port,
+            "admin_url": bound.http_url,
+            "metrics_url": bound.metrics_url,
+        }
 
 
 def _find_key(obj, key):
