@@ -575,6 +575,10 @@ impl Backend for Echo {
             (Method::Get, "/echo/predicts") => {
                 let response = WorkerResponse::json(&json!({
                     "predicts": self.predicts.load(std::sync::atomic::Ordering::SeqCst),
+                    // Process identity: lets e2e tests detect a respawned
+                    // replacement deterministically instead of inferring it
+                    // from timing.
+                    "pid": std::process::id(),
                 }))
                 .map_err(|error| BackendError::internal(error.to_string()))?;
                 Ok(RouteResponse::Unary(response))

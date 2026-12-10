@@ -728,16 +728,26 @@ async fn rust_worker_health_reports_a_healthy_worker() {
     drop(server);
 }
 
-async fn predict_count(base: &str, model: &str) -> u64 {
-    let body: Value = reqwest::Client::new()
+/// The echo worker's own predict counter plus its process identity. Route
+/// calls can park server-side while a recycled worker is being replaced, so a
+/// short client timeout turns that window into a skippable `None` instead of
+/// a long stall.
+async fn try_predict_state(base: &str, model: &str) -> Option<Value> {
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?
         .get(format!("{base}/v2/models/{model}/echo/predicts"))
         .send()
         .await
-        .expect("predicts route request")
-        .json()
+        .ok()?;
+    response.json().await.ok()
+}
+
+async fn predict_state(base: &str, model: &str) -> Value {
+    try_predict_state(base, model)
         .await
-        .expect("predicts route JSON");
-    body["predicts"].as_u64().expect("predicts counter")
+        .expect("predicts route JSON")
 }
 
 #[tokio::test]
@@ -758,10 +768,11 @@ async fn rust_worker_runs_warmup_before_ready() {
     // alike) on its `/echo/predicts` route, so exactly `iterations` runs at
     // Ready time proves the warmup sample set executed in full before
     // readiness — none missing, none extra (worker scope, one worker here).
+    let state = predict_state(&base, "rust_warmup").await;
     assert_eq!(
-        predict_count(&base, "rust_warmup").await,
-        3,
-        "warmup must run exactly `iterations` times before Ready"
+        state["predicts"],
+        json!(3),
+        "warmup must run exactly `iterations` times before Ready: {state}"
     );
 
     // A real inference afterwards is distinguishable from the warmup runs:
@@ -769,10 +780,97 @@ async fn rust_worker_runs_warmup_before_ready() {
     let (status, body) = infer_json(&base, "rust_warmup", json!({"input": 3})).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["output"], json!(6));
+    let state = predict_state(&base, "rust_warmup").await;
     assert_eq!(
-        predict_count(&base, "rust_warmup").await,
-        4,
-        "one client inference adds exactly one predict"
+        state["predicts"],
+        json!(4),
+        "one client inference adds exactly one predict: {state}"
+    );
+
+    drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_reruns_full_warmup_after_respawn() {
+    let (server, base, _repo) = boot_with(
+        "rust_rewarm",
+        "max_requests: 2\nmax_requests_jitter: 0\npolicies:\n  warmup:\n    enabled: true\n    samples:\n      - input_ref: warmup/input.json\n        iterations: 2\n",
+    )
+    .await;
+
+    // Load-time warmup (worker scope, one worker): exactly the configured
+    // sample set ran before Ready. The pid identifies the answering process
+    // so the respawn below is detected by identity, not timing.
+    let state = predict_state(&base, "rust_rewarm").await;
+    assert_eq!(
+        state["predicts"],
+        json!(2),
+        "load warmup must run exactly `iterations` times before Ready: {state}"
+    );
+    let first_pid = state["pid"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("worker pid missing: {state}"));
+
+    // Warmup dummies do not consume the recycle budget, so the second real
+    // inference is the request that trips `max_requests: 2`.
+    for (input, output) in [(5, 10), (6, 12)] {
+        let (status, body) = infer_json(&base, "rust_rewarm", json!({"input": input})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["output"], json!(output));
+    }
+
+    // Poll until a DIFFERENT pid answers the route: the old process is gone
+    // and the replacement is serving. Route errors while the slot is empty
+    // are expected and skipped.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let second_pid = loop {
+        if let Some(state) = try_predict_state(&base, "rust_rewarm").await {
+            if let Some(pid) = state["pid"].as_u64() {
+                if pid != first_pid {
+                    break pid;
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "replacement worker never took over the route"
+        );
+        sleep(Duration::from_millis(100)).await;
+    };
+
+    // The replacement is a fresh process: its counter can only reflect its
+    // pinned respawn re-warm (the full 2-unit sample set) — no client
+    // request ever reached it. The re-warm runs as a background task after
+    // the slot rejoins rotation, so intermediate reads below 2 are the
+    // re-warm still in flight, and a replacement that never re-warms (or
+    // under-warms) never reaches 2 before the deadline.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(state) = try_predict_state(&base, "rust_rewarm").await {
+            if state["pid"].as_u64() == Some(second_pid) && state["predicts"].as_u64() == Some(2) {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "replacement worker (pid {second_pid}) never completed its re-warm"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    // One client inference advances the replacement to three predicts without
+    // reaching its own recycle budget, proving the count rested at exactly
+    // the re-warm sample-set size and that the same process serves traffic.
+    let (status, body) = infer_json(&base, "rust_rewarm", json!({"input": 7})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["output"], json!(14));
+    let state = predict_state(&base, "rust_rewarm").await;
+    assert_eq!(state["pid"].as_u64(), Some(second_pid), "{state}");
+    assert_eq!(
+        state["predicts"].as_u64(),
+        Some(3),
+        "one client inference must add exactly one predict after re-warm: {state}"
     );
 
     drop(server);
