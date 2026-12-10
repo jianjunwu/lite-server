@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 mod budget;
 mod guards;
 use budget::check_worker_budget;
-use guards::{check_queue_timeout, drop_if_waiter_gone};
+use guards::{check_queue_timeout, drop_if_waiter_gone, reject_expired_batch_items};
 
 /// Test-only synchronization point for the drain/submit race. Arming the gate
 /// makes the next `try_submit` on THIS thread pause right after it has taken
@@ -383,6 +383,8 @@ impl InferenceQueue {
             replacement_wait_timeout,
             sequence_registry: self.sequence_registry.clone(),
             balance: self.balance,
+            queue_timeout,
+            queue_timeout_action,
         });
         let handle = tokio::spawn(batch_collector(
             rx,
@@ -394,8 +396,6 @@ impl InferenceQueue {
                 queue_threshold,
                 request_timeout,
                 max_retries,
-                queue_timeout,
-                queue_timeout_action,
             },
             dispatch.clone(),
             worker_inflight.clone(),
@@ -2498,6 +2498,8 @@ mod tests {
             replacement_wait_timeout: Duration::from_secs(5),
             sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(3600), 100)),
             balance: BalanceConfig::default(),
+            queue_timeout: Duration::ZERO,
+            queue_timeout_action: crate::config::QueueTimeoutAction::Delay,
         });
         let inflight = (0..thresholds.len())
             .map(|_| Arc::new(AtomicUsize::new(0)))
@@ -3957,20 +3959,10 @@ mod tests {
 
         let (tx, rx) = priority_channel(8);
         let (resp_tx, resp_rx) = oneshot::channel();
-        let dispatch = Arc::new(BatchDispatch {
-            zmq_clients: vec![],
-            outlier: Arc::new(OutlierState::new(1)),
-            model_name: "m4_m".to_string(),
-            version: "1".to_string(),
-            respawn_tx: None,
-            budgets: build_worker_budgets(0, 1000, 0),
-            recycle_drain_timeout: Duration::from_secs(1),
-            recycle_stream_drain_timeout: Duration::from_secs(1),
-            recycle_stream_grace: Duration::ZERO,
-            replacement_wait_timeout: Duration::from_secs(5),
-            sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(3600), 100)),
-            balance: BalanceConfig::default(),
-        });
+        let mut dispatch_raw = extra::test_dispatch(vec![], "m4_m");
+        dispatch_raw.queue_timeout = Duration::from_millis(100);
+        dispatch_raw.queue_timeout_action = QueueTimeoutAction::Reject;
+        let dispatch = Arc::new(dispatch_raw);
         let tunables = BatchTunables {
             max_batch_size: 1,
             base_timeout: Duration::ZERO,
@@ -3979,8 +3971,6 @@ mod tests {
             queue_threshold: 0,
             request_timeout: Duration::from_secs(2),
             max_retries: 0,
-            queue_timeout: Duration::from_millis(100),
-            queue_timeout_action: QueueTimeoutAction::Reject,
         };
         let item = QueueItem {
             uid: "m4".to_string(),
@@ -4304,6 +4294,8 @@ mod tests {
             replacement_wait_timeout: Duration::from_secs(5),
             sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(3600), 100)),
             balance: BalanceConfig::default(),
+            queue_timeout: Duration::ZERO,
+            queue_timeout_action: crate::config::QueueTimeoutAction::Delay,
         });
         let inflight: Vec<Arc<AtomicUsize>> =
             vec![Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
@@ -4438,22 +4430,13 @@ mod tests {
         let (resp_tx, resp_rx) = oneshot::channel();
         let outlier = Arc::new(OutlierState::new(1));
         outlier.mark_dead(0);
-        let dispatch = BatchDispatch {
-            zmq_clients: vec![Arc::new(WorkerZmqClient::new(drain_test_endpoint(
+        let dispatch = extra::test_dispatch_outlier(
+            vec![Arc::new(WorkerZmqClient::new(drain_test_endpoint(
                 "all-dead-batch",
             )))],
+            "m",
             outlier,
-            model_name: "m".to_string(),
-            version: "1".to_string(),
-            respawn_tx: None,
-            budgets: build_worker_budgets(1, 0, 0),
-            recycle_drain_timeout: Duration::from_secs(1),
-            recycle_stream_drain_timeout: Duration::from_secs(1),
-            recycle_stream_grace: Duration::ZERO,
-            replacement_wait_timeout: Duration::from_secs(5),
-            sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(3600), 100)),
-            balance: BalanceConfig::default(),
-        };
+        );
         let inflight: Vec<Arc<AtomicUsize>> = vec![Arc::new(AtomicUsize::new(0))];
         let mut batch = vec![QueueItem {
             uid: "u".to_string(),

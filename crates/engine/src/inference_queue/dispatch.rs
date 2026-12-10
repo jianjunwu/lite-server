@@ -2,8 +2,8 @@ use super::recycle::record_dispatch_fields;
 use super::{
     batch_affinity, batch_direct_pin, check_queue_timeout, check_worker_budget,
     compute_adaptive_timeout, deliver_batch_responses, drop_if_waiter_gone, fail_batch_items,
-    pick_worker, update_worker_saturation, BalanceConfig, BatchError, OutlierState,
-    PriorityReceiver, QueueDepthGuard, QueueItem, RespawnSignal, WorkerBudget,
+    pick_worker, reject_expired_batch_items, update_worker_saturation, BalanceConfig, BatchError,
+    OutlierState, PriorityReceiver, QueueDepthGuard, QueueItem, RespawnSignal, WorkerBudget,
 };
 use crate::error::AppError;
 use crate::metrics::prometheus;
@@ -53,6 +53,14 @@ pub(super) struct BatchDispatch {
     pub(super) recycle_stream_grace: Duration,
     pub(super) sequence_registry: Arc<SequenceRegistry>,
     pub(super) balance: BalanceConfig,
+    /// Queue-timeout policy (enqueue age → first worker execution). Shared by
+    /// the collector's dequeue check and the dispatch-side waits the dequeue
+    /// cannot see — the batch-buffering flush and the replacement-worker
+    /// wait — so a request is rejected at the same deadline no matter where
+    /// it spent its wait. Once an execution attempt happened, dispatch
+    /// passes `Duration::ZERO` and this no longer applies.
+    pub(super) queue_timeout: Duration,
+    pub(super) queue_timeout_action: crate::config::QueueTimeoutAction,
 }
 
 /// Batching/timeout knobs resolved from [`ModelConfig`] at register time —
@@ -65,8 +73,6 @@ pub(super) struct BatchTunables {
     pub(super) queue_threshold: usize,
     pub(super) request_timeout: Duration,
     pub(super) max_retries: usize,
-    pub(super) queue_timeout: Duration,
-    pub(super) queue_timeout_action: crate::config::QueueTimeoutAction,
 }
 
 /// Retryable 503 failure for "the version has no routable worker right now".
@@ -128,8 +134,8 @@ async fn await_routable_worker(
     inflight: &[Arc<AtomicUsize>],
     exclude: &[usize],
     request_timeout: Duration,
+    queue_timeout: Duration,
 ) -> Result<usize, BatchError> {
-    let deadline = replacement_deadline(batch, dispatch.replacement_wait_timeout, request_timeout);
     let mut warned_invalid_pin = false;
     loop {
         // A client that gave up (deadline/response channel closed/cancel
@@ -138,6 +144,17 @@ async fn await_routable_worker(
         if batch.is_empty() {
             return Err(no_routable_worker(
                 "request abandoned while waiting for a worker",
+            ));
+        }
+        // The replacement wait is still pre-execution scheduling: items that
+        // age past queue_timeout here are rejected individually (503) so a
+        // partially expired batch keeps its fresh items, and a fully expired
+        // batch must not park until the replacement deadline. Callers pass
+        // ZERO once an execution attempt happened.
+        reject_expired_batch_items(batch, queue_timeout, dispatch.queue_timeout_action);
+        if batch.is_empty() {
+            return Err(no_routable_worker(
+                "queue timeout expired while waiting for a worker",
             ));
         }
         if dispatch.outlier.all_dead() {
@@ -206,6 +223,13 @@ async fn await_routable_worker(
             inflight[worker_idx].fetch_sub(1, Ordering::SeqCst);
         }
 
+        // Recompute from the SURVIVING items: batchmates removed above
+        // (abandoned / queue-timeout rejected) must not keep dictating the
+        // wait — their earlier request_timeout deadline would fail the
+        // fresh items before their own budget elapsed. This runs only on
+        // the no-worker-yet path, never when selection succeeds.
+        let deadline =
+            replacement_deadline(batch, dispatch.replacement_wait_timeout, request_timeout);
         let now = Instant::now();
         if now >= deadline {
             return Err(no_routable_worker(
@@ -299,8 +323,22 @@ pub(super) async fn do_send_batch(
     // The direct-mode pin (x-lite-worker-id) outranks every other choice; it
     // was validated at submit, so only a post-submit race remains (ejected,
     // recycling, or excluded by a retry) and it falls back to normal selection.
-    let worker_idx =
-        await_routable_worker(batch, dispatch, inflight, exclude, request_timeout).await?;
+    let worker_idx = await_routable_worker(
+        batch,
+        dispatch,
+        inflight,
+        exclude,
+        request_timeout,
+        // Queue-timeout REJECT governs only the pre-execution scheduling
+        // wait; once an execution attempt happened, request_timeout and the
+        // retry policy bound the rest.
+        if attempt == 0 {
+            dispatch.queue_timeout
+        } else {
+            Duration::ZERO
+        },
+    )
+    .await?;
     // Re-read after the wait: abandoned items are pruned while waiting.
     let batch_size = batch.len();
     debug!(
@@ -561,6 +599,18 @@ pub(super) async fn send_batch_with_retry(
     if batch.is_empty() {
         return;
     }
+    // Queue-timeout REJECT covers the whole pre-execution wait, including the
+    // batch-buffering time these items just spent in the collector: aged-out
+    // items are rejected individually (503) so a partially expired batch
+    // still dispatches its fresh items, in order.
+    reject_expired_batch_items(
+        &mut batch,
+        dispatch.queue_timeout,
+        dispatch.queue_timeout_action,
+    );
+    if batch.is_empty() {
+        return;
+    }
 
     // An all-warmup batch is synthetic load —
     // it must not touch real-traffic series (queue wait, retries) nor
@@ -676,8 +726,6 @@ pub(super) async fn batch_collector(
         queue_threshold,
         request_timeout,
         max_retries,
-        queue_timeout,
-        queue_timeout_action,
     } = tunables;
 
     if max_batch_size <= 1 {
@@ -687,7 +735,9 @@ pub(super) async fn batch_collector(
                 &dispatch.model_name,
                 &dispatch.version,
             ));
-            let Some(item) = check_queue_timeout(item, queue_timeout, queue_timeout_action) else {
+            let Some(item) =
+                check_queue_timeout(item, dispatch.queue_timeout, dispatch.queue_timeout_action)
+            else {
                 continue;
             };
             let Some(item) = drop_if_waiter_gone(item) else {
@@ -712,6 +762,13 @@ pub(super) async fn batch_collector(
 
     let mut batch: Vec<QueueItem> = Vec::with_capacity(max_batch_size);
     let mut deadline: Option<tokio::time::Instant> = None;
+    // Earliest queue-timeout expiry among the buffered items. When REJECT is
+    // armed and batch_timeout is longer than queue_timeout, the batch would
+    // otherwise sit past the items' queue deadline: the flush must also wake
+    // at this expiry and let the dispatch entry filter reject aged items.
+    let queue_reject = dispatch.queue_timeout > Duration::ZERO
+        && dispatch.queue_timeout_action == crate::config::QueueTimeoutAction::Reject;
+    let mut queue_expiry: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
@@ -721,8 +778,8 @@ pub(super) async fn batch_collector(
                     Some(QueueDepthGuard::new(&dispatch.model_name, &dispatch.version));
                 let Some(item) = check_queue_timeout(
                     item,
-                    queue_timeout,
-                    queue_timeout_action,
+                    dispatch.queue_timeout,
+                    dispatch.queue_timeout_action,
                 ) else {
                     continue;
                 };
@@ -748,6 +805,15 @@ pub(super) async fn batch_collector(
                         send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
                     });
                     deadline = None;
+                    queue_expiry = None;
+                }
+                if queue_reject {
+                    let expiry =
+                        tokio::time::Instant::from(item.enqueued_at + dispatch.queue_timeout);
+                    queue_expiry = Some(match queue_expiry {
+                        Some(e) if e <= expiry => e,
+                        _ => expiry,
+                    });
                 }
                 batch.push(item);
                 if batch.len() >= max_batch_size {
@@ -758,6 +824,7 @@ pub(super) async fn batch_collector(
                         send_batch_with_retry(current_batch, &dispatch, &worker_inflight, request_timeout, max_retries).await;
                     });
                     deadline = None;
+                    queue_expiry = None;
                 } else if deadline.is_none() {
                     let timeout = if adaptive {
                         let queue_depth = rx.len();
@@ -776,14 +843,32 @@ pub(super) async fn batch_collector(
                 }
             }
             _ = async {
-                if let Some(d) = deadline {
-                    tokio::time::sleep_until(d).await;
-                } else {
-                    std::future::pending::<()>().await;
+                match (deadline, queue_expiry) {
+                    (Some(d), Some(q)) => {
+                        tokio::time::sleep_until(if q < d { q } else { d }).await;
+                    }
+                    (Some(d), None) => tokio::time::sleep_until(d).await,
+                    (None, Some(q)) => tokio::time::sleep_until(q).await,
+                    (None, None) => std::future::pending::<()>().await,
                 }
-            }, if deadline.is_some() => {
+            }, if deadline.is_some() || queue_expiry.is_some() => {
                 if !batch.is_empty() {
-                    debug!(model = %dispatch.model_name, version = %dispatch.version, batch_size = batch.len(), "batch timeout");
+                    // The wake is the earlier of the batch_timeout and the
+                    // earliest buffered item's queue-timeout expiry; label
+                    // which one fired so the log is not mistaken for a full
+                    // batch_timeout flush.
+                    let queue_first = match (deadline, queue_expiry) {
+                        (Some(d), Some(q)) => q <= d,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    debug!(
+                        model = %dispatch.model_name,
+                        version = %dispatch.version,
+                        batch_size = batch.len(),
+                        reason = if queue_first { "queue timeout" } else { "batch timeout" },
+                        "batch flush"
+                    );
                     let current_batch = std::mem::take(&mut batch);
                     let dispatch = dispatch.clone();
                     let worker_inflight = worker_inflight.clone();
@@ -792,6 +877,7 @@ pub(super) async fn batch_collector(
                     });
                 }
                 deadline = None;
+                queue_expiry = None;
             }
             else => break,
         }

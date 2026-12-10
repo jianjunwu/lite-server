@@ -291,8 +291,8 @@ fn dispatch_records_worker_and_attempt_on_the_request_span() {
 /// In-memory transport used to prove the queue depends only on the
 /// `WorkerTransport` port, not on the ZMQ adapter.
 #[derive(Default)]
-struct FakeTransport {
-    seen: Mutex<Vec<pb::Request>>,
+pub(super) struct FakeTransport {
+    pub(super) seen: Mutex<Vec<pb::Request>>,
 }
 
 impl crate::sealed::Sealed for FakeTransport {}
@@ -523,8 +523,8 @@ async fn single_worker_recycle_failure_fails_waiters_fast_when_slot_is_dead() {
 /// response carries the same batch-level aggregate metrics (what a real
 /// worker reports once per batch via `collect_metrics`).
 #[derive(Default)]
-struct BatchResponseTransport {
-    seen: Mutex<Vec<pb::Request>>,
+pub(super) struct BatchResponseTransport {
+    pub(super) seen: Mutex<Vec<pb::Request>>,
 }
 
 impl crate::sealed::Sealed for BatchResponseTransport {}
@@ -597,7 +597,10 @@ impl WorkerTransport for BatchResponseTransport {
     fn graceful_cancel_all(&self, _reason: &str, _grace_ms: u32) {}
 }
 
-fn test_dispatch(zmq_clients: Vec<Arc<dyn WorkerTransport>>, model_name: &str) -> BatchDispatch {
+pub(super) fn test_dispatch(
+    zmq_clients: Vec<Arc<dyn WorkerTransport>>,
+    model_name: &str,
+) -> BatchDispatch {
     BatchDispatch {
         zmq_clients,
         outlier: Arc::new(OutlierState::new(1)),
@@ -611,10 +614,25 @@ fn test_dispatch(zmq_clients: Vec<Arc<dyn WorkerTransport>>, model_name: &str) -
         replacement_wait_timeout: Duration::from_secs(5),
         sequence_registry: Arc::new(SequenceRegistry::new(Duration::from_secs(60), 1024)),
         balance: BalanceConfig::default(),
+        queue_timeout: Duration::ZERO,
+        queue_timeout_action: crate::config::QueueTimeoutAction::Delay,
     }
 }
 
-fn wire_item(uid: &str) -> (QueueItem, oneshot::Receiver<pb::Response>) {
+/// Like [`test_dispatch`] but with a caller-owned outlier state (tests that
+/// mark the slot dead or claim a recycle need to keep the handle).
+pub(super) fn test_dispatch_outlier(
+    zmq_clients: Vec<Arc<dyn WorkerTransport>>,
+    model_name: &str,
+    outlier: Arc<OutlierState>,
+) -> BatchDispatch {
+    BatchDispatch {
+        outlier,
+        ..test_dispatch(zmq_clients, model_name)
+    }
+}
+
+pub(super) fn wire_item(uid: &str) -> (QueueItem, oneshot::Receiver<pb::Response>) {
     let (tx, rx) = oneshot::channel();
     let body = Bytes::from_static(b"body");
     (
@@ -636,6 +654,169 @@ fn wire_item(uid: &str) -> (QueueItem, oneshot::Receiver<pb::Response>) {
         },
         rx,
     )
+}
+
+// ----- queue_timeout REJECT at the dispatch-side waits -----
+
+/// While the only slot is recycling, an item that ages past queue_timeout
+/// mid-wait is rejected individually; its fresh batchmate is neither failed
+/// nor reordered — it is served once the replacement is ready.
+#[tokio::test]
+async fn queue_timeout_reject_in_replacement_wait_keeps_fresh_batchmates() {
+    let transport = Arc::new(FakeTransport::default());
+    let mut dispatch = test_dispatch(vec![transport.clone()], "qt_repl_mix");
+    dispatch.queue_timeout = Duration::from_millis(150);
+    dispatch.queue_timeout_action = crate::config::QueueTimeoutAction::Reject;
+    let dispatch = Arc::new(dispatch);
+    assert!(dispatch.outlier.claim_recycle(0));
+    let inflight = mk_inflight(&[0]);
+
+    // Aged 60ms: fresh at dispatch entry, expires 90ms into the wait.
+    let (mut aging, aging_rx) = wire_item("qt-rm-old");
+    aging.enqueued_at = Instant::now() - Duration::from_millis(60);
+    let (fresh, fresh_rx) = wire_item("qt-rm-fresh");
+    let task_dispatch = dispatch.clone();
+    let task_inflight = inflight.clone();
+    let task = tokio::spawn(async move {
+        send_batch_with_retry(
+            vec![aging, fresh],
+            &task_dispatch,
+            &task_inflight,
+            Duration::from_secs(30),
+            0,
+        )
+        .await;
+    });
+
+    let resp = tokio::time::timeout(Duration::from_secs(3), aging_rx)
+        .await
+        .expect("the aging item must be rejected at its queue deadline")
+        .expect("response channel must be answered");
+    match resp.payload {
+        Some(pb::response::Payload::Single(s)) => {
+            assert_eq!(s.status.unwrap().message, "503");
+        }
+        other => panic!("expected Single, got {other:?}"),
+    }
+    assert!(
+        transport.seen.lock().unwrap().is_empty(),
+        "the recycling slot must not serve anything"
+    );
+
+    // Replacement up: the fresh batchmate resumes and is served.
+    dispatch.outlier.reset(0);
+    let resp = tokio::time::timeout(Duration::from_secs(3), fresh_rx)
+        .await
+        .expect("the fresh item must be served after the replacement is ready")
+        .expect("response channel must be answered");
+    assert!(
+        matches!(
+            resp.payload,
+            Some(pb::response::Payload::Single(ref s)) if s.status_code == 200
+        ),
+        "the fresh batchmate must not be failed with the expired one"
+    );
+    task.await.expect("dispatch task must not panic");
+    let seen = transport.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "exactly the fresh item is dispatched");
+    assert_eq!(seen[0].uid, "qt-rm-fresh");
+}
+
+/// Worker-level failure after a fixed delay: lets a first execution attempt
+/// outlast queue_timeout so the retry can be observed.
+struct SlowFailTransport {
+    delay: Duration,
+    seen: Mutex<Vec<pb::Request>>,
+}
+
+impl crate::sealed::Sealed for SlowFailTransport {}
+
+#[async_trait::async_trait]
+impl WorkerTransport for SlowFailTransport {
+    async fn send(&self, request: pb::Request) -> Result<pb::Response, AppError> {
+        tokio::time::sleep(self.delay).await;
+        self.seen.lock().unwrap().push(request.clone());
+        Ok(pb::Response {
+            uid: request.uid,
+            payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                status: Some(pb::Status {
+                    code: "Error".to_string(),
+                    message: "boom".to_string(),
+                }),
+                status_code: 500,
+                ..Default::default()
+            })),
+            metrics: None,
+        })
+    }
+
+    async fn send_with_timeout(
+        &self,
+        request: pb::Request,
+        _timeout: Duration,
+    ) -> Result<pb::Response, AppError> {
+        self.send(request).await
+    }
+
+    async fn send_stream(
+        &self,
+        _request: pb::Request,
+        _stream_id: ids::StreamId,
+    ) -> Result<mpsc::Receiver<pb::StreamResponse>, AppError> {
+        unreachable!("the queue only opens streams through the streaming port")
+    }
+
+    fn fail_all(&self, _reason: &str) {}
+
+    fn graceful_cancel_all(&self, _reason: &str, _grace_ms: u32) {}
+}
+
+/// queue_timeout governs only the pre-execution wait: an item that ages past
+/// it DURING its first execution attempt (the slow worker held it longer
+/// than queue_timeout) must still be retried and served — request_timeout
+/// and the retry policy own the post-attempt phase.
+#[tokio::test]
+async fn retry_after_execution_attempt_ignores_queue_timeout() {
+    let slow = Arc::new(SlowFailTransport {
+        delay: Duration::from_millis(120),
+        seen: Mutex::new(Vec::new()),
+    });
+    let ok = Arc::new(FakeTransport::default());
+    let mut dispatch = test_dispatch(vec![slow.clone(), ok.clone()], "qt_retry");
+    dispatch.queue_timeout = Duration::from_millis(50);
+    dispatch.queue_timeout_action = crate::config::QueueTimeoutAction::Reject;
+    let dispatch = Arc::new(dispatch);
+    let inflight = mk_inflight(&[0, 0]);
+
+    // Pinned to worker 0 so the first attempt deterministically hits the
+    // slow-failing transport; the retry must exclude it and land on worker 1.
+    let (item, rx) = hint_item_rx(
+        "qt-retry-1",
+        meta_with_headers(&[("x-lite-worker-id", "0")]),
+    );
+    send_batch_with_retry(vec![item], &dispatch, &inflight, Duration::from_secs(30), 2).await;
+
+    let resp = tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("the retry must answer")
+        .expect("response channel must be answered");
+    assert!(
+        matches!(
+            resp.payload,
+            Some(pb::response::Payload::Single(ref s)) if s.status_code == 200
+        ),
+        "an item past queue_timeout after an execution attempt must still be retried"
+    );
+    assert_eq!(
+        slow.seen.lock().unwrap().len(),
+        1,
+        "the pinned first attempt hits the slow worker"
+    );
+    assert_eq!(
+        ok.seen.lock().unwrap().len(),
+        1,
+        "the retry lands on the healthy worker"
+    );
 }
 
 /// The response-level metrics on a BatchResponse are a batch-level aggregate
