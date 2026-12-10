@@ -18,6 +18,14 @@
 //! `x-lite-priority` header; the dispatch order those values produce is
 //! pinned by the engine priority-channel tests (the queue collector pops
 //! greedily, so a spaced-request reorder is not observable end to end).
+//!
+//! The sequence-lifecycle cases run against the echo backend's include_meta
+//! probe, which reports the wire `sequence_id` / `sequence_start` /
+//! `sequence_end` values, and pin the admission state machine end to end:
+//! start -> middle -> end flows with 200 on each leg, while duplicate start,
+//! end on unknown, and any traffic on a closed id are 409, and a true marker
+//! without a sequence_id is 400. Each case uses its own model and sequence
+//! id so the per-process registry cannot cross-contaminate cases.
 
 mod common;
 
@@ -419,6 +427,285 @@ async fn parameters_sequence_id_reaches_the_worker_wire_meta() {
         body["sequence_id"],
         json!("hdr-seq"),
         "an explicit x-sequence-id header must win: {body}"
+    );
+
+    drop(server);
+    assert_no_repo_processes(&repo).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn parameters_sequence_lifecycle_start_middle_end_reaches_the_worker() {
+    let repo = echo_repo("seq_lifecycle_flow");
+    let (server, base) = boot(repo.clone(), "seq_lifecycle_flow").await;
+
+    // Start opens the sequence: 200 and the boundary markers on the wire.
+    let (status, body) = post_json(
+        &base,
+        "seq_lifecycle_flow",
+        &envelope(json!({
+            "include_meta": true,
+            "parameters": {"sequence_id": "lc-flow-1", "sequence_start": true}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "start failed: {body}");
+    assert_eq!(
+        body["sequence_id"],
+        json!("lc-flow-1"),
+        "the worker must see the sequence id: {body}"
+    );
+    assert_eq!(
+        body["sequence_start"],
+        json!(true),
+        "the worker must see the start marker: {body}"
+    );
+    assert_eq!(
+        body["sequence_end"],
+        Value::Null,
+        "a start-only request must not set the end marker: {body}"
+    );
+
+    // A middle request keeps the sequence open and carries no markers.
+    let (status, body) = post_json(
+        &base,
+        "seq_lifecycle_flow",
+        &envelope(json!({
+            "include_meta": true,
+            "parameters": {"sequence_id": "lc-flow-1"}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "middle request failed: {body}");
+    assert_eq!(
+        body["sequence_id"],
+        json!("lc-flow-1"),
+        "the worker must see the sequence id: {body}"
+    );
+    assert_eq!(
+        body["sequence_start"],
+        Value::Null,
+        "a middle request must not set the start marker: {body}"
+    );
+    assert_eq!(
+        body["sequence_end"],
+        Value::Null,
+        "a middle request must not set the end marker: {body}"
+    );
+
+    // End closes the sequence and reports the end marker.
+    let (status, body) = post_json(
+        &base,
+        "seq_lifecycle_flow",
+        &envelope(json!({
+            "include_meta": true,
+            "parameters": {"sequence_id": "lc-flow-1", "sequence_end": true}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "end failed: {body}");
+    assert_eq!(
+        body["sequence_id"],
+        json!("lc-flow-1"),
+        "the worker must see the sequence id: {body}"
+    );
+    assert_eq!(
+        body["sequence_end"],
+        json!(true),
+        "the worker must see the end marker: {body}"
+    );
+
+    drop(server);
+    assert_no_repo_processes(&repo).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn parameters_sequence_lifecycle_rejects_a_duplicate_start() {
+    let repo = echo_repo("seq_lifecycle_dup");
+    let (server, base) = boot(repo.clone(), "seq_lifecycle_dup").await;
+
+    let (status, body) = post_json(
+        &base,
+        "seq_lifecycle_dup",
+        &envelope(json!({
+            "parameters": {"sequence_id": "lc-dup-1", "sequence_start": true}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "start failed: {body}");
+
+    let (status, _) = post_json(
+        &base,
+        "seq_lifecycle_dup",
+        &envelope(json!({
+            "parameters": {"sequence_id": "lc-dup-1", "sequence_start": true}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status, 409,
+        "a second start on an open sequence must conflict"
+    );
+
+    drop(server);
+    assert_no_repo_processes(&repo).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn parameters_sequence_lifecycle_rejects_end_on_an_unknown_id() {
+    let repo = echo_repo("seq_lifecycle_end_unknown");
+    let (server, base) = boot(repo.clone(), "seq_lifecycle_end_unknown").await;
+
+    let (status, _) = post_json(
+        &base,
+        "seq_lifecycle_end_unknown",
+        &envelope(json!({
+            "parameters": {"sequence_id": "lc-end-unknown-1", "sequence_end": true}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status, 409,
+        "ending a sequence that was never started must conflict"
+    );
+
+    drop(server);
+    assert_no_repo_processes(&repo).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn parameters_sequence_lifecycle_rejects_traffic_on_a_closed_id() {
+    let repo = echo_repo("seq_lifecycle_closed");
+    let (server, base) = boot(repo.clone(), "seq_lifecycle_closed").await;
+
+    let (status, body) = post_json(
+        &base,
+        "seq_lifecycle_closed",
+        &envelope(json!({
+            "parameters": {"sequence_id": "lc-closed-1", "sequence_start": true}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "start failed: {body}");
+    let (status, body) = post_json(
+        &base,
+        "seq_lifecycle_closed",
+        &envelope(json!({
+            "parameters": {"sequence_id": "lc-closed-1", "sequence_end": true}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "end failed: {body}");
+
+    // A plain request on a closed id is a conflict.
+    let (status, _) = post_json(
+        &base,
+        "seq_lifecycle_closed",
+        &envelope(json!({
+            "parameters": {"sequence_id": "lc-closed-1"}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 409, "a plain request on a closed id must conflict");
+
+    // A new start on a closed id is a conflict until the TTL reaps it.
+    let (status, _) = post_json(
+        &base,
+        "seq_lifecycle_closed",
+        &envelope(json!({
+            "parameters": {"sequence_id": "lc-closed-1", "sequence_start": true}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 409, "a new start on a closed id must conflict");
+
+    drop(server);
+    assert_no_repo_processes(&repo).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn parameters_sequence_lifecycle_requires_an_id_for_a_true_marker() {
+    let repo = echo_repo("seq_lifecycle_missing_id");
+    let (server, base) = boot(repo.clone(), "seq_lifecycle_missing_id").await;
+
+    for marker in ["sequence_start", "sequence_end"] {
+        let (status, _) = post_json(
+            &base,
+            "seq_lifecycle_missing_id",
+            &envelope(json!({"parameters": {marker: true}})),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            status, 400,
+            "{marker} without a sequence_id must be a validation error"
+        );
+    }
+
+    drop(server);
+    assert_no_repo_processes(&repo).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn parameters_sequence_lifecycle_one_request_start_end_then_plain_conflicts() {
+    let repo = echo_repo("seq_lifecycle_one_shot");
+    let (server, base) = boot(repo.clone(), "seq_lifecycle_one_shot").await;
+
+    // A single request carrying both markers is a valid one-request sequence.
+    let (status, body) = post_json(
+        &base,
+        "seq_lifecycle_one_shot",
+        &envelope(json!({
+            "include_meta": true,
+            "parameters": {
+                "sequence_id": "lc-one-shot-1",
+                "sequence_start": true,
+                "sequence_end": true
+            }
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "one-request start+end failed: {body}");
+    assert_eq!(
+        body["sequence_start"],
+        json!(true),
+        "the worker must see the start marker: {body}"
+    );
+    assert_eq!(
+        body["sequence_end"],
+        json!(true),
+        "the worker must see the end marker: {body}"
+    );
+
+    // The committed id is closed: any further request on it conflicts.
+    let (status, _) = post_json(
+        &base,
+        "seq_lifecycle_one_shot",
+        &envelope(json!({
+            "parameters": {"sequence_id": "lc-one-shot-1"}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status, 409,
+        "a plain request after a one-request start+end must conflict"
     );
 
     drop(server);
