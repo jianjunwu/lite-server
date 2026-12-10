@@ -93,9 +93,11 @@ pub(super) struct BatchError {
     pub(super) worker_idx: usize,
     pub(super) code: String,
     pub(super) message: String,
-    /// The worker's original error response, forwarded verbatim when retries
+    /// The original error response, forwarded verbatim when retries
     /// are exhausted so status_code / headers / metrics survive to the caller.
-    /// Present only for Single-response worker errors.
+    /// Present for Single-response worker errors and for synthesized
+    /// dispatch failures that carry a structured status (503 no-routable,
+    /// 504 timeout).
     pub(super) single: Option<(pb::SingleResponse, Option<pb::Metrics>)>,
 }
 

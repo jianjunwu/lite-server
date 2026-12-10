@@ -499,10 +499,31 @@ pub(super) async fn do_send_batch(
         }
         Err(e) => {
             error!("Batch request failed for {} {}: {}", model_name, version, e);
-            let (code, message) = if matches!(e, AppError::InferenceTimeout(_)) {
-                ("Timeout".to_string(), "request timeout".to_string())
+            // A timeout must keep its failure semantics through the final
+            // rendering boundary: carry the structured 504 single (the
+            // numeric-status convention of `no_routable_worker`) so both
+            // transports answer HTTP 504 / gRPC DeadlineExceeded. Without
+            // it, `fail_batch_items` synthesizes a bare "Timeout" status,
+            // which `WorkerResponseStatus` does not recognize and the
+            // transports render as success (HTTP 200 `{}` / gRPC OK).
+            let (code, message, single) = if matches!(e, AppError::InferenceTimeout(_)) {
+                (
+                    "Timeout".to_string(),
+                    "request timeout".to_string(),
+                    Some((
+                        pb::SingleResponse {
+                            status: Some(pb::Status {
+                                code: "Error".to_string(),
+                                message: "504".to_string(),
+                            }),
+                            status_code: 504,
+                            ..Default::default()
+                        },
+                        None,
+                    )),
+                )
             } else {
-                ("Error".to_string(), e.to_string())
+                ("Error".to_string(), e.to_string(), None)
             };
             inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
             update_worker_saturation(model_name, version, inflight);
@@ -513,7 +534,7 @@ pub(super) async fn do_send_batch(
                 worker_idx,
                 code,
                 message,
-                single: None,
+                single,
             })
         }
     }

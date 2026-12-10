@@ -494,3 +494,158 @@ impl GrpcService {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::state::AppState;
+    use crate::callback::CallbackRunner;
+    use crate::config::ModelConfig;
+    use crate::grpc::{GrpcServiceDeps, LiteServer};
+    use crate::inference_queue::{InferenceQueue, OutlierState};
+    use crate::rate_limit::RateLimiter;
+    use crate::registry::types::{ModelType, WorkerInfo, WorkerStatus};
+    use crate::registry::ModelRegistry;
+    use crate::transport::zmq::WorkerZmqClient;
+    use crate::worker::WorkerManager;
+    use bytes::Bytes;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn timeout_test_endpoint(tag: &str) -> String {
+        #[cfg(unix)]
+        {
+            format!(
+                "ipc://{}",
+                std::env::temp_dir()
+                    .join(format!("infer-timeout-{}-{}.sock", tag, std::process::id()))
+                    .display()
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            format!("tcp://127.0.0.1:{}", 37000 + std::process::id() % 1000)
+        }
+    }
+
+    /// GrpcService with one ready model whose single worker accepts unary
+    /// requests and never replies, so the queue's request_timeout is the
+    /// only bound that can fire.
+    async fn timeout_service(model: &str, endpoint: String) -> GrpcService {
+        let cb = Arc::new(CallbackRunner::new());
+        let registry = Arc::new(ModelRegistry::new());
+        let queue = Arc::new(InferenceQueue::new());
+        let wm = Arc::new(WorkerManager::new(
+            registry.clone(),
+            std::path::PathBuf::new(),
+            queue.clone(),
+            "warn".to_string(),
+            cb.clone(),
+        ));
+        let config = ModelConfig {
+            request_timeout: 0.2,
+            max_retries: 0,
+            ..Default::default()
+        };
+        registry
+            .register(
+                model,
+                "1",
+                config.clone(),
+                ModelType::LitAPI,
+                std::path::PathBuf::new(),
+            )
+            .unwrap();
+        registry.mark_ready(model, "1").unwrap();
+        registry
+            .set_workers(
+                model,
+                "1",
+                vec![WorkerInfo {
+                    worker_id: 0.into(),
+                    device: "cpu:0".to_string(),
+                    endpoint: String::new(),
+                    pid: None,
+                    status: WorkerStatus::Ready,
+                    capacity: None,
+                }],
+            )
+            .unwrap();
+        registry.activate_version(model, "1").unwrap();
+
+        std::thread::spawn({
+            let endpoint = endpoint.clone();
+            move || {
+                let ctx = zmq::Context::new();
+                let s = ctx.socket(zmq::PAIR).expect("worker socket");
+                s.connect(&endpoint).expect("worker connect");
+                let _ = s.set_rcvtimeo(8000);
+                while s.recv_bytes(0).is_ok() {}
+            }
+        });
+        let outlier = Arc::new(OutlierState::new(1));
+        let client: Arc<WorkerZmqClient> = Arc::new(WorkerZmqClient::new(endpoint));
+        queue.register_model(model, "1", &config, vec![], vec![client], outlier, None);
+
+        let app_state = Arc::new(AppState::new(
+            registry.clone(),
+            wm.clone(),
+            queue,
+            crate::config::Config::default(),
+            std::path::PathBuf::new(),
+            cb,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(RateLimiter::default()),
+        ));
+        GrpcService::new(GrpcServiceDeps {
+            registry,
+            worker_manager: wm,
+            streaming_metrics: false,
+            canary_override: false,
+            grpc_streaming: true,
+            callback_runner: app_state.callback_runner.clone(),
+            shutdown_state: app_state.shutdown_state.clone(),
+            server_timeout: Duration::ZERO, // no server fallback deadline
+            rate_limiter: app_state.rate_limiter.clone(),
+            decoupled_idle_timeout: None,
+            app_state,
+            trusted: Arc::new(Vec::new()),
+        })
+    }
+
+    /// Final-state regression for the queue's synthesized timeout error:
+    /// after retries are exhausted the engine fails the item with the
+    /// structured 504 single (Error status + numeric message). This face
+    /// must answer `DeadlineExceeded` — matching the documented
+    /// budget-exhausted mapping — not OK with an empty payload. Before the
+    /// structured single, the bare "Timeout" status was
+    /// `WorkerResponseStatus::Unknown` and fell into the success branch
+    /// below, returning OK.
+    #[tokio::test]
+    async fn infer_worker_timeout_is_deadline_exceeded_not_ok() {
+        let model = "infer_tout";
+        let endpoint = timeout_test_endpoint(model);
+        let service = timeout_service(model, endpoint).await;
+        // Let the PAIR connect establish.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let resp = service
+            .infer(Request::new(pb::InferRequest {
+                model_name: model.to_string(),
+                version: "1".to_string(),
+                data: Bytes::from_static(b"{}"),
+                headers: std::collections::HashMap::new(),
+                sequence_id: None,
+            }))
+            .await;
+
+        let status = resp.expect_err(
+            "an exhausted worker request timeout must not return OK with an empty payload",
+        );
+        assert_eq!(
+            status.code(),
+            tonic::Code::DeadlineExceeded,
+            "budget exhausted while waiting on the worker → DeadlineExceeded, got {status:?}"
+        );
+    }
+}

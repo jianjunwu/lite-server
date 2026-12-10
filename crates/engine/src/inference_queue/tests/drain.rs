@@ -47,6 +47,62 @@ pub(super) fn spawn_status_code_worker(
     })
 }
 
+/// An exhausted worker request timeout (retries exhausted) must deliver the
+/// structured 504 single — the same numeric-status convention as
+/// `no_routable_worker`'s 503 — so both transports render an explicit
+/// failure (HTTP 504 / gRPC DeadlineExceeded). A bare synthesized status
+/// of "Timeout" is not recognized by `WorkerResponseStatus` and used to
+/// fall into the transports' success branch (HTTP 200 `{}` / gRPC OK).
+#[tokio::test]
+async fn request_timeout_after_retries_carries_structured_504() {
+    let endpoint = drain_test_endpoint("timeout-504");
+    let _worker = spawn_silent_worker(endpoint.clone());
+
+    let queue = InferenceQueue::new();
+    let config = ModelConfig {
+        max_queue_size: 10,
+        max_batch_size: 1,
+        batch_timeout: 0.0,
+        adaptive_batching: false,
+        min_batch_timeout: 0.0,
+        adaptive_queue_threshold: 0,
+        health_check_interval: 0.0,
+        request_timeout: 0.2,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let outlier = Arc::new(OutlierState::new(1));
+    let client = Arc::new(WorkerZmqClient::new(endpoint));
+    queue.register_model("m", "1", &config, vec![], vec![client], outlier, None);
+    // Let the PAIR connect establish.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (item, rx) = hint_item_rx("to", meta_with_headers(&[]));
+    queue.try_submit("m", "1", item).unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("response in time")
+        .expect("channel open");
+    match resp.payload {
+        Some(pb::response::Payload::Single(s)) => {
+            assert_eq!(
+                s.status_code, 504,
+                "an exhausted request_timeout must surface as 504"
+            );
+            let st = s.status.as_ref().expect("status");
+            assert_eq!(
+                st.code, "Error",
+                "status must be the recognized error label"
+            );
+            assert_eq!(
+                st.message, "504",
+                "message must carry the numeric status both transports parse"
+            );
+        }
+        other => panic!("expected Single, got {other:?}"),
+    }
+}
+
 pub(super) fn drain_test_endpoint(name: &str) -> String {
     #[cfg(unix)]
     {

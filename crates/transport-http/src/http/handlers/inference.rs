@@ -1296,8 +1296,7 @@ mod rejection_metrics_tests {
     use crate::inference_queue::InferenceQueue;
     use crate::registry::ModelRegistry;
     use crate::worker::WorkerManager;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
+    use std::sync::{atomic::AtomicBool, Arc};
 
     fn test_cx() -> HttpContext {
         HttpContext::from(crate::request_context::RequestContext {
@@ -1515,6 +1514,8 @@ mod rejection_metrics_tests {
         .unwrap_err();
         assert_eq!(err.http_status(), StatusCode::NOT_IMPLEMENTED);
     }
+
+    include!("inference_timeout_tests.rs");
 
     /// Auth declared but no credential header → 401 must record requests_total.
     #[tokio::test]
