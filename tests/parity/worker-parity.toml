@@ -234,8 +234,11 @@ exceptions = []
 
 [[capability]]
 id = "lifecycle"
-python = "LitAPI.setup / teardown / warmup"
-rust = "Backend::setup / teardown / warmup"
+# Neither side has a worker-level warmup hook: `policies.warmup` is an
+# engine-level, backend-agnostic strategy covered by engine tests and the
+# Rust worker e2e suite, not by the parity fixtures below.
+python = "LitAPI.setup / teardown"
+rust = "Backend::setup / teardown"
 flag = "NONE"
 fixtures = ["callback_audit", "lifecycle_state"]
 levels = ["C0", "C1", "C3", "C4"]

@@ -20,7 +20,7 @@ Generated from `tests/parity/worker-parity.toml` by
 | `error_status` | HTTPException status/code/headers mapping | BackendError status/code/headers mapping | `NONE` | C0, C1, C2, C3, C4 | - |
 | `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3, C4 | file_changed_source_reload |
 | `json_schema_validation` | lite_server.callbacks.JsonSchemaValidator | worker_backend::JsonSchemaValidator (json-schema feature) | `NONE` | C0, C4 | - |
-| `lifecycle` | LitAPI.setup / teardown / warmup | Backend::setup / teardown / warmup | `NONE` | C0, C1, C3, C4 | - |
+| `lifecycle` | LitAPI.setup / teardown | Backend::setup / teardown | `NONE` | C0, C1, C3, C4 | - |
 | `openai_chat` | ChatAPI.chat | ChatBackend::chat | `OPENAI.CHAT` | C0, C1, C2, C3, C4 | - |
 | `openai_completions` | CompletionAPI.completion / completion_stream | ChatBackend::completion / completion_stream | `OPENAI.COMPLETIONS` | C0, C1, C2, C3, C4 | - |
 | `openai_embeddings` | EmbeddingAPI.embeddings | ChatBackend::embeddings | `OPENAI.EMBEDDINGS` | C0, C1, C2, C3, C4 | - |

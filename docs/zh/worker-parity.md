@@ -24,7 +24,7 @@
 | `error_status` | HTTPException status/code/headers 映射 | BackendError status/code/headers 映射 | `NONE` | C0, C1, C2, C3, C4 | - |
 | `file_changed` | LitAPI.on_file_changed | Backend::on_file_changed | `FILE_CHANGED` | C0, C1, C3, C4 | file_changed_source_reload |
 | `json_schema_validation` | lite_server.callbacks.JsonSchemaValidator | worker_backend::JsonSchemaValidator（json-schema feature） | `NONE` | C0, C4 | - |
-| `lifecycle` | LitAPI.setup / teardown / warmup | Backend::setup / teardown / warmup | `NONE` | C0, C1, C3, C4 | - |
+| `lifecycle` | LitAPI.setup / teardown | Backend::setup / teardown | `NONE` | C0, C1, C3, C4 | - |
 | `openai_chat` | ChatAPI.chat | ChatBackend::chat | `OPENAI.CHAT` | C0, C1, C2, C3, C4 | - |
 | `openai_completions` | CompletionAPI.completion / completion_stream | ChatBackend::completion / completion_stream | `OPENAI.COMPLETIONS` | C0, C1, C2, C3, C4 | - |
 | `openai_embeddings` | EmbeddingAPI.embeddings | ChatBackend::embeddings | `OPENAI.EMBEDDINGS` | C0, C1, C2, C3, C4 | - |
@@ -40,6 +40,10 @@
 | `stream` | LitAPI.stream_predict | Backend::stream_predict | `STREAM` | C0, C1, C2, C3, C4 | - |
 | `tensor_raw` | encode_tensor | worker_sdk::encode_tensor | `NONE` | C0, C4 | - |
 | `unary` | LitAPI.decode_request / predict / encode_response | Backend::decode_request / predict / encode_response | `UNARY` | C0, C1, C2, C3, C4 | - |
+
+> 注：两侧的 worker SDK 都没有 warmup 生命周期钩子；`policies.warmup`
+> 是引擎层、与后端无关的加载策略，由引擎测试和 Rust worker e2e
+> 覆盖，不属于本 parity 矩阵的 fixture 范围。
 
 ## 错误类别
 
