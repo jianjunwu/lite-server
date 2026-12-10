@@ -114,6 +114,24 @@ demonstrated caller.
   injection runs only when protocol detection resolved KServe on the unary
   path, so native-schema bodies never pay for it.
 
+## Follow-up
+
+[Worker metadata callback and sequence lifecycle](2026-12-09-worker-metadata-sequence-contract.md)
+supersedes two statements in the Decision above, which describe the state
+when this note shipped:
+
+- `parameters.sequence_start` / `sequence_end` are now parsed as strict JSON
+  booleans by the same module — still best-effort per field, and the
+  request body is still never rewritten — and feed the core's
+  sequence-lifecycle admission plus the worker wire meta. The envelope-meta
+  channel (never header injection) follows the same "read once at the
+  unary ingress, shared by all readers" design this note records.
+- The `/v2` extensions list still does not declare `sequence`, but the
+  reason changed: lifecycle semantics now exist and are core-enforced on
+  the KServe unary path, while the extension name would promise Triton's
+  ordered per-sequence scheduler and a same-worker guarantee that the
+  design deliberately does not provide.
+
 ## Verification
 
 - `cargo test -p codec-kserve`: JSON-body and binary-head parsing, every

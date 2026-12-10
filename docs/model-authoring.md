@@ -223,7 +223,7 @@ def before_decode_request(self, ctx):
     return ctx.request
 ```
 
-``ctx.meta`` is a `RequestMeta` object with: `route`, `headers`, `client_ip`, `request_id`, `timestamp_ns`.
+``ctx.meta`` is a `RequestMeta` object with: `route`, `headers`, `client_ip`, `request_id`, `timestamp_ns`, plus the sequence fields `sequence_id`, `sequence_start`, and `sequence_end` (see [Sequence Lifecycle](#sequence-lifecycle)).
 
 #### `after_encode_response(self, ctx)`
 
@@ -293,6 +293,34 @@ health-check kill + respawn, or the server itself dying (the worker's
 parent-watchdog hard-exits via `os._exit`). Never put must-not-lose
 persistence here.
 
+#### `metadata(self)`
+
+Declare the model's input/output tensors once; the declaration is pushed at
+worker handshake and cached by the core's registry per model version, so
+`GET /v2/models/{model}[/versions/{v}]` reports real `inputs`/`outputs`
+instead of empty lists:
+
+```python
+def metadata(self):
+    return {
+        "inputs": [
+            {"name": "input", "datatype": "FP32", "shape": [-1, 4]},
+        ],
+        "outputs": [
+            {"name": "output", "datatype": "FP32", "shape": [-1, 1]},
+        ],
+    }
+```
+
+- Each tensor dict carries exactly `name`, `datatype` (the KServe datatype
+  string, e.g. `"FP32"` / `"BYTES"`), and `shape` (`-1` marks a dynamic
+  dimension).
+- The declaration is **descriptive, not a validation contract**: the core
+  never rejects a request against it, and conflicting declarations from
+  workers of the same version are logged while the first cached value wins.
+- Omitting `metadata()` (the default) keeps the historical empty
+  `inputs`/`outputs` — a legal KServe degradation.
+
 ## Callbacks
 
 Callbacks are a **composable, declarative** way to intercept the inference request lifecycle. Unlike inline `before_decode_request`/`after_encode_response` hooks, Callbacks are standalone classes that can be reused, shared, and combined across models.
@@ -343,7 +371,7 @@ A data hook may mutate `ctx` in place or return a replacement value (`None` = pa
 
 | Field | Content |
 |-------|---------|
-| `ctx.meta` | `RequestMeta`: HTTP headers, route, client IP, request ID, timestamp |
+| `ctx.meta` | `RequestMeta`: HTTP headers, route, client IP, request ID, timestamp, and the sequence fields `sequence_id` / `sequence_start` / `sequence_end` on sequenced unary requests |
 | `ctx.request` / `ctx.input` / `ctx.output` / `ctx.response` | Pipeline values at each stage |
 | `ctx.state` | Per-request scratch dict shared across hooks — use this, **never** `self` attributes (shared across concurrent requests) |
 | `ctx.early` | Set → pipeline short-circuits |
@@ -764,6 +792,56 @@ Key rules:
 - Return a **list** with one result per input
 - The order must match the input order
 - `batch_timeout` controls how long to wait for more requests (adaptive batching adjusts this automatically)
+- Each item keeps its own request context: a batch item that carries
+  sequence identity or lifecycle markers gets its own `ctx.meta`
+  (`sequence_id` / `sequence_start` / `sequence_end`), and the item `uid`
+  is the request id (`ctx.meta.request_id`) in batch contexts — never read
+  per-item identity from the batch-level meta
+
+### Sequence Lifecycle
+
+When a client sends Triton-style sequence markers (KServe unary
+`parameters.sequence_start` / `sequence_end`, see
+[docs/protocol.md](protocol.md#sequence-lifecycle)), the worker receives
+them on the request context:
+
+| `ctx.meta` field | Meaning |
+|---|---|
+| `sequence_id` | The sequence this request belongs to (`None` on unsequenced requests) |
+| `sequence_start` | `True` opens the sequence; `None` or `False` is not a boundary |
+| `sequence_end` | `True` closes the sequence; `None` or `False` is not a boundary |
+
+Worker-side obligations:
+
+- **Idempotent transitions.** The core may retry delivery to a worker, and
+  start / middle / end requests of one sequence can land on different
+  workers (affinity is a best-effort hint). Initialize per-sequence state
+  keyed by `sequence_id` such that re-applying a start is a no-op, and
+  applying an end twice frees the state once.
+- **Free state on end.** Closed sequences are forgotten server-side after
+  `server.sequence_ttl_secs`; holding the state longer wastes worker memory.
+- **Unary only.** The markers arrive on unary inference requests (including
+  batched ones, per item). Streaming, bidi, decoupled, and custom `@route`
+  requests never carry lifecycle markers.
+
+```python
+class StatefulASR(LitAPI):
+    def predict(self, x, ctx):
+        seq = ctx.meta.sequence_id
+        # setdefault: a retried start reuses the existing session instead of
+        # resetting its accumulated state.
+        if ctx.meta.sequence_start:
+            self.sessions.setdefault(seq, self.model.new_session())
+        if ctx.meta.sequence_end and seq not in self.sessions:
+            # An end arriving after the state was freed is a no-op, not an
+            # error.
+            return {"status": "already closed"}
+        session = self.sessions[seq]
+        result = session.process(x["audio"])
+        if ctx.meta.sequence_end:
+            self.sessions.pop(seq, None)  # idempotent free
+        return result
+```
 
 #### Custom `batch()` / `unbatch()`
 
@@ -1103,7 +1181,7 @@ def after_encode_response(self, ctx):
     return ctx.response
 ```
 
-``ctx.meta`` is a `RequestMeta` object with: `route`, `headers`, `client_ip`, `request_id`, `timestamp_ns`.
+``ctx.meta`` is a `RequestMeta` object with: `route`, `headers`, `client_ip`, `request_id`, `timestamp_ns`, plus `sequence_id` / `sequence_start` / `sequence_end` on sequenced unary requests.
 
 See [examples/11_logging](../examples/11_logging/) for a runnable demo.
 

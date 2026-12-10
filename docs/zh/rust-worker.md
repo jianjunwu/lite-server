@@ -432,7 +432,10 @@ pub enum InboundPayload {
 `RequestMeta` 携带 `request_id`、`model`、`version`、`route`、`headers`
 （保序、保留重复的 `Headers`，提供 `get`/`getlist`）、`client_ip`、
 `timestamp_ns`、`method`、`query`、`path_params`、`deadline_unix_ns`、
-`sequence_id` 和 `operation`（typed OpenAI 选择器：`chat` /
+`sequence_id`、`sequence_start` / `sequence_end`（来自 KServe unary
+`parameters` 的 Triton 生命周期标记——`Option<bool>`，缺省表示非边界；
+以 `sequence_id` 键控的转移必须幂等，因为投递可能被重试且 affinity
+只是尽力提示）和 `operation`（typed OpenAI 选择器：`chat` /
 `completions` / `embeddings`）。
 
 编码侧的响应是 `WorkerResponse`：
@@ -575,7 +578,10 @@ async fn batch(
 ```
 
 `BatchContext` 按输入顺序暴露每 item 的 `requests: &[RequestContext]`——
-不要在 `batch` 内重排输入，否则结果会被写回错误的请求。
+不要在 `batch` 内重排输入，否则结果会被写回错误的请求。携带序列标识或
+生命周期标记的 item 会在自己的 `RequestContext` 上携带自己的 meta
+（`sequence_id` / `sequence_start` / `sequence_end`，与 Python
+`_handle_batch` 对齐），且 item `uid` 即每 item 的请求 id。
 
 对 `ArrayD` 而言，shape 不一致、空 item 列表、对 0-d 数组 unbatch 都返回
 结构化 `BackendError`——绝不 panic——并沿用 Python `numpy.stack` /

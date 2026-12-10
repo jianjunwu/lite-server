@@ -10,6 +10,7 @@ from the reference protocols, for ecosystem clients to compare against.
 - [Raw Bytes / Tensor Requests](#raw-bytes--tensor-requests)
 - [Triton Binary Tensor Data Extension](#triton-binary-tensor-data-extension)
 - [Scheduling Parameters](#scheduling-parameters)
+- [Sequence Lifecycle](#sequence-lifecycle)
 - [openai-compact](#openai-compact)
 - [Model Statistics](#model-statistics)
 - [Runtime Logging Control](#runtime-logging-control)
@@ -272,6 +273,8 @@ a Triton Binary request:
 | `timeout` | int64, **microseconds** | `x-lite-timeout` (relative seconds, float) | Per-request deadline budget: `1` = 1µs = `0.000001` s. Must be positive; zero/negative values are ignored. |
 | `priority` | int64, non-negative | `x-lite-priority` (internal queue priority) | See the mapping below. |
 | `sequence_id` | string or uint64 | `x-sequence-id` | Cross-request worker affinity. Empty string and `0` mean absent; a uint64 is rendered to its decimal string. |
+| `sequence_start` | boolean | envelope meta (no header) | Sequence-lifecycle marker: `true` opens a sequence for `sequence_id`. Strict JSON boolean; any other type is ignored independently of `sequence_end`. |
+| `sequence_end` | boolean | envelope meta (no header) | Sequence-lifecycle marker: `true` closes the sequence for `sequence_id`. Strict JSON boolean; any other type is ignored independently of `sequence_start`. |
 
 Rules:
 
@@ -280,17 +283,22 @@ Rules:
   proxy-visible channel and stay authoritative over the request body.
 - **Best-effort, never a rejection.** A field of the wrong JSON type, out of
   range, or unrepresentable as a header value is ignored (that hint is
-  absent); the request itself is processed normally.
-- **Unary only.** Streaming endpoints, batch dispatch, and gRPC are
-  unchanged; the parameters are read exactly where the equivalent headers
-  are read (deadline resolution, request hints, and the worker wire
-  metadata), so the body parameter and the header behave identically
-  downstream.
+  absent); the request itself is processed normally. For
+  `sequence_start`/`sequence_end` this matters twice over: a non-boolean is
+  dropped per field, so `"sequence_start": "yes"` with a boolean
+  `sequence_end` still applies the end alone.
+- **Ingress scope.** The parameters are read only on the unary path,
+  exactly where the equivalent headers are read (deadline resolution,
+  request hints, and the worker wire metadata), so the body parameter and
+  the header behave identically downstream. Streaming endpoints and gRPC
+  add no lifecycle flags; a sequenced request that is dynamically batched
+  still carries its markers per item downstream (see
+  [Sequence Lifecycle](#sequence-lifecycle)).
 - The `/v2` server metadata `extensions` list declares `parameters`.
   `schedule_policy` and `sequence` are **not** declared: the queue policy is
-  not client-configurable and `sequence_start`/`sequence_end` state-machine
-  semantics do not exist (only routing affinity), so advertising either
-  would be a false claim.
+  not client-configurable, and the lifecycle markers do not buy Triton's
+  ordered per-sequence scheduler or a same-worker guarantee — see
+  [Sequence Lifecycle](#sequence-lifecycle).
 
 **Priority mapping (safety deviation).** Triton orders priority with
 *smaller = more urgent* and supports multiple levels; the internal queue
@@ -308,6 +316,62 @@ and saturates the rest downward:
 
 Full Triton priority-level semantics are not claimed — the table above is
 the contract.
+
+## Sequence Lifecycle
+
+Unary `/v2` inference (and the `/generate` alias) accepts Triton's
+`sequence_start` / `sequence_end` markers in the KServe `parameters` object
+and enforces a per-sequence lifecycle in the core. Scope is deliberately
+narrow:
+
+- **KServe unary only.** There are no lifecycle headers; the native and
+  OpenAI surfaces have no new fields, and gRPC exposes no new public
+  lifecycle fields. Streaming, bidi, decoupled, and custom `@route` requests
+  carry no lifecycle semantics, and ensemble DAG steps are not
+  lifecycle-aware.
+- **Not Triton sequence batching.** The core does not run an ordered
+  per-sequence scheduler and guarantees no same-worker affinity: the
+  `sequence_id` sticky-routing hint remains best effort, so the start,
+  middle, and end of one sequence can land on different workers. Worker
+  delivery can be retried, so a model's transition handling must be
+  idempotent by `sequence_id`. The `/v2` extensions list keeps declaring
+  `parameters`, not `sequence`.
+- **State.** The lifecycle key is `(model, version, sequence_id)`; the same
+  id under another model or version is a different sequence. Entries live in
+  per-process memory, bounded by `server.sequence_ttl_secs` and
+  `server.max_sequences` (both shared with the affinity map's configuration,
+  counted separately from it). There is no live eviction: once the map is
+  full, new lifecycle sequences are rejected after expired entries have been
+  cleaned up, rather than forgetting live or closed state. A restart drops
+  everything, and multi-instance deployments do not share state — clients
+  must pin a sequence to one instance for its whole lifetime.
+- **Dynamic batching.** A sequenced request carries its markers into the
+  batch as per-item metadata (`BatchItem.meta`), so a start, middle, or end
+  request still sees its own `sequence_id` / `sequence_start` /
+  `sequence_end` in `ctx.meta` inside `predict()`; in batch contexts the
+  item `uid` is the request id.
+
+Admission is decided before the request reaches the queue; a successful
+terminal worker response commits the transition, and failure, cancellation,
+or drop rolls it back:
+
+| Request | Admission | Outcome |
+|---|---|---|
+| `sequence_start`/`sequence_end` true without a non-empty `sequence_id` | **400** `invalid_parameter_value` | — |
+| start on an unknown id | admitted | success commits **Open**; failure, cancel, or drop rolls back to forgotten |
+| start+end on an unknown id | admitted | a valid one-request sequence: success commits **Closed** directly; failure rolls back to forgotten |
+| plain request (no flags) on an Open id | admitted | refreshes the entry's TTL |
+| end on an Open id | admitted | success commits **Closed**; failure rolls back to **Open** so the end can be retried |
+| start on an already-Open id | **409** `conflict` | — |
+| end on an unknown id | **409** `conflict` | — |
+| any request while a start/end for the id is in flight | **409** `conflict` | — |
+| any unary request on a live Closed id | **409** `conflict` | the id stays reserved until its TTL elapses |
+| lifecycle map at capacity | **503** `queue_full` | same path as a full inference queue |
+
+**Ensembles** reject a request whose envelope carries a true
+`sequence_start`/`sequence_end` with **400** before the DAG runs; false,
+absent, or plain-`sequence_id` requests keep the historical ensemble
+behavior unchanged.
 
 ## openai-compact
 
@@ -541,7 +605,7 @@ HTTP protocols, for ecosystem clients to compare against.
 | ④ | **Unversioned `/config` resolves the active version; no `/statistics` alias** | Triton model statistics are implemented at `GET /v2/models/:m/stats` and `GET /v2/models/:m/versions/:v/stats` (see [Model Statistics](#model-statistics)) — the only paths Triton and tritonclient use; a `/statistics` alias is a non-goal. The **versioned** `GET /v2/models/:m/versions/:v/config` exists but returns the repository `config.yaml` tree (plus a `PATCH` extension), not Triton's `ModelConfig`. The unversioned `GET /v2/models/:m/config` is mounted and resolves the model's **active version** — the pointer inference routing actually uses — rather than Triton's numerically highest version, a deliberate deviation: under canary/weighted routing the highest-numbered version may receive no traffic, and the unversioned read should describe the config in effect. The response is byte-identical to the versioned GET for the active version (same redacted wrapper, same etag); a model with no active version is the standard 404. There is no unversioned PATCH (405): writes stay on the explicit versioned route. `config` is a reserved built-in tail — a custom `@route` at `/config` is shadowed, same rule as ⑧a. The `/v2` metadata `extensions` list does not declare `model_configuration`: the wrapper is not Triton's `ModelConfig` schema. |
 | ⑤ | **Error body duality** | KServe-mode requests (`Inference-Header-Content-Length` present, or a KServe envelope body) get the flat `{"error": "<message>"}` shape for 4xx/5xx; non-KServe requests keep the OpenAI style `{"error":{type,message,code,param}}` — rendered by the `codec-*` crates and dispatched through the codec registry. |
 | ⑥ | **bare load does not trigger post-upload loading** | `POST /v2/repository/models/:m/load` aliases the active version (idempotent 200); the post-upload flow must versioned load/activate first. |
-| ⑦ | **worker `get_metadata()` callback not landed** | `/v2/models/:m` metadata returns empty `inputs`/`outputs` (legal degradation; tritonclient does not require non-empty); a worker callback is a later optional enhancement. |
+| ⑦ | **worker metadata is worker-declared, not introspected** | `/v2/models/:m` (and the versioned form) report `inputs`/`outputs` from the tensor metadata the version's workers declared at handshake — Python `LitAPI.metadata()`, Rust `Backend::metadata()`. The registry caches the declaration per version (the versioned endpoint answers with the requested version's cache), and workers without a declaration keep the empty-list fallback (legal degradation; tritonclient does not require non-empty). The metadata is descriptive, not a validation contract: the core never rejects a request against it. |
 | ⑧ | **own SSE format vs `generate_stream`** | `/events` uses the own format (`data: chunk-N` + terminating `data: [DONE]`); `generate_stream` is the Triton-compatible channel (`data: <full JSON>` per chunk, errors carried inside events, connection closes at the end — no `[DONE]`). Both coexist; `generate_stream` rides the `streaming+sse` gate family, `/generate` (unary) is ungated. **Caveat:** the HTTP status is fixed by the first SSE response; mid-stream errors arrive in later `data:` events and clients must check per-event. |
 | ⑧a | **built-in `generate`/`generate_stream` shadow same-named custom `@route`** | These paths are built-in routes; a model declaring a custom `@route` named `generate` / `generate_stream` no longer reaches the fallback dispatcher on those paths. Rename the custom route if you relied on it. |
 | ⑨ | **`/v1/rerank` not implemented** | Not an OpenAI API (KServe's own extension); openai-compact is exactly 5 endpoints (chat/completions/embeddings/models/models/{model}). |
@@ -573,6 +637,9 @@ limit for your instance size and expected concurrency.
 | 400    | `invalid_request_body`      | Ensemble: field access on binary data, binary step output referenced downstream, or mixed JSON+binary step inputs |
 | 400    | `invalid_triton_binary_head` | Triton Binary: size-sum mismatch / duplicate name / missing name / invalid `binary_data_size` / malformed head structure (worker-side double-check, Python) |
 | 400    | `invalid_json`              | Worker-side JSON parse failure of the request payload |
+| 400    | `invalid_parameter_value`   | `sequence_start`/`sequence_end` true without a non-empty `sequence_id` |
+| 400    | `invalid_parameter_value`   | Ensemble: true `sequence_start`/`sequence_end` on the ensemble envelope |
+| 409    | `conflict`                  | Sequence lifecycle conflict: duplicate start, end without an open sequence, a request while a start/end is in flight, or any unary request on a live closed `sequence_id` |
 | 413    | `payload_too_large`         | Body exceeds `max_request_body_bytes`        |
 | 413    | `payload_too_large`         | Repository upload exceeds `server.max_upload_bytes` (default: unlimited; upload routes are exempt from `max_request_body_bytes`) |
 | 415    | `unsupported_media_type`    | `Content-Encoding` header present            |

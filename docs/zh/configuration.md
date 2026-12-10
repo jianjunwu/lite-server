@@ -52,10 +52,18 @@ server:
   tls_key_path: null           # 服务器私钥 PEM；须与 tls_cert_path 同设
   mtls_ca_path: null           # 客户端 CA  bundle PEM；设置后强制客户端证书（mTLS）
   tls_min_version: null        # "1.2"（默认）或 "1.3"
-  # sequence_id 粘性路由——按请求经 x-sequence-id / gRPC sequence_id 字段
-  # 显式开启；缺省时调度与现状完全一致。
-  sequence_ttl_secs: 3600.0    # sequence_id→worker 映射在末次使用后保留的秒数
-  max_sequences: 65536         # 追踪的 sequence_id 条目上限（近似 LRU）
+  # sequence_id——按请求经 x-sequence-id / gRPC sequence_id 字段（路由粘性）
+  # 与 KServe parameters.sequence_start/end 标记（生命周期状态机）显式开启；
+  # 缺省时调度与准入行为与现状完全一致。
+  sequence_ttl_secs: 3600.0    # 序列条目在末次使用后保留的秒数：既包括
+                               # affinity 映射，也包括生命周期的 Open/Closed 状态
+                               # （closed id 在这段时间内保持保留，新序列不会
+                               # 悄悄复用）。仅存于单进程内存——重启即全部遗忘。
+  max_sequences: 65536         # 追踪的序列条目上限（affinity 映射近似 LRU）。
+                               # 生命周期条目存放在独立的映射中，共用此上限且
+                               # 不做活跃驱逐：达到上限时，清理过期条目后新的
+                               # 生命周期序列会被拒绝（503），而不是遗忘已有状态。
+                               # 多实例之间不共享任一映射。
   balance_abs_threshold: 2     # 粘性 worker 在途数超过最少负载 worker 多少即回退
                                # （SGLang --balance-abs-threshold 语义；0 = 关闭）
   balance_rel_threshold: 1.5   # 相对阈值（…× 倍数；0.0 = 关闭）

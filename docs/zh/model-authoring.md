@@ -218,7 +218,7 @@ def before_decode_request(self, ctx):
     return ctx.request
 ```
 
-``ctx.meta`` 是 `RequestMeta` 对象，包含：`route`、`method`、`headers`、`query`、`client_ip`、`request_id`、`timestamp_ns`。其中 `method` 和 `query` 主要用于自定义路由处理器。
+``ctx.meta`` 是 `RequestMeta` 对象，包含：`route`、`method`、`headers`、`query`、`client_ip`、`request_id`、`timestamp_ns`，以及序列字段 `sequence_id`、`sequence_start`、`sequence_end`（见[序列生命周期](#序列生命周期)）。其中 `method` 和 `query` 主要用于自定义路由处理器。
 
 #### `after_encode_response(self, ctx)`
 
@@ -280,6 +280,31 @@ teardown 中途被 SIGKILL。
 健康检查击杀 + respawn、服务器自身死亡（worker 的父进程看门狗经
 `os._exit` 硬退出）。切勿把不可丢失的持久化逻辑放在这里。
 
+#### `metadata(self)`
+
+一次性声明模型的输入/输出张量；声明在 worker 握手时推送，由内核
+registry 按模型版本缓存，因此 `GET /v2/models/{model}[/versions/{v}]`
+会返回真实的 `inputs`/`outputs`，而不是空列表：
+
+```python
+def metadata(self):
+    return {
+        "inputs": [
+            {"name": "input", "datatype": "FP32", "shape": [-1, 4]},
+        ],
+        "outputs": [
+            {"name": "output", "datatype": "FP32", "shape": [-1, 1]},
+        ],
+    }
+```
+
+- 每个张量字典恰好包含 `name`、`datatype`（KServe 数据类型字符串，如
+  `"FP32"` / `"BYTES"`）和 `shape`（`-1` 表示动态维度）。
+- 该声明是**描述性的，不是校验契约**：内核不会依据它拒绝请求；同一
+  版本的不同 worker 声明冲突时会记录警告，以首个缓存的声明为准。
+- 不覆盖 `metadata()`（默认值）保持历史上的空 `inputs`/`outputs`
+  ——这是 KServe 允许的退化行为。
+
 ## Callbacks 回调系统
 
 Callbacks 是一种**可组合的、声明式的**拦截推理请求生命周期的方式。与内联的 `before_decode_request`/`after_encode_response` 钩子不同，Callbacks 是独立的类，可以被复用、共享并跨模型组合。
@@ -331,7 +356,7 @@ before_decode_request → decode_request → after_decode_request → predict �
 
 | 字段 | 内容 |
 |------|------|
-| `ctx.meta` | `RequestMeta`：HTTP 头、路由、客户端 IP、请求 ID、时间戳 |
+| `ctx.meta` | `RequestMeta`：HTTP 头、路由、客户端 IP、请求 ID、时间戳，以及带序列标记的 unary 请求上的 `sequence_id` / `sequence_start` / `sequence_end` |
 | `ctx.request` / `ctx.input` / `ctx.output` / `ctx.response` | 各阶段的管线值 |
 | `ctx.state` | 跨钩子共享的**每请求**暂存字典 — 用它，**不要**用 `self` 属性（在并发请求间共享） |
 | `ctx.early` | 设置后管线短路 |
@@ -752,6 +777,52 @@ def predict(self, x):
 - 返回**列表**，每个输入一个结果
 - 顺序必须与输入顺序一致
 - `batch_timeout` 控制等待更多请求的时间（自适应批处理会自动调整）
+- 每个 batch 项保留自己的请求上下文：携带序列标识或生命周期标记的
+  batch 项拥有自己的 `ctx.meta`（`sequence_id` / `sequence_start` /
+  `sequence_end`），且在 batch 上下文中条目 `uid` 就是请求 id
+  （`ctx.meta.request_id`）——不要从 batch 级 meta 读取逐项标识
+
+### 序列生命周期
+
+当客户端发送 Triton 风格的序列标记（KServe unary
+`parameters.sequence_start` / `sequence_end`，见
+[docs/protocol.md](../protocol.md#sequence-lifecycle)）时，worker 在请求
+上下文上收到它们：
+
+| `ctx.meta` 字段 | 含义 |
+|---|---|
+| `sequence_id` | 该请求所属的序列（未带序列的请求为 `None`） |
+| `sequence_start` | `True` 开启序列；`None` 或 `False` 均不是边界 |
+| `sequence_end` | `True` 关闭序列；`None` 或 `False` 均不是边界 |
+
+worker 侧的约定：
+
+- **转移必须幂等。** 内核可能向 worker 重试投递，且同一条序列的
+  start / middle / end 请求可能落到不同 worker（affinity 只是尽力
+  提示）。按 `sequence_id` 键控初始化每序列状态，使重复应用 start
+  是无害的，end 应用两次也只释放一次状态。
+- **在 end 时释放状态。** closed 序列在服务端于
+  `server.sequence_ttl_secs` 之后被遗忘；持有更久只会浪费 worker 内存。
+- **仅 unary。** 标记随 unary 推理请求到达（包括按项进入 batch 的
+  请求）。流式、bidi、decoupled 与自定义 `@route` 请求不会携带生命
+  周期标记。
+
+```python
+class StatefulASR(LitAPI):
+    def predict(self, x, ctx):
+        seq = ctx.meta.sequence_id
+        # setdefault：被重试的 start 复用已有 session，不重置其累积状态。
+        if ctx.meta.sequence_start:
+            self.sessions.setdefault(seq, self.model.new_session())
+        if ctx.meta.sequence_end and seq not in self.sessions:
+            # 状态已释放后再次到达的 end 是无害空操作，而不是错误。
+            return {"status": "already closed"}
+        session = self.sessions[seq]
+        result = session.process(x["audio"])
+        if ctx.meta.sequence_end:
+            self.sessions.pop(seq, None)  # 幂等释放
+        return result
+```
 
 #### 自定义 `batch()` / `unbatch()`
 

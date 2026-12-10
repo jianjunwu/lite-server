@@ -462,8 +462,11 @@ pub enum InboundPayload {
 `RequestMeta` carries `request_id`, `model`, `version`, `route`, `headers`
 (an order- and duplicate-preserving `Headers` with `get`/`getlist`), `client_ip`,
 `timestamp_ns`, `method`, `query`, `path_params`, `deadline_unix_ns`,
-`sequence_id`, and `operation` (typed OpenAI selector: `chat` /
-`completions` / `embeddings`).
+`sequence_id`, `sequence_start` / `sequence_end` (the Triton lifecycle
+markers from the KServe unary `parameters` — `Option<bool>`, absent means
+not-a-boundary; transitions keyed by `sequence_id` must be idempotent
+because delivery can be retried and affinity is best effort), and
+`operation` (typed OpenAI selector: `chat` / `completions` / `embeddings`).
 
 The encoded side is `WorkerResponse`:
 
@@ -622,7 +625,10 @@ async fn batch(
 
 `BatchContext` exposes the per-item `requests: &[RequestContext]` in input
 order — do not reorder inputs inside `batch`, or results are written back to
-the wrong requests.
+the wrong requests. An item that carries sequence identity or lifecycle
+markers arrives with its own meta on its own `RequestContext`
+(`sequence_id` / `sequence_start` / `sequence_end`, Python `_handle_batch`
+parity), and the item `uid` is the per-item request id.
 
 For `ArrayD`, mismatched shapes, an empty item list, and unbatching a 0-d
 array return structured `BackendError`s — never a panic — with the same

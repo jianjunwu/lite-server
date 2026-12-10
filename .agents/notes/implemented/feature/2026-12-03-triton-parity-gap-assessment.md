@@ -225,6 +225,16 @@ documented limitations:
 - [Repository index readiness](2026-12-09-repository-index-readiness.md):
   optional ready filtering and additive state/reason fields while preserving
   the wrapped response, so `model_repository` remains unclaimed.
+- [Worker metadata callback and sequence lifecycle](2026-12-09-worker-metadata-sequence-contract.md):
+  model metadata is worker-declared at handshake and registry-cached per
+  version (the versioned endpoint answers with the requested version's
+  declaration; empty lists remain the fallback), closing the metadata row
+  of the core-dataplane matrix; and the KServe unary surface accepts and
+  core-enforces `sequence_start`/`sequence_end` as a per-process lifecycle
+  state machine. The `sequence` extension stays undeclared — the lifecycle
+  is not Triton's ordered per-sequence scheduler and gives no same-worker
+  guarantee — so the sequence row of the inference-extensions matrix moves
+  from "document-only / defer" to implemented-with-documented-limits.
 
 The `/v2` metadata now advertises `binary_tensor_data`, `statistics`,
 `parameters`, and `logging` only. The individual notes are authoritative for

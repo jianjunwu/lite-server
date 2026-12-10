@@ -61,10 +61,22 @@ server:
   tls_key_path: null           # Server private key PEM; requires tls_cert_path
   mtls_ca_path: null           # Client CA bundle PEM; when set, client certs are REQUIRED (mTLS)
   tls_min_version: null        # "1.2" (default) or "1.3"
-  # sequence_id sticky routing — opt-in per request via x-sequence-id /
-  # the gRPC sequence_id field; absence leaves routing exactly as before.
-  sequence_ttl_secs: 3600.0    # Seconds a sequence_id→worker mapping is kept after last use
-  max_sequences: 65536         # Upper bound on tracked sequence_id entries (approx LRU)
+  # sequence_id — opt-in per request via x-sequence-id / the gRPC sequence_id
+  # field (routing affinity) and the KServe parameters.sequence_start/end
+  # markers (lifecycle state machine); absence leaves routing and admission
+  # exactly as before.
+  sequence_ttl_secs: 3600.0    # Seconds a sequence entry is kept after last use:
+                               # the affinity mapping AND the lifecycle Open/Closed
+                               # state (closed ids stay reserved this long so a new
+                               # sequence cannot silently reuse them). Per-process
+                               # memory only — a restart forgets every sequence.
+  max_sequences: 65536         # Upper bound on tracked sequence entries (approx LRU
+                               # for the affinity map). Lifecycle entries live in a
+                               # separate map with the same bound and are never
+                               # evicted live: at capacity, new lifecycle sequences
+                               # are rejected (503) after expired cleanup instead of
+                               # forgetting state. Multi-instance fleets do not share
+                               # either map.
   balance_abs_threshold: 2     # Abandon a sticky worker once its in-flight exceeds the
                                # least-loaded by this many (SGLang --balance-abs-threshold; 0 = off)
   balance_rel_threshold: 1.5   # Relative complement (...* multiplier; 0.0 = off)
