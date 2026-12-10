@@ -302,6 +302,7 @@ impl GrpcService {
             .map(|(i, data)| pb::BatchItem {
                 uid: format!("grpc-batch-{}-{}", i, Uuid::new_v4()),
                 data,
+                ..Default::default()
             })
             .collect();
 

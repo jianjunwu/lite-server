@@ -2,11 +2,12 @@
 //!
 //! Triton clients pass scheduling controls in the request `parameters`
 //! object: `timeout` (int64, microseconds), `priority` (non-negative int64),
-//! and `sequence_id` (string or uint64). Parsing is strict-typed but
-//! best-effort per field: a malformed field is ignored — a bad hint degrades
-//! to no hint, never to a rejected request. The request body is never
-//! rewritten, and `sequence_start` / `sequence_end` state-machine semantics
-//! are out of scope (only routing affinity exists).
+//! `sequence_id` (string or uint64), and the sequence-lifecycle markers
+//! `sequence_start` / `sequence_end` (strict booleans). Parsing is
+//! strict-typed but best-effort per field: a malformed field is ignored — a
+//! bad hint degrades to no hint, never to a rejected request. The request
+//! body is never rewritten; the sequence markers feed the core's
+//! sequence-lifecycle enforcement and ride the wire meta to the worker.
 //!
 //! This module is transport-free: it reads JSON head bytes and returns plain
 //! values. Mapping onto headers/deadlines is the transport adapter's job.
@@ -27,12 +28,23 @@ pub struct SchedulingParameters {
     /// non-zero uint64 rendered to its decimal string. Empty string and 0
     /// mean absent; every other JSON type is ignored.
     pub sequence_id: Option<String>,
+    /// `parameters.sequence_start`: a strict JSON boolean. Any other type is
+    /// ignored; an explicit `false` is preserved — it means not-a-boundary,
+    /// which differs on the wire from the field being absent.
+    pub sequence_start: Option<bool>,
+    /// `parameters.sequence_end`: same strict-boolean contract as
+    /// `sequence_start`.
+    pub sequence_end: Option<bool>,
 }
 
 impl SchedulingParameters {
     /// `true` when no usable parameter was supplied (the common case).
     pub fn is_empty(&self) -> bool {
-        self.timeout_micros.is_none() && self.priority.is_none() && self.sequence_id.is_none()
+        self.timeout_micros.is_none()
+            && self.priority.is_none()
+            && self.sequence_id.is_none()
+            && self.sequence_start.is_none()
+            && self.sequence_end.is_none()
     }
 }
 
@@ -69,10 +81,17 @@ pub fn scheduling_parameters(head: &Value) -> SchedulingParameters {
         Some(Value::Number(id)) => id.as_u64().filter(|&id| id != 0).map(|id| id.to_string()),
         _ => None,
     };
+    // as_bool rejects numbers and strings: "1" and 1 are NOT a marker.
+    // Some(false) is preserved — an explicit not-a-boundary differs from
+    // the field being absent on the wire.
+    let sequence_start = parameters.get("sequence_start").and_then(Value::as_bool);
+    let sequence_end = parameters.get("sequence_end").and_then(Value::as_bool);
     SchedulingParameters {
         timeout_micros,
         priority,
         sequence_id,
+        sequence_start,
+        sequence_end,
     }
 }
 
@@ -200,6 +219,74 @@ mod tests {
                 "sequence_id {absent} must be absent"
             );
         }
+    }
+
+    #[test]
+    fn sequence_markers_accept_only_strict_booleans() {
+        let parse = |v: Value| scheduling_parameters(&json!({"parameters": {"sequence_start": v}}));
+        assert_eq!(parse(json!(true)).sequence_start, Some(true));
+        assert_eq!(
+            parse(json!(false)).sequence_start,
+            Some(false),
+            "false is a real value"
+        );
+        for bad in [
+            json!(0),
+            json!(1),
+            json!("true"),
+            json!(null),
+            json!([true]),
+        ] {
+            assert_eq!(
+                parse(bad.clone()).sequence_start,
+                None,
+                "sequence_start {bad} must be ignored, not rejected"
+            );
+        }
+
+        let parse = |v: Value| scheduling_parameters(&json!({"parameters": {"sequence_end": v}}));
+        assert_eq!(parse(json!(true)).sequence_end, Some(true));
+        assert_eq!(parse(json!(false)).sequence_end, Some(false));
+        for bad in [json!(0), json!("false"), json!(null)] {
+            assert_eq!(
+                parse(bad.clone()).sequence_end,
+                None,
+                "sequence_end {bad} must be ignored, not rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_markers_are_independent_per_field() {
+        let params = scheduling_parameters(&json!({
+            "parameters": {"sequence_start": "bogus", "sequence_end": true}
+        }));
+        assert_eq!(
+            params.sequence_start, None,
+            "a bad start must not poison end"
+        );
+        assert_eq!(params.sequence_end, Some(true));
+
+        let params = scheduling_parameters(&json!({
+            "parameters": {"sequence_start": true, "sequence_end": 1}
+        }));
+        assert_eq!(params.sequence_start, Some(true));
+        assert_eq!(params.sequence_end, None);
+    }
+
+    #[test]
+    fn sequence_markers_participate_in_is_empty() {
+        // Present markers (even explicit false) make the parameters
+        // non-empty — the flags are consumed by the envelope meta even
+        // though no scheduling header is injected for them.
+        assert!(!parse_scheduling_parameters(
+            br#"{"parameters":{"sequence_start":false,"sequence_end":false}}"#
+        )
+        .is_empty());
+        assert!(
+            !parse_scheduling_parameters(br#"{"parameters":{"sequence_start":true}}"#).is_empty()
+        );
+        assert!(parse_scheduling_parameters(br#"{"parameters":{}}"#).is_empty());
     }
 
     #[test]

@@ -72,6 +72,9 @@ pub(crate) fn build_step_meta(
             deadline_unix_ns,
             sequence_id: None,
             operation: None,
+            // Ensemble steps are not Triton sequence boundaries.
+            sequence_start: None,
+            sequence_end: None,
             payload,
         },
     )

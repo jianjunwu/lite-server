@@ -11,7 +11,8 @@ use crate::http::api_error::ProtocolError;
 use crate::http::handlers::RequestBody;
 use crate::http::protocol_adapter::render_protocol_response;
 use crate::protocol::kserve_codec::{
-    encode_binary_output, is_kserve_envelope, parameters::scheduling_parameters,
+    encode_binary_output, is_kserve_envelope,
+    parameters::{scheduling_parameters, SchedulingParameters},
     parse_binary_output_request_head, parse_binary_output_request_value, BinaryOutputRequest,
 };
 use axum::http::{HeaderMap, HeaderValue};
@@ -22,21 +23,34 @@ use serde_json::Value;
 /// proto layer; this is a guardrail only).
 const CONVERT_BODY_LIMIT: usize = 512 * 1024 * 1024;
 
+/// Typed result of the KServe unary ingress preparation: everything
+/// [`prepare_unary_request`] learned from the single decoded JSON head.
+/// `binary_output` arms the response conversion; the sequence flags are the
+/// Triton lifecycle markers carried to the worker wire meta (envelope meta),
+/// never injected as headers.
+#[derive(Debug, Default)]
+pub(crate) struct UnaryPreparation {
+    pub binary_output: Option<BinaryOutputRequest>,
+    pub sequence_start: Option<bool>,
+    pub sequence_end: Option<bool>,
+}
+
 /// KServe unary ingress preparation, run once per unary request before the
 /// deadline / hint / wire-meta readers see the headers: scheduling
 /// parameters from the request head are injected into the owned header map
-/// (an existing header always wins), then the `binary_data_output` response
-/// feature is parsed. The JSON head is decoded once and shared by both
-/// readers, so adding scheduling aliases does not double unary codec work.
-/// A non-KServe protocol is a no-op (zero cost off the KServe path). Returns
-/// the response-conversion request, if any.
+/// (an existing header always wins), the `binary_data_output` response
+/// feature is parsed, and the sequence-lifecycle markers are returned for
+/// the envelope meta. The JSON head is decoded once and its
+/// `parameters` object is parsed once, shared by all readers, so adding
+/// scheduling aliases does not double unary codec work. A non-KServe
+/// protocol is a no-op (zero cost off the KServe path).
 pub(crate) fn prepare_unary_request(
     protocol: crate::protocol::ApiProtocol,
     body: &RequestBody,
     headers: &mut HeaderMap,
     model_name: &str,
     model_version: Option<String>,
-) -> Option<BinaryOutputRequest> {
+) -> Option<UnaryPreparation> {
     if protocol != crate::protocol::ApiProtocol::Kserve {
         return None;
     }
@@ -47,8 +61,13 @@ pub(crate) fn prepare_unary_request(
     if !is_kserve_envelope(&value) {
         return None;
     }
-    inject_scheduling_headers(&value, headers);
-    parse_binary_output_request_value(&value, model_name, model_version)
+    let params = scheduling_parameters(&value);
+    inject_scheduling_headers(&params, headers);
+    Some(UnaryPreparation {
+        binary_output: parse_binary_output_request_value(&value, model_name, model_version),
+        sequence_start: params.sequence_start,
+        sequence_end: params.sequence_end,
+    })
 }
 
 /// Unary egress counterpart of [`prepare_unary_request`]: run the
@@ -70,10 +89,11 @@ pub(crate) async fn finalize_unary_response(
 /// request-hint, and wire-meta readers already consume. Injection never
 /// overwrites: an explicit header is the operator-controlled, proxy-visible
 /// channel and stays authoritative over the request body. Malformed values
-/// were already dropped by the codec; a value that cannot become a legal
-/// header value is dropped here. The body is never rewritten.
-fn inject_scheduling_headers(head: &Value, headers: &mut HeaderMap) {
-    let params = scheduling_parameters(head);
+/// were already dropped by the parser; a value that cannot become a legal
+/// header value is dropped here. The body is never rewritten. The sequence
+/// markers deliberately have no header form — they travel through the
+/// envelope meta to the worker.
+fn inject_scheduling_headers(params: &SchedulingParameters, headers: &mut HeaderMap) {
     if params.is_empty() {
         return;
     }
@@ -87,9 +107,9 @@ fn inject_scheduling_headers(head: &Value, headers: &mut HeaderMap) {
             insert_absent(headers, "x-lite-priority", value);
         }
     }
-    if let Some(sequence_id) = params.sequence_id {
+    if let Some(sequence_id) = params.sequence_id.as_deref() {
         // A string that cannot legally appear in a header value is ignored.
-        if let Ok(value) = HeaderValue::from_str(&sequence_id) {
+        if let Ok(value) = HeaderValue::from_str(sequence_id) {
             insert_absent(headers, "x-sequence-id", value);
         }
     }
@@ -275,7 +295,8 @@ mod tests {
 
     fn injected(head: &str, headers: &mut HeaderMap) {
         let value = serde_json::from_str(head).unwrap();
-        inject_scheduling_headers(&value, headers);
+        let params = scheduling_parameters(&value);
+        inject_scheduling_headers(&params, headers);
     }
 
     fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -438,16 +459,58 @@ mod tests {
             br#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true,"sequence_id":"combo"}}"#,
         ));
         let mut headers = HeaderMap::new();
-        let binary = prepare_unary_request(
+        let prep = prepare_unary_request(
             crate::protocol::ApiProtocol::Kserve,
             &body,
             &mut headers,
             "m1",
             None,
         )
-        .expect("binary flag parses");
-        assert!(binary.binary_outputs.is_none());
+        .expect("KServe envelope prepares");
+        assert!(prep
+            .binary_output
+            .as_ref()
+            .is_some_and(|binary| binary.binary_outputs.is_none()));
+        assert_eq!(prep.sequence_start, None);
+        assert_eq!(prep.sequence_end, None);
         assert_eq!(header(&headers, "x-sequence-id"), Some("combo"));
+    }
+
+    #[test]
+    fn prepare_unary_request_carries_strict_sequence_markers() {
+        // Both flags, explicit false preserved; no headers are invented for
+        // them — they travel through the envelope meta instead.
+        let body = RequestBody::Json(Bytes::from_static(
+            br#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"sequence_start":true,"sequence_end":false}}"#,
+        ));
+        let mut headers = HeaderMap::new();
+        let prep = prepare_unary_request(
+            crate::protocol::ApiProtocol::Kserve,
+            &body,
+            &mut headers,
+            "m1",
+            None,
+        )
+        .expect("KServe envelope prepares");
+        assert_eq!(prep.sequence_start, Some(true));
+        assert_eq!(prep.sequence_end, Some(false));
+        assert!(!headers.contains_key("x-lite-sequence-start"));
+        assert!(!headers.contains_key("x-lite-sequence-end"));
+
+        // Wrong types degrade per-field, independently.
+        let body = RequestBody::Json(Bytes::from_static(
+            br#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"sequence_start":"yes","sequence_end":true}}"#,
+        ));
+        let prep = prepare_unary_request(
+            crate::protocol::ApiProtocol::Kserve,
+            &body,
+            &mut HeaderMap::new(),
+            "m1",
+            None,
+        )
+        .expect("KServe envelope prepares");
+        assert_eq!(prep.sequence_start, None);
+        assert_eq!(prep.sequence_end, Some(true));
     }
 
     #[test]
@@ -456,14 +519,14 @@ mod tests {
             br#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true,"sequence_id":"combo"}}"#,
         ));
         let mut headers = HeaderMap::new();
-        let binary = prepare_unary_request(
+        let prep = prepare_unary_request(
             crate::protocol::ApiProtocol::Legacy,
             &body,
             &mut headers,
             "m1",
             None,
         );
-        assert!(binary.is_none(), "non-KServe requests arm no conversion");
+        assert!(prep.is_none(), "non-KServe requests arm no preparation");
         assert!(headers.is_empty(), "non-KServe requests inject nothing");
     }
 

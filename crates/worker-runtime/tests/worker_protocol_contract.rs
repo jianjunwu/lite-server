@@ -360,6 +360,7 @@ fn batch_item(uid: &str, data: &'static [u8]) -> pb::BatchItem {
     pb::BatchItem {
         uid: uid.to_string(),
         data: Bytes::from_static(data),
+        ..Default::default()
     }
 }
 

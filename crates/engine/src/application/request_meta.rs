@@ -29,6 +29,10 @@ pub struct RequestMetaInput<'a> {
     pub sequence_id: Option<&'a str>,
     /// Typed dispatch selector; absent means the ordinary inference pipeline.
     pub operation: Option<&'a str>,
+    /// Triton sequence-lifecycle markers projected from the resolved
+    /// envelope meta; absent for every non-KServe request path.
+    pub sequence_start: Option<bool>,
+    pub sequence_end: Option<bool>,
     pub payload: Bytes,
 }
 
@@ -59,6 +63,8 @@ pub fn build_request_meta(input: RequestMetaInput<'_>) -> pb::RequestMeta {
         sequence_id: input.sequence_id.map(str::to_string),
         deadline_unix_ns: input.deadline_unix_ns,
         operation: input.operation.map(str::to_string),
+        sequence_start: input.sequence_start,
+        sequence_end: input.sequence_end,
         ..Default::default()
     }
 }
@@ -91,6 +97,8 @@ pub fn build_request_meta_resolved(
         deadline_unix_ns: t3.deadline_unix_ns(),
         sequence_id: sequence_id.as_deref(),
         operation,
+        sequence_start: t2.envelope.meta.sequence_start,
+        sequence_end: t2.envelope.meta.sequence_end,
         payload,
     })
 }
@@ -191,6 +199,43 @@ mod tests {
     fn operation_rides_the_wire_only_when_set() {
         let meta = build_request_meta_resolved(&t1(), &t2(), &t3(), Bytes::new(), Some("chat"));
         assert_eq!(meta.operation.as_deref(), Some("chat"));
+    }
+
+    #[test]
+    fn envelope_sequence_flags_project_onto_the_wire() {
+        for (start, end) in [
+            (Some(true), Some(true)),
+            (Some(true), Some(false)),
+            (Some(false), Some(true)),
+            (None, None),
+        ] {
+            let mut t2 = t2();
+            t2.envelope.meta.sequence_start = start;
+            t2.envelope.meta.sequence_end = end;
+            let meta = build_request_meta_resolved(&t1(), &t2, &t3(), Bytes::new(), None);
+            assert_eq!(meta.sequence_start, start, "sequence_start {start:?}");
+            assert_eq!(meta.sequence_end, end, "sequence_end {end:?}");
+        }
+    }
+
+    #[test]
+    fn direct_builder_carries_explicit_sequence_flags() {
+        let headers = ProtocolHeaders::default();
+        let meta = build_request_meta(RequestMetaInput {
+            route: "/predict",
+            headers: &headers,
+            client_ip: "10.0.0.7",
+            request_id: "rid-flags",
+            deadline_unix_ns: None,
+            sequence_id: None,
+            operation: None,
+            sequence_start: Some(false),
+            sequence_end: None,
+            payload: Bytes::new(),
+        });
+        // Some(false) round-trips as an explicit not-a-boundary value, not absent.
+        assert_eq!(meta.sequence_start, Some(false));
+        assert_eq!(meta.sequence_end, None);
     }
 
     /// 0.9.0 invariant: exactly ONE `RequestMeta` assembly site. Every client

@@ -38,7 +38,9 @@ pub(crate) fn client_protocol(
 ///
 /// Native and KServe payloads stay byte-resident (the IR is a view, not a
 /// copy). OpenAI bodies are decoded into the typed chat shape; richer OpenAI
-/// endpoints keep non-semantic fields in `extra`.
+/// endpoints keep non-semantic fields in `extra`. The Triton sequence
+/// lifecycle flags are populated ONLY for the KServe protocol — native and
+/// OpenAI envelopes always carry `None` there.
 fn build_infer_envelope(
     registry: &crate::application::ir::CodecRegistry,
     protocol: crate::protocol::ApiProtocol,
@@ -47,12 +49,18 @@ fn build_infer_envelope(
     path: &str,
     model: &str,
     version: &str,
+    sequence_start: Option<bool>,
+    sequence_end: Option<bool>,
 ) -> crate::application::ir::InferEnvelope {
     use crate::application::ir::{
         ChatRequest, ClientProtocol, EnvelopeMeta, EnvelopePayload, InferEnvelope, KserveEnvelope,
         NativeEnvelope, ProtocolHeaders,
     };
     let protocol = client_protocol(protocol);
+    let (sequence_start, sequence_end) = match protocol {
+        ClientProtocol::Kserve => (sequence_start, sequence_end),
+        _ => (None, None),
+    };
     let meta = EnvelopeMeta {
         path: path.to_string(),
         protocol,
@@ -66,6 +74,8 @@ fn build_infer_envelope(
                 .ok()
                 .map(|v| (name.as_str().to_string(), v.to_string()))
         })),
+        sequence_start,
+        sequence_end,
     };
     // The registry owns decode for every registered protocol. The fallbacks
     // below only keep the "request paths never panic" rule for a codec that
@@ -296,10 +306,16 @@ pub async fn run_infer(
     // KServe unary ingress preparation (a no-op off the KServe path):
     // scheduling parameters from the request head are injected into the
     // owned headers (an explicit header always wins) BEFORE the deadline,
-    // hint, and wire-meta readers in do_infer, and the binary_data_output
-    // response conversion is armed.
-    let binary_output =
+    // hint, and wire-meta readers in do_infer; the binary_data_output
+    // response conversion is armed; and the Triton sequence markers are
+    // carried to the envelope meta.
+    let preparation =
         prepare_unary_request(protocol, &body, &mut headers, &model_name, version.clone());
+    let crate::http::kserve::UnaryPreparation {
+        binary_output,
+        sequence_start,
+        sequence_end,
+    } = preparation.unwrap_or_default();
     let resp = do_infer(
         state,
         model_name,
@@ -310,6 +326,8 @@ pub async fn run_infer(
         HttpContext::from(cx),
         protocol,
         None,
+        sequence_start,
+        sequence_end,
     )
     .await
     .map_err(|error| ProtocolError { error, protocol })?;
@@ -341,6 +359,8 @@ pub(crate) async fn run_openai_infer(
         cx,
         protocol,
         Some(endpoint),
+        None,
+        None,
     )
     .await
     .map_err(|error| ProtocolError { error, protocol })
@@ -357,6 +377,8 @@ async fn do_infer(
     cx: HttpContext,
     protocol: crate::protocol::ApiProtocol,
     openai_endpoint: Option<crate::application::ir::OpenAiEndpoint>,
+    sequence_start: Option<bool>,
+    sequence_end: Option<bool>,
 ) -> Result<Response, AppError> {
     let request_id = cx.request_id.clone();
     let protocol_label = crate::protocol::api_protocol_label(protocol);
@@ -480,6 +502,8 @@ async fn do_infer(
                         .unwrap_or(route.as_str()),
                     &model_name,
                     &resolved_version,
+                    sequence_start,
+                    sequence_end,
                 ),
             )
             .ensemble(mv.model_type == ModelType::Ensemble)
@@ -1251,6 +1275,10 @@ pub(super) fn build_request_meta(
             deadline_unix_ns,
             sequence_id: sequence_id.as_deref(),
             operation: None,
+            // Sequence lifecycle markers are a KServe-unary envelope concern;
+            // streaming/bidi/custom routes carry none.
+            sequence_start: None,
+            sequence_end: None,
             payload: payload_bytes,
         },
     )
@@ -1286,315 +1314,17 @@ mod streaming_tests {
     }
 }
 
+#[cfg(test)]
+mod sequence_flag_tests {
+    include!("inference_sequence_tests.rs");
+}
+
 /// Unary pre-dispatch rejections must count toward
 /// `requests_total` (streaming parity) — 404/503/401/429 exits were
 /// silent before.
 #[cfg(test)]
 mod rejection_metrics_tests {
-    use super::*;
-    use crate::config::Config;
-    use crate::inference_queue::InferenceQueue;
-    use crate::registry::ModelRegistry;
-    use crate::worker::WorkerManager;
-    use std::sync::{atomic::AtomicBool, Arc};
-
-    fn test_cx() -> HttpContext {
-        HttpContext::from(crate::request_context::RequestContext {
-            request_id: crate::request_context::RequestId::try_new("a1-test").unwrap(),
-            client_ip: String::new(),
-            trace_cx: opentelemetry::Context::new(),
-            protocol: crate::callback::Protocol::Http,
-            principal: None,
-        })
-    }
-
-    fn test_state() -> Arc<AppState> {
-        let registry = Arc::new(ModelRegistry::new());
-        let inference_queue = Arc::new(InferenceQueue::new());
-        let callback_runner = Arc::new(crate::callback::CallbackRunner::new());
-        let worker_manager = Arc::new(WorkerManager::new(
-            registry.clone(),
-            std::path::PathBuf::new(),
-            inference_queue.clone(),
-            "warn".to_string(),
-            callback_runner.clone(),
-        ));
-        Arc::new(AppState::new(
-            registry,
-            worker_manager,
-            inference_queue,
-            Config::default(),
-            std::path::PathBuf::new(),
-            callback_runner,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(crate::rate_limit::RateLimiter::default()),
-        ))
-    }
-
-    fn requests_total(model: &str, version: &str, family: &str) -> f64 {
-        prometheus::REQUESTS_TOTAL
-            .with_label_values(&[model, version, family])
-            .get()
-    }
-
-    fn json_body() -> RequestBody {
-        RequestBody::Json(bytes::Bytes::from_static(b"{\"x\": 1}"))
-    }
-
-    /// Unknown model → 404 (resolution failure) must record requests_total.
-    /// A never-registered pair records under the
-    /// constant ~unknown~ label — nothing ever unloads it, so raw-label
-    /// recording is a permanent, unbounded series per probe.
-    #[tokio::test]
-    async fn unary_unknown_model_records_4xx() {
-        let _ = prometheus::register_metrics();
-        let state = test_state();
-        let before = requests_total(prometheus::UNKNOWN_MODEL_LABEL, "", "4xx");
-        let before_raw = requests_total("a1_unknown", "", "4xx");
-        let result = do_infer(
-            state,
-            "a1_unknown".to_string(),
-            None,
-            "/predict".to_string(),
-            HeaderMap::new(),
-            json_body(),
-            test_cx(),
-            crate::protocol::ApiProtocol::Legacy,
-            None,
-        )
-        .await;
-        assert!(result.is_err());
-        // Concurrent tests share the constant label — assert at-least-one.
-        assert!(
-            requests_total(prometheus::UNKNOWN_MODEL_LABEL, "", "4xx") >= before + 1.0,
-            "unresolved rejects record under the constant label"
-        );
-        assert_eq!(
-            requests_total("a1_unknown", "", "4xx"),
-            before_raw,
-            "a never-registered model name must not create its own series"
-        );
-    }
-
-    /// Cardinality bound — an enumeration of unknown model names grows
-    /// the request families by O(1), not O(probes).
-    #[tokio::test]
-    async fn unary_unknown_model_enumeration_is_cardinality_capped() {
-        let _ = prometheus::register_metrics();
-        let series_count = || {
-            prometheus::REGISTRY
-                .gather()
-                .iter()
-                .find(|f| f.get_name() == "liteserver_request_duration_seconds")
-                .map(|f| f.get_metric().len())
-                .unwrap_or(0)
-        };
-        let before = series_count();
-        for i in 0..2000 {
-            let state = test_state();
-            let _ = do_infer(
-                state,
-                format!("ghost_enum_{i}"),
-                None,
-                "/predict".to_string(),
-                HeaderMap::new(),
-                json_body(),
-                test_cx(),
-                crate::protocol::ApiProtocol::Legacy,
-                None,
-            )
-            .await;
-        }
-        let grew = series_count() - before;
-        assert!(
-            grew <= 64,
-            "2000 unknown-model rejects grew liteserver_request_duration_seconds by {grew} series"
-        );
-    }
-
-    /// Registered but not ready → 503 must record requests_total under the
-    /// resolved version label.
-    #[tokio::test]
-    async fn unary_model_not_ready_records_5xx() {
-        let _ = prometheus::register_metrics();
-        let state = test_state();
-        state
-            .registry
-            .register(
-                "a1_notready",
-                "1",
-                Default::default(),
-                ModelType::LitAPI,
-                std::path::PathBuf::new(),
-            )
-            .unwrap();
-        let before = requests_total("a1_notready", "1", "5xx");
-        let result = do_infer(
-            state,
-            "a1_notready".to_string(),
-            Some("1".to_string()),
-            "/predict".to_string(),
-            HeaderMap::new(),
-            json_body(),
-            test_cx(),
-            crate::protocol::ApiProtocol::Legacy,
-            None,
-        )
-        .await;
-        assert!(result.is_err());
-        assert_eq!(requests_total("a1_notready", "1", "5xx"), before + 1.0);
-    }
-
-    /// A ready backend that did not advertise the request's protocol or
-    /// operation is rejected with an explicit 501 before dispatch.
-    #[tokio::test]
-    async fn unary_rejects_unadvertised_protocol_and_operation() {
-        use crate::protocol::ApiProtocol;
-        use axum::http::StatusCode;
-
-        let _ = prometheus::register_metrics();
-        let state = test_state();
-        state
-            .registry
-            .register(
-                "a1_caps",
-                "1",
-                Default::default(),
-                ModelType::LitAPI,
-                std::path::PathBuf::new(),
-            )
-            .unwrap();
-        let mut capabilities = crate::domain::CapabilitySet::from_flag("UNARY").unwrap();
-        capabilities.protocols.native = true;
-        state
-            .registry
-            .set_capabilities("a1_caps", "1", capabilities);
-        state.registry.mark_ready("a1_caps", "1").unwrap();
-
-        // Unadvertised protocol (KServe) is rejected even though unary is on.
-        let err = do_infer(
-            state.clone(),
-            "a1_caps".to_string(),
-            Some("1".to_string()),
-            "/predict".to_string(),
-            HeaderMap::new(),
-            json_body(),
-            test_cx(),
-            ApiProtocol::Kserve,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.http_status(), StatusCode::NOT_IMPLEMENTED);
-
-        // Native protocol advertised, but unary is not.
-        state.registry.set_capabilities(
-            "a1_caps",
-            "1",
-            crate::domain::CapabilitySet {
-                protocols: crate::domain::ProtocolCapabilities {
-                    native: true,
-                    ..crate::domain::ProtocolCapabilities::none()
-                },
-                ..crate::domain::CapabilitySet::none()
-            },
-        );
-        let err = do_infer(
-            state,
-            "a1_caps".to_string(),
-            Some("1".to_string()),
-            "/predict".to_string(),
-            HeaderMap::new(),
-            json_body(),
-            test_cx(),
-            ApiProtocol::Legacy,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.http_status(), StatusCode::NOT_IMPLEMENTED);
-    }
-
-    include!("inference_timeout_tests.rs");
-
-    /// Auth declared but no credential header → 401 must record requests_total.
-    #[tokio::test]
-    async fn unary_auth_rejection_records_4xx() {
-        let _ = prometheus::register_metrics();
-        let state = test_state();
-        state
-            .registry
-            .register(
-                "a1_auth",
-                "1",
-                Default::default(),
-                ModelType::LitAPI,
-                std::path::PathBuf::new(),
-            )
-            .unwrap();
-        state.registry.set_policies(
-            "a1_auth",
-            "1",
-            Some(crate::config::ModelPolicies {
-                auth: Some(crate::config::AuthPolicy {
-                    header: "x-api-key".to_string(),
-                    keys: vec![],
-                }),
-                ..Default::default()
-            }),
-        );
-        state.registry.mark_ready("a1_auth", "1").unwrap();
-        let before = requests_total("a1_auth", "1", "4xx");
-        let result = do_infer(
-            state,
-            "a1_auth".to_string(),
-            Some("1".to_string()),
-            "/predict".to_string(),
-            HeaderMap::new(),
-            json_body(),
-            test_cx(),
-            crate::protocol::ApiProtocol::Legacy,
-            None,
-        )
-        .await;
-        assert!(result.is_err());
-        assert_eq!(requests_total("a1_auth", "1", "4xx"), before + 1.0);
-    }
-
-    // ===== Ensemble unary success counts requests_total =====
-
-    /// Ensemble unary success (Json egress) must record the top-level
-    /// request as 2xx — sub-model steps are not counted (one request = one
-    /// count, same as the non-ensemble unary path).
-    #[test]
-    fn ensemble_unary_json_success_records_2xx() {
-        let _ = prometheus::register_metrics();
-        let before = requests_total("b7_ens", "1", "2xx");
-        let outcome = crate::ensemble::EnsembleOutcome::Unary(
-            crate::ensemble::EnsembleValue::Json(json!({"ok": true})),
-            None,
-        );
-        let resp = ensemble_outcome_response("b7_ens", "1", Instant::now(), outcome);
-        assert!(resp.is_ok());
-        assert_eq!(requests_total("b7_ens", "1", "2xx"), before + 1.0);
-    }
-
-    /// Envelope egress with a non-empty tail is also a 2xx success.
-    #[test]
-    fn ensemble_unary_envelope_success_records_2xx() {
-        let _ = prometheus::register_metrics();
-        let before = requests_total("b7_ens_env", "1", "2xx");
-        let outcome = crate::ensemble::EnsembleOutcome::Unary(
-            crate::ensemble::EnsembleValue::Envelope {
-                head: json!({"h": 1}),
-                tail: bytes::Bytes::from_static(b"\x00\x01"),
-            },
-            None,
-        );
-        let resp = ensemble_outcome_response("b7_ens_env", "1", Instant::now(), outcome);
-        assert!(resp.is_ok());
-        assert_eq!(requests_total("b7_ens_env", "1", "2xx"), before + 1.0);
-    }
+    include!("inference_rejection_tests.rs");
 }
 
 #[cfg(test)]

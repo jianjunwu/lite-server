@@ -111,6 +111,12 @@ pub struct EnvelopeMeta {
     pub stream: bool,
     pub deadline_unix_ns: Option<i64>,
     pub headers: ProtocolHeaders,
+    /// Triton sequence-lifecycle markers from the KServe unary
+    /// `parameters.sequence_start` / `sequence_end` booleans. `None` for
+    /// native/OpenAI envelopes and for KServe requests without the flags —
+    /// only the KServe transport populates them.
+    pub sequence_start: Option<bool>,
+    pub sequence_end: Option<bool>,
 }
 
 /// Native request payload: original bytes plus the classified media type.
@@ -497,6 +503,8 @@ mod tests {
             stream: false,
             deadline_unix_ns: None,
             headers: ProtocolHeaders::default(),
+            sequence_start: None,
+            sequence_end: None,
         }
     }
 
@@ -630,6 +638,21 @@ mod tests {
         );
         assert_eq!(envelope.schema_version, IR_SCHEMA_VERSION);
         assert_eq!(envelope.meta.protocol, ClientProtocol::Native);
+    }
+
+    #[test]
+    fn envelope_sequence_flags_default_to_absent() {
+        let meta = EnvelopeMeta::default();
+        assert_eq!(meta.sequence_start, None);
+        assert_eq!(meta.sequence_end, None);
+
+        let flagged = EnvelopeMeta {
+            sequence_start: Some(true),
+            sequence_end: Some(false),
+            ..EnvelopeMeta::default()
+        };
+        assert_eq!(flagged.sequence_start, Some(true));
+        assert_eq!(flagged.sequence_end, Some(false));
     }
 
     #[test]

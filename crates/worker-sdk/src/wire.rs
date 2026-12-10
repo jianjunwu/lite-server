@@ -133,6 +133,13 @@ pub struct RequestMeta {
     /// means the ordinary inference pipeline.
     #[serde(default)]
     pub operation: Option<String>,
+    /// Triton sequence-lifecycle markers from `liteserver.RequestMeta`;
+    /// absent = not a sequence boundary. The runtime maps them onto the
+    /// backend's sequence handling.
+    #[serde(default)]
+    pub sequence_start: Option<bool>,
+    #[serde(default)]
+    pub sequence_end: Option<bool>,
 }
 
 impl RequestMeta {
@@ -324,6 +331,24 @@ mod tests {
     fn method_parses_case_insensitively() {
         assert_eq!(Method::parse("post"), Some(Method::Post));
         assert_eq!(Method::parse("TRACE"), None);
+    }
+
+    #[test]
+    fn request_meta_sequence_flags_default_to_absent() {
+        // Old JSON without the fields (pre-sequence runtimes) must decode.
+        let meta: RequestMeta = serde_json::from_str(
+            r#"{"request_id":"r1","model":"m","client_ip":"ip","timestamp_ns":0,"method":"POST","query":{},"path_params":{}}"#,
+        )
+        .expect("missing sequence fields must deserialize");
+        assert_eq!(meta.sequence_start, None);
+        assert_eq!(meta.sequence_end, None);
+
+        let meta: RequestMeta = serde_json::from_str(
+            r#"{"request_id":"r1","model":"m","client_ip":"ip","timestamp_ns":0,"method":"POST","query":{},"path_params":{},"sequence_start":false,"sequence_end":true}"#,
+        )
+        .expect("explicit flags must deserialize");
+        assert_eq!(meta.sequence_start, Some(false));
+        assert_eq!(meta.sequence_end, Some(true));
     }
 
     #[test]

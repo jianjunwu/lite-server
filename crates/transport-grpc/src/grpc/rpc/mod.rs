@@ -38,6 +38,10 @@ pub(super) fn worker_request_meta(
             deadline_unix_ns,
             sequence_id,
             operation: None,
+            // Sequence lifecycle markers are a KServe-unary body concern; the
+            // gRPC request fields stay unchanged.
+            sequence_start: None,
+            sequence_end: None,
             payload,
         },
     )

@@ -37,6 +37,8 @@ fn build_step_meta_matches_single_builder_output() {
             deadline_unix_ns: Some(1234),
             sequence_id: None,
             operation: None,
+            sequence_start: None,
+            sequence_end: None,
             payload,
         },
     );

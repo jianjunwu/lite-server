@@ -31,6 +31,14 @@ message RequestMeta {
   // serialized typed ChatRequest and the worker must call its chat/chat_stream
   // implementation instead of decode_request/predict.
   optional string operation = 12;
+  // Triton sequence-lifecycle markers, sourced from the KServe unary
+  // `parameters.sequence_start` / `parameters.sequence_end` booleans. Absent =
+  // the request is not a sequence boundary (behavior unchanged). The core
+  // enforces the sequence lifecycle (registration and boundary validation)
+  // and carries the markers to the worker, which applies them to its
+  // per-sequence state.
+  optional bool sequence_start = 13;
+  optional bool sequence_end = 14;
 }
 
 // ===== Request Payloads =====
@@ -79,6 +87,10 @@ message BatchRequest {
 message BatchItem {
   string uid = 1;
   bytes data = 2;
+  // Per-item request metadata (route/headers/sequence lifecycle). Message
+  // presence keeps the addition wire-compatible; absent = no metadata, the
+  // historical batch shape.
+  RequestMeta meta = 3;
 }
 
 // Hot reload notification: absolute paths of changed files inside one model

@@ -397,6 +397,7 @@ pub(super) async fn do_send_batch(
             .map(|item| pb::BatchItem {
                 uid: item.uid.clone(),
                 data: item.data.clone(),
+                ..Default::default()
             })
             .collect();
         pb::Request {

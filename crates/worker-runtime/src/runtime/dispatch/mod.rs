@@ -453,6 +453,8 @@ fn request_meta(
         deadline_unix_ns: meta.and_then(|m| m.deadline_unix_ns),
         sequence_id: meta.and_then(|m| m.sequence_id.clone()),
         operation: meta.and_then(|m| m.operation.clone()),
+        sequence_start: None,
+        sequence_end: None,
     }
 }
 

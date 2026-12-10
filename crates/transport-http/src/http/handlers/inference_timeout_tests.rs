@@ -84,6 +84,8 @@ async fn unary_worker_timeout_renders_504_not_empty_success() {
         test_cx(),
         crate::protocol::ApiProtocol::Legacy,
         None,
+        None,
+        None,
     )
     .await;
 

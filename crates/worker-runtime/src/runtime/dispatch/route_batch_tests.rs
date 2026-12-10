@@ -19,10 +19,12 @@ async fn batch_item_error_merges_the_item_ctx_headers() {
             pb::BatchItem {
                 uid: "item-ok".to_string(),
                 data: Bytes::from_static(br#"{"id": "ok"}"#),
+                ..Default::default()
             },
             pb::BatchItem {
                 uid: "item-bad".to_string(),
                 data: Bytes::from_static(br#"{"id": "bad", "fail_encode": true}"#),
+                ..Default::default()
             },
         ],
     };
@@ -153,6 +155,7 @@ fn batch_item(uid: &str, data: &'static [u8]) -> pb::BatchItem {
     pb::BatchItem {
         uid: uid.to_string(),
         data: Bytes::from_static(data),
+        ..Default::default()
     }
 }
 
