@@ -299,6 +299,33 @@ async fn rust_worker_stream_warmup_drain_consumes_to_done() {
     drop(server);
 }
 
+/// Find a version's entry in /health — a Failed version stays registered
+/// there with its `last_failure`, unlike the client-facing surfaces.
+async fn health_version_entry(base: &str, model: &str) -> Value {
+    let body: Value = reqwest::Client::new()
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .expect("health request")
+        .json()
+        .await
+        .expect("health JSON");
+    body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == model)
+        .and_then(|m| {
+            m["versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["version"] == "1")
+        })
+        .unwrap_or_else(|| panic!("{model}/1 must be registered in /health: {body}"))
+        .clone()
+}
+
 #[tokio::test]
 #[serial]
 async fn rust_worker_warmup_failure_marks_version_failed() {
@@ -358,27 +385,7 @@ async fn rust_worker_warmup_failure_marks_version_failed() {
     // /health keeps the version registered as Failed with a last_failure
     // reason (the observability surface, unlike the client body, carries the
     // failure detail).
-    let body: Value = client
-        .get(format!("{base}/health"))
-        .send()
-        .await
-        .expect("health request")
-        .json()
-        .await
-        .expect("health JSON");
-    let entry = body["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["name"] == "rust_warmup_fail")
-        .and_then(|m| {
-            m["versions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|e| e["version"] == "1")
-        })
-        .expect("rust_warmup_fail/1 must be registered (Failed) in /health");
+    let entry = health_version_entry(&base, "rust_warmup_fail").await;
     assert_eq!(entry["status"], json!("failed"), "{entry}");
     let reason = entry["last_failure"]
         .as_str()
@@ -398,6 +405,61 @@ async fn rust_worker_warmup_failure_marks_version_failed() {
     assert!(
         body.get("output").is_none(),
         "failed version must not return a result body: {body}"
+    );
+
+    drop(server);
+    assert_no_repo_processes(&repo).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_warmup_timeout_marks_version_failed() {
+    // The dummy outlasts the per-iteration budget (0.2s vs a 2s predict), so
+    // the engine stops waiting at the budget; worker teardown may still take
+    // longer. `retries: 0` makes the timeout terminal.
+    let (server, base, repo) = start_with_warmup(
+        "rust_warmup_timeout",
+        "policies:\n  warmup:\n    enabled: true\n    timeout_secs: 0.2\n    retries: 0\n    samples:\n      - input_ref: warmup/input.json\n        iterations: 1\n",
+        "{\"predict_delay_ms\": 2000}\n",
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!(
+            "{base}/v2/repository/models/rust_warmup_timeout/versions/1/load"
+        ))
+        .send()
+        .await
+        .expect("load request");
+    assert!(
+        !resp.status().is_success(),
+        "warmup-timeout load must error, got {}",
+        resp.status()
+    );
+
+    // The load RPC returns only after the version is Failed and its workers
+    // are torn down, so readiness can be checked without a timed wait.
+    let body: Value = client
+        .get(format!("{base}/v2/models/rust_warmup_timeout/ready"))
+        .send()
+        .await
+        .expect("readiness request")
+        .json()
+        .await
+        .expect("readiness JSON");
+    assert_eq!(body["ready"], json!(false), "{body}");
+
+    // The failure reason must identify the timeout — distinct from a plain
+    // backend error ("warmup inference returned error: ...").
+    let entry = health_version_entry(&base, "rust_warmup_timeout").await;
+    assert_eq!(entry["status"], json!("failed"), "{entry}");
+    let reason = entry["last_failure"]
+        .as_str()
+        .expect("last_failure must be set: {entry}");
+    assert!(
+        reason.contains("timed out"),
+        "last_failure must identify the warmup timeout: {entry}"
     );
 
     drop(server);

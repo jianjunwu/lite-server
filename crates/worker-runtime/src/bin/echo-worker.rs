@@ -177,6 +177,12 @@ impl Backend for Echo {
     ) -> Result<StageOutcome<Self::Output>, BackendError> {
         self.predicts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(delay_ms) = input.get("predict_delay_ms").and_then(Value::as_u64) {
+            // Test-only pacing probe (mirrors `chunk_delay_ms` on streams):
+            // lets e2e tests drive deterministic unary timeouts. Production
+            // shapes omit the key and stay on the unpaced path.
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         if let Some(response) =
             early_return_probe::stage(ctx.meta.headers.get("x-early-stage"), "predict")?
         {
