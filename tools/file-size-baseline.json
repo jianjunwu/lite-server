@@ -82,7 +82,7 @@
     },
     "tests/audit_ensemble_stream.rs": {
       "expires": "0.10.0",
-      "lines": 5364,
+      "lines": 5086,
       "owner": "E6"
     },
     "tests/integration_orchestration.rs": {

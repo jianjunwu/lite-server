@@ -23,11 +23,22 @@ impl TestServer {
         }
     }
 
+    /// Non-blocking check for child exit. Reaps the process on exit so Drop
+    /// never signals a recycled PID.
+    #[allow(dead_code)]
+    pub fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        match self.child.as_mut()?.try_wait() {
+            Ok(Some(status)) => {
+                self.child.take();
+                Some(status)
+            }
+            _ => None,
+        }
+    }
+
     /// Bounded wait for the core to exit on its own, for startup-failure
     /// tests. Returns `None` when the process is still running at the
-    /// deadline; repository-scoped cleanup runs on Drop either way. Used only
-    /// by the dynamic-ports target, so sibling targets compiling this shared
-    /// module see it as dead code.
+    /// deadline; repository-scoped cleanup runs on Drop either way.
     #[allow(dead_code)]
     pub async fn wait_for_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
         let child = self.child.as_mut()?;
@@ -153,6 +164,7 @@ fn kill_repo_processes(repo: &Path) {
 /// the core (via `--model-repo`) and its workers (via executable and config
 /// paths inside the repo) can match.
 #[cfg(unix)]
+#[allow(dead_code)]
 pub fn repo_processes(repo: &Path) -> Vec<String> {
     let repo = repo.to_string_lossy();
     let output = Command::new("ps")
@@ -170,6 +182,7 @@ pub fn repo_processes(repo: &Path) -> Vec<String> {
 /// querying PowerShell's own command line contains the repo string, so it
 /// excludes itself by pid.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn repo_processes(repo: &Path) -> Vec<String> {
     let repo = repo.to_string_lossy();
     let repo = repo.strip_prefix(r"\\?\").unwrap_or(&repo);
@@ -194,6 +207,7 @@ pub fn repo_processes(repo: &Path) -> Vec<String> {
 
 /// Poll until no process references `repo`, panicking with the survivors as
 /// diagnostics after a bounded wait.
+#[allow(dead_code)]
 pub async fn assert_no_repo_processes(repo: &Path) {
     for _ in 0..100 {
         if repo_processes(repo).is_empty() {

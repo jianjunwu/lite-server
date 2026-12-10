@@ -2,188 +2,25 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
 //! Evidence tests — ensemble final-step streaming.
-//! Real server subprocess + model fixtures; port block 20500-20699.
-//! Named test_audit_<dimension>_<scenario>. The stateless ens_stream scenarios
+//! Real server subprocess + model fixtures on OS-assigned (port 0) listeners
+//! discovered through `LITESERVER_BOUND_FILE`. Named
+//! test_audit_<dimension>_<scenario>. The stateless ens_stream scenarios
 //! (SSE happy/400s, WS bidi rejections, gRPC streaming parity) share ONE
 //! lazily booted gRPC-enabled server via `shared_ens_stream()`; scenarios that
 //! mutate state (reload), assert on cumulative metrics, or need different YAML
 //! keep an independent repo + server to prevent cross-test state leakage.
 //!
-//! Run it with `cargo audit-stream` (single-threaded): every test is
-//! `#[serial]`, so libtest's default thread pool only parks waiters on the
-//! suite lock — and then reports that queue time as "running for over 60
-//! seconds". Each test boots only the models it names (`boot_server(&[...])`),
-//! which is what keeps a full run at ~4.5 min instead of ~20.
+//! Each dedicated boot writes its repo and config into a unique UUID directory
+//! and loads only the models the test names (`boot_server(&[...])`). Default
+//! libtest parallelism is safe: the shared harness bounds only the
+//! spawn-to-ready window so startup storms cannot exhaust CPU or memory.
 
-use serde_json::{json, Value};
-use serial_test::serial;
-use std::process::{Child, Command, Stdio};
+mod common;
+
+use common::server_harness::{RunningServer, ServerConfig, TestDir};
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::sleep;
-
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
-//
-// Helpers (same shape as tests/audit_ensemble_grpc.rs; test targets do not share code)
-//
-
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn lite_server_bin() -> std::path::PathBuf {
-    project_root().join("target/debug/lite-server-core")
-}
-
-/// Port block 20500-20699 (between audit_ensemble_grpc's 20400 block and
-/// rust_template_e2e's 20700 block). Sized for one port per HTTP boot plus
-/// two per gRPC boot across the whole file, with headroom.
-fn next_test_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(20500);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 20700, "stream audit port range 20500-20699 exhausted");
-    p
-}
-
-fn start_server(args: &[&str], log_path: &std::path::Path) -> Child {
-    let mut cmd = Command::new(lite_server_bin());
-    // stderr goes to a per-boot log file (not inherit): on a boot-timeout
-    // panic wait_for_server dumps the tail, so the failure is diagnosable
-    // instead of lost in the suite's interleaved output.
-    let log = std::fs::File::create(log_path).expect("create server log");
-    cmd.arg("serve")
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log))
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-    for arg in args {
-        cmd.arg(arg);
-    }
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    cmd.spawn().expect("Failed to start server")
-}
-
-fn stop_server(mut child: Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-struct ServerGuard(Option<Child>);
-
-impl ServerGuard {
-    fn start(args: &[&str], log_path: &std::path::Path) -> Self {
-        ServerGuard(Some(start_server(args, log_path)))
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            stop_server(child);
-        }
-    }
-}
-
-fn kill_stale_on_port(port: u16) {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{}", port)])
-        .output();
-    if let Ok(out) = output {
-        let pids = String::from_utf8_lossy(&out.stdout);
-        for pid_str in pids.lines() {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                let ps = Command::new("ps")
-                    .args(["-p", &pid.to_string(), "-o", "comm="])
-                    .output();
-                if let Ok(ps_out) = ps {
-                    let comm = String::from_utf8_lossy(&ps_out.stdout);
-                    if comm.contains("lite-server") {
-                        unsafe {
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn wait_for_server(port: u16, timeout_secs: u64, log_path: &std::path::Path) {
-    let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{}/health", port);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    // Dump the server log tail so a boot failure is diagnosable from the
-    // panic message alone (the suite's interleaved stderr loses it).
-    let tail = std::fs::read_to_string(log_path)
-        .map(|s| {
-            s.lines()
-                .rev()
-                .take(50)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_else(|e| format!("<log unreadable: {e}>"));
-    panic!(
-        "Server did not start within {} seconds\n--- server log tail ({}) ---\n{}",
-        timeout_secs,
-        log_path.display(),
-        tail
-    );
-}
-
-async fn wait_model_ready(base: &str, model: &str, timeout_secs: u64) -> bool {
-    let client = reqwest::Client::new();
-    let url = format!("{}/v2/models/{}/ready", base, model);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if let Ok(body) = resp.json::<Value>().await {
-                if body["ready"].as_bool() == Some(true) {
-                    return true;
-                }
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    false
-}
 
 /// POST an SSE endpoint and return the full body text (all `data:` lines).
 async fn sse_post(base: &str, path: &str, body: Value) -> Result<String, reqwest::StatusCode> {
@@ -1449,101 +1286,29 @@ fn write_all_fixtures(repo: &std::path::Path) {
     write_ensemble(repo, "ens_when_dag_obs", ENS_WHEN_DAG_OBS_YAML);
 }
 
-fn write_server_yaml(
-    repo: &std::path::Path,
-    http_port: u16,
-    grpc_port: Option<u16>,
-    extra: &str,
-    orch_extra: &str,
-    models: &[&str],
-) -> std::path::PathBuf {
-    // Port-suffixed dir: tests run concurrently and must not share files.
-    let dir = std::env::temp_dir().join(format!(
-        "lite-server-ens-stream-yaml-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("server.yaml");
-    // `load_models` is the CALLING TEST's set (see `boot_server`): the server
-    // loads exactly these at boot, so a test pays only for what it uses.
-    let load_models: String = models.iter().map(|m| format!("    - {m}\n")).collect();
-    let (grpc_port_line, grpc_enabled) = grpc_port.map_or((String::new(), false), |p| {
-        (format!("  grpc_port: {p}\n"), true)
-    });
-    std::fs::write(
-        &path,
-        format!(
-            "server:\n  http_port: {http_port}\n{grpc_port_line}  timeout: 30.0\n{extra}\n\n\
-             grpc:\n  enabled: {grpc_enabled}\n\n\
-             metrics:\n  enabled: false\n\n\
-             model_repository:\n  path: {}\n\n\
-             orchestration:\n  control_mode: explicit\n  load_models:\n{load_models}",
-            repo.display()
-        ),
-    )
-    .unwrap();
-    // Orchestration-scope extras (e.g. per-model strategies) land inside the
-    // orchestration block — injected between the key and control_mode, so the
-    // anchored replacement keeps the rest of the block intact.
-    if !orch_extra.is_empty() {
-        let content = std::fs::read_to_string(&path).unwrap();
-        let marked = content.replacen(
-            "orchestration:\n  control_mode: explicit",
-            &format!("orchestration:{orch_extra}\n  control_mode: explicit"),
-            1,
-        );
-        std::fs::write(&path, marked).unwrap();
-    }
-    path
-}
-
-/// Boot a server with the fixture repo; returns (base, guard, repo).
+/// Boot a server with the fixture repo on an OS-assigned port; returns the
+/// running server.
 ///
 /// `models` is the test's `load_models` set — the server loads exactly these at
-/// boot. It used to be a hardcoded 91-model list shared by every test, so each
-/// of the 90 boots spawned ~91 Python workers even though a test waits on a
-/// median of ONE model (a 91-model boot costs ~15s; a 3-model boot ~3s).
-/// A model a test does not name is still reachable: ensemble steps autoload
-/// their own sub-models at first use.
-async fn boot_server(models: &[&str], extra: &str) -> (String, ServerGuard, std::path::PathBuf) {
+/// boot. A model a test does not name is still reachable: ensemble steps
+/// autoload their own sub-models at first use.
+async fn boot_server(models: &[&str], extra: &str) -> RunningServer {
     boot_server_orch(models, extra, "").await
 }
 
 /// boot_server + orchestration-scope extras (per-model strategies).
-async fn boot_server_orch(
-    models: &[&str],
-    extra: &str,
-    orch_extra: &str,
-) -> (String, ServerGuard, std::path::PathBuf) {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    // Port-suffixed repo: tests run concurrently and must not share files.
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-ens-stream-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+async fn boot_server_orch(models: &[&str], extra: &str, orch_extra: &str) -> RunningServer {
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
     write_all_fixtures(&repo);
-    let server_yaml = write_server_yaml(&repo, http_port, None, extra, orch_extra, models);
-    let log_path = repo.join("server.log");
-    let guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()], &log_path);
-    // 90s: the budget was sized for a whole suite booting ~90 models per
-    // server; it stays generous now that a boot loads only the test's models.
-    wait_for_server(http_port, 90, &log_path).await;
-    (format!("http://127.0.0.1:{}", http_port), guard, repo)
-}
-
-/// Wait for all named models ready (ensemble models are loadable instantly).
-async fn wait_ready_all(base: &str, models: &[&str]) {
-    for m in models {
-        assert!(
-            wait_model_ready(base, m, 30).await,
-            "model {} did not become ready",
-            m
-        );
-    }
+    ServerConfig::new(&repo)
+        .timeout(30.0)
+        .health_timeout(Duration::from_secs(90))
+        .extra_server_yaml(extra)
+        .load_models(models)
+        .orchestration_extra(orch_extra)
+        .start_in(dir)
+        .await
 }
 
 //
@@ -1551,10 +1316,10 @@ async fn wait_ready_all(base: &str, models: &[&str]) {
 //
 
 /// SSE happy path: unary pre-layer + streaming tail → per-chunk tokens + [DONE].
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_ensemble_sse_happy() {
-    let base = shared_ens_stream().await.0.clone();
+    let server = shared_ens_stream().await;
+    let base = server.http_url();
 
     let body = sse_post(
         &base,
@@ -1577,11 +1342,11 @@ async fn test_audit_stream_ensemble_sse_happy() {
 
 /// A full-unary DAG hit via a streaming endpoint → 400 (unsupported
 /// combination — the endpoint would otherwise report "has no workers").
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_unary_dag_on_stream_endpoint_400() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_unary", "pre"], "").await;
-    wait_ready_all(&base, &["ens_unary"]).await;
+    let server = boot_server(&["echo", "ens_unary", "pre"], "").await;
+    server.wait_models_ready(&["ens_unary"]).await;
+    let base = server.http_url();
 
     let err = sse_post(&base, "/v2/models/ens_unary/events", json!({"text": "x"}))
         .await
@@ -1591,10 +1356,10 @@ async fn test_audit_stream_unary_dag_on_stream_endpoint_400() {
 
 /// A streaming DAG hit via the unary endpoint → 400 with an explicit
 /// message (aggregating chunks would fake unary semantics).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_unary_endpoint_on_stream_dag_400() {
-    let base = shared_ens_stream().await.0.clone();
+    let server = shared_ens_stream().await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1620,13 +1385,15 @@ async fn test_audit_stream_unary_endpoint_on_stream_dag_400() {
 /// has a UNARY consumer (s2 = pre consumes s1's streaming output) — the
 /// chunk→unary→chunk shape is rejected at load, so the model never
 /// becomes ready and requests see not-ready (never a fake 200 stream).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_pipeline_form_rejected_batch0() {
-    let (base, _guard, _repo) = boot_server(&["ens_pipeline", "pre", "tail"], "").await;
+    let server = boot_server(&["ens_pipeline", "pre", "tail"], "").await;
+    let base = server.http_url();
     // ens_pipeline must NOT be ready (config validation failed at load).
     assert!(
-        !wait_model_ready(&base, "ens_pipeline", 5).await,
+        !server
+            .wait_model_ready_timeout("ens_pipeline", Duration::from_secs(5))
+            .await,
         "unary-consumer chain must be rejected at load time"
     );
     let err = sse_post(
@@ -1644,10 +1411,10 @@ async fn test_audit_stream_pipeline_form_rejected_batch0() {
 }
 
 /// SSE + binary_data_output request flag → 400 (SSE is a text channel).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_binary_output_flag_400() {
-    let base = shared_ens_stream().await.0.clone();
+    let server = shared_ens_stream().await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1670,11 +1437,11 @@ async fn test_audit_stream_binary_output_flag_400() {
 /// A binary chunk from the tail worker (model flag unset) on a text
 /// endpoint → Error frame + close, terminal reason type_mismatch (the stream
 /// is already open; no status-code change is possible).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_binary_chunk_type_mismatch() {
-    let (base, _guard, _repo) = boot_server(&["ens_binary", "pre", "tail_binary"], "").await;
-    wait_ready_all(&base, &["ens_binary"]).await;
+    let server = boot_server(&["ens_binary", "pre", "tail_binary"], "").await;
+    server.wait_models_ready(&["ens_binary"]).await;
+    let base = server.http_url();
 
     let body = sse_post(&base, "/v2/models/ens_binary/events", json!({"text": "x"}))
         .await
@@ -1692,11 +1459,11 @@ async fn test_audit_stream_binary_chunk_type_mismatch() {
 }
 
 /// Autoload-failure row: sub-model with a corrupt config → 503.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_autoload_failure_503() {
-    let (base, _guard, _repo) = boot_server(&["ens_bad_sub", "ghost", "pre"], "").await;
-    wait_ready_all(&base, &["ens_bad_sub"]).await;
+    let server = boot_server(&["ens_bad_sub", "ghost", "pre"], "").await;
+    server.wait_models_ready(&["ens_bad_sub"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1714,11 +1481,11 @@ async fn test_audit_stream_autoload_failure_503() {
 }
 
 /// Passthrough: a sub-model 4xx reaches the client as 400 (not wrapped 500).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_step_4xx_passthrough() {
-    let (base, _guard, _repo) = boot_server(&["ens_4xx", "pre_bad", "tail"], "").await;
-    wait_ready_all(&base, &["ens_4xx"]).await;
+    let server = boot_server(&["ens_4xx", "pre_bad", "tail"], "").await;
+    server.wait_models_ready(&["ens_4xx"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1741,11 +1508,11 @@ async fn test_audit_stream_step_4xx_passthrough() {
 }
 
 /// Passthrough: a sub-model 5xx → 500.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_step_5xx_500() {
-    let (base, _guard, _repo) = boot_server(&["ens_5xx", "pre_5xx", "tail"], "").await;
-    wait_ready_all(&base, &["ens_5xx"]).await;
+    let server = boot_server(&["ens_5xx", "pre_5xx", "tail"], "").await;
+    server.wait_models_ready(&["ens_5xx"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1763,11 +1530,11 @@ async fn test_audit_stream_step_5xx_500() {
 }
 
 /// Mid-stream worker failure → Error frame + close (no fake [DONE]).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_midstream_failure_error_frame() {
-    let (base, _guard, _repo) = boot_server(&["ens_fail", "pre", "tail_fail"], "").await;
-    wait_ready_all(&base, &["ens_fail"]).await;
+    let server = boot_server(&["ens_fail", "pre", "tail_fail"], "").await;
+    server.wait_models_ready(&["ens_fail"]).await;
+    let base = server.http_url();
 
     let body = sse_post(
         &base,
@@ -1789,14 +1556,14 @@ async fn test_audit_stream_midstream_failure_error_frame() {
 /// max_concurrent_streaming_dags = 1 — the second concurrent streaming
 /// DAG is rejected with 429 (immediate, no queueing); the first completes.
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_p10_capacity_429() {
-    let (base, _guard, _repo) = boot_server(
+    let server = boot_server(
         &["ens_slow", "pre", "tail_slow"],
         "  max_concurrent_streaming_dags: 1",
     )
     .await;
-    wait_ready_all(&base, &["ens_slow"]).await;
+    server.wait_models_ready(&["ens_slow"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     // First stream holds the only slot (0.5s/chunk).
@@ -1905,20 +1672,20 @@ async fn test_audit_stream_p10_capacity_429() {
 /// dashboard/alert keyed on the rejected series went silent for gRPC traffic.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_p10_capacity_429_grpc_counts_stream_rejected() {
-    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::StreamInferRequest;
+    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use std::collections::HashMap;
 
-    let (base, grpc_port, _guard, _repo) = boot_server_grpc(
+    let server = boot_server_grpc(
         &["ens_slow", "pre", "tail_slow"],
         "  max_concurrent_streaming_dags: 1",
     )
     .await;
-    wait_ready_all(&base, &["ens_slow"]).await;
+    server.wait_models_ready(&["ens_slow"]).await;
+    let base = server.http_url();
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
 
     // First stream holds the only slot (0.5s/chunk).
@@ -1999,10 +1766,11 @@ async fn test_audit_stream_p10_capacity_429_grpc_counts_stream_rejected() {
 /// Config edit → reload → the next request uses the NEW plan
 /// (validation: reload invalidates the plan cache).
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_p0_reload_uses_new_plan() {
-    let (base, _guard, repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let server = boot_server(&["ens_stream", "pre", "tail"], "").await;
+    server.wait_models_ready(&["ens_stream"]).await;
+    let base = server.http_url();
+    let repo = server.repo();
 
     // Baseline: tail (no suffix).
     let before = sse_post(
@@ -2037,7 +1805,9 @@ async fn test_audit_stream_p0_reload_uses_new_plan() {
         "reload must succeed"
     );
     assert!(
-        wait_model_ready(&base, "ens_stream", 30).await,
+        server
+            .wait_model_ready_timeout("ens_stream", Duration::from_secs(30))
+            .await,
         "ens_stream ready after reload"
     );
 
@@ -2059,55 +1829,36 @@ async fn test_audit_stream_p0_reload_uses_new_plan() {
 // gRPC server-streaming + bidi aggregation
 //
 
-/// Boot a server with gRPC enabled (gRPC tests).
+/// Boot a server with gRPC enabled on an OS-assigned port (gRPC tests).
 /// See [`boot_server`] for `models`.
-async fn boot_server_grpc(
-    models: &[&str],
-    extra: &str,
-) -> (String, u16, ServerGuard, std::path::PathBuf) {
-    let (http_port, grpc_port) = (next_test_port(), next_test_port());
-    for p in [http_port, grpc_port] {
-        kill_stale_on_port(p);
-    }
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-ens-stream-{}-{}",
-        std::process::id(),
-        http_port
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+async fn boot_server_grpc(models: &[&str], extra: &str) -> RunningServer {
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
     write_all_fixtures(&repo);
-    let server_yaml = write_server_yaml(&repo, http_port, Some(grpc_port), extra, "", models);
-    let log_path = repo.join("server.log");
-    let guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()], &log_path);
-    // 90s: see boot_server_orch.
-    wait_for_server(http_port, 90, &log_path).await;
-    (
-        format!("http://127.0.0.1:{}", http_port),
-        grpc_port,
-        guard,
-        repo,
-    )
+    ServerConfig::new(&repo)
+        .grpc(true)
+        .timeout(30.0)
+        .health_timeout(Duration::from_secs(90))
+        .extra_server_yaml(extra)
+        .load_models(models)
+        .start_in(dir)
+        .await
 }
 
-/// (base URL, gRPC port, guard, repo) of the one shared ens_stream server.
-/// The guard/repo live in the cell for the process lifetime — dropping the
-/// guard would kill the shared server mid-suite; it still exits with the test
-/// process via LITESERVER_DIE_WITH_PARENT.
-type SharedEnsStream = (String, u16, ServerGuard, std::path::PathBuf);
-
-static SHARED_STREAM: tokio::sync::OnceCell<SharedEnsStream> = tokio::sync::OnceCell::const_new();
+static SHARED_STREAM: tokio::sync::OnceCell<RunningServer> = tokio::sync::OnceCell::const_new();
 
 /// Boot (once) the shared gRPC-enabled server for the stateless ens_stream
-/// scenarios (same YAML as [`boot_server_grpc`]) and return borrowed
-/// base/grpc values. Callers only issue read-only traffic against
-/// ens_stream; scenarios that mutate the plan (reload) or assert on
-/// cumulative metrics keep dedicated boots.
-async fn shared_ens_stream() -> &'static SharedEnsStream {
+/// scenarios (same YAML as [`boot_server_grpc`]). Callers only issue read-only
+/// traffic against ens_stream; scenarios that mutate the plan (reload) or
+/// assert on cumulative metrics keep dedicated boots. The cell holds the
+/// guard/repo for the process lifetime; `LITESERVER_DIE_WITH_PARENT` reaps the
+/// core if the test process exits unexpectedly.
+async fn shared_ens_stream() -> &'static RunningServer {
     SHARED_STREAM
         .get_or_init(|| async {
-            let s = boot_server_grpc(&["ens_stream", "pre", "tail"], "").await;
-            wait_ready_all(&s.0, &["ens_stream"]).await;
-            s
+            let server = boot_server_grpc(&["ens_stream", "pre", "tail"], "").await;
+            server.wait_models_ready(&["ens_stream"]).await;
+            server
         })
         .await
 }
@@ -2115,7 +1866,6 @@ async fn shared_ens_stream() -> &'static SharedEnsStream {
 /// Pin: every caller gets the SAME shared server (one boot for the whole
 /// file). Pointer equality on the cell value is order-independent — whichever
 /// test initializes the cell first, all callers observe that one boot.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_shared_ens_stream_is_one_boot() {
     let first = shared_ens_stream().await;
@@ -2123,8 +1873,8 @@ async fn test_audit_stream_shared_ens_stream_is_one_boot() {
 }
 
 #[cfg(unix)]
-async fn grpc_tcp_channel(grpc_port: u16) -> tonic::transport::Channel {
-    tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", grpc_port))
+async fn grpc_tcp_channel(grpc_url: &str) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(grpc_url.to_string())
         .expect("grpc endpoint")
         .connect()
         .await
@@ -2135,14 +1885,13 @@ async fn grpc_tcp_channel(grpc_port: u16) -> tonic::transport::Channel {
 /// produces the SAME chunk sequence over gRPC StreamInfer and HTTP SSE.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_grpc_server_streaming_parity() {
-    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::StreamInferRequest;
+    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use std::collections::HashMap;
 
     let shared = shared_ens_stream().await;
-    let (base, grpc_port) = (shared.0.clone(), shared.1);
+    let base = shared.http_url();
 
     // SSE reference sequence.
     let sse = sse_post(
@@ -2162,7 +1911,7 @@ async fn test_audit_stream_grpc_server_streaming_parity() {
         .collect();
     assert_eq!(sse_tokens, vec!["parity", "check"], "SSE reference: {sse}");
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&shared.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let resp = client
         .stream_infer(StreamInferRequest {
@@ -2193,16 +1942,14 @@ async fn test_audit_stream_grpc_server_streaming_parity() {
 /// the DAG runs on the aggregated JSON array → tail stream flows down.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_grpc_bidi_json_aggregation() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-    use lite_server::proto::liteserver::{bidi_chunk, BidiChunk, BidiData, BidiOpen};
+    use lite_server::proto::liteserver::{BidiChunk, BidiData, BidiOpen, bidi_chunk};
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_server_grpc(&["ens_agg", "pre_agg", "tail"], "").await;
-    wait_ready_all(&base, &["ens_agg"]).await;
+    let server = boot_server_grpc(&["ens_agg", "pre_agg", "tail"], "").await;
+    server.wait_models_ready(&["ens_agg"]).await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let (tx, rx) = tokio::sync::mpsc::channel::<BidiChunk>(16);
     tx.send(BidiChunk {
@@ -2263,15 +2010,11 @@ async fn test_audit_stream_grpc_bidi_json_aggregation() {
 /// WS bidi aggregation: multi-frame JSON + app-level close frame → trigger →
 /// tail stream flows down. (the close frame is the WS trigger.)
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_ws_bidi_aggregation() {
-    let (base, _guard, _repo) = boot_server(&["ens_agg", "pre_agg", "tail"], "").await;
-    wait_ready_all(&base, &["ens_agg"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/ens_agg/stream", http_port);
+    let server = boot_server(&["ens_agg", "pre_agg", "tail"], "").await;
+    server.wait_models_ready(&["ens_agg"]).await;
+
+    let ws_url = server.ws_url("/v2/models/ens_agg/stream");
     use futures::{SinkExt, StreamExt};
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
@@ -2332,14 +2075,14 @@ async fn test_audit_stream_ws_bidi_aggregation() {
 /// trigger → tail stream flows down in LPM frames.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_h2_bidi_aggregation() {
     use futures::StreamExt;
     use lite_server::proto::liteserver as pb;
     use lite_server::streaming::lpm;
 
-    let (base, _guard, _repo) = boot_server(&["ens_agg", "pre_agg", "tail"], "").await;
-    wait_ready_all(&base, &["ens_agg"]).await;
+    let server = boot_server(&["ens_agg", "pre_agg", "tail"], "").await;
+    server.wait_models_ready(&["ens_agg"]).await;
+    let base = server.http_url();
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, reqwest::Error>>(16);
     tx.send(Ok(lpm::encode_frame(&pb::BidiChunk {
@@ -2411,15 +2154,11 @@ async fn test_audit_stream_h2_bidi_aggregation() {
 /// WS multi-round rejection: frames after the aggregation trigger are a
 /// session violation → error frame + close.
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_ws_bidi_multi_round_rejected() {
     use futures::{SinkExt, StreamExt};
-    let base = shared_ens_stream().await.0.clone();
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/ens_stream/stream", http_port);
+    let server = shared_ens_stream().await;
+
+    let ws_url = server.ws_url("/v2/models/ens_stream/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -2494,15 +2233,11 @@ async fn test_audit_stream_ws_bidi_multi_round_rejected() {
 
 /// WS mixed frames: JSON + Binary → 400 semantics (error frame + close).
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_ws_bidi_mixed_frames_rejected() {
     use futures::{SinkExt, StreamExt};
-    let base = shared_ens_stream().await.0.clone();
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/ens_stream/stream", http_port);
+    let server = shared_ens_stream().await;
+
+    let ws_url = server.ws_url("/v2/models/ens_stream/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -2540,20 +2275,16 @@ async fn test_audit_stream_ws_bidi_mixed_frames_rejected() {
 /// WS aggregation idle timeout: no close frame within the idle budget →
 /// error + close (aggregation reuses the two-stage bound).
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_ws_bidi_aggregation_idle_timeout() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(
+    let server = boot_server(
         &["ens_stream", "pre", "tail"],
         "  decoupled_idle_timeout_secs: 1.0",
     )
     .await;
-    wait_ready_all(&base, &["ens_stream"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/ens_stream/stream", http_port);
+    server.wait_models_ready(&["ens_stream"]).await;
+
+    let ws_url = server.ws_url("/v2/models/ens_stream/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -2603,19 +2334,12 @@ async fn test_audit_stream_ws_bidi_aggregation_idle_timeout() {
 /// (is_cancel_or_close_frame). The ensemble branch mistakes cancel frames for "multi-round
 /// violations", and the client receives a spurious protocol error.
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_ws_decoupled_cancel_frame_is_not_multi_round() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(&["ens_dslow", "pre", "tail_dslow"], "").await;
-    wait_ready_all(&base, &["ens_dslow"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ens_dslow/decoupled-stream",
-        http_port
-    );
+    let server = boot_server(&["ens_dslow", "pre", "tail_dslow"], "").await;
+    server.wait_models_ready(&["ens_dslow"]).await;
+
+    let ws_url = server.ws_url("/v2/models/ens_dslow/decoupled-stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -2672,19 +2396,12 @@ async fn test_audit_stream_ws_decoupled_cancel_frame_is_not_multi_round() {
 /// The decoupled close frame is likewise a cancel alias. The ensemble branch silently ignores
 /// it — the worker keeps generating and the client keeps receiving chunks, losing cancel semantics.
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_ws_decoupled_close_frame_cancels_stream() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(&["ens_dslow", "pre", "tail_dslow"], "").await;
-    wait_ready_all(&base, &["ens_dslow"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ens_dslow/decoupled-stream",
-        http_port
-    );
+    let server = boot_server(&["ens_dslow", "pre", "tail_dslow"], "").await;
+    server.wait_models_ready(&["ens_dslow"]).await;
+
+    let ws_url = server.ws_url("/v2/models/ens_dslow/decoupled-stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -2743,17 +2460,17 @@ async fn test_audit_stream_ws_decoupled_close_frame_cancels_stream() {
 /// pin the aggregation buffer indefinitely.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_h2_bidi_aggregation_stall_reclaimed() {
     use lite_server::proto::liteserver as pb;
     use lite_server::streaming::lpm;
 
-    let (base, _guard, _repo) = boot_server(
+    let server = boot_server(
         &["ens_agg", "pre_agg", "tail"],
         "  decoupled_idle_timeout_secs: 1.0",
     )
     .await;
-    wait_ready_all(&base, &["ens_agg"]).await;
+    server.wait_models_ready(&["ens_agg"]).await;
+    let base = server.http_url();
 
     // Body yields the Open frame, then never yields and never EOFs.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, reqwest::Error>>(16);
@@ -2791,15 +2508,11 @@ async fn test_audit_stream_h2_bidi_aggregation_stall_reclaimed() {
 /// WS errors always land as a close frame + contractual close code (unsupported combination =
 /// 1003). The current ws_send_error sends a plain close with no code.
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_ws_bidi_error_close_code_is_contractual() {
     use futures::{SinkExt, StreamExt};
-    let base = shared_ens_stream().await.0.clone();
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/ens_stream/stream", http_port);
+    let server = shared_ens_stream().await;
+
+    let ws_url = server.ws_url("/v2/models/ens_stream/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -2838,20 +2551,16 @@ async fn test_audit_stream_ws_bidi_error_close_code_is_contractual() {
 /// aggregation loop drops the idle constraint ((Some(d), _) branch), so a silent connection can
 /// hang until the deadline before being reclaimed — recv_chunk's semantics are min(overall, idle).
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_ws_bidi_aggregation_idle_despite_client_deadline() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(
+    let server = boot_server(
         &["ens_stream", "pre", "tail"],
         "  decoupled_idle_timeout_secs: 1.0",
     )
     .await;
-    wait_ready_all(&base, &["ens_stream"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/ens_stream/stream", http_port);
+    server.wait_models_ready(&["ens_stream"]).await;
+
+    let ws_url = server.ws_url("/v2/models/ens_stream/stream");
     let req = tokio_tungstenite::tungstenite::client::ClientRequestBuilder::new(
         ws_url
             .parse::<tokio_tungstenite::tungstenite::http::Uri>()
@@ -2897,10 +2606,10 @@ async fn test_audit_stream_ws_bidi_aggregation_idle_despite_client_deadline() {
 /// not Binary. Direct SSE tolerates it (from_utf8_lossy); the ensemble must not mistake it for
 /// type_mismatch and kill the stream.
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_split_utf8_chunks_not_type_mismatch() {
-    let (base, _guard, _repo) = boot_server(&["ens_split", "pre", "tail_split"], "").await;
-    wait_ready_all(&base, &["ens_split"]).await;
+    let server = boot_server(&["ens_split", "pre", "tail_split"], "").await;
+    server.wait_models_ready(&["ens_split"]).await;
+    let base = server.http_url();
 
     let body = sse_post(&base, "/v2/models/ens_split/events", json!({"text": "x"}))
         .await
@@ -2917,10 +2626,10 @@ async fn test_audit_stream_split_utf8_chunks_not_type_mismatch() {
 /// Metric line: record_ensemble_step_latency times a streaming step by the stream close moment
 /// (EnsembleStream.tail_model/tail_version carry this). There is currently no recording point.
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_step_latency_covers_streaming_step() {
-    let (base, _guard, _repo) = boot_server(&["ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_stream"]).await;
+    let server = boot_server(&["ens_stream", "pre", "tail"], "").await;
+    server.wait_models_ready(&["ens_stream"]).await;
+    let base = server.http_url();
 
     let _ = sse_post(
         &base,
@@ -3228,11 +2937,11 @@ const ENS_CHAIN_SIBLING_YAML: &str = r#"ensemble:
 
 /// E2e: a two-level streaming chain drives the tail per upstream chunk
 /// — each t1 token opens a t2 sub-stream, all chunks flow, [DONE].
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_pipeline_chain_sse() {
-    let (base, _guard, _repo) = boot_server(&["ens_chain", "tail", "tail_upper"], "").await;
-    wait_ready_all(&base, &["ens_chain"]).await;
+    let server = boot_server(&["ens_chain", "tail", "tail_upper"], "").await;
+    server.wait_models_ready(&["ens_chain"]).await;
+    let base = server.http_url();
 
     let body = sse_post(
         &base,
@@ -3259,11 +2968,11 @@ async fn test_audit_stream_pipeline_chain_sse() {
 /// completes, so a correctly-plumbed chain does too. Current code hangs the
 /// stream on the root-held inter-hop sender (crates/engine/src/ensemble/exec.rs) until the
 /// idle/deadline reclaim fires an Error frame instead of [DONE].
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_pipeline_three_node_chain_completes() {
-    let (base, _guard, _repo) = boot_server(&["ens_chain3", "tail", "tail_upper"], "").await;
-    wait_ready_all(&base, &["ens_chain3"]).await;
+    let server = boot_server(&["ens_chain3", "tail", "tail_upper"], "").await;
+    server.wait_models_ready(&["ens_chain3"]).await;
+    let base = server.http_url();
 
     let fut = sse_post(
         &base,
@@ -3286,12 +2995,11 @@ async fn test_audit_stream_pipeline_three_node_chain_completes() {
 
 /// A mid-chain sub-stream failure delivers the partial output, then
 /// an Error frame (no fake [DONE]) — the failure propagates downstream.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_pipeline_midchain_failure() {
-    let (base, _guard, _repo) =
-        boot_server(&["ens_chain_fail", "tail", "tail_fail_chain"], "").await;
-    wait_ready_all(&base, &["ens_chain_fail"]).await;
+    let server = boot_server(&["ens_chain_fail", "tail", "tail_fail_chain"], "").await;
+    server.wait_models_ready(&["ens_chain_fail"]).await;
+    let base = server.http_url();
 
     let body = sse_post(
         &base,
@@ -3314,12 +3022,11 @@ async fn test_audit_stream_pipeline_midchain_failure() {
 /// chain surfaces it as EnsembleStream.step_deadline and the per-hop
 /// consumer enforces its own wall-clock cap; the stream terminates with an
 /// Error frame around the cap, not a 13s run to [DONE].
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_pipeline_chain_tail_timeout() {
-    let (base, _guard, _repo) =
-        boot_server(&["chain_slow_head", "ens_chain_deadline", "tail"], "").await;
-    wait_ready_all(&base, &["ens_chain_deadline"]).await;
+    let server = boot_server(&["chain_slow_head", "ens_chain_deadline", "tail"], "").await;
+    server.wait_models_ready(&["ens_chain_deadline"]).await;
+    let base = server.http_url();
 
     let start = std::time::Instant::now();
     let body = sse_post(
@@ -3350,22 +3057,15 @@ async fn test_audit_stream_pipeline_chain_tail_timeout() {
 /// real stream id never receives the cancel → the generator runs through all tokens with no
 /// GeneratorExit.
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_ws_chain_disconnect_cancels_head_worker() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _guard, repo) =
-        boot_server(&["chain_slow_head", "ens_chain_slow", "tail_upper"], "").await;
-    wait_ready_all(&base, &["ens_chain_slow"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ens_chain_slow/stream",
-        http_port
-    );
+    let server = boot_server(&["chain_slow_head", "ens_chain_slow", "tail_upper"], "").await;
+    server.wait_models_ready(&["ens_chain_slow"]).await;
+
+    let repo = server.repo();
+    let ws_url = server.ws_url("/v2/models/ens_chain_slow/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -3418,14 +3118,14 @@ async fn test_audit_stream_ws_chain_disconnect_cancels_head_worker() {
 /// forwarded by the predecessor", but the chain head has no predecessor), and downstream sees a
 /// silent EOF — the client sees the 200 stream end cleanly, with no Error frame and no [DONE].
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_pipeline_head_failure_emits_error_frame() {
-    let (base, _guard, _repo) = boot_server(
+    let server = boot_server(
         &["chain_head_fail", "ens_chain_head_fail", "tail_upper"],
         "",
     )
     .await;
-    wait_ready_all(&base, &["ens_chain_head_fail"]).await;
+    server.wait_models_ready(&["ens_chain_head_fail"]).await;
+    let base = server.http_url();
 
     let body = sse_post(
         &base,
@@ -3450,11 +3150,10 @@ async fn test_audit_stream_pipeline_head_failure_emits_error_frame() {
 /// reports no error. Given the rule that siblings at the same layer of the final streaming step
 /// run in parallel and the rejection spirit of rule 1, this is silent truncation.
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_pipeline_same_layer_unary_sibling_runs() {
-    let (base, _guard, _repo) =
-        boot_server(&["echo", "ens_chain_sibling", "tail", "tail_upper"], "").await;
-    wait_ready_all(&base, &["ens_chain_sibling"]).await;
+    let server = boot_server(&["echo", "ens_chain_sibling", "tail", "tail_upper"], "").await;
+    server.wait_models_ready(&["ens_chain_sibling"]).await;
+    let base = server.http_url();
 
     let _ = sse_post(
         &base,
@@ -3808,7 +3507,14 @@ fn write_drift(repo: &std::path::Path) {
     // The v1 marker file makes the mid-request activation DETERMINISTIC:
     // the test activates v2 only after v1's predict has STARTED (i.e. after
     // step a's version resolution), not after a blind sleep.
-    for (version, ver, sleep_s) in [("1", "v1", "        marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), \"predict_started\")\n        with open(marker, \"w\") as f:\n            f.write(\"started\")\n        time.sleep(2.0)\n"), ("2", "v2", "")] {
+    for (version, ver, sleep_s) in [
+        (
+            "1",
+            "v1",
+            "        marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), \"predict_started\")\n        with open(marker, \"w\") as f:\n            f.write(\"started\")\n        time.sleep(2.0)\n",
+        ),
+        ("2", "v2", ""),
+    ] {
         let dir = repo.join("drift").join(version);
         std::fs::create_dir_all(&dir).unwrap();
         let py = format!(
@@ -3846,15 +3552,15 @@ class DriftAPI(LitAPI):
 
 /// Two-level nesting — parent pre → child ensemble (echo) → the child's
 /// output becomes the parent step's value.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e1_nested_happy() {
-    let (base, _guard, _repo) = boot_server(
+    let server = boot_server(
         &["echo", "ens_nested_child", "ens_nested_parent", "pre"],
         "",
     )
     .await;
-    wait_ready_all(&base, &["ens_nested_parent"]).await;
+    server.wait_models_ready(&["ens_nested_parent"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -3879,10 +3585,9 @@ async fn test_audit_stream_e1_nested_happy() {
 
 /// MIMO: a parent step's group object maps directly onto the
 /// child ensemble's declared named inputs — the child runs with them.
-#[serial]
 #[tokio::test]
 async fn test_audit_r17_nested_named_inputs_mapping() {
-    let (base, _guard, _repo) = boot_server(
+    let server = boot_server(
         &[
             "echo",
             "ens_nested_mimo_child",
@@ -3892,7 +3597,8 @@ async fn test_audit_r17_nested_named_inputs_mapping() {
         "",
     )
     .await;
-    wait_ready_all(&base, &["ens_nested_mimo_parent"]).await;
+    server.wait_models_ready(&["ens_nested_mimo_parent"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -3917,10 +3623,9 @@ async fn test_audit_r17_nested_named_inputs_mapping() {
 
 /// Negative: an unknown key for the child's declared inputs → 400
 /// (the child's entry error surfaces as the parent step's error).
-#[serial]
 #[tokio::test]
 async fn test_audit_r17_nested_unknown_key_400() {
-    let (base, _guard, _repo) = boot_server(
+    let server = boot_server(
         &[
             "echo",
             "ens_nested_mimo_badkey",
@@ -3930,7 +3635,8 @@ async fn test_audit_r17_nested_unknown_key_400() {
         "",
     )
     .await;
-    wait_ready_all(&base, &["ens_nested_mimo_badkey"]).await;
+    server.wait_models_ready(&["ens_nested_mimo_badkey"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -3950,11 +3656,11 @@ async fn test_audit_r17_nested_unknown_key_400() {
 
 /// A DAG whose step references ITSELF — the runtime ancestor guard
 /// rejects it (parse-time Kahn cannot see across configs).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e1_self_loop_400() {
-    let (base, _guard, _repo) = boot_server(&["ens_self"], "").await;
-    wait_ready_all(&base, &["ens_self"]).await;
+    let server = boot_server(&["ens_self"], "").await;
+    server.wait_models_ready(&["ens_self"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -3978,11 +3684,11 @@ async fn test_audit_stream_e1_self_loop_400() {
 
 /// Cross-model mutual recursion (A→B→A) — the ancestor chain catches it
 /// instead of running to the depth limit.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e1_mutual_recursion_400() {
-    let (base, _guard, _repo) = boot_server(&["ens_mut_a", "ens_mut_b"], "").await;
-    wait_ready_all(&base, &["ens_mut_a"]).await;
+    let server = boot_server(&["ens_mut_a", "ens_mut_b"], "").await;
+    server.wait_models_ready(&["ens_mut_a"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4006,12 +3712,11 @@ async fn test_audit_stream_e1_mutual_recursion_400() {
 
 /// A parent step pointing at a STREAMING child DAG is rejected
 /// (nested ensembles are unary-only).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e1_child_streaming_d4_400() {
-    let (base, _guard, _repo) =
-        boot_server(&["ens_child_stream", "ens_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_child_stream"]).await;
+    let server = boot_server(&["ens_child_stream", "ens_stream", "pre", "tail"], "").await;
+    server.wait_models_ready(&["ens_child_stream"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4034,12 +3739,13 @@ async fn test_audit_stream_e1_child_streaming_d4_400() {
 }
 
 /// Explicit output — mid-DAG step selection and field projection.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e2_output_mid_and_field() {
-    let (base, _guard, _repo) =
-        boot_server(&["echo", "ens_out_field", "ens_out_mid", "pre"], "").await;
-    wait_ready_all(&base, &["ens_out_mid", "ens_out_field"]).await;
+    let server = boot_server(&["echo", "ens_out_field", "ens_out_mid", "pre"], "").await;
+    server
+        .wait_models_ready(&["ens_out_mid", "ens_out_field"])
+        .await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     // output: "$s1" — s1's WHOLE value, even though s2 is the config-last step.
@@ -4073,11 +3779,11 @@ async fn test_audit_stream_e2_output_mid_and_field() {
 
 /// Output field missing from the model's actual output → 400 (the DAG
 /// contract does not match the model's shape).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e2_output_missing_field_400() {
-    let (base, _guard, _repo) = boot_server(&["ens_out_missing", "pre"], "").await;
-    wait_ready_all(&base, &["ens_out_missing"]).await;
+    let server = boot_server(&["ens_out_missing", "pre"], "").await;
+    server.wait_models_ready(&["ens_out_missing"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4096,11 +3802,11 @@ async fn test_audit_stream_e2_output_missing_field_400() {
 
 /// Params merge into the assembled payload (the reflect worker echoes
 /// the whole request, so both the input and the param are observable).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e3_params_merged() {
-    let (base, _guard, _repo) = boot_server(&["ens_params"], "").await;
-    wait_ready_all(&base, &["ens_params"]).await;
+    let server = boot_server(&["ens_params"], "").await;
+    server.wait_models_ready(&["ens_params"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4125,11 +3831,11 @@ async fn test_audit_stream_e3_params_merged() {
 }
 
 /// Params × Binary input → 400 (assembly-time rejection).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e3_params_binary_400() {
-    let (base, _guard, _repo) = boot_server(&["ens_params"], "").await;
-    wait_ready_all(&base, &["ens_params"]).await;
+    let server = boot_server(&["ens_params"], "").await;
+    server.wait_models_ready(&["ens_params"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4148,13 +3854,24 @@ async fn test_audit_stream_e3_params_binary_400() {
 
 /// Two steps of the same model (version omitted) share the FIRST
 /// resolution — activating v2 mid-request must not split the DAG.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e4_snapshot_active_drift() {
     // drift must hold TWO loaded versions (v1 active, v2 pre-loaded for the
     // mid-request activation) — default max_loaded_versions=1 would 409.
-    let (base, _guard, _repo) = boot_server_orch(&["drift", "ens_drift"], "", "\n  models:\n    - name: drift\n      max_loaded_versions: 2\n      versions_to_load:\n        - \"1\"").await;
-    wait_ready_all(&base, &["ens_drift"]).await;
+    let server = boot_server_orch(
+        &["drift", "ens_drift"],
+        "",
+        r#"
+  models:
+    - name: drift
+      max_loaded_versions: 2
+      versions_to_load:
+        - "1""#,
+    )
+    .await;
+    server.wait_models_ready(&["ens_drift"]).await;
+    let base = server.http_url();
+    let _repo = server.repo();
 
     let client = reqwest::Client::new();
     // Pre-load drift v2 so the mid-request activation is instant.
@@ -4269,11 +3986,22 @@ async fn test_audit_stream_e4_snapshot_active_drift() {
 
 /// Nested variant: the CHILD DAG resolves the same model through the
 /// PARENT's snapshot — a child building its own table would see the drift.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e4_snapshot_nested_d36() {
-    let (base, _guard, _repo) = boot_server_orch(&["drift", "ens_drift_child", "ens_drift_parent"], "", "\n  models:\n    - name: drift\n      max_loaded_versions: 2\n      versions_to_load:\n        - \"1\"").await;
-    wait_ready_all(&base, &["ens_drift_parent"]).await;
+    let server = boot_server_orch(
+        &["drift", "ens_drift_child", "ens_drift_parent"],
+        "",
+        r#"
+  models:
+    - name: drift
+      max_loaded_versions: 2
+      versions_to_load:
+        - "1""#,
+    )
+    .await;
+    server.wait_models_ready(&["ens_drift_parent"]).await;
+    let base = server.http_url();
+    let _repo = server.repo();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4360,11 +4088,11 @@ async fn test_audit_stream_e4_snapshot_nested_d36() {
 
 /// A streaming step's timeout_secs cap fires mid-stream → Error frame +
 /// close (reason=deadline), chunks before the cap still flow.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e5_stream_timeout_error_frame() {
-    let (base, _guard, _repo) = boot_server(&["ens_e5_stream", "pre", "tail_slow"], "").await;
-    wait_ready_all(&base, &["ens_e5_stream"]).await;
+    let server = boot_server(&["ens_e5_stream", "pre", "tail_slow"], "").await;
+    server.wait_models_ready(&["ens_e5_stream"]).await;
+    let base = server.http_url();
 
     let body = sse_post(
         &base,
@@ -4386,11 +4114,11 @@ async fn test_audit_stream_e5_stream_timeout_error_frame() {
 /// Pre-open exhaustion: the tail model is not preloaded (autoload at
 /// request) and its 0.01s step budget cannot survive the autoload → 504
 /// (deadline row, the status-code window is still open).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e5_autoload_timeout_504() {
-    let (base, _guard, _repo) = boot_server(&["ens_e5_autoload", "pre"], "").await;
-    wait_ready_all(&base, &["ens_e5_autoload"]).await;
+    let server = boot_server(&["ens_e5_autoload", "pre"], "").await;
+    server.wait_models_ready(&["ens_e5_autoload"]).await;
+    let base = server.http_url();
 
     let err = sse_post(
         &base,
@@ -4411,17 +4139,15 @@ async fn test_audit_stream_e5_autoload_timeout_504() {
 /// DEADLINE_EXCEEDED (the same terminal shape as a client overall deadline).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_e5_stream_timeout_grpc_deadline_exceeded() {
-    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::StreamInferRequest;
+    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use std::collections::HashMap;
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_server_grpc(&["ens_e5_stream", "pre", "tail_slow"], "").await;
-    wait_ready_all(&base, &["ens_e5_stream"]).await;
+    let server = boot_server_grpc(&["ens_e5_stream", "pre", "tail_slow"], "").await;
+    server.wait_models_ready(&["ens_e5_stream"]).await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let resp = client
         .stream_infer(StreamInferRequest {
@@ -4462,19 +4188,12 @@ async fn test_audit_stream_e5_stream_timeout_grpc_deadline_exceeded() {
 /// chunks flow first, then the error message + close (failure after stream open →
 /// Error settlement; the ws sink drop ends the session).
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_e5_stream_timeout_ws_error_close() {
     use futures::{SinkExt, StreamExt};
-    let (base, _guard, _repo) = boot_server(&["ens_e5_stream", "pre", "tail_slow"], "").await;
-    wait_ready_all(&base, &["ens_e5_stream"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ens_e5_stream/stream",
-        http_port
-    );
+    let server = boot_server(&["ens_e5_stream", "pre", "tail_slow"], "").await;
+    server.wait_models_ready(&["ens_e5_stream"]).await;
+
+    let ws_url = server.ws_url("/v2/models/ens_e5_stream/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -4523,14 +4242,14 @@ async fn test_audit_stream_e5_stream_timeout_ws_error_close() {
 /// — LPM Data chunks flow first, then an Error frame + close.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_stream_e5_stream_timeout_h2_bidi_error_frame() {
     use futures::StreamExt;
     use lite_server::proto::liteserver as pb;
     use lite_server::streaming::lpm;
 
-    let (base, _guard, _repo) = boot_server(&["ens_e5_stream", "pre", "tail_slow"], "").await;
-    wait_ready_all(&base, &["ens_e5_stream"]).await;
+    let server = boot_server(&["ens_e5_stream", "pre", "tail_slow"], "").await;
+    server.wait_models_ready(&["ens_e5_stream"]).await;
+    let base = server.http_url();
 
     // Single Open frame (single frame = the original value) + body EOF
     // half-close → trigger → the tail stream flows down.
@@ -4613,12 +4332,13 @@ async fn test_audit_stream_e5_stream_timeout_h2_bidi_error_frame() {
 /// sibling while the first's child run (~2s) is still in flight — a spurious
 /// "recursion detected" 400 on a valid DAG (same shape as batch elements
 /// sharing one snapshot).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e1_sibling_same_child_not_recursion() {
-    let (base, _guard, _repo) =
-        boot_server(&["drift", "ens_drift_child", "ens_sibling_race"], "").await;
-    wait_ready_all(&base, &["ens_sibling_race", "ens_drift_child"]).await;
+    let server = boot_server(&["drift", "ens_drift_child", "ens_sibling_race"], "").await;
+    server
+        .wait_models_ready(&["ens_sibling_race", "ens_drift_child"])
+        .await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     // Several rounds: round 0 cold-loads the child plan (both siblings check
@@ -4646,12 +4366,11 @@ async fn test_audit_stream_e1_sibling_same_child_not_recursion() {
 /// (the local timeout wrap, — nested execution IS the step's
 /// execution). The child's sub-model sleeps 2s; the 0.3s step cap must fire
 /// 504. Running the full 2s and returning 200 silently drops the cap.
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e5_nested_step_timeout_enforced() {
-    let (base, _guard, _repo) =
-        boot_server(&["drift", "ens_e5_nested_timeout", "ens_e5_slow_child"], "").await;
-    wait_ready_all(&base, &["ens_e5_nested_timeout"]).await;
+    let server = boot_server(&["drift", "ens_e5_nested_timeout", "ens_e5_slow_child"], "").await;
+    server.wait_models_ready(&["ens_e5_nested_timeout"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let start = std::time::Instant::now();
@@ -4679,11 +4398,11 @@ async fn test_audit_stream_e5_nested_step_timeout_enforced() {
 /// versions ("latest"/omitted) to "latest" — recording the resolved active
 /// value makes the label set grow with every active drift (model × step ×
 /// version cardinality explosion, the exact risk m4 exists to prevent).
-#[serial]
 #[tokio::test]
 async fn test_audit_stream_e4_metric_version_label_normalized_to_latest() {
-    let (base, _guard, _repo) = boot_server(&["drift", "ens_drift"], "").await;
-    wait_ready_all(&base, &["drift", "ens_drift"]).await;
+    let server = boot_server(&["drift", "ens_drift"], "").await;
+    server.wait_models_ready(&["drift", "ens_drift"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4731,11 +4450,11 @@ async fn test_audit_stream_e4_metric_version_label_normalized_to_latest() {
 
 /// A skip step that fails leaves the DAG intact — the sibling
 /// still produces the output (the skip step is absent from the context).
-#[serial]
 #[tokio::test]
 async fn test_audit_e6_skip_step_sibling_continues() {
-    let (base, _guard, _repo) = boot_server(&["ens_skip", "pre", "pre_5xx"], "").await;
-    wait_ready_all(&base, &["ens_skip"]).await;
+    let server = boot_server(&["ens_skip", "pre", "pre_5xx"], "").await;
+    server.wait_models_ready(&["ens_skip"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4758,11 +4477,11 @@ async fn test_audit_e6_skip_step_sibling_continues() {
 }
 
 /// A flaky unary step (500 on first call) recovers with retries.
-#[serial]
 #[tokio::test]
 async fn test_audit_e6_unary_retry_recovers() {
-    let (base, _guard, _repo) = boot_server(&["ens_retry", "pre_flaky"], "").await;
-    wait_ready_all(&base, &["ens_retry"]).await;
+    let server = boot_server(&["ens_retry", "pre_flaky"], "").await;
+    server.wait_models_ready(&["ens_retry"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4782,11 +4501,11 @@ async fn test_audit_e6_unary_retry_recovers() {
 }
 
 /// Retries default off — the same flaky model without retries is 500.
-#[serial]
 #[tokio::test]
 async fn test_audit_e6_retry_default_off_is_500() {
-    let (base, _guard, _repo) = boot_server(&["ens_retry_off", "pre_flaky"], "").await;
-    wait_ready_all(&base, &["ens_retry_off"]).await;
+    let server = boot_server(&["ens_retry_off", "pre_flaky"], "").await;
+    server.wait_models_ready(&["ens_retry_off"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4804,11 +4523,11 @@ async fn test_audit_e6_retry_default_off_is_500() {
 }
 
 /// Retry exhaustion — an always-500 model with retries: 2 still ends 500.
-#[serial]
 #[tokio::test]
 async fn test_audit_e6_retry_exhausted_is_500() {
-    let (base, _guard, _repo) = boot_server(&["ens_retry_exhaust", "pre_5xx"], "").await;
-    wait_ready_all(&base, &["ens_retry_exhaust"]).await;
+    let server = boot_server(&["ens_retry_exhaust", "pre_5xx"], "").await;
+    server.wait_models_ready(&["ens_retry_exhaust"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4827,11 +4546,11 @@ async fn test_audit_e6_retry_exhausted_is_500() {
 
 /// A streaming step whose first build attempt errors on the first
 /// frame rebuilds the stream — chunks arrive on the second attempt.
-#[serial]
 #[tokio::test]
 async fn test_audit_e6_stream_build_retry_recovers() {
-    let (base, _guard, _repo) = boot_server(&["ens_stream_retry", "pre", "tail_flaky"], "").await;
-    wait_ready_all(&base, &["ens_stream_retry"]).await;
+    let server = boot_server(&["ens_stream_retry", "pre", "tail_flaky"], "").await;
+    server.wait_models_ready(&["ens_stream_retry"]).await;
+    let base = server.http_url();
 
     let body = sse_post(
         &base,
@@ -4851,12 +4570,13 @@ async fn test_audit_e6_stream_build_retry_recovers() {
 
 /// Build-window retry exhaustion — an always-failing first frame
 /// surfaces as an Error frame + close (no [DONE]).
-#[serial]
 #[tokio::test]
 async fn test_audit_e6_stream_retry_exhausted_error_frame() {
-    let (base, _guard, _repo) =
-        boot_server(&["ens_stream_retry_exhaust", "pre", "tail_fail_always"], "").await;
-    wait_ready_all(&base, &["ens_stream_retry_exhaust"]).await;
+    let server = boot_server(&["ens_stream_retry_exhaust", "pre", "tail_fail_always"], "").await;
+    server
+        .wait_models_ready(&["ens_stream_retry_exhaust"])
+        .await;
+    let base = server.http_url();
 
     let body = sse_post(
         &base,
@@ -4874,12 +4594,11 @@ async fn test_audit_e6_stream_retry_exhausted_error_frame() {
 /// Once a chunk commits the stream, retries close — a mid-stream
 /// failure is NOT replayed (no doubled chunks, Error frame after the
 /// committed prefix).
-#[serial]
 #[tokio::test]
 async fn test_audit_e6_stream_committed_no_replay() {
-    let (base, _guard, _repo) =
-        boot_server(&["ens_stream_committed", "pre", "tail_fail"], "").await;
-    wait_ready_all(&base, &["ens_stream_committed"]).await;
+    let server = boot_server(&["ens_stream_committed", "pre", "tail_fail"], "").await;
+    server.wait_models_ready(&["ens_stream_committed"]).await;
+    let base = server.http_url();
 
     let body = sse_post(
         &base,
@@ -4906,11 +4625,11 @@ async fn test_audit_e6_stream_committed_no_replay() {
 
 /// MIMO happy path: a KServe envelope with named inputs (defaults filled)
 /// runs the DAG — HTTP unary.
-#[serial]
 #[tokio::test]
 async fn test_audit_mimo_envelope_happy_http_unary() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_mimo", "pre"], "").await;
-    wait_ready_all(&base, &["ens_mimo"]).await;
+    let server = boot_server(&["echo", "ens_mimo", "pre"], "").await;
+    server.wait_models_ready(&["ens_mimo"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4933,11 +4652,11 @@ async fn test_audit_mimo_envelope_happy_http_unary() {
 }
 
 /// A missing required input → 400 (named-input contract).
-#[serial]
 #[tokio::test]
 async fn test_audit_mimo_missing_required_400() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_mimo", "pre"], "").await;
-    wait_ready_all(&base, &["ens_mimo"]).await;
+    let server = boot_server(&["echo", "ens_mimo", "pre"], "").await;
+    server.wait_models_ready(&["ens_mimo"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4955,11 +4674,11 @@ async fn test_audit_mimo_missing_required_400() {
 }
 
 /// An unknown input name → 400.
-#[serial]
 #[tokio::test]
 async fn test_audit_mimo_unknown_input_400() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_mimo", "pre"], "").await;
-    wait_ready_all(&base, &["ens_mimo"]).await;
+    let server = boot_server(&["echo", "ens_mimo", "pre"], "").await;
+    server.wait_models_ready(&["ens_mimo"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -4982,12 +4701,11 @@ async fn test_audit_mimo_unknown_input_400() {
 /// The binary passthrough chain — a TritonBinary envelope (JSON head +
 /// binary tail) flows image → vis_enc → cropper → classifier whole-value
 /// along declared binary aliases.
-#[serial]
 #[tokio::test]
 async fn test_audit_mimo_binary_passthrough_chain() {
-    let (base, _guard, _repo) =
-        boot_server(&["classifier", "cropper", "ens_mimo_bin", "vis_enc"], "").await;
-    wait_ready_all(&base, &["ens_mimo_bin"]).await;
+    let server = boot_server(&["classifier", "cropper", "ens_mimo_bin", "vis_enc"], "").await;
+    server.wait_models_ready(&["ens_mimo_bin"]).await;
+    let base = server.http_url();
 
     let head = json!({"id": "r1", "inputs": [
         {"name": "image", "parameters": {"binary_data_size": 3}}
@@ -5040,11 +4758,11 @@ async fn test_audit_mimo_binary_passthrough_chain() {
 
 /// The optional input absent → the conditional step (which would
 /// 500) is skipped; the sibling still produces the output.
-#[serial]
 #[tokio::test]
 async fn test_audit_mimo_conditional_skip() {
-    let (base, _guard, _repo) = boot_server(&["ens_mimo_cond", "pre", "pre_5xx"], "").await;
-    wait_ready_all(&base, &["ens_mimo_cond"]).await;
+    let server = boot_server(&["ens_mimo_cond", "pre", "pre_5xx"], "").await;
+    server.wait_models_ready(&["ens_mimo_cond"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -5065,11 +4783,11 @@ async fn test_audit_mimo_conditional_skip() {
 
 /// A legacy ensemble receiving a top-level `$inputs` key → 400
 /// (reserved namespace).
-#[serial]
 #[tokio::test]
 async fn test_audit_mimo_r19_reserved_namespace_400() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_unary", "pre"], "").await;
-    wait_ready_all(&base, &["ens_unary"]).await;
+    let server = boot_server(&["echo", "ens_unary", "pre"], "").await;
+    server.wait_models_ready(&["ens_unary"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -5090,15 +4808,14 @@ async fn test_audit_mimo_r19_reserved_namespace_400() {
 /// a malformed container is InvalidArgument.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_mimo_grpc_lsbe1_container() {
-    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
+    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
 
-    let (base, grpc_port, _guard, _repo) = boot_server_grpc(&["echo", "ens_mimo", "pre"], "").await;
-    wait_ready_all(&base, &["ens_mimo"]).await;
+    let server = boot_server_grpc(&["echo", "ens_mimo", "pre"], "").await;
+    server.wait_models_ready(&["ens_mimo"]).await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
 
     // Happy: LSBE-1 container with a json-only envelope (no tail).
@@ -5146,18 +4863,14 @@ async fn test_audit_mimo_grpc_lsbe1_container() {
 /// A declared-inputs ensemble executes on the FIRST WS envelope frame
 /// — no close frame needed; chunks stream back immediately.
 #[tokio::test]
-#[serial]
 async fn test_audit_mimo_ws_bidi_envelope_frame_immediate() {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (base, _guard, _repo) = boot_server(&["ens_mimo_stream", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_mimo_stream"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{http_port}/v2/models/ens_mimo_stream/stream");
+    let server = boot_server(&["ens_mimo_stream", "pre", "tail"], "").await;
+    server.wait_models_ready(&["ens_mimo_stream"]).await;
+
+    let ws_url = server.ws_url("/v2/models/ens_mimo_stream/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect");
@@ -5199,11 +4912,11 @@ async fn test_audit_mimo_ws_bidi_envelope_frame_immediate() {
 
 /// MIMO: json alias projection — the declared alias projects
 /// `$.pre` out of the step response and feeds the downstream step.
-#[serial]
 #[tokio::test]
 async fn test_audit_mimo2_json_alias_projection() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_mimo_json_alias", "pre"], "").await;
-    wait_ready_all(&base, &["ens_mimo_json_alias"]).await;
+    let server = boot_server(&["echo", "ens_mimo_json_alias", "pre"], "").await;
+    server.wait_models_ready(&["ens_mimo_json_alias"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -5229,12 +4942,11 @@ async fn test_audit_mimo2_json_alias_projection() {
 /// outputs[] (answer json, thumb binary with binary_data_size, score null
 /// after the skip) + binary tail split via
 /// Inference-Header-Content-Length.
-#[serial]
 #[tokio::test]
 async fn test_audit_e7_multisink_envelope_response() {
-    let (base, _guard, _repo) =
-        boot_server(&["ens_multisink", "pre", "pre_5xx", "vis_enc"], "").await;
-    wait_ready_all(&base, &["ens_multisink"]).await;
+    let server = boot_server(&["ens_multisink", "pre", "pre_5xx", "vis_enc"], "").await;
+    server.wait_models_ready(&["ens_multisink"]).await;
+    let base = server.http_url();
 
     let image_bytes: &[u8] = b"\x00\x01\x02";
     let head = json!({"id": "r1", "inputs": [
@@ -5300,16 +5012,14 @@ async fn test_audit_e7_multisink_envelope_response() {
 /// envelope head + binary tail (InferResponse has no headers map).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_e7_multisink_grpc_lsbe1_response() {
-    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
+    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_server_grpc(&["ens_multisink", "pre", "pre_5xx", "vis_enc"], "").await;
-    wait_ready_all(&base, &["ens_multisink"]).await;
+    let server = boot_server_grpc(&["ens_multisink", "pre", "pre_5xx", "vis_enc"], "").await;
+    server.wait_models_ready(&["ens_multisink"]).await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
 
     // Request: LSBE-1 envelope — text (json) + image (binary tail).
@@ -5355,11 +5065,11 @@ async fn test_audit_e7_multisink_grpc_lsbe1_response() {
 /// X-lite-dag selects the DAG set over HTTP — no header =
 /// "default", a named set switches the output, an unknown name or malformed
 /// value is 400 (no silent default fallback).
-#[serial]
 #[tokio::test]
 async fn test_audit_e8_dag_selection_http_header() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_dags", "pre"], "").await;
-    wait_ready_all(&base, &["ens_dags"]).await;
+    let server = boot_server(&["echo", "ens_dags", "pre"], "").await;
+    server.wait_models_ready(&["ens_dags"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     // No header → the default set.
@@ -5424,15 +5134,14 @@ async fn test_audit_e8_dag_selection_http_header() {
 /// The gRPC metadata channel carries the same `x-lite-dag` key.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_e8_dag_selection_grpc_metadata() {
-    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
+    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
 
-    let (base, grpc_port, _guard, _repo) = boot_server_grpc(&["echo", "ens_dags", "pre"], "").await;
-    wait_ready_all(&base, &["ens_dags"]).await;
+    let server = boot_server_grpc(&["echo", "ens_dags", "pre"], "").await;
+    server.wait_models_ready(&["ens_dags"]).await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
 
     let mut req = tonic::Request::new(InferRequest {
@@ -5458,11 +5167,11 @@ async fn test_audit_e8_dag_selection_grpc_metadata() {
 /// missing/null field → default; unknown name → 400 (message names the
 /// source ref); invalid charset → 400; non-string → 400; an explicit header
 /// still wins over the body field.
-#[serial]
 #[tokio::test]
 async fn test_audit_d41_body_routing() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_dags_sel", "pre"], "").await;
-    wait_ready_all(&base, &["ens_dags_sel"]).await;
+    let server = boot_server(&["echo", "ens_dags_sel", "pre"], "").await;
+    server.wait_models_ready(&["ens_dags_sel"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let post = |body: Value, dag: Option<&str>| {
@@ -5556,11 +5265,11 @@ async fn test_audit_d41_body_routing() {
 
 /// `$request.dag` mirrors the BODY-RESOLVED set name — the guard step's
 /// when condition sees "fast" only when the body selected the fast set.
-#[serial]
 #[tokio::test]
 async fn test_audit_d41_request_dag_visibility() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_sel_when", "pre"], "").await;
-    wait_ready_all(&base, &["ens_sel_when"]).await;
+    let server = boot_server(&["echo", "ens_sel_when", "pre"], "").await;
+    server.wait_models_ready(&["ens_sel_when"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let post = |body: Value| {
@@ -5601,12 +5310,13 @@ async fn test_audit_d41_request_dag_visibility() {
 
 /// A nested selector-configured child selects its set from the
 /// assembled step payload (nested calls carry no x-lite-dag header).
-#[serial]
 #[tokio::test]
 async fn test_audit_d41_nested_child() {
-    let (base, _guard, _repo) =
-        boot_server(&["echo", "ens_dags_sel", "ens_sel_parent", "pre"], "").await;
-    wait_ready_all(&base, &["ens_sel_parent", "ens_dags_sel"]).await;
+    let server = boot_server(&["echo", "ens_dags_sel", "ens_sel_parent", "pre"], "").await;
+    server
+        .wait_models_ready(&["ens_sel_parent", "ens_dags_sel"])
+        .await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let post = |body: Value| {
@@ -5648,12 +5358,13 @@ async fn test_audit_d41_nested_child() {
 /// selector-configured child must 400 naming BOTH the unknown set and the
 /// body source ref — the top-level funnel annotates the source
 /// (exec.rs select_dag_set map_err); the nested path must too.
-#[serial]
 #[tokio::test]
 async fn test_audit_d41_nested_unknown_set_names_ref() {
-    let (base, _guard, _repo) =
-        boot_server(&["echo", "ens_dags_sel", "ens_sel_parent", "pre"], "").await;
-    wait_ready_all(&base, &["ens_sel_parent", "ens_dags_sel"]).await;
+    let server = boot_server(&["echo", "ens_dags_sel", "ens_sel_parent", "pre"], "").await;
+    server
+        .wait_models_ready(&["ens_sel_parent", "ens_dags_sel"])
+        .await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -5676,16 +5387,14 @@ async fn test_audit_d41_nested_unknown_set_names_ref() {
 /// carries no x-lite-dag value.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_d41_grpc_body_selection() {
-    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
+    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_server_grpc(&["echo", "ens_dags_sel", "pre"], "").await;
-    wait_ready_all(&base, &["ens_dags_sel"]).await;
+    let server = boot_server_grpc(&["echo", "ens_dags_sel", "pre"], "").await;
+    server.wait_models_ready(&["ens_dags_sel"]).await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
 
     let req = tonic::Request::new(InferRequest {
@@ -5710,16 +5419,16 @@ async fn test_audit_d41_grpc_body_selection() {
 /// selector configured, each element routes by its own payload.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_d41_batch_dags_form() {
-    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::BatchInferRequest;
+    use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_server_grpc(&["echo", "ens_dags", "ens_dags_sel", "pre"], "").await;
-    wait_ready_all(&base, &["ens_dags", "ens_dags_sel"]).await;
+    let server = boot_server_grpc(&["echo", "ens_dags", "ens_dags_sel", "pre"], "").await;
+    server
+        .wait_models_ready(&["ens_dags", "ens_dags_sel"])
+        .await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
 
     // Regression: dags-form ensemble without a selector ran into the
@@ -5805,18 +5514,11 @@ async fn test_audit_d41_batch_dags_form() {
 /// selects the set before the close-frame trigger; the streaming fast set
 /// answers with tokens.
 #[tokio::test]
-#[serial]
 async fn test_audit_d41_ws_body_routing() {
-    let (base, _guard, _repo) = boot_server(&["ens_dags_stream_sel", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_dags_stream_sel"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ens_dags_stream_sel/stream",
-        http_port
-    );
+    let server = boot_server(&["ens_dags_stream_sel", "pre", "tail"], "").await;
+    server.wait_models_ready(&["ens_dags_stream_sel"]).await;
+
+    let ws_url = server.ws_url("/v2/models/ens_dags_stream_sel/stream");
     use futures::{SinkExt, StreamExt};
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
@@ -5874,15 +5576,11 @@ async fn test_audit_d41_ws_body_routing() {
 /// selector field is unreachable there, so the request must fail fast
 /// naming the source ref (never silently default).
 #[tokio::test]
-#[serial]
 async fn test_audit_d41_ws_multi_frame_array_root_rejected() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_dags_sel", "pre"], "").await;
-    wait_ready_all(&base, &["ens_dags_sel"]).await;
-    let http_port = base
-        .trim_start_matches("http://127.0.0.1:")
-        .parse::<u16>()
-        .unwrap();
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/ens_dags_sel/stream", http_port);
+    let server = boot_server(&["echo", "ens_dags_sel", "pre"], "").await;
+    server.wait_models_ready(&["ens_dags_sel"]).await;
+
+    let ws_url = server.ws_url("/v2/models/ens_dags_sel/stream");
     use futures::{SinkExt, StreamExt};
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
@@ -5940,16 +5638,14 @@ async fn test_audit_d41_ws_multi_frame_array_root_rejected() {
 /// selector field; half-close triggers execution on the streaming fast set.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_d41_grpc_bidi_body_routing() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-    use lite_server::proto::liteserver::{bidi_chunk, BidiChunk, BidiOpen};
+    use lite_server::proto::liteserver::{BidiChunk, BidiOpen, bidi_chunk};
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_server_grpc(&["ens_dags_stream_sel", "pre", "tail"], "").await;
-    wait_ready_all(&base, &["ens_dags_stream_sel"]).await;
+    let server = boot_server_grpc(&["ens_dags_stream_sel", "pre", "tail"], "").await;
+    server.wait_models_ready(&["ens_dags_stream_sel"]).await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let (tx, rx) = tokio::sync::mpsc::channel::<BidiChunk>(16);
     tx.send(BidiChunk {
@@ -6003,16 +5699,14 @@ async fn test_audit_d41_grpc_bidi_body_routing() {
 /// RPC must fail naming the selector source ref (never silently default).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_d41_grpc_bidi_multi_frame_array_root_rejected() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-    use lite_server::proto::liteserver::{bidi_chunk, BidiChunk, BidiData, BidiOpen};
+    use lite_server::proto::liteserver::{BidiChunk, BidiData, BidiOpen, bidi_chunk};
 
-    let (base, grpc_port, _guard, _repo) =
-        boot_server_grpc(&["echo", "ens_dags_sel", "pre"], "").await;
-    wait_ready_all(&base, &["ens_dags_sel"]).await;
+    let server = boot_server_grpc(&["echo", "ens_dags_sel", "pre"], "").await;
+    server.wait_models_ready(&["ens_dags_sel"]).await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let (tx, rx) = tokio::sync::mpsc::channel::<BidiChunk>(16);
     tx.send(BidiChunk {
@@ -6052,11 +5746,11 @@ async fn test_audit_d41_grpc_bidi_multi_frame_array_root_rejected() {
 /// When conditions — a when-false step is skipped (its outputs
 /// alias → null); a when-true step RUNS (observable as the sub-model's
 /// 500); $request.dag mirrors the selected set name.
-#[serial]
 #[tokio::test]
 async fn test_audit_e8_when_skip_and_dag_condition() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_when", "pre", "pre_5xx"], "").await;
-    wait_ready_all(&base, &["ens_when"]).await;
+    let server = boot_server(&["echo", "ens_when", "pre", "pre_5xx"], "").await;
+    server.wait_models_ready(&["ens_when"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let envelope = json!({"inputs": [{"name": "mode", "data": "hello when"}]});
@@ -6200,12 +5894,11 @@ const ENS_WHEN_DAG_OBS_YAML: &str = r#"ensemble:
 /// streaming check indexes the OUTER dags plan (empty steps) and panics
 /// inside the step task; the request 500s instead of executing the child's
 /// default set.
-#[serial]
 #[tokio::test]
 async fn test_audit_nested_dags_child_executes_default_set() {
-    let (base, _guard, _repo) =
-        boot_server(&["echo", "ens_dags", "ens_nested_dags_parent", "pre"], "").await;
-    wait_ready_all(&base, &["ens_nested_dags_parent"]).await;
+    let server = boot_server(&["echo", "ens_dags", "ens_nested_dags_parent", "pre"], "").await;
+    server.wait_models_ready(&["ens_nested_dags_parent"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -6231,11 +5924,11 @@ async fn test_audit_nested_dags_child_executes_default_set() {
 /// Superset tolerance — a shared
 /// client sending the union of the sets' inputs must not 400; the selected
 /// set ignores names it does not declare.
-#[serial]
 #[tokio::test]
 async fn test_audit_dags_superset_envelope_tolerated() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_dags_inputs", "pre"], "").await;
-    wait_ready_all(&base, &["ens_dags_inputs"]).await;
+    let server = boot_server(&["echo", "ens_dags_inputs", "pre"], "").await;
+    server.wait_models_ready(&["ens_dags_inputs"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -6268,11 +5961,11 @@ async fn test_audit_dags_superset_envelope_tolerated() {
 /// documents exactly this); the implementation evaluates the raw header
 /// (None) and silently skips the guard step, its alias degrading to null
 /// through the channel.
-#[serial]
 #[tokio::test]
 async fn test_audit_when_dag_sees_resolved_default() {
-    let (base, _guard, _repo) = boot_server(&["echo", "ens_when_dag_obs", "pre"], "").await;
-    wait_ready_all(&base, &["ens_when_dag_obs"]).await;
+    let server = boot_server(&["echo", "ens_when_dag_obs", "pre"], "").await;
+    server.wait_models_ready(&["ens_when_dag_obs"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -6386,11 +6079,11 @@ const ENS_NOFWD_YAML: &str = r#"ensemble:
 /// (`authorization`) never does, even though the client sent it. The second
 /// half is the load-bearing assertion — it is what makes "the allowlist is the
 /// security boundary" a tested claim rather than a design intention.
-#[serial]
 #[tokio::test]
 async fn test_audit_d42_forward_headers_allowlist_is_the_boundary() {
-    let (base, _guard, _repo) = boot_server(&["ens_fwd", "ens_nofwd", "hdr_echo"], "").await;
-    wait_ready_all(&base, &["ens_fwd", "ens_nofwd"]).await;
+    let server = boot_server(&["ens_fwd", "ens_nofwd", "hdr_echo"], "").await;
+    server.wait_models_ready(&["ens_fwd", "ens_nofwd"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp: Value = client
@@ -6435,11 +6128,11 @@ async fn test_audit_d42_forward_headers_allowlist_is_the_boundary() {
 
 /// The OUTPUT step's worker response header reaches the client, while the
 /// server-owned `content-type` stays the server's own.
-#[serial]
 #[tokio::test]
 async fn test_audit_d44_output_step_response_header_reaches_the_client() {
-    let (base, _guard, _repo) = boot_server(&["ens_fwd", "hdr_echo"], "").await;
-    wait_ready_all(&base, &["ens_fwd"]).await;
+    let server = boot_server(&["ens_fwd", "hdr_echo"], "").await;
+    server.wait_models_ready(&["ens_fwd"]).await;
+    let base = server.http_url();
 
     let resp = reqwest::Client::new()
         .post(format!("{}/v2/models/ens_fwd/infer", base))
@@ -6479,11 +6172,11 @@ async fn test_audit_d44_output_step_response_header_reaches_the_client() {
 /// deliberately JSON-shaped but sent as `application/octet-stream`, so the
 /// worker keeps it opaque and the echo is an exact witness: any
 /// parse→re-serialize on the step-payload path would change the formatting.
-#[serial]
 #[tokio::test]
 async fn test_audit_d43_passthrough_keeps_the_body_byte_exact() {
-    let (base, _guard, _repo) = boot_server(&["echo_raw", "ens_relay"], "").await;
-    wait_ready_all(&base, &["ens_relay"]).await;
+    let server = boot_server(&["echo_raw", "ens_relay"], "").await;
+    server.wait_models_ready(&["ens_relay"]).await;
+    let base = server.http_url();
 
     // Unusual spacing + key order: a round trip through serde_json would
     // normalize it.
