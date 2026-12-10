@@ -46,17 +46,23 @@ impl StreamConcurrency {
 
     /// Take one slot. The fetch_add is the single atomic decision point: at
     /// most `limit` callers ever observe prev < limit, so concurrent
-    /// acquires cannot overshoot; losers roll back and get None.
+    /// acquires cannot overshoot; losers roll back and get None. With
+    /// limit 0 nothing is counted (unlimited), and the permit records that
+    /// so Drop stays symmetric with acquire.
     pub(super) fn try_acquire(self: &Arc<Self>) -> Option<StreamPermit> {
-        if self.limit > 0 {
+        let counted = if self.limit > 0 {
             let prev = self.in_use.fetch_add(1, Ordering::Relaxed);
             if prev >= self.limit {
                 self.in_use.fetch_sub(1, Ordering::Relaxed);
                 return None;
             }
-        }
+            true
+        } else {
+            false
+        };
         Some(StreamPermit {
             owner: self.clone(),
+            counted,
         })
     }
 }
@@ -66,11 +72,17 @@ impl StreamConcurrency {
 /// releases the slot with no call-site bookkeeping.
 pub struct StreamPermit {
     owner: Arc<StreamConcurrency>,
+    /// Whether acquire incremented `in_use` (false for the unlimited limit):
+    /// drop decrements only what acquire counted, or a limit-0 permit would
+    /// underflow the counter.
+    counted: bool,
 }
 
 impl Drop for StreamPermit {
     fn drop(&mut self) {
-        self.owner.in_use.fetch_sub(1, Ordering::Relaxed);
+        if self.counted {
+            self.owner.in_use.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -88,4 +100,52 @@ pub(super) fn build_worker_budgets(
             waiting_logged: AtomicBool::new(false),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlimited_acquire_and_drop_keep_in_use_at_zero() {
+        let concurrency = Arc::new(StreamConcurrency::new(0));
+        {
+            let _permit = concurrency
+                .try_acquire()
+                .expect("an unlimited limit must always grant a permit");
+            assert_eq!(
+                concurrency.in_use.load(Ordering::Relaxed),
+                0,
+                "limit 0 never counts: the slot is not a real slot"
+            );
+        }
+        assert_eq!(
+            concurrency.in_use.load(Ordering::Relaxed),
+            0,
+            "dropping a limit-0 permit must not decrement (acquire/drop symmetry)"
+        );
+    }
+
+    #[test]
+    fn limited_acquire_drop_returns_the_slot() {
+        let concurrency = Arc::new(StreamConcurrency::new(1));
+        let permit = concurrency
+            .try_acquire()
+            .expect("first acquire within the limit");
+        assert_eq!(concurrency.in_use.load(Ordering::Relaxed), 1);
+        assert!(
+            concurrency.try_acquire().is_none(),
+            "the limit is enforced: no second slot"
+        );
+        drop(permit);
+        assert_eq!(
+            concurrency.in_use.load(Ordering::Relaxed),
+            0,
+            "drop returns the only slot"
+        );
+        assert!(
+            concurrency.try_acquire().is_some(),
+            "the released slot is acquirable again"
+        );
+    }
 }
