@@ -53,6 +53,11 @@ struct Echo {
     /// Incremented by the stream-close callback; exposed on the lifecycle
     /// route so tests can observe that a cancelled stream was reaped.
     stream_closes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Incremented by every `predict` call (warmup dummies and real
+    /// inferences alike; health probes never reach `predict`). Served on the
+    /// Rust-only `/echo/predicts` route so e2e tests can assert exact warmup
+    /// execution counts before and after readiness.
+    predicts: std::sync::atomic::AtomicU64,
     /// Stats of the last closed uni-stream, recorded by the stream-close
     /// callback and echoed by the `include_stream_stats` probe (Python
     /// parity: the echo model's `Audit.last_stream_stats`).
@@ -165,6 +170,8 @@ impl Backend for Echo {
         input: Self::Input,
         ctx: &RequestContext,
     ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        self.predicts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(response) =
             early_return_probe::stage(ctx.meta.headers.get("x-early-stage"), "predict")?
         {
@@ -533,6 +540,13 @@ impl Backend for Echo {
                 method: Method::Get,
                 path: "/echo/lifecycle",
             },
+            // Rust-only (not part of the Python parity surface): the exact
+            // `predict` call count, so e2e tests can assert warmup execution
+            // counts without touching the parity-compared lifecycle body.
+            RouteDef {
+                method: Method::Get,
+                path: "/echo/predicts",
+            },
         ]
     }
 
@@ -554,6 +568,13 @@ impl Backend for Echo {
                     "stream_closes": self
                         .stream_closes
                         .load(std::sync::atomic::Ordering::SeqCst),
+                }))
+                .map_err(|error| BackendError::internal(error.to_string()))?;
+                Ok(RouteResponse::Unary(response))
+            }
+            (Method::Get, "/echo/predicts") => {
+                let response = WorkerResponse::json(&json!({
+                    "predicts": self.predicts.load(std::sync::atomic::Ordering::SeqCst),
                 }))
                 .map_err(|error| BackendError::internal(error.to_string()))?;
                 Ok(RouteResponse::Unary(response))

@@ -728,25 +728,52 @@ async fn rust_worker_health_reports_a_healthy_worker() {
     drop(server);
 }
 
+async fn predict_count(base: &str, model: &str) -> u64 {
+    let body: Value = reqwest::Client::new()
+        .get(format!("{base}/v2/models/{model}/echo/predicts"))
+        .send()
+        .await
+        .expect("predicts route request")
+        .json()
+        .await
+        .expect("predicts route JSON");
+    body["predicts"].as_u64().expect("predicts counter")
+}
+
 #[tokio::test]
 #[serial]
 async fn rust_worker_runs_warmup_before_ready() {
+    // A `\<newline>` string continuation strips leading whitespace, which
+    // would flatten this nested YAML into ignored top-level keys (the version
+    // config tolerates unknown fields) and silently disable warmup — the
+    // exact regression this test exists to catch. Indent explicitly.
     let (server, base, _repo) = boot_with(
         "rust_warmup",
-        "policies:\n\
-           warmup:\n\
-             enabled: true\n\
-             samples:\n\
-               - input_ref: warmup/input.json\n\
-                 iterations: 1\n",
+        "policies:\n  warmup:\n    enabled: true\n    samples:\n      - input_ref: warmup/input.json\n        iterations: 3\n",
     )
     .await;
 
-    // Readiness is published only after warmup finishes, so a successful
-    // inference here proves the warmup request ran through the Rust worker.
+    // Readiness is published only after warmup finishes. The echo worker
+    // counts every `predict` call (warmup dummies and client inferences
+    // alike) on its `/echo/predicts` route, so exactly `iterations` runs at
+    // Ready time proves the warmup sample set executed in full before
+    // readiness — none missing, none extra (worker scope, one worker here).
+    assert_eq!(
+        predict_count(&base, "rust_warmup").await,
+        3,
+        "warmup must run exactly `iterations` times before Ready"
+    );
+
+    // A real inference afterwards is distinguishable from the warmup runs:
+    // the counter advances by exactly one more predict call.
     let (status, body) = infer_json(&base, "rust_warmup", json!({"input": 3})).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["output"], json!(6));
+    assert_eq!(
+        predict_count(&base, "rust_warmup").await,
+        4,
+        "one client inference adds exactly one predict"
+    );
 
     drop(server);
 }
