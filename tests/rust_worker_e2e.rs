@@ -211,7 +211,10 @@ async fn wait_model_ready(base: &str, model: &str) {
 /// Default dummy warmup body for models that do not customize it.
 const DEFAULT_WARMUP_BODY: &str = "{\"input\": 1}\n";
 
-async fn boot_with_warmup(
+/// Boot a server and model repository WITHOUT loading: warmup-failure tests
+/// must drive the load request themselves (it returns an error status) and
+/// must not wait for Ready.
+async fn start_with_warmup(
     model: &str,
     extra_config: &str,
     warmup_body: &str,
@@ -229,8 +232,15 @@ async fn boot_with_warmup(
         "warn",
     ]);
     wait_for_server(port).await;
-    let base = format!("http://127.0.0.1:{port}");
+    (server, format!("http://127.0.0.1:{port}"), repo)
+}
 
+async fn boot_with_warmup(
+    model: &str,
+    extra_config: &str,
+    warmup_body: &str,
+) -> (TestServer, String, PathBuf) {
+    let (server, base, repo) = start_with_warmup(model, extra_config, warmup_body).await;
     let resp = reqwest::Client::new()
         .post(format!(
             "{base}/v2/repository/models/{model}/versions/1/load"
@@ -989,6 +999,111 @@ async fn rust_worker_stream_warmup_drain_consumes_to_done() {
     assert_stream_warmup(&base, "rust_swarmup_drain", 3).await;
 
     drop(server);
+}
+
+#[tokio::test]
+#[serial]
+async fn rust_worker_warmup_failure_marks_version_failed() {
+    // The dummy deterministically returns a typed `unavailable` error from
+    // the echo backend's shared error probe, so the warmup run itself fails
+    // (not the load plumbing).
+    let (server, base, repo) = start_with_warmup(
+        "rust_warmup_fail",
+        "policies:\n  warmup:\n    enabled: true\n    samples:\n      - input_ref: warmup/input.json\n        iterations: 1\n",
+        "{\"error\": \"unavailable\"}\n",
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // The load RPC surfaces the warmup failure as an error status with the
+    // sanitized server_error shape — internal failure phrasing must not leak
+    // into the client body.
+    let resp = client
+        .post(format!(
+            "{base}/v2/repository/models/rust_warmup_fail/versions/1/load"
+        ))
+        .send()
+        .await
+        .expect("load request");
+    assert!(
+        !resp.status().is_success(),
+        "warmup-failing load must error, got {}",
+        resp.status()
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], json!("server_error"), "{body}");
+    let message = body["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        message.contains("unavailable"),
+        "sanitized message must say unavailable: {body}"
+    );
+    assert!(
+        !message.contains("warmup inference returned error"),
+        "internal failure phrasing leaked: {body}"
+    );
+
+    // The failed load returns only after the version reaches Failed and its
+    // workers are torn down, so readiness can be checked without a timed wait.
+    let body: Value = client
+        .get(format!("{base}/v2/models/rust_warmup_fail/ready"))
+        .send()
+        .await
+        .expect("readiness request")
+        .json()
+        .await
+        .expect("readiness JSON");
+    assert_eq!(body["ready"], json!(false), "{body}");
+
+    // /health keeps the version registered as Failed with a last_failure
+    // reason (the observability surface, unlike the client body, carries the
+    // failure detail).
+    let body: Value = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .expect("health request")
+        .json()
+        .await
+        .expect("health JSON");
+    let entry = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "rust_warmup_fail")
+        .and_then(|m| {
+            m["versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["version"] == "1")
+        })
+        .expect("rust_warmup_fail/1 must be registered (Failed) in /health");
+    assert_eq!(entry["status"], json!("failed"), "{entry}");
+    let reason = entry["last_failure"]
+        .as_str()
+        .expect("last_failure must be set: {entry}");
+    assert!(
+        reason.contains("warmup"),
+        "last_failure must identify the warmup failure: {entry}"
+    );
+
+    // Live inference is refused — a Failed version must never answer as if
+    // it were serving.
+    let (status, body) = infer_json(&base, "rust_warmup_fail", json!({"input": 3})).await;
+    assert!(
+        !status.is_success(),
+        "failed version must not serve inference: {status} {body}"
+    );
+    assert!(
+        body.get("output").is_none(),
+        "failed version must not return a result body: {body}"
+    );
+
+    drop(server);
+    assert_no_repo_processes(&repo).await;
 }
 
 #[tokio::test]
