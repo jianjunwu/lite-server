@@ -369,7 +369,9 @@ fn bidi_concurrent_flushes_keep_socket_order() {
     });
 
     let consumer = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Ordering, not throughput, is the invariant. Compile-heavy test
+        // processes can starve these OS threads on shared CI runners.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         let mut previous = None;
         for _ in 0..COMMANDS {
             let command = loop {
@@ -378,7 +380,7 @@ fn bidi_concurrent_flushes_keep_socket_order() {
                     Err(mpsc::error::TryRecvError::Empty) => {
                         assert!(
                             std::time::Instant::now() < deadline,
-                            "flushes lost commands queued by the socket thread"
+                            "timed out waiting for commands queued by the socket thread"
                         );
                         std::thread::sleep(Duration::from_millis(1));
                     }
@@ -405,7 +407,7 @@ fn bidi_concurrent_flushes_keep_socket_order() {
     for flusher in flushers {
         flusher.join().expect("flusher");
     }
-    consumer.join().expect("consumer observed a reorder");
+    consumer.join().expect("consumer failed while draining commands");
 }
 
 fn pending_present(state: &Arc<RuntimeState<PanicProbe>>) -> bool {
