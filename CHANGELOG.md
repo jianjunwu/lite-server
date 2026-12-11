@@ -7,22 +7,58 @@ are `v0.9.0-rc0`, `v0.9.0-rc1`, and `v0.9.0-rc2`.
 
 ## [Unreleased]
 
+## [0.9.2] — 2026-12-11
+
+Triton/KServe parity, sequence lifecycle enforcement, read-only CLI probes,
+and scheduling correctness fixes.
+
 ### Added
 
+- **Triton model statistics.** `GET /v2/models/{name}/stats` and
+  `GET /v2/models/{name}/versions/{v}/stats` return real request outcome,
+  queue-wait, worker-attempt, batch-execution, and last-inference measurements;
+  gRPC `GetModelStats` reads the same facts. Unobserved Triton fields remain
+  explicit zero-value placeholders. See [docs/observability.md](docs/observability.md).
+- **KServe scheduling parameters and sequence lifecycle.** Unary `/v2`
+  inference and `/generate` honor `parameters.timeout`, `priority`, and
+  `sequence_id`. Strict boolean `sequence_start` / `sequence_end` markers now
+  drive core-enforced open/closed state with conflict rejection, rollback on
+  failure, bounded TTL retention, and per-item metadata in dynamic batches.
+  Python and Rust workers expose `sequence_id`, `sequence_start`, and
+  `sequence_end` through request contexts. This is not Triton's ordered
+  sequence batching or a same-worker guarantee; see
+  [docs/protocol.md](docs/protocol.md).
+- **Runtime Rust log-level control.** Admin-only `GET/POST /v2/logging`
+  supports Triton's level fields with partial updates, immediate effect, and
+  audit records. Changes are runtime-only and do not affect Python workers.
+- **Repository readiness filtering.** `POST /v2/repository/index` accepts
+  `{"ready": true}` and joins on-disk versions and `.lma` artifacts with their
+  registry state. Unversioned `GET /v2/models/{name}/config` now resolves the
+  active version.
 - **CLI read-only probes: `lite-server status` and `lite-server models`.**
-  `status` GETs `/v2/health/live` + `/v2/health/ready` and exits `0` only
-  when both are true (otherwise `1`; `--json` for machine output with
-  `live`/`ready`/`live_status`/`ready_status`/`live_detail`/`ready_detail`).
-  `models` prints the repository index joined with each model's active
-  version — including unloaded and `.lma` artifact rows — as a
-  `NAME VERSION STATE ACTIVE TYPE REASON` table (`*` marks the active
-  version) or as `{models: [...]}` JSON. Both default to
-  `http://127.0.0.1:8000`, accept `--url`/`--timeout`/`-H`, and take the
-  admin secret from `LITE_SERVER_ADMIN_KEY` (header selectable via
-  `LITE_SERVER_ADMIN_KEY_HEADER`: `authorization` sends `Bearer`, a custom
-  header sends the raw secret; an explicit `-H` for the selected header
-  overrides the environment). Both commands are read-only. See
-  [docs/cli.md](docs/cli.md).
+  `status` checks liveness and readiness, with text or JSON output and an
+  automation-friendly exit code. `models` prints the repository index joined
+  with each model's active version as a table or JSON. Both support custom
+  URLs, timeouts, headers, and admin-key environment variables. Both commands
+  are read-only. See [docs/cli.md](docs/cli.md).
+
+### Changed
+
+- `--max-retries` is documented as the total dispatch-attempt budget across
+  workers: `0` and `1` both mean the first attempt only.
+
+### Fixed
+
+- Queue deadlines now cover scheduling waits and return timeout failures to
+  HTTP/gRPC clients instead of leaving requests unanswered.
+- Conflicting sequence affinities dispatch separately, unlimited stream
+  permits no longer starve workers, and recovery retries preserve routing.
+- Versioned model metadata reads the requested version's tensor declaration
+  rather than the active version's.
+- Rust route warmup honors each route's declared methods and its configured
+  timeout, including after worker respawn.
+- Rust and Python benchmark aggregation preserves sub-millisecond measurement
+  windows instead of rounding them away.
 
 ## [0.9.1] — 2026-12-09
 
