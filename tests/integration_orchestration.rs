@@ -1,168 +1,92 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
+//! Dedicated-server orchestration coverage on OS-assigned (port 0) listeners
+//! discovered through `LITESERVER_BOUND_FILE`. Every test owns a UUID
+//! `TestDir` containing its model repository, generated config, bound-address
+//! announcement, and server log; the shared harness bounds only the
+//! spawn-to-ready window so the suite runs under default libtest parallelism.
+
+mod common;
+
+use common::server_harness::{ServerConfig, TestDir};
 use serde_json::{json, Value};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 use tokio::time::sleep;
-
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 
 //
 // Helpers
 //
 
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+/// Find a Python worker by slot within this test's unique repository. The
+/// shared harness only exposes repo-wide process listing/cleanup, so the
+/// per-slot PID lookup lives here; matching the repo path (present in the
+/// worker's `--model-py` and `--config` arguments) avoids killing another
+/// concurrent run's worker that happens to share the model name.
+#[cfg(unix)]
+fn repo_worker_pid(repo: &Path, model: &str, worker_id: usize) -> Option<u32> {
+    let repo = repo.to_string_lossy();
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,args="])
+        .output()
+        .expect("list processes");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, args) = line.trim_start().split_once(char::is_whitespace)?;
+            (args.contains(repo.as_ref()) && matches_worker(args, model, worker_id))
+                .then(|| pid.parse::<u32>().ok())
+                .flatten()
+        })
+        .next()
 }
 
-fn lite_server_bin() -> std::path::PathBuf {
-    project_root().join("target/debug/lite-server-core")
+#[cfg(not(unix))]
+fn repo_worker_pid(repo: &Path, model: &str, worker_id: usize) -> Option<u32> {
+    common::process_guard::repo_processes(repo)
+        .into_iter()
+        .filter_map(|line| {
+            let (pid, args) = line.split_once(char::is_whitespace)?;
+            matches_worker(args, model, worker_id)
+                .then(|| pid.parse::<u32>().ok())
+                .flatten()
+        })
+        .next()
 }
 
-/// Hand out a monotonically-unique TCP port for a dedicated-server test.
-///
-/// The 20800-20899 block belongs exclusively to this integration binary, and
-/// the counter makes each allocation unique within its process. The file-level
-/// parallel runner starts only one process for this target, so a sibling target
-/// can never allocate from this block.
-///
-/// `kill_stale_on_port` pre-emptively `SIGKILL`s any `lite-server` holding the
-/// port. Disjoint target blocks ensure this can only find a stale server from
-/// a previous crashed run of this target, never a sibling target's live server.
-/// Without that ownership, concurrent cleanup could kill a server mid-test and,
-/// depending on timing, hang the runner with no FAILED line.
-fn next_test_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    // Block 20800-20899: above every fixed port baked into this file's
-    // server_yaml literals (18111-18118, 18991-18992) and below the
-    // macOS/Linux ephemeral ranges. The main integration target owns
-    // 19000-19999; this disjoint block keeps the two allocators from ever
-    // handing the same port to concurrently running targets.
-    static NEXT: AtomicU16 = AtomicU16::new(20800);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 20900, "orchestration port range 20800-20899 exhausted");
-    p
-}
-
-fn start_server(args: &[&str]) -> std::process::Child {
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .current_dir(project_root())
-        // Nobody reads the child's stdout: a pipe would fill its 64KB buffer
-        // and block the server on write. null also keeps the orphaned-server
-        // footprint minimal when cleanup never runs.
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        // Self-terminate when the test binary (our parent) dies — including
-        // SIGKILL, which atexit/ServerGuard cannot catch. The server watches
-        // its parent pid and runs its normal graceful shutdown (reaping python
-        // workers) once reparented to init. Test-only flag; production never
-        // sets it, so the watchdog is not even spawned there.
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-
-    for arg in args {
-        cmd.arg(arg);
+fn matches_worker(args: &str, model: &str, worker_id: usize) -> bool {
+    if !args.contains("lite_server.worker.inference") {
+        return false;
     }
-    // Test servers do I/O only (real work lives in the Python workers) —
-    // 2 tokio threads each instead of the default CPU count. With dozens of
-    // dedicated servers under full-suite parallelism this removes pure
-    // scheduling waste (a startup-time flake factor).
-    if !args.contains(&"--threads") {
-        cmd.args(["--threads", "2"]);
+    let worker_id = worker_id.to_string();
+    let mut tokens = args.split_whitespace();
+    let mut model_matched = false;
+    let mut worker_matched = false;
+    while let Some(token) = tokens.next() {
+        match token {
+            "--model-name" => model_matched = tokens.next() == Some(model),
+            "--worker-id" => worker_matched = tokens.next() == Some(worker_id.as_str()),
+            _ => {}
+        }
     }
-
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-
-    cmd.spawn().expect("Failed to start server")
+    model_matched && worker_matched
 }
 
-fn stop_server(mut child: std::process::Child) {
+fn kill_worker(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        let pid = child.id() as i32;
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) == 0 }
     }
     #[cfg(not(unix))]
     {
-        let _ = child.kill();
+        Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
-    let _ = child.wait();
-}
-
-/// RAII guard that kills a dedicated server on drop — including when the test
-/// panics before an explicit `stop_server()`. Without it, a failing
-/// dedicated-server test orphans the server, which inherits the test's stderr
-/// pipe (the `2>&1 | tail` of the runner) so the pipe never sees EOF and the
-/// whole test command hangs.
-struct ServerGuard(Option<std::process::Child>);
-
-impl ServerGuard {
-    fn start(args: &[&str]) -> Self {
-        ServerGuard(Some(start_server(args)))
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            stop_server(child);
-        }
-    }
-}
-
-/// Kill any stale lite-server-core process listening on the given port.
-fn kill_stale_on_port(port: u16) {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{}", port)])
-        .output();
-    if let Ok(out) = output {
-        let pids = String::from_utf8_lossy(&out.stdout);
-        for pid_str in pids.lines() {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                // Verify it's our binary before killing
-                let ps = Command::new("ps")
-                    .args(["-p", &pid.to_string(), "-o", "comm="])
-                    .output();
-                if let Ok(ps_out) = ps {
-                    let comm = String::from_utf8_lossy(&ps_out.stdout);
-                    if comm.contains("lite-server") {
-                        unsafe {
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn wait_for_server(port: u16, timeout_secs: u64) {
-    let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{}/health", port);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("Server did not start within {} seconds", timeout_secs);
 }
 
 /// Poll until a model is ready. Returns false on timeout.
@@ -236,9 +160,8 @@ class ReloadAPI(LitAPI):
         return output
 "#;
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-reloadver-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
     let base_cfg =
         "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\n";
     for (v, cfg) in [
@@ -248,29 +171,19 @@ class ReloadAPI(LitAPI):
         ),
         ("2", format!("{}workers_per_device: 1\n", base_cfg)),
     ] {
-        let dir = tmp_dir.join("reload_model").join(v);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.py"), model_py).unwrap();
-        std::fs::write(dir.join("config.yaml"), cfg).unwrap();
+        let model_dir = repo.join("reload_model").join(v);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("model.py"), model_py).unwrap();
+        std::fs::write(model_dir.join("config.yaml"), cfg).unwrap();
     }
 
-    let port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(port);
-    kill_stale_on_port(metrics_port);
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &tmp_dir.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo)
+        .threads(2)
+        .metrics(true)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
+    let metrics_url = server.metrics_url().expect("metrics listener enabled");
     let client = reqwest::Client::new();
 
     // /health: per-version entries nested under their model.
@@ -307,7 +220,7 @@ class ReloadAPI(LitAPI):
     };
     let get_metrics = || async {
         let resp = client
-            .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
+            .get(format!("{metrics_url}/metrics"))
             .send()
             .await
             .unwrap();
@@ -431,8 +344,6 @@ class ReloadAPI(LitAPI):
         body["active_version"], "2",
         "active must stay v2 after v1 recycle"
     );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// A rolling recycle must not drop traffic: with two workers and a small
@@ -457,34 +368,24 @@ class RollingAPI(LitAPI):
         return output
 "#;
 
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-rolling-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let dir = tmp_dir.join("rolling_model").join("1");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("model.py"), model_py).unwrap();
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    let model_dir = repo.join("rolling_model").join("1");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::write(model_dir.join("model.py"), model_py).unwrap();
     std::fs::write(
-        dir.join("config.yaml"),
+        model_dir.join("config.yaml"),
         "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 2\nmax_requests: 3\n",
     )
     .unwrap();
 
-    let port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(port);
-    kill_stale_on_port(metrics_port);
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &tmp_dir.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo)
+        .threads(2)
+        .metrics(true)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
+    let metrics_url = server.metrics_url().expect("metrics listener enabled");
     let client = reqwest::Client::new();
     load_model(&base, "rolling_model", "1").await;
 
@@ -511,7 +412,7 @@ class RollingAPI(LitAPI):
     let mut recycled = false;
     while tokio::time::Instant::now() < deadline {
         let resp = client
-            .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
+            .get(format!("{metrics_url}/metrics"))
             .send()
             .await
             .unwrap();
@@ -533,8 +434,6 @@ class RollingAPI(LitAPI):
         recycled,
         "at least one worker must be recycled during the burst"
     );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// Regression: with the status coordinator running (health_check_interval
@@ -564,34 +463,24 @@ class ReadyAPI(LitAPI):
         return output
 "#;
 
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-ready-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let dir = tmp_dir.join("ready_model").join("1");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("model.py"), model_py).unwrap();
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    let model_dir = repo.join("ready_model").join("1");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::write(model_dir.join("model.py"), model_py).unwrap();
     std::fs::write(
-        dir.join("config.yaml"),
+        model_dir.join("config.yaml"),
         "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 2\nmax_requests: 3\nhealth_check_interval: 0.2\n",
     )
     .unwrap();
 
-    let port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(port);
-    kill_stale_on_port(metrics_port);
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &tmp_dir.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo)
+        .threads(2)
+        .metrics(true)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
+    let metrics_url = server.metrics_url().expect("metrics listener enabled");
     let client = reqwest::Client::new();
     load_model(&base, "ready_model", "1").await;
 
@@ -619,7 +508,7 @@ class ReadyAPI(LitAPI):
     let mut recycled = false;
     while tokio::time::Instant::now() < deadline {
         let resp = client
-            .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
+            .get(format!("{metrics_url}/metrics"))
             .send()
             .await
             .unwrap();
@@ -638,8 +527,6 @@ class ReadyAPI(LitAPI):
         sleep(Duration::from_millis(200)).await;
     }
     assert!(recycled, "the burst must have triggered a rolling recycle");
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// Regression (path a): the old worker dies on its own after the recycle
@@ -689,10 +576,10 @@ class ReplayAPI(LitAPI):
         return output
 "#;
 
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-replay-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let blocker_dir = tmp_dir.join("blocker_model").join("1");
-    let replay_dir = tmp_dir.join("replay_model").join("1");
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    let blocker_dir = repo.join("blocker_model").join("1");
+    let replay_dir = repo.join("replay_model").join("1");
     std::fs::create_dir_all(&blocker_dir).unwrap();
     std::fs::create_dir_all(&replay_dir).unwrap();
     std::fs::write(blocker_dir.join("model.py"), blocker_py).unwrap();
@@ -708,50 +595,15 @@ class ReplayAPI(LitAPI):
     )
     .unwrap();
 
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    // Clean leftover workers from a previous failed run — replay_model's
-    // worker 0 is found by pgrep below, and a stale match would be killed
-    // instead of the real one.
-    let _ = std::process::Command::new("pkill")
-        .args([
-            "-9",
-            "-f",
-            "lite_server.worker.inference --model-name replay_model",
-        ])
-        .status();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--model-repo",
-        &tmp_dir.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    // 60s: dedicated-server startup is the suite's bottleneck under full
-    // parallel load (30s proved flaky there).
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     load_model(&base, "blocker_model", "1").await;
     load_model(&base, "replay_model", "1").await;
 
-    // replay_model's worker 0 python process, found by its command line
-    // (unique to this test's model name; /health exposes no pids).
-    let worker_pid = || {
-        let out = std::process::Command::new("pgrep")
-            .args([
-                "-f",
-                "lite_server.worker.inference --model-name replay_model .* --worker-id 0 ",
-            ])
-            .output()
-            .expect("pgrep runs");
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.trim().parse::<u32>().ok())
-            .next()
-    };
+    // replay_model's worker 0 python process, matched by this test's unique
+    // repo path as well as model name and worker id (/health exposes no pids).
+    let worker_pid = || repo_worker_pid(server.repo(), "replay_model", 0);
     let infer = |model: &str, pin_worker0: bool| {
         let client = client.clone();
         let base = base.clone();
@@ -783,11 +635,7 @@ class ReplayAPI(LitAPI):
     // 3. Kill the claimed worker while its recycle signal is still queued
     // (path a: the old worker dies on its own before the respawn).
     let old_pid = worker_pid().expect("replay_model worker 0 python process found");
-    let killed = std::process::Command::new("kill")
-        .args(["-9", &old_pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let killed = kill_worker(old_pid);
     assert!(killed, "must SIGKILL the claimed worker 0 (pid {old_pid})");
 
     // 4. The replacement must come up with a fresh pid (only after the
@@ -815,8 +663,6 @@ class ReplayAPI(LitAPI):
     );
     let status = infer("replay_model", true).await.expect("slot 0 answered");
     assert_eq!(status, 200, "the recycled slot serves its replacement");
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 //
@@ -845,31 +691,23 @@ class LruAPI(LitAPI):
         return output
 "#;
 
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-lru-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
     let cfg = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
     for v in ["1", "2", "3"] {
-        let dir = tmp_dir.join("lru_model").join(v);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.py"), model_py).unwrap();
-        std::fs::write(dir.join("config.yaml"), cfg).unwrap();
+        let model_dir = repo.join("lru_model").join(v);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("model.py"), model_py).unwrap();
+        std::fs::write(model_dir.join("config.yaml"), cfg).unwrap();
     }
-    let port = next_test_port();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: 18991\n  metrics_port: 18992\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\norchestration:\n  control_mode: explicit\n  models:\n    - name: lru_model\n      load_policy: explicit\n      max_loaded_versions: 2\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo)
+        .threads(2)
+        .orchestration_extra(
+            "  models:\n    - name: lru_model\n      load_policy: explicit\n      max_loaded_versions: 2",
+        )
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     let health_versions = |body: &Value| -> Vec<String> {
@@ -919,8 +757,6 @@ class LruAPI(LitAPI):
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["output"], 42);
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 //
@@ -944,68 +780,35 @@ class PollAPI(LitAPI):
         return output
 "#;
 
-const POLL_MODEL_CFG: &str =
-    "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
+const POLL_MODEL_CFG: &str = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
 
-fn write_poll_model_version(repo: &std::path::Path, version: &str) {
+fn write_poll_model_version(repo: &Path, version: &str) {
     let dir = repo.join("poll_model").join(version);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("model.py"), POLL_MODEL_PY).unwrap();
     std::fs::write(dir.join("config.yaml"), POLL_MODEL_CFG).unwrap();
 }
 
-fn write_auto_poll_server_yaml(
-    tmp_dir: &std::path::Path,
-    port: u16,
-    grpc_port: u16,
-    metrics_port: u16,
-) -> std::path::PathBuf {
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: {}\n  metrics_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\norchestration:\n  control_mode: auto\n  poll_interval: 1\n  load_models:\n    - poll_model\n",
-            port,
-            grpc_port,
-            metrics_port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    server_yaml
-}
-
-/// Auto-mode server.yaml with a per-model strategy entry. Unlike
-/// `write_auto_poll_server_yaml` (no strategy → legacy load-all default),
-/// this exercises the documented load_policy paths under reconcile.
-fn write_auto_poll_strategy_yaml(
-    tmp_dir: &std::path::Path,
-    port: u16,
-    grpc_port: u16,
-    metrics_port: u16,
-    load_policy: &str,
-    versions_to_load: &[&str],
-) -> std::path::PathBuf {
-    let versions_yaml = versions_to_load
-        .iter()
-        .map(|v| format!("\"{}\"", v))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: {}\n  metrics_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\norchestration:\n  control_mode: auto\n  poll_interval: 1\n  load_models:\n    - poll_model\n  models:\n    - name: poll_model\n      load_policy: {}\n      versions_to_load: [{}]\n",
-            port,
-            grpc_port,
-            metrics_port,
-            tmp_dir.to_string_lossy(),
-            load_policy,
-            versions_yaml
-        ),
-    )
-    .unwrap();
-    server_yaml
+/// Auto-mode server config with `poll_interval: 1` and `poll_model` loaded
+/// at startup. Without a strategy entry the poller loads all disk versions;
+/// a strategy entry exercises the documented `load_policy` paths.
+fn auto_poll_config(repo: &Path, strategy: Option<(&str, &[&str])>) -> ServerConfig {
+    let mut extra = String::from("  poll_interval: 1");
+    if let Some((load_policy, versions_to_load)) = strategy {
+        let versions_yaml = versions_to_load
+            .iter()
+            .map(|v| format!("\"{v}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        extra.push_str(&format!(
+            "\n  models:\n    - name: poll_model\n      load_policy: {load_policy}\n      versions_to_load: [{versions_yaml}]"
+        ));
+    }
+    ServerConfig::new(repo)
+        .threads(2)
+        .control_mode("auto")
+        .load_models(&["poll_model"])
+        .orchestration_extra(extra)
 }
 
 /// Versions of poll_model listed in a /health response body.
@@ -1030,17 +833,12 @@ fn poll_model_versions(body: &Value) -> Vec<String> {
 /// discovered by the poller and loaded without any API call.
 #[tokio::test]
 async fn test_auto_poll_discovers_new_version() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-autopoll-disc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    write_poll_model_version(&tmp_dir, "1");
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_poll_model_version(&repo, "1");
 
-    let port = next_test_port();
-    let server_yaml = write_auto_poll_server_yaml(&tmp_dir, port, 18111, 18112);
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = auto_poll_config(&repo, None).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // v1 is loaded at startup (initial reconcile).
@@ -1050,7 +848,7 @@ async fn test_auto_poll_discovers_new_version() {
     );
 
     // Create v2 after startup; the poller must discover and load it.
-    write_poll_model_version(&tmp_dir, "2");
+    write_poll_model_version(&repo, "2");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut found = false;
@@ -1065,28 +863,19 @@ async fn test_auto_poll_discovers_new_version() {
         sleep(Duration::from_millis(500)).await;
     }
     assert!(found, "poller did not discover and load v2 within 30s");
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// control_mode=auto: a version directory removed from disk is unloaded by
 /// the poller (declarative semantics — disk state is the source of truth).
 #[tokio::test]
 async fn test_auto_poll_unloads_removed_version() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-autopoll-unload-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    write_poll_model_version(&tmp_dir, "1");
-    write_poll_model_version(&tmp_dir, "2");
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_poll_model_version(&repo, "1");
+    write_poll_model_version(&repo, "2");
 
-    let port = next_test_port();
-    let server_yaml = write_auto_poll_server_yaml(&tmp_dir, port, 18113, 18114);
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = auto_poll_config(&repo, None).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // Both versions load at startup (no strategy → all disk versions).
@@ -1104,7 +893,7 @@ async fn test_auto_poll_unloads_removed_version() {
     );
 
     // Remove v2 from disk; the poller must unload it.
-    std::fs::remove_dir_all(tmp_dir.join("poll_model").join("2")).unwrap();
+    std::fs::remove_dir_all(repo.join("poll_model").join("2")).unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut removed = false;
@@ -1120,8 +909,6 @@ async fn test_auto_poll_unloads_removed_version() {
         sleep(Duration::from_millis(500)).await;
     }
     assert!(removed, "poller did not unload removed v2 within 30s");
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// control_mode=auto + load_policy=latest: when a newer version directory
@@ -1129,19 +916,14 @@ async fn test_auto_poll_unloads_removed_version() {
 /// target set is the single latest version).
 #[tokio::test]
 async fn test_auto_poll_latest_unloads_superseded_version() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-autopoll-latest-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    write_poll_model_version(&tmp_dir, "1");
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_poll_model_version(&repo, "1");
 
-    let port = next_test_port();
-    let server_yaml = write_auto_poll_strategy_yaml(&tmp_dir, port, 18115, 18116, "latest", &[]);
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = auto_poll_config(&repo, Some(("latest", &[])))
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // v1 is the latest on disk at startup.
@@ -1151,7 +933,7 @@ async fn test_auto_poll_latest_unloads_superseded_version() {
     );
 
     // A newer version appears; reconcile must load v2 and unload v1.
-    write_poll_model_version(&tmp_dir, "2");
+    write_poll_model_version(&repo, "2");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut swapped = false;
@@ -1169,26 +951,20 @@ async fn test_auto_poll_latest_unloads_superseded_version() {
         swapped,
         "latest policy did not swap to v2 (load v2 + unload v1) within 30s"
     );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// control_mode=auto + load_policy=explicit: a version directory that is not
 /// in versions_to_load must NOT be loaded, no matter how many poll ticks pass.
 #[tokio::test]
 async fn test_auto_poll_explicit_ignores_unlisted_version() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-autopoll-expl-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    write_poll_model_version(&tmp_dir, "1");
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_poll_model_version(&repo, "1");
 
-    let port = next_test_port();
-    let server_yaml =
-        write_auto_poll_strategy_yaml(&tmp_dir, port, 18117, 18118, "explicit", &["1"]);
-    kill_stale_on_port(port);
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = auto_poll_config(&repo, Some(("explicit", &["1"])))
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     assert!(
@@ -1198,7 +974,7 @@ async fn test_auto_poll_explicit_ignores_unlisted_version() {
 
     // v2 is not in versions_to_load; it must stay unloaded across several
     // poll ticks (poll_interval = 1s).
-    write_poll_model_version(&tmp_dir, "2");
+    write_poll_model_version(&repo, "2");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
@@ -1212,8 +988,6 @@ async fn test_auto_poll_explicit_ignores_unlisted_version() {
         );
         sleep(Duration::from_millis(500)).await;
     }
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 //
@@ -1222,7 +996,7 @@ async fn test_auto_poll_explicit_ignores_unlisted_version() {
 
 /// Two versions of canary_model — v1 computes x*2, v2 computes x*3, so
 /// responses identify the serving version (weights / canary pin).
-fn write_canary_model_repo(tmp_dir: &std::path::Path) {
+fn write_canary_model_repo(repo: &Path) {
     let model_py = |factor: i32| {
         format!(
             r#"from lite_server import LitAPI
@@ -1245,10 +1019,9 @@ class CanaryAPI(LitAPI):
         )
     };
 
-    let _ = std::fs::remove_dir_all(tmp_dir);
     let cfg = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
     for (v, factor) in [("1", 2), ("2", 3)] {
-        let dir = tmp_dir.join("canary_model").join(v);
+        let dir = repo.join("canary_model").join(v);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model.py"), model_py(factor)).unwrap();
         std::fs::write(dir.join("config.yaml"), cfg).unwrap();
@@ -1260,27 +1033,16 @@ class CanaryAPI(LitAPI):
 /// cutover.
 #[tokio::test]
 async fn test_weighted_routing_canary() {
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-canary-{}", std::process::id()));
-    write_canary_model_repo(&tmp_dir);
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_canary_model_repo(&repo);
 
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let cfg_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\nfeatures:\n  canary_override: true\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo)
+        .threads(2)
+        .extra_yaml("features:\n  canary_override: true")
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     load_model(&base, "canary_model", "1").await;
@@ -1369,13 +1131,11 @@ async fn test_weighted_routing_canary() {
             "activate must hard-switch to v1"
         );
     }
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// Streaming variant of the canary fixture — v1 yields token "one", v2 yields
 /// token "two", so the first SSE frame identifies the serving version.
-fn write_canary_stream_model_repo(tmp_dir: &std::path::Path) {
+fn write_canary_stream_model_repo(repo: &Path) {
     let model_py = |token: &str| {
         format!(
             r#"from lite_server import LitAPI
@@ -1395,10 +1155,9 @@ class CanaryStreamAPI(LitAPI):
         )
     };
 
-    let _ = std::fs::remove_dir_all(tmp_dir);
     let cfg = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: true\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
     for (v, token) in [("1", "one"), ("2", "two")] {
-        let dir = tmp_dir.join("canary_stream_model").join(v);
+        let dir = repo.join("canary_stream_model").join(v);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model.py"), model_py(token)).unwrap();
         std::fs::write(dir.join("config.yaml"), cfg).unwrap();
@@ -1411,28 +1170,16 @@ class CanaryStreamAPI(LitAPI):
 /// the SSE gap (weighted split + pin + versioned-path skip).
 #[tokio::test]
 async fn test_weighted_routing_canary_sse() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-sse-{}", std::process::id()));
-    write_canary_stream_model_repo(&tmp_dir);
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_canary_stream_model_repo(&repo);
 
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let cfg_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-sse-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\nfeatures:\n  canary_override: true\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo)
+        .threads(2)
+        .extra_yaml("features:\n  canary_override: true")
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     load_model(&base, "canary_stream_model", "1").await;
@@ -1532,13 +1279,11 @@ async fn test_weighted_routing_canary_sse() {
         body.contains(r#""token":"one""#),
         "versioned path must serve the explicit v1: {body}"
     );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// Bidi variant of the canary fixture — v1's `on_chunk` returns token "one",
 /// v2 returns token "two", so the echo frame identifies the serving version.
-fn write_canary_bidi_model_repo(tmp_dir: &std::path::Path) {
+fn write_canary_bidi_model_repo(repo: &Path) {
     let model_py = |token: &str| {
         format!(
             r#"from lite_server import LitAPI
@@ -1575,10 +1320,9 @@ class CanaryBidiAPI(LitAPI):
         )
     };
 
-    let _ = std::fs::remove_dir_all(tmp_dir);
     let cfg = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
     for (v, token) in [("1", "one"), ("2", "two")] {
-        let dir = tmp_dir.join("canary_bidi_model").join(v);
+        let dir = repo.join("canary_bidi_model").join(v);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model.py"), model_py(token)).unwrap();
         std::fs::write(dir.join("config.yaml"), cfg).unwrap();
@@ -1594,30 +1338,16 @@ async fn test_weighted_routing_canary_h2_bidi() {
     use lite_server::proto::liteserver as pb;
     use lite_server::streaming::lpm;
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-bidi-{}", std::process::id()));
-    write_canary_bidi_model_repo(&tmp_dir);
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_canary_bidi_model_repo(&repo);
 
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let cfg_dir = std::env::temp_dir().join(format!(
-        "lite-server-canary-bidi-cfg-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\nfeatures:\n  canary_override: true\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo)
+        .threads(2)
+        .extra_yaml("features:\n  canary_override: true")
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     let client = reqwest::Client::builder()
         .http2_prior_knowledge()
         .build()
@@ -1799,8 +1529,6 @@ async fn test_weighted_routing_canary_h2_bidi() {
         1,
         "versioned path must serve the explicit v1"
     );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// gRPC x-lite-version pin parity — metadata takes precedence, with a fallback
@@ -1835,32 +1563,16 @@ async fn test_grpc_canary_pin_parity() {
         Ok(body["output"].as_i64().unwrap())
     }
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-grpc-canary-{}", std::process::id()));
-    write_canary_model_repo(&tmp_dir);
-    let cfg_dir = std::env::temp_dir().join(format!(
-        "lite-server-grpc-canary-cfg-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  grpc_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {}\nfeatures:\n  canary_override: true\n",
-            http_port,
-            grpc_port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_canary_model_repo(&repo);
+    let server = ServerConfig::new(&repo)
+        .threads(2)
+        .grpc(true)
+        .extra_yaml("features:\n  canary_override: true")
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "canary_model", "1").await;
     load_model(&base, "canary_model", "2").await;
 
@@ -1874,12 +1586,11 @@ async fn test_grpc_canary_pin_parity() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    let channel =
-        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", grpc_port))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(server.grpc_url())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
     let mut infer = LiteServerClient::new(channel);
 
     // metadata pin → v1 despite 0/100 weights.
@@ -1920,35 +1631,17 @@ async fn test_grpc_canary_pin_parity() {
         tonic::Code::InvalidArgument,
         "invalid pin → InvalidArgument"
     );
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 /// With the default config (features section absent → canary_override=false), x-lite-version is
 /// ignored entirely — a pin does not affect weighted routing, and an invalid/missing pin does not error.
 #[tokio::test]
 async fn test_canary_override_default_off_ignores_pin() {
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-off-{}", std::process::id()));
-    write_canary_model_repo(&tmp_dir);
-    let cfg_dir =
-        std::env::temp_dir().join(format!("lite-server-canary-off-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let server_yaml = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\n",
-            port,
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(port, 60).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let dir = TestDir::new();
+    let repo = dir.join("repo");
+    write_canary_model_repo(&repo);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     load_model(&base, "canary_model", "1").await;
     load_model(&base, "canary_model", "2").await;
@@ -1996,6 +1689,4 @@ async fn test_canary_override_default_off_ignores_pin() {
         "switch off → unknown pin ignored, no 404"
     );
     assert_eq!(infer_output(None).await, 3);
-
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }

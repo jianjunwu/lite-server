@@ -87,7 +87,7 @@
     },
     "tests/integration_orchestration.rs": {
       "expires": "0.10.0",
-      "lines": 1600,
+      "lines": 1347,
       "owner": "E6"
     },
     "tests/integration_test.rs": {
