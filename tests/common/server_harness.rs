@@ -111,6 +111,24 @@ pub fn python_bin() -> PathBuf {
     PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
 }
 
+/// Write source while preserving its modification time. Python's bytecode
+/// cache validates source by whole-second mtime and size, so rapid same-length
+/// edits must keep both stable to exercise that cache boundary.
+#[allow(dead_code)]
+pub fn write_preserving_mtime(path: &Path, contents: &str) {
+    let modified = std::fs::metadata(path)
+        .expect("read source metadata")
+        .modified()
+        .expect("read source modification time");
+    std::fs::write(path, contents).expect("write source");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open source to restore modification time")
+        .set_modified(modified)
+        .expect("restore source modification time");
+}
+
 /// Bounds only the spawn-to-ready window so libtest's default thread pool
 /// cannot launch dozens of core + Python worker trees simultaneously. The
 /// permit is released before the test body runs, so streaming, cancellation,

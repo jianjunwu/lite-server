@@ -2,7 +2,7 @@ use super::scanner::matches_patterns;
 use crate::error::AppError;
 use crate::registry::ModelRegistry;
 use crate::worker::WorkerManager;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -33,6 +33,50 @@ impl From<notify::EventKind> for WatchEventKind {
             notify::EventKind::Modify(_) => WatchEventKind::Modify,
             notify::EventKind::Remove(_) => WatchEventKind::Remove,
             _ => WatchEventKind::Other,
+        }
+    }
+}
+
+/// Remove bytecode for changed Python sources before their workers respawn.
+/// CPython validates caches by whole-second source mtime and size, so a rapid
+/// same-length edit can otherwise execute the old code after a real reload.
+fn invalidate_python_bytecode(changed: &[String]) {
+    for source in changed.iter().map(Path::new) {
+        if source.extension().and_then(|ext| ext.to_str()) != Some("py") {
+            continue;
+        }
+        let (Some(parent), Some(stem)) = (
+            source.parent(),
+            source.file_stem().and_then(|name| name.to_str()),
+        ) else {
+            continue;
+        };
+        let cache_dir = parent.join("__pycache__");
+        // Do not follow a cache-directory symlink outside the model tree.
+        if !std::fs::symlink_metadata(&cache_dir)
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let prefix = format!("{stem}.");
+        let Ok(entries) = std::fs::read_dir(cache_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(&prefix) && (name.ends_with(".pyc") || name.ends_with(".pyo")) {
+                if let Err(error) = std::fs::remove_file(entry.path()) {
+                    warn!(
+                        "Hot reload: failed to remove stale bytecode {}: {}",
+                        entry.path().display(),
+                        error
+                    );
+                }
+            }
         }
     }
 }
@@ -257,6 +301,7 @@ pub(super) async fn process_watch_events(
                 );
             } else {
                 info!("Hot reload: reloading {} version {}", name, version);
+                invalidate_python_bytecode(&changed);
                 if let Err(e) = worker_manager.reload_model(&name, Some(&version)).await {
                     warn!("Hot reload failed for {} version {}: {}", name, version, e);
                 }

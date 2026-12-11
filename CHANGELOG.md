@@ -57,6 +57,8 @@ and scheduling correctness fixes.
   rather than the active version's.
 - Rust route warmup honors each route's declared methods and its configured
   timeout, including after worker respawn.
+- Hot reload invalidates bytecode for changed Python sources before worker
+  restart, so same-second, same-length edits cannot execute stale code.
 - Rust and Python benchmark aggregation preserves sub-millisecond measurement
   windows instead of rounding them away.
 

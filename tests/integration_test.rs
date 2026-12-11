@@ -2410,7 +2410,9 @@ class TestAPI(LitAPI):
 
     // Modify the model (x * 2 → x * 3)
     let modified = original.replace("x * 2", "x * 3");
-    tokio::fs::write(&model_py, modified).await.unwrap();
+    // Keep mtime and size unchanged: a restarted worker must not reuse stale
+    // bytecode for a rapid same-length source edit.
+    common::server_harness::write_preserving_mtime(&model_py, &modified);
 
     // Poll until hot reload picks up the change (no fixed sleep)
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
