@@ -18,7 +18,7 @@
 mod common;
 
 use common::server_harness::{RunningServer, ServerConfig, TestDir};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -1673,8 +1673,8 @@ async fn test_audit_stream_p10_capacity_429() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_audit_stream_p10_capacity_429_grpc_counts_stream_rejected() {
-    use lite_server::proto::liteserver::StreamInferRequest;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
+    use lite_server::proto::liteserver::StreamInferRequest;
     use std::collections::HashMap;
 
     let server = boot_server_grpc(
@@ -1886,8 +1886,8 @@ async fn grpc_tcp_channel(grpc_url: &str) -> tonic::transport::Channel {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_audit_stream_grpc_server_streaming_parity() {
-    use lite_server::proto::liteserver::StreamInferRequest;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
+    use lite_server::proto::liteserver::StreamInferRequest;
     use std::collections::HashMap;
 
     let shared = shared_ens_stream().await;
@@ -1944,7 +1944,7 @@ async fn test_audit_stream_grpc_server_streaming_parity() {
 #[tokio::test]
 async fn test_audit_stream_grpc_bidi_json_aggregation() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-    use lite_server::proto::liteserver::{BidiChunk, BidiData, BidiOpen, bidi_chunk};
+    use lite_server::proto::liteserver::{bidi_chunk, BidiChunk, BidiData, BidiOpen};
 
     let server = boot_server_grpc(&["ens_agg", "pre_agg", "tail"], "").await;
     server.wait_models_ready(&["ens_agg"]).await;
@@ -4140,8 +4140,8 @@ async fn test_audit_stream_e5_autoload_timeout_504() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_audit_stream_e5_stream_timeout_grpc_deadline_exceeded() {
-    use lite_server::proto::liteserver::StreamInferRequest;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
+    use lite_server::proto::liteserver::StreamInferRequest;
     use std::collections::HashMap;
 
     let server = boot_server_grpc(&["ens_e5_stream", "pre", "tail_slow"], "").await;
@@ -4809,8 +4809,8 @@ async fn test_audit_mimo_r19_reserved_namespace_400() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_audit_mimo_grpc_lsbe1_container() {
-    use lite_server::proto::liteserver::InferRequest;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
+    use lite_server::proto::liteserver::InferRequest;
 
     let server = boot_server_grpc(&["echo", "ens_mimo", "pre"], "").await;
     server.wait_models_ready(&["ens_mimo"]).await;
@@ -5013,8 +5013,8 @@ async fn test_audit_e7_multisink_envelope_response() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_audit_e7_multisink_grpc_lsbe1_response() {
-    use lite_server::proto::liteserver::InferRequest;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
+    use lite_server::proto::liteserver::InferRequest;
 
     let server = boot_server_grpc(&["ens_multisink", "pre", "pre_5xx", "vis_enc"], "").await;
     server.wait_models_ready(&["ens_multisink"]).await;
@@ -5135,8 +5135,8 @@ async fn test_audit_e8_dag_selection_http_header() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_audit_e8_dag_selection_grpc_metadata() {
-    use lite_server::proto::liteserver::InferRequest;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
+    use lite_server::proto::liteserver::InferRequest;
 
     let server = boot_server_grpc(&["echo", "ens_dags", "pre"], "").await;
     server.wait_models_ready(&["ens_dags"]).await;
@@ -5388,8 +5388,8 @@ async fn test_audit_d41_nested_unknown_set_names_ref() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_audit_d41_grpc_body_selection() {
-    use lite_server::proto::liteserver::InferRequest;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
+    use lite_server::proto::liteserver::InferRequest;
 
     let server = boot_server_grpc(&["echo", "ens_dags_sel", "pre"], "").await;
     server.wait_models_ready(&["ens_dags_sel"]).await;
@@ -5420,8 +5420,8 @@ async fn test_audit_d41_grpc_body_selection() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_audit_d41_batch_dags_form() {
-    use lite_server::proto::liteserver::BatchInferRequest;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
+    use lite_server::proto::liteserver::BatchInferRequest;
 
     let server = boot_server_grpc(&["echo", "ens_dags", "ens_dags_sel", "pre"], "").await;
     server
@@ -5640,7 +5640,7 @@ async fn test_audit_d41_ws_multi_frame_array_root_rejected() {
 #[tokio::test]
 async fn test_audit_d41_grpc_bidi_body_routing() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-    use lite_server::proto::liteserver::{BidiChunk, BidiOpen, bidi_chunk};
+    use lite_server::proto::liteserver::{bidi_chunk, BidiChunk, BidiOpen};
 
     let server = boot_server_grpc(&["ens_dags_stream_sel", "pre", "tail"], "").await;
     server.wait_models_ready(&["ens_dags_stream_sel"]).await;
@@ -5701,7 +5701,7 @@ async fn test_audit_d41_grpc_bidi_body_routing() {
 #[tokio::test]
 async fn test_audit_d41_grpc_bidi_multi_frame_array_root_rejected() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-    use lite_server::proto::liteserver::{BidiChunk, BidiData, BidiOpen, bidi_chunk};
+    use lite_server::proto::liteserver::{bidi_chunk, BidiChunk, BidiData, BidiOpen};
 
     let server = boot_server_grpc(&["echo", "ens_dags_sel", "pre"], "").await;
     server.wait_models_ready(&["ens_dags_sel"]).await;

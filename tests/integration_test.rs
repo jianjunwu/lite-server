@@ -1,648 +1,46 @@
 // Test and benchmark code may use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
+mod common;
+#[path = "common/integration_harness.rs"]
+mod integration_harness;
+#[path = "common/integration_models.rs"]
+mod integration_models;
+
+use common::server_harness::{
+    lite_server_bin, project_root, python_bin, RunningServer, ServerConfig, TestDir,
+};
+use integration_harness::{
+    boot_core_server, boot_stream_server, kill_repo_worker, repo_worker_pid, send_signal,
+    shared_readonly_server, uds_sse_post, unique_uds_path, wait_for_pid_gone,
+    wait_for_repo_worker_pid,
+};
+use integration_models::{
+    write_bidi_model, write_binary_submodel, write_core_models, write_h2_bidi_model, write_model,
+    write_openai_compat_model, write_shutdown_stream_models, write_slow_decoupled_model,
+    write_slow_model, write_slow_setup_model, write_slow_submodel, write_submodel,
+    write_triton_binary_echo_model, write_triton_binary_split_model, KSERVE_E2E_HEAD,
+    KSERVE_E2E_TAIL,
+};
 use serde_json::{json, Value};
-use serial_test::serial;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use tokio::time::sleep;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-//
-// Helpers
-//
-
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn lite_server_bin() -> std::path::PathBuf {
-    project_root().join("target/debug/lite-server-core")
-}
-
-/// Hand out a monotonically-unique TCP port for a dedicated-server test.
-///
-/// The 19000-19999 block belongs exclusively to this integration binary, and
-/// the counter makes each allocation unique within its process. The file-level
-/// parallel runner starts only one process for this target, so a sibling target
-/// can never allocate from this block.
-///
-/// `kill_stale_on_port` pre-emptively `SIGKILL`s any `lite-server` holding the
-/// port. Disjoint target blocks ensure this can only find a stale server from
-/// a previous crashed run of this target, never a sibling target's live server.
-/// Without that ownership, concurrent cleanup could kill a server mid-test and,
-/// depending on timing, hang the runner with no FAILED line.
-fn next_test_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    // Block 19000-19999: above every fixed port still baked into server_yaml
-    // literals (18020-18391) and below the macOS/Linux ephemeral ranges. The
-    // block is wide because the allocator-uniqueness pins at the bottom of
-    // this file draw ~770 numbers from the same counter.
-    static NEXT: AtomicU16 = AtomicU16::new(19000);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 20000, "integration port range 19000-19999 exhausted");
-    p
-}
-
-fn start_server(args: &[&str]) -> std::process::Child {
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .current_dir(project_root())
-        // Nobody reads the child's stdout: a pipe would fill its 64KB buffer
-        // and block the server on write. null also keeps the orphaned-server
-        // footprint minimal when cleanup never runs.
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        // Self-terminate when the test binary (our parent) dies — including
-        // SIGKILL, which atexit/ServerGuard cannot catch. The server watches
-        // its parent pid and runs its normal graceful shutdown (reaping python
-        // workers) once reparented to init. Test-only flag; production never
-        // sets it, so the watchdog is not even spawned there.
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-
-    for arg in args {
-        cmd.arg(arg);
-    }
-    // Test servers do I/O only (real work lives in the Python workers) —
-    // 2 tokio threads each instead of the default CPU count. With dozens of
-    // dedicated servers under full-suite parallelism this removes pure
-    // scheduling waste (a startup-time flake factor).
-    if !args.contains(&"--threads") {
-        cmd.args(["--threads", "2"]);
-    }
-
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-
-    cmd.spawn().expect("Failed to start server")
-}
-
-fn stop_server(mut child: std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-/// RAII guard that kills a dedicated server on drop — including when the test
-/// panics before an explicit `stop_server()`. Without it, a failing
-/// dedicated-server test orphans the server, which inherits the test's stderr
-/// pipe (the `2>&1 | tail` of the runner) so the pipe never sees EOF and the
-/// whole test command hangs.
-struct ServerGuard(Option<std::process::Child>);
-
-impl ServerGuard {
-    fn start(args: &[&str]) -> Self {
-        ServerGuard(Some(start_server(args)))
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            stop_server(child);
-        }
-    }
-}
-
-/// Create a self-contained model_repo in a temp directory with test_model.
-fn create_test_model_repo() -> std::path::PathBuf {
-    let tmp = std::env::temp_dir().join(format!("lite-server-test-{}", std::process::id()));
-    let model_dir = tmp.join("test_model/1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-
-    std::fs::write(
-        model_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-from lite_server.exceptions import BadRequestError
-
-
-class TestAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        value = request.get("input", 0)
-        if value is None:
-            raise BadRequestError(
-                "input must not be null", code="invalid_input", param="input")
-        return value
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-
-    std::fs::write(
-        model_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    // bin_model: unary binary passthrough — encode_response declares a
-    // non-JSON media_type and returns raw bytes; the server must forward them
-    // verbatim instead of JSON-parsing (which collapses non-JSON to `{}`).
-    let bin_dir = tmp.join("bin_model/1");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    std::fs::write(
-        bin_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-from lite_server.response import Response
-
-
-class BinAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        return bytes(range(256))
-
-    def encode_response(self, output):
-        return Response(content=output, media_type="application/octet-stream")
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        bin_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    // ord_model: multi-key JSON response. The unary JSON path re-encodes via
-    // serde_json (BTreeMap → sorted keys); byte-identity of that output is
-    // pinned by test_unary_json_response_byte_identical so the passthrough
-    // change cannot silently alter the JSON path.
-    let ord_dir = tmp.join("ord_model/1");
-    std::fs::create_dir_all(&ord_dir).unwrap();
-    std::fs::write(
-        ord_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class OrdAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        return {"z": 1, "a": 2}
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        ord_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    // raw_echo_model: accepts raw bytes requests (application/octet-stream)
-    // and echoes the byte length back as JSON — end-to-end proof that the
-    // Content-Type dispatch reaches the worker with raw bytes intact.
-    let raw_echo_dir = tmp.join("raw_echo_model/1");
-    std::fs::create_dir_all(&raw_echo_dir).unwrap();
-    std::fs::write(
-        raw_echo_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class RawEchoAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        if isinstance(request, bytes):
-            return {"raw_len": len(request)}
-        return request  # JSON path
-
-    def predict(self, x):
-        return x
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        raw_echo_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    // batch_model: max_batch_size=2 so concurrent requests aggregate into
-    // one BatchRequest. predict() records the aggregated batch size in each
-    // item's body; encode_response() gives the "bad" item its own 400 status
-    // and X-Item header.
-    let batch_dir = tmp.join("batch_model/1");
-    std::fs::create_dir_all(&batch_dir).unwrap();
-    std::fs::write(
-        batch_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-from lite_server.response import Response
-
-
-class BatchAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def batch(self, inputs):
-        return inputs
-
-    def predict(self, batched):
-        n = len(batched)
-        return [dict(item, batch_size=n) for item in batched]
-
-    def unbatch(self, output):
-        return output
-
-    def encode_response(self, output):
-        if output.get("kind") == "bad":
-            return Response(
-                content={"error": "bad item"},
-                status_code=400,
-                headers={"X-Item": "bad"},
-            )
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        batch_dir.join("config.yaml"),
-        "max_batch_size: 2\nbatch_timeout: 0.1\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    // policy_model: declares rate_limit + cors policies in config.yaml;
-    // the Rust HTTP layer enforces them per model version.
-    let policy_dir = tmp.join("policy_model/1");
-    std::fs::create_dir_all(&policy_dir).unwrap();
-    std::fs::write(
-        policy_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class PolicyAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        policy_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\npolicies:\n  rate_limit: { requests_per_minute: 3, burst: 3 }\n  cors:\n    allow_origins: [\"https://app.example.com\"]\n    allow_methods: [\"POST\"]\n    allow_headers: [\"content-type\"]\n",
-    )
-    .unwrap();
-
-    // route_model: declares @route custom routes. /status, /pets/{id}
-    // (path params), /echo (POST body). The shadow @route.post("/infer") hits a
-    // reserved leaf and must be skipped at ingest so it never shadows inference.
-    let route_dir = tmp.join("route_model/1");
-    std::fs::create_dir_all(&route_dir).unwrap();
-    std::fs::write(
-        route_dir.join("model.py"),
-        r#"from lite_server import LitAPI, route
-
-
-class RouteAPI(LitAPI):
-    def setup(self, device):
-        self.loaded = True
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-
-    @route.get("/status")
-    def status(self, ctx):
-        return {"model_loaded": self.loaded, "method": ctx.meta.method, "version": "v1"}
-
-    @route.get("/pets/{pet_id}")
-    def get_pet(self, ctx):
-        return {"pet_id": ctx.state["path_params"]["pet_id"]}
-
-    @route.post("/echo")
-    def echo(self, ctx):
-        return {"echo": ctx.request, "method": ctx.meta.method}
-
-    @route.post("/infer")  # reserved leaf → skipped at ingest (warn)
-    def shadow(self, ctx):
-        return {"shadowed": True}
-
-    @route.get("/livez")  # root probe lives at /livez — no model-namespace collision
-    def livez(self, ctx):
-        return {"alive": True}
-
-    @route.get("/models")
-    def models(self, ctx):
-        # ctx.server: live registry of the hosting server
-        return {"loaded": ctx.server.registry.list_loaded()}
-
-    @route.post("/call_test_model")
-    async def call_test_model(self, ctx):
-        # cross-model inference through ctx.server
-        out = await ctx.server.inference.infer("test_model", {"input": 7})
-        return {"test_model_out": out}
-
-    @route.post("/call_self")
-    async def call_self(self, ctx):
-        # self-inference must raise ValueError (deadlock guard)
-        out = await ctx.server.inference.infer("route_model", {"input": 7})
-        return {"self_out": out}
-
-    @route.get("/ticks")
-    def ticks(self, ctx):
-        # StreamingResponse: SSE framing by default media type
-        from lite_server.response import StreamingResponse
-
-        async def gen():
-            for n in (1, 2, 3):
-                yield {"n": n}
-
-        return StreamingResponse(content=gen(), headers={"X-Route": "ticks"})
-
-    @route.get("/download")
-    def download(self, ctx):
-        # non-SSE media type: chunk bytes pass through verbatim
-        from lite_server.response import StreamingResponse
-
-        return StreamingResponse(
-            content=iter([b"chunk1-", b"chunk2"]),
-            media_type="application/octet-stream",
-        )
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        route_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    // route_model v2: same route paths, different handler behavior — used to
-    // verify versioned /v2/models/:m/versions/:v/<tail> dispatch isolation.
-    let route_v2_dir = tmp.join("route_model/2");
-    std::fs::create_dir_all(&route_v2_dir).unwrap();
-    std::fs::write(
-        route_v2_dir.join("model.py"),
-        r#"from lite_server import LitAPI, route
-
-
-class RouteAPI(LitAPI):
-    def setup(self, device):
-        self.loaded = True
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-
-    @route.get("/status")
-    def status(self, ctx):
-        return {"model_loaded": self.loaded, "method": ctx.meta.method, "version": "v2"}
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        route_v2_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    // decoupled_model: implements predict_decoupled — pushes N chunks
-    // (N = input) then closes. Used by the gRPC DecoupledInfer integration test.
-    let decoupled_dir = tmp.join("decoupled_model/1");
-    std::fs::create_dir_all(&decoupled_dir).unwrap();
-    std::fs::write(
-        decoupled_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class DecoupledAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    async def predict_decoupled(self, data, sender):
-        # Push N chunks (N = decoded input) then close. The channel may stay
-        # open past this method's return; here we close inline.
-        for i in range(data):
-            await sender.send({"index": i})
-        await sender.close()
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        decoupled_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    // warmup_model: same logic as test_model (doubles input) but with
-    // warmup enabled — multi-sample: sample1 ×2 + sample2 ×1 = 3 dummy inferences
-    // must complete before the version becomes Ready. Proves warmup runs the
-    // real predict path (multi-sample loop) and still serves traffic afterward.
-    let warmup_dir = tmp.join("warmup_model/1");
-    std::fs::create_dir_all(warmup_dir.join("warmup")).unwrap();
-    std::fs::write(
-        warmup_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class WarmupAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        warmup_dir.join("warmup").join("input.json"),
-        "{\"input\": 5}\n",
-    )
-    .unwrap();
-    // Multi-sample: the second sample file (different input shape), iterations defaults to 1.
-    std::fs::write(
-        warmup_dir.join("warmup").join("input_batch.json"),
-        "{\"input\": [5, 6, 7]}\n",
-    )
-    .unwrap();
-    std::fs::write(
-        warmup_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\npolicies:\n  warmup:\n    enabled: true\n    samples:\n      - input_ref: warmup/input.json\n        iterations: 2\n      - input_ref: warmup/input_batch.json\n",
-    )
-    .unwrap();
-
-    // warmup_fail_model: warmup enabled but dummy_input_ref
-    // points to a missing file → run_warmup fails reading it → the version is
-    // marked Failed with last_failure, never serving.
-    let warmup_fail_dir = tmp.join("warmup_fail_model/1");
-    std::fs::create_dir_all(&warmup_fail_dir).unwrap();
-    std::fs::write(
-        warmup_fail_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class WarmupFailAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        warmup_fail_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\npolicies:\n  warmup:\n    enabled: true\n    samples:\n      - input_ref: does_not_exist.json\n",
-    )
-    .unwrap();
-
-    // ws_probe_model: reports how the worker dispatched the first WS
-    // frame — raw bytes vs parsed JSON — plus the content-type it saw in
-    // meta.headers, so tests can pin the dispatch and CT normalization.
-    let ws_probe_dir = tmp.join("ws_probe_model/1");
-    std::fs::create_dir_all(&ws_probe_dir).unwrap();
-    std::fs::write(
-        ws_probe_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-def _report(data, ctx):
-    ct = ctx.meta.headers.get("content-type", "") if ctx is not None else ""
-    if isinstance(data, bytes):
-        return {"kind": "bytes", "len": len(data), "ct": ct}
-    return {"kind": "json", "ct": ct}
-
-
-class ProbeHandler:
-    def on_open(self, initial_data, ctx=None):
-        return _report(initial_data, ctx)
-
-    def on_chunk(self, chunk):
-        return None
-
-    def on_close(self):
-        pass
-
-
-class WsProbeAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        return {"output": x}
-
-    def encode_response(self, output):
-        return output
-
-    def bidi_stream(self):
-        return ProbeHandler()
-
-    async def predict_decoupled(self, data, sender, ctx=None):
-        await sender.send(_report(data, ctx))
-        await sender.close()
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        ws_probe_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    tmp
-}
-
-/// Return a cached model_repo path (created once, reused across tests).
-fn test_model_repo() -> &'static std::path::PathBuf {
-    static REPO: OnceLock<std::path::PathBuf> = OnceLock::new();
-    REPO.get_or_init(create_test_model_repo)
-}
-
-async fn wait_for_server(port: u16, timeout_secs: u64) {
-    let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{}/health", port);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("Server did not start within {} seconds", timeout_secs);
+const MODEL: &str = "test_model";
+const ROUTE_MODEL: &str = "route_model";
+const BATCH_MODEL: &str = "batch_model";
+const DECOUPLED_MODEL: &str = "decoupled_model";
+const POLICY_MODEL: &str = "policy_model";
+
+/// Read-only shared server for callers that never load, unload, or mutate
+/// server state. Every model-loading test boots its own port-0 server.
+async fn shared_base() -> String {
+    shared_readonly_server().await.http_url()
 }
 
 /// Poll until a model is ready. Returns false on timeout.
@@ -700,530 +98,66 @@ async fn unload_model(base: &str, model: &str, version: &str) {
         .await;
 }
 
-//
-// Graceful-shutdown helpers (unix)
-//
-
-/// A model whose `predict` sleeps `sleep_secs` — used to keep an RPC in-flight
-/// across a SIGTERM so drain / abort behavior is observable. `slow_model/1`
-/// doubles the input like `test_model`.
+/// Connect a tonic channel to the server's announced TCP gRPC URL.
 #[cfg(unix)]
-fn create_slow_model_repo(sleep_secs: u64) -> std::path::PathBuf {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-slow-{}-{}",
-        std::process::id(),
-        sleep_secs
-    ));
-    let model_dir = tmp.join("slow_model/1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(
-        model_dir.join("model.py"),
-        format!(
-            r#"from lite_server import LitAPI
-import time
-
-
-class SlowAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        time.sleep({secs})
-        return {{"output": x * 2}}
-
-    def encode_response(self, output):
-        return output
-"#,
-            secs = sleep_secs
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        model_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-    tmp
-}
-
-/// A model with a `bidi_stream` handler (bidi cancel test): `on_chunk`
-/// sleeps 5s so a client disconnect lands mid-processing — the reply chunk
-/// produced after the sleep is what makes the server's dead-response-stream
-/// `tx.send` fail and its cleanup run; `on_close` writes `marker` so the test
-/// can observe that the server's StreamCancel reached the worker.
-#[cfg(unix)]
-fn create_bidi_model_repo(marker: &std::path::Path) -> std::path::PathBuf {
-    let tmp = std::env::temp_dir().join(format!("lite-server-bidi-{}", std::process::id()));
-    let model_dir = tmp.join("bidi_model/1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(
-        model_dir.join("model.py"),
-        format!(
-            r#"from lite_server import LitAPI
-import time
-
-
-class BidiHandler:
-    def on_open(self, initial_data):
-        return {{"opened": True}}
-
-    def on_chunk(self, chunk):
-        time.sleep(5)
-        return {{"echo": chunk}}
-
-    def on_close(self):
-        with open("{marker}", "w") as f:
-            f.write("closed")
-
-
-class BidiAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        return {{"output": x}}
-
-    def encode_response(self, output):
-        return output
-
-    def bidi_stream(self):
-        return BidiHandler()
-"#,
-            marker = marker.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        model_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-    tmp
-}
-
-/// SIGTERM the server's MAIN process only (not its process group) so the Python
-/// worker stays alive long enough for an in-flight RPC to complete during drain.
-#[cfg(unix)]
-fn send_sigterm(child: &std::process::Child) {
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-}
-
-/// Poll until the child exits, or `timeout_secs` elapse. Returns true if it
-/// exited on its own.
-#[cfg(unix)]
-async fn wait_for_exit(child: &mut std::process::Child, timeout_secs: u64) -> bool {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return true,
-            _ => {
-                if tokio::time::Instant::now() >= deadline {
-                    return false;
-                }
-                sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
-}
-
-/// Connect a tonic channel to the server's TCP gRPC port.
-#[cfg(unix)]
-async fn grpc_tcp_channel(grpc_port: u16) -> tonic::transport::Channel {
-    tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", grpc_port))
+async fn grpc_tcp_channel(grpc_url: &str) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(grpc_url.to_string())
         .expect("grpc endpoint")
         .connect()
         .await
         .expect("grpc connect")
 }
 
-//
-// Shared server fixture — one server for most tests
-//
+/// Connect a tonic channel to a UDS path, retrying briefly until the server
+/// has bound the socket (the HTTP port being up is a hint, not a guarantee).
+#[cfg(unix)]
+async fn uds_grpc_channel(sock_path: &Path) -> tonic::transport::Channel {
+    use hyper_util::rt::TokioIo;
+    use tower::service_fn;
 
-static SHARED_SERVER: Mutex<Option<Child>> = Mutex::new(None);
-
-const SHARED_PORT: u16 = 18010;
-
-/// Kill any stale lite-server-core process listening on the given port.
-fn kill_stale_on_port(port: u16) {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{}", port)])
-        .output();
-    if let Ok(out) = output {
-        let pids = String::from_utf8_lossy(&out.stdout);
-        for pid_str in pids.lines() {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                // Verify it's our binary before killing
-                let ps = Command::new("ps")
-                    .args(["-p", &pid.to_string(), "-o", "comm="])
-                    .output();
-                if let Ok(ps_out) = ps {
-                    let comm = String::from_utf8_lossy(&ps_out.stdout);
-                    if comm.contains("lite-server") {
-                        unsafe {
-                            libc::kill(pid, libc::SIGKILL);
-                        }
-                    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let path = sock_path.to_path_buf();
+        let endpoint = tonic::transport::Endpoint::try_from("http://localhost")
+            .expect("static placeholder URI is valid");
+        match endpoint
+            .connect_with_connector(service_fn(move |_: http::Uri| {
+                let path = path.clone();
+                async move {
+                    Ok::<_, std::io::Error>(TokioIo::new(
+                        tokio::net::UnixStream::connect(&path).await?,
+                    ))
                 }
+            }))
+            .await
+        {
+            Ok(channel) => return channel,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                sleep(Duration::from_millis(200)).await;
+                continue;
             }
+            Err(e) => panic!(
+                "failed to connect gRPC over UDS {}: {}",
+                sock_path.display(),
+                e
+            ),
         }
     }
 }
 
-/// Start the shared server once. Safe to call from async context.
-async fn ensure_shared_server() {
-    // Scope the mutex guard to a block so it is dropped before we await —
-    // holding a std MutexGuard across an await risks deadlock and trips
-    // clippy::await_holding_lock.
-    let already_started = {
-        let mut guard = SHARED_SERVER.lock().unwrap();
-        if guard.is_some() {
-            true
-        } else {
-            kill_stale_on_port(SHARED_PORT);
-            let repo = test_model_repo();
-            let child = start_server(&[
-                "--port",
-                &SHARED_PORT.to_string(),
-                "--model-repo",
-                &repo.to_string_lossy(),
-                "--no-metrics",
-                "--no-grpc",
-                "--log-level",
-                "warn",
-            ]);
-            *guard = Some(child);
-            register_shared_cleanup();
-            false
-        }
-    };
-    wait_for_server(SHARED_PORT, if already_started { 10 } else { 15 }).await;
+/// Assert a socket file's permission bits (lower 9) match `mode`.
+#[cfg(unix)]
+fn assert_socket_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).unwrap_or_else(|e| panic!("stat {}: {}", path.display(), e));
+    assert_eq!(
+        meta.permissions().mode() & 0o777,
+        mode,
+        "socket {} perms mismatch",
+        path.display()
+    );
 }
-
-/// Kill the shared server (and its whole process group, Python workers
-/// included) when the test binary exits. Statics never drop, so without this
-/// hook the server is orphaned (PPID=1) and keeps holding the inherited
-/// stderr pipe — background/CI runners then never see EOF and look hung.
-/// kill_stale_on_port remains the fallback for SIGKILLed test binaries.
-fn register_shared_cleanup() {
-    #[cfg(unix)]
-    {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            extern "C" fn cleanup() {
-                // A poisoned mutex means a panic raced with us; skip and let
-                // the next run's kill_stale_on_port handle leftovers.
-                if let Ok(guard) = SHARED_SERVER.lock() {
-                    if let Some(ref child) = *guard {
-                        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                    }
-                }
-            }
-            unsafe { libc::atexit(cleanup) };
-        });
-    }
-    // Non-unix: no atexit/process-group kill — acceptable leak, these tests
-    // already depend on unix tooling (lsof in kill_stale_on_port).
-}
-
-async fn shared_base() -> String {
-    ensure_shared_server().await;
-    format!("http://127.0.0.1:{}", SHARED_PORT)
-}
-
-//
-// Shared server for the streaming lifecycle — one server for the
-// five dedicated-server tests in this file. Five separate servers (each with
-// Python workers) saturated the late-scheduled test wave and starved
-// unrelated tests' startups; one shared server with all G models removes
-// that peak without touching test parallelism.
-//
-
-static G_SERVER: Mutex<Option<Child>> = Mutex::new(None);
-const G_PORT: u16 = 18011;
-const G_METRICS_PORT: u16 = 18012;
-
-const G_EOF_PY: &str = r#"import time
-from lite_server import LitAPI
-
-
-class EofAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 1)
-
-    def predict(self, x):
-        return {"output": x}
-
-    def stream_predict(self, request):
-        for i in range(30):
-            yield {"index": i}
-            time.sleep(0.2)
-
-    def encode_response(self, output):
-        return output
-"#;
-
-const G_SLOW_PY: &str = r#"import time
-from lite_server import LitAPI
-
-
-class SlowStreamAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 1)
-
-    def predict(self, x):
-        return {"output": x}
-
-    def stream_predict(self, request):
-        for i in range(6):
-            yield {"index": i}
-            time.sleep(0.5)
-
-    def encode_response(self, output):
-        return output
-"#;
-
-const G_PRE_PY: &str = r#"from lite_server import LitAPI
-
-
-class PreAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("text", "")
-
-    def predict(self, x):
-        return {"pre": x}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-const G_TAIL_PY: &str = r#"from lite_server import LitAPI
-
-
-class TailAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("pre", "")
-
-    def predict(self, x):
-        return {"tokens": x}
-
-    def stream_predict(self, request):
-        for w in request.split():
-            yield {"token": w}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-const G_ENS_YAML: &str = r#"ensemble:
-  steps:
-    - name: pre
-      model: ens_pre
-      version: "1"
-      inputs:
-        text: "$request.text"
-    - name: tail
-      model: ens_tail
-      version: "1"
-      stream: true
-      inputs:
-        pre: "$pre.pre"
-"#;
-
-const G_GRACE_PY: &str = r#"import asyncio
-from lite_server import LitAPI
-
-
-class GraceAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        return x
-
-    async def predict_decoupled(self, data, sender):
-        async def _push():
-            for i in range(600):
-                if sender.closing:
-                    await sender.send({"final": True})
-                    await sender.close()
-                    return
-                await sender.send({"index": i})
-                await asyncio.sleep(0.5)
-        asyncio.create_task(_push())
-
-    def encode_response(self, output):
-        return output
-"#;
-
-fn create_g_test_repo() -> &'static std::path::PathBuf {
-    static REPO: OnceLock<std::path::PathBuf> = OnceLock::new();
-    REPO.get_or_init(|| {
-        let tmp = std::env::temp_dir().join(format!("lite-server-gtest-{}", std::process::id()));
-        let write_model = |name: &str, py: &str, cfg: &str| {
-            let dir = tmp.join(name).join("1");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("model.py"), py).unwrap();
-            std::fs::write(dir.join("config.yaml"), cfg).unwrap();
-        };
-        write_model(
-            "eof_model",
-            G_EOF_PY,
-            "max_batch_size: 1
-batch_timeout: 0.0
-stream: true
-accelerator: cpu
-devices: 1
-workers_per_device: 1
-",
-        );
-        write_model(
-            "stream_counted",
-            QUICK_STREAM_PY,
-            "max_batch_size: 1
-batch_timeout: 0.0
-stream: true
-accelerator: cpu
-devices: 1
-workers_per_device: 2
-max_requests: 2
-",
-        );
-        write_model(
-            "stream_legacy",
-            QUICK_STREAM_PY,
-            "max_batch_size: 1
-batch_timeout: 0.0
-stream: true
-accelerator: cpu
-devices: 1
-workers_per_device: 2
-max_requests: 2
-count_streams_toward_max_requests: false
-",
-        );
-        write_model(
-            "ens_pre",
-            G_PRE_PY,
-            "max_batch_size: 1
-batch_timeout: 0.0
-stream: false
-accelerator: cpu
-devices: 1
-workers_per_device: 1
-",
-        );
-        write_model(
-            "ens_tail",
-            G_TAIL_PY,
-            "max_batch_size: 1
-batch_timeout: 0.0
-stream: true
-accelerator: cpu
-devices: 1
-workers_per_device: 2
-max_requests: 2
-",
-        );
-        write_model(
-            "cap_model",
-            G_SLOW_PY,
-            "max_batch_size: 1
-batch_timeout: 0.0
-stream: true
-accelerator: cpu
-devices: 1
-workers_per_device: 2
-max_concurrent_streams: 2
-",
-        );
-        write_model(
-            "grace_model",
-            G_GRACE_PY,
-            "max_batch_size: 1
-batch_timeout: 0.0
-stream: true
-accelerator: cpu
-devices: 1
-workers_per_device: 1
-max_requests: 1
-recycle_stream_drain_timeout_secs: 1
-recycle_stream_grace_ms: 3000
-",
-        );
-        // Ensemble model: config.yaml only (no model.py).
-        let ens_dir = tmp.join("ens_budget_model").join("1");
-        std::fs::create_dir_all(&ens_dir).unwrap();
-        std::fs::write(ens_dir.join("config.yaml"), G_ENS_YAML).unwrap();
-        tmp
-    })
-}
-
-async fn ensure_g_server() {
-    let already_started = {
-        let mut guard = G_SERVER.lock().unwrap();
-        if guard.is_some() {
-            true
-        } else {
-            kill_stale_on_port(G_PORT);
-            kill_stale_on_port(G_METRICS_PORT);
-            let repo = create_g_test_repo();
-            let child = start_server(&[
-                "--port",
-                &G_PORT.to_string(),
-                "--metrics-port",
-                &G_METRICS_PORT.to_string(),
-                "--model-repo",
-                &repo.to_string_lossy(),
-                "--no-grpc",
-                "--log-level",
-                "warn",
-            ]);
-            *guard = Some(child);
-            false
-        }
-    };
-    wait_for_server(G_PORT, if already_started { 10 } else { 60 }).await;
-}
-
-async fn g_base() -> String {
-    ensure_g_server().await;
-    format!("http://127.0.0.1:{}", G_PORT)
-}
-
-fn g_metrics_base() -> String {
-    format!("http://127.0.0.1:{}", G_METRICS_PORT)
-}
-
-//
-// Health & Info (shared server, no state mutation)
-//
-
 #[tokio::test]
-#[serial]
 async fn test_health_endpoint() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -1237,9 +171,9 @@ async fn test_health_endpoint() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_health_probes() {
-    let base = shared_base().await;
+    let server = boot_core_server(&[]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // livez: checks nothing, always 200
@@ -1306,21 +240,11 @@ async fn test_health_probes() {
 /// /health reports not_ready with an empty model list.
 #[tokio::test]
 async fn test_readyz_503_when_no_models() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     let resp = client.get(format!("{}/readyz", base)).send().await.unwrap();
@@ -1347,9 +271,9 @@ async fn test_readyz_503_when_no_models() {
 /// Model-level health: field renamed model→name, workers carry `ejected`;
 /// /v2/models status is snake_case serde rather than Debug formatting.
 #[tokio::test]
-#[serial]
 async fn test_model_health_fields() {
-    let base = shared_base().await;
+    let server = boot_core_server(&[]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     load_model(&base, MODEL, "1").await;
 
@@ -1387,9 +311,9 @@ async fn test_model_health_fields() {
 /// so a model-namespace route with the same leaf does not shadow it and must
 /// be served (probes removed from SYSTEM_ROUTE_LEAVES).
 #[tokio::test]
-#[serial]
 async fn test_custom_route_probe_leaf_served() {
-    let base = shared_base().await;
+    let server = boot_core_server(&[]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     load_model(&base, ROUTE_MODEL, "1").await;
@@ -1411,7 +335,6 @@ async fn test_custom_route_probe_leaf_served() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_info_endpoint() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -1426,13 +349,10 @@ async fn test_info_endpoint() {
 // Model lifecycle (sequential — each test loads/unloads test_model)
 //
 
-const MODEL: &str = "test_model";
-const ROUTE_MODEL: &str = "route_model";
-
 #[tokio::test]
-#[serial]
 async fn test_model_load_ready_infer_unload() {
-    let base = shared_base().await;
+    let server = boot_core_server(&[]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // Load
@@ -1492,9 +412,9 @@ async fn test_model_load_ready_infer_unload() {
 /// outcome under `warmup.enabled: true` is itself proof the warmup succeeded
 /// — a failed dummy inference would have marked the version Failed.
 #[tokio::test]
-#[serial]
 async fn test_warmup_enabled_model_loads_and_serves() {
-    let base = shared_base().await;
+    let server = boot_core_server(&[]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     load_model(&base, "warmup_model", "1").await;
 
@@ -1526,9 +446,9 @@ async fn test_warmup_enabled_model_loads_and_serves() {
 /// Failed with `last_failure`, never serving. The load returns an error and
 /// the model stays not-ready.
 #[tokio::test]
-#[serial]
 async fn test_warmup_failure_marks_version_failed() {
-    let base = shared_base().await;
+    let server = boot_core_server(&[]).await;
+    let base = server.http_url();
     // pool_max_idle_per_host(0): the 5s never-ready wait below idles the
     // pooled connection right into the server's 5s h1 keepalive reap → the
     // next request can race the FIN and eat a RST. Dial fresh per request.
@@ -1591,12 +511,10 @@ async fn test_warmup_failure_marks_version_failed() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_model_list_versions() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, MODEL, "1").await;
 
     let resp = client
         .get(format!("{}/v2/models/{}/versions", base, MODEL))
@@ -1607,17 +525,13 @@ async fn test_model_list_versions() {
     let body: Value = resp.json().await.unwrap();
     let versions = body["versions"].as_array().unwrap();
     assert!(versions.iter().any(|v| v["version"] == "1"));
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_model_infer_versioned() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, MODEL, "1").await;
 
     let resp = client
         .post(format!("{}/v2/models/{}/versions/1/infer", base, MODEL))
@@ -1628,8 +542,6 @@ async fn test_model_infer_versioned() {
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["output"], 14);
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 //
@@ -1637,12 +549,10 @@ async fn test_model_infer_versioned() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_status() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["route_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, ROUTE_MODEL, "1").await;
 
     let resp = client
         .get(format!("{}/v2/models/{}/status", base, ROUTE_MODEL))
@@ -1653,17 +563,13 @@ async fn test_custom_route_status() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["model_loaded"], true);
     assert_eq!(body["method"], "GET");
-
-    unload_model(&base, ROUTE_MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_path_params() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["route_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, ROUTE_MODEL, "1").await;
 
     let resp = client
         .get(format!("{}/v2/models/{}/pets/123", base, ROUTE_MODEL))
@@ -1673,17 +579,13 @@ async fn test_custom_route_path_params() {
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["pet_id"], "123");
-
-    unload_model(&base, ROUTE_MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_post_body_and_method() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["route_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, ROUTE_MODEL, "1").await;
 
     let resp = client
         .post(format!("{}/v2/models/{}/echo", base, ROUTE_MODEL))
@@ -1695,20 +597,16 @@ async fn test_custom_route_post_body_and_method() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["echo"], json!({"hello": "world"}));
     assert_eq!(body["method"], "POST");
-
-    unload_model(&base, ROUTE_MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_reserved_leaf_does_not_shadow_inference() {
     // route_model declares @route.post("/infer") — a reserved leaf. It is
     // skipped at ingest, so /infer must still run real inference, not the
     // custom handler.
-    let base = shared_base().await;
+    let server = boot_core_server(&["route_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, ROUTE_MODEL, "1").await;
 
     let resp = client
         .post(format!("{}/v2/models/{}/infer", base, ROUTE_MODEL))
@@ -1723,17 +621,13 @@ async fn test_custom_route_reserved_leaf_does_not_shadow_inference() {
         body.get("shadowed").is_none(),
         "custom /infer must not shadow"
     );
-
-    unload_model(&base, ROUTE_MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_unknown_tail_404() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["route_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, ROUTE_MODEL, "1").await;
 
     let resp = client
         .get(format!("{}/v2/models/{}/no-such-route", base, ROUTE_MODEL))
@@ -1741,17 +635,13 @@ async fn test_custom_route_unknown_tail_404() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404);
-
-    unload_model(&base, ROUTE_MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_wrong_method_405() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["route_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, ROUTE_MODEL, "1").await;
 
     // /status is GET-only → POST must return 405 (not 404).
     let resp = client
@@ -1760,16 +650,14 @@ async fn test_custom_route_wrong_method_405() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 405);
-
-    unload_model(&base, ROUTE_MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_multi_version_isolation() {
     // v1 and v2 declare /status with different handlers. Versioned paths must
     // dispatch to each version's own handler (RouteTable keyed by version).
-    let base = shared_base().await;
+    let server = boot_core_server(&[]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     load_model(&base, ROUTE_MODEL, "1").await;
@@ -1804,11 +692,11 @@ async fn test_custom_route_multi_version_isolation() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_ctx_server_registry() {
     // ctx.server.registry.list_loaded() queries the hosting server live
     // (worker → loopback HTTP GET /v2/models).
-    let base = shared_base().await;
+    let server = boot_core_server(&[]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     load_model(&base, ROUTE_MODEL, "1").await;
@@ -1832,15 +720,12 @@ async fn test_custom_route_ctx_server_registry() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_ctx_server_cross_model_infer() {
     // ctx.server.inference.infer() runs inference on a *different* model via
     // loopback HTTP POST /v2/models/:m/infer.
-    let base = shared_base().await;
+    let server = boot_core_server(&["test_model", "route_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, MODEL, "1").await;
-    load_model(&base, ROUTE_MODEL, "1").await;
 
     let resp = client
         .post(format!(
@@ -1854,20 +739,15 @@ async fn test_custom_route_ctx_server_cross_model_infer() {
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["test_model_out"]["output"], 14);
-
-    unload_model(&base, ROUTE_MODEL, "1").await;
-    unload_model(&base, MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_ctx_server_self_infer_rejected() {
     // infer() back into the handler's own model+version must raise ValueError
     // (deadlock guard) → handler failure → structured 500.
-    let base = shared_base().await;
+    let server = boot_core_server(&["route_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, ROUTE_MODEL, "1").await;
 
     let resp = client
         .post(format!("{}/v2/models/{}/call_self", base, ROUTE_MODEL))
@@ -1876,20 +756,16 @@ async fn test_custom_route_ctx_server_self_infer_rejected() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 500);
-
-    unload_model(&base, ROUTE_MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_custom_route_streaming() {
     // StreamingResponse from a @route handler: the default media
     // type frames each chunk as one SSE event; other media types pass chunk
     // bytes through verbatim.
-    let base = shared_base().await;
+    let server = boot_core_server(&["route_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, ROUTE_MODEL, "1").await;
 
     let resp = client
         .get(format!("{}/v2/models/{}/ticks", base, ROUTE_MODEL))
@@ -1923,18 +799,15 @@ async fn test_custom_route_streaming() {
     );
     let body = resp.text().await.unwrap();
     assert_eq!(body, "chunk1-chunk2");
-
-    unload_model(&base, ROUTE_MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_model_repository_index() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // Load a model first so the index is non-empty
-    load_model(&base, MODEL, "1").await;
 
     let resp = client
         .post(format!("{}/v2/repository/index", base))
@@ -1949,23 +822,17 @@ async fn test_model_repository_index() {
         .or_else(|| body["models"].as_array())
         .expect("expected array or {models: [...]}");
     assert!(!models.is_empty(), "repository index should not be empty");
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 //
 // Batch aggregation: per-item status codes / headers must stay independent
 //
 
-const BATCH_MODEL: &str = "batch_model";
-const DECOUPLED_MODEL: &str = "decoupled_model";
-
 #[tokio::test]
-#[serial]
 async fn test_batch_aggregation_per_item_status_and_headers() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["batch_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, BATCH_MODEL, "1").await;
 
     // Fire two concurrent requests — with max_batch_size=2 and
     // batch_timeout=0.1 they aggregate into ONE BatchRequest.
@@ -1998,8 +865,6 @@ async fn test_batch_aggregation_per_item_status_and_headers() {
 
     let bad_body: Value = bad_resp.json().await.unwrap();
     assert_eq!(bad_body["error"], "bad item");
-
-    unload_model(&base, BATCH_MODEL, "1").await;
 }
 
 //
@@ -2010,32 +875,18 @@ async fn test_batch_aggregation_per_item_status_and_headers() {
 /// client advertises `accept-encoding: gzip`; SSE streams are excluded
 /// (compression would break per-event flush); WS upgrade is unaffected.
 #[tokio::test]
-#[serial]
 async fn test_http_response_compression() {
     use futures::{SinkExt, StreamExt};
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-http-gzip-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: {}\n  metrics_port: 18092\n  log_level: warn\n  compression: true\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\n",
-            http_port,
-            grpc_port,
-            repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .host("0.0.0.0")
+        .extra_server_yaml("  compression: true\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
     // no_gzip: reqwest must not transparently decompress — we inspect the raw
@@ -2102,7 +953,7 @@ async fn test_http_response_compression() {
     );
 
     // 3. WS handshake and streaming are unaffected.
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/{}/stream", http_port, MODEL);
+    let ws_url = server.ws_url(&format!("/v2/models/{MODEL}/stream"));
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect failed");
@@ -2119,7 +970,6 @@ async fn test_http_response_compression() {
     let _ = ws.close(None).await;
 
     unload_model(&base, MODEL, "1").await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -2131,96 +981,25 @@ async fn test_http_response_compression() {
 // drives the worker, the grpc.health.v1 Health RPC answers, and the socket
 // file carries the configured permission bits.
 
-#[cfg(unix)]
-fn unique_uds_path(label: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(
-        "/tmp/lite-server-grpc-uds-{}-{}-{}.sock",
-        std::process::id(),
-        label,
-        n
-    )
-}
-
-/// Connect a tonic channel to a UDS path, retrying briefly until the server
-/// has bound the socket (the HTTP port being up is a hint, not a guarantee).
-#[cfg(unix)]
-async fn uds_grpc_channel(sock_path: &str) -> tonic::transport::Channel {
-    use hyper_util::rt::TokioIo;
-    use tower::service_fn;
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let path = sock_path.to_string();
-        let endpoint = tonic::transport::Endpoint::try_from("http://localhost")
-            .expect("static placeholder URI is valid");
-        match endpoint
-            .connect_with_connector(service_fn(move |_: http::Uri| {
-                let path = path.clone();
-                async move {
-                    Ok::<_, std::io::Error>(TokioIo::new(
-                        tokio::net::UnixStream::connect(&path).await?,
-                    ))
-                }
-            }))
-            .await
-        {
-            Ok(channel) => return channel,
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-            Err(e) => panic!("failed to connect gRPC over UDS {}: {}", sock_path, e),
-        }
-    }
-}
-
-/// Assert a socket file's permission bits (lower 9) match `mode`.
-#[cfg(unix)]
-fn assert_socket_mode(path: &str, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).unwrap_or_else(|e| panic!("stat {}: {}", path, e));
-    assert_eq!(
-        meta.permissions().mode() & 0o777,
-        mode,
-        "socket {} perms mismatch",
-        path
-    );
-}
-
 /// gRPC `grpc.host: unix:/path` drives Infer + Health over the socket, and the
 /// default inference-socket permission is 0o666.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_grpc_uds_infer_health_default_mode() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port(); // parsed but unused for bind (UDS)
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-grpc-uds-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let sock = unique_uds_path("default");
-    let _ = std::fs::remove_file(&sock);
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  grpc_port: {}\n  metrics_port: 18096\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\n  host: unix:{}\nmodel_repository:\n  path: {}\n",
-            http_port, grpc_port, sock, repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let sock = unique_uds_path(&dir, "default");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .extra_grpc_yaml(format!("  host: unix:{}\n", sock.display()))
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
     let channel = uds_grpc_channel(&sock).await;
@@ -2266,35 +1045,25 @@ async fn test_grpc_uds_infer_health_default_mode() {
 
     unload_model(&base, MODEL, "1").await;
     let _ = std::fs::remove_file(&sock);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 /// A custom `grpc.socket_mode` is applied to the UDS (432 = 0o660).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_grpc_uds_custom_socket_mode() {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-grpc-uds-mode-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let sock = unique_uds_path("mode");
-    let _ = std::fs::remove_file(&sock);
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {}\n  grpc_port: {}\n  metrics_port: 18099\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\n  host: unix:{}\n  socket_mode: 432\nmodel_repository:\n  path: {}\n",
-            http_port, grpc_port, sock, repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
+    let dir = TestDir::with_label("core");
+    let sock = unique_uds_path(&dir, "mode");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let _server = ServerConfig::new(&repo)
+        .grpc(true)
+        .extra_grpc_yaml(format!(
+            "  host: unix:{}\n  socket_mode: 432\n",
+            sock.display()
+        ))
+        .threads(2)
+        .start_in(dir)
+        .await;
 
     // Connecting + a Health round-trip proves the socket is live; no model is
     // loaded here, so the overall status is NOT_SERVING (we only require Ok).
@@ -2310,7 +1079,6 @@ async fn test_grpc_uds_custom_socket_mode() {
     assert_socket_mode(&sock, 0o660); // 432 decimal = 0o660
 
     let _ = std::fs::remove_file(&sock);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -2321,39 +1089,25 @@ async fn test_grpc_uds_custom_socket_mode() {
 /// `serve_with_shutdown` drains in-flight RPCs), then the server self-exits.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_grpc_graceful_shutdown_drains_inflight() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = create_slow_model_repo(2);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-p42-drain-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18212\n  graceful_timeout: 10.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let mut child = start_server(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("slow");
+    let repo = dir.join("repo");
+    write_slow_model(&repo, 2, 1);
+    let mut server = ServerConfig::new(&repo)
+        .extra_server_yaml("  graceful_timeout: 10.0\n")
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "slow_model", "1").await;
 
     // Fire a gRPC Infer (2s predict), then SIGTERM mid-flight. The server must
     // drain the in-flight RPC so the client still gets 42.
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let infer_handle = tokio::spawn(async move {
         let mut client = LiteServerClient::new(channel);
         client
@@ -2368,7 +1122,7 @@ async fn test_grpc_graceful_shutdown_drains_inflight() {
             .await
     });
     sleep(Duration::from_millis(400)).await; // let predict start
-    send_sigterm(&child);
+    send_signal(&server, libc::SIGTERM);
 
     let got = tokio::time::timeout(Duration::from_secs(20), infer_handle)
         .await
@@ -2384,18 +1138,15 @@ async fn test_grpc_graceful_shutdown_drains_inflight() {
         body
     );
 
-    let exited = wait_for_exit(&mut child, 20).await;
-    if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    let exited = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(20))
+        .await
+        .is_some();
     assert!(
         exited,
         "server must self-exit after draining in-flight gRPC"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Timeout → abort (both HTTP + gRPC): when graceful_timeout(2s) <
@@ -2403,14 +1154,11 @@ async fn test_grpc_graceful_shutdown_drains_inflight() {
 /// well before 30s instead of waiting for the slow RPC to finish.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_graceful_shutdown_aborts_inflight_after_timeout() {
     for use_grpc in [false, true] {
-        let http_port = next_test_port();
-        let grpc_port = next_test_port();
-        kill_stale_on_port(http_port);
-        kill_stale_on_port(grpc_port);
-        let repo = create_slow_model_repo(30);
+        let dir = TestDir::with_label("slow");
+        let repo = dir.join("repo");
+        write_slow_model(&repo, 30, 1);
         // End-to-end exit time = server abort (graceful_timeout=2s) + queue drain
         // fallback (unload_grace inherits server.timeout=5s) + worker SIGKILL escalation
         // (worker_kill_timeout) — narrow the model's kill timeout to 3s, so the whole run is ≪ 30s.
@@ -2418,31 +1166,19 @@ async fn test_graceful_shutdown_aborts_inflight_after_timeout() {
         let mut cfg_text = std::fs::read_to_string(&model_cfg).unwrap();
         cfg_text.push_str("worker_kill_timeout: 3\n");
         std::fs::write(&model_cfg, cfg_text).unwrap();
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "lite-server-p42-abort-{}-{}",
-            std::process::id(),
-            use_grpc
-        ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let server_yaml = tmp_dir.join("server.yaml");
-        std::fs::write(
-            &server_yaml,
-            format!(
-                "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18213\n  graceful_timeout: 2.0\n  shutdown_stream_grace_ms: 0\n  timeout: 5.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-                http_port = http_port,
-                grpc_port = grpc_port,
-                repo = repo.to_string_lossy()
-            ),
-        )
-        .unwrap();
-        let mut child = start_server(&["--config", &server_yaml.to_string_lossy()]);
-        wait_for_server(http_port, 60).await;
-        let base = format!("http://127.0.0.1:{}", http_port);
+        let mut server = ServerConfig::new(&repo)
+            .timeout(5.0)
+            .extra_server_yaml("  graceful_timeout: 2.0\n  shutdown_stream_grace_ms: 0\n")
+            .grpc(true)
+            .threads(2)
+            .start_in(dir)
+            .await;
+        let base = server.http_url();
         load_model(&base, "slow_model", "1").await;
 
         // A 30s slow inference is in flight (the result does not matter — after abort it must fail/be cut).
         let inflight = if use_grpc {
-            let channel = grpc_tcp_channel(grpc_port).await;
+            let channel = grpc_tcp_channel(&server.grpc_url()).await;
             tokio::spawn(async move {
                 use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
                 use lite_server::proto::liteserver::InferRequest;
@@ -2471,13 +1207,13 @@ async fn test_graceful_shutdown_aborts_inflight_after_timeout() {
         sleep(Duration::from_secs(1)).await; // the RPC is already executing inside the worker
 
         let sigterm_at = std::time::Instant::now();
-        send_sigterm(&child);
-        let exited = wait_for_exit(&mut child, 15).await;
+        send_signal(&server, libc::SIGTERM);
+        let exited = server
+            .guard_mut()
+            .wait_for_exit(Duration::from_secs(15))
+            .await
+            .is_some();
         let elapsed = sigterm_at.elapsed();
-        if !exited {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         let _ = inflight.await;
         assert!(
             exited,
@@ -2489,9 +1225,6 @@ async fn test_graceful_shutdown_aborts_inflight_after_timeout() {
             "{}: abort 须远早于 30s RPC 完成点退出,实际 {elapsed:?}",
             if use_grpc { "gRPC" } else { "HTTP" }
         );
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        let _ = std::fs::remove_dir_all(&repo);
     }
 }
 
@@ -2503,37 +1236,24 @@ async fn test_graceful_shutdown_aborts_inflight_after_timeout() {
 /// against those coupled timeouts is racy.)
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_grpc_shutdown_rejects_new_rpcs() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = create_slow_model_repo(5); // keeps the server in drain mode
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-p42-reject-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18222\n  timeout: 30.0\n  graceful_timeout: 12.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let mut child = start_server(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("slow");
+    let repo = dir.join("repo");
+    write_slow_model(&repo, 5, 1); // keeps the server in drain mode
+    let mut server = ServerConfig::new(&repo)
+        .timeout(30.0)
+        .extra_server_yaml("  graceful_timeout: 12.0\n")
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "slow_model", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     // In-flight Infer #1 (5s predict) keeps the server in drain mode.
     let chan1 = channel.clone();
     let infer1 = tokio::spawn(async move {
@@ -2550,7 +1270,7 @@ async fn test_grpc_shutdown_rejects_new_rpcs() {
             .await
     });
     sleep(Duration::from_millis(400)).await; // let predict start
-    send_sigterm(&child);
+    send_signal(&server, libc::SIGTERM);
     sleep(Duration::from_millis(2500)).await; // drain mode + GOAWAY propagated
 
     // NEW Infer #2 after the signal must be rejected (no new streams accepted).
@@ -2584,15 +1304,12 @@ async fn test_grpc_shutdown_rejects_new_rpcs() {
         "drained in-flight Infer must complete (21 -> 42)"
     );
 
-    let exited = wait_for_exit(&mut child, 20).await;
-    if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    let exited = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(20))
+        .await
+        .is_some();
     assert!(exited, "server must self-exit after drain");
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Once SIGTERM arrives, /readyz stops returning 200 within a short
@@ -2600,30 +1317,17 @@ async fn test_grpc_shutdown_rejects_new_rpcs() {
 /// connection-refused (listener stopped) — so the LB drains it.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_shutdown_health_goes_unavailable() {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-p42-drainflag-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18232\n  graceful_timeout: 8.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let mut child = start_server(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let mut server = ServerConfig::new(&repo)
+        .extra_server_yaml("  graceful_timeout: 8.0\n")
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
     let client = reqwest::Client::new();
@@ -2637,7 +1341,7 @@ async fn test_shutdown_health_goes_unavailable() {
         200
     );
 
-    send_sigterm(&child);
+    send_signal(&server, libc::SIGTERM);
 
     // readyz must stop returning 200 within the drain window — 503 (draining
     // flag) or connection-refused (listener stopped) both count as drained from the LB.
@@ -2655,14 +1359,12 @@ async fn test_shutdown_health_goes_unavailable() {
     }
     assert!(unavailable, "readyz must become unavailable after SIGTERM");
 
-    let exited = wait_for_exit(&mut child, 15).await;
-    if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    let exited = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(15))
+        .await
+        .is_some();
     assert!(exited, "server must self-exit after drain");
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -2670,12 +1372,10 @@ async fn test_shutdown_health_goes_unavailable() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_sse_streaming() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, MODEL, "1").await;
 
     // SSE endpoint expects POST with streaming response
     let resp = client
@@ -2712,8 +1412,6 @@ async fn test_sse_streaming() {
         "SSE response should contain data frames: {}",
         body
     );
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 //
@@ -2721,12 +1419,10 @@ async fn test_sse_streaming() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_http_sse_decoupled_pushes_chunks_then_done() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["decoupled_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, DECOUPLED_MODEL, "1").await;
 
     // POST to the decoupled SSE endpoint. decoupled_model with input=3
     // pushes 3 chunks ({"index": 0..2}) then [DONE].
@@ -2776,8 +1472,6 @@ async fn test_http_sse_decoupled_pushes_chunks_then_done() {
         "terminal event must be [DONE]; got: {}",
         data_lines[3]
     );
-
-    unload_model(&base, DECOUPLED_MODEL, "1").await;
 }
 
 //
@@ -2785,17 +1479,14 @@ async fn test_http_sse_decoupled_pushes_chunks_then_done() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_websocket_streaming() {
     use futures::SinkExt;
     use futures::StreamExt;
     use tokio_tungstenite::connect_async;
 
-    let base = shared_base().await;
+    let server = boot_core_server(&["test_model"]).await;
 
-    load_model(&base, MODEL, "1").await;
-
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/{}/stream", SHARED_PORT, MODEL);
+    let ws_url = server.ws_url(&format!("/v2/models/{MODEL}/stream"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("WS connect failed");
 
     // Send inference request as text (JSON)
@@ -2833,27 +1524,19 @@ async fn test_websocket_streaming() {
 
     assert!(got_response, "WS did not receive a response");
     let _ = ws.close(None).await;
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// WS decoupled streaming: first Text frame payload → worker pushes N
 /// Binary chunks + {"done":true} (model-driven lifetime).
 #[tokio::test]
-#[serial]
 async fn test_http_ws_decoupled_pushes_chunks_then_done() {
     use futures::SinkExt;
     use futures::StreamExt;
     use tokio_tungstenite::connect_async;
 
-    let base = shared_base().await;
+    let server = boot_core_server(&["decoupled_model"]).await;
 
-    load_model(&base, DECOUPLED_MODEL, "1").await;
-
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/{}/decoupled-stream",
-        SHARED_PORT, DECOUPLED_MODEL
-    );
+    let ws_url = server.ws_url(&format!("/v2/models/{DECOUPLED_MODEL}/decoupled-stream"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("WS connect failed");
 
     // First frame = request payload (input=3 → worker pushes 3 chunks).
@@ -2892,23 +1575,19 @@ async fn test_http_ws_decoupled_pushes_chunks_then_done() {
         msgs[3], "txt:{\"done\":true}",
         "terminal frame must be Done"
     );
-
-    unload_model(&base, DECOUPLED_MODEL, "1").await;
 }
 
 /// WS bidi: client sends first Text frame + 2 Binary frames; the bidi reader
 /// forwards them to the worker as chunks, and the stream completes normally.
 #[tokio::test]
-#[serial]
 async fn test_ws_bidi_binary_forwarding() {
     use futures::SinkExt;
     use futures::StreamExt;
     use tokio_tungstenite::connect_async;
 
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
 
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/{}/stream", SHARED_PORT, MODEL);
+    let ws_url = server.ws_url(&format!("/v2/models/{MODEL}/stream"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("WS connect failed");
 
     // First frame: JSON payload (legacy).
@@ -2952,23 +1631,19 @@ async fn test_ws_bidi_binary_forwarding() {
         "WS bidi: expected terminal frame after binary chunks"
     );
     let _ = ws.close(None).await;
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// WS bidi: app-level `{"type":"close"}` gracefully ends the input side;
 /// the output side continues and the terminal Done frame still arrives.
 #[tokio::test]
-#[serial]
 async fn test_ws_bidi_app_level_close() {
     use futures::SinkExt;
     use futures::StreamExt;
     use tokio_tungstenite::connect_async;
 
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
 
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/{}/stream", SHARED_PORT, MODEL);
+    let ws_url = server.ws_url(&format!("/v2/models/{MODEL}/stream"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("WS connect failed");
 
     // First frame: JSON payload.
@@ -3007,24 +1682,20 @@ async fn test_ws_bidi_app_level_close() {
         "WS bidi close: expected terminal frame after app-level close"
     );
     let _ = ws.close(None).await;
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// WS bidi: an unknown Text control frame after the first frame triggers a
 /// protocol error — the server sends `{"error":"unknown control frame"}` and
 /// closes the connection.
 #[tokio::test]
-#[serial]
 async fn test_ws_bidi_unknown_control_frame() {
     use futures::SinkExt;
     use futures::StreamExt;
     use tokio_tungstenite::connect_async;
 
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
 
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/{}/stream", SHARED_PORT, MODEL);
+    let ws_url = server.ws_url(&format!("/v2/models/{MODEL}/stream"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("WS connect failed");
 
     // First frame: JSON payload.
@@ -3063,8 +1734,6 @@ async fn test_ws_bidi_unknown_control_frame() {
         "WS bidi: expected error frame after unknown control frame"
     );
     let _ = ws.close(None).await;
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 //
@@ -3130,16 +1799,11 @@ async fn ws_binary_first_frame_probe(ws_url: &str, ct: Option<&str>) -> Value {
 /// rejected with {"error":"invalid JSON"} then close — the legacy path is
 /// byte-identical to 0.8.2.
 #[tokio::test]
-#[serial]
 async fn test_ws_first_frame_text_invalid_json_rejected() {
     use futures::{SinkExt, StreamExt};
-    let base = shared_base().await;
-    load_model(&base, "ws_probe_model", "1").await;
+    let server = boot_core_server(&["ws_probe_model"]).await;
 
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ws_probe_model/stream",
-        SHARED_PORT
-    );
+    let ws_url = server.ws_url("/v2/models/ws_probe_model/stream");
     let mut ws = ws_connect_with_ct(&ws_url, None).await;
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
         "this is not json".to_string(),
@@ -3171,21 +1835,15 @@ async fn test_ws_first_frame_text_invalid_json_rejected() {
     }
     assert!(got_error, "expected invalid-JSON error frame");
     let _ = ws.close(None).await;
-    unload_model(&base, "ws_probe_model", "1").await;
 }
 
 /// Binary first frame + missing upgrade CT → raw bytes to the
 /// worker with content-type injected as application/octet-stream.
 #[tokio::test]
-#[serial]
 async fn test_ws_first_frame_binary_missing_ct_injected() {
-    let base = shared_base().await;
-    load_model(&base, "ws_probe_model", "1").await;
+    let server = boot_core_server(&["ws_probe_model"]).await;
 
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ws_probe_model/stream",
-        SHARED_PORT
-    );
+    let ws_url = server.ws_url("/v2/models/ws_probe_model/stream");
     let v = ws_binary_first_frame_probe(&ws_url, None).await;
     assert_eq!(v["kind"], "bytes", "Binary first frame must dispatch raw");
     assert_eq!(v["len"], 3, "all 3 bytes must arrive");
@@ -3193,45 +1851,31 @@ async fn test_ws_first_frame_binary_missing_ct_injected() {
         v["ct"], "application/octet-stream",
         "missing CT must be injected as octet-stream"
     );
-
-    unload_model(&base, "ws_probe_model", "1").await;
 }
 
 /// Binary first frame + non-JSON CT → CT preserved as payload
 /// metadata for the model.
 #[tokio::test]
-#[serial]
 async fn test_ws_first_frame_binary_non_json_ct_preserved() {
-    let base = shared_base().await;
-    load_model(&base, "ws_probe_model", "1").await;
+    let server = boot_core_server(&["ws_probe_model"]).await;
 
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ws_probe_model/stream",
-        SHARED_PORT
-    );
+    let ws_url = server.ws_url("/v2/models/ws_probe_model/stream");
     let v = ws_binary_first_frame_probe(&ws_url, Some("image/png")).await;
     assert_eq!(v["kind"], "bytes");
     assert_eq!(
         v["ct"], "image/png",
         "non-JSON CT must pass through to the worker"
     );
-
-    unload_model(&base, "ws_probe_model", "1").await;
 }
 
 /// Pin: Binary first frame + JSON CT is contradictory —
 /// frame type wins and the CT is rewritten to octet-stream (0.8.2 parsed
 /// such frames as JSON; this is the documented behavior change).
 #[tokio::test]
-#[serial]
 async fn test_ws_first_frame_binary_json_ct_rewritten() {
-    let base = shared_base().await;
-    load_model(&base, "ws_probe_model", "1").await;
+    let server = boot_core_server(&["ws_probe_model"]).await;
 
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ws_probe_model/stream",
-        SHARED_PORT
-    );
+    let ws_url = server.ws_url("/v2/models/ws_probe_model/stream");
     // Binary frame carrying non-UTF8 bytes + a JSON upgrade CT: 0.8.2 lossy-
     // decoded and rejected it; now the frame type wins and it stays raw.
     let v = ws_binary_first_frame_probe(&ws_url, Some("application/json")).await;
@@ -3240,22 +1884,15 @@ async fn test_ws_first_frame_binary_json_ct_rewritten() {
         v["ct"], "application/octet-stream",
         "JSON CT must be rewritten to octet-stream"
     );
-
-    unload_model(&base, "ws_probe_model", "1").await;
 }
 
 /// Decoupled WS shares handle_ws_stream — the missing-CT injection
 /// must behave identically on /decoupled-stream.
 #[tokio::test]
-#[serial]
 async fn test_ws_decoupled_first_frame_binary_missing_ct_injected() {
-    let base = shared_base().await;
-    load_model(&base, "ws_probe_model", "1").await;
+    let server = boot_core_server(&["ws_probe_model"]).await;
 
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ws_probe_model/decoupled-stream",
-        SHARED_PORT
-    );
+    let ws_url = server.ws_url("/v2/models/ws_probe_model/decoupled-stream");
     let v = ws_binary_first_frame_probe(&ws_url, None).await;
     assert_eq!(
         v["kind"], "bytes",
@@ -3263,26 +1900,17 @@ async fn test_ws_decoupled_first_frame_binary_missing_ct_injected() {
     );
     assert_eq!(v["len"], 3);
     assert_eq!(v["ct"], "application/octet-stream");
-
-    unload_model(&base, "ws_probe_model", "1").await;
 }
 
 /// Decoupled WS — JSON CT rewrite parity with /stream.
 #[tokio::test]
-#[serial]
 async fn test_ws_decoupled_first_frame_binary_json_ct_rewritten() {
-    let base = shared_base().await;
-    load_model(&base, "ws_probe_model", "1").await;
+    let server = boot_core_server(&["ws_probe_model"]).await;
 
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v2/models/ws_probe_model/decoupled-stream",
-        SHARED_PORT
-    );
+    let ws_url = server.ws_url("/v2/models/ws_probe_model/decoupled-stream");
     let v = ws_binary_first_frame_probe(&ws_url, Some("application/json")).await;
     assert_eq!(v["kind"], "bytes");
     assert_eq!(v["ct"], "application/octet-stream");
-
-    unload_model(&base, "ws_probe_model", "1").await;
 }
 
 //
@@ -3290,34 +1918,23 @@ async fn test_ws_decoupled_first_frame_binary_json_ct_rewritten() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_metrics_endpoint() {
-    let port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(port);
-    kill_stale_on_port(metrics_port);
-    let repo = test_model_repo();
-    let server = start_server(&[
-        "--port",
-        &port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-
-    wait_for_server(port, 15).await;
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .metrics(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
 
     let client = reqwest::Client::new();
 
     // Load a model so metrics have content
-    load_model(&format!("http://127.0.0.1:{}", port), "test_model", "1").await;
+    load_model(&server.http_url(), "test_model", "1").await;
 
     let resp = client
-        .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
+        .get(format!("{}/metrics", server.metrics_url().unwrap()))
         .send()
         .await
         .unwrap();
@@ -3325,7 +1942,7 @@ async fn test_metrics_endpoint() {
     let body = resp.text().await.unwrap();
     assert!(body.contains("liteserver"), "metrics body: {}", body);
 
-    stop_server(server);
+    drop(server);
 }
 
 //
@@ -3333,7 +1950,6 @@ async fn test_metrics_endpoint() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_error_response_format() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -3373,7 +1989,6 @@ async fn test_error_response_format() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_observability_headers_on_success() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -3404,7 +2019,6 @@ async fn test_observability_headers_on_success() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_x_client_request_id_propagation() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -3430,13 +2044,12 @@ async fn test_x_client_request_id_propagation() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_infer_error_response_has_code_and_param() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // Load model first so the model route is active
-    load_model(&base, MODEL, "1").await;
 
     // test_model raises BadRequestError(code="invalid_input", param="input")
     // for null input — verifies the full Python → Rust → client chain.
@@ -3463,12 +2076,9 @@ async fn test_infer_error_response_has_code_and_param() {
     assert_eq!(err["message"], "input must not be null");
     assert_eq!(err["code"], "invalid_input");
     assert_eq!(err["param"], "input");
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 #[tokio::test]
-#[serial]
 async fn test_unknown_route_standardized_404() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -3488,7 +2098,6 @@ async fn test_unknown_route_standardized_404() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_method_not_allowed_standardized_405() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -3509,7 +2118,6 @@ async fn test_method_not_allowed_standardized_405() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_malformed_json_standardized_400() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -3536,26 +2144,15 @@ async fn test_malformed_json_standardized_400() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_sse_rate_limit_returns_429() {
     // Dedicated server: the rate-limit bucket is shared across tests on the
     // shared server (key model:/predict, burst=3), so a fresh process gives a
     // deterministic starting bucket.
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port, 15).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     load_model(&base, POLICY_MODEL, "1").await;
 
@@ -3596,12 +2193,10 @@ async fn test_sse_rate_limit_returns_429() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_sse_response_carries_cors_headers() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["policy_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-
-    load_model(&base, POLICY_MODEL, "1").await;
 
     // SSE success path must carry CORS headers (cors_middleware attaches ACAO
     // when the request Origin is allowed, including the stream-start response).
@@ -3627,24 +2222,19 @@ async fn test_sse_response_carries_cors_headers() {
         .await
         .expect("SSE response body did not close within 15s")
         .unwrap();
-
-    unload_model(&base, POLICY_MODEL, "1").await;
 }
 
 //
 // OPTIONS preflight (CORS) on inference routes — covers
 //
 
-const POLICY_MODEL: &str = "policy_model";
-
 #[tokio::test]
-#[serial]
 async fn test_inference_options_preflight_all_routes() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["policy_model", "test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // policy_model declares Cors(allow_origins=["https://app.example.com"]).
-    load_model(&base, POLICY_MODEL, "1").await;
 
     // All four inference routes (incl. the two versioned ones) must answer
     // a CORS preflight (OPTIONS + Origin + ACRM) with 204 + ACAO. Preflight
@@ -3678,7 +2268,6 @@ async fn test_inference_options_preflight_all_routes() {
     }
 
     // A model WITHOUT a Cors declaration answers OPTIONS with 405.
-    load_model(&base, MODEL, "1").await;
     let resp = client
         .request(
             reqwest::Method::OPTIONS,
@@ -3688,9 +2277,6 @@ async fn test_inference_options_preflight_all_routes() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 405);
-
-    unload_model(&base, POLICY_MODEL, "1").await;
-    unload_model(&base, MODEL, "1").await;
 }
 
 //
@@ -3698,25 +2284,14 @@ async fn test_inference_options_preflight_all_routes() {
 //
 
 #[tokio::test]
-#[serial]
 async fn test_infer_cors_success_and_rate_limit_error() {
     // Dedicated server: policy_model's rate-limit bucket (burst=3) is shared
     // across tests on the shared server, so a fresh process gives a clean bucket.
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port, 15).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     load_model(&base, POLICY_MODEL, "1").await;
 
@@ -3788,7 +2363,6 @@ async fn test_infer_cors_success_and_rate_limit_error() {
 //
 
 #[tokio::test]
-#[serial]
 #[ignore] // flaky on CI: filesystem watcher timeout on macOS runners
 async fn test_hot_reload() {
     let original = r#"from lite_server import LitAPI
@@ -3808,13 +2382,9 @@ class TestAPI(LitAPI):
         return output
 "#;
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-hotreload-{}", std::process::id()));
-    let repo_src = test_model_repo().clone();
-    let repo_dst = tmp_dir.join("model_repo");
-
-    tokio::fs::create_dir_all(&repo_dst).await.unwrap();
-    copy_dir_recursive(&repo_src, &repo_dst).await.unwrap();
+    let dir = TestDir::with_label("hotreload");
+    let repo_dst = dir.join("repo");
+    write_core_models(&repo_dst);
 
     // Enable hot reload in config
     let config_yaml = repo_dst.join("test_model/1/config.yaml");
@@ -3822,22 +2392,8 @@ class TestAPI(LitAPI):
 
     let model_py = repo_dst.join("test_model/1/model.py");
     tokio::fs::write(&model_py, original).await.unwrap();
-
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let server = start_server(&[
-        "--port",
-        &port.to_string(),
-        "--model-repo",
-        &repo_dst.to_string_lossy(),
-        "--no-metrics",
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-
-    wait_for_server(port, 15).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo_dst).threads(2).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // Load and verify initial behavior (x * 2)
@@ -3879,9 +2435,6 @@ class TestAPI(LitAPI):
         reloaded,
         "hot reload did not pick up model change within 30s"
     );
-
-    stop_server(server);
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
 //
@@ -3895,7 +2448,6 @@ class TestAPI(LitAPI):
 /// and would also produce the new output, so output alone can't
 /// distinguish the paths).
 #[tokio::test]
-#[serial]
 #[ignore] // flaky on CI: filesystem watcher timeout on macOS runners
 async fn test_hot_reload_on_file_changed_hook_avoids_restart() {
     let model_py = r#"import os
@@ -3931,9 +2483,9 @@ class TestAPI(LitAPI):
         return output
 "#;
 
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-fchanged-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let version_dir = tmp_dir.join("test_model").join("1");
+    let dir = TestDir::with_label("fchanged");
+    let repo = dir.join("repo");
+    let version_dir = repo.join("test_model").join("1");
     std::fs::create_dir_all(&version_dir).unwrap();
     std::fs::write(version_dir.join("model.py"), model_py).unwrap();
     std::fs::write(version_dir.join("mult.txt"), "2\n").unwrap();
@@ -3941,22 +2493,8 @@ class TestAPI(LitAPI):
         version_dir.join("config.yaml"),
         "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\nhot_reload: true\nhot_reload_patterns: [\"*.txt\"]\n",
     ).unwrap();
-
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let server = start_server(&[
-        "--port",
-        &port.to_string(),
-        "--model-repo",
-        &tmp_dir.to_string_lossy(),
-        "--no-metrics",
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-
-    wait_for_server(port, 15).await;
-    let base = format!("http://127.0.0.1:{}", port);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     load_model(&base, "test_model", "1").await;
@@ -4004,29 +2542,6 @@ class TestAPI(LitAPI):
         refreshed,
         "on_file_changed hook did not pick up mult.txt change within 30s"
     );
-
-    stop_server(server);
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-}
-
-//
-// Helpers
-//
-
-async fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    tokio::fs::create_dir_all(dst).await?;
-    let mut entries = tokio::fs::read_dir(src).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        let file_type = entry.file_type().await?;
-        if file_type.is_dir() {
-            Box::pin(copy_dir_recursive(&src_path, &dst_path)).await?;
-        } else {
-            tokio::fs::copy(&src_path, &dst_path).await?;
-        }
-    }
-    Ok(())
 }
 
 //
@@ -4038,7 +2553,6 @@ async fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std
 /// carries batch_size=2. Previously, gRPC sent each request directly to a worker
 /// via client.send(), bypassing the queue, so both would report batch_size=1.
 #[tokio::test]
-#[serial]
 async fn test_grpc_infer_aggregates_into_batch() {
     use bytes::Bytes;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
@@ -4046,27 +2560,18 @@ async fn test_grpc_infer_aggregates_into_batch() {
     use std::collections::HashMap;
 
     // Dedicated server WITH gRPC enabled (the shared server runs --no-grpc).
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, BATCH_MODEL, "1").await;
 
-    let client = LiteServerClient::connect(format!("http://127.0.0.1:{}", grpc_port))
+    let client = LiteServerClient::connect(server.grpc_url())
         .await
         .expect("gRPC client must connect");
 
@@ -4108,34 +2613,24 @@ async fn test_grpc_infer_aggregates_into_batch() {
 /// chunks then closes): the client receives N `is_final=false` data frames
 /// followed by one terminal `is_final=true` frame, in order.
 #[tokio::test]
-#[serial]
 async fn test_grpc_decoupled_infer_pushes_chunks_then_final() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::DecoupledInferRequest;
     use std::collections::HashMap;
 
     // Dedicated server WITH gRPC (shared server runs --no-grpc).
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, DECOUPLED_MODEL, "1").await;
 
-    let mut client = LiteServerClient::connect(format!("http://127.0.0.1:{}", grpc_port))
+    let mut client = LiteServerClient::connect(server.grpc_url())
         .await
         .expect("gRPC client must connect");
 
@@ -4181,33 +2676,22 @@ async fn test_grpc_decoupled_infer_pushes_chunks_then_final() {
 /// returns `FailedPrecondition` (worker emits a structured not_implemented
 /// error; Rust maps error_type→FailedPrecondition).
 #[tokio::test]
-#[serial]
 async fn test_grpc_decoupled_infer_not_implemented_is_failed_precondition() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::DecoupledInferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
-    let mut client = LiteServerClient::connect(format!("http://127.0.0.1:{}", grpc_port))
+    let mut client = LiteServerClient::connect(server.grpc_url())
         .await
         .expect("gRPC client must connect");
 
@@ -4245,76 +2729,28 @@ async fn test_grpc_decoupled_infer_not_implemented_is_failed_precondition() {
 // Rust-side disconnect reclamation + idle timeout e2e
 //
 
-/// Slow decoupled model fixture: 100ms between chunks, 50 chunks total (~5s).
-fn write_slow_decoupled_repo(repo: &std::path::Path) {
-    let dir = repo.join("slow_decoupled/1");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("model.py"),
-        r#"from lite_server import LitAPI
-import asyncio
-
-
-class SlowDecoupledAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 50)
-
-    async def predict_decoupled(self, data, sender):
-        for i in range(data):
-            await asyncio.sleep(0.1)
-            await sender.send({"index": i})
-        await sender.close()
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-}
-
 /// The Rust client disconnects mid-stream → the worker sender becomes invalid + the channel is
 /// reclaimed. Observable assertion: after disconnect the worker is not stuck pushing orphans — a
 /// subsequent decoupled request for the same model completes normally.
 #[tokio::test]
-#[serial]
 async fn test_grpc_decoupled_client_disconnect_reclaims_stream() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::DecoupledInferRequest;
     use std::collections::HashMap;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
+    write_slow_decoupled_model(&repo);
 
-    let repo = std::env::temp_dir().join(format!("lite-server-p9disc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
-    write_slow_decoupled_repo(&repo);
-
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "slow_decoupled", "1").await;
 
-    let mut client = LiteServerClient::connect(format!("http://127.0.0.1:{}", grpc_port))
+    let mut client = LiteServerClient::connect(server.grpc_url())
         .await
         .expect("gRPC client must connect");
 
@@ -4369,25 +2805,18 @@ async fn test_grpc_decoupled_client_disconnect_reclaims_stream() {
     assert_eq!(frames, 4, "second stream must complete 3 chunks + final");
 
     unload_model(&base, "slow_decoupled", "1").await;
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// idle timeout → server closes the stream: the model pushes no chunk for 30s, with
 /// decoupled_idle_timeout_secs=1 → the stream is reclaimed and ends well before 30s.
 #[tokio::test]
-#[serial]
 async fn test_grpc_decoupled_idle_timeout_closes_stream() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::DecoupledInferRequest;
     use std::collections::HashMap;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
-    let repo = std::env::temp_dir().join(format!("lite-server-p9idle-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let test_dir = TestDir::with_label("repo");
+    let repo = test_dir.join("repo");
     // A model that never pushes: it closes only after sleeping 30s.
     let dir = repo.join("never_push/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -4413,27 +2842,17 @@ class NeverPushAPI(LitAPI):
     )
     .unwrap();
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-p9idle-yaml-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18374\n  timeout: 30.0\n  decoupled_idle_timeout_secs: 1.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .timeout(30.0)
+        .extra_server_yaml("  decoupled_idle_timeout_secs: 1.0\n")
+        .grpc(true)
+        .threads(2)
+        .start_in(test_dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "never_push", "1").await;
 
-    let mut client = LiteServerClient::connect(format!("http://127.0.0.1:{}", grpc_port))
+    let mut client = LiteServerClient::connect(server.grpc_url())
         .await
         .expect("gRPC client must connect");
 
@@ -4473,8 +2892,6 @@ class NeverPushAPI(LitAPI):
     );
 
     unload_model(&base, "never_push", "1").await;
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -4485,37 +2902,24 @@ class NeverPushAPI(LitAPI):
 /// liteserver_requests_total (no protocol label, sharing the count with HTTP),
 /// and exposes the GIE-semantics gauges (default namespace `liteserver`).
 #[tokio::test]
-#[serial]
 async fn test_grpc_infer_records_request_metrics() {
     use bytes::Bytes;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .metrics(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
-    let mut client = LiteServerClient::connect(format!("http://127.0.0.1:{}", grpc_port))
+    let mut client = LiteServerClient::connect(server.grpc_url())
         .await
         .expect("gRPC client must connect");
 
@@ -4547,7 +2951,7 @@ async fn test_grpc_infer_records_request_metrics() {
     assert_eq!(err.code(), tonic::Code::NotFound);
 
     let body = reqwest::Client::new()
-        .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
+        .get(format!("{}/metrics", server.metrics_url().unwrap()))
         .send()
         .await
         .unwrap()
@@ -4602,38 +3006,25 @@ async fn test_grpc_infer_records_request_metrics() {
 /// Error paths (model missing) echo as well — covering the full chain of
 /// interceptor→RequestContext→handler exit injection (a unit test calling the handler directly bypasses the interceptor).
 #[tokio::test]
-#[serial]
 async fn test_grpc_infer_echoes_request_id() {
     use bytes::Bytes;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
     use tonic::Request;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .metrics(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
-    let mut client = LiteServerClient::connect(format!("http://127.0.0.1:{}", grpc_port))
+    let mut client = LiteServerClient::connect(server.grpc_url())
         .await
         .expect("gRPC client must connect");
 
@@ -4701,41 +3092,28 @@ async fn test_grpc_infer_echoes_request_id() {
 /// policy_model declares rate_limit rpm=3 burst=3. Four consecutive gRPC infer calls: the first
 /// 3 pass, and the 4th gets ResourceExhausted + retry-after.
 #[tokio::test]
-#[serial]
 async fn test_grpc_infer_rate_limit_returns_resource_exhausted() {
     use bytes::Bytes;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .metrics(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "policy_model", "1").await;
     assert!(
         wait_model_ready(&base, "policy_model", 20).await,
         "policy_model must become ready"
     );
 
-    let mut client = LiteServerClient::connect(format!("http://127.0.0.1:{}", grpc_port))
+    let mut client = LiteServerClient::connect(server.grpc_url())
         .await
         .expect("gRPC client must connect");
 
@@ -4789,26 +3167,17 @@ async fn test_grpc_health_service() {
     use tonic_health::pb::HealthCheckRequest;
 
     // Dedicated server WITH gRPC enabled (the shared server runs --no-grpc).
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
 
-    let channel = tonic::transport::Endpoint::new(format!("http://127.0.0.1:{}", grpc_port))
+    let channel = tonic::transport::Endpoint::new(server.grpc_url())
         .expect("valid gRPC address")
         .connect()
         .await
@@ -4901,38 +3270,25 @@ async fn test_grpc_health_service() {
 /// With `grpc.response_compression: true` and a gzip-capable client, unary
 /// Infer responses must be gzip-compressed (`grpc-encoding: gzip`).
 #[tokio::test]
-#[serial]
 async fn test_grpc_response_compression_gzip() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
     use tonic::codec::CompressionEncoding;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-grpc-gzip-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: {}\n  metrics_port: 18082\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\n  response_compression: true\nmodel_repository:\n  path: {}\n",
-            http_port,
-            grpc_port,
-            repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .host("0.0.0.0")
+        .grpc(true)
+        .extra_grpc_yaml("  response_compression: true\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
-    let channel = tonic::transport::Endpoint::new(format!("http://127.0.0.1:{}", grpc_port))
+    let channel = tonic::transport::Endpoint::new(server.grpc_url())
         .expect("valid gRPC address")
         .connect()
         .await
@@ -4960,7 +3316,6 @@ async fn test_grpc_response_compression_gzip() {
     );
 
     unload_model(&base, MODEL, "1").await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -4975,32 +3330,20 @@ async fn test_grpc_http2_keepalive_assembly_smoke() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-grpc-keepalive-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: {}\n  metrics_port: 18083\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\n  http2_keepalive_interval_secs: 1\n  http2_keepalive_timeout_secs: 2\nmodel_repository:\n  path: {}\n",
-            http_port,
-            grpc_port,
-            repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .host("0.0.0.0")
+        .grpc(true)
+        .extra_grpc_yaml("  http2_keepalive_interval_secs: 1\n  http2_keepalive_timeout_secs: 2\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
-    let channel = tonic::transport::Endpoint::new(format!("http://127.0.0.1:{}", grpc_port))
+    let channel = tonic::transport::Endpoint::new(server.grpc_url())
         .expect("valid gRPC address")
         .connect()
         .await
@@ -5026,40 +3369,6 @@ async fn test_grpc_http2_keepalive_assembly_smoke() {
     );
 
     unload_model(&base, MODEL, "1").await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-}
-
-/// Write a sub-model whose predict() sleeps 1.5s, returning {"out": x}.
-fn write_slow_submodel(repo: &std::path::Path, name: &str) {
-    let dir = repo.join(format!("{}/1", name));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("model.py"),
-        r#"import time
-from lite_server import LitAPI
-
-
-class SlowAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        time.sleep(1.5)
-        return {"out": x.get("x", 0) if isinstance(x, dict) else x}
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
 }
 
 /// A 3-step serial ensemble (a→b→c), each step sleeping 1.5s, runs ~4.5s total.
@@ -5068,13 +3377,9 @@ class SlowAPI(LitAPI):
 /// because no single step exceeds it. Previously there was no outer bound, so
 /// the chain completed successfully (~4.5s, HTTP 200).
 #[tokio::test]
-#[serial]
 async fn test_ensemble_total_timeout_bounds_serial_layers() {
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-ensemble-timeout-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_slow_submodel(&repo, "a");
     write_slow_submodel(&repo, "b");
     write_slow_submodel(&repo, "c");
@@ -5104,23 +3409,12 @@ ensemble:
 "#,
     )
     .unwrap();
-
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--timeout",
-        "2.0",
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .timeout(2.0)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
 
     // Preload sub-models so execute_step skips auto-load; the timeout must
     // come from serial step accumulation, not worker spawn latency.
@@ -5149,8 +3443,6 @@ ensemble:
         "ensemble must abort within the total budget (~2s), took {:?}",
         elapsed
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 //
@@ -5159,62 +3451,19 @@ ensemble:
 // queue (ensemble models have no workers).
 //
 
-/// Write a fast sub-model whose `predict` returns immediately. `predict_body`
-/// is the indented body of `def predict(self, x):` (must return a dict with an
-/// `out` key so the ensemble DAG can chain `$<step>.out`).
-fn write_submodel(repo: &std::path::Path, name: &str, predict_body: &str) {
-    let dir = repo.join(format!("{}/1", name));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("model.py"),
-        format!(
-            r#"from lite_server import LitAPI
-
-
-class SubAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-{body}
-
-    def encode_response(self, output):
-        return output
-"#,
-            body = predict_body,
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-}
-
 /// gRPC Infer on an ensemble model walks the DAG: a parallel recall layer
 /// (`recall_a` ∥ `recall_b`, both echoing request.x) feeds a serial `merge`
 /// step (sums the two outputs). request {x:5} → {out:10}. Exercises both the
 /// parallel layer and serial dependency edges over gRPC, matching HTTP.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_grpc_ensemble_infer_walks_dag() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
-    let repo =
-        std::env::temp_dir().join(format!("lite-server-grpc-ensemble-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     // echo sub-model: echoes request.x as {"out": x}.
     write_submodel(
         &repo,
@@ -5255,31 +3504,18 @@ ensemble:
     )
     .unwrap();
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-grpc-ensemble-yaml-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18352\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .timeout(30.0)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "echo", "1").await;
     load_model(&base, "summer", "1").await;
     load_model(&base, "ensemble_model", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let resp = client
         .infer(InferRequest {
@@ -5301,9 +3537,6 @@ ensemble:
         "parallel recall (5,5) → merge sum = 10; got: {}",
         got
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 /// A malformed ensemble DAG (cycle) surfaces as a gRPC error Status, not OK and
@@ -5311,22 +3544,13 @@ ensemble:
 /// (load succeeds; the error fires at infer time) and maps through.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_grpc_ensemble_dag_error_maps_to_status() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-grpc-ensemble-cycle-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_submodel(
         &repo,
         "echo",
@@ -5354,26 +3578,13 @@ ensemble:
     )
     .unwrap();
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-grpc-ensemble-cycle-yaml-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18362\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .timeout(30.0)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     // Config validation fires at LOAD time — a cyclic
     // DAG fails load (invalid_configuration 400), the model never registers.
     // (Previously the cycle was only detected when the config was parsed at
@@ -5393,7 +3604,7 @@ ensemble:
         "cyclic DAG must fail at load time"
     );
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let result = client
         .infer(InferRequest {
@@ -5411,9 +3622,6 @@ ensemble:
         "an unloaded cyclic ensemble must surface as a gRPC error, not OK; got: {:?}",
         result.map(|r| String::from_utf8_lossy(&r.into_inner().data).to_string())
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -5424,41 +3632,26 @@ ensemble:
 //
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_access_control_admin_key_mode_both_protocols() {
     use lite_server::proto::liteserver::admin_client::AdminClient;
     use lite_server::proto::liteserver::GetInfoRequest;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
     // Empty model repo: GetInfo / list_models / health work without workers.
-    let repo = std::env::temp_dir().join(format!("lite-server-p71-empty-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-p71-yaml-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18372\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\naccess_control:\n  admin:\n    http:\n      mode: key\n      key: x-api-key\n      value: secret\n    grpc:\n      mode: key\n      key: x-token\n      value: secret\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .timeout(30.0)
+        .grpc(true)
+        .extra_yaml("access_control:\n  admin:\n    http:\n      mode: key\n      key: x-api-key\n      value: secret\n    grpc:\n      mode: key\n      key: x-token\n      value: secret\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
 
     // gRPC Admin (header "x-token"): no key → Unauthenticated, key → OK.
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut admin = AdminClient::new(channel);
     let denied = admin.get_info(GetInfoRequest {}).await;
     assert!(denied.is_err(), "gRPC Admin without key must be rejected");
@@ -5505,9 +3698,6 @@ async fn test_access_control_admin_key_mode_both_protocols() {
     // Health stays public even with admin key configured.
     let health = client.get(format!("{}/health", base)).send().await.unwrap();
     assert_eq!(health.status(), 200, "health must remain public");
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -5520,29 +3710,17 @@ async fn test_grpc_admin_load_unload_happy_path() {
     use lite_server::proto::liteserver::{
         ListModelsRequest, LoadModelRequest, ModelReadyRequest, UnloadModelRequest,
     };
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .timeout(30.0)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = test_model_repo();
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-p62-yaml-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18373\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut admin = AdminClient::new(channel);
 
     // Load (spins up a real Python worker) → poll ModelReady until ready.
@@ -5605,8 +3783,6 @@ async fn test_grpc_admin_load_unload_happy_path() {
         !models.models.iter().any(|m| m.name == MODEL),
         "unloaded model must disappear from ListModels"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 // grpc.admin_bind splits Admin onto a second server. With admin_bind set
@@ -5616,46 +3792,27 @@ async fn test_grpc_admin_load_unload_happy_path() {
 //
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_admin_bind_splits_admin_onto_udf() {
     use lite_server::proto::liteserver::admin_client::AdminClient;
     use lite_server::proto::liteserver::GetInfoRequest;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let admin_sock =
-        std::env::temp_dir().join(format!("lite-server-p72-admin-{}.sock", std::process::id()));
-    let admin_sock_str = admin_sock.to_string_lossy().into_owned();
-    let _ = std::fs::remove_file(&admin_sock);
+    let dir = TestDir::with_label("adminbind");
+    let admin_sock = unique_uds_path(&dir, "admin");
 
     // Empty model repo — only Admin GetInfo / health are exercised.
-    let repo = std::env::temp_dir().join(format!("lite-server-p72-empty-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-p72-yaml-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18392\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\n  admin_bind: unix:{sock}\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            sock = admin_sock_str,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
+    let server = ServerConfig::new(&repo)
+        .timeout(30.0)
+        .grpc(true)
+        .grpc_admin_bind(format!("unix:{}", admin_sock.display()))
+        .threads(2)
+        .start_in(dir)
+        .await;
 
     // Main TCP gRPC port: Admin RPC → UNIMPLEMENTED (Admin is NOT registered on
     // the main port once admin_bind splits it off). health stays on the main port.
-    let main_channel = grpc_tcp_channel(grpc_port).await;
+    let main_channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut main_admin = AdminClient::new(main_channel.clone());
     let main_admin_res = main_admin.get_info(GetInfoRequest {}).await;
     assert!(
@@ -5680,7 +3837,7 @@ async fn test_admin_bind_splits_admin_onto_udf() {
     );
 
     // Admin UDS: Admin RPC → OK, and the socket is owner-only 0o600.
-    let admin_channel = uds_grpc_channel(&admin_sock_str).await;
+    let admin_channel = uds_grpc_channel(&admin_sock).await;
     let mut uds_admin = AdminClient::new(admin_channel);
     let resp = uds_admin
         .get_info(GetInfoRequest {})
@@ -5688,69 +3845,27 @@ async fn test_admin_bind_splits_admin_onto_udf() {
         .expect("Admin RPC via admin_bind UDS must succeed")
         .into_inner();
     assert_eq!(resp.server, "lite-server");
-    assert_socket_mode(&admin_sock_str, 0o600);
-
-    let _ = std::fs::remove_file(&admin_sock);
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_socket_mode(&admin_sock, 0o600);
 }
 
 //
 // Parent-death self-cleanup — robust to the test binary being SIGKILLed.
-// atexit/ServerGuard cannot catch SIGKILL, so the spawned server (and its
-// python workers) must self-terminate when reparented to init. Gated by
-// LITESERVER_DIE_WITH_PARENT, which start_server sets for every test server.
+// RAII guards cannot catch SIGKILL, so the spawned server (and its Python
+// workers) must self-terminate when reparented to init.
 //
-
-/// Find the pid of a server's python worker for `model`, polling until it
-/// appears or `timeout_secs` elapse. macOS/Linux `pgrep -P` lists children.
-#[cfg(unix)]
-async fn wait_for_worker_pid(server_pid: i32, model: &str, timeout_secs: u64) -> Option<i32> {
-    let pattern = format!("lite_server.worker.inference --model-name {}", model);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        let out = Command::new("pgrep")
-            .args(["-P", &server_pid.to_string(), "-f", &pattern])
-            .output()
-            .ok()?;
-        if let Some(pid) = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .and_then(|l| l.trim().parse::<i32>().ok())
-        {
-            return Some(pid);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-}
-
-/// Poll a pid until it no longer exists (kill(pid,0) != 0) or `timeout_secs`.
-#[cfg(unix)]
-async fn wait_for_pid_gone(pid: i32, timeout_secs: u64) -> bool {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        if unsafe { libc::kill(pid, 0) } != 0 {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-}
 
 /// A server whose parent is killed must self-terminate (SIGKILL can't be caught
 /// by atexit/Drop — only a surviving child watching its parent can clean up).
 #[cfg(unix)]
 #[tokio::test]
 async fn die_with_parent_self_terminates_when_parent_killed() {
+    use common::server_harness::BoundEndpoints;
     use std::io::BufRead;
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let repo = test_model_repo().to_string_lossy().to_string();
+    let dir = TestDir::with_label("orphan");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let cfg_path = ServerConfig::new(&repo).write_yaml(&dir);
+    let bound_path = dir.join("bound.json");
     // Spawn the server under a disposable `sh` wrapper so we can SIGKILL its
     // PARENT. `exec sleep` keeps the wrapper alive under a stable pid; the
     // server's own output is discarded so the wrapper's stdout carries only
@@ -5758,10 +3873,12 @@ async fn die_with_parent_self_terminates_when_parent_killed() {
     let mut wrapper = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "{bin} serve --port {port} --model-repo {repo} --no-metrics --no-grpc --log-level warn >/dev/null 2>&1 & echo $!; exec sleep 60",
+            "{bin} serve --config {cfg} >/dev/null 2>&1 & echo $!; exec sleep 60",
             bin = lite_server_bin().display(),
+            cfg = cfg_path.display(),
         ))
         .env("LITESERVER_DIE_WITH_PARENT", "1")
+        .env("LITESERVER_BOUND_FILE", &bound_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -5774,7 +3891,29 @@ async fn die_with_parent_self_terminates_when_parent_killed() {
         reader.read_line(&mut line).expect("read server pid");
     }
     let server_pid: i32 = line.trim().parse().expect("server pid");
-    wait_for_server(port, 20).await;
+    let announce_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let endpoints = loop {
+        if let Ok(bytes) = std::fs::read(&bound_path) {
+            if let Ok(ep) = serde_json::from_slice::<BoundEndpoints>(&bytes) {
+                break ep;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < announce_deadline,
+            "server {server_pid} never announced bound endpoints"
+        );
+        sleep(Duration::from_millis(50)).await;
+    };
+    let health_url = format!("{}/health", endpoints.http_url());
+    let health_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < health_deadline {
+        if let Ok(resp) = reqwest::Client::new().get(&health_url).send().await {
+            if resp.status() == 200 {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
 
     // SIGKILL the wrapper = the server's parent.
     unsafe {
@@ -5782,7 +3921,7 @@ async fn die_with_parent_self_terminates_when_parent_killed() {
     }
     let _ = wrapper.wait();
 
-    let gone = wait_for_pid_gone(server_pid, 6).await;
+    let gone = wait_for_pid_gone(server_pid, Duration::from_secs(6)).await;
     if !gone {
         unsafe {
             libc::kill(server_pid, libc::SIGKILL);
@@ -5800,35 +3939,21 @@ async fn die_with_parent_self_terminates_when_parent_killed() {
 #[cfg(unix)]
 #[tokio::test]
 async fn worker_self_terminates_when_server_killed() {
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let repo = test_model_repo();
-    let mut server = start_server(&[
-        "--port",
-        &port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    let server_pid = server.id() as i32;
-    let base = format!("http://127.0.0.1:{}", port);
-    wait_for_server(port, 20).await;
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let mut server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
-    let worker_pid = wait_for_worker_pid(server_pid, MODEL, 10)
+    let worker_pid = wait_for_repo_worker_pid(server.repo(), MODEL, Duration::from_secs(10))
         .await
         .expect("worker process not found");
 
     // SIGKILL the server directly (not graceful) — its watchdog can't run.
-    unsafe {
-        libc::kill(server_pid, libc::SIGKILL);
-    }
-    let _ = server.wait();
+    server.guard_mut().force_kill();
 
-    let gone = wait_for_pid_gone(worker_pid, 6).await;
+    let gone = wait_for_pid_gone(worker_pid, Duration::from_secs(6)).await;
     if !gone {
         unsafe {
             libc::kill(worker_pid, libc::SIGKILL);
@@ -5840,59 +3965,6 @@ async fn worker_self_terminates_when_server_killed() {
     );
 }
 
-/// Send SIGINT to the server's main process (mirrors send_sigterm).
-#[cfg(unix)]
-fn send_sigint(child: &std::process::Child) {
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGINT);
-    }
-}
-
-/// A model whose setup() sleeps far longer than any test window, so the
-/// server stays inside the model-loading phase of startup until signaled.
-#[cfg(unix)]
-fn slow_setup_model_repo(tag: &str) -> std::path::PathBuf {
-    let repo = std::env::temp_dir().join(format!("lite-server-{tag}-{}", std::process::id()));
-    let model_dir = repo.join("slow_m").join("1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(
-        model_dir.join("model.py"),
-        "import time\nfrom lite_server import LitAPI\nclass A(LitAPI):\n  def setup(self, d): time.sleep(120)\n  def decode_request(self, r): return r\n  def predict(self, x): return x\n  def encode_response(self, o): return o\n",
-    )
-    .unwrap();
-    std::fs::write(
-        model_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-    repo
-}
-
-/// Boot config that loads every repo model (control_mode "all") on three
-/// ephemeral ports.
-#[cfg(unix)]
-fn startup_signal_config(tag: &str, repo: &std::path::Path) -> (String, u16) {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
-    let cfg_dir =
-        std::env::temp_dir().join(format!("lite-server-{tag}-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let cfg = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &cfg,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\norchestration:\n  control_mode: all\nmodel_repository:\n  path: {repo}\n",
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    (cfg.to_string_lossy().to_string(), http_port)
-}
-
 /// SIGINT while models are still loading must shut the server down cleanly.
 /// Before the main select! in run() nothing listened for signals: worker
 /// spawn + setup/warmup can take minutes (or wedge), and on the binary path
@@ -5901,24 +3973,28 @@ fn startup_signal_config(tag: &str, repo: &std::path::Path) -> (String, u16) {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigint_during_model_load_exits_cleanly() {
-    let repo = slow_setup_model_repo("sigint-startup");
-    let (cfg_arg, _http_port) = startup_signal_config("sigint-startup", &repo);
-    let mut server = start_server(&["--config", &cfg_arg]);
-    let server_pid = server.id() as i32;
+    let dir = TestDir::with_label("slowsetup");
+    let repo = dir.join("repo");
+    write_slow_setup_model(&repo);
+    let mut server = ServerConfig::new(&repo)
+        .grpc(true)
+        .control_mode("all")
+        .threads(2)
+        .spawn_in(dir)
+        .await;
 
     // Wait until the worker process exists: its setup() then sleeps 120s, so
     // the server is deterministically inside load_initial_models.
-    wait_for_worker_pid(server_pid, "slow_m", 30)
+    wait_for_repo_worker_pid(server.repo(), "slow_m", Duration::from_secs(30))
         .await
         .expect("worker process not found — server never entered model load");
 
-    send_sigint(&server);
-    let exited = wait_for_exit(&mut server, 20).await;
-    if !exited {
-        stop_server(server);
-        panic!("SIGINT during startup must terminate the server within 20s");
-    }
-    let status = server.wait().unwrap();
+    send_signal(&server, libc::SIGINT);
+    let status = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(20))
+        .await
+        .expect("SIGINT during startup must terminate the server within 20s");
     assert!(
         status.success(),
         "startup SIGINT must be a graceful exit, got {status}"
@@ -5934,7 +4010,8 @@ async fn sigint_during_model_load_exits_cleanly() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigint_during_model_load_exits_cleanly_python_embedded() {
-    let probe = Command::new("python3")
+    let python = python_bin();
+    let probe = Command::new(&python)
         .args([
             "-c",
             "from lite_server import serve; assert serve is not None",
@@ -5950,15 +4027,22 @@ async fn sigint_during_model_load_exits_cleanly_python_embedded() {
         }
     }
 
-    let repo = slow_setup_model_repo("sigint-startup-py");
-    let (cfg_arg, _http_port) = startup_signal_config("sigint-startup-py", &repo);
-    let mut cmd = Command::new("python3");
+    let dir = TestDir::with_label("slowsetup");
+    let repo = dir.join("repo");
+    write_slow_setup_model(&repo);
+    let cfg_path = ServerConfig::new(&repo)
+        .grpc(true)
+        .control_mode("all")
+        .threads(2)
+        .write_yaml(&dir);
+    let mut cmd = Command::new(&python);
     cmd.arg("-c")
         .arg(format!(
-            "from lite_server import serve; serve(config={cfg_arg:?})"
+            "from lite_server import serve\ntry:\n    serve(config={cfg_path:?})\nexcept KeyboardInterrupt:\n    pass"
         ))
         .current_dir(project_root())
         .env("PYTHONPATH", project_root().join("python"))
+        .env("LITESERVER_PYTHON", &python)
         .env("LITESERVER_DIE_WITH_PARENT", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
@@ -5968,22 +4052,24 @@ async fn sigint_during_model_load_exits_cleanly_python_embedded() {
             Ok(())
         });
     }
-    let mut server = cmd.spawn().expect("failed to spawn embedded server");
-    let server_pid = server.id() as i32;
+    let child = cmd.spawn().expect("failed to spawn embedded server");
+    let server_pid = child.id() as i32;
+    let mut guard = common::process_guard::TestServer::new(child, repo.clone());
 
-    wait_for_worker_pid(server_pid, "slow_m", 30)
+    wait_for_repo_worker_pid(&repo, "slow_m", Duration::from_secs(30))
         .await
         .expect("worker process not found — server never entered model load");
 
-    send_sigint(&server);
-    let exited = wait_for_exit(&mut server, 20).await;
-    if !exited {
-        stop_server(server);
-        panic!(
-            "SIGINT during startup must terminate an embedded server within 20s \
-             (CPython defers KeyboardInterrupt until serve() returns)"
-        );
-    }
+    let rc = unsafe { libc::kill(server_pid, libc::SIGINT) };
+    assert_eq!(rc, 0, "failed to SIGINT embedded server {server_pid}");
+    let status = guard.wait_for_exit(Duration::from_secs(20)).await.expect(
+        "SIGINT during startup must terminate an embedded server within 20s \
+             (CPython defers KeyboardInterrupt until serve() returns)",
+    );
+    assert!(
+        status.success(),
+        "embedded startup SIGINT must exit cleanly"
+    );
 }
 
 /// In PRODUCTION (no LITESERVER_DIE_WITH_PARENT), a worker must still
@@ -5995,52 +4081,28 @@ async fn sigint_during_model_load_exits_cleanly_python_embedded() {
 #[cfg(unix)]
 #[tokio::test]
 async fn worker_self_terminates_in_prod_no_env_flag() {
-    let port = next_test_port();
-    kill_stale_on_port(port);
-    let repo = test_model_repo();
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
 
-    // Inline command: identical to `start_server` EXCEPT no
-    // LITESERVER_DIE_WITH_PARENT — this is the production condition.
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--model-repo")
-        .arg(repo)
-        .arg("--no-metrics")
-        .arg("--no-grpc")
-        .arg("--log-level")
-        .arg("warn")
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    let mut server = cmd.spawn().expect("Failed to start server");
-    let server_pid = server.id() as i32;
-    let base = format!("http://127.0.0.1:{}", port);
-
-    wait_for_server(port, 20).await;
+    let mut server = ServerConfig::new(&repo)
+        .die_with_parent(false)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
-    let worker_pid = wait_for_worker_pid(server_pid, MODEL, 10)
+    let worker_pid = wait_for_repo_worker_pid(server.repo(), MODEL, Duration::from_secs(10))
         .await
         .expect("worker process not found");
 
     // SIGKILL the server directly (not graceful) — its watchdog can't run, and
     // kill_on_drop can't fire under SIGKILL. Only a worker-side parent watch
     // can clean up.
-    unsafe {
-        libc::kill(server_pid, libc::SIGKILL);
-    }
-    let _ = server.wait();
+    server.guard_mut().force_kill();
 
-    let gone = wait_for_pid_gone(worker_pid, 8).await;
+    let gone = wait_for_pid_gone(worker_pid, Duration::from_secs(8)).await;
     if !gone {
         unsafe {
             libc::kill(worker_pid, libc::SIGKILL);
@@ -6081,18 +4143,10 @@ fn worker_inference_total(body: &str, model: &str, worker_id: u32) -> u64 {
 /// both workers via least-loaded. load-threshold fallback is disabled via
 /// config so pure stickiness is observable.
 #[tokio::test]
-#[serial]
 async fn test_sequence_id_stickiness_pins_concurrent_requests_to_one_worker() {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    for p in [http_port, grpc_port, metrics_port] {
-        kill_stale_on_port(p);
-    }
-
     // 2-worker model so stickiness has somewhere to pin to.
-    let repo = std::env::temp_dir().join(format!("lite-server-p81-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     let model_dir = repo.join("sticky_model/1");
     std::fs::create_dir_all(&model_dir).unwrap();
     std::fs::write(
@@ -6123,30 +4177,14 @@ class StickyAPI(LitAPI):
 
     // Disable load-threshold fallback so a pinned worker that gets 2+ ahead
     // does not trigger power-of-two — pure stickiness is what we assert here.
-    let cfg_path =
-        std::env::temp_dir().join(format!("lite-server-p81-cfg-{}.yaml", std::process::id()));
-    std::fs::write(
-        &cfg_path,
-        "server:\n  balance_abs_threshold: 0\n  balance_rel_threshold: 0.0\n",
-    )
-    .unwrap();
-
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--config",
-        &cfg_path.to_string_lossy(),
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .extra_server_yaml("  balance_abs_threshold: 0\n  balance_rel_threshold: 0.0\n")
+        .grpc(true)
+        .metrics(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "sticky_model", "1").await;
 
     let client = reqwest::Client::new();
@@ -6173,7 +4211,7 @@ class StickyAPI(LitAPI):
     }
 
     let body = reqwest::Client::new()
-        .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
+        .get(format!("{}/metrics", server.metrics_url().unwrap()))
         .send()
         .await
         .unwrap()
@@ -6208,7 +4246,7 @@ class StickyAPI(LitAPI):
         assert_eq!(h.await.unwrap(), 200, "plain infer must succeed");
     }
     let body2 = reqwest::Client::new()
-        .get(format!("http://127.0.0.1:{}/metrics", metrics_port))
+        .get(format!("{}/metrics", server.metrics_url().unwrap()))
         .send()
         .await
         .unwrap()
@@ -6224,148 +4262,70 @@ class StickyAPI(LitAPI):
     );
 
     unload_model(&base, "sticky_model", "1").await;
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_file(&cfg_path);
 }
 
+// Port-0 listener and repository allocation
 //
-// Port allocator — collision-free ports for dedicated-server tests
-//
-//
-// `kill_stale_on_port` does a blind `libc::kill(pid, SIGKILL)` on any
-// `lite-server` process holding the port. Two tests reusing a fixed port and
-// running concurrently (a `#[serial]` test is excluded only from OTHER serial
-// tests, not from non-serial ones) cross-SIGKILL each other's live server —
-// which under default-thread parallelism surfaces as a mid-test server death
-// and, depending on timing, a hang the runner SIGKILLs with no FAILED line.
-// These tests pin the invariant that prevents that: `next_test_port()` never
-// hands the same port to two callers, concurrent or not.
 
-#[test]
-fn next_test_port_is_unique_single_threaded() {
-    let mut seen = std::collections::HashSet::new();
-    for _ in 0..256 {
-        assert!(seen.insert(next_test_port()), "allocator reused a port");
+#[tokio::test]
+async fn port_zero_servers_bind_distinct_announced_ports() {
+    let servers = futures::future::join_all((0..4).map(|_| async {
+        let dir = TestDir::with_label("ports");
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        ServerConfig::new(&repo)
+            .grpc(true)
+            .metrics(true)
+            .start_in(dir)
+            .await
+    }))
+    .await;
+    let mut ports = std::collections::HashSet::new();
+    for server in &servers {
+        let ep = server.endpoints();
+        let http = ep.http_addr().port();
+        let grpc = ep.grpc_addr().unwrap().port();
+        let metrics = ep.metrics_addr().unwrap().port();
+        for p in [http, grpc, metrics] {
+            assert_ne!(p, 0, "announced port must be bound");
+            assert!(
+                ports.insert(p),
+                "port {p} reused across concurrent port-0 servers"
+            );
+        }
     }
 }
 
-#[test]
-fn next_test_port_is_unique_under_concurrency() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::thread;
-
-    let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-    let collisions = Arc::new(AtomicUsize::new(0));
-    let handles: Vec<_> = (0..8)
-        .map(|_| {
-            let (seen, collisions) = (seen.clone(), collisions.clone());
-            thread::spawn(move || {
-                for _ in 0..64 {
-                    if !seen.lock().unwrap().insert(next_test_port()) {
-                        collisions.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            })
-        })
-        .collect();
-    for h in handles {
-        h.join().unwrap();
-    }
+#[tokio::test]
+async fn testdir_repos_are_unique_under_concurrency() {
+    let dirs: Vec<_> = (0..64).map(|_| TestDir::with_label("repo")).collect();
+    let unique: std::collections::HashSet<_> =
+        dirs.iter().map(|d| d.path().to_path_buf()).collect();
     assert_eq!(
-        collisions.load(Ordering::Relaxed),
-        0,
-        "concurrent port allocation collided — sibling tests could share a port"
+        unique.len(),
+        dirs.len(),
+        "UUID temp dirs must never collide"
     );
+    for dir in &dirs {
+        write_core_models(&dir.join("repo"));
+    }
 }
 
 //
 // per-request deadline propagation
 //
 
-/// Slow model repo with configurable worker count. A unary server-side timeout
-/// does NOT cancel the worker (it keeps running its predict), so a single-worker
-/// model serializes slow requests behind timed-out ones. Multiple workers let
-/// concurrent deadline cases run independently.
-fn create_slow_model_repo_workers(sleep_secs: u64, workers: u32) -> std::path::PathBuf {
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-sloww-{}-{}-{}",
-        std::process::id(),
-        sleep_secs,
-        workers
-    ));
-    let model_dir = tmp.join("slow_model/1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(
-        model_dir.join("model.py"),
-        format!(
-            r#"from lite_server import LitAPI
-import time
-
-
-class SlowAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        time.sleep({secs})
-        return {{"output": x * 2}}
-
-    def encode_response(self, output):
-        return output
-"#,
-            secs = sleep_secs
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        model_dir.join("config.yaml"),
-        format!(
-            "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: {workers}\n",
-            workers = workers
-        ),
-    )
-    .unwrap();
-    tmp
-}
-
-// A slow model (2s predict, 4 workers) + a short `server.timeout` exercises the
-// three unary cases end-to-end. The 4 workers let the three concurrent requests
-// run independently (a unary server timeout does not cancel the still-running
-// worker, so a 1-worker model would serialize them):
-// 1. no client header → server.timeout fallback fires (504).
-// 2. x-lite-timeout → client deadline fires, tighter than the fallback.
-// 3. x-lite-timeout → a generous client deadline lets the slow request
-//                          complete (200), proving the path is not broken.
-
 #[tokio::test]
-#[serial]
 async fn test_p_deadline_http_client_and_fallback() {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = create_slow_model_repo_workers(2, 4);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-pdeadline-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18212\n  timeout: 1.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("slow");
+    let repo = dir.join("repo");
+    write_slow_model(&repo, 2, 4);
+    let server = ServerConfig::new(&repo)
+        .timeout(1.0)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "slow_model", "1").await;
 
     let client = reqwest::Client::new();
@@ -6426,8 +4386,6 @@ async fn test_p_deadline_http_client_and_fallback() {
     assert_eq!(body["output"], 42, "slow predict result must come back");
 
     unload_model(&base, "slow_model", "1").await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// gRPC unary deadline: a short `server.timeout` (no client grpc-timeout, no
@@ -6437,37 +4395,23 @@ async fn test_p_deadline_http_client_and_fallback() {
 /// here; grpc-timeout parsing is covered by unit tests instead.)
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_p_deadline_grpc_server_timeout() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = create_slow_model_repo(5);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-pdeadline-grpc-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18212\n  timeout: 1.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("slow");
+    let repo = dir.join("repo");
+    write_slow_model(&repo, 5, 1);
+    let server = ServerConfig::new(&repo)
+        .timeout(1.0)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "slow_model", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     // No client timeout and no grpc-timeout: the client waits, so the server's
     // own 1s deadline wrap must surface DEADLINE_EXCEEDED (5s predict > 1s).
@@ -6489,8 +4433,6 @@ async fn test_p_deadline_grpc_server_timeout() {
     );
 
     unload_model(&base, "slow_model", "1").await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// `batch_infer_impl` resolves the deadline
@@ -6505,39 +4447,23 @@ async fn test_p_deadline_grpc_server_timeout() {
 /// after the worker completes).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_p_deadline_grpc_batch_infer_must_enforce_server_timeout() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::BatchInferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let repo = create_slow_model_repo(5);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-pdeadline-grpc-batch-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18213\n  timeout: 1.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("slow");
+    let repo = dir.join("repo");
+    write_slow_model(&repo, 5, 1);
+    let server = ServerConfig::new(&repo)
+        .timeout(1.0)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "slow_model", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     // No client timeout / grpc-timeout: only the server's 1s deadline can bound
     // the call. The 5s predict outlives it, so a wrapped wait must surface
@@ -6559,8 +4485,6 @@ async fn test_p_deadline_grpc_batch_infer_must_enforce_server_timeout() {
     );
 
     unload_model(&base, "slow_model", "1").await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// `bidi_stream_impl`'s cleanup block never sent
@@ -6574,37 +4498,22 @@ async fn test_p_deadline_grpc_batch_infer_must_enforce_server_timeout() {
 /// marker file. FAILS on unfixed code (no cancel → no `on_close` → no marker).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_p_flow_grpc_bidi_disconnect_propagates_cancel() {
     use lite_server::proto::liteserver as pb;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-bidi-cancel-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let marker = tmp_dir.join("cancel.marker");
-    let repo = create_bidi_model_repo(&marker);
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18214\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("bidi");
+    let marker = dir.join("cancel.marker");
+    let repo = dir.join("repo");
+    write_bidi_model(&repo, &marker);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "bidi_model", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let (req_tx, req_rx) = tokio::sync::mpsc::channel::<pb::BidiChunk>(8);
     // Pre-queue BidiOpen BEFORE the RPC: the server's handler awaits the first
@@ -6675,8 +4584,6 @@ async fn test_p_flow_grpc_bidi_disconnect_propagates_cancel() {
     );
 
     unload_model(&base, "bidi_model", "1").await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// half-close (HTTP bidi): when a gRPC bidi client ends its request
@@ -6686,24 +4593,17 @@ async fn test_p_flow_grpc_bidi_disconnect_propagates_cancel() {
 /// The fixture's `on_close` writes a marker — the test verifies it appears.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_d4_grpc_bidi_half_close_sends_close_to_worker() {
     use lite_server::proto::liteserver as pb;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-bidi-halfclose-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let marker = tmp_dir.join("halfclose.marker");
-    let model_dir = tmp_dir.join("bidi_hc/1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(
-        model_dir.join("model.py"),
-        format!(
+    let dir = TestDir::with_label("halfclose");
+    let repo = dir.join("repo");
+    let marker = dir.join("halfclose.marker");
+    write_model(
+        &repo,
+        "bidi_hc",
+        "1",
+        &format!(
             r#"from lite_server import LitAPI
 
 
@@ -6737,30 +4637,17 @@ class BidiAPI(LitAPI):
 "#,
             marker = marker.to_string_lossy()
         ),
-    )
-    .unwrap();
-    std::fs::write(
-        model_dir.join("config.yaml"),
         "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18214\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {}\n",
-            // Repository ROOT (contains <model>/<version>); model_dir is the
-            // version dir itself — parent() alone would point one level too deep.
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    );
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "bidi_hc", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let (req_tx, req_rx) = tokio::sync::mpsc::channel::<pb::BidiChunk>(8);
     req_tx
@@ -6834,7 +4721,6 @@ class BidiAPI(LitAPI):
     drop(client);
 
     unload_model(&base, "bidi_hc", "1").await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 /// Real h2 end-to-end — dedicated server (h2c prior-knowledge via
@@ -6843,21 +4729,15 @@ class BidiAPI(LitAPI):
 /// echo Data; Close → terminal Close frame + body EOF.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_h2_bidi_prior_knowledge_full_duplex() {
     use lite_server::proto::liteserver as pb;
     use lite_server::streaming::lpm;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-h2bidi-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let model_dir = tmp_dir.join("h2bidi/1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(
-        model_dir.join("model.py"),
+    let dir = TestDir::with_label("h2bidi");
+    let repo = dir.join("repo");
+    write_model(
+        &repo,
+        "h2bidi",
+        "1",
         r#"from lite_server import LitAPI
 
 
@@ -6888,25 +4768,14 @@ class BidiAPI(LitAPI):
     def bidi_stream(self):
         return BidiHandler()
 "#,
-    )
-    .unwrap();
-    std::fs::write(
-        model_dir.join("config.yaml"),
         "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18216\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {}\n",
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    );
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "h2bidi", "1").await;
 
     // h2 prior-knowledge client with a live, streamed request body.
@@ -7025,7 +4894,6 @@ class BidiAPI(LitAPI):
     }
 
     unload_model(&base, "h2bidi", "1").await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -7036,71 +4904,18 @@ class BidiAPI(LitAPI):
 /// reports how the worker dispatched the initial_data (raw bytes vs parsed
 /// JSON), so the test can assert the Rust/Python dispatch agreement.
 #[cfg(unix)]
-async fn start_h2_bidi_ct_server(tag: &str) -> (String, ServerGuard, std::path::PathBuf) {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-h2bidi-ct-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
-    let model_dir = repo.join("h2bidi/1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(
-        model_dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class BidiHandler:
-    def on_open(self, initial_data):
-        if isinstance(initial_data, bytes):
-            return {"kind": "bytes", "len": len(initial_data)}
-        return {"kind": "json", "value": initial_data}
-
-    def on_chunk(self, chunk):
-        return {"echo": chunk}
-
-    def on_close(self):
-        pass
-
-
-class BidiAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        return {"output": x}
-
-    def encode_response(self, output):
-        return output
-
-    def bidi_stream(self):
-        return BidiHandler()
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        model_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-    let server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
-    load_model(&base, "h2bidi", "1").await;
-    (base, server, repo)
+async fn start_h2_bidi_ct_server(tag: &str) -> (String, RunningServer) {
+    let dir = TestDir::with_label(tag);
+    let repo = dir.join("repo");
+    write_h2_bidi_model(&repo);
+    let server = ServerConfig::new(&repo)
+        .threads(2)
+        .load_models(&["h2bidi"])
+        .start_in(dir)
+        .await;
+    server.wait_model_ready("h2bidi").await;
+    let base = server.http_url();
+    (base, server)
 }
 
 /// POST a single LPM BidiOpen frame with a static body (frame + END_STREAM)
@@ -7156,9 +4971,8 @@ async fn h2_bidi_first_data(resp: reqwest::Response) -> Vec<u8> {
 /// worker stream opens (a committed 200 would prove the worker opened).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_h2_bidi_initial_data_invalid_json_ct_400() {
-    let (base, _server, repo) = start_h2_bidi_ct_server("badjson").await;
+    let (base, _server) = start_h2_bidi_ct_server("badjson").await;
 
     let resp = h2_bidi_open(&base, "application/json", b"{not-json").await;
     assert_eq!(
@@ -7172,8 +4986,6 @@ async fn test_h2_bidi_initial_data_invalid_json_ct_400() {
         msg.contains("invalid JSON in BidiOpen initial_data"),
         "error must name the initial_data validation, got: {msg}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Pin: the framing Content-Type is treated as absent (JSON
@@ -7181,9 +4993,8 @@ async fn test_h2_bidi_initial_data_invalid_json_ct_400() {
 /// without the mirror rule this would slip through as "raw".
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_h2_bidi_initial_data_framing_ct_invalid_json_400() {
-    let (base, _server, repo) = start_h2_bidi_ct_server("framing").await;
+    let (base, _server) = start_h2_bidi_ct_server("framing").await;
 
     let resp = h2_bidi_open(&base, "application/x-lite-bidi", b"\xff\xfe garbage").await;
     assert_eq!(
@@ -7192,17 +5003,14 @@ async fn test_h2_bidi_initial_data_framing_ct_invalid_json_400() {
         "framing CT must keep JSON-default dispatch, got {}",
         resp.status()
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Application/octet-stream + arbitrary bytes → no validation, the
 /// worker receives raw bytes (Python raw branch).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_h2_bidi_initial_data_octet_stream_raw_passthrough() {
-    let (base, _server, repo) = start_h2_bidi_ct_server("raw").await;
+    let (base, _server) = start_h2_bidi_ct_server("raw").await;
 
     let resp = h2_bidi_open(&base, "application/octet-stream", b"\x00\x01\x02").await;
     assert_eq!(resp.status(), 200, "raw CT must skip JSON validation");
@@ -7215,16 +5023,14 @@ async fn test_h2_bidi_initial_data_octet_stream_raw_passthrough() {
     assert_eq!(v["len"], 3, "all 3 bytes must arrive, got: {v}");
 
     unload_model(&base, "h2bidi", "1").await;
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Pin: empty initial_data with a JSON Content-Type is legal —
 /// Python maps it to {} — and must not be rejected by the Rust validation.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_h2_bidi_initial_data_empty_skips_validation() {
-    let (base, _server, repo) = start_h2_bidi_ct_server("empty").await;
+    let (base, _server) = start_h2_bidi_ct_server("empty").await;
 
     let resp = h2_bidi_open(&base, "application/json", b"").await;
     assert_eq!(
@@ -7242,7 +5048,6 @@ async fn test_h2_bidi_initial_data_empty_skips_validation() {
     assert_eq!(v["value"], json!({}), "empty payload maps to empty object");
 
     unload_model(&base, "h2bidi", "1").await;
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// gRPC bidi parity: a bidi stream whose
@@ -7254,37 +5059,24 @@ async fn test_h2_bidi_initial_data_empty_skips_validation() {
 /// `server.timeout: 30.0` (must NOT fire) and no client `grpc-timeout`, the
 /// RPC fails with `DeadlineExceeded` at ~2s.
 #[tokio::test]
-#[serial]
 async fn test_grpc_bidi_first_message_timeout() {
     use lite_server::proto::liteserver as pb;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-bidi-fmto-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let marker = tmp_dir.join("fmto.marker");
-    let repo = create_bidi_model_repo(&marker);
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18215\n  log_level: warn\n  timeout: 30.0\n  decoupled_idle_timeout_secs: 2.0\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("bidi");
+    let marker = dir.join("fmto.marker");
+    let repo = dir.join("repo");
+    write_bidi_model(&repo, &marker);
+    let server = ServerConfig::new(&repo)
+        .timeout(30.0)
+        .extra_server_yaml("  decoupled_idle_timeout_secs: 2.0\n")
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "bidi_model", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     // Withhold the opening message: the client never sends BidiOpen, so the
     // server's handler blocks on `stream.message()` until the deadline fires.
@@ -7311,9 +5103,6 @@ async fn test_grpc_bidi_first_message_timeout() {
         elapsed >= Duration::from_millis(1500) && elapsed <= Duration::from_secs(6),
         "first-message timeout should fire ~2s after the RPC, got {elapsed:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// WebSocket parity: a WebSocket client that upgrades but never sends
@@ -7321,33 +5110,21 @@ async fn test_grpc_bidi_first_message_timeout() {
 /// forever. With `server.timeout: 2.0`, the server's first-message recv is
 /// bounded by the idle budget and the socket is closed.
 #[tokio::test]
-#[serial]
 async fn test_ws_first_message_timeout() {
     use futures::StreamExt;
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-ws-fmto-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let repo = create_test_model_repo();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18216\n  log_level: warn\n  timeout: 2.0\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("wsfmto");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .timeout(2.0)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "test_model", "1").await;
 
-    let ws_url = format!("ws://127.0.0.1:{}/v2/models/test_model/stream", http_port);
+    let ws_url = server.ws_url("/v2/models/test_model/stream");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("WS connect failed");
@@ -7370,32 +5147,17 @@ async fn test_ws_first_message_timeout() {
 /// Feature gating: with the route-gated features off, the corresponding
 /// routes are unmounted (404 via route_fallback), while always-on routes stay up.
 #[tokio::test]
-#[serial]
 async fn test_feature_toggles_unmount_routes() {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
-    let repo = create_test_model_repo();
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-feat-off-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\nfeatures:\n  timeline: false\n  alerts: false\n  version_compare: false\n  streaming: false\n  sse: false\n  websocket_streaming: false\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            metrics_port = metrics_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .extra_yaml("features:\n  timeline: false\n  alerts: false\n  version_compare: false\n  streaming: false\n  sse: false\n  websocket_streaming: false\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "test_model", "1").await;
 
     let client = reqwest::Client::new();
@@ -7472,40 +5234,23 @@ async fn test_feature_toggles_unmount_routes() {
 /// RPCs return UNIMPLEMENTED before admission. stream_infer is exercised here;
 /// batch_infer (unary) is ungated and unaffected.
 #[tokio::test]
-#[serial]
 async fn test_grpc_streaming_disabled_returns_unimplemented() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::StreamInferRequest;
     use std::collections::HashMap;
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
-    let repo = test_model_repo();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-grpcs-off-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\nfeatures:\n  grpc_streaming: false\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            metrics_port = metrics_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .extra_yaml("features:\n  grpc_streaming: false\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, MODEL, "1").await;
 
-    let mut client = LiteServerClient::connect(format!("http://127.0.0.1:{}", grpc_port))
+    let mut client = LiteServerClient::connect(server.grpc_url())
         .await
         .expect("gRPC client must connect");
 
@@ -7533,52 +5278,25 @@ async fn test_grpc_streaming_disabled_returns_unimplemented() {
 /// restart and confirm the server boots cleanly (restore ran).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_cache_registry_snapshots_and_restores() {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
-
-    let repo_dir =
-        std::env::temp_dir().join(format!("lite-server-cache-int-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo_dir);
-    let model_dir = repo_dir.join("cm").join("1");
-    std::fs::create_dir_all(&model_dir).unwrap();
-    std::fs::write(
-        model_dir.join("model.py"),
+    let dir = TestDir::with_label("cache");
+    let repo = dir.join("repo");
+    write_model(
+        &repo,
+        "cm",
+        "1",
         "from lite_server import LitAPI\nclass A(LitAPI):\n  def setup(self, d): pass\n  def decode_request(self, r): return r\n  def predict(self, x): return {\"out\": x}\n  def encode_response(self, o): return o\n",
-    )
-    .unwrap();
-    std::fs::write(
-        model_dir.join("config.yaml"),
         "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-cache-cfg-{}", std::process::id()));
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  log_level: warn\n  cache_registry: true\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            metrics_port = metrics_port,
-            repo = repo_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let cfg_arg = server_yaml.to_string_lossy().to_string();
+    );
 
     // --- Boot #1: load + activate, then graceful SIGTERM. ---
-    let mut child = start_server(&["--config", &cfg_arg]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let mut server = ServerConfig::new(&repo)
+        .extra_server_yaml("  cache_registry: true\n")
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "cm", "1").await;
     // Explicitly activate so an active-version pin is recorded before shutdown.
     let activate = reqwest::Client::new()
@@ -7588,12 +5306,20 @@ async fn test_cache_registry_snapshots_and_restores() {
         .expect("activate request failed");
     assert_eq!(activate.status(), 200, "activate failed");
 
-    send_sigterm(&child);
-    let exited = wait_for_exit(&mut child, 30).await;
-    assert!(exited, "server did not exit on SIGTERM");
+    send_signal(&server, libc::SIGTERM);
+    let status = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(30))
+        .await
+        .expect("server did not exit on SIGTERM");
+    assert!(
+        status.success(),
+        "cache_registry shutdown must exit cleanly"
+    );
+    let dir = server.into_dir();
 
     // --- The snapshot file must exist and pin cm → 1. ---
-    let snap_path = repo_dir.join(".lite-server-registry.json");
+    let snap_path = repo.join(".lite-server-registry.json");
     let snap: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&snap_path).expect("snapshot file written"))
             .expect("snapshot is valid JSON");
@@ -7608,18 +5334,18 @@ async fn test_cache_registry_snapshots_and_restores() {
     );
 
     // --- Boot #2 (restart): restore consumes the snapshot; server boots clean. ---
-    let child2 = start_server(&["--config", &cfg_arg]);
-    wait_for_server(http_port, 30).await;
+    let server2 = ServerConfig::new(&repo)
+        .extra_server_yaml("  cache_registry: true\n")
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
     let health = reqwest::Client::new()
-        .get(format!("{}/health", base))
+        .get(format!("{}/health", server2.http_url()))
         .send()
         .await
         .unwrap();
     assert_eq!(health.status(), 200, "server must boot after restore");
-
-    stop_server(child2);
-    let _ = std::fs::remove_dir_all(&repo_dir);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 /// cache_registry regression: with `cache_registry` on, a pinned
@@ -7630,49 +5356,20 @@ async fn test_cache_registry_snapshots_and_restores() {
 /// auto-activates v2 and recovers by itself.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_cache_registry_stale_pin_blocks_auto_activation() {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
-
     // Model cm with two healthy versions: v1 (to be pinned) and v2.
-    let repo_dir =
-        std::env::temp_dir().join(format!("lite-server-cache-pin-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo_dir);
+    let dir = TestDir::with_label("cachepin");
+    let repo = dir.join("repo");
     let healthy_model = "from lite_server import LitAPI\nclass A(LitAPI):\n  def setup(self, d): pass\n  def decode_request(self, r): return r\n  def predict(self, x): return {\"out\": x}\n  def encode_response(self, o): return o\n";
     let model_config = "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n";
     for v in ["1", "2"] {
-        let model_dir = repo_dir.join("cm").join(v);
-        std::fs::create_dir_all(&model_dir).unwrap();
-        std::fs::write(model_dir.join("model.py"), healthy_model).unwrap();
-        std::fs::write(model_dir.join("config.yaml"), model_config).unwrap();
+        write_model(&repo, "cm", v, healthy_model, model_config);
     }
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-cache-pin-cfg-{}", std::process::id()));
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  log_level: warn\n  cache_registry: true\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\norchestration:\n  control_mode: all\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            metrics_port = metrics_port,
-            repo = repo_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let cfg_arg = server_yaml.to_string_lossy().to_string();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap();
-    let base = format!("http://127.0.0.1:{}", http_port);
 
     // Poll /v2/models/cm until reconcile has loaded the given versions as Ready.
     async fn wait_versions(
@@ -7715,8 +5412,14 @@ async fn test_cache_registry_stale_pin_blocks_auto_activation() {
     }
 
     // --- Boot #1: both versions healthy; activate v1; SIGTERM → snapshot pins cm → 1. ---
-    let mut child = start_server(&["--config", &cfg_arg]);
-    wait_for_server(http_port, 30).await;
+    let mut server = ServerConfig::new(&repo)
+        .extra_server_yaml("  cache_registry: true\n")
+        .grpc(true)
+        .control_mode("all")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     wait_versions(&client, &base, &["1", "2"], 30).await;
     let activate = client
         .post(format!("{}/v2/models/cm/versions/1/activate", base))
@@ -7724,20 +5427,34 @@ async fn test_cache_registry_stale_pin_blocks_auto_activation() {
         .await
         .expect("activate request failed");
     assert_eq!(activate.status(), 200, "activate failed");
-    send_sigterm(&child);
-    let exited = wait_for_exit(&mut child, 30).await;
-    assert!(exited, "server did not exit on SIGTERM");
+    send_signal(&server, libc::SIGTERM);
+    let status = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(30))
+        .await
+        .expect("server did not exit on SIGTERM");
+    assert!(
+        status.success(),
+        "cache_registry shutdown must exit cleanly"
+    );
+    let dir = server.into_dir();
 
     // --- Break v1: the pinned version must fail to load on restart. ---
     std::fs::write(
-        repo_dir.join("cm").join("1").join("model.py"),
+        repo.join("cm").join("1").join("model.py"),
         "def setup(:", // SyntaxError → the worker fails at import.
     )
     .unwrap();
 
     // --- Boot #2: restore pins cm → 1; v1 load fails; v2 loads fine. ---
-    let child2 = start_server(&["--config", &cfg_arg]);
-    wait_for_server(http_port, 30).await;
+    let server2 = ServerConfig::new(&repo)
+        .extra_server_yaml("  cache_registry: true\n")
+        .grpc(true)
+        .control_mode("all")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server2.http_url();
     let info = wait_versions(&client, &base, &["2"], 30).await;
 
     // The seeded pin points at the broken v1, but reconcile's auto-activate
@@ -7769,30 +5486,16 @@ async fn test_cache_registry_stale_pin_blocks_auto_activation() {
         200,
         "model must serve via the auto-activated healthy v2 (defect: routes to broken pin)"
     );
-    stop_server(child2);
+    let dir = server2.into_dir();
 
     // --- Contrast: the same repo without cache_registry auto-activates v2. ---
-    let hp2 = next_test_port();
-    let gp2 = next_test_port();
-    let mp2 = next_test_port();
-    kill_stale_on_port(hp2);
-    kill_stale_on_port(gp2);
-    kill_stale_on_port(mp2);
-    let plain_yaml = tmp_dir.join("server-plain.yaml");
-    std::fs::write(
-        &plain_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {hp2}\n  grpc_port: {gp2}\n  metrics_port: {mp2}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\norchestration:\n  control_mode: all\nmodel_repository:\n  path: {repo}\n",
-            hp2 = hp2,
-            gp2 = gp2,
-            mp2 = mp2,
-            repo = repo_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let base2 = format!("http://127.0.0.1:{}", hp2);
-    let child3 = start_server(&["--config", &plain_yaml.to_string_lossy()]);
-    wait_for_server(hp2, 30).await;
+    let server3 = ServerConfig::new(&repo)
+        .grpc(true)
+        .control_mode("all")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base2 = server3.http_url();
     let info3 = wait_versions(&client, &base2, &["2"], 30).await;
     assert_eq!(
         info3["active_version"].as_str(),
@@ -7806,10 +5509,6 @@ async fn test_cache_registry_stale_pin_blocks_auto_activation() {
         .await
         .unwrap();
     assert_eq!(infer3.status(), 200, "recovered model must serve");
-    stop_server(child3);
-
-    let _ = std::fs::remove_dir_all(&repo_dir);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 // ===========================================================================
@@ -7827,62 +5526,40 @@ async fn test_cache_registry_stale_pin_blocks_auto_activation() {
 /// lite-server-main stuck in `Runtime::drop → BlockingPool::shutdown` while a
 /// tokio-rt-worker sits in `WorkerZmqClient::new → zmq_poll`.
 #[tokio::test]
-#[serial]
 async fn test_grpc_port_conflict_fails_fast_not_wedge() {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
+    // Hold a real listener on an OS-assigned port so the gRPC bind conflicts
+    // deterministically without releasing and rebinding a guessed port.
+    let hog = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let grpc_port = hog.local_addr().unwrap().port();
 
-    // Occupy the gRPC port — what a second lite-server (or any other service)
-    // does at startup.
-    let hog = std::net::TcpListener::bind(("127.0.0.1", grpc_port)).unwrap();
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let mut server = ServerConfig::new(&repo)
+        .grpc_port(grpc_port)
+        .load_models(&["test_model"])
+        .orchestration_extra("  models:\n    - name: test_model\n      load_policy: all\n")
+        .threads(2)
+        .spawn_in(dir)
+        .await;
 
-    let repo = test_model_repo();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-grpc-conflict-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    // Orchestration auto-loads the model BEFORE the gRPC bind error unwinds
-    // run(), which is what leaves the blocking ZMQ handshake task in flight.
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\norchestration:\n  control_mode: explicit\n  load_models: [test_model]\n  models:\n    - name: test_model\n      load_policy: all\nmodel_repository:\n  path: {}\n",
-            repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let mut server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-
-    // The server must exit with a startup error inside the deadline. Today it
-    // wedges: the process stays alive forever, never exits, never serves.
-    let child = server.0.as_mut().unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(
-                !status.success(),
-                "server must exit non-zero on a gRPC port conflict; got {:?}",
-                status
-            );
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!(
-                "server wedged on a gRPC port conflict: neither exited with an error \
-                 nor started serving — the Runtime drop deadlocked on the ZMQ \
-                 blocking task (port-conflict startup must fail fast)"
-            );
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
+    // The server must exit with a startup error inside the deadline instead of
+    // deadlocking Runtime drop against the in-flight ZMQ handshake task.
+    let status = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(50))
+        .await
+        .expect(
+            "server wedged on a gRPC port conflict: neither exited with an error \
+             nor started serving — the Runtime drop deadlocked on the ZMQ \
+             blocking task (port-conflict startup must fail fast)",
+        );
+    assert!(
+        !status.success(),
+        "server must exit non-zero on a gRPC port conflict; got {status:?}"
+    );
 
     drop(hog);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 /// Worker spawn must not depend on a `python` alias on PATH: Debian/Ubuntu
@@ -7892,14 +5569,8 @@ async fn test_grpc_port_conflict_fails_fast_not_wedge() {
 /// which prefers `python3`; a hardcoded `python` makes models fail to load.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_worker_spawn_works_with_python3_only_path() {
     use std::os::unix::fs::PermissionsExt;
-
-    let http_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(metrics_port);
 
     // A PATH that has `python3` but no `python`. We expose the host's python3
     // through a wrapper script rather than a symlink: CPython locates its venv
@@ -7908,20 +5579,14 @@ async fn test_worker_spawn_works_with_python3_only_path() {
     // nearby) and the worker would import-fail on `google.protobuf` for reasons
     // unrelated to the interpreter-name fallback under test. The wrapper execs
     // the real venv interpreter, so argv[0] points at it and site-packages load.
-    let bin_dir = std::env::temp_dir().join(format!("lite-server-py3bin-{}", std::process::id()));
+    let py_dir = TestDir::with_label("py3bin");
+    let bin_dir = py_dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let out = std::process::Command::new("python3")
-        .arg("-c")
-        .arg("import sys; print(sys.executable)")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "python3 must exist for this test");
-    let real_python = String::from_utf8(out.stdout).unwrap();
-    let real_python = real_python.trim();
+    let real_python = python_bin();
     let wrapper = bin_dir.join("python3");
     std::fs::write(
         &wrapper,
-        format!("#!/bin/sh\nexec {} \"$@\"\n", real_python),
+        format!("#!/bin/sh\nexec {} \"$@\"\n", real_python.display()),
     )
     .unwrap();
     let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
@@ -7932,52 +5597,28 @@ async fn test_worker_spawn_works_with_python3_only_path() {
         "test setup broken: PATH dir must not provide a `python` alias"
     );
 
-    let repo = test_model_repo();
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-py3only-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: 18098\n  metrics_port: {metrics_port}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\norchestration:\n  control_mode: explicit\n  load_models: [test_model]\n  models:\n    - name: test_model\n      load_policy: all\nmodel_repository:\n  path: {}\n",
-            repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .arg("--config")
-        .arg(&server_yaml)
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .env("LITESERVER_DIE_WITH_PARENT", "1")
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo)
+        .load_models(&["test_model"])
+        .orchestration_extra("  models:\n    - name: test_model\n      load_policy: all\n")
         .env("PATH", &bin_dir)
+        .env("LITESERVER_PYTHON", &wrapper)
         // Worker imports resolve via the crate's python dir, exactly like
         // find_python_module_path sets PYTHONPATH in production.
-        .env("PYTHONPATH", project_root().join("python"));
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    let child = cmd.spawn().expect("failed to spawn server");
-    let _guard = ServerGuard(Some(child));
+        .env("PYTHONPATH", project_root().join("python"))
+        .threads(2)
+        .start_in(dir)
+        .await;
 
-    let base = format!("http://127.0.0.1:{http_port}");
-    wait_for_server(http_port, 60).await;
+    let base = server.http_url();
     assert!(
         wait_model_ready(&base, MODEL, 20).await,
         "model must become ready with only `python3` on PATH — the worker \
          spawn must not hardcode the `python` alias (Debian/Ubuntu ship no \
          python-is-python3)"
     );
-
-    let _ = std::fs::remove_dir_all(&bin_dir);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 /// `--log-level warning` — the spelling the benchmark harness uses
@@ -7986,63 +5627,28 @@ async fn test_worker_spawn_works_with_python3_only_path() {
 /// lite_server directive is dropped with an "ignoring ... error parsing level
 /// filter" line and the server's WARN logs go silent.
 #[tokio::test]
-#[serial]
 async fn test_log_level_warning_is_accepted() {
-    let http_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(metrics_port);
-
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-loglvl-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: 18097\n  metrics_port: {metrics_port}\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\n",
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .arg("--config")
-        .arg(&server_yaml)
+    let dir = TestDir::with_label("loglvl");
+    let repo = dir.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut server = ServerConfig::new(&repo)
         .arg("--log-level")
         .arg("warning")
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-    #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().expect("failed to spawn server");
+        .threads(2)
+        .start_in(dir)
+        .await;
 
     // The filter parse happens at logging init, well inside this window.
     sleep(Duration::from_secs(6)).await;
+    server.guard_mut().force_kill();
 
-    let _ = child.kill();
-    let _ = child.wait();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        use std::io::Read;
-        let _ = pipe.read_to_string(&mut stderr);
-    }
-
+    let stderr = server.log_tail(50);
     assert!(
         !stderr.contains("error parsing level filter"),
         "`--log-level warning` must be accepted by the server log filter; \
          stderr contained: {}",
         stderr.lines().next().unwrap_or("(empty)")
     );
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 // — Strategy 1 e2e: after a health-check kill + respawn, the worker's
@@ -8058,43 +5664,29 @@ async fn test_log_level_warning_is_accepted() {
 // sanity check here — NOT decisive on its own.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_worker_respawn_after_health_check_kill_reuses_client() {
-    let http_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(metrics_port);
-    let repo = test_model_repo();
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
 
-    let child = start_server(&[
-        "--port",
-        &http_port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-        // Fast health-check cadence so a frozen worker is killed within
-        // ~1s — mirrors the in-crate kill-escalation test
-        // (crates/engine/src/inference_queue.rs).
-        "--health-check-interval",
-        "0.5",
-        "--health-check-timeout",
-        "0.1",
-        "--health-check-kill-threshold",
-        "2",
-        "--ejection-error-threshold",
-        "1",
-        "--ejection-max-percent",
-        "100",
-    ]);
-    let server_pid = child.id() as i32;
-    let _guard = ServerGuard(Some(child));
+    let server = ServerConfig::new(&repo)
+        .metrics(true)
+        .arg("--health-check-interval")
+        .arg("0.5")
+        .arg("--health-check-timeout")
+        .arg("0.1")
+        .arg("--health-check-kill-threshold")
+        .arg("2")
+        .arg("--ejection-error-threshold")
+        .arg("1")
+        .arg("--ejection-max-percent")
+        .arg("100")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let server_repo = server.repo().to_path_buf();
 
-    let base = format!("http://127.0.0.1:{http_port}");
-    wait_for_server(http_port, 60).await;
+    let base = server.http_url();
     load_model(&base, "route_model", "1").await;
 
     let client = reqwest::Client::new();
@@ -8103,9 +5695,10 @@ async fn test_worker_respawn_after_health_check_kill_reuses_client() {
     // server's monitor does NOT observe a natural exit — the health-check
     // probe path must drive the kill + respawn via RespawnSignal, which is the
     // exact path under test.
-    let original_pid = wait_for_worker_pid(server_pid, "route_model", 10)
-        .await
-        .expect("route_model worker must spawn");
+    let original_pid =
+        wait_for_repo_worker_pid(&server_repo, "route_model", Duration::from_secs(10))
+            .await
+            .expect("route_model worker must spawn");
     let _ = unsafe { libc::kill(original_pid, libc::SIGSTOP) };
 
     // Wait for the server to kill the frozen worker and respawn a replacement:
@@ -8113,7 +5706,7 @@ async fn test_worker_respawn_after_health_check_kill_reuses_client() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let body = match client
-            .get(format!("http://127.0.0.1:{metrics_port}/metrics"))
+            .get(format!("{}/metrics", server.metrics_url().unwrap()))
             .send()
             .await
         {
@@ -8138,7 +5731,7 @@ async fn test_worker_respawn_after_health_check_kill_reuses_client() {
     // A replacement worker with a different pid must come up.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let new_pid = loop {
-        if let Some(p) = wait_for_worker_pid(server_pid, "route_model", 1).await {
+        if let Some(p) = repo_worker_pid(&server_repo, "route_model") {
             if p != original_pid {
                 break p;
             }
@@ -8192,11 +5785,10 @@ async fn test_worker_respawn_after_health_check_kill_reuses_client() {
 /// bytes must have those bytes forwarded verbatim. Before the unary Ok
 /// path JSON-parsed every response and collapsed non-JSON payloads to `{}`.
 #[tokio::test]
-#[serial]
 async fn test_unary_binary_media_type_passthrough() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["bin_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "bin_model", "1").await;
 
     let resp = client
         .post(format!("{}/v2/models/bin_model/infer", base))
@@ -8229,11 +5821,10 @@ async fn test_unary_binary_media_type_passthrough() {
 /// including serde_json's sorted-key re-encode. Pins ord_model's response so
 /// the passthrough change cannot silently alter the JSON path.
 #[tokio::test]
-#[serial]
 async fn test_unary_json_response_byte_identical() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["ord_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "ord_model", "1").await;
 
     let resp = client
         .post(format!("{}/v2/models/ord_model/infer", base))
@@ -8257,11 +5848,10 @@ async fn test_unary_json_response_byte_identical() {
 /// raw bytes → echoes length back. Proves the Content-Type dispatch chain
 /// (ApiBody → do_infer → ZMQ → Python worker) is byte-native end-to-end.
 #[tokio::test]
-#[serial]
 async fn test_unary_raw_bytes_request_passthrough() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["raw_echo_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "raw_echo_model", "1").await;
 
     let raw_body: Vec<u8> = (0u8..=255).collect();
     let resp = client
@@ -8278,17 +5868,15 @@ async fn test_unary_raw_bytes_request_passthrough() {
         body["raw_len"], 256,
         "worker must receive all 256 raw bytes unchanged"
     );
-    unload_model(&base, "raw_echo_model", "1").await;
 }
 
 /// Backward compat: missing Content-Type → default JSON. Uses the same
 /// raw_echo_model but omits the content-type header.
 #[tokio::test]
-#[serial]
 async fn test_unary_missing_content_type_defaults_json() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["raw_echo_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "raw_echo_model", "1").await;
 
     let resp = client
         .post(format!("{}/v2/models/raw_echo_model/infer", base))
@@ -8301,16 +5889,14 @@ async fn test_unary_missing_content_type_defaults_json() {
         200,
         "JSON request without content-type must succeed"
     );
-    unload_model(&base, "raw_echo_model", "1").await;
 }
 
 /// Content-Encoding on any inference route → 415.
 #[tokio::test]
-#[serial]
 async fn test_unary_415_content_encoding() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["raw_echo_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "raw_echo_model", "1").await;
 
     let resp = client
         .post(format!("{}/v2/models/raw_echo_model/infer", base))
@@ -8327,16 +5913,14 @@ async fn test_unary_415_content_encoding() {
         .as_str()
         .unwrap()
         .contains("Content-Encoding"));
-    unload_model(&base, "raw_echo_model", "1").await;
 }
 
 /// 8 MB JSON payload (> old 2 MB default) → 200 with new 64 MiB default.
 #[tokio::test]
-#[serial]
 async fn test_unary_large_json_payload_8mb() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["raw_echo_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "raw_echo_model", "1").await;
 
     // Build an 8 MB JSON object.
     let mut large = String::from(r#"{"data":["#);
@@ -8363,17 +5947,15 @@ async fn test_unary_large_json_payload_8mb() {
         200,
         "8 MB JSON must succeed with new 64 MiB default body limit"
     );
-    unload_model(&base, "raw_echo_model", "1").await;
 }
 
 /// Metrics endpoint must expose `lite_server_http_request_body_bytes`
 /// with `content_type="json"` and `content_type="raw"` labels.
 #[tokio::test]
-#[serial]
 async fn test_unary_metrics_body_bytes() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["raw_echo_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "raw_echo_model", "1").await;
 
     // Send one JSON request and one raw-bytes request.
     let _ = client
@@ -8416,7 +5998,6 @@ async fn test_unary_metrics_body_bytes() {
         metrics_text.contains(r#"content_type="raw""#),
         "metrics must include raw label"
     );
-    unload_model(&base, "raw_echo_model", "1").await;
 }
 
 /// test_ensemble_accepts_json: HTTP ensemble + JSON walks the DAG
@@ -8425,16 +6006,9 @@ async fn test_unary_metrics_body_bytes() {
 /// DAG must behave exactly as before the Content-Type dispatch change.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_ensemble_accepts_json() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-http-ensemble-ct-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_submodel(
         &repo,
         "echo",
@@ -8472,18 +6046,8 @@ ensemble:
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "echo", "1").await;
     load_model(&base, "summer", "1").await;
     load_model(&base, "ensemble_model", "1").await;
@@ -8498,8 +6062,6 @@ ensemble:
     assert_eq!(resp.status(), 200, "ensemble + JSON must succeed");
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["out"], 10, "DAG merge must produce out=10, got {body}");
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// test_ensemble_binary_root_field_access_400: HTTP ensemble
@@ -8508,16 +6070,9 @@ ensemble:
 /// rejected because bytes carry no field semantics.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_ensemble_binary_root_field_access_400() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-http-ensemble-raw-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_submodel(&repo, "echo", r#"        return {"out": x}"#);
     let ens_dir = repo.join("ensemble_model/1");
     std::fs::create_dir_all(&ens_dir).unwrap();
@@ -8535,18 +6090,8 @@ ensemble:
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "echo", "1").await;
     load_model(&base, "ensemble_model", "1").await;
 
@@ -8571,8 +6116,6 @@ ensemble:
         msg.contains("field"),
         "error must mention field extraction from binary, got: {msg}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Egress (inference.rs): a final-step binary output whose
@@ -8585,16 +6128,9 @@ ensemble:
 /// without any response. Correct behavior (unary parity): a 500 response.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_audit_ensemble_binary_egress_invalid_media_type() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-http-ensemble-badmt-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let test_dir = TestDir::with_label("repo");
+    let repo = test_dir.join("repo");
     // Submodel declares a non-JSON media_type containing CR/LF (invalid in an
     // HTTP header value). Content is raw bytes, so the step output becomes
     // EnsembleValue::Binary and reaches the HTTP egress.
@@ -8642,18 +6178,8 @@ ensemble:
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo).threads(2).start_in(test_dir).await;
+    let base = server.http_url();
     load_model(&base, "badmt", "1").await;
     load_model(&base, "ensemble_model", "1").await;
 
@@ -8671,8 +6197,6 @@ ensemble:
         "invalid media_type must map to 500 (unary passthrough parity), got {}",
         resp.status()
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Option A, full chain: image bytes → ensemble root (Binary) →
@@ -8680,16 +6204,9 @@ ensemble:
 /// Pins root→first-layer binary passthrough AND mid-DAG Json flow together.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_ensemble_binary_root_to_json_chain() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-ensemble-binchain-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     // vision: reports whether it received raw bytes and how many.
     write_submodel(
         &repo,
@@ -8724,18 +6241,8 @@ ensemble:
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "vision", "1").await;
     load_model(&base, "classifier", "1").await;
     load_model(&base, "ensemble_model", "1").await;
@@ -8757,42 +6264,6 @@ ensemble:
         "first layer must have received raw bytes, got: {body}"
     );
     assert_eq!(body["n"], 1, "features list must flow through, got: {body}");
-
-    let _ = std::fs::remove_dir_all(&repo);
-}
-
-/// Write a sub-model whose encode_response declares a non-JSON media_type
-/// and returns raw bytes 0x00..=0xFF (ensemble step output becomes Binary).
-#[cfg(unix)]
-fn write_binary_submodel(repo: &std::path::Path, name: &str) {
-    let dir = repo.join(format!("{}/1", name));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("model.py"),
-        r#"from lite_server import LitAPI
-from lite_server.response import Response
-
-
-class BinOutAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        return bytes(range(256))
-
-    def encode_response(self, output):
-        return Response(content=output, media_type="application/octet-stream")
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
 }
 
 /// Boundary: a step's binary output referenced by a downstream
@@ -8800,16 +6271,9 @@ class BinOutAPI(LitAPI):
 /// scope). Regression pin for the Option-B slope.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_ensemble_step_binary_output_referenced_downstream_400() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-ensemble-stepbin-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_binary_submodel(&repo, "binout");
     write_submodel(&repo, "echo", r#"        return {"out": x}"#);
     let ens_dir = repo.join("ensemble_model/1");
@@ -8833,18 +6297,8 @@ ensemble:
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "binout", "1").await;
     load_model(&base, "echo", "1").await;
     load_model(&base, "ensemble_model", "1").await;
@@ -8868,24 +6322,15 @@ ensemble:
         msg.contains("binary step output"),
         "error must name the binary-flow boundary, got: {msg}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Final-step binary output → HTTP response passes the bytes and
 /// content-type through verbatim (mirrors the unary passthrough).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_ensemble_final_binary_output_http_passthrough() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-ensemble-finalbin-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_binary_submodel(&repo, "binout");
     let ens_dir = repo.join("ensemble_model/1");
     std::fs::create_dir_all(&ens_dir).unwrap();
@@ -8903,18 +6348,8 @@ ensemble:
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "binout", "1").await;
     load_model(&base, "ensemble_model", "1").await;
 
@@ -8942,8 +6377,6 @@ ensemble:
         expected.as_slice(),
         "final binary output must arrive byte-identical"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Regression pin (crates/transport-grpc/src/grpc/rpc/infer.rs): gRPC ensemble with malformed-JSON
@@ -8951,22 +6384,13 @@ ensemble:
 /// of the old silent `Value::Null` swallow.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_grpc_ensemble_malformed_json_becomes_binary() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-grpc-ensemble-bin-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     // probe: reports whether it received raw bytes and how many.
     write_submodel(
         &repo,
@@ -8989,31 +6413,18 @@ ensemble:
     )
     .unwrap();
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lite-server-grpc-ensemble-bin-yaml-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18353\n  timeout: 30.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 30).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .timeout(30.0)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "probe", "1").await;
     load_model(&base, "ensemble_model", "1").await;
 
     let payload = b"\xff\xfe not json";
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let resp = client
         .infer(InferRequest {
@@ -9037,9 +6448,6 @@ ensemble:
         Some(payload.len() as u64),
         "all raw bytes must arrive, got: {got}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 /// test_sse_raw_bytes_input: SSE + application/octet-stream →
@@ -9047,11 +6455,10 @@ ensemble:
 /// path too — confirmed sse_infer_impl never reads JSON fields).
 /// (test_sse_json_input is already covered by test_sse_streaming.)
 #[tokio::test]
-#[serial]
 async fn test_sse_raw_bytes_input() {
-    let base = shared_base().await;
+    let server = boot_core_server(&["raw_echo_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "raw_echo_model", "1").await;
 
     let raw_body: Vec<u8> = (0u8..=255).collect();
     let resp = client
@@ -9079,7 +6486,6 @@ async fn test_sse_raw_bytes_input() {
         body.contains("\"raw_len\": 256") || body.contains("\"raw_len\":256"),
         "worker must have received all 256 raw bytes; SSE body: {body}"
     );
-    unload_model(&base, "raw_echo_model", "1").await;
 }
 
 /// test_unary_413_body_too_large (status assertion; structured
@@ -9087,31 +6493,19 @@ async fn test_sse_raw_bytes_input() {
 /// and actual_size when Content-Length is known (e2e lock).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_unary_413_body_too_large() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-
-    let tmp_dir = std::env::temp_dir().join(format!("lite-server-413-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: 0\n  metrics_port: 0\n  log_level: warn\n  max_request_body_bytes: 16\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\nmodel_repository:\n  path: {}\n",
-            tmp_dir.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
+    let dir = TestDir::with_label("413");
+    let repo = dir.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let server = ServerConfig::new(&repo)
+        .extra_server_yaml("  max_request_body_bytes: 16\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
 
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!(
-            "http://127.0.0.1:{}/v2/models/whatever/infer",
-            http_port
-        ))
+        .post(format!("{}/v2/models/whatever/infer", server.http_url()))
         .header("content-type", "application/octet-stream")
         .body(vec![b'x'; 64])
         .send()
@@ -9129,8 +6523,6 @@ async fn test_unary_413_body_too_large() {
         body["error"]["actual_size"], 64,
         "actual_size must be reported when Content-Length is known"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -9140,99 +6532,17 @@ async fn test_unary_413_body_too_large() {
 /// Ported from the kserve-master `test_infer_type.py:262` wire fixture (the same constant as
 /// crates/transport-http/src/http/handlers/triton_binary_tests.rs): a 546B JSON header +
 /// 14B binary tail, Σ binary_data_size = 8 + 6 = 14.
-const KSERVE_E2E_HEAD: &str = r#"{"id":"4be4e82f-5500-420a-a5c5-ac86841e271b","model_name":"test_model","inputs":[{"name":"input1","shape":[3],"datatype":"INT32","parameters":{"test-str":"dummy"},"data":[1,2,3]},{"name":"input2","shape":[1],"datatype":"BYTES","parameters":{"test-int":2,"binary_data_size":8}},{"name":"input3","shape":[3],"datatype":"FP16","parameters":{"binary_data_size":6}}],"outputs":[{"name":"output-0","parameters":{"test-str":"dummy","test-bool":true,"test-int":100}},{"name":"output-1","parameters":{"test-str":"dummy","test-bool":true,"test-int":100}}]}"#;
-const KSERVE_E2E_TAIL: &[u8] = b"\x04\x00\x00\x00test\xcd<f@fB";
-
-/// A worker that exposes the ctx.binary_data split result (verifying Python-side splitting).
-fn write_triton_binary_split_model(repo: &std::path::Path, name: &str) {
-    let dir = repo.join(format!("{name}/1"));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class TritonSplitAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request, ctx):
-        return {"binary_data": {k: list(v) for k, v in (ctx.binary_data or {}).items()}}
-
-    def predict(self, x):
-        return x
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-}
-
-/// Concatenates the binary tail in declaration order and passes it through (byte-identical
-/// verification). Under the worker contract, ctx.request = the parsed JSON-header dict; header
-/// byte fidelity is locked by the extractor unit test /echo-bytes; this worker locks the
-/// **binary tail** byte-for-byte end to end.
-fn write_triton_binary_echo_model(repo: &std::path::Path, name: &str) {
-    let dir = repo.join(format!("{name}/1"));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("model.py"),
-        r#"from lite_server import LitAPI
-from lite_server.response import Response
-
-
-class TritonEchoAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request, ctx):
-        return ctx.binary_data  # {name: memoryview},dict 保序 = 声明顺序
-
-    def predict(self, x):
-        return b"".join(bytes(v) for v in x.values())
-
-    def encode_response(self, output):
-        return Response(content=output, media_type="application/octet-stream")
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-}
-
 /// test_unary_triton_binary_e2e: a multi-tensor binary request → the worker-side
 /// ctx.binary_data is split correctly in declaration order (the JSON-header dict goes into ctx.request).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_unary_triton_binary_e2e() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-triton-e2e-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_triton_binary_split_model(&repo, "triton_split");
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "triton_split", "1").await;
 
     let mut body = KSERVE_E2E_HEAD.as_bytes().to_vec();
@@ -9262,8 +6572,6 @@ async fn test_unary_triton_binary_e2e() {
         v["binary_data"].get("input1").is_none(),
         "JSON data 的 input 不进 binary_data"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// test_unary_triton_binary_byte_identical: end-to-end bytes are unchanged — the binary tail
@@ -9271,27 +6579,13 @@ async fn test_unary_triton_binary_e2e() {
 /// fidelity is locked by the extractor unit test /echo-bytes).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_unary_triton_binary_byte_identical() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo =
-        std::env::temp_dir().join(format!("lite-server-triton-bytes-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_triton_binary_echo_model(&repo, "triton_echo");
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "triton_echo", "1").await;
 
     let mut body = KSERVE_E2E_HEAD.as_bytes().to_vec();
@@ -9312,38 +6606,23 @@ async fn test_unary_triton_binary_byte_identical() {
         KSERVE_E2E_TAIL,
         "二进制尾(input2=8B + input3=6B,声明顺序)端到端逐字节不变"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// test_unary_triton_binary_metrics: content_type="triton_binary"
 /// count +1.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_unary_triton_binary_metrics() {
-    let http_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(metrics_port);
-    let repo =
-        std::env::temp_dir().join(format!("lite-server-triton-metrics-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_triton_binary_echo_model(&repo, "triton_echo");
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--metrics-port",
-        &metrics_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo)
+        .metrics(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "triton_echo", "1").await;
 
     let mut body = KSERVE_E2E_HEAD.as_bytes().to_vec();
@@ -9360,7 +6639,7 @@ async fn test_unary_triton_binary_metrics() {
     assert_eq!(resp.status(), 200);
 
     let scrape = client
-        .get(format!("http://127.0.0.1:{metrics_port}/metrics"))
+        .get(format!("{}/metrics", server.metrics_url().unwrap()))
         .send()
         .await
         .unwrap()
@@ -9369,34 +6648,19 @@ async fn test_unary_triton_binary_metrics() {
         .unwrap();
     let count = body_bytes_count(&scrape, "triton_binary");
     assert_eq!(count, 1, "triton_binary count 必须 +1,metrics:\n{scrape}");
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// test_unary_triton_binary_400_mismatch: a Σ mismatch end-to-end → 400 +
 /// structured error body.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_unary_triton_binary_400_mismatch() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-triton-400-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_triton_binary_echo_model(&repo, "triton_echo");
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "triton_echo", "1").await;
 
     // Σ = 14, but the tail provides only 10 bytes
@@ -9417,20 +6681,15 @@ async fn test_unary_triton_binary_400_mismatch() {
         v["error"].is_string(),
         "Triton 客户端(IHCL header → Kserve)的错误体必须扁平: {v}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// test_kserve_flat_worker_error_e2e: envelope JSON + worker error → flat
 /// error body (dispatched through the protocol layer).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_kserve_flat_worker_error_e2e() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-kserve-flat-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let test_dir = TestDir::with_label("repo");
+    let repo = test_dir.join("repo");
     let dir = repo.join("boom/1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -9457,18 +6716,8 @@ class BoomAPI(LitAPI):
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(test_dir).await;
+    let base = server.http_url();
     load_model(&base, "boom", "1").await;
 
     let client = reqwest::Client::new();
@@ -9496,8 +6745,6 @@ class BoomAPI(LitAPI):
         v["error"].is_object(),
         "非信封请求保持 OpenAI 形状,got: {v}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// test_binary_data_output_e2e: request carries the binary_data_output flag →
@@ -9505,12 +6752,9 @@ class BoomAPI(LitAPI):
 /// yields matching values.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_binary_data_output_e2e() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-bdo-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let test_dir = TestDir::with_label("repo");
+    let repo = test_dir.join("repo");
     // The worker returns a KServe envelope (FP32 output)
     let dir = repo.join("env_model/1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -9540,18 +6784,8 @@ class EnvAPI(LitAPI):
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(test_dir).await;
+    let base = server.http_url();
     load_model(&base, "env_model", "1").await;
 
     let client = reqwest::Client::new();
@@ -9609,23 +6843,15 @@ class EnvAPI(LitAPI):
         .to_str()
         .unwrap()
         .contains("json"));
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// test_triton_binary_ensemble_rejects: ensemble + TritonBinary
 /// → 400 with a clear message (container format must wait for Option B).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_triton_binary_ensemble_rejects() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-triton-ensemble-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_submodel(&repo, "echo", r#"        return {"out": x}"#);
     let ens_dir = repo.join("ensemble_model/1");
     std::fs::create_dir_all(&ens_dir).unwrap();
@@ -9643,18 +6869,8 @@ ensemble:
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "echo", "1").await;
     load_model(&base, "ensemble_model", "1").await;
 
@@ -9677,8 +6893,6 @@ ensemble:
         msg.contains("Triton Binary"),
         "拒绝信息必须明确容器格式,got: {msg}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// Reads the `lite_server_http_request_body_bytes_count{content_type=...}` counter from /metrics;
@@ -9704,7 +6918,6 @@ fn body_bytes_count(body: &str, content_type: &str) -> u64 {
 /// test_v2_server_metadata: /v2 → name/version/extensions including
 /// binary_tensor_data.
 #[tokio::test]
-#[serial]
 async fn test_v2_server_metadata() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -9733,7 +6946,6 @@ async fn fetch_json(
 /// to /livez and /readyz (alias routes to the same handler) — livez is always 200;
 /// readyz's status and body match /readyz item by item (both are 503 when no model is loaded).
 #[tokio::test]
-#[serial]
 async fn test_v2_health_paths() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -9753,10 +6965,9 @@ async fn test_v2_health_paths() {
 /// test_v2_model_metadata_spec_shape + versioned: spec shape —
 /// name/platform/inputs/outputs are required, and there is no state field.
 #[tokio::test]
-#[serial]
 async fn test_v2_model_metadata_spec_shape() {
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     for path in [
@@ -9785,31 +6996,18 @@ async fn test_v2_model_metadata_spec_shape() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404);
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// test_v2_bare_load_alias: bare load → loads the active version,
 /// idempotent 200; no active → a clear error; response follows the KServe shape {"name","load":true}.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_v2_bare_load_alias() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = test_model_repo();
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let dir = TestDir::with_label("core");
+    let repo = dir.join("repo");
+    write_core_models(&repo);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     // No active version → explicit error (404)
@@ -9838,10 +7036,9 @@ async fn test_v2_bare_load_alias() {
 /// test_new_routes_fallback_regression: after the new routes are registered, the original
 /// fallback path behavior is locked — /v2/models/:m is now 200 (previously 404).
 #[tokio::test]
-#[serial]
 async fn test_new_routes_fallback_regression() {
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     // The bare model path is no longer 404 (before registration it hit route_fallback)
     let resp = client
@@ -9857,7 +7054,6 @@ async fn test_new_routes_fallback_regression() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404);
-    unload_model(&base, MODEL, "1").await;
 }
 
 //
@@ -9867,10 +7063,9 @@ async fn test_new_routes_fallback_regression() {
 /// test_generate_unary_passthrough: /generate with the same request as /infer →
 /// byte-identical response (alias semantics: unary is an infer alias with no gate).
 #[tokio::test]
-#[serial]
 async fn test_generate_unary_passthrough() {
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     let body = json!({"input": 5});
 
@@ -9892,17 +7087,14 @@ async fn test_generate_unary_passthrough() {
         infer.bytes().await.unwrap(),
         "/generate 必须与 /infer 响应 byte-identical(别名语义)"
     );
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// test_generate_stream_sse_envelope: each SSE event = data: <JSON>;
 /// ending closes the connection (Generate style has no [DONE] — Triton behavior).
 #[tokio::test]
-#[serial]
 async fn test_generate_stream_sse_envelope() {
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{base}/v2/models/{MODEL}/generate_stream"))
@@ -9928,17 +7120,14 @@ async fn test_generate_stream_sse_envelope() {
         !body.contains("[DONE]"),
         "Generate 风格结束即连接关闭,无 [DONE] 标记: {body}"
     );
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// test_generate_stream_binary_flag_400: generate_stream + binary
 /// flag → 400 (SSE text cannot carry binary; the same check as /events).
 #[tokio::test]
-#[serial]
 async fn test_generate_stream_binary_flag_400() {
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{base}/v2/models/{MODEL}/generate_stream"))
@@ -9955,18 +7144,15 @@ async fn test_generate_stream_binary_flag_400() {
         v["error"].is_object() || v["error"].is_string(),
         "结构化错误体必须存在: {v}"
     );
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// test_generate_stream_nonstream_worker + test_generate_stream_unary_untouched:
 /// a non-streaming worker's generate_stream follows the same path and behavior as /events;
 /// the non-streaming /infer response is a byte-identical regression check.
 #[tokio::test]
-#[serial]
 async fn test_generate_stream_nonstream_worker_and_unary_untouched() {
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     let body = json!({"input": 3});
 
@@ -10000,17 +7186,14 @@ async fn test_generate_stream_nonstream_worker_and_unary_untouched() {
     assert_eq!(infer.status(), 200);
     let v: Value = infer.json().await.unwrap();
     assert_eq!(v["output"], 6, "非流式 /infer 必须不受 generate 影响");
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// test_generate_stream_legacy_events_untouched: /events' own format
 /// regression — data: chunk + data: [DONE] (coexists with generate_stream, with a different frame format).
 #[tokio::test]
-#[serial]
 async fn test_generate_stream_legacy_events_untouched() {
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{base}/v2/models/{MODEL}/events"))
@@ -10028,18 +7211,15 @@ async fn test_generate_stream_legacy_events_untouched() {
         body.contains("[DONE]"),
         "/events 自有格式保持 [DONE] 终止: {body}"
     );
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// test_generate_stream_triton_binary_request: streaming + multi-tensor
 /// Binary request combination — allowed (the Triton generate request schema is
 /// model-defined; the server keeps its pass-through philosophy and worker semantics stay in the worker).
 #[tokio::test]
-#[serial]
 async fn test_generate_stream_triton_binary_request() {
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     let head = r#"{"id":"g1","inputs":[{"name":"a","shape":[2],"datatype":"FP32","parameters":{"binary_data_size":8}}]}"#;
     let mut body_bytes = head.as_bytes().to_vec();
@@ -10057,8 +7237,6 @@ async fn test_generate_stream_triton_binary_request() {
         200,
         "TritonBinary 请求组合必须透传(透传哲学)"
     );
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// test_generate_stream_mid_stream_error: mid-stream error → subsequent
@@ -10066,12 +7244,9 @@ async fn test_generate_stream_triton_binary_request() {
 /// response, so the client must check every event — this caveat is documented).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_generate_stream_mid_stream_error() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-gen-err-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let test_dir = TestDir::with_label("repo");
+    let repo = test_dir.join("repo");
     let dir = repo.join("gen_err/1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -10098,18 +7273,8 @@ class GenErrAPI(LitAPI):
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(test_dir).await;
+    let base = server.http_url();
     load_model(&base, "gen_err", "1").await;
 
     let client = reqwest::Client::new();
@@ -10133,87 +7298,23 @@ class GenErrAPI(LitAPI):
         body.contains("\"error\""),
         "流中途错误必须携带在后续 data: 事件内(Triton 行为): {body}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 //
 // openai-compact: the 5 /v1 endpoints
 //
 
-/// Worker: OpenAI-compatible translation layer (helpers/openai.py) — chat/completions/
-/// embeddings branch on request-body features; stream_predict yields chunk by chunk.
-fn write_openai_compat_model(repo: &std::path::Path, name: &str, stream: bool) {
-    let dir = repo.join(format!("{name}/1"));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class OpenAICompatAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        from lite_server.helpers.openai import (
-            build_chat_response, build_completions_response,
-            build_embeddings_response,
-        )
-        if "messages" in x:
-            return build_chat_response(
-                "echo:" + x["messages"][-1]["content"],
-                model=x.get("model", "m"),
-            )
-        if "prompt" in x:
-            return build_completions_response(
-                "echo:" + str(x["prompt"]), model=x.get("model", "m"),
-            )
-        return build_embeddings_response([0.1, 0.2], model=x.get("model", "m"))
-
-    async def stream_predict(self, x, ctx):
-        from lite_server.helpers.openai import build_chat_chunk
-        for tok in ["hel", "lo"]:
-            yield build_chat_chunk(tok, model=x.get("model", "m"))
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        format!(
-            "max_batch_size: 1\nbatch_timeout: 0.0\nstream: {stream}\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n"
-        ),
-    )
-    .unwrap();
-}
-
 /// test_chat_completions_unary: non-streaming /v1/chat/completions →
 /// chat-shaped JSON (choices/message).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_chat_completions_unary() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-oai-unary-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_openai_compat_model(&repo, "chat", false);
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "chat", "1").await;
 
     let client = reqwest::Client::new();
@@ -10232,8 +7333,6 @@ async fn test_chat_completions_unary() {
     assert_eq!(v["model"], "chat");
     assert_eq!(v["choices"][0]["message"]["content"], "echo:hi");
     assert_eq!(v["choices"][0]["message"]["role"], "assistant");
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// openai-compact dedicated auth gate: `openai_compact.auth` locks only the
@@ -10241,32 +7340,18 @@ async fn test_chat_completions_unary() {
 /// the SSE arm passes through the gate too; v2 infer and /health stay 200 without a key (zero side effects).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_v1_gate_scoped_to_openai_compact() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-oai-gate-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_openai_compat_model(&repo, "chat", false);
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-oai-gate-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 0.0.0.0\n  http_port: {}\n  grpc_port: {}\n  metrics_port: 18094\n  log_level: warn\ngrpc:\n  enabled: false\nmetrics:\n  enabled: false\nmodel_repository:\n  path: {}\nopenai_compact:\n  auth:\n    mode: key\n    key: authorization\n    value: sk-integration-secret\n",
-            http_port,
-            next_test_port(),
-            repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _server = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo)
+        .host("0.0.0.0")
+        .extra_yaml("openai_compact:\n  auth:\n    mode: key\n    key: authorization\n    value: sk-integration-secret\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "chat", "1").await;
 
     let client = reqwest::Client::new();
@@ -10360,35 +7445,19 @@ async fn test_v1_gate_scoped_to_openai_compact() {
     assert_eq!(resp.status(), 200, "v2 infer 不受 openai_compact.auth 影响");
     let resp = client.get(format!("{base}/health")).send().await.unwrap();
     assert_eq!(resp.status(), 200, "health 不受影响");
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 /// test_chat_completions_sse: stream: true → data: {json} per chunk
 /// + data: [DONE]; the connection terminates normally.
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_chat_completions_sse() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-oai-sse-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_openai_compat_model(&repo, "chat", true);
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "chat", "1").await;
 
     let client = reqwest::Client::new();
@@ -10427,34 +7496,19 @@ async fn test_chat_completions_sse() {
         body.contains("data: [DONE]"),
         "OpenAI SSE 以 [DONE] 终止: {body}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// test_completions_echo + test_embeddings: /v1/completions and
 /// /v1/embeddings pass through to the worker (the translation layer is on the worker side).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_completions_and_embeddings() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-oai-others-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
     write_openai_compat_model(&repo, "chat", false);
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     load_model(&base, "chat", "1").await;
 
     let client = reqwest::Client::new();
@@ -10480,17 +7534,14 @@ async fn test_completions_and_embeddings() {
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["object"], "list");
     assert_eq!(v["data"][0]["embedding"], json!([0.1, 0.2]));
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 /// test_v1_models_list + test_v1_models_retrieve: /v1/models lists the registered
 /// model names; /v1/models/{model} returns a single-model object; missing → 404 OpenAI shape.
 #[tokio::test]
-#[serial]
 async fn test_v1_models_list_and_retrieve() {
-    let base = shared_base().await;
-    load_model(&base, MODEL, "1").await;
+    let server = boot_core_server(&["test_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
 
     let resp = client
@@ -10528,13 +7579,10 @@ async fn test_v1_models_list_and_retrieve() {
     assert_eq!(resp.status(), 404);
     let v: Value = resp.json().await.unwrap();
     assert!(v["error"].is_object(), "OpenAI 错误形状: {v}");
-
-    unload_model(&base, MODEL, "1").await;
 }
 
 /// test_v1_404_model_not_found: missing model → 404 + OpenAI error shape.
 #[tokio::test]
-#[serial]
 async fn test_v1_404_model_not_found() {
     let base = shared_base().await;
     let client = reqwest::Client::new();
@@ -10556,12 +7604,9 @@ async fn test_v1_404_model_not_found() {
 /// JSON (OpenAI SSE convention).
 #[cfg(unix)]
 #[tokio::test]
-#[serial]
 async fn test_v1_mid_stream_error() {
-    let http_port = next_test_port();
-    kill_stale_on_port(http_port);
-    let repo = std::env::temp_dir().join(format!("lite-server-oai-err-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
+    let test_dir = TestDir::with_label("repo");
+    let repo = test_dir.join("repo");
     let dir = repo.join("chat/1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -10589,18 +7634,8 @@ class ErrAPI(LitAPI):
     )
     .unwrap();
 
-    let _server = ServerGuard::start(&[
-        "--port",
-        &http_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-grpc",
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{http_port}");
+    let server = ServerConfig::new(&repo).threads(2).start_in(test_dir).await;
+    let base = server.http_url();
     load_model(&base, "chat", "1").await;
 
     let client = reqwest::Client::new();
@@ -10624,46 +7659,11 @@ class ErrAPI(LitAPI):
         body.contains("\"error\""),
         "流中途错误必须携带在后续 data: 事件内(OpenAI SSE 惯例): {body}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
 }
 
 //
 // feature=telemetry: traceparent end-to-end propagation + SIGTERM flush
 //
-
-/// traceparent echo model: returns the RequestMeta.headers["traceparent"] the worker
-/// received back to the client.
-#[cfg(all(unix, feature = "telemetry"))]
-fn write_tp_echo_repo(repo: &std::path::Path) {
-    let dir = repo.join("tp_echo/1");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("model.py"),
-        r#"from lite_server import LitAPI
-
-
-class TpEchoAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def predict(self, x, ctx=None):
-        tp = ""
-        if ctx is not None and getattr(ctx, "meta", None) is not None:
-            tp = ctx.meta.headers.get("traceparent", "")
-        return {"tp": tp}
-
-    def encode_response(self, output):
-        return output
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-    )
-    .unwrap();
-}
 
 #[cfg(all(unix, feature = "telemetry"))]
 const TP_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -10676,35 +7676,19 @@ const TP_VALUE: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 /// window (force_flush is bounded, with no #2715 deadlock).
 #[cfg(all(unix, feature = "telemetry"))]
 #[tokio::test]
-#[serial]
 async fn test_telemetry_traceparent_e2e_and_sigterm_flush_http() {
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
+    integration_models::write_tp_echo_repo(&repo);
 
-    let repo = std::env::temp_dir().join(format!("lite-server-ptrace-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
-    write_tp_echo_repo(&repo);
-
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-ptrace-yaml-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18214\n  timeout: 10.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\ntelemetry:\n  enabled: true\n  otlp_endpoint: \"http://127.0.0.1:4319\"\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let mut child = start_server(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let mut server = ServerConfig::new(&repo)
+        .timeout(10.0)
+        .grpc(true)
+        .extra_yaml("telemetry:\n  enabled: true\n  otlp_endpoint: \"http://127.0.0.1:4319\"\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "tp_echo", "1").await;
 
     // HTTP: traceparent header → the trace-id echoed by the worker must match.
@@ -10725,57 +7709,38 @@ async fn test_telemetry_traceparent_e2e_and_sigterm_flush_http() {
     );
 
     // SIGTERM: graceful exit with telemetry enabled (force_flush is bounded, no deadlock).
-    send_sigterm(&child);
-    let exited = wait_for_exit(&mut child, 15).await;
-    if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    send_signal(&server, libc::SIGTERM);
+    let exited = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(15))
+        .await
+        .is_some();
     assert!(exited, "telemetry 开启时 SIGTERM 须有界退出(flush 不死锁)");
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 /// gRPC: metadata traceparent → the same propagation assertion.
 #[cfg(all(unix, feature = "telemetry"))]
 #[tokio::test]
-#[serial]
 async fn test_telemetry_traceparent_e2e_grpc() {
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
     use lite_server::proto::liteserver::InferRequest;
     use std::collections::HashMap;
 
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
+    let dir = TestDir::with_label("repo");
+    let repo = dir.join("repo");
+    integration_models::write_tp_echo_repo(&repo);
 
-    let repo = std::env::temp_dir().join(format!("lite-server-ptraceg-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&repo);
-    write_tp_echo_repo(&repo);
-
-    let tmp_dir =
-        std::env::temp_dir().join(format!("lite-server-ptraceg-yaml-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let server_yaml = tmp_dir.join("server.yaml");
-    std::fs::write(
-        &server_yaml,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: 18215\n  timeout: 10.0\n  log_level: warn\nmetrics:\n  enabled: false\ngrpc:\n  enabled: true\ntelemetry:\n  enabled: true\n  otlp_endpoint: \"http://127.0.0.1:4319\"\nmodel_repository:\n  path: {repo}\n",
-            http_port = http_port,
-            grpc_port = grpc_port,
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-
-    let _guard = ServerGuard::start(&["--config", &server_yaml.to_string_lossy()]);
-    wait_for_server(http_port, 60).await;
-    let base = format!("http://127.0.0.1:{}", http_port);
+    let server = ServerConfig::new(&repo)
+        .timeout(10.0)
+        .grpc(true)
+        .extra_yaml("telemetry:\n  enabled: true\n  otlp_endpoint: \"http://127.0.0.1:4319\"\n")
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
     load_model(&base, "tp_echo", "1").await;
 
-    let channel = grpc_tcp_channel(grpc_port).await;
+    let channel = grpc_tcp_channel(&server.grpc_url()).await;
     let mut client = LiteServerClient::new(channel);
     let mut req = tonic::Request::new(InferRequest {
         model_name: "tp_echo".to_string(),
@@ -10795,9 +7760,6 @@ async fn test_telemetry_traceparent_e2e_grpc() {
         echoed.contains(TP_TRACE_ID),
         "gRPC:worker 收到的 traceparent 须含入站 trace-id; got: {echoed:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&repo);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 //
@@ -10809,17 +7771,8 @@ async fn test_telemetry_traceparent_e2e_grpc() {
 /// (recycle / health kill / unload all produce WorkerEof).
 #[tokio::test]
 async fn should_send_terminal_error_frame_when_worker_dies_mid_stream() {
-    // Clean leftover workers from a previous failed run — the worker is
-    // found by pgrep on its unique model name below.
-    let _ = std::process::Command::new("pkill")
-        .args([
-            "-9",
-            "-f",
-            "lite_server.worker.inference --model-name eof_model",
-        ])
-        .status();
-    let base = g_base().await;
-    load_model(&base, "eof_model", "1").await;
+    let server = boot_stream_server(&["eof_model"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -10832,21 +7785,7 @@ async fn should_send_terminal_error_frame_when_worker_dies_mid_stream() {
 
     // SIGKILL the worker mid-stream (the model yields a chunk every 0.2s for
     // 6s total, so the stream is in flight when the kill lands).
-    let out = std::process::Command::new("pgrep")
-        .args(["-f", "lite_server.worker.inference --model-name eof_model"])
-        .output()
-        .expect("pgrep runs");
-    let pid = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .next()
-        .expect("eof_model worker process found");
-    let killed = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    assert!(killed, "must SIGKILL the worker (pid {pid})");
+    kill_repo_worker(server.repo(), "eof_model");
 
     // The stream must terminate with an explicit error frame, bounded. Two
     // server paths can produce it, both correct: the forwarder's
@@ -10872,27 +7811,6 @@ async fn should_send_terminal_error_frame_when_worker_dies_mid_stream() {
 // Streams count toward max_requests + ensemble per-node counting
 //
 
-const QUICK_STREAM_PY: &str = r#"from lite_server import LitAPI
-
-
-class QuickStreamAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 1)
-
-    def predict(self, x):
-        return {"output": x}
-
-    def stream_predict(self, request):
-        yield {"chunk": 1}
-        yield {"chunk": 2}
-
-    def encode_response(self, output):
-        return output
-"#;
-
 fn rolling_recycle_count(body: &str, model: &str) -> f64 {
     body.lines()
         .find(|l| l.starts_with(&format!(
@@ -10910,10 +7828,9 @@ fn rolling_recycle_count(body: &str, model: &str) -> f64 {
 /// some slot opens ≥3 streams (pigeonhole) and crosses.
 #[tokio::test]
 async fn should_roll_recycle_on_pure_streaming_load() {
-    let base = g_base().await;
+    let server = boot_stream_server(&["stream_counted", "stream_legacy"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "stream_counted", "1").await;
-    load_model(&base, "stream_legacy", "1").await;
 
     for model in ["stream_counted", "stream_legacy"] {
         for i in 0..5 {
@@ -10940,7 +7857,7 @@ async fn should_roll_recycle_on_pure_streaming_load() {
     let mut recycled = false;
     while tokio::time::Instant::now() < deadline {
         let body = client
-            .get(format!("{}/metrics", g_metrics_base()))
+            .get(format!("{}/metrics", server.metrics_url().unwrap()))
             .send()
             .await
             .unwrap()
@@ -10961,7 +7878,7 @@ async fn should_roll_recycle_on_pure_streaming_load() {
     // The escape-hatch model must NOT have recycled (the counted model's
     // recycle window above gave it ample time to prove the negative).
     let body = client
-        .get(format!("{}/metrics", g_metrics_base()))
+        .get(format!("{}/metrics", server.metrics_url().unwrap()))
         .send()
         .await
         .unwrap()
@@ -10979,11 +7896,9 @@ async fn should_roll_recycle_on_pure_streaming_load() {
 /// streaming tail's workers roll-recycle on ensemble load alone.
 #[tokio::test]
 async fn should_count_ensemble_streams_per_dag_node_toward_max_requests() {
-    let base = g_base().await;
+    let server = boot_stream_server(&["ens_pre", "ens_tail", "ens_budget_model"]).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
-    load_model(&base, "ens_pre", "1").await;
-    load_model(&base, "ens_tail", "1").await;
-    load_model(&base, "ens_budget_model", "1").await;
 
     // 5 sequential ensemble streams over 2 tail slots with threshold 2 —
     // pigeonhole forces some tail slot to open ≥3 node streams and cross.
@@ -11009,7 +7924,7 @@ async fn should_count_ensemble_streams_per_dag_node_toward_max_requests() {
     let mut recycled = false;
     while tokio::time::Instant::now() < deadline {
         let body = client
-            .get(format!("{}/metrics", g_metrics_base()))
+            .get(format!("{}/metrics", server.metrics_url().unwrap()))
             .send()
             .await
             .unwrap()
@@ -11037,8 +7952,8 @@ async fn should_count_ensemble_streams_per_dag_node_toward_max_requests() {
 /// while a third is attempted.
 #[tokio::test]
 async fn should_reject_streams_over_max_concurrent_streams() {
-    let base = g_base().await;
-    load_model(&base, "cap_model", "1").await;
+    let server = boot_stream_server(&["cap_model"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let open_stream = || {
@@ -11099,8 +8014,8 @@ async fn should_reject_streams_over_max_concurrent_streams() {
 /// sees a normal [DONE], and the worker still recycles.
 #[tokio::test]
 async fn should_close_decoupled_stream_cleanly_within_recycle_grace() {
-    let base = g_base().await;
-    load_model(&base, "grace_model", "1").await;
+    let server = boot_stream_server(&["grace_model"]).await;
+    let base = server.http_url();
 
     let client = reqwest::Client::new();
     let resp = client
@@ -11136,7 +8051,7 @@ async fn should_close_decoupled_stream_cleanly_within_recycle_grace() {
     let mut recycled = false;
     while tokio::time::Instant::now() < deadline {
         let body = client
-            .get(format!("{}/metrics", g_metrics_base()))
+            .get(format!("{}/metrics", server.metrics_url().unwrap()))
             .send()
             .await
             .unwrap()
@@ -11159,156 +8074,52 @@ async fn should_close_decoupled_stream_cleanly_within_recycle_grace() {
 // Shutdown contract: negotiated close for in-flight streams on server shutdown
 //
 
-/// A decoupled model that never checks `sender.closing` — the grace cancel
-/// expires unanswered and the server must evict the stream with a terminal
-/// error frame.
-const SHUTDOWN_SLOW_PY: &str = r#"import asyncio
-from lite_server import LitAPI
-
-
-class ShutdownSlowAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request
-
-    def predict(self, x):
-        return x
-
-    async def predict_decoupled(self, data, sender):
-        async def _push():
-            for i in range(600):
-                await sender.send({"index": i})
-                await asyncio.sleep(0.5)
-        asyncio.create_task(_push())
-
-    def encode_response(self, output):
-        return output
-"#;
-
-/// Repo + server.yaml for the shutdown stream tests: one cooperative model
-/// (the recycle grace model's code) and one that ignores the grace cancel.
-/// control_mode "all" loads both at boot. Returns (config_path, http_port,
-/// metrics_port).
+/// Repo for the shutdown stream tests: one cooperative model and one that
+/// ignores the grace cancel. `control_mode: all` loads both at boot.
 #[cfg(unix)]
-fn write_shutdown_stream_models(repo: &std::path::Path) {
-    let write_model = |name: &str, py: &str| {
-        let dir = repo.join(name).join("1");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model.py"), py).unwrap();
-        std::fs::write(
-            dir.join("config.yaml"),
-            "max_batch_size: 1\nbatch_timeout: 0.0\nstream: true\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\n",
-        )
-        .unwrap();
-    };
-    write_model("shutdown_grace", G_GRACE_PY);
-    write_model("shutdown_slow", SHUTDOWN_SLOW_PY);
-}
-
-#[cfg(unix)]
-fn shutdown_stream_server(tag: &str, graceful_timeout: f32, grace_ms: u32) -> (String, u16, u16) {
-    let repo = std::env::temp_dir().join(format!("lite-server-{tag}-{}", std::process::id()));
+async fn boot_shutdown_stream_server(graceful_timeout: f32, grace_ms: u32) -> RunningServer {
+    let dir = TestDir::with_label("shutdown");
+    let repo = dir.join("repo");
     write_shutdown_stream_models(&repo);
-
-    let http_port = next_test_port();
-    let grpc_port = next_test_port();
-    let metrics_port = next_test_port();
-    kill_stale_on_port(http_port);
-    kill_stale_on_port(grpc_port);
-    kill_stale_on_port(metrics_port);
-    let cfg_dir =
-        std::env::temp_dir().join(format!("lite-server-{tag}-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let cfg = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &cfg,
-        format!(
-            "server:\n  host: 127.0.0.1\n  http_port: {http_port}\n  grpc_port: {grpc_port}\n  metrics_port: {metrics_port}\n  log_level: warn\n  graceful_timeout: {graceful_timeout}\n  shutdown_stream_grace_ms: {grace_ms}\nmetrics:\n  enabled: true\ngrpc:\n  enabled: false\norchestration:\n  control_mode: all\nmodel_repository:\n  path: {repo}\n",
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    (cfg.to_string_lossy().to_string(), http_port, metrics_port)
+    let server = ServerConfig::new(&repo)
+        .metrics(true)
+        .control_mode("all")
+        .extra_server_yaml(format!(
+            "  graceful_timeout: {graceful_timeout}\n  shutdown_stream_grace_ms: {grace_ms}\n"
+        ))
+        .threads(2)
+        .start_in(dir)
+        .await;
+    server
+        .wait_models_ready(&["shutdown_grace", "shutdown_slow"])
+        .await;
+    server
 }
 
-/// UDS variant of [`shutdown_stream_server`]: the HTTP server binds a Unix
-/// socket (`server.host: unix:<path>`); metrics and gRPC are off.
+/// UDS variant of [`boot_shutdown_stream_server`]: the HTTP server binds a
+/// Unix socket (`server.host: unix:<path>`); metrics and gRPC are off.
 #[cfg(unix)]
-fn shutdown_stream_server_uds(
-    tag: &str,
-    sock: &str,
+async fn boot_shutdown_stream_uds_server(
     graceful_timeout: f32,
     grace_ms: u32,
-) -> String {
-    let repo = std::env::temp_dir().join(format!("lite-server-{tag}-{}", std::process::id()));
+) -> (RunningServer, PathBuf) {
+    let dir = TestDir::with_label("udsshut");
+    let sock = unique_uds_path(&dir, "http");
+    let repo = dir.join("repo");
     write_shutdown_stream_models(&repo);
-    let cfg_dir =
-        std::env::temp_dir().join(format!("lite-server-{tag}-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    let cfg = cfg_dir.join("server.yaml");
-    std::fs::write(
-        &cfg,
-        format!(
-            "server:\n  host: unix:{sock}\n  log_level: warn\n  graceful_timeout: {graceful_timeout}\n  shutdown_stream_grace_ms: {grace_ms}\nmetrics:\n  enabled: false\ngrpc:\n  enabled: false\norchestration:\n  control_mode: all\nmodel_repository:\n  path: {repo}\n",
-            repo = repo.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    cfg.to_string_lossy().to_string()
-}
-
-/// POST an SSE request over a Unix socket via curl (reqwest has no UDS
-/// client). Returns a task collecting the full body plus a receiver that
-/// fires when the first `data:` chunk arrives.
-#[cfg(unix)]
-fn uds_sse_post(
-    sock: &str,
-    uri: &str,
-    body: &str,
-) -> (
-    tokio::task::JoinHandle<String>,
-    tokio::sync::oneshot::Receiver<()>,
-) {
-    let mut child = tokio::process::Command::new("curl")
-        .args([
-            "--unix-socket",
-            sock,
-            "-N",
-            "-s",
-            "-X",
-            "POST",
-            "-H",
-            "content-type: application/json",
-            "-d",
-            body,
-            &format!("http://localhost{uri}"),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("curl must spawn");
-    let stdout = child.stdout.take().unwrap();
-    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
-    let handle = tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut out = String::new();
-        let mut lines = BufReader::new(stdout).lines();
-        let mut first_tx = Some(first_tx);
-        while let Ok(Some(line)) = lines.next_line().await {
-            out.push_str(&line);
-            out.push('\n');
-            if line.starts_with("data:") {
-                if let Some(tx) = first_tx.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-        let _ = child.wait().await;
-        out
-    });
-    (handle, first_rx)
+    let server = ServerConfig::new(&repo)
+        .uds_http(&sock)
+        .control_mode("all")
+        .extra_server_yaml(format!(
+            "  graceful_timeout: {graceful_timeout}\n  shutdown_stream_grace_ms: {grace_ms}\n"
+        ))
+        .threads(2)
+        .start_in(dir)
+        .await;
+    server
+        .wait_models_ready(&["shutdown_grace", "shutdown_slow"])
+        .await;
+    (server, sock)
 }
 
 /// UDS parity: the negotiated stream close also works over a Unix socket.
@@ -11318,9 +8129,7 @@ fn uds_sse_post(
 #[cfg(unix)]
 #[tokio::test]
 async fn uds_sigterm_grace_closes_in_flight_stream_with_done() {
-    let sock = unique_uds_path("http-shutdown-grace");
-    let cfg = shutdown_stream_server_uds("uds-shutdown-grace", &sock, 6.0, 2000);
-    let mut server = start_server(&["--config", &cfg]);
+    let (mut server, sock) = boot_shutdown_stream_uds_server(6.0, 2000).await;
 
     // Wait for the socket to accept connections.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -11330,7 +8139,7 @@ async fn uds_sigterm_grace_closes_in_flight_stream_with_done() {
             Err(_) if tokio::time::Instant::now() < deadline => {
                 sleep(Duration::from_millis(200)).await
             }
-            Err(e) => panic!("UDS never came up at {sock}: {e}"),
+            Err(e) => panic!("UDS never came up at {}: {e}", sock.display()),
         }
     }
 
@@ -11344,7 +8153,7 @@ async fn uds_sigterm_grace_closes_in_flight_stream_with_done() {
         .expect("first SSE chunk arrives")
         .unwrap();
 
-    send_sigterm(&server);
+    send_signal(&server, libc::SIGTERM);
 
     let body = tokio::time::timeout(Duration::from_secs(30), body_task)
         .await
@@ -11363,13 +8172,13 @@ async fn uds_sigterm_grace_closes_in_flight_stream_with_done() {
         "a cooperative close must NOT surface the eviction error: {body}"
     );
 
-    let exited = wait_for_exit(&mut server, 25).await;
-    if !exited {
-        stop_server(server);
-        panic!("server must exit within 25s of SIGTERM");
-    }
+    let status = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(25))
+        .await
+        .expect("server must exit within 25s of SIGTERM");
     assert!(
-        server.wait().unwrap().success(),
+        status.success(),
         "UDS shutdown after a grace-closed stream must be a clean exit"
     );
 }
@@ -11382,14 +8191,13 @@ async fn uds_sigterm_grace_closes_in_flight_stream_with_done() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_grace_closes_in_flight_stream_with_done() {
-    let (cfg, http_port, _metrics_port) = shutdown_stream_server("shutdown-grace", 6.0, 2000);
-    let mut server = start_server(&["--config", &cfg]);
-    wait_for_server(http_port, 60).await;
+    let mut server = boot_shutdown_stream_server(6.0, 2000).await;
 
     let client = reqwest::Client::new();
     let mut resp = client
         .post(format!(
-            "http://127.0.0.1:{http_port}/v2/models/shutdown_grace/decoupled"
+            "{}/v2/models/shutdown_grace/decoupled",
+            server.http_url()
         ))
         .json(&json!({"input": 1}))
         .send()
@@ -11403,7 +8211,7 @@ async fn sigterm_grace_closes_in_flight_stream_with_done() {
         .unwrap();
     assert!(first.is_some(), "stream must be open before SIGTERM");
 
-    send_sigterm(&server);
+    send_signal(&server, libc::SIGTERM);
 
     let body = tokio::time::timeout(Duration::from_secs(30), resp.text())
         .await
@@ -11422,13 +8230,13 @@ async fn sigterm_grace_closes_in_flight_stream_with_done() {
         "a cooperative close must NOT surface the eviction error: {body}"
     );
 
-    let exited = wait_for_exit(&mut server, 25).await;
-    if !exited {
-        stop_server(server);
-        panic!("server must exit within 25s of SIGTERM");
-    }
+    let status = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(25))
+        .await
+        .expect("server must exit within 25s of SIGTERM");
     assert!(
-        server.wait().unwrap().success(),
+        status.success(),
         "shutdown after a grace-closed stream must be a clean exit"
     );
 }
@@ -11440,14 +8248,14 @@ async fn sigterm_grace_closes_in_flight_stream_with_done() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_evicts_uncooperative_stream_and_records_metrics() {
-    let (cfg, http_port, metrics_port) = shutdown_stream_server("shutdown-evict", 8.0, 2000);
-    let mut server = start_server(&["--config", &cfg]);
-    wait_for_server(http_port, 60).await;
+    let mut server = boot_shutdown_stream_server(8.0, 2000).await;
+    let metrics_url = server.metrics_url().unwrap();
 
     let client = reqwest::Client::new();
     let mut resp = client
         .post(format!(
-            "http://127.0.0.1:{http_port}/v2/models/shutdown_slow/decoupled"
+            "{}/v2/models/shutdown_slow/decoupled",
+            server.http_url()
         ))
         .json(&json!({"input": 1}))
         .send()
@@ -11470,11 +8278,7 @@ async fn sigterm_evicts_uncooperative_stream_and_records_metrics() {
         // the end of the grace window, and a transient refusal while the
         // process tears down must not end the loop early (20s bound).
         for _ in 0..1000 {
-            if let Ok(r) = client
-                .get(format!("http://127.0.0.1:{metrics_port}/metrics"))
-                .send()
-                .await
-            {
+            if let Ok(r) = client.get(format!("{metrics_url}/metrics")).send().await {
                 let body = r.text().await.unwrap_or_default();
                 saw_draining |= body.contains("liteserver_draining 1");
                 let evicted = body
@@ -11500,7 +8304,7 @@ async fn sigterm_evicts_uncooperative_stream_and_records_metrics() {
     });
 
     sleep(Duration::from_millis(500)).await;
-    send_sigterm(&server);
+    send_signal(&server, libc::SIGTERM);
 
     let body = tokio::time::timeout(Duration::from_secs(30), resp.text())
         .await
@@ -11521,13 +8325,13 @@ async fn sigterm_evicts_uncooperative_stream_and_records_metrics() {
         "the eviction must count toward liteserver_shutdown_streams_evicted_total"
     );
 
-    let exited = wait_for_exit(&mut server, 30).await;
-    if !exited {
-        stop_server(server);
-        panic!("server must exit within 30s of SIGTERM");
-    }
+    let status = server
+        .guard_mut()
+        .wait_for_exit(Duration::from_secs(30))
+        .await
+        .expect("server must exit within 30s of SIGTERM");
     assert!(
-        server.wait().unwrap().success(),
+        status.success(),
         "shutdown after an eviction must still be a clean exit"
     );
 }

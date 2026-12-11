@@ -19,8 +19,8 @@
 mod common;
 
 use common::process_guard::assert_no_repo_processes;
-use common::server_harness::{ServerConfig, TestDir, uds_request, write_python_model};
-use serde_json::{Value, json};
+use common::server_harness::{uds_request, write_python_model, ServerConfig, TestDir};
+use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use tokio::time::Duration;
 

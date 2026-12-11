@@ -284,6 +284,7 @@ pub struct ServerConfig {
     tls: Option<TlsPaths>,
     health_client: Option<reqwest::Client>,
     extra_server_yaml: String,
+    extra_grpc_yaml: String,
     control_mode: String,
     orchestration_models: Vec<String>,
     orchestration_extra: String,
@@ -294,6 +295,7 @@ pub struct ServerConfig {
     env: Vec<(OsString, OsString)>,
     announce_timeout: Duration,
     health_timeout: Duration,
+    die_with_parent: bool,
 }
 
 impl ServerConfig {
@@ -313,6 +315,7 @@ impl ServerConfig {
             tls: None,
             health_client: None,
             extra_server_yaml: String::new(),
+            extra_grpc_yaml: String::new(),
             control_mode: "explicit".to_string(),
             orchestration_models: Vec::new(),
             orchestration_extra: String::new(),
@@ -323,6 +326,7 @@ impl ServerConfig {
             env: Vec::new(),
             announce_timeout: DEFAULT_ANNOUNCE_TIMEOUT,
             health_timeout: DEFAULT_HEALTH_TIMEOUT,
+            die_with_parent: true,
         }
     }
 
@@ -411,6 +415,13 @@ impl ServerConfig {
         self
     }
 
+    /// Pre-indented YAML keys inserted under the `grpc:` block (for example
+    /// UDS hosting, socket permissions, or HTTP/2 keepalive settings).
+    pub fn extra_grpc_yaml(mut self, yaml: impl Into<String>) -> Self {
+        self.extra_grpc_yaml = yaml.into();
+        self
+    }
+
     /// Orchestration `control_mode` (`explicit`, `auto`, or `all`).
     pub fn control_mode(mut self, mode: impl Into<String>) -> Self {
         self.control_mode = mode.into();
@@ -475,6 +486,13 @@ impl ServerConfig {
         self.host(format!("unix:{}", socket.as_ref().display()))
     }
 
+    /// Set `LITESERVER_DIE_WITH_PARENT=1` on the child (default true). Pass
+    /// `false` for production-condition parent-death watchdog tests.
+    pub fn die_with_parent(mut self, enabled: bool) -> Self {
+        self.die_with_parent = enabled;
+        self
+    }
+
     /// Boot a server in a fresh `TestDir`, waiting for the bound-address
     /// announcement and health readiness.
     pub async fn start(self) -> RunningServer {
@@ -519,8 +537,11 @@ impl ServerConfig {
             .current_dir(cwd)
             .stdout(Stdio::null())
             .stderr(Stdio::from(log))
-            .env("LITESERVER_DIE_WITH_PARENT", "1")
-            .env(BOUND_FILE_ENV, &bound_path);
+            .env(BOUND_FILE_ENV, &bound_path)
+            .env_remove("LITESERVER_DIE_WITH_PARENT");
+        if self.die_with_parent {
+            cmd.env("LITESERVER_DIE_WITH_PARENT", "1");
+        }
         if let Some(python) = python_interpreter() {
             cmd.env("LITESERVER_PYTHON", python);
         }
@@ -557,7 +578,8 @@ impl ServerConfig {
         }
     }
 
-    fn write_yaml(&self, dir: &TestDir) -> PathBuf {
+    /// Write the generated `server.yaml` into `dir` and return its path.
+    pub fn write_yaml(&self, dir: &TestDir) -> PathBuf {
         let path = dir.join("server.yaml");
         let mut yaml = String::from("server:\n");
         yaml.push_str(&format!(
@@ -583,6 +605,7 @@ impl ServerConfig {
         push_block(&mut yaml, &self.extra_server_yaml);
 
         yaml.push_str(&format!("\ngrpc:\n  enabled: {}\n", self.grpc_enabled));
+        push_block(&mut yaml, &self.extra_grpc_yaml);
         if let Some(bind) = &self.grpc_admin_bind {
             yaml.push_str(&format!("  admin_bind: {bind}\n"));
         }
