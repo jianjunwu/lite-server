@@ -5578,11 +5578,23 @@ async fn test_worker_spawn_works_with_python3_only_path() {
     // bin_dir would skip the venv (argv[0] = bin_dir/python3 → no pyvenv.cfg
     // nearby) and the worker would import-fail on `google.protobuf` for reasons
     // unrelated to the interpreter-name fallback under test. The wrapper execs
-    // the real venv interpreter, so argv[0] points at it and site-packages load.
+    // the real interpreter, so argv[0] points at it and site-packages load.
+    // Resolve sys.executable before restricting PATH: without a repository
+    // .venv, python_bin is a PATH-relative name that the wrapper cannot find.
     let py_dir = TestDir::with_label("py3bin");
     let bin_dir = py_dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let real_python = python_bin();
+    let python = python_bin();
+    let output = Command::new(&python)
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("resolve the host Python executable");
+    assert!(
+        output.status.success(),
+        "host Python must resolve its executable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let real_python = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
     let wrapper = bin_dir.join("python3");
     std::fs::write(
         &wrapper,
