@@ -12,7 +12,10 @@
 
 mod common;
 
-use common::process_guard::{assert_no_repo_processes, TestServer};
+use common::process_guard::assert_no_repo_processes;
+use common::server_harness::{
+    executable_path, project_root, target_dir, RunningServer, ServerConfig, TestDir,
+};
 use futures::StreamExt;
 use lite_server::proto::liteserver as pb;
 use lite_server::proto::liteserver::{
@@ -20,57 +23,43 @@ use lite_server::proto::liteserver::{
 };
 use lite_server::streaming::lpm;
 use serde_json::{json, Value};
-use serial_test::serial;
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::time::sleep;
 
 // Fixture sources moved to keep this file under the size ratchet.
 include!("parity/models.rs");
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn core_binary() -> PathBuf {
-    project_root().join("target/debug/lite-server-core")
-}
-
+/// Locate the reference backend, building it on demand for package-scoped
+/// runs (`cargo test -p lite-server`, cargo-mutants). Memoized per process;
+/// Cargo's target lock serializes concurrent builds across test binaries.
 fn echo_worker_binary() -> PathBuf {
-    let path = project_root()
-        .join("target")
-        .join("debug")
-        .join("echo-worker");
-    assert!(
-        path.is_file(),
-        "missing {}; run cargo build",
-        path.display()
-    );
-    path
-}
-
-fn python_interpreter() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("LITESERVER_PYTHON") {
-        return Some(path.into());
-    }
-    let candidate = project_root().join(".venv").join("bin").join("python");
-    candidate.is_file().then_some(candidate)
-}
-
-/// Port block 20200-20299 (teardown_marker_test owns 20100-20199).
-fn next_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(20200);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 20300, "parity port range 20200-20299 exhausted");
-    p
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let candidate = target_dir()
+            .join("debug")
+            .join(format!("echo-worker{}", std::env::consts::EXE_SUFFIX));
+        if !candidate.is_file() {
+            let status = Command::new(env!("CARGO"))
+                .args(["build", "-p", "worker-runtime", "--bin", "echo-worker"])
+                .current_dir(project_root())
+                .status()
+                .expect("spawn cargo build for echo-worker");
+            assert!(
+                status.success(),
+                "cargo build -p worker-runtime --bin echo-worker failed"
+            );
+        }
+        executable_path("echo-worker")
+    })
+    .clone()
 }
 
 /// Write a Rust-backend model version: manifest, config, and the reference
 /// worker binary copied in as the declared executable.
-fn write_rust_model(repo: &std::path::Path, model: &str, extra_config: &str) {
+fn write_rust_model(repo: &Path, model: &str, extra_config: &str) {
     let version = repo.join(model).join("1");
     std::fs::create_dir_all(version.join("bin")).unwrap();
     std::fs::write(version.join("worker.toml"), "name = \"echo\"\n").unwrap();
@@ -94,13 +83,8 @@ fn write_rust_model(repo: &std::path::Path, model: &str, extra_config: &str) {
     std::fs::set_permissions(&destination, permissions).unwrap();
 }
 
-fn unique_repo() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let repo =
-        std::env::temp_dir().join(format!("lite-server-parity-{}-{nanos}", std::process::id()));
+fn unique_repo(dir: &Path) -> PathBuf {
+    let repo = dir.join("repo");
 
     write_echo_models(&repo);
 
@@ -151,73 +135,16 @@ fn unique_repo() -> PathBuf {
     repo
 }
 
-async fn wait_ready(base: &str, model: &str) {
-    let client = reqwest::Client::new();
-    let url = format!("{base}/v2/models/{model}/ready");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if let Ok(body) = resp.json::<Value>().await {
-                if body["ready"].as_bool() == Some(true) {
-                    return;
-                }
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("model {model} did not become ready");
-}
-
-async fn boot() -> (TestServer, String, u16, PathBuf) {
-    let port = next_port();
-    let grpc_port = next_port();
-    let repo = unique_repo();
-    let mut command = Command::new(core_binary());
-    command
-        .arg("serve")
-        .args(["--port", &port.to_string()])
-        .args(["--grpc-port", &grpc_port.to_string()])
-        .args(["--model-repo", &repo.to_string_lossy()])
-        .args(["--no-metrics", "--log-level", "warn"])
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-    if let Some(python) = python_interpreter() {
-        command.env("LITESERVER_PYTHON", python);
-    }
-    // Keep the core in its own group for forced teardown; normal shutdown is
-    // driven through the supervisor so detached workers are reaped too.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    let child = command.spawn().expect("start core");
-
-    let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Ok(resp) = client
-            .get(format!("{base}/health"))
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                break;
-            }
-        }
-        assert!(tokio::time::Instant::now() < deadline, "core did not start");
-        sleep(Duration::from_millis(100)).await;
-    }
+async fn boot() -> (RunningServer, String, u16, PathBuf) {
+    let dir = TestDir::new();
+    let repo = unique_repo(dir.path());
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
+    let grpc_port = server.grpc_addr().port();
     for model in [
         "py_echo",
         "rust_echo",
@@ -228,7 +155,7 @@ async fn boot() -> (TestServer, String, u16, PathBuf) {
         "py_routes",
         "rust_routes",
     ] {
-        let resp = client
+        let resp = reqwest::Client::new()
             .post(format!(
                 "{base}/v2/repository/models/{model}/versions/1/load"
             ))
@@ -241,9 +168,9 @@ async fn boot() -> (TestServer, String, u16, PathBuf) {
             "load {model} failed: {:?}",
             resp.text().await
         );
-        wait_ready(&base, model).await;
+        server.wait_model_ready(model).await;
     }
-    (TestServer::new(child, repo.clone()), base, grpc_port, repo)
+    (server, base, grpc_port, repo)
 }
 
 async fn grpc_batch(port: u16, model: &str) -> Vec<Value> {
@@ -469,7 +396,6 @@ async fn stream(client: &reqwest::Client, base: &str, path: &str, body: Value) -
 }
 
 #[tokio::test]
-#[serial]
 async fn python_and_rust_workers_produce_the_same_openai_wire() {
     let (server, base, grpc_port, repo) = boot().await;
     let client = reqwest::Client::new();

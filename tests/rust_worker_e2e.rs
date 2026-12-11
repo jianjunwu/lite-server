@@ -13,71 +13,54 @@ mod common;
 #[path = "rust_worker_e2e/warmup.rs"]
 mod warmup;
 
-use common::process_guard::{assert_no_repo_processes, TestServer};
+use common::process_guard::assert_no_repo_processes;
+use common::server_harness::{
+    executable_path, project_root, target_dir, RunningServer, ServerConfig, TestDir,
+};
 use serde_json::{json, Value};
-use serial_test::serial;
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::time::sleep;
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn lite_server_bin() -> PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
-}
-
 /// `cargo test` builds the workspace default members, including the reference
-/// backend. Locate it next to the core binary.
+/// backend. Locate it next to the core binary, building it on demand for
+/// package-scoped runs (`cargo test -p lite-server`, cargo-mutants). Memoized
+/// per process; Cargo's target lock serializes concurrent builds across
+/// test binaries.
 fn echo_worker_bin() -> PathBuf {
-    let candidate = project_root()
-        .join("target")
-        .join("debug")
-        .join("echo-worker");
-    if !candidate.is_file() {
-        // Package-scoped runs (`cargo test -p lite-server`, cargo-mutants'
-        // baseline) build only this package's targets, so the sibling
-        // reference backend is missing; build it on demand. Nested cargo is
-        // safe here: the outer cargo is executing tests, not holding the
-        // target lock (same pattern as trybuild).
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "-p", "worker-runtime", "--bin", "echo-worker"])
-            .current_dir(project_root())
-            .status()
-            .expect("spawn cargo build for echo-worker");
-        assert!(
-            status.success(),
-            "cargo build -p worker-runtime --bin echo-worker failed"
-        );
-    }
-    candidate
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let candidate = target_dir()
+            .join("debug")
+            .join(format!("echo-worker{}", std::env::consts::EXE_SUFFIX));
+        if !candidate.is_file() {
+            let status = Command::new(env!("CARGO"))
+                .args(["build", "-p", "worker-runtime", "--bin", "echo-worker"])
+                .current_dir(project_root())
+                .status()
+                .expect("spawn cargo build for echo-worker");
+            assert!(
+                status.success(),
+                "cargo build -p worker-runtime --bin echo-worker failed"
+            );
+        }
+        executable_path("echo-worker")
+    })
+    .clone()
 }
 
-/// Port block 20300-20399 (integration_test owns 19000-19999,
-/// audit_ensemble_grpc owns 20400-20499).
-fn next_test_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(20300);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 20400, "rust worker port range 20300-20399 exhausted");
-    p
+fn copy_echo_worker(version_dir: &Path) {
+    let destination = version_dir.join("bin/echo-worker");
+    std::fs::copy(echo_worker_bin(), &destination).unwrap();
+    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&destination, permissions).unwrap();
 }
 
-fn unique_repo(model: &str, extra_config: &str, warmup_body: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-rust-worker-{}-{nanos}",
-        std::process::id()
-    ));
+fn unique_repo(dir: &Path, model: &str, extra_config: &str, warmup_body: &str) -> PathBuf {
+    let repo = dir.join("repo");
     let version_dir = repo.join(model).join("1");
     std::fs::create_dir_all(version_dir.join("bin")).unwrap();
     std::fs::create_dir_all(version_dir.join("warmup")).unwrap();
@@ -108,17 +91,13 @@ fn unique_repo(model: &str, extra_config: &str, warmup_body: &str) -> PathBuf {
     config.push_str(extra_config);
     config.push('\n');
     std::fs::write(version_dir.join("config.yaml"), config).unwrap();
-    let destination = version_dir.join("bin/echo-worker");
-    std::fs::copy(echo_worker_bin(), &destination).unwrap();
-    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&destination, permissions).unwrap();
+    copy_echo_worker(&version_dir);
     repo
 }
 
 /// Add a second Rust model to an existing repository (cross-model `ctx.server`
 /// inference needs a target other than the route's own model/version).
-fn add_rust_model(repo: &std::path::Path, model: &str) {
+fn add_rust_model(repo: &Path, model: &str) {
     let version_dir = repo.join(model).join("1");
     std::fs::create_dir_all(version_dir.join("bin")).unwrap();
     let config = "backend: rust\n\
@@ -132,113 +111,31 @@ fn add_rust_model(repo: &std::path::Path, model: &str) {
          stream: false\n";
     std::fs::write(version_dir.join("config.yaml"), config).unwrap();
     std::fs::write(version_dir.join("worker.toml"), "name = \"echo\"\n").unwrap();
-    let destination = version_dir.join("bin/echo-worker");
-    std::fs::copy(echo_worker_bin(), &destination).unwrap();
-    let mut permissions = std::fs::metadata(&destination).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&destination, permissions).unwrap();
-}
-
-fn start_server(args: &[&str]) -> TestServer {
-    let repo = args
-        .windows(2)
-        .find(|pair| pair[0] == "--model-repo")
-        .map(|pair| PathBuf::from(pair[1]))
-        .expect("server model repository");
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .env("LITESERVER_DIE_WITH_PARENT", "1");
-    for arg in args {
-        cmd.arg(arg);
-    }
-    if !args.contains(&"--threads") {
-        cmd.args(["--threads", "2"]);
-    }
-    // Keep the core in its own group so forced teardown cannot signal the
-    // test runner. Normal teardown still goes through the supervisor.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    TestServer::new(cmd.spawn().expect("start server"), repo)
-}
-
-async fn wait_for_server(port: u16) {
-    let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{port}/health");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("server did not start");
-}
-
-async fn wait_model_ready(base: &str, model: &str) {
-    let client = reqwest::Client::new();
-    let url = format!("{base}/v2/models/{model}/ready");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if let Ok(body) = resp.json::<Value>().await {
-                if body["ready"].as_bool() == Some(true) {
-                    return;
-                }
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("model {model} did not become ready");
+    copy_echo_worker(&version_dir);
 }
 
 /// Default dummy warmup body for models that do not customize it.
 const DEFAULT_WARMUP_BODY: &str = "{\"input\": 1}\n";
 
-async fn boot_with(model: &str, extra_config: &str) -> (TestServer, String, PathBuf) {
+async fn boot_with(model: &str, extra_config: &str) -> (RunningServer, String, PathBuf) {
     warmup::boot_with_warmup(model, extra_config, DEFAULT_WARMUP_BODY).await
 }
 
-async fn boot(model: &str) -> (TestServer, String) {
+async fn boot(model: &str) -> (RunningServer, String) {
     let (server, base, _repo) = boot_with(model, "").await;
     (server, base)
 }
 
-async fn boot_with_grpc(model: &str, extra_config: &str) -> (TestServer, String, u16) {
-    let port = next_test_port();
-    let grpc_port = next_test_port();
-    let repo = unique_repo(model, extra_config, DEFAULT_WARMUP_BODY);
-    let server = start_server(&[
-        "--port",
-        &port.to_string(),
-        "--grpc-port",
-        &grpc_port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port).await;
-    let base = format!("http://127.0.0.1:{port}");
+async fn boot_with_grpc(model: &str, extra_config: &str) -> (RunningServer, String, u16) {
+    let dir = TestDir::new();
+    let repo = unique_repo(dir.path(), model, extra_config, DEFAULT_WARMUP_BODY);
+    let server = ServerConfig::new(&repo)
+        .grpc(true)
+        .threads(2)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
+    let grpc_port = server.grpc_addr().port();
 
     let resp = reqwest::Client::new()
         .post(format!(
@@ -248,12 +145,11 @@ async fn boot_with_grpc(model: &str, extra_config: &str) -> (TestServer, String,
         .await
         .expect("load request");
     assert_eq!(resp.status(), 200, "load failed: {:?}", resp.text().await);
-    wait_model_ready(&base, model).await;
+    server.wait_model_ready(model).await;
     (server, base, grpc_port)
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_serves_unary_and_reports_ready() {
     let (server, base, repo) = boot_with("rust_echo", "").await;
     let client = reqwest::Client::new();
@@ -293,7 +189,6 @@ async fn rust_worker_serves_unary_and_reports_ready() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_tensor_metadata_surfaces_on_model_endpoints() {
     let (server, base) = boot("rust_meta").await;
     let client = reqwest::Client::new();
@@ -329,7 +224,6 @@ async fn rust_worker_tensor_metadata_surfaces_on_model_endpoints() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_serves_aggregated_batch() {
     let (server, base, _repo) =
         boot_with("rust_batch", "max_batch_size: 2\nbatch_timeout: 0.2\n").await;
@@ -371,7 +265,6 @@ async fn rust_worker_serves_aggregated_batch() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_streams_sse_chunks_then_done() {
     let (server, base, _repo) = boot_with("rust_stream", "stream: true\n").await;
     let client = reqwest::Client::new();
@@ -430,7 +323,6 @@ async fn infer_json(base: &str, model: &str, body: Value) -> (reqwest::StatusCod
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_serves_continuous_batching() {
     let (server, base, _repo) = boot_with("rust_cb", "continuous_batching: true\n").await;
     let client = reqwest::Client::new();
@@ -486,7 +378,6 @@ async fn rust_worker_serves_continuous_batching() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_pushes_decoupled_chunks_then_done() {
     let (server, base) = boot("rust_decoupled").await;
     let client = reqwest::Client::new();
@@ -516,7 +407,6 @@ async fn rust_worker_pushes_decoupled_chunks_then_done() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_serves_bidi_sessions_over_grpc() {
     use lite_server::proto::liteserver as pb;
     use lite_server::proto::liteserver::lite_server_client::LiteServerClient;
@@ -595,7 +485,6 @@ async fn rust_worker_serves_bidi_sessions_over_grpc() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_serves_custom_routes_and_ctx_server() {
     let (server, base, repo) = boot_with("rust_routes", "").await;
     add_rust_model(&repo, "rust_routes_target");
@@ -610,7 +499,7 @@ async fn rust_worker_serves_custom_routes_and_ctx_server() {
         .await
         .expect("load proxy target");
     assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
-    wait_model_ready(&base, "rust_routes_target").await;
+    server.wait_model_ready("rust_routes_target").await;
 
     // Unary custom route.
     let resp = client
@@ -690,7 +579,6 @@ async fn rust_worker_serves_custom_routes_and_ctx_server() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_health_reports_a_healthy_worker() {
     let (server, base) = boot("rust_health").await;
     let client = reqwest::Client::new();
@@ -710,7 +598,6 @@ async fn rust_worker_health_reports_a_healthy_worker() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_hot_swaps_weights_without_restart() {
     // The default pattern is `*.py` (Python source); a Rust backend declares
     // the weight/config files it can hot-swap.
@@ -765,7 +652,6 @@ async fn rust_worker_hot_swaps_weights_without_restart() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_contains_backend_panics_per_request() {
     let (server, base) = boot("rust_panic").await;
 
@@ -788,7 +674,6 @@ async fn rust_worker_contains_backend_panics_per_request() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_survives_max_requests_recycle() {
     let (server, base, _repo) =
         boot_with("rust_recycle", "max_requests: 1\nmax_requests_jitter: 0\n").await;
@@ -818,7 +703,6 @@ async fn rust_worker_survives_max_requests_recycle() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_serves_the_typed_openai_surface() {
     let (server, base) = boot("rust_openai").await;
     let client = reqwest::Client::new();

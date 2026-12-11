@@ -12,78 +12,47 @@
 
 mod common;
 
-use common::process_guard::{assert_no_repo_processes, TestServer};
+use common::process_guard::assert_no_repo_processes;
+use common::server_harness::{
+    executable_path, project_root, target_dir, RunningServer, ServerConfig, TestDir,
+};
 use serde_json::Value;
-use serial_test::serial;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::time::sleep;
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn cargo_target_dir() -> PathBuf {
-    let configured = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target"));
-    if configured.is_absolute() {
-        configured
-    } else {
-        project_root().join(configured)
-    }
-}
-
-fn lite_server_bin() -> PathBuf {
-    cargo_target_dir()
-        .join("debug")
-        .join(format!("lite-server-core{}", std::env::consts::EXE_SUFFIX))
-}
-
-/// `cargo test` builds the workspace default members, including the reference
-/// backend. Locate it next to the core binary (same pattern as the rust
-/// worker smoke suite).
+/// Locate the reference backend, building it on demand for package-scoped
+/// runs (`cargo test -p lite-server`, cargo-mutants). Memoized per process;
+/// Cargo's target lock serializes concurrent builds across test binaries.
 fn echo_worker_bin() -> PathBuf {
-    let candidate = cargo_target_dir()
-        .join("debug")
-        .join(format!("echo-worker{}", std::env::consts::EXE_SUFFIX));
-    if !candidate.is_file() {
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "-p", "worker-runtime", "--bin", "echo-worker"])
-            .current_dir(project_root())
-            .status()
-            .expect("spawn cargo build for echo-worker");
-        assert!(
-            status.success(),
-            "cargo build -p worker-runtime --bin echo-worker failed"
-        );
-    }
-    candidate
-}
-
-/// Port block 21500-21599 (triton_logging_e2e owns 21400-21499,
-/// audit_resleak_streaming owns 23100-23199).
-fn next_test_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(21500);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 21600, "triton config port range 21500-21599 exhausted");
-    p
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let candidate = target_dir()
+            .join("debug")
+            .join(format!("echo-worker{}", std::env::consts::EXE_SUFFIX));
+        if !candidate.is_file() {
+            let status = Command::new(env!("CARGO"))
+                .args(["build", "-p", "worker-runtime", "--bin", "echo-worker"])
+                .current_dir(project_root())
+                .status()
+                .expect("spawn cargo build for echo-worker");
+            assert!(
+                status.success(),
+                "cargo build -p worker-runtime --bin echo-worker failed"
+            );
+        }
+        executable_path("echo-worker")
+    })
+    .clone()
 }
 
 /// Repository with one `backend: rust` echo model per requested version; the
 /// `max_batch_size` differs per version so the served config identifies the
 /// version it came from.
-fn unique_repo(model: &str, versions: &[&str]) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-triton-config-{}-{nanos}",
-        std::process::id()
-    ));
+fn unique_repo(dir: &Path, model: &str, versions: &[&str]) -> PathBuf {
+    let repo = dir.join("repo");
     for version in versions {
         let version_dir = repo.join(model).join(version);
         std::fs::create_dir_all(version_dir.join("bin")).unwrap();
@@ -115,88 +84,13 @@ fn unique_repo(model: &str, versions: &[&str]) -> PathBuf {
     repo.canonicalize().unwrap_or(repo)
 }
 
-fn start_server(port: u16, repo: &Path) -> TestServer {
-    let mut cmd = Command::new(lite_server_bin());
-    cmd.arg("serve")
-        .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .env("LITESERVER_DIE_WITH_PARENT", "1")
-        .args([
-            "--port",
-            &port.to_string(),
-            "--model-repo",
-            &repo.to_string_lossy(),
-            "--no-metrics",
-            "--no-grpc",
-            "--log-level",
-            "warn",
-            "--threads",
-            "2",
-        ]);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-    }
-    TestServer::new(cmd.spawn().expect("start server"), repo.to_path_buf())
-}
-
-async fn wait_for_server(port: u16) {
-    let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{port}/health");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("server did not start");
-}
-
-async fn wait_version_ready(base: &str, model: &str, version: &str) {
-    let client = reqwest::Client::new();
-    let url = format!("{base}/v2/models/{model}/versions/{version}/ready");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if let Ok(body) = resp.json::<Value>().await {
-                if body["ready"].as_bool() == Some(true) {
-                    return;
-                }
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("model {model} version {version} did not become ready");
-}
-
 /// Boot the core on a fresh repository, load every requested version, wait
 /// for readiness, and pin the active pointer to `active`.
-async fn boot(model: &str, versions: &[&str], active: &str) -> (TestServer, String, PathBuf) {
-    let port = next_test_port();
-    let repo = unique_repo(model, versions);
-    let server = start_server(port, &repo);
-    wait_for_server(port).await;
-    let base = format!("http://127.0.0.1:{port}");
+async fn boot(model: &str, versions: &[&str], active: &str) -> (RunningServer, String, PathBuf) {
+    let dir = TestDir::new();
+    let repo = unique_repo(dir.path(), model, versions);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
     let client = reqwest::Client::new();
     for version in versions {
         let resp = client
@@ -225,6 +119,28 @@ async fn boot(model: &str, versions: &[&str], active: &str) -> (TestServer, Stri
     (server, base, repo)
 }
 
+async fn wait_version_ready(base: &str, model: &str, version: &str) {
+    let client = reqwest::Client::new();
+    let url = format!("{base}/v2/models/{model}/versions/{version}/ready");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(resp) = client
+            .get(&url)
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.json::<Value>().await {
+                if body["ready"].as_bool() == Some(true) {
+                    return;
+                }
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("model {model} version {version} did not become ready");
+}
+
 async fn get_json(base: &str, path: &str) -> (u16, Value) {
     let resp = reqwest::Client::new()
         .get(format!("{base}{path}"))
@@ -237,7 +153,6 @@ async fn get_json(base: &str, path: &str) -> (u16, Value) {
 }
 
 #[tokio::test]
-#[serial]
 async fn unversioned_config_resolves_active_not_highest() {
     let (server, base, repo) = boot("cfg_active", &["1", "2"], "1").await;
 
@@ -270,7 +185,6 @@ async fn unversioned_config_resolves_active_not_highest() {
 }
 
 #[tokio::test]
-#[serial]
 async fn unversioned_config_rejects_patch_and_unknown_model() {
     let (server, base, repo) = boot("cfg_guard", &["1"], "1").await;
     let client = reqwest::Client::new();

@@ -10,93 +10,63 @@
 //! admin auth/CSRF posture, the `logging` extension claim, and that a
 //! restart reverts to the configured level (runtime changes are never
 //! persisted). One in-process test drives `logging::init` directly to cover
-//! the re-serve control-reuse path against the real global subscriber; every
-//! test that touches process-global state runs under `#[serial]`.
+//! the re-serve control-reuse path against the real global subscriber under
+//! the narrow `logging_init` lock; the subprocess tests run in parallel.
 
 mod common;
 
 use common::process_guard::{assert_no_repo_processes, TestServer};
+use common::server_harness::{lite_server_bin, project_root, BoundEndpoints, TestDir};
 use serde_json::{json, Value};
 use serial_test::serial;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 use tokio::time::sleep;
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn cargo_target_dir() -> PathBuf {
-    let configured = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target"));
-    if configured.is_absolute() {
-        configured
-    } else {
-        project_root().join(configured)
-    }
-}
-
-fn lite_server_bin() -> PathBuf {
-    cargo_target_dir()
-        .join("debug")
-        .join(format!("lite-server-core{}", std::env::consts::EXE_SUFFIX))
-}
-
-/// Port block 21400-21499 (triton_parameters_e2e owns 21300-21399).
-fn next_test_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(21400);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 21500, "triton logging port range 21400-21499 exhausted");
-    p
-}
-
-/// An empty model repository — `/v2/logging` needs no loaded models.
-fn unique_repo(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let repo = std::env::temp_dir().join(format!(
-        "lite-server-triton-logging-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&repo).unwrap();
-    repo.canonicalize().unwrap_or(repo)
-}
-
-fn start_server(
-    port: u16,
+/// Spawn a real core with HTTP on port 0, gRPC and metrics explicitly
+/// disabled, and a scrubbed `RUST_LOG` (unless supplied in `extra_env`).
+/// Unlike `ServerConfig`, this keeps `.env_remove("RUST_LOG")` Command-scoped
+/// without touching the test runner's own environment.
+async fn boot(
+    dir: &TestDir,
     repo: &Path,
     extra_env: &[(&str, &str)],
-    config: Option<&Path>,
-) -> TestServer {
+    extra_yaml: Option<&str>,
+) -> Result<(TestServer, String), String> {
+    let yaml = format!(
+        "server:\n  host: 127.0.0.1\n  http_port: 0\n  timeout: 30.0\n  log_level: info\n  threads: 2\n\
+         \ngrpc:\n  enabled: false\n\
+         \nmetrics:\n  enabled: false\n  host: 127.0.0.1\n\
+         \nmodel_repository:\n  path: {}\n",
+        repo.display()
+    );
+    let yaml = match extra_yaml {
+        Some(extra) if !extra.trim().is_empty() => {
+            format!("{yaml}\n{}\n", extra.trim_matches('\n'))
+        }
+        _ => yaml,
+    };
+    let config_path = dir.join("server.yaml");
+    std::fs::write(&config_path, yaml).unwrap();
+    let bound_path = dir.join("bound.json");
+    // A restart in the same TestDir must not read the previous core's
+    // announcement while the replacement is still binding its new port.
+    let _ = std::fs::remove_file(&bound_path);
+    let log_path = dir.join("server.log");
+    let log = std::fs::File::create(&log_path).expect("create server log");
     let mut cmd = Command::new(lite_server_bin());
     cmd.arg("serve")
+        .arg("--config")
+        .arg(&config_path)
         .current_dir(project_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stdout(Stdio::from(log.try_clone().expect("clone server log")))
+        .stderr(Stdio::from(log))
         .env("LITESERVER_DIE_WITH_PARENT", "1")
+        .env("LITESERVER_BOUND_FILE", &bound_path)
         // A RUST_LOG leaked from the invoking environment would lock the
         // endpoint under test; each test opts in explicitly via extra_env.
-        .env_remove("RUST_LOG")
-        .args([
-            "--port",
-            &port.to_string(),
-            "--model-repo",
-            &repo.to_string_lossy(),
-            "--no-metrics",
-            "--no-grpc",
-            "--log-level",
-            "info",
-            "--threads",
-            "2",
-        ]);
-    if let Some(config) = config {
-        cmd.arg("--config").arg(config);
-    }
+        .env_remove("RUST_LOG");
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
@@ -110,39 +80,91 @@ fn start_server(
             });
         }
     }
-    TestServer::new(cmd.spawn().expect("start server"), repo.to_path_buf())
+    let mut server = TestServer::new(cmd.spawn().expect("start server"), repo.to_path_buf());
+    let base = announce_base(&mut server, dir, &bound_path).await?;
+    Ok((server, base))
 }
 
-async fn wait_for_server(port: u16) {
+async fn announce_base(
+    server: &mut TestServer,
+    dir: &TestDir,
+    bound_path: &Path,
+) -> Result<String, String> {
+    let log_tail = || {
+        std::fs::read_to_string(dir.join("server.log"))
+            .map(|text| {
+                text.lines()
+                    .rev()
+                    .take(30)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let endpoints = loop {
+        if let Some(status) = server.try_wait() {
+            return Err(format!(
+                "core exited before announcing bound endpoints ({status}):\n{}",
+                log_tail()
+            ));
+        }
+        if let Ok(bytes) = std::fs::read(bound_path) {
+            if let Ok(endpoints) = serde_json::from_slice::<BoundEndpoints>(&bytes) {
+                break endpoints;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "bound announcement {} never became readable:\n{}",
+                bound_path.display(),
+                log_tail()
+            ));
+        }
+        sleep(Duration::from_millis(50)).await;
+    };
+    let base = format!("http://{}", endpoints.http_addr());
     let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{port}/health");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut last_probe = String::from("no probe completed");
     while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
+        if let Some(status) = server.try_wait() {
+            return Err(format!(
+                "core exited before serving /health ({status}):\n{}",
+                log_tail()
+            ));
+        }
+        match client
+            .get(format!("{base}/health"))
             .timeout(Duration::from_secs(1))
             .send()
             .await
         {
-            if resp.status() == 200 {
-                return;
+            Ok(resp) => {
+                let code = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if code == 200 {
+                    return Ok(base);
+                }
+                last_probe = format!("HTTP {code}: {body}");
             }
+            Err(err) => last_probe = format!("request error: {err}"),
         }
         sleep(Duration::from_millis(100)).await;
     }
-    panic!("server did not start");
+    Err(format!(
+        "server did not start at {base} ({last_probe}):\n{}",
+        log_tail()
+    ))
 }
 
-async fn boot(
-    tag: &str,
-    extra_env: &[(&str, &str)],
-    config: Option<&Path>,
-) -> (TestServer, String, PathBuf) {
-    let port = next_test_port();
-    let repo = unique_repo(tag);
-    let server = start_server(port, &repo, extra_env, config);
-    wait_for_server(port).await;
-    (server, format!("http://127.0.0.1:{port}"), repo)
+fn unique_repo(dir: &TestDir) -> PathBuf {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    repo.canonicalize().unwrap_or(repo)
 }
 
 async fn get_logging(base: &str) -> (u16, Value) {
@@ -176,9 +198,12 @@ fn assert_level_shape(body: &Value, info: bool, warning: bool, error: bool, verb
 }
 
 #[tokio::test]
-#[serial]
 async fn logging_roundtrip_and_restart_reverts_to_config() {
-    let (server, base, repo) = boot("roundtrip", &[], None).await;
+    let dir = TestDir::new();
+    let repo = unique_repo(&dir);
+    let (server, base) = boot(&dir, &repo, &[], None)
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
 
     // Default GET: the configured info level, stdout only, default format.
     let (status, body) = get_logging(&base).await;
@@ -248,12 +273,9 @@ async fn logging_roundtrip_and_restart_reverts_to_config() {
     // reports the configured level again.
     drop(server);
     assert_no_repo_processes(&repo).await;
-    let (server, base, repo) = {
-        let port = next_test_port();
-        let server = start_server(port, &repo, &[], None);
-        wait_for_server(port).await;
-        (server, format!("http://127.0.0.1:{port}"), repo)
-    };
+    let (server, base) = boot(&dir, &repo, &[], None)
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
     let (status, body) = get_logging(&base).await;
     assert_eq!(status, 200);
     assert_level_shape(&body, true, true, true, 0);
@@ -265,9 +287,12 @@ async fn logging_roundtrip_and_restart_reverts_to_config() {
 /// A valid RUST_LOG owns the filter: reads and writes both answer 409. An
 /// invalid RUST_LOG falls back to the configured level and stays writable.
 #[tokio::test]
-#[serial]
 async fn rust_log_locks_the_endpoint_only_when_valid() {
-    let (server, base, repo) = boot("envlock", &[("RUST_LOG", "debug")], None).await;
+    let dir = TestDir::new();
+    let repo = unique_repo(&dir);
+    let (server, base) = boot(&dir, &repo, &[("RUST_LOG", "debug")], None)
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
     let (status, body) = get_logging(&base).await;
     assert_eq!(status, 409, "GET under a valid RUST_LOG: {body}");
     let (status, body) = post_logging(&base, json!({"log_verbose_level": 0})).await;
@@ -275,7 +300,9 @@ async fn rust_log_locks_the_endpoint_only_when_valid() {
     drop(server);
     assert_no_repo_processes(&repo).await;
 
-    let (server, base, repo) = boot("envfall", &[("RUST_LOG", "lite_server=debu")], None).await;
+    let (server, base) = boot(&dir, &repo, &[("RUST_LOG", "lite_server=debu")], None)
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
     let (status, body) = get_logging(&base).await;
     assert_eq!(status, 200, "invalid RUST_LOG falls back to config: {body}");
     assert_level_shape(&body, true, true, true, 0);
@@ -290,11 +317,14 @@ async fn rust_log_locks_the_endpoint_only_when_valid() {
 /// rejects a browser-style cross-origin POST on the loopback exemption, and
 /// a configured admin key gates both read and write.
 #[tokio::test]
-#[serial]
 async fn admin_auth_and_csrf_apply() {
     // Default posture (loopback exemption): unsafe cross-site requests are
     // refused, safe ones and same-site writes pass.
-    let (server, base, repo) = boot("csrf", &[], None).await;
+    let dir = TestDir::new();
+    let repo = unique_repo(&dir);
+    let (server, base) = boot(&dir, &repo, &[], None)
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{base}/v2/logging"))
@@ -321,17 +351,11 @@ async fn admin_auth_and_csrf_apply() {
     assert_no_repo_processes(&repo).await;
 
     // Keyed admin: no key -> 401 for both verbs; the key admits the request.
-    let port = next_test_port();
-    let repo = unique_repo("authkey");
-    let config_path = repo.join("server.yaml");
-    std::fs::write(
-        &config_path,
-        "access_control:\n  admin:\n    http: { mode: key, key: x-admin-key, value: e2e-secret }\n",
-    )
-    .unwrap();
-    let server = start_server(port, &repo, &[], Some(&config_path));
-    wait_for_server(port).await;
-    let base = format!("http://127.0.0.1:{port}");
+    let admin_yaml =
+        "access_control:\n  admin:\n    http: { mode: key, key: x-admin-key, value: e2e-secret }\n";
+    let (server, base) = boot(&dir, &repo, &[], Some(admin_yaml))
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
     let (status, _) = get_logging(&base).await;
     assert_eq!(status, 401, "unauthenticated GET must be denied");
     let resp = client
@@ -363,27 +387,41 @@ async fn admin_auth_and_csrf_apply() {
     assert_no_repo_processes(&repo).await;
 }
 
+/// Restores the parent process's `RUST_LOG` value on drop, including unwind
+/// after a failed assertion.
+struct RustLogEnvGuard(Option<std::ffi::OsString>);
+
+impl RustLogEnvGuard {
+    fn clear() -> Self {
+        let previous = std::env::var_os("RUST_LOG");
+        std::env::remove_var("RUST_LOG");
+        Self(previous)
+    }
+}
+
+impl Drop for RustLogEnvGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("RUST_LOG", value),
+            None => std::env::remove_var("RUST_LOG"),
+        }
+    }
+}
+
 /// In-process coverage of the re-serve discipline against the real global
 /// subscriber: the first `init` installs it, a second `init` must reuse the
 /// SAME control (never a fake-success handle), and the control's updates
 /// actually move the live filters — the stdout/main filter AND the info-file
 /// filter, while the error file stays error-only — with the audit target
-/// pinned through `off`. Serialized: this owns the process-global subscriber
-/// for the rest of the test binary.
+/// pinned through `off`. Serialized with the narrow `logging_init` lock: this
+/// owns the process-global subscriber and `RUST_LOG` for the rest of the test
+/// binary, while unrelated subprocess logging tests run in parallel.
 #[tokio::test]
-#[serial]
+#[serial(logging_init)]
 async fn init_reloads_the_live_filters_and_re_serve_reuses_the_control() {
     // A leaked RUST_LOG from the invoking environment would lock the control.
-    std::env::remove_var("RUST_LOG");
-    let dir = std::env::temp_dir().join(format!(
-        "lite-server-logging-init-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let _env_guard = RustLogEnvGuard::clear();
+    let dir = TestDir::with_label("logging-init");
     let info_path = dir.join("info.log");
     let error_path = dir.join("error.log");
 
@@ -461,5 +499,4 @@ async fn init_reloads_the_live_filters_and_re_serve_reuses_the_control() {
         !error_log.contains("probe-"),
         "the error file stays error-only whatever the runtime level: {error_log}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -13,34 +13,14 @@
 
 #![cfg(unix)]
 
+mod common;
+
+use common::server_harness::{project_root, python_bin, target_dir, ServerConfig, TestDir};
 use serde_json::{json, Value};
-use serial_test::serial;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
-use tokio::time::sleep;
+use std::process::Command;
 
 const MODEL: &str = "my_model";
-
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn lite_server_bin() -> PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join("lite-server-core")
-}
-
-/// Port block 20700-20799 (audit_ensemble_stream owns 20500-20699).
-fn next_test_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(20700);
-    let p = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(p < 20800, "template port range 20700-20799 exhausted");
-    p
-}
 
 /// The generated project lives outside the repo, so rustup would resolve the
 /// runner's default toolchain instead of the repo pin; read the pin rather
@@ -60,7 +40,7 @@ fn pinned_toolchain() -> Option<String> {
 }
 
 fn generate_project(dir: &Path) -> PathBuf {
-    let output = Command::new("python")
+    let output = Command::new(python_bin())
         .args([
             "-m",
             "lite_server.cli",
@@ -118,7 +98,7 @@ fn build_template(project: &Path) {
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .current_dir(project)
-        .env("CARGO_TARGET_DIR", project_root().join("target"));
+        .env("CARGO_TARGET_DIR", target_dir());
     if let Some(toolchain) = pinned_toolchain() {
         cmd.env("RUSTUP_TOOLCHAIN", toolchain);
     }
@@ -132,9 +112,13 @@ fn build_template(project: &Path) {
 
 /// The generated config expects the worker binary at
 /// model_repo/<model>/1/bin/<model> (what the template Makefile's `build`
-/// target produces).
+/// target produces). The binary name is fixed by the template, so concurrent
+/// template tests share the Cargo-built artifact (serialized by Cargo's
+/// target lock) and copy it into their own per-test repository.
 fn install_worker_binary(project: &Path) {
-    let built = project_root().join("target").join("debug").join(MODEL);
+    let built = target_dir()
+        .join("debug")
+        .join(format!("{MODEL}{}", std::env::consts::EXE_SUFFIX));
     assert!(
         built.is_file(),
         "missing built worker binary {}",
@@ -153,113 +137,46 @@ fn install_worker_binary(project: &Path) {
     std::fs::set_permissions(&destination, permissions).unwrap();
 }
 
-struct ServerGuard(Option<Child>);
-
-impl ServerGuard {
-    fn start(project: &Path, args: &[&str]) -> Self {
-        let mut cmd = Command::new(lite_server_bin());
-        cmd.arg("serve")
-            .current_dir(project)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .env("LITESERVER_DIE_WITH_PARENT", "1");
-        for arg in args {
-            cmd.arg(arg);
-        }
-        Self(Some(cmd.spawn().expect("start server")))
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-async fn wait_for_server(port: u16) {
-    let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{port}/health");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if resp.status() == 200 {
-                return;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("server did not start");
-}
-
-async fn wait_model_ready(base: &str, model: &str) {
-    let client = reqwest::Client::new();
-    let url = format!("{base}/v2/models/{model}/ready");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-        {
-            if let Ok(body) = resp.json::<Value>().await {
-                if body["ready"].as_bool() == Some(true) {
-                    return;
-                }
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    panic!("model {model} did not become ready");
-}
-
 #[tokio::test]
-#[serial]
 async fn rust_template_builds_and_serves_a_unary_request() {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = std::env::temp_dir().join(format!(
-        "lite-server-rust-template-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&tmp).unwrap();
-
-    let project = generate_project(&tmp);
+    let dir = TestDir::new();
+    let project = generate_project(dir.path());
     point_worker_crate_at_repo(&project);
     build_template(&project);
     install_worker_binary(&project);
 
-    let port = next_test_port();
-    let server = ServerGuard::start(
-        &project,
-        &[
-            "--config",
-            &project.join("server.yaml").to_string_lossy(),
-            "--port",
-            &port.to_string(),
-            "--no-metrics",
-            "--no-grpc",
-            "--log-level",
-            "warn",
-        ],
+    // Keep the generated orchestration and relative ./model_repo resolution,
+    // moving HTTP to port 0 and explicitly disabling unused listeners.
+    let generated = std::fs::read_to_string(project.join("server.yaml")).unwrap();
+    let mut patched = String::with_capacity(generated.len() + 96);
+    let mut rewrote_port = false;
+    for line in generated.lines() {
+        if line.trim_start().starts_with("http_port:") {
+            patched.push_str("  http_port: 0\n");
+            rewrote_port = true;
+        } else {
+            patched.push_str(line);
+            patched.push('\n');
+        }
+    }
+    assert!(rewrote_port, "template server.yaml lost its http_port line");
+    patched.push_str(
+        "\ngrpc:\n  enabled: false\n\nmetrics:\n  enabled: false\n\nlogging:\n  level: warn\n",
     );
-    wait_for_server(port).await;
-    let base = format!("http://127.0.0.1:{port}");
+    let yaml = dir.join("server.yaml");
+    std::fs::write(&yaml, patched).unwrap();
+
+    let server = ServerConfig::new(project.join("model_repo"))
+        .working_dir(&project)
+        .config_file(&yaml)
+        .start_in(dir)
+        .await;
+    let base = server.http_url();
 
     // The generated server.yaml lists the model in orchestration.load_models,
     // so startup reconcile loads it; readiness proves the generated worker
     // completed the v2 handshake.
-    wait_model_ready(&base, MODEL).await;
+    server.wait_model_ready(MODEL).await;
 
     // The template backend echoes its JSON input under "output".
     let resp = reqwest::Client::new()
@@ -271,7 +188,4 @@ async fn rust_template_builds_and_serves_a_unary_request() {
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body, json!({"output": {"input": 5}}), "{body}");
-
-    drop(server);
-    let _ = std::fs::remove_dir_all(&tmp);
 }

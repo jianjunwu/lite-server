@@ -1,7 +1,7 @@
 //! Warmup e2e coverage: exact execution counts at load and after
 //! respawn, streaming warmup modes, the failure lifecycle, and
-//! custom-route dispatch. Shares the parent harness (port allocator,
-//! serial lock, boot helpers) — same binary, no extra e2e target.
+//! custom-route dispatch. Shares the parent harness (port-0 `ServerConfig`,
+//! per-test `TestDir`, boot helpers) — same binary, no extra e2e target.
 
 use super::*;
 
@@ -12,28 +12,19 @@ async fn start_with_warmup(
     model: &str,
     extra_config: &str,
     warmup_body: &str,
-) -> (TestServer, String, PathBuf) {
-    let port = next_test_port();
-    let repo = unique_repo(model, extra_config, warmup_body);
-    let server = start_server(&[
-        "--port",
-        &port.to_string(),
-        "--model-repo",
-        &repo.to_string_lossy(),
-        "--no-metrics",
-        "--no-grpc",
-        "--log-level",
-        "warn",
-    ]);
-    wait_for_server(port).await;
-    (server, format!("http://127.0.0.1:{port}"), repo)
+) -> (RunningServer, String, PathBuf) {
+    let dir = TestDir::new();
+    let repo = unique_repo(dir.path(), model, extra_config, warmup_body);
+    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
+    let base = server.http_url();
+    (server, base, repo)
 }
 
 pub(super) async fn boot_with_warmup(
     model: &str,
     extra_config: &str,
     warmup_body: &str,
-) -> (TestServer, String, PathBuf) {
+) -> (RunningServer, String, PathBuf) {
     let (server, base, repo) = start_with_warmup(model, extra_config, warmup_body).await;
     let resp = reqwest::Client::new()
         .post(format!(
@@ -43,7 +34,7 @@ pub(super) async fn boot_with_warmup(
         .await
         .expect("load request");
     assert_eq!(resp.status(), 200, "load failed: {:?}", resp.text().await);
-    wait_model_ready(&base, model).await;
+    server.wait_model_ready(model).await;
     (server, base, repo)
 }
 
@@ -70,7 +61,6 @@ async fn predict_state(base: &str, model: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_runs_warmup_before_ready() {
     // A `\<newline>` string continuation strips leading whitespace, which
     // would flatten this nested YAML into ignored top-level keys (the version
@@ -110,7 +100,6 @@ async fn rust_worker_runs_warmup_before_ready() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_reruns_full_warmup_after_respawn() {
     let (server, base, _repo) = boot_with(
         "rust_rewarm",
@@ -270,7 +259,6 @@ async fn assert_stream_warmup(base: &str, model: &str, expected_chunks: u64) {
 const PACED_WARMUP_BODY: &str = "{\"input\": 1, \"chunk_delay_ms\": 50}\n";
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_stream_warmup_first_chunk_cancels_after_first_frame() {
     let (server, base, _repo) = boot_with_warmup(
         "rust_swarmup_first_chunk",
@@ -285,7 +273,6 @@ async fn rust_worker_stream_warmup_first_chunk_cancels_after_first_frame() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_stream_warmup_drain_consumes_to_done() {
     let (server, base, _repo) = boot_with_warmup(
         "rust_swarmup_drain",
@@ -327,7 +314,6 @@ async fn health_version_entry(base: &str, model: &str) -> Value {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_warmup_failure_marks_version_failed() {
     // The dummy deterministically returns a typed `unavailable` error from
     // the echo backend's shared error probe, so the warmup run itself fails
@@ -412,7 +398,6 @@ async fn rust_worker_warmup_failure_marks_version_failed() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_warmup_timeout_marks_version_failed() {
     // The dummy outlasts the per-iteration budget (0.2s vs a 2s predict), so
     // the engine stops waiting at the budget; worker teardown may still take
@@ -467,7 +452,6 @@ async fn rust_worker_warmup_timeout_marks_version_failed() {
 }
 
 #[tokio::test]
-#[serial]
 async fn rust_worker_route_warmup_hits_route_without_touching_predict() {
     // Indent nested YAML explicitly: a `\<newline>` string continuation
     // flattens it into silently ignored top-level keys (see
