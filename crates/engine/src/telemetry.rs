@@ -608,7 +608,7 @@ mod otel {
 #[cfg(feature = "telemetry")]
 pub use otel::{init, shutdown};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "telemetry"))]
 pub(crate) mod test_support {
     //! Test-only restoration of the process-global OTel propagator and meter
     //! provider. Production `init`/`shutdown` intentionally leave the global
