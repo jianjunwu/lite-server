@@ -90,11 +90,25 @@ fn python_interpreter() -> Option<PathBuf> {
     None
 }
 
-/// Interpreter for CLI fixture helpers (`init` / `pack` / `unpack`), matching
-/// the one passed to worker subprocesses.
+/// Absolute interpreter for CLI fixture helpers (`init` / `pack` / `unpack`),
+/// matching the one passed to worker subprocesses. Resolve PATH-relative names
+/// before callers install a restricted PATH for their subprocesses.
 #[allow(dead_code)]
 pub fn python_bin() -> PathBuf {
-    python_interpreter().unwrap_or_else(|| PathBuf::from("python"))
+    let python = python_interpreter().unwrap_or_else(|| PathBuf::from("python"));
+    if python.is_absolute() {
+        return python;
+    }
+    let output = Command::new(python)
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("resolve the host Python executable");
+    assert!(
+        output.status.success(),
+        "host Python must resolve its executable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
 }
 
 /// Bounds only the spawn-to-ready window so libtest's default thread pool
