@@ -8,7 +8,8 @@ immediate children of ``crates/``; only the public facades keep their
 repository root and every other facade an immediate child of ``facades/``.
 
 The layering rules live in ``tools/check_architecture.py``; this gate only
-owns manifest structure, placement, and version alignment.
+owns manifest structure, placement, and version alignment. Version alignment
+spans ``Cargo.toml``, ``pyproject.toml``, and the ``uv.lock`` project entry.
 
 Usage:
     python tools/check_workspace.py [--root PATH]
@@ -50,10 +51,36 @@ FACADE_CONTAINER = "facades"
 
 INHERITED_FIELDS = ("version", "edition", "license", "rust-version")
 
+# The Python distribution name in pyproject.toml and the editable project entry
+# in uv.lock. Keeping its locked version aligned with the Rust/Python manifests
+# prevents a release bump from shipping a lockfile that resolves the old code.
+LOCKED_PROJECT = "miraserver"
+
 
 def load_toml(path: Path) -> dict:
     with path.open("rb") as handle:
         return tomllib.load(handle)
+
+
+def declared_lock_version(lockfile: dict, name: str) -> str | None:
+    """Return the version recorded for ``name`` in a uv lockfile.
+
+    ``uv.lock`` lists every resolved distribution as an array of ``[[package]]``
+    tables, so the project entry is located by name rather than by position.
+    A missing or non-string version is reported as ``None`` so the caller can
+    fail closed.
+    """
+    packages = lockfile.get("package")
+    if not isinstance(packages, list):
+        return None
+    for entry in packages:
+        if not isinstance(entry, dict) or entry.get("name") != name:
+            continue
+        version = entry.get("version")
+        if isinstance(version, str):
+            return version.strip() or None
+        return None
+    return None
 
 
 def member_manifests(root: Path, workspace: dict) -> list[Path]:
@@ -107,6 +134,7 @@ def validate(root: Path) -> list[str]:
         errors.append("workspace: missing [workspace.dependencies]")
 
     version = package.get("version")
+    project_version = None
     pyproject_path = root / "pyproject.toml"
     if pyproject_path.is_file():
         try:
@@ -128,6 +156,27 @@ def validate(root: Path) -> list[str]:
                 )
         except (OSError, tomllib.TOMLDecodeError) as exc:
             errors.append(f"{pyproject_path}: {exc}")
+
+    lock_path = root / "uv.lock"
+    try:
+        lockfile = load_toml(lock_path)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"{lock_path}: {exc}")
+    else:
+        lock_version = declared_lock_version(lockfile, LOCKED_PROJECT)
+        if lock_version is None:
+            errors.append(
+                f"{lock_path}: missing non-empty [package] name = "
+                f'"{LOCKED_PROJECT}" version'
+            )
+        elif isinstance(version, str) and version.strip() and lock_version != version:
+            errors.append(
+                "version: mismatched across Cargo.toml "
+                f"[workspace.package].version ({version!r}), pyproject.toml "
+                f"[project].version ({project_version!r}), and uv.lock "
+                f"[[package]] {LOCKED_PROJECT}.version ({lock_version!r}); "
+                "update Cargo.toml, pyproject.toml, and uv.lock"
+            )
 
     manifests = member_manifests(root, workspace)
     if not manifests:
