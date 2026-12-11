@@ -1377,6 +1377,6 @@ curl -s http://localhost:8000/v2/models/adder/adder/info
 
 - [模型 authoring（Python）](./model-authoring.md) — Python `LitAPI` 的对应文档。
 - [Worker 能力对照矩阵](./worker-parity.md) — 每项能力及其测试层级。
-- [协议](../protocol.md) — KServe/Triton 线路接口。
+- [协议](protocol.md) — KServe/Triton 线路接口。
 - [配置](./configuration.md) — `backend:` / `backend_executable` /
   `backend_manifest` 及完整版本配置参考。

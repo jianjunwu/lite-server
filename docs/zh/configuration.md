@@ -303,7 +303,7 @@ RUST_LOG=warn,lite_server::audit=info
 RUST_LOG=lite_server::audit=info
 ```
 
-完整字段表见 [observability.md](../observability.md)（en，无 zh 镜像）。
+完整字段表见 [observability.md](observability.md)。
 
 ## CORS
 
@@ -341,7 +341,7 @@ server:
 
 ## 遥测 / OpenTelemetry
 
-全量 OpenTelemetry 追踪 + metrics SDK，经 **OTLP/gRPC** 导出。两级 opt-in：编译期 cargo feature（`--features telemetry`）+ 运行时开关（`telemetry.enabled`，默认 `false`→零开销）。两者皆关 ⇒ 无 OTel layer、无 propagator、无 exporter，行为与无 OTel 逐字节一致。trace context 经既有 `RequestMeta.headers` map（W3C `traceparent`/`tracestate`/`baggage`）到达 Python worker——worker 读 header 关联但不创 span（Rust-only，见 [observability.md](../observability.md)）。
+全量 OpenTelemetry 追踪 + metrics SDK，经 **OTLP/gRPC** 导出。两级 opt-in：编译期 cargo feature（`--features telemetry`）+ 运行时开关（`telemetry.enabled`，默认 `false`→零开销）。两者皆关 ⇒ 无 OTel layer、无 propagator、无 exporter，行为与无 OTel 逐字节一致。trace context 经既有 `RequestMeta.headers` map（W3C `traceparent`/`tracestate`/`baggage`）到达 Python worker——worker 读 header 关联但不创 span（Rust-only，见 [observability.md](observability.md)）。
 
 ```yaml
 telemetry:
