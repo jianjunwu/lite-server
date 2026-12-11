@@ -33,8 +33,8 @@ import time
 import urllib.error
 import urllib.request
 
-BASE = "http://localhost:8000"
-HOST, PORT = "localhost", 8000
+BASE = "http://127.0.0.1:8000"
+HOST, PORT = "127.0.0.1", 8000
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
 USAGE = """Usage: python run_all.py [OPTIONS] [example_dir ...]
@@ -55,6 +55,27 @@ Examples:
 # HTTP helpers
 #
 
+# macOS system proxies otherwise hijack loopback requests and turn these probes
+# into 502s or timeouts. Build a proxy-free opener and route every urllib call
+# through it; tools/conn_smoke.py uses the same approach.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen(url, timeout=10, context=None):
+    """Open ``url`` without consulting environment or system proxy settings.
+
+    A per-call opener is needed when ``context`` is set because
+    ``OpenerDirector.open`` does not accept an SSL context argument.
+    """
+    if context is None:
+        return OPENER.open(url, timeout=timeout)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=context),
+    )
+    return opener.open(url, timeout=timeout)
+
+
 def http_json(method, path, body=None, headers=None, timeout=10,
               base=BASE, context=None):
     """Return (status, parsed_body_or_text).  status is None on connection error."""
@@ -65,7 +86,7 @@ def http_json(method, path, body=None, headers=None, timeout=10,
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=context) as r:
+        with _urlopen(req, timeout=timeout, context=context) as r:
             txt = r.read().decode()
             try:
                 return r.status, json.loads(txt)
@@ -138,7 +159,7 @@ def start_server(example, env=None):
     # Check for port conflicts before launching.
     import socket
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    in_use = s.connect_ex(("localhost", PORT)) == 0
+    in_use = s.connect_ex((HOST, PORT)) == 0
     s.close()
     if in_use:
         raise RuntimeError(
@@ -257,8 +278,9 @@ def check_03():
         return events
 
     async def ws_collect(path, first_msg, send_frames=None, deadline_s=8.0):
-        """Connect to ws://localhost:8000/{path}, send first_msg + optional
-        send_frames, collect all text/binary messages. Returns list of parsed
+        """Connect to the example server's WebSocket endpoint at ``path``, send
+        first_msg + optional send_frames, collect all text/binary messages.
+        Returns list of parsed
         text messages (dict) or binary payloads (bytes, prefixed 'bin:')."""
         uri = f"ws://{HOST}:{PORT}{path}"
         msgs = []
@@ -564,7 +586,7 @@ def check_13():
     from lite_server.proto import BidiChunk, BidiData, BidiOpen, BidiClose
 
     async def run():
-        async with grpc.aio.insecure_channel("localhost:8001") as ch:
+        async with grpc.aio.insecure_channel(f"{HOST}:8001") as ch:
             bidi = ch.stream_stream(
                 "/liteserver.LiteServer/BidiStream",
                 request_serializer=BidiChunk.SerializeToString,
@@ -675,11 +697,12 @@ def check_18():
     ctx.load_cert_chain(
         os.path.join(CERT, "client.crt"), os.path.join(CERT, "client.key"))
 
+    tls_url = f"https://{HOST}:{PORT}/v2/models/tls_echo/infer"
+
     def https_json(body):
-        url = "https://localhost:8000/v2/models/tls_echo/infer"
-        req = urllib.request.Request(url, data=json.dumps(body).encode(),
+        req = urllib.request.Request(tls_url, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, context=ctx, timeout=10) as r:
+        with _urlopen(req, context=ctx, timeout=10) as r:
             return r.status, json.loads(r.read().decode())
 
     # 1) mTLS request works
@@ -694,10 +717,10 @@ def check_18():
     bare = ssl.create_default_context(cafile=os.path.join(CERT, "ca.crt"))
     try:
         req = urllib.request.Request(
-            "https://localhost:8000/v2/models/tls_echo/infer",
+            tls_url,
             data=json.dumps({"input": 21}).encode(),
             headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, context=bare, timeout=10).read()
+        _urlopen(req, context=bare, timeout=10).read()
         return False, "expected handshake failure without client cert, but request succeeded"
     except Exception:
         pass  # handshake rejected — expected
@@ -732,8 +755,8 @@ def check_18():
     cn = None
     while time.time() < deadline:
         try:
-            raw = socket.create_connection(("localhost", 8000), timeout=5)
-            with rotated.wrap_socket(raw, server_hostname="localhost") as ssock:
+            raw = socket.create_connection((HOST, PORT), timeout=5)
+            with rotated.wrap_socket(raw, server_hostname=HOST) as ssock:
                 peer = ssock.getpeercert()
                 cn = next(v for subj in peer.get("subject", [])
                           for k, v in subj if k == "commonName")
@@ -775,12 +798,12 @@ def check_20():
     # with 503 + Retry-After. Deterministic (a free-for-all burst races the
     # single worker's round-trip and can stagger past the admission check).
     def holder():
-        url = "http://localhost:8000/v2/models/slow_echo/infer"
+        url = f"{BASE}/v2/models/slow_echo/infer"
         req = urllib.request.Request(url, data=json.dumps({"input": 1}).encode(),
                                      method="POST",
                                      headers={"Content-Type": "application/json"})
         try:
-            urllib.request.urlopen(req, timeout=15).read()
+            _urlopen(req, timeout=15).read()
             results.append(200)
         except urllib.error.HTTPError as e:
             results.append(e.code)
@@ -795,12 +818,12 @@ def check_20():
 
     def contender():
         arrive.wait()
-        url = "http://localhost:8000/v2/models/slow_echo/infer"
+        url = f"{BASE}/v2/models/slow_echo/infer"
         req = urllib.request.Request(url, data=json.dumps({"input": 1}).encode(),
                                      method="POST",
                                      headers={"Content-Type": "application/json"})
         try:
-            urllib.request.urlopen(req, timeout=15).read()
+            _urlopen(req, timeout=15).read()
             results.append(200)
         except urllib.error.HTTPError as e:
             results.append(e.code)
@@ -934,7 +957,7 @@ def check_23():
     # 2) DecoupledInfer — model pushes 3 chunks, then closes (server streaming:
     #    single request in, response stream out)
     async def decoupled():
-        ch = grpc.aio.insecure_channel("localhost:8001")
+        ch = grpc.aio.insecure_channel(f"{HOST}:8001")
         try:
             rpc = ch.unary_stream(
                 "/liteserver.LiteServer/DecoupledInfer",
@@ -980,10 +1003,10 @@ def check_24():
     #    HTTPMessage object — its get() is case-insensitive)
     def options(origin):
         req = urllib.request.Request(
-            "http://localhost:8000/v2/models/proxy_echo/infer", method="OPTIONS",
+            BASE + "/v2/models/proxy_echo/infer", method="OPTIONS",
             headers={"Origin": origin, "Access-Control-Request-Method": "POST"})
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
+            with _urlopen(req, timeout=10) as r:
                 return r.status, r.headers
         except urllib.error.HTTPError as e:
             return e.code, e.headers
@@ -1035,7 +1058,7 @@ def check_25():
         headers={"Content-Type": "application/octet-stream",
                  "x-tensor-dtype": np.dtype("<f4").str, "x-tensor-shape": "4"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with _urlopen(req, timeout=10) as r:
             r1 = json.loads(r.read().decode())
     except Exception as e:  # noqa: BLE001 — report any transport failure
         return False, f"raw tensor request failed: {e}"
@@ -1044,7 +1067,7 @@ def check_25():
 
     # 2) Triton Binary: two FP32 inputs, binary output negotiated
     try:
-        client = httpclient.InferenceServerClient(url="localhost:8000")
+        client = httpclient.InferenceServerClient(url=f"{HOST}:{PORT}")
         a = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
         b = np.array([[10.0, 20.0], [30.0, 40.0]], dtype=np.float32)
         ia = httpclient.InferInput("a", [2, 2], "FP32")
@@ -1154,7 +1177,7 @@ SPECS = {
     "15_callbacks": ("callbacks_demo", check_15),
     "16_grpc": ("grpc_echo", check_16),
     "17_config_templates": ("env_demo", check_17, {"DEMO_API_KEY": "test-key-17"}),
-    "18_tls_mtls": ("tls_echo", check_18, None, "https://localhost:8000", tls_ctx),
+    "18_tls_mtls": ("tls_echo", check_18, None, f"https://{HOST}:{PORT}", tls_ctx),
     "19_canary": ("canary_echo", check_19),
     "20_overload_control": ("slow_echo", check_20),
     "21_admin_security": ("admin_echo", check_21, None, None, None,
