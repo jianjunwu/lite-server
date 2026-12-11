@@ -290,10 +290,16 @@ def merge_child_results(
     rates = [r.target_rate for r in results if r.target_rate is not None]
     merged.target_rate = sum(rates) if rates else None
 
+    # External (e.g. Rust) children report a precomputed window without
+    # absolute perf_counter_ns timestamps, so their exact cross-process union
+    # cannot be reconstructed. Seed with the longest child window (the lower
+    # bound of overlapping parallel work) and widen to the timestamp union
+    # whenever absolute endpoints are available.
+    merged.window = max(r.window for r in results)
     first_t0s = [r.first_t0_ns for r in results if r.first_t0_ns is not None]
     last_t1s = [r.last_t1_ns for r in results if r.last_t1_ns is not None]
     if first_t0s and last_t1s:
-        merged.window = (max(last_t1s) - min(first_t0s)) / 1e9
+        merged.window = max(merged.window, (max(last_t1s) - min(first_t0s)) / 1e9)
 
     for r in results:
         merged.warnings.extend(r.warnings)

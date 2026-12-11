@@ -496,7 +496,8 @@ class BenchmarkResult:
             "throughput": round(self.throughput, 2),
             "achieved_rate": round(achieved_rate, 2),
             "duration": round(self.duration, 3),
-            "window": round(self.window, 3),
+            # Microsecond precision keeps sub-millisecond windows non-zero.
+            "window": round(self.window, 6),
             "warmup_requests": self.warmup_requests,
             "drained_in_grace": self.drained_in_grace,
             "dropped_inflight": self.dropped_inflight,

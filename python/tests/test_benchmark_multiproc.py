@@ -104,6 +104,48 @@ class TestMergeChildResults:
         )
         assert merged.window == pytest.approx(3.0)  # (4s - 1s) window union
 
+    def test_merge_sub_millisecond_window_survives_export(self):
+        """A sub-millisecond merged window must not round to zero on export.
+
+        Fast loopback runs complete in well under 1 ms; rounding the exported
+        window to 3 decimal places truncates a real positive measurement to 0.0.
+        """
+        a = _result([0.2], first_t0_ns=1_000_000_000, last_t1_ns=1_000_200_000,
+                    send_times=[1_000_000_000])
+        b = _result([0.2], first_t0_ns=1_000_100_000, last_t1_ns=1_000_400_000,
+                    send_times=[1_000_100_000])
+        merged = merge_child_results(
+            [ChildOutcome(a, None), ChildOutcome(b, None)], concurrency=2
+        )
+
+        exported = merged.to_dict()
+        assert merged.window == pytest.approx(0.0004)
+        assert exported["window"] == pytest.approx(0.0004)
+        assert exported["window"] > 0
+        assert BenchmarkResult.from_dict(exported).window == pytest.approx(0.0004)
+
+    def test_merge_external_children_without_timestamps_use_max_window(self):
+        """External children report precomputed windows without absolute
+        timestamps; the merged window falls back to the longest child window
+        instead of collapsing to zero."""
+        a = BenchmarkResult.from_dict({
+            "total_requests": 3, "successful": 3, "window": 0.0004,
+            "duration": 0.001,
+        })
+        b = BenchmarkResult.from_dict({
+            "total_requests": 3, "successful": 3, "window": 0.0006,
+            "duration": 0.0012,
+        })
+        merged = merge_child_results(
+            [ChildOutcome(a, None), ChildOutcome(b, None)], concurrency=2
+        )
+
+        exported = merged.to_dict()
+        assert a.first_t0_ns is None and a.last_t1_ns is None
+        assert merged.window == pytest.approx(0.0006)
+        assert exported["window"] == pytest.approx(0.0006)
+        assert exported["window"] > 0
+
     def test_merge_counts_and_error_kinds_sum(self):
         a = _result([1.0], first_t0_ns=1_000, last_t1_ns=2_000,
                     failed=1, error_kinds={"timeout": 1})

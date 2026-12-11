@@ -43,7 +43,7 @@ pub struct BenchResult {
     #[serde(serialize_with = "round3")]
     pub duration: f64,
     /// First send to last successful response, in seconds.
-    #[serde(serialize_with = "round3")]
+    #[serde(serialize_with = "round6")]
     pub window: f64,
     /// Requests discarded before measurement.
     pub warmup_requests: u64,
@@ -184,6 +184,13 @@ where
     serializer.serialize_f64(round_to(*value, 3))
 }
 
+fn round6<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_f64(round_to(*value, 6))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +326,16 @@ mod tests {
         let value = serde_json::to_value(result).unwrap();
         assert_eq!(value["throughput"], json!(1.23));
         assert_eq!(value["duration"], json!(1.235));
+    }
+
+    #[test]
+    fn sub_millisecond_window_survives_serialization() {
+        let mut result = BenchResult::new("python");
+        result.window = 0.0004;
+
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(result.window, 0.0004);
+        assert_eq!(value["window"], json!(0.0004));
+        assert!(value["window"].as_f64().unwrap() > 0.0);
     }
 }
