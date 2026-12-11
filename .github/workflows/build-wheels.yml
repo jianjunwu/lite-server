@@ -112,7 +112,7 @@ jobs:
         run: |
           for i in 1 2 3; do
             echo "=== Attempt $i ==="
-            if cargo test test_model_infer_versioned test_hot_reload; then
+            if cargo test --test integration_test -- --include-ignored test_model_infer_versioned test_hot_reload; then
               echo "Passed on attempt $i"
               exit 0
             fi
