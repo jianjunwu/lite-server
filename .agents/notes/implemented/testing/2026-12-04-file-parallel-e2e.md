@@ -25,38 +25,37 @@ consuming resources after a successful test.
 
 ## Decision
 
-### File-level runner
+### Process-per-test runner
 
-[`tools/e2e_parallel.py`](../../../../tools/e2e_parallel.py) schedules one root
-integration-test binary per slot. It builds once, runs each binary with libtest
-`--test-threads=1`, defaults to two concurrent binaries, and never retries or
-fails fast. Measured long-running targets start first by default; positional
-target names provide focused runs in caller-specified order. The runner writes a
-build log and one log per binary under a fresh `/tmp` directory, flushes
-progress even when redirected, aggregates all failures, and returns nonzero on
-build, test, or timeout failure. Optional per-target timeout and interruption
-handling terminate runner-owned process groups. The repository `.venv/bin` is
-prepended to `PATH` so spawned Python workers use the project interpreter.
-
-The existing CI test execution remains serial. The new runner is an opt-in
-local workflow, not a replacement for the CI signal.
+[cargo-nextest](../../../../.config/nextest.toml) (which superseded the retired
+`tools/e2e_parallel.py` and its file-level runner) runs each test in its own
+process with bounded concurrency (`test-threads = 4` in the `default` and `ci`
+profiles) to cap simultaneous core and Python worker startup load while
+allowing test bodies to overlap. The `default` profile does not retry
+(`retries = 0`), while `ci` keeps one visible retry (`retries = 1`) for
+environmental startup flakes; both profiles set `fail-fast = false` and a 180s
+slow-test timeout. Test processes are scheduled directly by nextest rather
+than through libtest's in-process thread pool, and
+`.github/workflows/build-wheels.yml` runs `cargo nextest run --profile ci` in
+CI.
 
 ### Resource ownership
 
-Every monotonic port allocator has a declared upper bound and each integration
-binary owns a disjoint range. Fixed ports are unique across binaries, while
-repeated use inside one serial binary remains allowed. Unix socket, config, and
-model-repository paths that were previously shared are scoped to unique
-per-test temporary directories.
+Every enabled listener binds an OS-assigned port and is discovered through the
+bound-address announcement; monotonic allocators and fixed port ranges are no
+longer used. Unix socket, config, and model-repository paths are scoped to
+unique per-test temporary directories.
 
-[`tools/check_e2e_ports.py`](../../../../tools/check_e2e_ports.py) rejects
-overlapping dynamic ranges, fixed ports with multiple binary owners, fixed
-ports inside dynamic ranges, and unbounded allocators. It also treats omitted
-default-enabled gRPC and metrics configuration as claims on ports 8001 and
-8002. YAML that does not use those listeners disables them explicitly; the
-main HTTP `/metrics` route remains available and is unaffected by disabling the
-dedicated listener. The checker runs before the parallel build and as the
-`e2e-ports` job in [checks.yml](../../../../.github/workflows/checks.yml).
+[`tools/check_e2e_isolation.py`](../../../../tools/check_e2e_isolation.py) runs
+in the `e2e-isolation` job of [checks.yml](../../../../.github/workflows/checks.yml)
+and in the repository gates of
+[build-wheels.yml](../../../../.github/workflows/build-wheels.yml). It rejects
+static atomic port-range allocators, `next_test_port` helpers, and fixed port
+constants; nonzero literal `http_port`/`grpc_port`/`metrics_port` values in
+server YAML (allowing port 0, dynamic placeholders fed by a held listener, and
+template rewrites to port 0); `kill_stale_on_port`, `lsof` port lookups, and
+generic `pkill`/`killall` cleanup; unkeyed `#[serial]` attributes; and PID-only
+temporary paths.
 
 ### Worker teardown
 

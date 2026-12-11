@@ -89,18 +89,19 @@ jobs:
       - name: Check layers and graph freshness
         run: python tools/check_architecture.py
 
-  # File-parallel e2e relies on each integration binary owning disjoint
-  # dynamic ranges and fixed ports. This static gate does not run the servers.
-  e2e-ports:
-    name: e2e port ownership
+  # Parallel e2e relies on kernel-assigned ports, per-test temp directories,
+  # and repository-scoped cleanup. This static gate rejects regressions to
+  # fixed port allocators, blanket serial locks, or port/name-based kills.
+  e2e-isolation:
+    name: e2e test isolation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - name: Check port allocation
-        run: python tools/check_e2e_ports.py
+      - name: Check e2e isolation
+        run: python tools/check_e2e_isolation.py
 
   # Rust file-size ratchet: every file <= 1000 non-comment lines, existing
   # offenders recorded in tools/file-size-baseline.json with owner and expiry.
@@ -396,9 +397,9 @@ jobs:
       - name: Install Python dependencies
         run: pip install -e ".[dev,validation]"
       - name: Run lib tests with telemetry feature
-        run: cargo test --features telemetry --lib -- --test-threads=1
+        run: cargo test --features telemetry --lib
       - name: Run telemetry e2e integration tests
-        run: cargo test --features telemetry --test integration_test -- telemetry --test-threads=1
+        run: cargo test --features telemetry --test integration_test -- telemetry
 
   # Windows worker coverage: run the worker unit suites and real echo-worker
   # subprocess contracts over OS-assigned TCP endpoints. zeromq/protoc setup
@@ -434,20 +435,20 @@ jobs:
           INSTA_UPDATE: no
         run: cargo test -p worker-sdk -p worker-backend -p worker-runtime --lib
 
-      # Serial like the Unix runs: each test spawns the real echo-worker
-      # subprocess. Building these targets also builds the echo-worker bin.
+      # Each test spawns the real echo-worker subprocess against an
+      # OS-assigned endpoint and its own temp directory.
       - name: Run worker contract suites
         env:
           INSTA_UPDATE: no
-        run: cargo test -p worker-runtime --test worker_startup_contract --test worker_protocol_contract -- --test-threads=1
+        run: cargo test -p worker-runtime --test worker_startup_contract --test worker_protocol_contract
 
       - name: Run Windows process supervision tests
         run: |
-          cargo test -p engine --lib worker::win_job -- --test-threads=1
-          cargo test -p engine --lib worker::hooks -- --test-threads=1
+          cargo test -p engine --lib worker::win_job
+          cargo test -p engine --lib worker::hooks
 
       - name: Run real-core Rust worker smoke tests
-        run: cargo test --test rust_worker_smoke_e2e -- --test-threads=1
+        run: cargo test --test rust_worker_smoke_e2e
 
   # lite-ui (ui/ workspace): SPA tests and build. Independent of the
   # Rust/Python toolchain — the UI talks to lite-server over HTTP only.

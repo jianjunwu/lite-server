@@ -15,8 +15,15 @@ uv sync   # installs Python deps and builds the Rust extension (maturin)
 
 ```bash
 uv run pytest    # Python tests (python/tests)
-cargo test       # Rust tests
+cargo test       # Rust tests (real-server e2e runs in parallel)
+cargo nextest run --profile ci   # optional: bounded process-per-test runner
 ```
+
+Rust e2e tests bind OS-assigned ports (port 0 + `LITESERVER_BOUND_FILE`) and
+isolate state in per-test directories, so they are safe under concurrent
+libtest/nextest processes. `python tools/check_e2e_isolation.py` guards
+against fixed port allocators, blanket `#[serial]` locks, and unscoped
+process cleanup.
 
 CI runs both on every pull request; please make sure they pass locally before
 opening a PR.

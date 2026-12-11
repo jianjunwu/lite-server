@@ -112,7 +112,7 @@ jobs:
         run: |
           for i in 1 2 3; do
             echo "=== Attempt $i ==="
-            if cargo test -- --test-threads=1 test_model_infer_versioned test_hot_reload; then
+            if cargo test test_model_infer_versioned test_hot_reload; then
               echo "Passed on attempt $i"
               exit 0
             fi
@@ -257,7 +257,7 @@ jobs:
           python tools/check_architecture.py
           python tools/check_workspace.py
           python tools/check_comment_language.py
-          python tools/check_e2e_ports.py
+          python tools/check_e2e_isolation.py
           python tools/verify_agent_notes.py
           python tools/check_worker_parity.py
 

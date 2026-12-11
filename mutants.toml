@@ -24,6 +24,6 @@ exclude_globs = [
     "**/snapshots/**",
 ]
 
-# Integration tests boot processes and share ports; the unit suite is a faster
-# and more deterministic mutation oracle.
-test_args = ["--lib", "--test-threads=1"]
+# Unit tests are a faster and more deterministic mutation oracle than
+# real-server e2e suites; they run with default bounded parallelism.
+test_args = ["--lib"]
