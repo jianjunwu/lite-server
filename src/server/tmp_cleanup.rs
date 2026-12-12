@@ -15,6 +15,27 @@ pub(super) const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// are NOT restored (kept on disk, warned about once per boot).
 const RESTORE_WINDOW: Duration = Duration::from_secs(3600);
 
+/// Async equivalents of `Path::is_dir`/`is_file`/`exists`. The synchronous
+/// forms block the runtime thread on a stat syscall; these keep the same
+/// "any error is false" semantics on a single-thread runtime.
+async fn is_dir(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+}
+
+async fn is_file(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+}
+
+async fn exists(path: &Path) -> bool {
+    tokio::fs::metadata(path).await.is_ok()
+}
+
 /// Sweep crash residue at startup:
 /// - `{temp}/lite-server-upload-*` / `{temp}/lite-server-download-*` dirs
 ///   older than `max_age`;
@@ -75,7 +96,7 @@ pub(super) async fn startup_tmp_cleanup(
             let name = entry.file_name().to_string_lossy().to_string();
             let path = entry.path();
             if !name.starts_with('.') {
-                if path.is_dir() {
+                if is_dir(&path).await {
                     model_dirs.push(path);
                 }
                 continue;
@@ -87,7 +108,7 @@ pub(super) async fn startup_tmp_cleanup(
             // a crash between the two leaves the tmp file forever. It is
             // write-transient — any age is residue.
             if name == crate::registry::cache::SNAPSHOT_TMP_FILENAME {
-                if path.is_file() && tokio::fs::remove_file(&path).await.is_ok() {
+                if is_file(&path).await && tokio::fs::remove_file(&path).await.is_ok() {
                     removed += 1;
                     info!(path = %path.display(), "startup cleanup: removed registry snapshot tmp residue");
                 }
@@ -139,10 +160,11 @@ pub(super) async fn startup_tmp_cleanup(
                 let Some(pid) = stem.rsplit('_').next().and_then(|p| p.parse::<i32>().ok()) else {
                     continue;
                 };
-                if !entry.path().is_file() || pid_alive(pid) {
+                let entry_path = entry.path();
+                if !is_file(&entry_path).await || pid_alive(pid) {
                     continue;
                 }
-                if tokio::fs::remove_file(entry.path()).await.is_ok() {
+                if tokio::fs::remove_file(&entry_path).await.is_ok() {
                     removed += 1;
                     info!(path = %entry.path().display(), "startup cleanup: removed dead-pid socket");
                 }
@@ -172,7 +194,7 @@ pub(super) async fn sweep_staging_dirs(
                 continue;
             }
             let path = entry.path();
-            if path.is_dir()
+            if is_dir(&path).await
                 && staging_dir_is_stale(&path, &name, now, max_age).await
                 && tokio::fs::remove_dir_all(&path).await.is_ok()
             {
@@ -203,11 +225,11 @@ async fn sweep_swap_backup(
     let Some(idx) = name.find(".old-") else {
         return;
     };
-    if idx == 0 || !path.is_dir() {
+    if idx == 0 || !is_dir(path).await {
         return;
     }
     let target = parent.join(&name[1..idx]);
-    if target.exists() {
+    if exists(&target).await {
         // The swap completed before the crash — the backup is stale.
         if is_stale(path, now, max_age).await && tokio::fs::remove_dir_all(path).await.is_ok() {
             *removed += 1;
@@ -253,7 +275,7 @@ async fn staging_dir_is_stale(path: &Path, name: &str, now: SystemTime, max_age:
     }
     if name.starts_with(".tmp-upload-") {
         let meta = path.join("session.json");
-        if meta.is_file() && !is_stale(&meta, now, max_age).await {
+        if is_file(&meta).await && !is_stale(&meta, now, max_age).await {
             return false;
         }
     }

@@ -40,7 +40,19 @@ impl From<notify::EventKind> for WatchEventKind {
 /// Remove bytecode for changed Python sources before their workers respawn.
 /// CPython validates caches by whole-second source mtime and size, so a rapid
 /// same-length edit can otherwise execute the old code after a real reload.
-fn invalidate_python_bytecode(changed: &[String]) {
+///
+/// The directory scan and unlinks are blocking syscalls; they run on the
+/// blocking pool so a single-thread runtime is never stalled by them.
+async fn invalidate_python_bytecode(changed: &[String]) {
+    let changed = changed.to_vec();
+    if let Err(error) =
+        tokio::task::spawn_blocking(move || invalidate_python_bytecode_blocking(&changed)).await
+    {
+        warn!("Hot reload: bytecode invalidation task failed: {}", error);
+    }
+}
+
+fn invalidate_python_bytecode_blocking(changed: &[String]) {
     for source in changed.iter().map(Path::new) {
         if source.extension().and_then(|ext| ext.to_str()) != Some("py") {
             continue;
@@ -158,9 +170,13 @@ pub(super) async fn process_watch_events(
                     }
                     let key = (model_name.to_string(), version.to_string());
                     let version_dir = repo_path.join(model_name).join(version);
-                    let is_live =
-                        registry.get(model_name, Some(version)).is_some() && version_dir.exists();
-                    if path.is_dir() {
+                    let is_live = registry.get(model_name, Some(version)).is_some()
+                        && tokio::fs::metadata(&version_dir).await.is_ok();
+                    let path_is_dir = tokio::fs::metadata(&path)
+                        .await
+                        .map(|metadata| metadata.is_dir())
+                        .unwrap_or(false);
+                    if path_is_dir {
                         // Dir events on a live version (e.g. mtime changes
                         // when files are written inside) carry no signal.
                         if !is_live {
@@ -301,7 +317,7 @@ pub(super) async fn process_watch_events(
                 );
             } else {
                 info!("Hot reload: reloading {} version {}", name, version);
-                invalidate_python_bytecode(&changed);
+                invalidate_python_bytecode(&changed).await;
                 if let Err(e) = worker_manager.reload_model(&name, Some(&version)).await {
                     warn!("Hot reload failed for {} version {}: {}", name, version, e);
                 }
@@ -331,7 +347,7 @@ pub(super) async fn process_watch_events(
             let mut had_unloads = false;
             for (name, version) in lifecycle_candidates {
                 let version_dir = repo_path.join(&name).join(&version);
-                if version_dir.exists() {
+                if tokio::fs::metadata(&version_dir).await.is_ok() {
                     if new_version_candidates.contains(&(name.clone(), version.clone())) {
                         warn!(
                             "New version {} {} detected under manual control_mode — \
