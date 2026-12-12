@@ -267,6 +267,18 @@ and audit pinning. Python and Rust-native workers append
 context (a contextvar in Python, a `request_context` tracing span in Rust), so
 worker logs join the originating request without extra plumbing.
 
+### Worker log viewer
+
+`GET /v2/models/{model}/versions/{version}/logs?worker_id=<u32>&limit=<n>`
+(Admin endpoint class) returns a bounded tail of that version's worker
+stderr — both Python and Rust-native workers feed the same capture path. The
+engine keeps 500 lines per `(model, version, worker_id)`, at most 256 such
+rings process-wide, and truncates each line to 4096 bytes; unload clears the
+version's rings. `worker_id` is optional (all workers merged, each line tagged
+with its worker), `limit` defaults to 200 and is clamped to 1000. The response
+is `{"model","version","worker_id","lines":[{"seq","level","text"}]}`; an
+empty ring is a 200 with `lines: []`, not an error.
+
 ### Control-plane audit (D27)
 
 Every control-plane **mutation** emits a structured audit record (HTTP admin

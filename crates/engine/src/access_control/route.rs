@@ -66,6 +66,7 @@ pub fn route_template(path: &str) -> &'static str {
             ["versions", _, "health"] => "/v2/models/{model}/versions/{version}/health",
             ["versions", _, "stats"] => "/v2/models/{model}/versions/{version}/stats",
             ["versions", _, "config"] => "/v2/models/{model}/versions/{version}/config",
+            ["versions", _, "logs"] => "/v2/models/{model}/versions/{version}/logs",
             ["versions", ..] => "/v2/models/{model}/versions/{version}/other",
             _ => "/v2/models/{model}/route",
         };
@@ -94,6 +95,10 @@ mod tests {
         assert_eq!(
             route_template("/v2/models/m/versions/2/config"),
             "/v2/models/{model}/versions/{version}/config"
+        );
+        assert_eq!(
+            route_template("/v2/models/m/versions/2/logs"),
+            "/v2/models/{model}/versions/{version}/logs"
         );
         assert_eq!(
             route_template("/v1/chat/completions"),

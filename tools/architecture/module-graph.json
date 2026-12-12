@@ -523,6 +523,10 @@
     ],
     [
       "engine::metrics",
+      "engine::worker"
+    ],
+    [
+      "engine::metrics",
       "liteserver_proto"
     ],
     [

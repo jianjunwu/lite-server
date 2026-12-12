@@ -815,18 +815,17 @@ pub fn set_worker_pid(model: &str, version: &str, worker_id: u32, pid: u32) {
 /// would otherwise re-create the just-purged series from a live registry
 /// entry.
 pub fn clear_worker_pids(model: &str, version: &str) {
+    crate::worker::log_buffer::clear(model, version);
     let mut st = PROCESS_SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
-    let keys: Vec<WorkerKey> = st
-        .worker_pids
-        .keys()
-        .filter(|k| k.0 == model && k.1 == version)
-        .cloned()
-        .collect();
-    for key in keys {
-        st.worker_pids.remove(&key);
-        let _ = WORKER_RSS_BYTES.remove_label_values(&[&key.0, &key.1, &key.2]);
-        let _ = WORKER_VIRT_BYTES.remove_label_values(&[&key.0, &key.1, &key.2]);
-    }
+    st.worker_pids.retain(|key, _| {
+        if key.0 == model && key.1 == version {
+            let _ = WORKER_RSS_BYTES.remove_label_values(&[&key.0, &key.1, &key.2]);
+            let _ = WORKER_VIRT_BYTES.remove_label_values(&[&key.0, &key.1, &key.2]);
+            false
+        } else {
+            true
+        }
+    });
     let _ = WORKERS_RSS_BYTES.remove_label_values(&[model, version]);
 }
 

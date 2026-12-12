@@ -13,6 +13,10 @@ let mockTimeline: {
   error: Error | null;
 } = { data: undefined, isLoading: false, error: null };
 let mockHealthSummary: HealthSummary | undefined;
+let mockWorkerLogs: {
+  data: { model: string; version: string; worker_id: number | null; lines: Record<string, unknown>[] } | undefined;
+  isLoading: boolean;
+} = { data: undefined, isLoading: false };
 
 vi.mock('../api/hooks', () => ({
   useInstanceName: () => 'Prod',
@@ -37,6 +41,7 @@ vi.mock('../api/hooks', () => ({
   useModelHealth: () => ({ data: { healthy_workers: 1, total_workers: 2, workers: [] }, isLoading: false }),
   useHealthSummary: () => ({ data: mockHealthSummary, isLoading: false }),
   useTimeline: () => mockTimeline,
+  useWorkerLogs: () => mockWorkerLogs,
 }));
 
 vi.mock('../api/config', () => ({
@@ -79,6 +84,7 @@ function renderPage() {
 afterEach(() => {
   mockTimeline = { data: undefined, isLoading: false, error: null };
   mockHealthSummary = undefined;
+  mockWorkerLogs = { data: undefined, isLoading: false };
 });
 
 describe('VersionDetailPage stat row', () => {
@@ -132,5 +138,35 @@ describe('VersionDetailPage last failure', () => {
     mockHealthSummary = healthWith(null);
     renderPage();
     expect(screen.getByText('No recorded failure')).toBeTruthy();
+  });
+});
+
+describe('VersionDetailPage worker logs', () => {
+  it('should_render_captured_worker_log_lines', () => {
+    mockWorkerLogs = {
+      data: {
+        model: 'echo',
+        version: 'v1',
+        worker_id: null,
+        lines: [
+          { worker_id: 0, seq: 1, level: 'INFO', text: 'worker started' },
+          { worker_id: 1, seq: 2, level: 'ERROR', text: 'inference failed' },
+        ],
+      },
+      isLoading: false,
+    };
+    renderPage();
+    expect(screen.getByText('Worker logs')).toBeTruthy();
+    expect(screen.getByText('worker started')).toBeTruthy();
+    expect(screen.getByText('inference failed')).toBeTruthy();
+  });
+
+  it('should_show_an_empty_state_when_no_lines_were_captured', () => {
+    mockWorkerLogs = {
+      data: { model: 'echo', version: 'v1', worker_id: null, lines: [] },
+      isLoading: false,
+    };
+    renderPage();
+    expect(screen.getByText('No worker logs yet')).toBeTruthy();
   });
 });

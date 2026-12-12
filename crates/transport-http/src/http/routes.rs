@@ -140,6 +140,9 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         // Admin: model health (per-worker status)
         .route("/v2/models/{model_name}/health", get(model_health_handler))
         .route("/v2/models/{model_name}/versions/{version}/health", get(model_health_version_handler))
+        // Admin: bounded worker stderr tail (Python and Rust-native workers
+        // share the engine's stderr capture).
+        .route("/v2/models/{model_name}/versions/{version}/logs", get(model_version_logs_handler))
         // Admin: Triton model statistics (all loaded versions / one version).
         // `stats` is a reserved built-in segment: a same-named custom @route
         // is shadowed, exactly like the built-in dataplane tails.

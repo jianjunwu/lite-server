@@ -358,6 +358,8 @@ pub mod stats;
 pub use stats::*;
 pub mod logging;
 pub use logging::*;
+pub mod logs;
+pub use logs::*;
 
 #[cfg(test)]
 mod tests;

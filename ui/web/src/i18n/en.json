@@ -504,6 +504,12 @@
     "lastFailure": "Last failure",
     "noLastFailure": "No recorded failure"
   },
+  "versionLogs": {
+    "title": "Worker logs",
+    "allWorkers": "All workers",
+    "worker": "Worker {{id}}",
+    "empty": "No worker logs yet"
+  },
   "modelConfig": {
     "title": "Configuration",
     "noFile": "This version has no config.yaml",

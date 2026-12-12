@@ -572,9 +572,10 @@ pub fn access_log_target(path: &str) -> Option<(&str, Option<&str>)> {
         // public inference class. So is `config` (GET /v2/models/:m/config,
         // the active version's redacted config.yaml) — it exposes the model's
         // configuration and must stay behind the admin fail-closed default.
-        ["ready" | "health" | "routing" | "activate" | "compare" | "reload" | "stats" | "config"] => {
-            None
-        }
+        // `logs` is the read-only worker-log tail: operator-facing output that
+        // must never fall into the public inference class.
+        ["ready" | "health" | "routing" | "activate" | "compare" | "reload" | "stats" | "config"
+        | "logs"] => None,
         // Anything else under /v2/models/{m}/ is a custom @route tail.
         _ => Some((model, None)),
     }
@@ -1001,6 +1002,25 @@ mod tests {
         );
         assert_eq!(access_log_target("/v2/models/m/config"), None);
         assert_eq!(access_log_target("/v2/models/m/versions/1/config"), None);
+    }
+
+    // The worker-log tail is an admin leaf. A bare `/logs` path must not fall
+    // through to the public custom-@route class, and the versioned form is
+    // already Admin via the `["versions", ..]` arm — both are pinned here.
+    #[test]
+    fn classify_logs_is_admin_not_inference() {
+        use crate::access_control::classify_http_path;
+        assert_eq!(
+            classify_http_path("/v2/models/m/logs"),
+            EndpointClass::Admin,
+            "bare /logs must not fall into the public inference class"
+        );
+        assert_eq!(
+            classify_http_path("/v2/models/m/versions/1/logs"),
+            EndpointClass::Admin
+        );
+        assert_eq!(access_log_target("/v2/models/m/logs"), None);
+        assert_eq!(access_log_target("/v2/models/m/versions/1/logs"), None);
     }
 
     // ===== admin_denies_non_loopback helper =====

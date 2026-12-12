@@ -1,11 +1,19 @@
-import { Card, Descriptions, Empty, Typography } from 'antd';
+import { Card, Descriptions, Empty, Select, Typography } from 'antd';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useInstance } from '../context/InstanceContext';
 import { useInstanceLink } from '../context/useInstanceLink';
 import { useCanInstance } from '../context/useEffectiveRole';
-import { useHealthSummary, useInstanceName, useMergedVersions, useModelHealth, useModelReady, useTimeline } from '../api/hooks';
+import {
+  useHealthSummary,
+  useInstanceName,
+  useMergedVersions,
+  useModelHealth,
+  useModelReady,
+  useTimeline,
+  useWorkerLogs,
+} from '../api/hooks';
 import { useModelConfig } from '../api/config';
 import { ConfigEditor } from '../components/config/ConfigEditor';
 import { StatusBadge } from '../components/StatusBadge';
@@ -19,8 +27,21 @@ import { VersionActions } from '../components/VersionActions';
 import { buildTimelineOption } from '../components/timelineChart';
 import { useChartColors, useNeutrals } from '../context/ThemeModeContext';
 import { formatAge, formatMs, formatNumber } from '../components/format';
-import { dataTextStyle, TYPE } from '../theme';
+import { dataTextStyle, STATUS_COLORS, TYPE } from '../theme';
 import { SPACE } from '../tokens';
+
+function logLevelColor(level: string): string | undefined {
+  switch (level) {
+    case 'ERROR':
+      return STATUS_COLORS.error;
+    case 'WARN':
+      return STATUS_COLORS.warning;
+    case 'DEBUG':
+      return STATUS_COLORS.offline;
+    default:
+      return undefined;
+  }
+}
 
 export function VersionDetailPage() {
   const { t } = useTranslation();
@@ -38,6 +59,9 @@ export function VersionDetailPage() {
   const isLoaded = info?.loaded !== false;
   const readyQuery = useModelReady(instanceId, name, version, isLoaded);
   const healthQuery = useModelHealth(instanceId, name, version, isLoaded);
+  // null selects every worker of the version.
+  const [logWorkerId, setLogWorkerId] = useState<number | null>(null);
+  const logsQuery = useWorkerLogs(instanceId, name, version, logWorkerId, 200, isLoaded);
   const summaryQuery = useHealthSummary(instanceId);
   const lastFailure = summaryQuery.data?.models
     .find((m) => m.name === name)
@@ -183,6 +207,63 @@ export function VersionDetailPage() {
             loading={healthQuery.isLoading}
           >
             {healthQuery.data && <WorkerMatrix workers={healthQuery.data.workers} />}
+          </Card>
+
+          <Card
+            size="small"
+            title={t('versionLogs.title')}
+            loading={logsQuery.isLoading}
+            extra={
+              <Select
+                size="small"
+                style={{ minWidth: 160 }}
+                value={logWorkerId ?? 'all'}
+                onChange={(value) => setLogWorkerId(value === 'all' ? null : Number(value))}
+                options={[
+                  { value: 'all', label: t('versionLogs.allWorkers') },
+                  ...(healthQuery.data?.workers ?? []).map((worker) => ({
+                    value: worker.worker_id,
+                    label: t('versionLogs.worker', { id: worker.worker_id }),
+                  })),
+                ]}
+              />
+            }
+          >
+            {logsQuery.data && logsQuery.data.lines.length > 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2,
+                  maxHeight: 320,
+                  overflowY: 'auto',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                }}
+              >
+                {logsQuery.data.lines.map((line, index) => (
+                  <div
+                    key={`${line.seq}-${index}`}
+                    style={{
+                      display: 'flex',
+                      gap: 8,
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      color: logLevelColor(line.level),
+                    }}
+                  >
+                    {line.worker_id !== undefined && (
+                      <span style={{ opacity: 0.6, flexShrink: 0 }}>w{line.worker_id}</span>
+                    )}
+                    <span style={{ opacity: 0.6, flexShrink: 0, width: 48 }}>{line.level}</span>
+                    <span>{line.text}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <Typography.Text type="secondary">{t('versionLogs.empty')}</Typography.Text>
+            )}
           </Card>
 
           <ChartCard

@@ -120,6 +120,23 @@ export interface ModelHealth {
   workers: WorkerHealth[];
 }
 
+/** One captured worker stderr line. `worker_id` is present when the request
+ * did not filter to a single worker. */
+export interface WorkerLogLine {
+  seq: number;
+  level: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | string;
+  text: string;
+  worker_id?: number;
+}
+
+/** GET /v2/models/{model}/versions/{version}/logs */
+export interface WorkerLogsResponse {
+  model: string;
+  version: string;
+  worker_id: number | null;
+  lines: WorkerLogLine[];
+}
+
 export interface TimelineEntry {
   timestamp: number;
   qps: number;

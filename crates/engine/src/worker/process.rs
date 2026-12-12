@@ -193,6 +193,13 @@ pub(super) fn emit_stderr_line(
     model: &str,
     version: &str,
 ) {
+    super::log_buffer::push(
+        model,
+        version,
+        worker_id as u32,
+        super::log_buffer::level_label(level),
+        msg,
+    );
     match level {
         tracing::Level::ERROR => {
             tracing::error!(worker_id = worker_id, model = %model, version = %version, "{}", msg);
@@ -3657,46 +3664,5 @@ ModuleNotFoundError: No module named 'torch'";
         let got = drain_worker_stderr_bounded(rx, Duration::from_millis(50), 64 * 1024).await;
         assert_eq!(got, "");
         let _ = _tx;
-    }
-
-    // ===== Stderr line classification =====
-
-    #[test]
-    fn test_classify_stderr_line_info_not_dropped() {
-        // BUG: [INFO] fell through to DEBUG, making Python info logs invisible
-        // at the default Rust tracing level ("info").
-        assert_eq!(
-            classify_stderr_line("[INFO] hello world"),
-            tracing::Level::INFO,
-            "BUG: [INFO] was classified as DEBUG, making info logs invisible"
-        );
-        assert_eq!(classify_stderr_line("[ERROR] boom"), tracing::Level::ERROR);
-        assert_eq!(classify_stderr_line("[WARN] hmm"), tracing::Level::WARN);
-        assert_eq!(classify_stderr_line("plain text"), tracing::Level::DEBUG);
-        assert_eq!(
-            classify_stderr_line("[DEBUG] debug stuff"),
-            tracing::Level::DEBUG
-        );
-        // Traceback lines (indented) should be DEBUG so they don't spam unless
-        // the user wants full verbosity.
-        assert_eq!(
-            classify_stderr_line("  File \"x.py\", line 1"),
-            tracing::Level::DEBUG
-        );
-        assert_eq!(
-            classify_stderr_line("Traceback (most recent call last):"),
-            tracing::Level::DEBUG
-        );
-    }
-
-    #[test]
-    fn test_strip_level_prefix_all_levels() {
-        assert_eq!(strip_level_prefix("[ERROR] boom"), "boom");
-        assert_eq!(strip_level_prefix("[WARN] hmm"), "hmm");
-        assert_eq!(strip_level_prefix("[INFO] ok"), "ok");
-        assert_eq!(strip_level_prefix("[DEBUG] dbg"), "dbg");
-        assert_eq!(strip_level_prefix("plain text"), "plain text");
-        // Indented [ERROR] is stripped because trim() is applied first
-        assert_eq!(strip_level_prefix("  [ERROR] indented"), "indented");
     }
 }

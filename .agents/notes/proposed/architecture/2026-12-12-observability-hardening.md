@@ -109,9 +109,11 @@ metric contract: correlation belongs in logs and traces.
   documented aliases and a deprecation window.
 - OTel exemplars: `opentelemetry_sdk 0.30` stubs the reservoir; revisit with an
   SDK upgrade.
-- Worker log viewer, alert acknowledgement/silencing, and SSE push in the
-  WebUI; per-worker log files; and feature-gated profiling endpoints
-  (pprof/tokio-console).
+- Alert acknowledgement/silencing/history and SSE push in the WebUI;
+  per-worker log files; and feature-gated profiling endpoints
+  (pprof/tokio-console). A bounded worker log viewer (ring buffer, admin
+  endpoint, WebUI card) ships in this change; chatty workers still rely on
+  stdout/file sinks for full history.
 
 ## Consequences
 

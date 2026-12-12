@@ -7,6 +7,7 @@ mod launch;
 use launch::{ProcessLauncher, WorkerLauncher};
 mod endpoint;
 mod lifecycle;
+pub mod log_buffer;
 mod process;
 mod routing;
 pub mod stream_port;

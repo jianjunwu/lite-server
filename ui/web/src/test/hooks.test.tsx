@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useMergedModels, useRepoIndex, useRepositoryDrift, useVersions } from '../api/hooks';
+import { useMergedModels, useRepoIndex, useRepositoryDrift, useVersions, useWorkerLogs } from '../api/hooks';
 
 function wrapper({ children }: { children: ReactNode }) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -132,5 +132,40 @@ describe('useMergedModels', () => {
     await waitFor(() => expect(result.current.repoUnavailable).toBe(true), { timeout: 3000 });
     expect(result.current.data.length).toBe(1);
     expect(result.current.data[0]).toMatchObject({ name: 'echo', status: 'ready' });
+  });
+});
+
+describe('useWorkerLogs', () => {
+  it('should_request_the_version_logs_with_worker_and_limit_params', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      json({ model: 'm', version: 'v1', worker_id: 2, lines: [] }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(() => useWorkerLogs('prod', 'm', 'v1', 2, 50), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    const url = String(fetchMock.mock.calls[0][0]);
+    expect(url).toContain('/api/i/prod/v2/models/m/versions/v1/logs');
+    expect(url).toContain('worker_id=2');
+    expect(url).toContain('limit=50');
+  });
+
+  it('should_omit_worker_id_when_listing_every_worker', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      json({ model: 'm', version: 'v1', worker_id: null, lines: [] }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(() => useWorkerLogs('prod', 'm', 'v1', null), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    const url = String(fetchMock.mock.calls[0][0]);
+    expect(url).not.toContain('worker_id=');
+    expect(url).toContain('limit=200');
+  });
+
+  it('should_not_fetch_while_inactive', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    renderHook(() => useWorkerLogs('prod', 'm', 'v1', null, 200, false), { wrapper });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

@@ -16,6 +16,7 @@ import type {
   TimelineAllResponse,
   TimelineSnapshot,
   VersionsResponse,
+  WorkerLogsResponse,
 } from './types';
 
 export function useInstances() {
@@ -180,6 +181,29 @@ export function useModelHealth(instanceId: string | null, model: string, version
     queryFn: () => apiFetch<ModelHealth>(instanceId!, path),
     enabled: instanceId !== null && active,
     refetchInterval: 10_000,
+  });
+}
+
+/** Recent worker stderr lines for one version, optionally filtered to one
+ * worker. Read-only admin data: callers gate it on `active`. */
+export function useWorkerLogs(
+  instanceId: string | null,
+  model: string,
+  version: string,
+  workerId: number | null,
+  limit = 200,
+  active = true,
+) {
+  const params = new URLSearchParams();
+  if (workerId !== null) params.set('worker_id', String(workerId));
+  params.set('limit', String(limit));
+  const path = `/v2/models/${encodeURIComponent(model)}/versions/${encodeURIComponent(version)}/logs?${params.toString()}`;
+  return useQuery({
+    queryKey: [instanceId, 'worker-logs', model, version, workerId, limit],
+    queryFn: () => apiFetch<WorkerLogsResponse>(instanceId!, path),
+    enabled: instanceId !== null && model !== '' && version !== '' && active,
+    refetchInterval: 10_000,
+    retry: 1,
   });
 }
 

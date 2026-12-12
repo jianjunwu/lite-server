@@ -499,6 +499,12 @@
     "lastFailure": "最近失败",
     "noLastFailure": "暂无失败记录"
   },
+  "versionLogs": {
+    "title": "Worker 日志",
+    "allWorkers": "全部 Worker",
+    "worker": "Worker {{id}}",
+    "empty": "暂无 Worker 日志"
+  },
   "modelConfig": {
     "title": "配置",
     "noFile": "该版本没有 config.yaml",
