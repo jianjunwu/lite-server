@@ -37,6 +37,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M24 | 0.9.0 | Rust worker authoring API: `Backend::step` loses its batch-level `_ctx: &RequestContext` parameter (Python parity: `step` takes no ctx); `ActiveSequence` gains per-sequence `ctx`, `meta()`/`state()` accessors, and the `generated` token history; no HTTP/gRPC/worker wire change |
 | M25 | 0.9.0 | Rust worker authoring API aligned with Python: `stream`→`stream_predict`, `bidi`→`bidi_stream`/`BidiStreamHandler`, `DecoupledSender`→`ResponseSender`, `ActiveSequence`→`CBSequence`, `RouteSpec`→`RouteDef`, `WorkerResponse.data`→`content`, `Headers::get_all`→`getlist`, `register`/`report`/`report_accelerator`→`*_metric(s)`, `map_error` removed (`on_error` returns `Option<WorkerResponse>`), `ctx.config` is the parsed YAML, and modules move to Python-shaped paths; no protobuf/HTTP/gRPC schema change, but Rust 404/503/501 wire error types change |
 | M26 | 0.9.1 | Rust worker authoring API: `decode_request`/`predict` return `Result<StageOutcome<T>, BackendError>` (`Ok(x)` → `Ok(x.into())`); an `Early(WorkerResponse)` skips the remaining stages/hooks; `after_encode_response` takes `&mut RequestContext` and runs before ctx header merge; no protobuf/HTTP/gRPC schema change |
+| M27 | 0.9.3 | Prometheus metric prefix unified on `liteserver_` (see M27 below) |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -1055,3 +1056,48 @@ unaffected.
 
 **Wire impact:** none — the worker protobuf contract, HTTP, and gRPC surfaces
 are unchanged.
+
+## M27 — Prometheus metric prefix unified on `liteserver_` (0.9.3)
+
+**What changed:** every native Prometheus family now starts with the
+`liteserver_` prefix. The previous `lite_server_` spelling is gone, and no
+alias series are emitted.
+
+| Old | New |
+|---|---|
+| `lite_server_http_request_body_bytes` | `liteserver_http_request_body_bytes` |
+| `lite_server_prefill_ms` | `liteserver_prefill_ms` |
+| `lite_server_decode_ms` | `liteserver_decode_ms` |
+| `lite_server_tokens_generated_total` | `liteserver_tokens_generated_total` |
+| `lite_server_tokens_input_total` | `liteserver_tokens_input_total` |
+| `lite_server_tokens_output_total` | `liteserver_tokens_output_total` |
+| `lite_server_kv_cache_utilization` | `liteserver_kv_cache_utilization` |
+| `lite_server_accelerator_utilization_percent` | `liteserver_accelerator_utilization_percent` |
+| `lite_server_accelerator_memory_used_bytes` | `liteserver_accelerator_memory_used_bytes` |
+| `lite_server_accelerator_memory_total_bytes` | `liteserver_accelerator_memory_total_bytes` |
+| `lite_server_accelerator_temperature_celsius` | `liteserver_accelerator_temperature_celsius` |
+| `ensemble_streaming_active` | `liteserver_ensemble_streaming_active` |
+| `ensemble_autoload_wait_seconds` | `liteserver_ensemble_autoload_wait_seconds` |
+| `ensemble_pipeline_chain_depth` | `liteserver_ensemble_pipeline_chain_depth` |
+| `ensemble_pipeline_channel_saturation_seconds` | `liteserver_ensemble_pipeline_channel_saturation_seconds` |
+| `ensemble_bidi_aggregate_bytes` | `liteserver_ensemble_bidi_aggregate_bytes` |
+| `ensemble_bidi_aggregate_seconds` | `liteserver_ensemble_bidi_aggregate_seconds` |
+
+Worker custom metrics follow the same scheme on both the Python and Rust SDK
+paths: a metric declared as `<name>` is exported as `liteserver_<name>`, and a
+counter exports as `liteserver_<name>_total`. The `_total` suffix is now
+idempotent, so a declared name already ending in `_total` is not doubled —
+`demo_predictions_total` exports as `liteserver_demo_predictions_total`
+(previously `lite_server_demo_predictions_total_total`).
+
+**Migrate:** update every dashboard, Prometheus recording rule, alert rule, and
+KEDA/scaler query that referenced a `lite_server_`-prefixed series to the new
+`liteserver_` name. The GIE/EPP compatibility namespace `{namespace}:...`
+(default namespace `liteserver`) is unchanged and is not part of this rename.
+No alias series are emitted, so old queries return no data after the upgrade.
+
+**Who is affected:** operators with dashboards, recording rules, or alerts over
+these series, and model authors that declare custom metrics.
+
+**Wire impact:** none — no HTTP, gRPC, or protobuf change; only the Prometheus
+series names change.

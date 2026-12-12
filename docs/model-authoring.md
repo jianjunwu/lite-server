@@ -981,7 +981,9 @@ def register_metric(self, name: str, metric_type: str) -> int
 
 Pre-register a metric. Call in `setup()`. Returns a numeric ID.
 
-- `name`: Prometheus metric name (e.g. `"batch_size"`, `"cache_hit_rate"`)
+- `name`: metric name (e.g. `"batch_size"`, `"cache_hit_rate"`); the exported
+  family is `liteserver_<name>` (counters: `liteserver_<name>_total`, with no
+  double `_total`)
 - `metric_type`: `"gauge"`, `"counter"`, or `"histogram"`
 
 ```python
@@ -1023,16 +1025,16 @@ After sending requests, check `/metrics`:
 
 ```
 # Gauge
-lite_server_my_batch_size{model="mymodel"} 32
+liteserver_my_batch_size{model="mymodel"} 32
 
 # Counter
-lite_server_my_predictions_total{model="mymodel"} 1542
+liteserver_my_predictions_total{model="mymodel"} 1542
 
 # Histogram
-lite_server_my_inference_ms_count{model="mymodel"} 1542
-lite_server_my_inference_ms_sum{model="mymodel"} 462.6
-lite_server_my_inference_ms_bucket{model="mymodel",le="0.1"} 1200
-lite_server_my_inference_ms_bucket{model="mymodel",le="0.5"} 1400
+liteserver_my_inference_ms_count{model="mymodel"} 1542
+liteserver_my_inference_ms_sum{model="mymodel"} 462.6
+liteserver_my_inference_ms_bucket{model="mymodel",le="0.1"} 1200
+liteserver_my_inference_ms_bucket{model="mymodel",le="0.5"} 1400
 ...
 ```
 
@@ -1058,7 +1060,9 @@ def stream_predict(self, request):
 
 ### Notes
 
-- **Counter metrics must NOT end with `_total`** — Prometheus automatically appends `_total` to counter names. Naming a counter `my_predictions_total` produces `my_predictions_total_total` in `/metrics` output. Use `my_predictions` instead.
+- **Counter names may end with `_total`.** The exporter appends `_total`
+  idempotently, so `my_predictions` and `my_predictions_total` both export as
+  `liteserver_my_predictions_total` (never `_total_total`).
 - Metric names must not conflict with built-in Prometheus metrics (e.g. `liteserver_requests_total`)
 - IDs are per-LitAPI-instance — different models can register the same metric name (values are separated by the `model` label)
 - Default histogram buckets: `[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]`

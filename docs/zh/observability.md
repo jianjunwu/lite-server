@@ -13,6 +13,16 @@ Prometheus 端点：`GET /metrics`（当 `telemetry.metrics_enabled` 开启时�
 流式请求级指标于 0.8.3 加入。本节记录指标、标签语义、桶变更与语义说明——
 标签白名单的权威评审记录。
 
+### 指标命名
+
+所有原生 Prometheus 指标族都以 `liteserver_` 前缀开头（`liteserver_requests_total`、
+`liteserver_kv_cache_utilization` 等）。worker 自定义指标导出为
+`liteserver_<name>`；counter 名为 `<name>` 时导出为 `liteserver_<name>_total`，
+若声明名本身已以 `_total` 结尾则不会重复追加（`my_predictions_total` →
+`liteserver_my_predictions_total`）。GIE/EPP 兼容命名空间 `{namespace}:...`
+（默认命名空间 `liteserver`）是独立的兼容接口，不属于此前缀方案。日志目标
+`lite_server::audit` 是 tracing target（crate 名保留下划线），不是指标前缀。
+
 ### 请求级指标
 
 | 指标 | 标签 | 说明 |
@@ -21,7 +31,7 @@ Prometheus 端点：`GET /metrics`（当 `telemetry.metrics_enabled` 开启时�
 | `liteserver_request_duration_seconds` | `model, version` | 桶扩展了 `30/60/120`——分钟级流持续时间不再落入 `+Inf`。**语义：** 计入流式后，该直方图混合了 unary 与 stream 的端到端持续时间；长流会主导尾部。`/metrics/timeline` 的 p99 与 Admin `GetModelStats.avg_duration_ms` 同理。 |
 | `liteserver_request_outcome_duration_seconds` | `model, version, outcome` | 按终结结果拆分的端到端持续时间（`outcome` 是封闭枚举 `success` \| `fail`：2xx/3xx → success，4xx/5xx → fail）。在与 `liteserver_request_duration_seconds` 相同的记录点观测；桶与之一致。为 `/stats` 的 `success`/`fail` 块提供数据。 |
 | `liteserver_last_inference_timestamp_millis` | `model, version` | Gauge：最近一次请求结束的 epoch 毫秒。为 `/stats` 的 `last_inference` 字段提供数据；版本卸载会清除该序列，因此重新加载后它会重置为「从未」。 |
-| `lite_server_http_request_body_bytes` | `content_type, route` | HTTP 请求体大小直方图。`content_type` = `json` \| `raw` \| `triton_binary`——`triton_binary` 覆盖 Triton Binary Tensor Data Extension 请求（`Inference-Header-Content-Length` > 0）。`route` = 匹配到的路径模式。桶覆盖 1 KB–256 MB。 |
+| `liteserver_http_request_body_bytes` | `content_type, route` | HTTP 请求体大小直方图。`content_type` = `json` \| `raw` \| `triton_binary`——`triton_binary` 覆盖 Triton Binary Tensor Data Extension 请求（`Inference-Header-Content-Length` > 0）。`route` = 匹配到的路径模式。桶覆盖 1 KB–256 MB。 |
 | `liteserver_http_connections` | `transport` | 打开的 HTTP 连接数（`transport`：`tcp`/`tls`/`uds`）。连接级资源信号——空闲 keep-alive 连接、TLS 握手与 slowloris 占用在这里可见，而不是在请求指标中。不受门控。 |
 | `liteserver_callback_dispatch_dropped_total` | `reason` | 被并发上限丢弃（`reason="concurrency"`，64 个在途）或被 `callbacks.timeout_secs` 截断（`reason="timeout"`）的回调分发。回调是 fire-and-forget；该计数器让这种丢失可见。不受门控。 |
 
@@ -150,17 +160,17 @@ unary 请求完全一致。
 | 指标 | 标签 | 说明 |
 |---|---|---|
 | `liteserver_ensemble_step_latency_seconds` | `ensemble, step, model, version, depth` | Ensemble DAG 中每步的延迟。`version` 仅在版本为**显式**指定时记录实际版本；`latest`/省略都归一化为 `"latest"`，因此活跃版本漂移不会扩大标签集（model × step × version）。`depth` = 嵌套深度（E1）。对流式步骤，延迟覆盖打开→关闭。桶扩展了 `10/30/60`——冷启动子模型 / 慢步骤 > 5 s 不再落入 `+Inf`。 |
-| `ensemble_streaming_active` | — | Gauge：并发流式 ensemble DAG 数（即 P10 信号量的使用量）。**全局，无标签**——与信号量同作用域；按模型的可见性来自上面的流式指标。 |
-| `ensemble_autoload_wait_seconds` | — | 直方图：ensemble DAG 步骤的子模型自动加载等待时长（P6 冷启动跟踪）。 |
-| `ensemble_pipeline_chain_depth` | — | 直方图：pipeline 链上的流式步骤数（§4.2）。 |
-| `ensemble_pipeline_channel_saturation_seconds` | — | 直方图：pipeline 链的 hop 间通道处于满状态（背压）的累计时间。 |
-| `ensemble_bidi_aggregate_bytes` | — | 直方图：为 bidi ensemble 请求聚合的字节数（D17 上游聚合）。 |
-| `ensemble_bidi_aggregate_seconds` | — | 直方图：聚合 bidi ensemble 请求所耗时间。 |
+| `liteserver_ensemble_streaming_active` | — | Gauge：并发流式 ensemble DAG 数（即 P10 信号量的使用量）。**全局，无标签**——与信号量同作用域；按模型的可见性来自上面的流式指标。 |
+| `liteserver_ensemble_autoload_wait_seconds` | — | 直方图：ensemble DAG 步骤的子模型自动加载等待时长（P6 冷启动跟踪）。 |
+| `liteserver_ensemble_pipeline_chain_depth` | — | 直方图：pipeline 链上的流式步骤数（§4.2）。 |
+| `liteserver_ensemble_pipeline_channel_saturation_seconds` | — | 直方图：pipeline 链的 hop 间通道处于满状态（背压）的累计时间。 |
+| `liteserver_ensemble_bidi_aggregate_bytes` | — | 直方图：为 bidi ensemble 请求聚合的字节数（D17 上游聚合）。 |
+| `liteserver_ensemble_bidi_aggregate_seconds` | — | 直方图：聚合 bidi ensemble 请求所耗时间。 |
 
 P10 拒绝语义：当 `server.max_concurrent_streaming_dags` 耗尽时，请求会被
 **立即**拒绝（429——不排队）；该拒绝在 ensemble 分发处（所有传输）通过
 `record_stream_rejected` 记录，并经由 `liteserver_requests_total`（状态
-标签 `4xx`）、`ensemble_streaming_active` gauge 与专用计数器
+标签 `4xx`）、`liteserver_ensemble_streaming_active` gauge 与专用计数器
 `liteserver_stream_rejected_total{model, version, reason}` 体现——
 P10 上限对应 `reason="concurrency_limit"`（容量信号，可与客户端错误 4xx
 区分），S1b 打开前拒绝（resolve/auth/rate-limit/not-ready/first-frame）
@@ -279,7 +289,7 @@ RUST_LOG=lite_server::audit=info
 | `ttft_p99_ms` | `liteserver_streaming_ttft_seconds` | 桶插值，跨 `protocol` 合并。进程生命周期直方图，**不是**滑动窗口；无流式流量时为 0。 |
 | `tbt_p99_ms` | `liteserver_streaming_tbt_seconds` | 推导方式同 `ttft_p99_ms`。 |
 | `stream_bytes_per_s` | `liteserver_stream_output_bytes_total` 增量 | 跨 `stream_kind` 求和，按采样窗口折算速率。 |
-| `tokens_per_s` | `lite_server_tokens_generated_total` 增量 | 在模型经 worker 回调通道上报 token 之前为 `null`。 |
+| `tokens_per_s` | `liteserver_tokens_generated_total` 增量 | 在模型经 worker 回调通道上报 token 之前为 `null`。 |
 | `rss_mb` | `liteserver_workers_resident_memory_bytes` | 该版本存活 worker 的 RSS 总和，单位 MiB。 |
 | `cpu_percent` | `liteserver_process_cpu_seconds_total` 增量 | 进程级，跨核心累计——可能超过 100。采样器自行刷新进程指标，因此不需要 scraper。 |
 | `retries_per_s` | `liteserver_retries_total` 增量 | 按采样窗口折算速率。 |
@@ -311,19 +321,30 @@ metrics:
 内存开销受 `timeline_max_points` × 已加载版本数约束；环形缓冲按模型/版本
 划分，并在卸载时回收。
 
-### `tokens_generated` 语义
+### Token 计数：近似与精确
 
-Python worker 在 Done 帧的 `Metrics` 中上报 `tokens_generated`——它是一个
-**近似值**，等于每流的输出 chunk 数（worker 侧没有 tokenizer；精确计数是
-后续事项）。它作为参数传给 `collect_metrics`，**而不是**经由共享的 per-worker
+`liteserver_tokens_generated_total` 仍是**近似**的流式计数：每流输出 chunk
+数。它作为参数传给 `collect_metrics`，**而不是**经由共享的 per-worker
 `_metric_values` 通道，因此并发流不会相互污染。Unary 路径不填充它（没有
-chunk 概念）。零 chunk 的流上报 0，Rust 侧 `> 0` 的守卫会让
-`lite_server_tokens_generated_total` 不被暴露。
+chunk 概念）。零 chunk 的流上报 0，Rust 侧 `> 0` 的守卫会让该序列不被暴露。
 
-本次发布中 `prefill_ms` / `decode_ms` **不**由 worker 填充：prefill 的 TTFT
-定义与 Rust 侧 TTFT 不同（会产生两个相互冲突的数字），而 decode 包含下游
-背压（ZMQ HWM 阻塞会放大 worker 侧窗口）。两者将与精确 token 计数一起移入
-tokenizer 后续事项。
+精确计数由模型通过同一 `Metrics` 帧的可选字段上报：
+
+| 指标 | 标签 | 说明 |
+|---|---|---|
+| `liteserver_tokens_input_total` | `model, version` | 模型上报时的精确输入 token 数。 |
+| `liteserver_tokens_output_total` | `model, version` | 精确输出 token 数。缺失或为零表示「未上报」；不会伪造数值。 |
+| `liteserver_streaming_tpot_seconds` | `model, version, protocol` | 流关闭时按 `(duration - TTFT) / (output_tokens - 1)` 推导；仅在已知至少两个输出 token 和 TTFT 时记录。 |
+| `liteserver_kv_cache_utilization` | `model, version` | 模型上报的最新 KV 利用率，范围 `[0,1]`。GIE/EPP 的无标签 `{namespace}:kv_cache_utilization` gauge 携带跨模型最大值，在模型上报前保持 NaN。 |
+
+Python：`lit_api.report_token_usage(input_tokens=None, output_tokens=None)` 与
+`lit_api.report_kv_cache_utilization(value)`；类型化 OpenAI unary/流式适配器
+会自动镜像后端的 `usage`。Rust：`MetricsHandle::report_token_usage` 与
+`report_kv_cache_utilization`。返回 `usage` 对象的模型不应再次上报相同的
+token，否则计数器会重复计数。
+
+`liteserver_prefill_ms` / `liteserver_decode_ms` 是模型上报的 gauge（仅在
+为正值时记录）；能自行测量它们的模型可以上报，内核不会凭空生成数值。
 
 ### 加速器指标（厂商中立）
 
@@ -336,10 +357,10 @@ accel, ...)` 上报（所有值字段可选；省略的字段保持缺失）。�
 
 | 指标 | 标签 | 说明 |
 |---|---|---|
-| `lite_server_accelerator_utilization_percent` | `device, accel` | 计算利用率 0-100。 |
-| `lite_server_accelerator_memory_used_bytes` | `device, accel` | 已用设备内存。 |
-| `lite_server_accelerator_memory_total_bytes` | `device, accel` | 设备内存容量。 |
-| `lite_server_accelerator_temperature_celsius` | `device, accel` | 设备温度。 |
+| `liteserver_accelerator_utilization_percent` | `device, accel` | 计算利用率 0-100。 |
+| `liteserver_accelerator_memory_used_bytes` | `device, accel` | 已用设备内存。 |
+| `liteserver_accelerator_memory_total_bytes` | `device, accel` | 设备内存容量。 |
+| `liteserver_accelerator_temperature_celsius` | `device, accel` | 设备温度。 |
 
 标签白名单：`device`（槽位 id，例如 `"0"`/`"cuda:0"`）与 `accel`
 （厂商标签：`cuda`/`mlu`/`npu`/…，实践中是有界的）仅对这几个指标族开放；

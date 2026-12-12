@@ -287,8 +287,14 @@ class LitAPI:
         Pre-registration lets the server pre-allocate Prometheus objects,
         keeping the hot path zero-allocation.
 
+        The exported Prometheus family is ``liteserver_<name>``. A counter
+        named ``<name>`` exports as ``liteserver_<name>_total``; the suffix is
+        idempotent, so a declared name already ending in ``_total`` is not
+        doubled.
+
         Args:
-            name: Prometheus metric name (e.g. ``"cache_hit_rate"``).
+            name: Metric name (e.g. ``"cache_hit_rate"``); exported as
+                ``liteserver_<name>``.
             metric_type: One of ``"gauge"``, ``"counter"``, or ``"histogram"``.
 
         Returns:
@@ -413,7 +419,7 @@ class LitAPI:
         (e.g. a background thread started in ``setup()``) at a modest period
         (~10s); the server keeps the latest value per device.
 
-        The server side exports the ``lite_server_accelerator_*`` Prometheus
+        The server side exports the ``liteserver_accelerator_*`` Prometheus
         families and serves ``GET /metrics/accelerator``; the core never links
         a vendor SDK, so read the values with whatever your accelerator stack
         provides (pynvml, torch.mlu, torch_npu, ...). Fields left as ``None``

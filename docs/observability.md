@@ -13,6 +13,18 @@ Streaming request-level metrics were added in 0.8.3. This section records
 the metrics, the label semantics, the bucket changes, and the semantic notes
 — the authoritative review record for the label whitelist.
 
+### Metric naming
+
+Every native Prometheus family starts with the `liteserver_` prefix
+(`liteserver_requests_total`, `liteserver_kv_cache_utilization`, ...). Worker
+custom metrics export as `liteserver_<name>`; a counter named `<name>` becomes
+`liteserver_<name>_total`, and an already-`_total`-suffixed name is not doubled
+(`my_predictions_total` → `liteserver_my_predictions_total`). The GIE/EPP
+compatibility namespace `{namespace}:...` (default namespace `liteserver`) is a
+separate compatibility surface, not part of the prefix scheme. The log target
+`lite_server::audit` is a tracing target — the crate name keeps its underscore
+— and is not a metric prefix.
+
 ### Request-level metrics
 
 | Metric | Labels | Notes |
@@ -21,7 +33,7 @@ the metrics, the label semantics, the bucket changes, and the semantic notes
 | `liteserver_request_duration_seconds` | `model, version` | Buckets extended with `30/60/120` — minute-scale stream durations no longer fall into `+Inf`. **Semantics:** with streaming counted, this histogram mixes unary and stream e2e durations; long streams dominate the tail. Same for `/metrics/timeline` p99 and Admin `GetModelStats.avg_duration_ms`. |
 | `liteserver_request_outcome_duration_seconds` | `model, version, outcome` | End-to-end duration split by terminal outcome (`outcome` is the closed enum `success` \| `fail`: 2xx/3xx → success, 4xx/5xx → fail). Observed at the same recording point as `liteserver_request_duration_seconds`; buckets mirror it. Backs the `/stats` `success`/`fail` blocks. |
 | `liteserver_last_inference_timestamp_millis` | `model, version` | Gauge: epoch milliseconds of the most recent request end. Backs the `/stats` `last_inference` field; a version unload purges the series, so a reload resets it to "never". |
-| `lite_server_http_request_body_bytes` | `content_type, route` | HTTP request body size histogram. `content_type` = `json` \| `raw` \| `triton_binary` — `triton_binary` covers Triton Binary Tensor Data Extension requests (`Inference-Header-Content-Length` > 0). `route` = matched-path pattern. Buckets 1 KB–256 MB. |
+| `liteserver_http_request_body_bytes` | `content_type, route` | HTTP request body size histogram. `content_type` = `json` \| `raw` \| `triton_binary` — `triton_binary` covers Triton Binary Tensor Data Extension requests (`Inference-Header-Content-Length` > 0). `route` = matched-path pattern. Buckets 1 KB–256 MB. |
 | `liteserver_http_connections` | `transport` | Open HTTP connections (`transport`: `tcp`/`tls`/`uds`). Connection-level resource signal — idle keep-alive connections, TLS handshakes, and slowloris holds are visible here, not in request metrics. Not gated. |
 | `liteserver_callback_dispatch_dropped_total` | `reason` | Callback dispatches dropped by the concurrency cap (`reason="concurrency"`, 64 in-flight) or cut by `callbacks.timeout_secs` (`reason="timeout"`). Callbacks are fire-and-forget; this counter makes the loss visible. Not gated. |
 
@@ -190,18 +202,18 @@ identical labels to unary requests.
 | Metric | Labels | Notes |
 |---|---|---|
 | `liteserver_ensemble_step_latency_seconds` | `ensemble, step, model, version, depth` | Per-step latency in ensemble DAG. `version` records the actual version only for **explicit** versions; `latest`/omitted normalize to `"latest"` so active-version drift cannot grow the label set (model × step × version). `depth` = nesting depth (E1). For streaming steps the latency spans open→close. Buckets extended with `10/30/60` — cold-start sub-models / slow steps > 5 s no longer land in `+Inf`. |
-| `ensemble_streaming_active` | — | Gauge: concurrent streaming ensemble DAGs (the P10 semaphore in use). **Global, no labels** — same scope as the semaphore; per-model visibility comes from the streaming metrics above. |
-| `ensemble_autoload_wait_seconds` | — | Histogram: sub-model autoload wait duration for ensemble DAG steps (P6 cold-start tracking). |
-| `ensemble_pipeline_chain_depth` | — | Histogram: streaming steps on a pipeline chain (§4.2). |
-| `ensemble_pipeline_channel_saturation_seconds` | — | Histogram: cumulative time a pipeline chain inter-hop channel was full (backpressure). |
-| `ensemble_bidi_aggregate_bytes` | — | Histogram: bytes aggregated for a bidi ensemble request (D17 upstream aggregation). |
-| `ensemble_bidi_aggregate_seconds` | — | Histogram: elapsed time aggregating a bidi ensemble request. |
+| `liteserver_ensemble_streaming_active` | — | Gauge: concurrent streaming ensemble DAGs (the P10 semaphore in use). **Global, no labels** — same scope as the semaphore; per-model visibility comes from the streaming metrics above. |
+| `liteserver_ensemble_autoload_wait_seconds` | — | Histogram: sub-model autoload wait duration for ensemble DAG steps (P6 cold-start tracking). |
+| `liteserver_ensemble_pipeline_chain_depth` | — | Histogram: streaming steps on a pipeline chain (§4.2). |
+| `liteserver_ensemble_pipeline_channel_saturation_seconds` | — | Histogram: cumulative time a pipeline chain inter-hop channel was full (backpressure). |
+| `liteserver_ensemble_bidi_aggregate_bytes` | — | Histogram: bytes aggregated for a bidi ensemble request (D17 upstream aggregation). |
+| `liteserver_ensemble_bidi_aggregate_seconds` | — | Histogram: elapsed time aggregating a bidi ensemble request. |
 
 P10 rejection semantics: when `server.max_concurrent_streaming_dags` is
 exhausted the request is rejected **immediately** (429 — no queueing); the
 rejection is recorded via `record_stream_rejected` at the ensemble dispatch
 (all transports) and surfaces through `liteserver_requests_total` (status
-label `4xx`), the `ensemble_streaming_active` gauge, and the dedicated
+label `4xx`), the `liteserver_ensemble_streaming_active` gauge, and the dedicated
 counter `liteserver_stream_rejected_total{model, version, reason}` —
 `reason="concurrency_limit"` for the P10 cap (a capacity signal,
 distinguishable from client-error 4xx), `reason="early_reject"` for S1b
@@ -362,7 +374,7 @@ Each entry carries:
 | `ttft_p99_ms` | `liteserver_streaming_ttft_seconds` | Bucket-interpolated, merged across `protocol`. Process-lifetime histogram, **not** a sliding window; 0 without streaming traffic. |
 | `tbt_p99_ms` | `liteserver_streaming_tbt_seconds` | Same derivation as `ttft_p99_ms`. |
 | `stream_bytes_per_s` | `liteserver_stream_output_bytes_total` delta | Summed across `stream_kind`, rated over the sample window. |
-| `tokens_per_s` | `lite_server_tokens_generated_total` delta | `null` until the model reports tokens via the worker callback channel. |
+| `tokens_per_s` | `liteserver_tokens_generated_total` delta | `null` until the model reports tokens via the worker callback channel. |
 | `rss_mb` | `liteserver_workers_resident_memory_bytes` | Live-worker RSS sum for the version, MiB. |
 | `cpu_percent` | `liteserver_process_cpu_seconds_total` delta | Process-wide, cumulative across cores — may exceed 100. The sampler refreshes process metrics itself, so no scraper is required. |
 | `retries_per_s` | `liteserver_retries_total` delta | Rated over the sample window. |
@@ -402,7 +414,7 @@ is per model/version and reaped on unload.
 
 ### Token accounting: approximate vs exact
 
-`lite_server_tokens_generated_total` remains the **approximate** streaming
+`liteserver_tokens_generated_total` remains the **approximate** streaming
 counter: the per-stream output chunk count. It is carried as a parameter to
 `collect_metrics`, **not** through the shared per-worker `_metric_values`
 channel, so concurrent streams cannot cross-contaminate. Unary paths do not
@@ -414,10 +426,10 @@ Exact accounting is model-reported through optional fields on the same
 
 | Metric | Labels | Notes |
 |---|---|---|
-| `lite_server_tokens_input_total` | `model, version` | Exact input tokens, when the model reports them. |
-| `lite_server_tokens_output_total` | `model, version` | Exact output tokens. Absent/zero means "not reported"; no value is fabricated. |
+| `liteserver_tokens_input_total` | `model, version` | Exact input tokens, when the model reports them. |
+| `liteserver_tokens_output_total` | `model, version` | Exact output tokens. Absent/zero means "not reported"; no value is fabricated. |
 | `liteserver_streaming_tpot_seconds` | `model, version, protocol` | Derived at stream close as `(duration - TTFT) / (output_tokens - 1)`; recorded only when at least two output tokens and a TTFT are known. |
-| `lite_server_kv_cache_utilization` | `model, version` | Latest model-reported KV utilization in `[0,1]`. The unlabeled GIE/EPP `{namespace}:kv_cache_utilization` gauge carries the maximum across models and stays NaN until a model reports. |
+| `liteserver_kv_cache_utilization` | `model, version` | Latest model-reported KV utilization in `[0,1]`. The unlabeled GIE/EPP `{namespace}:kv_cache_utilization` gauge carries the maximum across models and stays NaN until a model reports. |
 
 Python: `lit_api.report_token_usage(input_tokens=None, output_tokens=None)` and
 `lit_api.report_kv_cache_utilization(value)`; typed OpenAI unary/streaming
@@ -425,7 +437,7 @@ adapters mirror backend `usage` automatically. Rust: `MetricsHandle::report_toke
 and `report_kv_cache_utilization`. A model that returns a `usage` object should
 not also report the same tokens, or the counters double-count.
 
-`prefill_ms` / `decode_ms` remain model-reported gauges (recorded only when
+`liteserver_prefill_ms` / `liteserver_decode_ms` remain model-reported gauges (recorded only when
 positive); a model that can measure them may set them, but the core does not
 invent values.
 
@@ -442,10 +454,10 @@ model simply reports nothing until traffic resumes.
 
 | Metric | Labels | Notes |
 |---|---|---|
-| `lite_server_accelerator_utilization_percent` | `device, accel` | Compute utilization 0-100. |
-| `lite_server_accelerator_memory_used_bytes` | `device, accel` | Device memory in use. |
-| `lite_server_accelerator_memory_total_bytes` | `device, accel` | Device memory capacity. |
-| `lite_server_accelerator_temperature_celsius` | `device, accel` | Device temperature. |
+| `liteserver_accelerator_utilization_percent` | `device, accel` | Compute utilization 0-100. |
+| `liteserver_accelerator_memory_used_bytes` | `device, accel` | Device memory in use. |
+| `liteserver_accelerator_memory_total_bytes` | `device, accel` | Device memory capacity. |
+| `liteserver_accelerator_temperature_celsius` | `device, accel` | Device temperature. |
 
 Label whitelist: `device` (slot id, e.g. `"0"`/`"cuda:0"`) and `accel`
 (vendor tag: `cuda`/`mlu`/`npu`/…, bounded in practice) are admitted for
@@ -468,7 +480,7 @@ route is unmounted (404).
 
 `kv_cache_utilization` is still not derived from device memory: the GIE gauge
 stays NaN until a model reports KV utilization explicitly through the worker
-metrics channel. The labeled `lite_server_kv_cache_utilization{model,version}`
+metrics channel. The labeled `liteserver_kv_cache_utilization{model,version}`
 family exposes the per-model value; the GIE gauge carries the maximum across
 models for the per-instance autoscaler contract.
 

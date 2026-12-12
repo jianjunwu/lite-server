@@ -16,6 +16,22 @@ are `v0.9.0-rc0`, `v0.9.0-rc1`, and `v0.9.0-rc2`.
 
 ### Changed
 
+- **Breaking: the Prometheus metric prefix is unified on `liteserver_`.** The
+  families renamed are `lite_server_http_request_body_bytes` →
+  `liteserver_http_request_body_bytes`, `lite_server_prefill_ms` →
+  `liteserver_prefill_ms`, `lite_server_decode_ms` → `liteserver_decode_ms`,
+  `lite_server_tokens_generated_total` → `liteserver_tokens_generated_total`,
+  `lite_server_tokens_input_total` → `liteserver_tokens_input_total`,
+  `lite_server_tokens_output_total` → `liteserver_tokens_output_total`,
+  `lite_server_kv_cache_utilization` → `liteserver_kv_cache_utilization`, and
+  `lite_server_accelerator_{utilization_percent,memory_used_bytes,memory_total_bytes,temperature_celsius}`
+  → `liteserver_accelerator_*`. The six previously unprefixed
+  `ensemble_{streaming_active,autoload_wait_seconds,pipeline_chain_depth,pipeline_channel_saturation_seconds,bidi_aggregate_bytes,bidi_aggregate_seconds}`
+  families also gain the prefix → `liteserver_ensemble_*`. Python and Rust
+  worker custom metrics likewise
+  move to `liteserver_<name>` (counters: `liteserver_<name>_total`, suffix
+  idempotent and never doubled). Dashboards, recording rules, and alerts must
+  be updated; no alias series are emitted.
 - CI runs the real Rust and pytest suites on every push to `main` and on the
   nightly schedule, not only on pull requests and release tags.
 - Dependencies: `axum` is unified on 0.8, `prometheus` is on 0.14, and `pyo3`

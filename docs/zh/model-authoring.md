@@ -959,7 +959,9 @@ def register_metric(self, name: str, metric_type: str) -> int
 
 预注册指标。在 `setup()` 中调用。返回数字 ID。
 
-- `name`：Prometheus 指标名（如 `"batch_size"`、`"cache_hit_rate"`）
+- `name`：指标名（如 `"batch_size"`、`"cache_hit_rate"`）；导出指标族为
+  `liteserver_<name>`（counter 为 `liteserver_<name>_total`，不会重复追加
+  `_total`）
 - `metric_type`：`"gauge"`、`"counter"` 或 `"histogram"`
 
 ```python
@@ -1001,16 +1003,16 @@ class MyModel(LitAPI):
 
 ```
 # Gauge
-lite_server_my_batch_size{model="mymodel"} 32
+liteserver_my_batch_size{model="mymodel"} 32
 
 # Counter
-lite_server_my_predictions_total{model="mymodel"} 1542
+liteserver_my_predictions_total{model="mymodel"} 1542
 
 # Histogram
-lite_server_my_inference_ms_count{model="mymodel"} 1542
-lite_server_my_inference_ms_sum{model="mymodel"} 462.6
-lite_server_my_inference_ms_bucket{model="mymodel",le="0.1"} 1200
-lite_server_my_inference_ms_bucket{model="mymodel",le="0.5"} 1400
+liteserver_my_inference_ms_count{model="mymodel"} 1542
+liteserver_my_inference_ms_sum{model="mymodel"} 462.6
+liteserver_my_inference_ms_bucket{model="mymodel",le="0.1"} 1200
+liteserver_my_inference_ms_bucket{model="mymodel",le="0.5"} 1400
 ...
 ```
 
@@ -1037,7 +1039,9 @@ def stream_predict(self, request):
 ### 注意事项
 
 - 指标名不得与内置 Prometheus 指标冲突（如 `liteserver_requests_total`）
-- **Counter 指标不要以 `_total` 结尾** —— Prometheus 会自动追加 `_total` 后缀。如注册名为 `my_predictions_total` 的 counter，实际暴露为 `my_predictions_total_total`
+- **Counter 名称可以以 `_total` 结尾。** 导出器会幂等地追加 `_total`，因此
+  `my_predictions` 与 `my_predictions_total` 都导出为
+  `liteserver_my_predictions_total`（绝不会出现 `_total_total`）
 - ID 按 LitAPI 实例隔离 — 不同模型可注册相同指标名（值通过 `model` 标签区分）
 - 默认 Histogram 桶：`[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]`
 
