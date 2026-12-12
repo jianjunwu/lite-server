@@ -155,7 +155,7 @@ async fn startup_permit() -> tokio::sync::SemaphorePermit<'static> {
 
 /// Per-test temporary directory backed by a short UUID suffix, removed on
 /// drop (success and panic). Random suffixes keep concurrent test binaries,
-/// nextest processes, and reused PIDs from sharing config, repo, log, or
+/// sibling processes, and reused PIDs from sharing config, repo, log, or
 /// socket paths; names stay short for the ~104-byte Unix `sun_path` limit.
 #[derive(Debug)]
 pub struct TestDir {

@@ -25,19 +25,11 @@ consuming resources after a successful test.
 
 ## Decision
 
-### Process-per-test runner
+### Runner
 
-[cargo-nextest](../../../../.config/nextest.toml) (which superseded the retired
-`tools/e2e_parallel.py` and its file-level runner) runs each test in its own
-process with bounded concurrency (`test-threads = 4` in the `default` and `ci`
-profiles) to cap simultaneous core and Python worker startup load while
-allowing test bodies to overlap. The `default` profile does not retry
-(`retries = 0`), while `ci` keeps one visible retry (`retries = 1`) for
-environmental startup flakes; both profiles set `fail-fast = false` and a 180s
-slow-test timeout. Test processes are scheduled directly by nextest rather
-than through libtest's in-process thread pool, and
-`.github/workflows/build-wheels.yml` runs `cargo nextest run --profile ci` in
-CI.
+The suite runs under default `cargo test` parallelism. The bounded
+process-per-test runner that originally shipped here was removed; see
+[the default cargo test runner note](2026-12-12-cargo-test-default-runner.md).
 
 ### Resource ownership
 
@@ -109,8 +101,9 @@ work](2026-12-04-e2e-runtime-optimization.md) has extracted
 `integration_orchestration` and consolidated stateless ensemble fixtures.
 The subsequent [OS-assigned bound-address
 mechanism](2026-12-04-os-assigned-e2e-ports.md) is implemented separately.
-Migrating existing fixtures and enabling per-test nextest execution for
-independently isolated fixtures remain separate work.
+Migrating existing fixtures to this ownership model remained separate work and
+is now covered by
+[the parallel isolation note](2026-12-10-parallel-e2e-isolation.md).
 
 ## Verification
 

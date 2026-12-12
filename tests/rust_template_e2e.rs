@@ -62,8 +62,8 @@ fn generate_project(dir: &Path) -> PathBuf {
 
 /// Rewrite the generated manifest's crates.io requirement to the in-repo
 /// crate and pin registry versions to the workspace lockfile, so the build
-/// reuses the dependency artifacts the outer `cargo test`/`nextest` build
-/// already compiled into the shared target dir.
+/// reuses the dependency artifacts the outer `cargo test` build already
+/// compiled into the shared target dir.
 fn point_worker_crate_at_repo(project: &Path) {
     let manifest = project.join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest).unwrap();
