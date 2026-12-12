@@ -543,6 +543,92 @@ class TestInferenceRouteCancellation:
         )
         assert await asyncio.to_thread(_HangingHandler.closed.wait, 5)
 
+    @pytest.mark.asyncio
+    async def test_cancelled_streaming_route_aborts_sync_generator_inference(
+        self, hanging_server,
+    ):
+        """A sync generator returned in ``StreamingResponse`` is consumed on
+        the pipeline's context-copying generator thread after the handler
+        returns. The route-cancel scope must cover stream consumption too, or
+        ``asyncio.run(infer(...))`` inside the generator waits out its timeout
+        after the route task is cancelled."""
+        import logging
+
+        from lite_server import Headers, LitAPI, RequestMeta, route
+        from lite_server.pipeline import Pipeline
+        from lite_server.proto import liteserver_pb2 as pb
+        from lite_server.response import StreamingResponse
+        from lite_server.worker.inference import (
+            _discover_routes,
+            _handle_route_call,
+        )
+
+        finished = threading.Event()
+
+        class M(LitAPI):
+            def setup(self, device):
+                pass
+
+            def predict(self, x):
+                return x
+
+            @route.get("/stream")
+            def ticks(self, ctx):
+                def gen():
+                    try:
+                        # Short timeout keeps the pre-fix failure bounded.
+                        asyncio.run(
+                            ctx.server.inference.infer(
+                                "adder", {"input": 5}, timeout=10,
+                            )
+                        )
+                        yield {"ok": True}
+                    finally:
+                        finished.set()
+
+                return StreamingResponse(content=gen())
+
+        inst = M(max_batch_size=1, batch_timeout=0.0, stream=False)
+        _discover_routes(inst)
+        inst._route_pipeline = Pipeline.for_route([])
+        inst._server_proxy = ServerProxy.for_model(hanging_server, "pets", "1")
+
+        class _FakeSocket:
+            async def send(self, data):
+                pass
+
+        req = pb.Request(uid="route-stream-cancel")
+        req.meta.route = "/stream"
+        req.meta.method = "GET"
+        req.route_call.data = b"{}"
+        meta = RequestMeta(
+            route="/stream", headers=Headers(), client_ip="",
+            request_id="", timestamp_ns=0, method="GET",
+        )
+
+        task = asyncio.create_task(
+            _handle_route_call(
+                inst, "route-stream-cancel", req, meta, _FakeSocket(),
+                logging.getLogger("test_route_stream_cancel"),
+            )
+        )
+        assert await asyncio.to_thread(_HangingHandler.received.wait, 5), (
+            "the streaming generator never reached the loopback inference"
+        )
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+        assert await asyncio.to_thread(finished.wait, 3), (
+            "the sync streaming generator is still stuck in "
+            "asyncio.run(infer); worker shutdown would wait out "
+            "INFER_TIMEOUT_S"
+        )
+        assert await asyncio.to_thread(_HangingHandler.closed.wait, 5), (
+            "route cancellation left the loopback connection open"
+        )
+
 
 class TestInferExecutorLifecycle:
     """The inference pool is process-global; teardown shuts it down once and

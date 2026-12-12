@@ -127,35 +127,41 @@ async def _dispatch_route_call(
     ctx.server = getattr(lit_api, "_server_proxy", None)
     cancel_signal = RouteCancelSignal()
     try:
+        # The scope must cover stream consumption as well as the handler call:
+        # sync StreamingResponse generators are pulled on a context-copying
+        # thread, so they only see the signal if it is still bound here.
         with route_cancel_scope(cancel_signal):
             await route_pipe.run_route(ctx, handler)
+            if isinstance(ctx.early, StreamingResponse):
+                # Register BEFORE the start frame: a cancel arriving while the
+                # handler yields must find the consuming task, not be dropped.
+                if active_streams is not None:
+                    task = asyncio.current_task()
+                    if task is not None:
+                        active_streams[uid] = task
+                try:
+                    await _send_route_stream(
+                        socket, uid, ctx.early, ctx, route_pipe, log,
+                        active_streams=active_streams, lit_api=lit_api,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    # The response head is already on the wire; a transport
+                    # failure during streaming cannot be recovered by sending
+                    # a unary error reply (that would corrupt the stream). Log
+                    # and terminate.
+                    log.warning("route stream %s transport failed: %s",
+                                uid, _format_exc_brief(e))
+                finally:
+                    if active_streams is not None:
+                        active_streams.pop(uid, None)
+                return None, None
     except asyncio.CancelledError:
-        # The handler thread (asyncio.to_thread) cannot be cancelled directly;
-        # signal it so a blocking loopback inference can abort its socket.
+        # The handler and generator threads cannot be cancelled directly;
+        # signal them so a blocking loopback inference can abort its socket.
         cancel_signal.cancel()
         raise
-    if isinstance(ctx.early, StreamingResponse):
-        # Register BEFORE the start frame: a cancel arriving while the
-        # handler yields must find the consuming task, not be dropped.
-        if active_streams is not None:
-            task = asyncio.current_task()
-            if task is not None:
-                active_streams[uid] = task
-        try:
-            await _send_route_stream(socket, uid, ctx.early, ctx, route_pipe, log,
-                                     active_streams=active_streams, lit_api=lit_api)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            # The response head is already on the wire; a transport failure
-            # during streaming cannot be recovered by sending a unary error
-            # reply (that would corrupt the stream). Log and terminate.
-            log.warning("route stream %s transport failed: %s",
-                        uid, _format_exc_brief(e))
-        finally:
-            if active_streams is not None:
-                active_streams.pop(uid, None)
-        return None, None
     return _build_route_response(uid, ctx, lit_api), ctx.background
 
 
