@@ -53,7 +53,8 @@ codes are likewise bounded.
 | `liteserver_requests_rejected_total` | `transport, reason` | Rejections before dispatch. `transport`: `http`/`grpc`; `reason` is a closed enum: `auth`, `rate_limit`, `not_ready`, `queue_full`, `max_inflight`, `max_connections`, `timeout`, `concurrency_limit`, `validation`, `other`. Streaming keeps its dedicated `stream_rejected_total`. |
 | `liteserver_worker_startup_duration_seconds` | `model, version` | Spawn + handshake time, including respawn warmup. |
 | `liteserver_worker_recycles_total` | `model, version, reason` | Rolling recycles (`reason="rolling_recycle"` today). |
-| `liteserver_worker_crashes_total` | `model, version` | Unexpected worker exits (not graceful kills/recycles). |
+| `liteserver_worker_crashes_total` | `model, version` | Unexpected worker exits (not graceful kills/recycles/drain exits). |
+| `liteserver_worker_crash_signals_total` | `model, version, signal` | Unexpected exits carrying a terminating Unix signal (numeric `signal`); separates OOM kills (SIGKILL) from native faults (SIGSEGV/SIGILL). |
 | `liteserver_panics_total` | `site` | Contained panics (`http_unary`, `ws_writer`). A contained panic is a server bug, not a request error. |
 
 ### Process & build info

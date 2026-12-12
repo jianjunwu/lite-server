@@ -26,6 +26,10 @@ pub(super) struct WorkerOutlier {
     /// whole point is bounding kill+respawn loops across replacements; only a
     /// demonstrated-healthy worker (record_success) ends the streak.
     consecutive_kills: AtomicUsize,
+    /// When the slot was last health-killed. Past the consecutive-kill cap
+    /// this gates the slow retry; a successful probe clears it with the
+    /// streak.
+    last_kill: Mutex<Option<Instant>>,
     /// Process liveness (set by the worker monitor on Crash/Killed). Unlike
     /// ejection this NEVER time-recovers: a dead process stays unroutable
     /// until `reset` (its replacement has spawned). Kept separate from the
@@ -122,6 +126,7 @@ impl OutlierState {
                     ejection_series: AtomicUsize::new(0),
                     ejected: Mutex::new(None),
                     consecutive_kills: AtomicUsize::new(0),
+                    last_kill: Mutex::new(None),
                     dead: AtomicBool::new(false),
                     recycling: AtomicBool::new(false),
                     stream_inflight: AtomicUsize::new(0),
@@ -154,8 +159,9 @@ impl OutlierState {
     pub fn record_success(&self, worker_idx: usize) {
         if let Some(w) = self.workers.get(worker_idx) {
             w.consecutive_errors.store(0, Ordering::Relaxed);
-            // A healthy probe ends the kill streak.
+            // A healthy probe ends the kill streak and the slow-retry cooldown.
             w.consecutive_kills.store(0, Ordering::Relaxed);
+            *w.last_kill.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let mut guard = w.ejected.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(*guard, Some(ref e) if e.half_open) {
                 *guard = None;
@@ -182,11 +188,21 @@ impl OutlierState {
             .unwrap_or(0)
     }
 
-    /// Count a kill escalation (see consecutive_kills for the reset rule).
+    /// Count a kill escalation (see consecutive_kills for the reset rule) and
+    /// stamp its time for the slow-retry gate.
     pub fn record_kill(&self, worker_idx: usize) {
         if let Some(w) = self.workers.get(worker_idx) {
             w.consecutive_kills.fetch_add(1, Ordering::Relaxed);
+            *w.last_kill.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
+    }
+
+    /// Time of the slot's last health kill (`None` before the first kill or
+    /// after a successful probe cleared the streak).
+    pub fn last_kill(&self, worker_idx: usize) -> Option<Instant> {
+        self.workers
+            .get(worker_idx)
+            .and_then(|w| *w.last_kill.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Zero the consecutive error count without touching ejection state.

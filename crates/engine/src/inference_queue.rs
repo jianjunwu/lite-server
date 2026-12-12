@@ -193,6 +193,10 @@ pub struct RespawnSignal {
     /// kill-only — a stop sent to a hung peer would be replayed to the
     /// replacement on the reused bound socket.
     pub graceful: bool,
+    /// A crash-restart signal re-sent after its computed backoff. The
+    /// listener schedules the delay only for a fresh (non-delayed) crash
+    /// signal; a delayed re-send respawns immediately.
+    pub delayed: bool,
 }
 
 mod priority;
@@ -335,6 +339,8 @@ impl InferenceQueue {
         let health_interval = Duration::from_secs_f64(config.health_check_interval as f64);
         let health_probe_timeout = Duration::from_secs_f64(config.health_check_timeout as f64);
         let health_kill_threshold = config.health_check_kill_threshold;
+        let health_kill_slow_interval =
+            Duration::from_secs_f32(config.health_check_kill_slow_interval_secs);
         if health_kill_threshold > 0 && health_interval <= Duration::ZERO {
             warn!(
                 model = %model_name, version = %version,
@@ -420,6 +426,7 @@ impl InferenceQueue {
                 model_name.to_string(),
                 version.to_string(),
                 health_kill_threshold,
+                health_kill_slow_interval,
                 respawn_tx,
             ))))
         } else {
@@ -711,7 +718,7 @@ pub use batching::compute_adaptive_timeout;
 mod health;
 use health::health_checker;
 #[cfg(test)]
-use health::{escalate_to_kill, health_probe_request};
+use health::{escalate_to_kill, health_probe_request, slow_kill_retry_due, MAX_CONSECUTIVE_KILLS};
 
 #[cfg(test)]
 mod tests {
@@ -1914,6 +1921,9 @@ mod tests {
                 &outlier,
                 0,
                 KILL_THRESHOLD,
+                // Slow retries disabled: the cap must stay a permanent stop
+                // for this test.
+                Duration::ZERO,
                 &Some(respawn_tx.clone()),
                 "m",
                 "1",
@@ -1933,6 +1943,86 @@ mod tests {
             received <= 3,
             "respawn signals must be capped at 3 consecutive kills, got {received}"
         );
+    }
+
+    #[test]
+    fn slow_kill_retry_requires_cap_enabled_interval_and_elapsed_time() {
+        use std::time::Instant;
+        let now = Instant::now();
+        assert!(
+            !slow_kill_retry_due(MAX_CONSECUTIVE_KILLS - 1, None, Duration::from_secs(5)),
+            "below the cap there is nothing to slow down"
+        );
+        assert!(
+            !slow_kill_retry_due(MAX_CONSECUTIVE_KILLS, None, Duration::ZERO),
+            "a zero interval restores the permanent give-up"
+        );
+        assert!(
+            slow_kill_retry_due(MAX_CONSECUTIVE_KILLS, None, Duration::from_secs(5)),
+            "no previous kill means the first slow retry is due"
+        );
+        assert!(
+            !slow_kill_retry_due(MAX_CONSECUTIVE_KILLS, Some(now), Duration::from_secs(5)),
+            "just killed: the slow interval has not elapsed"
+        );
+        assert!(
+            slow_kill_retry_due(
+                MAX_CONSECUTIVE_KILLS,
+                Some(now - Duration::from_secs(10)),
+                Duration::from_secs(5)
+            ),
+            "the interval elapsed since the last kill"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_kill_slow_retry_fires_past_cap_once_interval_elapsed() {
+        let outlier = OutlierState::new(1);
+        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        const KILL_THRESHOLD: usize = 3;
+        let slow_interval = Duration::from_millis(50);
+        async fn kill_once(
+            outlier: &OutlierState,
+            tx: &mpsc::Sender<RespawnSignal>,
+            slow_interval: Duration,
+        ) {
+            for _ in 0..KILL_THRESHOLD {
+                outlier.record_error(0);
+            }
+            escalate_to_kill(
+                outlier,
+                0,
+                KILL_THRESHOLD,
+                slow_interval,
+                &Some(tx.clone()),
+                "m",
+                "1",
+            )
+            .await;
+        }
+
+        for _ in 0..MAX_CONSECUTIVE_KILLS {
+            kill_once(&outlier, &respawn_tx, slow_interval).await;
+        }
+        let mut received = 0;
+        while respawn_rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, MAX_CONSECUTIVE_KILLS);
+
+        // Cap reached and the interval has not elapsed: stay quiet.
+        kill_once(&outlier, &respawn_tx, slow_interval).await;
+        assert!(
+            respawn_rx.try_recv().is_err(),
+            "no retry before the slow interval elapses"
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        kill_once(&outlier, &respawn_tx, slow_interval).await;
+        let signal = respawn_rx
+            .try_recv()
+            .expect("the slow retry must fire after the interval");
+        assert_eq!(signal.reason, "health_check");
     }
 
     #[tokio::test]

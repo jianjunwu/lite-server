@@ -259,6 +259,14 @@ model_defaults:                # CLI-level defaults applied to all models
   health_check_kill_threshold: null  # Override health_check_kill_threshold for all models
   worker_kill_timeout: null    # Override worker_kill_timeout for all models
   respawn_max_retries: null    # Override respawn_max_retries for all models
+  crash_restart_enabled: null  # Override crash_restart_enabled for all models
+  crash_restart_initial_delay_secs: null      # Override the first crash-restart backoff for all models
+  crash_restart_max_delay_secs: null          # Override the exponential backoff cap for all models
+  crash_restart_max_fast_attempts: null       # Override the fast-attempt count before the slow interval
+  crash_restart_slow_delay_secs: null         # Override the slow crash-restart interval for all models
+  crash_restart_reset_secs: null              # Override the crash-free reset window for all models
+  crash_restart_rate_limit_per_minute: null   # Override the process-wide crash-restart budget
+  health_check_kill_slow_interval_secs: null  # Override the post-cap health-kill interval
   hook_http_timeout: null      # Override hook_http_timeout for all models
 
 tunables:                      # Server-level knobs (defaults shown; rarely need tuning)
@@ -600,6 +608,19 @@ worker_kill_timeout: 10.0      # Graceful-stop budget: on unload/shutdown the wo
 respawn_max_retries: 2         # Retries after a failed worker respawn (timeout/crash/spawn
                                # error) before the slot is left out; delay doubles from 2s.
                                # 0 = no retry
+crash_restart_enabled: true    # Respawn a worker that exits unexpectedly; false leaves the slot
+                               # out of rotation until a manual reload
+crash_restart_initial_delay_secs: 2.0   # First crash-restart backoff; doubles per consecutive crash
+crash_restart_max_delay_secs: 60.0      # Cap for the exponential crash-restart backoff
+crash_restart_max_fast_attempts: 5      # Fast exponential attempts before switching to the slow
+                                        # interval
+crash_restart_slow_delay_secs: 300.0    # Interval between crash restarts past the fast-attempt cap;
+                                        # retries never stop while the model stays configured
+crash_restart_reset_secs: 600.0         # Crash-free seconds after which a slot's crash streak resets
+crash_restart_rate_limit_per_minute: 6  # Process-wide crash-restart budget per sliding minute;
+                                        # excess restarts defers to the slow interval (0 = unlimited)
+health_check_kill_slow_interval_secs: 300.0  # Minimum seconds between health kills after the
+                                             # consecutive-kill cap; 0 = stop escalating permanently
 
 # Worker Lifecycle Hooks
 hooks:

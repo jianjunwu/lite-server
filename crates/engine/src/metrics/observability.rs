@@ -88,6 +88,17 @@ lazy_static! {
         &["model", "version"]
     ).unwrap();
 
+    /// Unexpected exits that carried a terminating signal (Unix only). The
+    /// numeric signal separates OOM kills (SIGKILL) from native faults
+    /// (SIGSEGV/SIGILL) without parsing logs.
+    pub static ref WORKER_CRASH_SIGNALS_TOTAL: CounterVec = CounterVec::new(
+        prometheus::Opts::new(
+            "liteserver_worker_crash_signals_total",
+            "Unexpected worker exits by terminating signal"
+        ),
+        &["model", "version", "signal"]
+    ).unwrap();
+
     /// Contained panics, by site ("http_unary" | "ws_writer"). A contained
     /// panic is a server bug that must be visible without scraping stderr.
     pub static ref PANICS_TOTAL: CounterVec = CounterVec::new(
@@ -157,6 +168,7 @@ pub(crate) fn register(registry: &Registry) -> Result<(), prometheus::Error> {
     registry.register(Box::new(WORKER_STARTUP_DURATION.clone()))?;
     registry.register(Box::new(WORKER_RECYCLES_TOTAL.clone()))?;
     registry.register(Box::new(WORKER_CRASHES_TOTAL.clone()))?;
+    registry.register(Box::new(WORKER_CRASH_SIGNALS_TOTAL.clone()))?;
     registry.register(Box::new(PANICS_TOTAL.clone()))?;
     registry.register(Box::new(TOKENS_INPUT_TOTAL.clone()))?;
     registry.register(Box::new(TOKENS_OUTPUT_TOTAL.clone()))?;
@@ -214,6 +226,14 @@ pub fn record_worker_recycle(model: &str, version: &str, reason: &str) {
 pub fn record_worker_crash(model: &str, version: &str) {
     WORKER_CRASHES_TOTAL
         .with_label_values(&[model, version])
+        .inc();
+}
+
+/// Record the terminating signal of an unexpected exit. The signal is a
+/// numeric label; platforms without Unix signals never call this.
+pub fn record_worker_crash_signal(model: &str, version: &str, signal: i32) {
+    WORKER_CRASH_SIGNALS_TOTAL
+        .with_label_values(&[model, version, &signal.to_string()])
         .inc();
 }
 

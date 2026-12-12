@@ -97,6 +97,7 @@ pub(super) async fn recycle_worker(
         worker_id: worker_idx as u32,
         reason: "rolling_recycle",
         graceful: true,
+        delayed: false,
     };
     if tx.send(signal).await.is_err() {
         // The listener is gone (shutdown or manager drop): no replacement

@@ -978,10 +978,11 @@ use super::observability::derive_tpot;
 pub use super::observability::{
     record_grpc_route, record_http_route, record_kv_cache_utilization, record_panic,
     record_request_rejection, record_stream_tpot, record_token_usage, record_worker_crash,
-    record_worker_recycle, record_worker_startup, GRPC_ROUTE_DURATION, GRPC_ROUTE_REQUESTS_TOTAL,
-    HTTP_ROUTE_DURATION, HTTP_ROUTE_REQUESTS_TOTAL, KV_CACHE_UTILIZATION, PANICS_TOTAL,
-    REQUESTS_REJECTED_TOTAL, STREAMING_TPOT, TOKENS_INPUT_TOTAL, TOKENS_OUTPUT_TOTAL,
-    WORKER_CRASHES_TOTAL, WORKER_RECYCLES_TOTAL, WORKER_STARTUP_DURATION,
+    record_worker_crash_signal, record_worker_recycle, record_worker_startup, GRPC_ROUTE_DURATION,
+    GRPC_ROUTE_REQUESTS_TOTAL, HTTP_ROUTE_DURATION, HTTP_ROUTE_REQUESTS_TOTAL,
+    KV_CACHE_UTILIZATION, PANICS_TOTAL, REQUESTS_REJECTED_TOTAL, STREAMING_TPOT,
+    TOKENS_INPUT_TOTAL, TOKENS_OUTPUT_TOTAL, WORKER_CRASHES_TOTAL, WORKER_CRASH_SIGNALS_TOTAL,
+    WORKER_RECYCLES_TOTAL, WORKER_STARTUP_DURATION,
 };
 
 /// Constant label for reject-path recording when the requested (model,

@@ -1269,6 +1269,25 @@ pub struct ModelConfig {
     /// error) before the slot is left out of rotation. Delay doubles from a
     /// 2s base. 0 = no retry.
     pub respawn_max_retries: usize,
+    /// Respawn a worker that exits unexpectedly. Default true: a transient
+    /// OOM kill or native fault recovers the slot instead of degrading the
+    /// version permanently.
+    pub crash_restart_enabled: bool,
+    /// First crash-restart backoff in seconds; doubles per consecutive crash.
+    pub crash_restart_initial_delay_secs: f32,
+    /// Cap on the exponential crash-restart backoff in seconds.
+    pub crash_restart_max_delay_secs: f32,
+    /// Number of fast exponential attempts before switching to the slow delay.
+    pub crash_restart_max_fast_attempts: usize,
+    /// Delay in seconds between attempts once the fast-attempt budget is gone.
+    pub crash_restart_slow_delay_secs: f32,
+    /// Crash-free seconds after which a slot's crash streak resets.
+    pub crash_restart_reset_secs: f32,
+    /// Process-wide crash-restart budget per sliding minute. 0 = unlimited.
+    pub crash_restart_rate_limit_per_minute: usize,
+    /// Minimum seconds between health-kill escalations after the consecutive
+    /// kill cap is reached. 0 = stop escalating permanently at the cap.
+    pub health_check_kill_slow_interval_secs: f32,
     /// Max seconds a request may wait in the queue before
     /// `queue_timeout_action` applies. 0 = disabled (default).
     pub queue_timeout_secs: f32,
@@ -1318,6 +1337,14 @@ impl Default for ModelConfig {
             health_check_kill_threshold: 0,
             worker_kill_timeout: 10.0,
             respawn_max_retries: 2,
+            crash_restart_enabled: true,
+            crash_restart_initial_delay_secs: 2.0,
+            crash_restart_max_delay_secs: 60.0,
+            crash_restart_max_fast_attempts: 5,
+            crash_restart_slow_delay_secs: 300.0,
+            crash_restart_reset_secs: 600.0,
+            crash_restart_rate_limit_per_minute: 6,
+            health_check_kill_slow_interval_secs: 300.0,
             queue_timeout_secs: 0.0,
             queue_timeout_action: QueueTimeoutAction::default(),
         }
@@ -1366,6 +1393,23 @@ impl ModelConfig {
         check_duration_secs("startup_timeout", self.startup_timeout)?;
         check_duration_secs("health_check_timeout", self.health_check_timeout)?;
         check_duration_secs("worker_kill_timeout", self.worker_kill_timeout)?;
+        check_duration_secs(
+            "crash_restart_initial_delay_secs",
+            self.crash_restart_initial_delay_secs,
+        )?;
+        check_duration_secs(
+            "crash_restart_max_delay_secs",
+            self.crash_restart_max_delay_secs,
+        )?;
+        check_duration_secs(
+            "crash_restart_slow_delay_secs",
+            self.crash_restart_slow_delay_secs,
+        )?;
+        check_duration_secs("crash_restart_reset_secs", self.crash_restart_reset_secs)?;
+        check_duration_secs(
+            "health_check_kill_slow_interval_secs",
+            self.health_check_kill_slow_interval_secs,
+        )?;
         check_duration_secs("hook_http_timeout", self.hooks.hook_http_timeout)?;
         // 0 would silently floor to one concurrent recycle via .max(1); >100
         // could claim every slot at once (the herd the cap exists to prevent).

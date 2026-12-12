@@ -939,6 +939,10 @@ impl WorkerManager {
                         version.to_string(),
                         worker_id as u32,
                         pid,
+                        super::process::CrashRecovery {
+                            respawn_tx: Some(self.respawn_tx.clone()),
+                            refresh_status: self.refresh_status_closure(model_name, version),
+                        },
                     ),
                     Some(Arc::new(model_config.hooks.clone())),
                     self.hook_tasks.clone(),
@@ -1897,6 +1901,12 @@ impl WorkerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(m, v, _), _| !(m == model_name && v == version));
+        // Crash streaks are per version generation too — a reload must start
+        // with a fresh backoff, not inherit the old generation's count.
+        self.crash_restart_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(m, v, _), _| !(m == model_name && v == version));
 
         if let Some(mut procs) = procs {
             // Phase 1 — graceful: send each worker the ZMQ stop message.
@@ -2003,6 +2013,12 @@ impl WorkerManager {
         // same slot. A retry already sleeping for this slot is dropped at
         // fire time (no live process / no registry entry).
         self.respawn_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(m, v, _), _| !(m == model_name && v == version));
+        // Crash streaks are per version generation too — a reload must start
+        // with a fresh backoff, not inherit the old generation's count.
+        self.crash_restart_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(m, v, _), _| !(m == model_name && v == version));

@@ -62,6 +62,18 @@ pub struct WorkerManager {
     // Lives here rather than on RespawnSignal so the signal's public shape
     // stays stable; cleared on success and on version teardown.
     respawn_retries: std::sync::Mutex<HashMap<(String, String, u32), u32>>,
+    // Per-slot crash-restart backoff streak. Deliberately not cleared on a
+    // successful respawn — only a crash-free `crash_restart_reset_secs`
+    // window resets it, so a flapping worker keeps backing off.
+    crash_restart_state:
+        std::sync::Mutex<HashMap<(String, String, u32), process::CrashRestartState>>,
+    // Process-wide sliding one-minute crash-restart budget. Bounds a
+    // fleet-wide crash loop (fork bomb) independently of per-slot backoff.
+    crash_restart_window: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
+    // Weak self, installed when the respawn listener starts: lets the
+    // initial-load monitor site (which only has `&self`) build the
+    // event-driven status refresh closure.
+    self_weak: std::sync::OnceLock<std::sync::Weak<WorkerManager>>,
     // Log level passed to Python workers
     log_level: String,
     // Interpreter used to spawn Python workers. Resolved once at construction
@@ -171,6 +183,9 @@ impl WorkerManager {
             respawn_tx,
             respawn_rx: tokio::sync::Mutex::new(Some(respawn_rx)),
             respawn_retries: std::sync::Mutex::new(HashMap::new()),
+            crash_restart_state: std::sync::Mutex::new(HashMap::new()),
+            crash_restart_window: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            self_weak: std::sync::OnceLock::new(),
             log_level,
             python_interpreter: crate::worker::interpreter::resolve_python_interpreter().into(),
             launcher: Arc::new(ProcessLauncher),

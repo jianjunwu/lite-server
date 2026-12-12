@@ -111,6 +111,7 @@
                     "1".to_string(),
                     0,
                     None,
+                    CrashRecovery::default(),
                 );
                 move |kind| {
                     *observed_c.lock().unwrap() = Some(kind);
