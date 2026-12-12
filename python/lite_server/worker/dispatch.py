@@ -15,7 +15,12 @@ from typing import Any
 from lite_server import _json
 from lite_server.api import LitAPI
 from lite_server.chat import ChatRequest, CompletionRequest, EmbeddingRequest
-from lite_server.context import Headers, RequestContext, RequestMeta
+from lite_server.context import (
+    Headers,
+    RequestContext,
+    RequestMeta,
+    request_context,
+)
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import (
     Pipeline,
@@ -241,11 +246,26 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket,
     ``route_call`` so a StreamCancel — client disconnect / server reclaim —
     reaches the handler, including the window before the reply shape is
     known. The entry is removed before the response is sent.
+
+    The caller runs this as one task per request, so binding the request's
+    correlation snapshot here covers the whole unary/batch/route path without
+    leaking into concurrent requests.
     """
     uid = request.uid
     meta = _meta_from_proto(request.meta) if request.HasField("meta") else RequestMeta(
         route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
     )
+    with request_context(meta):
+        await _handle_request_in_context(
+            lit_api, request, socket, log, uid, meta, active_streams,
+        )
+
+
+async def _handle_request_in_context(lit_api: LitAPI, request: Request, socket,
+                                     log: logging.Logger, uid: str,
+                                     meta: RequestMeta,
+                                     active_streams: dict | None = None):
+    """Process one request with its correlation context already bound."""
     # The server has already returned to the client at this point; running the
     # model would only burn compute whose result nobody can receive.
     if _deadline_elapsed(meta):

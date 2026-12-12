@@ -25,6 +25,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from lite_server import _json
+from lite_server.context import current_request
 
 # Registry lookups should resolve fast; inference may legitimately take long
 # (LLM generation) — the Rust side still bounds it by server.timeout.
@@ -40,6 +41,28 @@ class ServerProxyError(RuntimeError):
         self.status_code = status_code
 
 
+def _propagation_headers() -> dict[str, str]:
+    """Correlation headers for a loopback call, from the bound request.
+
+    ``x-client-request-id`` is what the HTTP ingress reads to adopt the
+    originating request id; ``x-request-id`` is the documented response-side
+    name and is sent too for gateways/proxies that key on it. The validated
+    ``traceparent``/``tracestate`` forward the W3C trace context unchanged.
+    """
+    snapshot = current_request()
+    if snapshot is None:
+        return {}
+    headers: dict[str, str] = {}
+    if snapshot.request_id:
+        headers["x-request-id"] = snapshot.request_id
+        headers["x-client-request-id"] = snapshot.request_id
+    if snapshot.traceparent:
+        headers["traceparent"] = snapshot.traceparent
+    if snapshot.tracestate:
+        headers["tracestate"] = snapshot.tracestate
+    return headers
+
+
 def _request_json(url: str, *, payload: Any = None, timeout: float) -> Any:
     """JSON GET (payload=None) or POST over stdlib urllib.
 
@@ -48,6 +71,8 @@ def _request_json(url: str, *, payload: Any = None, timeout: float) -> Any:
     """
     data = None if payload is None else _json.dumps(payload)
     req = urllib.request.Request(url, data=data)
+    for key, value in _propagation_headers().items():
+        req.add_header(key, value)
     if data is not None:
         req.add_header("content-type", "application/json")
     try:
@@ -73,6 +98,8 @@ def _request_json(url: str, *, payload: Any = None, timeout: float) -> Any:
 def _request_text(url: str, *, timeout: float) -> str:
     """Plain-text GET over stdlib urllib; same error policy as _request_json."""
     req = urllib.request.Request(url)
+    for key, value in _propagation_headers().items():
+        req.add_header(key, value)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode()

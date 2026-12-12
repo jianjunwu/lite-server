@@ -13,9 +13,12 @@ contract.
 
 from __future__ import annotations
 
+import contextvars
+import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from lite_server.response import Response
 
@@ -225,3 +228,108 @@ class CBSequence:
     @property
     def state(self) -> dict[str, Any]:
         return self.ctx.state
+
+
+# ---------------------------------------------------------------------------
+# Request correlation
+# ---------------------------------------------------------------------------
+
+# W3C traceparent: version-trace_id-parent_id-flags, all lower-case hex.
+# The trace and parent ids must not be all zero (W3C invalid-context rule).
+_TRACEPARENT_RE = re.compile(
+    r"^[0-9a-f]{2}-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RequestSnapshot:
+    """Immutable request identity bound for logging and outbound propagation.
+
+    ``request_id`` is the wire request id. ``trace_id`` is the 32-hex trace
+    id parsed from the inbound W3C ``traceparent`` (empty when absent or
+    invalid). ``traceparent``/``tracestate`` carry the validated raw values so
+    loopback HTTP calls can forward the same trace context; they stay ``None``
+    when the inbound request carried none.
+    """
+
+    request_id: str = ""
+    trace_id: str = ""
+    traceparent: str | None = None
+    tracestate: str | None = None
+
+
+def parse_traceparent(value: str | None) -> str | None:
+    """Return the 32-hex trace id from a valid W3C ``traceparent``, else None.
+
+    Only the documented shape (``00-<32hex>-<16hex>-<flags>``) is accepted;
+    malformed values and all-zero trace/parent ids are rejected, matching the
+    Rust extractor's W3C validation.
+    """
+    if not value:
+        return None
+    match = _TRACEPARENT_RE.match(value.strip())
+    if match is None:
+        return None
+    trace_id, parent_id = match.group(1), match.group(2)
+    if trace_id == "0" * 32 or parent_id == "0" * 16:
+        return None
+    return trace_id
+
+
+def request_snapshot(meta: RequestMeta | None) -> RequestSnapshot:
+    """Build the immutable correlation snapshot for *meta*."""
+    if meta is None:
+        return RequestSnapshot()
+    raw_traceparent = meta.headers.get("traceparent")
+    trace_id = parse_traceparent(raw_traceparent)
+    traceparent = raw_traceparent.strip() if trace_id is not None else None
+    tracestate = meta.headers.get("tracestate") or None
+    return RequestSnapshot(
+        request_id=meta.request_id or "",
+        trace_id=trace_id or "",
+        traceparent=traceparent,
+        tracestate=tracestate,
+    )
+
+
+# Context-local, so concurrent asyncio tasks/streams each see their own
+# snapshot; ``request_context`` resets the token in ``finally`` so a finished
+# request cannot leak into the next one on the same task/thread.
+_current_request: contextvars.ContextVar[RequestSnapshot | None] = (
+    contextvars.ContextVar("lite_server_current_request", default=None)
+)
+
+
+def bind_request(meta: RequestMeta | None) -> contextvars.Token:
+    """Bind *meta*'s correlation snapshot in the current context.
+
+    Returns the reset token; callers that do not use
+    :func:`request_context` must pass it to :func:`reset_request` in a
+    ``finally`` block.
+    """
+    return _current_request.set(request_snapshot(meta))
+
+
+def reset_request(token: contextvars.Token) -> None:
+    """Restore the context to its state before :func:`bind_request`."""
+    _current_request.reset(token)
+
+
+def current_request() -> RequestSnapshot | None:
+    """The request snapshot bound in the current context, or None."""
+    return _current_request.get()
+
+
+@contextmanager
+def request_context(meta: RequestMeta | None) -> Iterator[RequestSnapshot]:
+    """Bind *meta* for the duration of the ``with`` block.
+
+    The token reset in ``finally`` makes the scope safe for concurrent
+    requests: each asyncio task has its own context, and a task spawned inside
+    the block inherits a copy at creation.
+    """
+    token = bind_request(meta)
+    try:
+        yield current_request()  # type: ignore[misc]
+    finally:
+        reset_request(token)

@@ -35,7 +35,13 @@ import time
 import zmq
 
 from lite_server.api import LitAPI
-from lite_server.context import CBSequence, Headers, RequestContext, RequestMeta
+from lite_server.context import (
+    CBSequence,
+    Headers,
+    RequestContext,
+    RequestMeta,
+    request_context,
+)
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import _adapt, _wrap_ctx_method
 from lite_server.proto import CBAddRequest, Request, Response, SingleResponse
@@ -123,49 +129,53 @@ class CBLoop:
         meta = _meta_from_proto(cb_add.meta) if cb_add.HasField("meta") else RequestMeta(
             route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
         )
-        ctx = RequestContext(meta=meta, request={}, mode="cb")
-        # Deadline already passed → skip the add entirely. Cooperative
-        # stop (no synthetic frame): the server's own deadline wait produces
-        # the client-facing 504 — mirrors streaming's _deadline_passed.
-        remaining_ms = ctx.deadline_remaining_ms()
-        if remaining_ms is not None and remaining_ms <= 0:
-            self.log.info("cb add %s skipped: deadline already passed", cb_add.uid)
-            return
-        try:
-            ctx.request = _parse_json_payload(cb_add.data)
-            self._drive(self.pipe.preprocess(ctx))
-        except HTTPException as e:
-            self._drive(self.pipe.run_on_error(ctx, e))
-            err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e))
-            self._queue_frame(err_resp.SerializeToString())
-            return
-        except Exception as e:
-            self._drive(self.pipe.run_on_error(ctx, e))
-            err_resp = _make_error_response(cb_add.uid, str(e), headers=_merge_err_headers(ctx, e))
-            self._queue_frame(err_resp.SerializeToString())
-            return
-        if ctx.early is not None:
-            # Early return (e.g. cache hit in before_decode_request): respond now,
-            # skip prefill entirely.
-            self._send_ctx_response(cb_add.uid, ctx)
-            return
+        # One add is handled synchronously on the step thread, so binding here
+        # scopes prefill/hook logs to this sequence without affecting other
+        # active sequences.
+        with request_context(meta):
+            ctx = RequestContext(meta=meta, request={}, mode="cb")
+            # Deadline already passed → skip the add entirely. Cooperative
+            # stop (no synthetic frame): the server's own deadline wait produces
+            # the client-facing 504 — mirrors streaming's _deadline_passed.
+            remaining_ms = ctx.deadline_remaining_ms()
+            if remaining_ms is not None and remaining_ms <= 0:
+                self.log.info("cb add %s skipped: deadline already passed", cb_add.uid)
+                return
+            try:
+                ctx.request = _parse_json_payload(cb_add.data)
+                self._drive(self.pipe.preprocess(ctx))
+            except HTTPException as e:
+                self._drive(self.pipe.run_on_error(ctx, e))
+                err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e))
+                self._queue_frame(err_resp.SerializeToString())
+                return
+            except Exception as e:
+                self._drive(self.pipe.run_on_error(ctx, e))
+                err_resp = _make_error_response(cb_add.uid, str(e), headers=_merge_err_headers(ctx, e))
+                self._queue_frame(err_resp.SerializeToString())
+                return
+            if ctx.early is not None:
+                # Early return (e.g. cache hit in before_decode_request): respond now,
+                # skip prefill entirely.
+                self._send_ctx_response(cb_add.uid, ctx)
+                return
 
-        state = CBSequence(cb_add.uid, ctx)
-        self.active[cb_add.uid] = state
+            state = CBSequence(cb_add.uid, ctx)
+            self.active[cb_add.uid] = state
 
-        try:
-            self._drive(self.prefill(cb_add.uid, ctx.input, ctx=ctx))
-            state.prefilled = True
-        except HTTPException as e:
-            del self.active[cb_add.uid]
-            self._drive(self.pipe.run_on_error(ctx, e))
-            err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e))
-            self._queue_frame(err_resp.SerializeToString())
-        except Exception as e:
-            del self.active[cb_add.uid]
-            self._drive(self.pipe.run_on_error(ctx, e))
-            err_resp = _make_error_response(cb_add.uid, f"prefill failed: {e}", headers=_merge_err_headers(ctx, e))
-            self._queue_frame(err_resp.SerializeToString())
+            try:
+                self._drive(self.prefill(cb_add.uid, ctx.input, ctx=ctx))
+                state.prefilled = True
+            except HTTPException as e:
+                del self.active[cb_add.uid]
+                self._drive(self.pipe.run_on_error(ctx, e))
+                err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e))
+                self._queue_frame(err_resp.SerializeToString())
+            except Exception as e:
+                del self.active[cb_add.uid]
+                self._drive(self.pipe.run_on_error(ctx, e))
+                err_resp = _make_error_response(cb_add.uid, f"prefill failed: {e}", headers=_merge_err_headers(ctx, e))
+                self._queue_frame(err_resp.SerializeToString())
 
     def _step_once(self):
         with self.lock:
@@ -220,17 +230,18 @@ class CBLoop:
                 # has_finished raising must not escape — the step loop runs on
                 # a daemon thread, so an uncaught exception here would kill it
                 # and hang every subsequent CB request.
-                try:
-                    finished = self._drive(self.has_finished(state.uid, token, state.output, ctx=state.ctx))
-                except Exception as e:
-                    self.log.error("cb has_finished error for %s: %s", state.uid, _format_exc_brief(e))
-                    self._drive(self.pipe.run_on_error(state.ctx, e))
-                    self.active.pop(state.uid, None)
-                    self._queue_frame(_make_error_response(
-                        state.uid, f"has_finished failed: {e}",
-                        headers=_merge_err_headers(state.ctx, e),
-                    ).SerializeToString())
-                    continue
+                with request_context(state.ctx.meta):
+                    try:
+                        finished = self._drive(self.has_finished(state.uid, token, state.output, ctx=state.ctx))
+                    except Exception as e:
+                        self.log.error("cb has_finished error for %s: %s", state.uid, _format_exc_brief(e))
+                        self._drive(self.pipe.run_on_error(state.ctx, e))
+                        self.active.pop(state.uid, None)
+                        self._queue_frame(_make_error_response(
+                            state.uid, f"has_finished failed: {e}",
+                            headers=_merge_err_headers(state.ctx, e),
+                        ).SerializeToString())
+                        continue
                 if finished:
                     completed.append(state.uid)
 
@@ -244,19 +255,22 @@ class CBLoop:
                     continue
                 state.ctx.output = state.output
                 state.ctx.early = None
-                try:
-                    self._drive(self.pipe.postprocess(state.ctx))
-                    self._send_ctx_response(uid, state.ctx)
-                except HTTPException as e:
-                    self.log.warning("cb encode rejected for %s: %s", uid, e.detail)
-                    self._drive(self.pipe.run_on_error(state.ctx, e))
-                    err_resp = _make_error_response(uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(state.ctx, e))
-                    self._queue_frame(err_resp.SerializeToString())
-                except Exception as e:
-                    self.log.error("cb encode error for %s: %s", uid, _format_exc_brief(e))
-                    self._drive(self.pipe.run_on_error(state.ctx, e))
-                    err_resp = _make_error_response(uid, f"encode failed: {e}", headers=_merge_err_headers(state.ctx, e))
-                    self._queue_frame(err_resp.SerializeToString())
+                # Completion is per-sequence even though the step itself was
+                # shared, so bind this sequence's identity for encode logs.
+                with request_context(state.ctx.meta):
+                    try:
+                        self._drive(self.pipe.postprocess(state.ctx))
+                        self._send_ctx_response(uid, state.ctx)
+                    except HTTPException as e:
+                        self.log.warning("cb encode rejected for %s: %s", uid, e.detail)
+                        self._drive(self.pipe.run_on_error(state.ctx, e))
+                        err_resp = _make_error_response(uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(state.ctx, e))
+                        self._queue_frame(err_resp.SerializeToString())
+                    except Exception as e:
+                        self.log.error("cb encode error for %s: %s", uid, _format_exc_brief(e))
+                        self._drive(self.pipe.run_on_error(state.ctx, e))
+                        err_resp = _make_error_response(uid, f"encode failed: {e}", headers=_merge_err_headers(state.ctx, e))
+                        self._queue_frame(err_resp.SerializeToString())
 
     # -- step thread --------------------------------------------------------
 
@@ -268,16 +282,20 @@ class CBLoop:
             # Client disconnect / server-side timeout evicted the pending
             # reply — stop generating for this uid.  Idempotent: an unknown
             # uid (already completed / never added) is a no-op.
-            if self.active.pop(payload, None) is not None:
-                self.log.info("cb sequence %s removed by server", payload)
+            state = self.active.pop(payload, None)
+            if state is not None:
+                with request_context(state.ctx.meta):
+                    self.log.info("cb sequence %s removed by server", payload)
         elif kind == "file_changed":
             # Same hot-reload contract as dispatch workers — run
             # on_file_changed and reply handled=true/false so the server does
             # not stall for file_changed_timeout (default 60s) and then
             # force-restart the version.
-            resp = _handle_file_changed(
-                self.lit_api, payload.uid, payload.file_changed, self.log,
-            )
+            meta = _meta_from_proto(payload.meta) if payload.HasField("meta") else None
+            with request_context(meta):
+                resp = _handle_file_changed(
+                    self.lit_api, payload.uid, payload.file_changed, self.log,
+                )
             self._queue_frame(resp.SerializeToString())
         elif kind == "frame":
             self._queue_frame(payload)

@@ -21,7 +21,13 @@ import zmq
 
 from lite_server.api import BidiStreamHandler, LitAPI
 from lite_server.callbacks import Callback
-from lite_server.context import Headers, RequestContext, RequestMeta
+from lite_server.context import (
+    Headers,
+    RequestContext,
+    RequestMeta,
+    current_request,
+    request_context,
+)
 from lite_server.pipeline import Pipeline
 from lite_server.response import Response as LiteResponse
 from lite_server.proto import (
@@ -4340,6 +4346,141 @@ class TestLevelPrefixFormatter:
         assert "/p/inference.py:278" in output, \
             f"expected pathname:lineno in: {output!r}"
         assert "ValueError" in output
+
+
+_TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+_TRACEPARENT = f"00-{_TRACE_ID}-00f067aa0ba902b7-01"
+
+
+def _log_record(level=logging.INFO, msg="hello", pathname="t.py", lineno=1):
+    return logging.LogRecord(
+        name="test", level=level, pathname=pathname, lineno=lineno,
+        msg=msg, args=(), exc_info=None,
+    )
+
+
+def _correlation_meta(request_id="req-1", traceparent=_TRACEPARENT):
+    return RequestMeta(
+        route="/predict",
+        headers=Headers({"traceparent": traceparent}),
+        client_ip="127.0.0.1",
+        request_id=request_id,
+        timestamp_ns=0,
+    )
+
+
+class TestLevelPrefixFormatterCorrelation:
+    """Formatter enriches records with the bound request identity while
+    keeping the [LEVEL] prefix at the start of every line."""
+
+    def test_bound_context_adds_ids(self):
+        fmt = inference._LevelPrefixFormatter()
+        with request_context(_correlation_meta()):
+            output = fmt.format(_log_record())
+        assert output.startswith("[INFO] t.py:1 hello")
+        assert "request_id=req-1" in output
+        assert f"trace_id={_TRACE_ID}" in output
+
+    def test_unbound_context_adds_nothing(self):
+        fmt = inference._LevelPrefixFormatter()
+        assert current_request() is None
+        output = fmt.format(_log_record())
+        assert output == "[INFO] t.py:1 hello"
+        assert "request_id=" not in output
+        assert "trace_id=" not in output
+
+    def test_request_id_only_when_trace_absent(self):
+        fmt = inference._LevelPrefixFormatter()
+        with request_context(_correlation_meta(traceparent="bogus")):
+            output = fmt.format(_log_record())
+        assert "request_id=req-1" in output
+        assert "trace_id=" not in output
+
+    def test_empty_ids_emit_no_fields(self):
+        fmt = inference._LevelPrefixFormatter()
+        with request_context(None):
+            output = fmt.format(_log_record())
+        assert output == "[INFO] t.py:1 hello"
+
+    def test_multiline_message_keeps_prefix_on_every_line(self):
+        fmt = inference._LevelPrefixFormatter()
+        with request_context(_correlation_meta()):
+            output = fmt.format(_log_record(level=logging.ERROR, msg="line1\nline2"))
+        lines = output.rstrip("\n").split("\n")
+        assert all(line.startswith("[ERROR]") for line in lines)
+        assert "request_id=req-1" in output
+
+    def test_exception_traceback_lines_keep_prefix(self):
+        fmt = inference._LevelPrefixFormatter()
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError:
+            record = logging.LogRecord(
+                name="test", level=logging.ERROR, pathname="t.py", lineno=1,
+                msg="failed\nsecond", args=(), exc_info=sys.exc_info(),
+            )
+        with request_context(_correlation_meta()):
+            output = fmt.format(record)
+        for line in output.rstrip("\n").split("\n"):
+            assert line.startswith("[ERROR]"), f"line not prefixed: {line!r}"
+        assert "request_id=req-1" in output
+
+
+class TestRequestContextBinding:
+    """Entry points bind the originating request for the scope of processing
+    and reset it afterwards."""
+
+    @pytest.mark.asyncio
+    async def test_unary_dispatch_binds_and_resets(self):
+        seen = {}
+
+        class API(LitAPI):
+            def predict(self, x):
+                snap = current_request()
+                seen["request_id"] = snap.request_id if snap else None
+                seen["trace_id"] = snap.trace_id if snap else None
+                return x
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="ctx-unary",
+            single=SingleRequest(data=b'{"x": 1}'),
+            meta=ProtoRequestMeta(
+                route="/predict", request_id="req-unary",
+                headers={"traceparent": _TRACEPARENT},
+            ),
+        )
+        await inference._handle_request_async(API(), req, socket, log)
+
+        assert seen == {"request_id": "req-unary", "trace_id": _TRACE_ID}
+        assert current_request() is None
+
+    @pytest.mark.asyncio
+    async def test_stream_open_binds_and_resets(self):
+        seen = {}
+
+        class API(LitAPI):
+            def predict(self, x):
+                snap = current_request()
+                seen["request_id"] = snap.request_id if snap else None
+                return x
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="ctx-stream",
+            stream=StreamRequest(
+                stream_id="ctx-s1",
+                open=StreamOpen(
+                    data=b"{}",
+                    meta=ProtoRequestMeta(
+                        route="/predict", request_id="req-stream"),
+                ),
+            ),
+        )
+        await inference._handle_stream_async(API(), req, socket, {}, log)
+
+        assert seen["request_id"] == "req-stream"
+        assert current_request() is None
 
 
 class TestSetupLogging:

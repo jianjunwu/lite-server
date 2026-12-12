@@ -8,7 +8,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from lite_server.context import Headers, RequestMeta, current_request, request_context
 from lite_server.server_proxy import ServerProxy, ServerProxyError
+
+_TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+_TRACEPARENT = f"00-{_TRACE_ID}-00f067aa0ba902b7-01"
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -19,6 +23,7 @@ class _Handler(BaseHTTPRequestHandler):
     metrics_text = ""
     metrics_status = 200
     requests: list = []
+    request_headers: list = []
     raw_models: bytes | None = None
 
     @classmethod
@@ -40,6 +45,7 @@ class _Handler(BaseHTTPRequestHandler):
         )
         cls.metrics_status = 200
         cls.requests = []
+        cls.request_headers = []
         cls.raw_models = None
 
     def _json(self, code: int, payload):
@@ -52,6 +58,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         type(self).requests.append(("GET", self.path, None))
+        type(self).request_headers.append(
+            {k.lower(): v for k, v in self.headers.items()})
         if self.path == "/v2/models" and type(self).raw_models is not None:
             data = type(self).raw_models
             self.send_response(type(self).models_status)
@@ -75,6 +83,8 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", 0))
         body = json.loads(self.rfile.read(length) or b"null")
         type(self).requests.append(("POST", self.path, body))
+        type(self).request_headers.append(
+            {k.lower(): v for k, v in self.headers.items()})
         if self.path.endswith("/infer"):
             self._json(type(self).infer_status, type(self).infer_response)
         else:
@@ -223,3 +233,69 @@ class TestRegistryProxyAudit:
         srv = ServerProxy.for_model(base_url, "pets", "1")
         with pytest.raises(ServerProxyError):
             srv.registry.list_loaded()
+
+
+def _bound_meta(request_id: str = "req-42",
+                headers: dict[str, str] | None = None) -> RequestMeta:
+    return RequestMeta(
+        route="/",
+        headers=Headers(headers or {
+            "traceparent": _TRACEPARENT,
+            "tracestate": "vendor=value",
+        }),
+        client_ip="127.0.0.1",
+        request_id=request_id,
+        timestamp_ns=0,
+    )
+
+
+class TestPropagationHeaders:
+    """Loopback calls forward the originating request's correlation identity
+    without changing the public ServerProxy API."""
+
+    def test_unbound_requests_send_no_correlation_headers(self, base_url):
+        assert current_request() is None
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        srv.registry.list_loaded()
+        headers = _Handler.request_headers[-1]
+        assert "traceparent" not in headers
+        assert "tracestate" not in headers
+        assert "x-request-id" not in headers
+        assert "x-client-request-id" not in headers
+
+    def test_json_get_forwards_correlation_headers(self, base_url):
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        with request_context(_bound_meta()):
+            srv.registry.list_loaded()
+        headers = _Handler.request_headers[-1]
+        assert headers["traceparent"] == _TRACEPARENT
+        assert headers["tracestate"] == "vendor=value"
+        assert headers["x-request-id"] == "req-42"
+        # The HTTP ingress adopts x-client-request-id as the request id.
+        assert headers["x-client-request-id"] == "req-42"
+
+    def test_text_get_forwards_correlation_headers(self, base_url):
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        with request_context(_bound_meta()):
+            srv.metrics.query("lite_server_uptime_seconds")
+        headers = _Handler.request_headers[-1]
+        assert headers["traceparent"] == _TRACEPARENT
+        assert headers["x-client-request-id"] == "req-42"
+
+    def test_empty_request_id_omits_id_headers_but_forwards_trace(self, base_url):
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        with request_context(_bound_meta(request_id="")):
+            srv.registry.list_loaded()
+        headers = _Handler.request_headers[-1]
+        assert "x-request-id" not in headers
+        assert "x-client-request-id" not in headers
+        assert headers["traceparent"] == _TRACEPARENT
+
+    @pytest.mark.asyncio
+    async def test_cross_model_inference_forwards_correlation_headers(self, base_url):
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        with request_context(_bound_meta()):
+            await srv.inference.infer("adder", {"input": 5})
+        headers = _Handler.request_headers[-1]
+        assert headers["traceparent"] == _TRACEPARENT
+        assert headers["x-client-request-id"] == "req-42"

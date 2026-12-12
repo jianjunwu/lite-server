@@ -26,7 +26,12 @@ import zmq
 from lite_server.api import LitAPI
 from lite_server.callbacks import load_callbacks
 from lite_server.chat import openai_capabilities
-from lite_server.context import Headers, RequestContext, RequestMeta
+from lite_server.context import (
+    Headers,
+    RequestContext,
+    RequestMeta,
+    current_request,
+)
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import (
     Pipeline,
@@ -79,7 +84,13 @@ def parse_args():
 
 
 class _LevelPrefixFormatter(logging.Formatter):
-    """Formatter that outputs [WARN] instead of [WARNING] to align with Rust stderr parser."""
+    """Formatter that outputs [WARN] instead of [WARNING] to align with Rust stderr parser.
+
+    When a request is bound (see ``lite_server.context.request_context``), the
+    message line is enriched with ``request_id=`` / ``trace_id=`` so worker
+    logs correlate with the originating request. The ``[LEVEL]`` prefix stays
+    on every line, including multi-line traceback lines.
+    """
 
     _LEVEL_MAP = {
         logging.DEBUG: "DEBUG",
@@ -92,6 +103,17 @@ class _LevelPrefixFormatter(logging.Formatter):
     def format(self, record):
         prefix = self._LEVEL_MAP.get(record.levelno, record.levelname)
         s = f"{record.pathname}:{record.lineno} {record.getMessage()}"
+        # Enrich the message line with the bound request identity. Empty ids
+        # are omitted so an unbound (or empty-meta) context adds no noise.
+        snapshot = current_request()
+        if snapshot is not None:
+            ids = []
+            if snapshot.request_id:
+                ids.append(f"request_id={snapshot.request_id}")
+            if snapshot.trace_id:
+                ids.append(f"trace_id={snapshot.trace_id}")
+            if ids:
+                s = f"{s} {' '.join(ids)}"
         if record.exc_info:
             if not record.exc_text:
                 record.exc_text = self.formatException(record.exc_info)

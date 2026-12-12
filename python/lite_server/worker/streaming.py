@@ -6,6 +6,7 @@ via its bottom re-export block.
 """
 
 import asyncio
+import functools
 import inspect
 import logging
 import time
@@ -13,7 +14,12 @@ from typing import Any, Callable
 
 from lite_server import _json
 from lite_server.api import LitAPI
-from lite_server.context import Headers, RequestContext, RequestMeta
+from lite_server.context import (
+    Headers,
+    RequestContext,
+    RequestMeta,
+    request_context,
+)
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import (
     Pipeline,
@@ -268,6 +274,20 @@ class _DecoupledSession:
         self.ctx = ctx
 
 
+def _bind_sender_context(method):
+    """Bind the decoupled session's request context around a sender call.
+
+    The model may push from a child task or a bare thread that did not inherit
+    the open handler's context; binding from the sender's own ctx keeps those
+    logs correlated regardless of where the push originates.
+    """
+    @functools.wraps(method)
+    async def _wrapped(self, *args, **kwargs):
+        with request_context(self._ctx.meta):
+            return await method(self, *args, **kwargs)
+    return _wrapped
+
+
 class _ResponseSender:
     """Concrete :class:`lite_server.api.ResponseSender` handed to
     ``predict_decoupled``. The model pushes via :meth:`send` and ends with
@@ -297,6 +317,7 @@ class _ResponseSender:
         # reported at close).
         self._chunk_count = 0
 
+    @_bind_sender_context
     async def send(self, obj: Any) -> None:
         if self.closed:
             return
@@ -353,6 +374,7 @@ class _ResponseSender:
         await self._socket.send(_make_stream_chunk(self._stream_id, serialize_body(body), is_final=False).SerializeToString())
         self._chunk_count += 1
 
+    @_bind_sender_context
     async def close(self) -> None:
         if self.closed:
             return
@@ -410,7 +432,9 @@ class _ResponseSender:
             return  # the model closed within the window
         self.closed = True
         self._active_streams.pop(self._stream_id, None)
-        asyncio.ensure_future(self._pipe.run_on_stream_close(self._ctx, "cancel"))
+        # Schedule inside the request context so the close hook's logs keep it.
+        with request_context(self._ctx.meta):
+            asyncio.ensure_future(self._pipe.run_on_stream_close(self._ctx, "cancel"))
 
 
 async def _close_bidi_quietly(on_close, ctx, stream_id, log) -> Any:
@@ -518,6 +542,28 @@ def _grace_ms(cancel) -> int:
     return 0
 
 
+def _stream_action_meta(stream_req: StreamRequest, active_streams: dict[str, Any]) -> RequestMeta:
+    """Correlation meta for one stream action.
+
+    ``open`` carries its own meta on the wire; later actions are bound to the
+    live session's ctx meta (bidi/decoupled). A uni-stream's entry is only the
+    consuming task, so those actions fall back to an empty meta — the task
+    itself was spawned with the open request's context.
+    """
+    if stream_req.WhichOneof("action") == "open":
+        open_req = stream_req.open
+        if open_req is not None and open_req.HasField("meta"):
+            return _meta_from_proto(open_req.meta)
+    else:
+        session = active_streams.get(stream_req.stream_id)
+        ctx = getattr(session, "ctx", None)
+        if isinstance(ctx, RequestContext):
+            return ctx.meta
+    return RequestMeta(
+        route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
+    )
+
+
 async def _handle_stream_async(
     lit_api: LitAPI,
     request: Request,
@@ -530,64 +576,68 @@ async def _handle_stream_async(
     stream_id = stream_req.stream_id
     action = stream_req.WhichOneof("action")
 
-    if action == "open":
-        await _handle_stream_open_async(lit_api, stream_req, socket, active_streams, log)
-    elif action == "chunk":
-        await _handle_stream_chunk_async(lit_api, stream_req, socket, active_streams, log)
-    elif action in ("close", "cancel"):
-        # Grace cancel (rolling-recycle eviction): do NOT pop/fire — the
-        # stream gets a window to wrap up and end itself with a normal Done.
-        # uni-stream: defer the task cancel; decoupled: flag sender.closing.
-        if action == "cancel" and _grace_ms(stream_req.cancel) > 0:
-            grace_ms = _grace_ms(stream_req.cancel)
-            reason = stream_req.cancel.reason or "recycle"
-            entry = active_streams.get(stream_id)
-            if isinstance(entry, _DecoupledSession):
-                entry.sender.cancel(reason=reason, grace_ms=grace_ms)
+    # Each action is a separate event on the receive loop; binding here scopes
+    # the correlation context to this stream only. Tasks created while
+    # handling "open" inherit a copy, so consume/push logs stay correlated.
+    with request_context(_stream_action_meta(stream_req, active_streams)):
+        if action == "open":
+            await _handle_stream_open_async(lit_api, stream_req, socket, active_streams, log)
+        elif action == "chunk":
+            await _handle_stream_chunk_async(lit_api, stream_req, socket, active_streams, log)
+        elif action in ("close", "cancel"):
+            # Grace cancel (rolling-recycle eviction): do NOT pop/fire — the
+            # stream gets a window to wrap up and end itself with a normal Done.
+            # uni-stream: defer the task cancel; decoupled: flag sender.closing.
+            if action == "cancel" and _grace_ms(stream_req.cancel) > 0:
+                grace_ms = _grace_ms(stream_req.cancel)
+                reason = stream_req.cancel.reason or "recycle"
+                entry = active_streams.get(stream_id)
+                if isinstance(entry, _DecoupledSession):
+                    entry.sender.cancel(reason=reason, grace_ms=grace_ms)
+                elif isinstance(entry, asyncio.Task):
+                    def _deferred_uni_cancel(sid=stream_id, task=entry):
+                        active_streams.pop(sid, None)
+                        task.cancel()
+                    asyncio.get_running_loop().call_later(
+                        grace_ms / 1000, _deferred_uni_cancel)
+                    log.info("uni-stream %s grace-cancel (%s, %dms)", stream_id, reason, grace_ms)
+                return
+            entry = active_streams.pop(stream_id, None)
+            pipe = _get_pipeline(lit_api)
+            if isinstance(entry, _BidiSession):
+                entry.closed = True  # terminal flag: in-flight chunk processing stops
+                on_close_output = await _close_bidi_quietly(
+                    entry.on_close, entry.ctx, stream_id, log
+                )
+                if action == "close":
+                    # Deliver on_close's return as a final chunk (symmetric with
+                    # on_open/on_chunk) before Done.  Encoding failures are
+                    # isolated — Done is still sent below; tokens_generated counts
+                    # only chunks actually emitted (encode failure → not counted).
+                    final_chunk = 0
+                    if on_close_output is not None and await _send_bidi_final_chunk(
+                        lit_api, entry.ctx, on_close_output, stream_id, socket, log
+                    ):
+                        final_chunk = 1
+                    # Per-stream chunk count = on_chunk outputs + final chunk.
+                    metrics = collect_metrics(lit_api, tokens_generated=entry.chunk_count + final_chunk)
+                    await socket.send(_make_stream_done(stream_id, metrics).SerializeToString())
+                    await pipe.run_on_stream_close(entry.ctx, "done")
+                else:  # cancel — on_close balanced, no terminal frame sent
+                    await pipe.run_on_stream_close(entry.ctx, "cancel")
             elif isinstance(entry, asyncio.Task):
-                def _deferred_uni_cancel(sid=stream_id, task=entry):
-                    active_streams.pop(sid, None)
-                    task.cancel()
-                asyncio.get_running_loop().call_later(
-                    grace_ms / 1000, _deferred_uni_cancel)
-                log.info("uni-stream %s grace-cancel (%s, %dms)", stream_id, reason, grace_ms)
-            return
-        entry = active_streams.pop(stream_id, None)
-        pipe = _get_pipeline(lit_api)
-        if isinstance(entry, _BidiSession):
-            entry.closed = True  # terminal flag: in-flight chunk processing stops
-            on_close_output = await _close_bidi_quietly(
-                entry.on_close, entry.ctx, stream_id, log
-            )
-            if action == "close":
-                # Deliver on_close's return as a final chunk (symmetric with
-                # on_open/on_chunk) before Done.  Encoding failures are
-                # isolated — Done is still sent below; tokens_generated counts
-                # only chunks actually emitted (encode failure → not counted).
-                final_chunk = 0
-                if on_close_output is not None and await _send_bidi_final_chunk(
-                    lit_api, entry.ctx, on_close_output, stream_id, socket, log
-                ):
-                    final_chunk = 1
-                # Per-stream chunk count = on_chunk outputs + final chunk.
-                metrics = collect_metrics(lit_api, tokens_generated=entry.chunk_count + final_chunk)
-                await socket.send(_make_stream_done(stream_id, metrics).SerializeToString())
-                await pipe.run_on_stream_close(entry.ctx, "done")
-            else:  # cancel — on_close balanced, no terminal frame sent
+                # Uni-stream cancel: on_stream_close("cancel") is driven inside the
+                # task's _consume_stream CancelledError handler.
+                entry.cancel()
+                try:
+                    await entry
+                except asyncio.CancelledError:
+                    pass
+            elif isinstance(entry, _DecoupledSession):
+                # Cooperative cancel — signal the sender so the model's push
+                # loop stops. No StreamDone on cancel (matches bidi/uni semantics).
+                entry.sender.cancel()
                 await pipe.run_on_stream_close(entry.ctx, "cancel")
-        elif isinstance(entry, asyncio.Task):
-            # Uni-stream cancel: on_stream_close("cancel") is driven inside the
-            # task's _consume_stream CancelledError handler.
-            entry.cancel()
-            try:
-                await entry
-            except asyncio.CancelledError:
-                pass
-        elif isinstance(entry, _DecoupledSession):
-            # Cooperative cancel — signal the sender so the model's push
-            # loop stops. No StreamDone on cancel (matches bidi/uni semantics).
-            entry.sender.cancel()
-            await pipe.run_on_stream_close(entry.ctx, "cancel")
 
 
 async def _consume_chat_stream(
