@@ -4125,6 +4125,63 @@ class TestMetricScopeIsolation:
         assert next_resp.metrics.HasField("output_tokens")
         assert next_resp.metrics.output_tokens == 9
 
+    @pytest.mark.asyncio
+    async def test_cancelled_decoupled_stream_usage_does_not_leak_into_next_request(self):
+        """A cancelled decoupled stream's usage lives in the session's metric
+        scope, which dies with the session; it must not surface on the next
+        request's response."""
+        class DecoupledUsageModel(LitAPI):
+            def __init__(self):
+                super().__init__()
+                self.reported = asyncio.Event()
+
+            async def predict_decoupled(self, data, sender):
+                # Usage reported while the session's scope is active. The
+                # session stays open (sender not closed) after this returns.
+                self.report_token_usage(input_tokens=11, output_tokens=5)
+                self.reported.set()
+
+            def predict(self, x):
+                self.report_token_usage(input_tokens=2, output_tokens=9)
+                return x
+
+        model = DecoupledUsageModel()
+        socket = AsyncMockSocket()
+        active: dict = {}
+        open_req = StreamRequest(
+            stream_id="leak-dec",
+            open=StreamOpen(data=b"{}", decoupled=True),
+        )
+        await inference._handle_stream_open_async(model, open_req, socket, active, log)
+        await asyncio.wait_for(model.reported.wait(), 5)
+        assert "leak-dec" in active
+
+        cancel_req = Request(stream=StreamRequest(
+            stream_id="leak-dec", cancel=StreamCancel(reason="client-gone"),
+        ))
+        await inference._handle_stream_async(model, cancel_req, socket, active, log)
+        assert "leak-dec" not in active
+        # Scoped reports never touch the per-worker fallback buffer.
+        assert model._reported_input_tokens is None
+        assert model._reported_output_tokens is None
+
+        await inference._handle_request_async(
+            model,
+            Request(uid="after-dec", single=SingleRequest(data=b"{}")),
+            socket,
+            log,
+        )
+        next_resp = None
+        for raw in socket._msgs:
+            resp = Response()
+            resp.ParseFromString(raw)
+            if resp.uid == "after-dec":
+                next_resp = resp
+        assert next_resp is not None
+        assert next_resp.HasField("metrics")
+        assert next_resp.metrics.input_tokens == 2
+        assert next_resp.metrics.output_tokens == 9
+
 
 # ---------------------------------------------------------------------------
 # Bidirectional streaming
