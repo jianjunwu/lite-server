@@ -4679,6 +4679,27 @@ class TestLevelPrefixFormatter:
         assert "/p/inference.py:278" in output, \
             f"expected pathname:lineno in: {output!r}"
 
+    def test_format_exc_full_uses_the_passed_exception_outside_except(self):
+        """Collected batch exceptions are formatted outside any except block;
+        the function must render their traceback, not "NoneType: None"."""
+        from lite_server.worker.common import _format_exc_full
+
+        try:
+            raise RuntimeError("collected boom")
+        except RuntimeError as captured:
+            exc = captured
+
+        text = _format_exc_full(exc)
+        assert "RuntimeError: collected boom" in text
+        assert "NoneType: None" not in text
+        assert "Traceback" in text
+
+    def test_format_exc_full_falls_back_without_a_traceback(self):
+        from lite_server.worker.common import _format_exc_full
+
+        text = _format_exc_full(ValueError("plain"))
+        assert text == "ValueError: plain"
+
     def test_format_exc_text_already_set_includes_location(self):
         """When record.exc_text is pre-set, output still includes pathname:lineno."""
         fmt = inference._LevelPrefixFormatter()

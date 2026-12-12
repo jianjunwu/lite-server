@@ -172,7 +172,15 @@ def _format_exc_full(exc: BaseException, limit: int = 8192) -> str:
     flood the log pipeline.
     """
     try:
-        text = traceback.format_exc()
+        # Format the exception passed in, not the one currently being handled:
+        # collected failures (asyncio.gather with return_exceptions=True) are
+        # formatted outside any except block, where format_exc() renders
+        # "NoneType: None" and loses the diagnostic.
+        if exc.__traceback__ is not None:
+            text = "".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__))
+        else:
+            text = "".join(traceback.format_exception_only(type(exc), exc))
     except Exception:  # pragma: no cover - traceback formatting is robust
         text = f"{type(exc).__name__}: {exc}"
     text = text.rstrip("\n")
