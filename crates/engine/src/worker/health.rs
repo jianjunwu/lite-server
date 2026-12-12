@@ -399,7 +399,23 @@ impl WorkerManager {
                 sync_grpc_health(&registry, &grpc_health).await;
             }
         });
-        self.status_coordinators.write().await.insert(key, handle);
+        self.replace_status_coordinator(key, handle).await;
+    }
+
+    /// Install a coordinator handle, aborting and returning any handle it
+    /// replaces. A plain `insert` would overwrite (and detach) a live task,
+    /// leaking it past the unload that should have stopped it.
+    async fn replace_status_coordinator(
+        &self,
+        key: String,
+        handle: tokio::task::JoinHandle<()>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let mut coordinators = self.status_coordinators.write().await;
+        let previous = coordinators.insert(key, handle);
+        if let Some(previous) = &previous {
+            previous.abort();
+        }
+        previous
     }
 
     /// Stop the status coordinator for a model version (on unload).
@@ -933,5 +949,75 @@ mod tests {
             "the serving-state gauge must be written whether or not gRPC health is running"
         );
         crate::metrics::prometheus::remove_model_ready(MODEL, "1");
+    }
+
+    /// A repeated start (a load racing a stale coordinator, or a reload)
+    /// must abort the old task instead of overwriting the map entry and
+    /// leaking the task forever.
+    #[tokio::test]
+    async fn start_status_coordinator_aborts_previous_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let registry = Arc::new(ModelRegistry::new());
+        registry
+            .register(
+                "coord_replace",
+                "1",
+                crate::config::ModelConfig::default(),
+                ModelType::LitAPI,
+                std::env::temp_dir(),
+            )
+            .unwrap();
+        registry.mark_ready("coord_replace", "1").unwrap();
+        let wm = Arc::new(WorkerManager::new(
+            registry,
+            std::path::PathBuf::new(),
+            Arc::new(crate::inference_queue::InferenceQueue::new()),
+            "warn".to_string(),
+            Arc::new(crate::callback::CallbackRunner::new()),
+        ));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        // The flag is constructed inside the task body, so wait until the
+        // task actually started before replacing it. Aborting a task that was
+        // never polled would drop only its captured variables, never the flag.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let old = tokio::spawn({
+            let dropped = dropped.clone();
+            async move {
+                let _flag = DropFlag(dropped);
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+            }
+        });
+        started_rx
+            .await
+            .expect("the old coordinator task must start");
+        wm.status_coordinators
+            .write()
+            .await
+            .insert(model_version_key("coord_replace", "1"), old);
+
+        wm.start_status_coordinator("coord_replace", "1", Duration::from_secs(3600))
+            .await;
+
+        // Abort is observed asynchronously, but the future (and its flag
+        // guard) is dropped as soon as the task is cancelled.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "start_status_coordinator must abort the previously registered task"
+        );
+        wm.stop_status_coordinator("coord_replace", "1").await;
     }
 }

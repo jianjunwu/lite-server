@@ -1158,7 +1158,7 @@ async fn kserve_mapped_priorities_queue_behind_default_traffic() {
 async fn rolling_recycle_records_counter_and_signals_respawn() {
     let transport = Arc::new(FakeTransport::default());
     let mut dispatch = test_dispatch(vec![transport], "recycle_metric");
-    let (tx, mut rx) = mpsc::channel(1);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     dispatch.respawn_tx = Some(tx);
     let dispatch = Arc::new(dispatch);
     let counter = || {

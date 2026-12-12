@@ -418,10 +418,16 @@ impl ModelRegistry {
     /// original load timestamp. Clears any prior `last_failure` — a
     /// successful (re)load resolves the failure reason.
     ///
+    /// `Unloading` and `Failed` are torn-down states: a stale load completing
+    /// its warmup must not resurrect them. Those transitions are rejected
+    /// instead of silently flipping the version back to serving.
+    ///
     /// # Errors
     ///
-    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
-    /// [`AppError::VersionNotFound`] when the version is not loaded.
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry,
+    /// [`AppError::VersionNotFound`] when the version is not loaded, and
+    /// [`AppError::Internal`] when the version is already torn down
+    /// (`Unloading`/`Failed`).
     pub fn mark_ready(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         let mut entry = self
             .models
@@ -431,6 +437,7 @@ impl ModelRegistry {
             .versions
             .get_mut(version)
             .ok_or_else(|| AppError::version_not_found(model_name, version))?;
+        ensure_load_completion_allowed(model_name, version, mv.status)?;
         mv.status = VersionStatus::Ready;
         mv.last_failure = None;
         if mv.loaded_at.is_none() {
@@ -444,10 +451,16 @@ impl ModelRegistry {
     /// exclude this state. Idempotent re-entry preserves `loaded_at` (it is
     /// stamped at `Ready`, not here).
     ///
+    /// `Unloading` and `Failed` are torn-down states and are rejected, so a
+    /// stale load cannot re-enter warmup for a version another path disposed
+    /// of.
+    ///
     /// # Errors
     ///
-    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
-    /// [`AppError::VersionNotFound`] when the version is not loaded.
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry,
+    /// [`AppError::VersionNotFound`] when the version is not loaded, and
+    /// [`AppError::Internal`] when the version is already torn down
+    /// (`Unloading`/`Failed`).
     pub fn mark_warming_up(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         let mut entry = self
             .models
@@ -457,6 +470,7 @@ impl ModelRegistry {
             .versions
             .get_mut(version)
             .ok_or_else(|| AppError::version_not_found(model_name, version))?;
+        ensure_load_completion_allowed(model_name, version, mv.status)?;
         mv.status = VersionStatus::WarmingUp;
         Ok(())
     }
@@ -711,6 +725,20 @@ impl ModelRegistry {
         }
     }
 
+    /// The capability intersection currently recorded for a loaded version.
+    /// A replacement worker must narrow this set, never replace it.
+    pub fn capabilities(
+        &self,
+        model_name: &str,
+        version: &str,
+    ) -> Option<crate::domain::CapabilitySet> {
+        self.models
+            .get(model_name)?
+            .versions
+            .get(version)?
+            .capabilities
+    }
+
     /// Record the tensor metadata one of a version's workers advertised at
     /// handshake.
     ///
@@ -817,6 +845,23 @@ impl Default for ModelRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Reject a load-completion transition for a version that has been torn
+/// down. `Unloading` means the teardown is in flight; `Failed` is the
+/// terminal load/warmup state that only a fresh register may replace. Both
+/// are non-serving, so a late load must fail rather than resurrect them.
+fn ensure_load_completion_allowed(
+    model_name: &str,
+    version: &str,
+    status: VersionStatus,
+) -> Result<(), AppError> {
+    if matches!(status, VersionStatus::Unloading | VersionStatus::Failed) {
+        return Err(AppError::Internal(format!(
+            "cannot complete load of {model_name}/{version}: version is {status:?}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

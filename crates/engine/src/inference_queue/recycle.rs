@@ -99,7 +99,7 @@ pub(super) async fn recycle_worker(
         graceful: true,
         delayed: false,
     };
-    if tx.send(signal).await.is_err() {
+    if tx.send(signal).is_err() {
         // The listener is gone (shutdown or manager drop): no replacement
         // will ever start. Drop the claim so waiters stop deferring and fail
         // fast instead of polling until the replacement window expires.

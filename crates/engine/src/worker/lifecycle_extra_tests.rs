@@ -109,3 +109,43 @@ fn test_force_unload_version_cleans_registry_and_is_idempotent() {
         let _ = wm.unload_model("order", Some("1")).await;
         let _ = std::fs::remove_dir_all(&repo);
     }
+
+    /// The per-(model, version) lifecycle lock must admit exactly one holder
+    /// at a time, while a different version of the same model stays
+    /// independent.
+    #[tokio::test]
+    async fn lifecycle_lock_serializes_the_same_version_only() {
+        let wm = Arc::new(WorkerManager::new(
+            Arc::new(ModelRegistry::new()),
+            std::path::PathBuf::new(),
+            Arc::new(InferenceQueue::new()),
+            "debug".to_string(),
+            Arc::new(CallbackRunner::new()),
+        ));
+
+        let guard = wm.lock_lifecycle("m", "1").await;
+        let wm_queued = wm.clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_queued = entered.clone();
+        let queued = tokio::spawn(async move {
+            let _guard = wm_queued.lock_lifecycle("m", "1").await;
+            entered_queued.notify_one();
+        });
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), entered.notified())
+                .await
+                .is_err(),
+            "a second holder entered the same (model, version) critical section"
+        );
+
+        let _other_version = tokio::time::timeout(Duration::from_secs(1), wm.lock_lifecycle("m", "2"))
+            .await
+            .expect("a different version is a different lifecycle scope");
+
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("the queued holder must acquire after the first releases");
+        queued.await.unwrap();
+    }

@@ -57,9 +57,14 @@ pub struct WorkerManager {
     // model_version_key; upserted at worker handshake, cleared on unload.
     route_table: Arc<RwLock<HashMap<String, Vec<RouteDecl>>>>,
 
-    // Respawn channel for health-check-kill / rolling-recycle worker restarts
-    respawn_tx: mpsc::Sender<RespawnSignal>,
-    respawn_rx: tokio::sync::Mutex<Option<mpsc::Receiver<RespawnSignal>>>,
+    // Respawn channel for health-check-kill / rolling-recycle worker restarts.
+    // Unbounded: a mass crash (OOM, node eviction) can enqueue one signal per
+    // worker slot before the serial listener drains any, and a dropped signal
+    // leaves that slot dead forever when health-kill escalation is disabled.
+    // The live signal count is bounded by the number of worker slots, so the
+    // queue cannot grow without bound.
+    respawn_tx: mpsc::UnboundedSender<RespawnSignal>,
+    respawn_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<RespawnSignal>>>,
     // Bounded respawn-retry bookkeeping: (model, version, worker_id) → number
     // of retries scheduled since the last successful replacement start.
     // Lives here rather than on RespawnSignal so the signal's public shape
@@ -77,6 +82,21 @@ pub struct WorkerManager {
     // initial-load monitor site (which only has `&self`) build the
     // event-driven status refresh closure.
     self_weak: std::sync::OnceLock<std::sync::Weak<WorkerManager>>,
+    // Serializes load/unload/reload for one (model, version) so a warmup or
+    // registration phase cannot interleave with a concurrent teardown of the
+    // same generation. Keyed separately from the upload/admin op locks: those
+    // may be held across a call into this manager (delete_version holds the
+    // version op lock while unloading), so reusing them here would deadlock.
+    // The lock map only grows; every entry is a single uncontended mutex once
+    // the lifecycle call returns.
+    lifecycle_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    // Serializes load/reload for one model. Those paths hold a version
+    // lifecycle lock while evicting another version of the same model (LRU
+    // `max_loaded_versions`), so two concurrent loads of different versions
+    // could otherwise wait on each other's version locks. Acquired before the
+    // per-version lock; unload only takes the version lock, so there is no
+    // reverse edge.
+    model_lifecycle_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     // Log level passed to Python workers
     log_level: String,
     // Interpreter used to spawn Python workers. Resolved once at construction
@@ -174,11 +194,7 @@ impl WorkerManager {
         // configured path verbatim made the two spellings differ and the
         // suppression never fired.
         let repo_path = crate::config::resolve_repo_path(repo_path);
-        // Sized for a burst of simultaneous worker deaths: the crash handler
-        // uses try_send so a full queue drops restart signals, and a mass
-        // crash (OOM, node eviction) would otherwise strand slots until the
-        // next restart path noticed them.
-        let (respawn_tx, respawn_rx) = mpsc::channel::<RespawnSignal>(64);
+        let (respawn_tx, respawn_rx) = mpsc::unbounded_channel::<RespawnSignal>();
         Self {
             registry,
             repo_path,
@@ -193,6 +209,8 @@ impl WorkerManager {
             crash_restart_state: std::sync::Mutex::new(HashMap::new()),
             crash_restart_window: std::sync::Mutex::new(std::collections::VecDeque::new()),
             self_weak: std::sync::OnceLock::new(),
+            lifecycle_locks: std::sync::Mutex::new(HashMap::new()),
+            model_lifecycle_locks: std::sync::Mutex::new(HashMap::new()),
             log_level,
             python_interpreter: crate::worker::interpreter::resolve_python_interpreter().into(),
             launcher: Arc::new(ProcessLauncher),

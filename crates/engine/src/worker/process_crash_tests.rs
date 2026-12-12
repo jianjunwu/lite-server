@@ -144,7 +144,7 @@ async fn crash_enqueues_restart_and_refreshes_only_for_current_occupant() {
     let outlier = Arc::new(crate::inference_queue::OutlierState::new(1));
 
     // Stale pid: neither refresh nor a restart signal may fire.
-    let (stale_tx, mut stale_rx) = tokio::sync::mpsc::channel(4);
+    let (stale_tx, mut stale_rx) = tokio::sync::mpsc::unbounded_channel();
     let stale_refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stale_refreshes_c = stale_refreshes.clone();
     let stale_handler = crash_exit_handler(
@@ -175,7 +175,7 @@ async fn crash_enqueues_restart_and_refreshes_only_for_current_occupant() {
     assert!(!outlier.is_dead(0));
 
     // Current occupant: both side effects fire.
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let refreshes_c = refreshes.clone();
     let handler = crash_exit_handler(
@@ -212,7 +212,7 @@ async fn crash_enqueues_restart_and_refreshes_only_for_current_occupant() {
 async fn reclassified_stale_stop_does_not_auto_respawn() {
     let outlier = Arc::new(crate::inference_queue::OutlierState::new(1));
     let registry = Arc::new(crate::registry::ModelRegistry::new());
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handler = crash_exit_handler_with_grace(
         None,
         Some(outlier.clone()),

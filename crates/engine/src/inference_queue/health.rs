@@ -45,7 +45,7 @@ pub(super) async fn health_checker(
     version: String,
     kill_threshold: usize,
     kill_slow_interval: Duration,
-    respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+    respawn_tx: Option<mpsc::UnboundedSender<RespawnSignal>>,
 ) {
     let uid_prefix = format!("health-{}-{}", model_name, version);
     loop {
@@ -145,7 +145,7 @@ pub(super) async fn escalate_to_kill(
     idx: usize,
     kill_threshold: usize,
     kill_slow_interval: Duration,
-    respawn_tx: &Option<mpsc::Sender<RespawnSignal>>,
+    respawn_tx: &Option<mpsc::UnboundedSender<RespawnSignal>>,
     model_name: &str,
     version: &str,
 ) {
@@ -194,16 +194,16 @@ pub(super) async fn escalate_to_kill(
             "Health probe failures reached kill threshold, respawning worker"
         );
     }
-    let _ = tx
-        .send(RespawnSignal {
-            model_name: model_name.to_string(),
-            version: version.to_string(),
-            worker_id: idx as u32,
-            reason: "health_check",
-            graceful: false,
-            delayed: false,
-        })
-        .await;
+    // Fails only when the respawn listener is gone (manager dropping), which
+    // means no replacement can be launched anyway.
+    let _ = tx.send(RespawnSignal {
+        model_name: model_name.to_string(),
+        version: version.to_string(),
+        worker_id: idx as u32,
+        reason: "health_check",
+        graceful: false,
+        delayed: false,
+    });
     outlier.record_kill(idx);
     // Throttle re-sends while the respawn is in flight: the replacement must
     // accumulate kill_threshold fresh failures before the next escalation.

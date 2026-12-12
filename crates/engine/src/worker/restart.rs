@@ -6,7 +6,7 @@ use crate::inference_queue::{model_version_key, RespawnSignal};
 use crate::registry::types::VersionStatus;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::info;
 
 /// Side effects the crash handler may trigger beyond its local bookkeeping.
 /// Assembled at the monitor construction site. `refresh_status` re-derives the
@@ -14,7 +14,7 @@ use tracing::{info, warn};
 /// may be disabled); `respawn_tx` enqueues the delayed crash-restart path.
 #[derive(Default)]
 pub(crate) struct CrashRecovery {
-    pub respawn_tx: Option<tokio::sync::mpsc::Sender<RespawnSignal>>,
+    pub respawn_tx: Option<tokio::sync::mpsc::UnboundedSender<RespawnSignal>>,
     pub refresh_status: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -213,18 +213,21 @@ impl WorkerManager {
                 // the version's outlier state is gone with the generation).
                 return;
             }
-            if let Err(e) = wm.respawn_tx.try_send(RespawnSignal {
-                model_name,
-                version,
-                worker_id,
-                reason: "crash",
-                graceful: false,
-                delayed: true,
-            }) {
-                warn!(
+            // Only fails when the listener is gone (manager dropping), which
+            // is exactly the case where no respawn can happen.
+            if wm
+                .respawn_tx
+                .send(RespawnSignal {
+                    model_name,
+                    version,
                     worker_id,
-                    "Crash restart signal dropped: respawn channel is full ({e})"
-                );
+                    reason: "crash",
+                    graceful: false,
+                    delayed: true,
+                })
+                .is_err()
+            {
+                tracing::debug!(worker_id, "Crash restart signal dropped: listener closed");
             }
         });
     }

@@ -89,6 +89,11 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
+// Respawn liveness/capability guards (kept in a child module so this file
+// stays under the size ratchet).
+mod respawn_guard;
+use respawn_guard::{is_retryable_respawn_error, respawn_retry_delay};
+
 // ===== stderr capture (crash diagnostics) =====
 
 /// Trailing stderr lines folded into the crash message. Python tracebacks put
@@ -228,28 +233,6 @@ pub(super) fn emit_stderr_line(
 const RESPAWN_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const RESPAWN_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
-
-/// Spawn/handshake failures are allowed to be transient. `Internal` covers
-/// the stale-signal drop and JSON handshake corruption — deterministic, so
-/// retrying only burns the budget.
-fn is_retryable_respawn_error(err: &AppError) -> bool {
-    matches!(
-        err,
-        AppError::InferenceTimeout(_)
-            | AppError::WorkerCrashed(_)
-            | AppError::Io(_)
-            | AppError::Backend(_)
-    )
-}
-
-/// Delay before retry `attempt` (1-based), or `None` when the error is
-/// permanent or `max_retries` is exhausted (0 disables retrying).
-fn respawn_retry_delay(err: &AppError, attempt: u32, max_retries: u32) -> Option<Duration> {
-    if attempt == 0 || attempt > max_retries || !is_retryable_respawn_error(err) {
-        return None;
-    }
-    Some(RESPAWN_RETRY_BASE_DELAY * 2u32.pow(attempt - 1))
-}
 
 /// Build the diagnosis attached to a startup timeout: the replacement's
 /// bounded stderr tail plus whatever partial ready line it had written (a
@@ -430,8 +413,10 @@ pub(crate) fn crash_exit_handler_with_grace(
         // crash-restart loop, which would ping-pong stop messages forever.
         if !reclassified_clean && matches!(kind, WorkerExitKind::Crash) {
             if let Some(tx) = &recovery.respawn_tx {
+                // Only fails when the listener is gone (manager dropping):
+                // the channel is unbounded so a mass crash cannot overflow it.
                 if tx
-                    .try_send(RespawnSignal {
+                    .send(RespawnSignal {
                         model_name: model_name.clone(),
                         version: version.clone(),
                         worker_id,
@@ -441,9 +426,9 @@ pub(crate) fn crash_exit_handler_with_grace(
                     })
                     .is_err()
                 {
-                    warn!(
+                    tracing::debug!(
                         model = %model_name, version = %version, worker_id,
-                        "Crash restart signal dropped: respawn channel is full"
+                        "Crash restart signal dropped: listener closed"
                     );
                 }
             }
@@ -851,78 +836,21 @@ impl WorkerManager {
                     .remove(&(model_name, version, worker_id));
                 return;
             }
-            let _ = wm
-                .respawn_tx
-                .send(RespawnSignal {
-                    model_name,
-                    version,
-                    worker_id,
-                    reason,
-                    // The old process is already gone, so the retry is a plain
-                    // kill respawn, not a graceful recycle. Non-graceful also
-                    // re-checks the recycling claim, so a retry can never race
-                    // a fresh rolling recycle of the same slot. `delayed`
-                    // marks a re-send, so a crash-reason retry is not
-                    // backoff-scheduled a second time.
-                    graceful: false,
-                    delayed: true,
-                })
-                .await;
+            let _ = wm.respawn_tx.send(RespawnSignal {
+                model_name,
+                version,
+                worker_id,
+                reason,
+                // The old process is already gone, so the retry is a plain
+                // kill respawn, not a graceful recycle. Non-graceful also
+                // re-checks the recycling claim, so a retry can never race
+                // a fresh rolling recycle of the same slot. `delayed`
+                // marks a re-send, so a crash-reason retry is not
+                // backoff-scheduled a second time.
+                graceful: false,
+                delayed: true,
+            });
         });
-    }
-
-    /// Clear the retry streak after a successful respawn of the slot.
-    fn clear_respawn_retry(&self, signal: &RespawnSignal) {
-        self.respawn_retries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(
-                signal.model_name.clone(),
-                signal.version.clone(),
-                signal.worker_id,
-            ));
-    }
-
-    /// Derive the version state to leave behind when THIS slot's spawn fails,
-    /// from the worker facts AT CALL TIME (see the spawn-site comment). Sync —
-    /// `try_read`, never await — because the failure callers are
-    /// `inspect_err` closures that cannot await. A contended outlier lock
-    /// degrades to "no outlier state", i.e. registry siblings count as usable:
-    /// the safe direction (`Impaired`, still serving) rather than a spurious
-    /// `Degraded` that takes a healthy model out of service.
-    fn derive_spawn_failure_status(
-        &self,
-        model_name: &str,
-        version: &str,
-        worker_id: u32,
-    ) -> VersionStatus {
-        let key = model_version_key(model_name, version);
-        let outlier = self
-            .outlier_states
-            .try_read()
-            .ok()
-            .and_then(|guard| guard.get(&key).cloned());
-        let siblings_usable = self
-            .registry
-            .get(model_name, Some(version))
-            .map(|mv| {
-                mv.workers
-                    .iter()
-                    .filter(|w| w.worker_id.as_u32() != worker_id)
-                    .filter(|w| {
-                        outlier
-                            .as_deref()
-                            .map(|o| o.is_usable(w.worker_id.as_u32() as usize))
-                            .unwrap_or(true)
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        if siblings_usable > 0 {
-            VersionStatus::Impaired
-        } else {
-            VersionStatus::Degraded
-        }
     }
 
     async fn respawn_worker_inner(
@@ -934,6 +862,15 @@ impl WorkerManager {
         graceful: bool,
     ) -> Result<(), AppError> {
         let key = model_version_key(model_name, version);
+
+        // A signal can wait behind the serial listener while the version is
+        // unloaded/reloaded. Tearing a non-serving generation's state down
+        // belongs to the unload path; the old process is already being reaped
+        // there. Treat this as a successful no-op instead of a respawn failure
+        // (which would schedule a retry against the dead generation).
+        if !respawn_guard::check_respawn_target(self, model_name, version, worker_id, reason)? {
+            return Ok(());
+        }
 
         // Get config from registry
         let model_version = self
@@ -1257,9 +1194,6 @@ impl WorkerManager {
             startup_started.elapsed().as_secs_f64(),
         );
 
-        self.registry
-            .set_capabilities(model_name, version, startup.capabilities);
-
         // An unload landing mid-respawn already
         // tore this version down (registry entry gone, metrics purged,
         // routes removed) — registering metrics/policies/routes now would
@@ -1268,13 +1202,27 @@ impl WorkerManager {
         // a same-key reload). The load path has the aliveness guard;
         // respawn needs the same. Bail — the child self-heals: shutdown_tx
         // drops with this scope and the monitor SIGKILLs it.
-        if self.registry.get(model_name, Some(version)).is_none()
-            || self.shutdown_token.is_cancelled()
-        {
+        if !respawn_guard::respawn_target_alive(
+            &self.registry,
+            &self.shutdown_token,
+            model_name,
+            version,
+        ) {
             return Err(AppError::Internal(format!(
                 "respawn of {model_name} {version} aborted: torn down concurrently"
             )));
         }
+
+        // The version's capability set is the intersection across its pool.
+        // Intersect the replacement's declaration with the current set so a
+        // replacement running a newer/wider worker build cannot advertise a
+        // capability its siblings lack.
+        let capabilities = respawn_guard::intersect_respawn_capabilities(
+            self.registry.capabilities(model_name, version),
+            startup.capabilities,
+        );
+        self.registry
+            .set_capabilities(model_name, version, capabilities);
 
         // Register custom metrics from Python worker (gated by
         // features.custom_metrics; recording no-ops on unregistered ids).
@@ -1294,9 +1242,13 @@ impl WorkerManager {
         self.registry
             .set_policies(model_name, version, policies_from_config(&model_config));
 
-        // Register custom @route declarations (phase 2)
-        self.upsert_routes(model_name, version, startup.custom_routes)
-            .await;
+        // Register custom @route declarations (phase 2). The liveness check
+        // runs under the route-table write lock: an unload flips the status
+        // before it removes routes, so either this insert lands before the
+        // removal (and is removed with the generation) or the check sees the
+        // torn-down status and leaves the map untouched.
+        respawn_guard::register_respawn_routes(self, model_name, version, startup.custom_routes)
+            .await?;
 
         info!(
             "Worker {} for {} v{} respawned (pid={:?})",
@@ -1606,6 +1558,7 @@ impl WorkerManager {
 
 #[cfg(test)]
 mod tests {
+    use super::respawn_guard::{intersect_respawn_capabilities, respawn_target_alive};
     use super::*;
     use crate::worker::launch::WorkerLaunchSpec;
     use std::ffi::OsString;
@@ -1702,17 +1655,14 @@ mod tests {
         let metric = crate::metrics::prometheus::WORKER_RESPAWN_FAILURES_TOTAL
             .with_label_values(&["m-shutdown-drop", "1", "health_check"]);
         let before = metric.get();
-        let _ = wm
-            .respawn_tx
-            .send(crate::inference_queue::RespawnSignal {
-                model_name: "m-shutdown-drop".to_string(),
-                version: "1".to_string(),
-                worker_id: 0,
-                reason: "health_check",
-                graceful: false,
-                delayed: false,
-            })
-            .await;
+        let _ = wm.respawn_tx.send(crate::inference_queue::RespawnSignal {
+            model_name: "m-shutdown-drop".to_string(),
+            version: "1".to_string(),
+            worker_id: 0,
+            reason: "health_check",
+            graceful: false,
+            delayed: false,
+        });
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             metric.get(),
@@ -1992,6 +1942,44 @@ mod tests {
             cb,
         );
         (wm, registry)
+    }
+
+    /// The respawn channel must never drop a recovery signal: a mass crash
+    /// (OOM, node eviction) can enqueue far more than any fixed capacity
+    /// before the serial listener drains one. Unbounded is safe because the
+    /// number of live signals is bounded by the worker slots.
+    #[tokio::test]
+    async fn respawn_signals_are_lossless_without_a_draining_consumer() {
+        let (wm, _registry) = test_worker_manager();
+        let mut rx = wm
+            .respawn_rx
+            .lock()
+            .await
+            .take()
+            .expect("a fresh manager owns the receiver");
+
+        let expected = 128usize;
+        for i in 0..expected {
+            wm.respawn_tx
+                .send(RespawnSignal {
+                    model_name: "mass_crash".to_string(),
+                    version: "1".to_string(),
+                    worker_id: i as u32,
+                    reason: "crash",
+                    graceful: false,
+                    delayed: false,
+                })
+                .unwrap_or_else(|e| panic!("signal {i} dropped: {e}"));
+        }
+
+        let mut received = 0;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(
+            received, expected,
+            "every crash signal must survive until the consumer drains the channel"
+        );
     }
 
     /// A spawn/handshake failure during load must count a load failure —
@@ -2369,7 +2357,6 @@ mod tests {
                 graceful: false,
                 delayed: false,
             })
-            .await
             .unwrap();
 
         let expected = 1.0 + 2.0; // initial failure + respawn_max_retries

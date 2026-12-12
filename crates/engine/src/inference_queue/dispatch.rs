@@ -28,7 +28,7 @@ pub(super) struct BatchDispatch {
     pub(super) version: String,
     /// Recycle + health-kill escalation channel. None (tests) disables
     /// triggering — never eject a slot no one can respawn.
-    pub(super) respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+    pub(super) respawn_tx: Option<mpsc::UnboundedSender<RespawnSignal>>,
     pub(super) budgets: Vec<WorkerBudget>,
     /// Bound for the recycle drain-wait: request_timeout when set (each
     /// in-flight batch is bounded by it), else worker_kill_timeout. Not a
@@ -573,6 +573,26 @@ pub(super) async fn do_send_batch(
                     Ok(worker_idx)
                 }
                 Some(pb::response::Payload::Single(single_resp)) => {
+                    // A worker that answers an N-item batch with a single
+                    // response has violated the batch contract. Popping one
+                    // item would silently deliver another item's response and
+                    // drop the rest, so reject the whole reply: the items stay
+                    // in the batch for a retry and the worker is scored.
+                    if batch.len() > 1 {
+                        inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+                        update_worker_saturation(model_name, version, inflight);
+                        if outlier.record_error(worker_idx) {
+                            prometheus::inc_worker_ejection(model_name, version);
+                        }
+                        return Err(BatchError {
+                            worker_idx: Some(worker_idx),
+                            code: "Error".to_string(),
+                            message: "worker answered a multi-item batch with a single response"
+                                .to_string(),
+                            retryable: true,
+                            single: None,
+                        });
+                    }
                     let is_error =
                         crate::worker::protocol::status_is_error(single_resp.status.as_ref());
                     if is_error && (400..500).contains(&single_resp.status_code) {

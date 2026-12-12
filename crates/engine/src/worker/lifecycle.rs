@@ -28,6 +28,10 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
+// Lifecycle serialization + post-warmup completion guard (kept in a child
+// module so this file stays under the size ratchet).
+mod locks;
+
 /// May phase-2 registration continue for this version? False once
 /// a concurrent unload removed the registry entry or flipped its status out
 /// of Loading, or shutdown was requested — continuing would re-create
@@ -544,7 +548,28 @@ impl WorkerManager {
     /// registration, and spawn/handshake/warmup failures (for example
     /// [`AppError::Internal`], [`AppError::Io`], [`AppError::Backend`],
     /// [`AppError::WorkerCrashed`], [`AppError::InferenceTimeout`]).
+    /// # Errors
+    ///
+    /// Returns [`AppError::Config`] for invalid tunables or a rejected
+    /// capability gate, [`AppError::ModelNotFound`] when the model directory
+    /// is absent, and the spawn/handshake/warmup error when the model cannot
+    /// be brought to `Ready`.
     pub async fn load_model(
+        &self,
+        model_name: &str,
+        version: &str,
+        config: &ModelConfig,
+    ) -> Result<(), AppError> {
+        // Lock order: model lifecycle lock, then version lifecycle lock. The
+        // load may evict another version of this model (LRU), which takes that
+        // version's lock; the model lock keeps two simultaneous loads of
+        // different versions from waiting on each other's version locks.
+        let _model_guard = self.lock_model_lifecycle(model_name).await;
+        let _guard = self.lock_lifecycle(model_name, version).await;
+        self.load_model_locked(model_name, version, config).await
+    }
+
+    async fn load_model_locked(
         &self,
         model_name: &str,
         version: &str,
@@ -1089,14 +1114,7 @@ impl WorkerManager {
                 };
                 match warmup_result {
                     Ok(()) => {
-                        // A concurrent unload may have
-                        // removed the entry while the warmup ran — tear down
-                        // the runtime state instead of stranding it.
-                        if let Err(e) = self.registry.mark_ready(model_name, version) {
-                            self.mark_load_failed(model_name, version);
-                            self.teardown_version_runtime(model_name, version).await;
-                            return Err(e);
-                        }
+                        self.complete_warmup(model_name, version).await?;
                         info!(
                             model = %model_name, version = %version,
                             scope = ?policy.scope,
@@ -1762,48 +1780,16 @@ impl WorkerManager {
         }
     }
 
-    /// Enforce the model's `max_loaded_versions` strategy: evict
-    /// least-recently-used non-active versions until there is room for one
-    /// more. The active version is never evicted; if it is the only version
-    /// left, the limit is exceeded with a warning rather than blocking the
-    /// load (e.g. limit=1 must not break "load v2 → activate v2" cutover).
-    async fn enforce_max_loaded_versions(&self, model_name: &str) -> Result<(), AppError> {
-        let max = self
-            .registry
-            .strategy(model_name)
-            .and_then(|s| s.max_loaded_versions);
-        let Some(max) = max else { return Ok(()) };
-
-        loop {
-            let loaded = self.registry.list_versions(model_name).len();
-            if loaded < max {
-                return Ok(());
-            }
-            match self.registry.lru_eviction_candidate(model_name) {
-                Some(victim) => {
-                    info!(
-                        model = %model_name, version = %victim,
-                        max_loaded_versions = max,
-                        "evicting LRU version to satisfy max_loaded_versions"
-                    );
-                    self.unload_version(model_name, &victim).await?;
-                }
-                None => {
-                    warn!(
-                        model = %model_name, max_loaded_versions = max,
-                        "max_loaded_versions exceeded: only the active version remains"
-                    );
-                    return Ok(());
-                }
-            }
-        }
-    }
-
     pub(super) async fn unload_version(
         &self,
         model_name: &str,
         version: &str,
     ) -> Result<(), AppError> {
+        let _guard = self.lock_lifecycle(model_name, version).await;
+        self.unload_version_locked(model_name, version).await
+    }
+
+    async fn unload_version_locked(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         info!("Unloading {} version {}", model_name, version);
 
         // Invalidate the ensemble plan cache BEFORE any registry
@@ -2104,6 +2090,12 @@ impl WorkerManager {
         // Snapshot the running config and the active pointer BEFORE the
         // unload — the unload drops the registry entry, and the restore
         // needs exactly the config that was serving.
+        // Hold the same locks as a load for the whole unload+load swap, so a
+        // concurrent load/warmup of this version cannot interleave with the
+        // teardown. The locked helpers below must not re-acquire them.
+        let _model_guard = self.lock_model_lifecycle(model_name).await;
+        let _guard = self.lock_lifecycle(model_name, &v).await;
+
         let Some(mv) = self.registry.get(model_name, Some(&v)) else {
             return Ok(false);
         };
@@ -2131,12 +2123,12 @@ impl WorkerManager {
             .map_err(|e| AppError::Config(e.to_string()))?;
 
         info!("Reloading {} version {}", model_name, v);
-        self.unload_version(model_name, &v).await?;
+        self.unload_version_locked(model_name, &v).await?;
 
         // Small delay to ensure cleanup
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        if let Err(e) = self.load_model(model_name, &v, &config).await {
+        if let Err(e) = self.load_model_locked(model_name, &v, &config).await {
             if !recover {
                 return Err(e);
             }
@@ -2148,7 +2140,7 @@ impl WorkerManager {
                 "reload failed after unload; restoring version with previous config"
             );
             let _ = self.registry.remove(model_name, &v);
-            match self.load_model(model_name, &v, &old_config).await {
+            match self.load_model_locked(model_name, &v, &old_config).await {
                 Ok(()) => {
                     // Same rule as the success path: only a version that was
                     // active before the reload gets the pointer back — a
@@ -2220,12 +2212,13 @@ mod tests {
     // Test moved out of this file to keep it under the size ratchet.
     include!("lifecycle_extra_tests.rs");
 
-    /// A version unloaded while its load is still mid-flight must not
-    /// have its map entries re-created by the load's phase-2 registration
-    /// (which runs AFTER the unload's teardown removed them), and no worker
-    /// process may survive. Deterministic: the unload runs while phase 1 is
-    /// blocked in a slow setup(), so the whole of phase 2 executes after the
-    /// unload completed.
+    /// A version force-unloaded (the escalation path, intentionally exempt
+    /// from the per-version lifecycle lock) while its load is still mid-flight
+    /// must not have its map entries re-created by the load's phase-2
+    /// registration (which runs AFTER the force teardown removed them), and no
+    /// worker process may survive. Deterministic: the force unload runs while
+    /// phase 1 is blocked in a slow setup(), so the whole of phase 2 executes
+    /// after the teardown completed.
     #[cfg(unix)]
     #[tokio::test]
     async fn should_leave_no_residue_when_unload_lands_mid_load() {
@@ -2302,14 +2295,14 @@ class TestAPI(LitAPI):
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        wm.unload_version(tag, "1")
+        wm.force_unload_version(tag, "1")
             .await
-            .expect("unload of a mid-load version must succeed");
+            .expect("force unload of a mid-load version must succeed");
 
         let result = (&mut load).await.expect("load task panicked");
         assert!(
             result.is_err(),
-            "the load must not report success for a version unloaded underneath it"
+            "the load must not report success for a version force-unloaded underneath it"
         );
 
         // The phase-2 registration runs after the unload's teardown — it

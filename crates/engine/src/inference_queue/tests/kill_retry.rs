@@ -1,7 +1,104 @@
 //! Health-check kill escalation and slow-retry tests.
 
 use super::super::health::{escalate_to_kill, slow_kill_retry_due, MAX_CONSECUTIVE_KILLS};
+use super::extra::{test_dispatch, wire_item};
 use super::*;
+
+/// A worker that violates the batch contract: it answers every request,
+/// including a multi-item Batch, with a single unary response.
+#[derive(Default)]
+struct SingleReplyTransport {
+    seen: Mutex<Vec<pb::Request>>,
+}
+
+impl crate::sealed::Sealed for SingleReplyTransport {}
+
+#[async_trait::async_trait]
+impl WorkerTransport for SingleReplyTransport {
+    async fn send(&self, request: pb::Request) -> Result<pb::Response, AppError> {
+        self.seen.lock().unwrap().push(request.clone());
+        Ok(pb::Response {
+            uid: request.uid,
+            payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                data: Bytes::from_static(b"ok"),
+                status: Some(pb::Status {
+                    code: "Ok".to_string(),
+                    ..Default::default()
+                }),
+                status_code: 200,
+                ..Default::default()
+            })),
+            metrics: None,
+        })
+    }
+
+    async fn send_with_timeout(
+        &self,
+        request: pb::Request,
+        _timeout: Duration,
+    ) -> Result<pb::Response, AppError> {
+        self.send(request).await
+    }
+
+    async fn send_stream(
+        &self,
+        _request: pb::Request,
+        _stream_id: ids::StreamId,
+    ) -> Result<mpsc::Receiver<pb::StreamResponse>, AppError> {
+        unreachable!("the queue only opens streams through the streaming port")
+    }
+
+    fn fail_all(&self, _reason: &str) {}
+
+    fn graceful_cancel_all(&self, _reason: &str, _grace_ms: u32) {}
+}
+
+/// A Batch request must be answered with a Batch response. A worker that
+/// replies with one Single to a multi-item batch gives dispatch no uid to
+/// attribute it to: popping an arbitrary item would deliver the response to
+/// the wrong waiter and silently drop the rest. The reply is rejected as a
+/// retryable contract violation and every item is kept.
+#[tokio::test]
+async fn single_reply_to_multi_item_batch_is_rejected_without_popping() {
+    let transport = Arc::new(SingleReplyTransport::default());
+    let dispatch = test_dispatch(vec![transport.clone()], "single_reply_multi");
+    let inflight = mk_inflight(&[0]);
+    let (i1, mut r1) = wire_item("srm-u1");
+    let (i2, mut r2) = wire_item("srm-u2");
+    let mut batch = vec![i1, i2];
+
+    let err = do_send_batch(
+        &mut batch,
+        &dispatch,
+        &inflight,
+        Duration::from_secs(5),
+        &[],
+        0,
+    )
+    .await
+    .expect_err("a Single reply to a 2-item batch is a contract violation");
+
+    assert!(err.retryable, "the batch may be retried on another worker");
+    assert_eq!(err.worker_idx, Some(0));
+    assert_eq!(
+        batch.len(),
+        2,
+        "no item may be popped or delivered from a batch the reply cannot address"
+    );
+    assert!(
+        r1.try_recv().is_err(),
+        "the first item must not receive the unaddressed Single response"
+    );
+    assert!(
+        r2.try_recv().is_err(),
+        "the second item must not receive the unaddressed Single response"
+    );
+    assert_eq!(
+        transport.seen.lock().unwrap().len(),
+        1,
+        "the worker was asked exactly once before the violation surfaced"
+    );
+}
 
 #[tokio::test]
 async fn test_rn7_kill_escalation_must_cap_at_three_consecutive_kills() {
@@ -11,7 +108,7 @@ async fn test_rn7_kill_escalation_must_cap_at_three_consecutive_kills() {
     // consecutive kills, then gives up with a warning. This test pins the
     // cap: 10 failure rounds must produce at most 3 respawn signals.
     let outlier = OutlierState::new(1);
-    let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+    let (respawn_tx, mut respawn_rx) = mpsc::unbounded_channel();
     const KILL_THRESHOLD: usize = 3;
     let mut received = 0;
     for _ in 0..10 {
@@ -30,8 +127,6 @@ async fn test_rn7_kill_escalation_must_cap_at_three_consecutive_kills() {
             "1",
         )
         .await;
-        // Drain per round: channel capacity (8) is smaller than the 10
-        // rounds, so an undrained send would block forever.
         while let Ok(sig) = respawn_rx.try_recv() {
             assert_eq!(sig.model_name, "m");
             assert_eq!(sig.version, "1");
@@ -79,12 +174,12 @@ fn slow_kill_retry_requires_cap_enabled_interval_and_elapsed_time() {
 #[tokio::test]
 async fn health_kill_slow_retry_fires_past_cap_once_interval_elapsed() {
     let outlier = OutlierState::new(1);
-    let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+    let (respawn_tx, mut respawn_rx) = mpsc::unbounded_channel();
     const KILL_THRESHOLD: usize = 3;
     let slow_interval = Duration::from_millis(50);
     async fn kill_once(
         outlier: &OutlierState,
-        tx: &mpsc::Sender<RespawnSignal>,
+        tx: &mpsc::UnboundedSender<RespawnSignal>,
         slow_interval: Duration,
     ) {
         for _ in 0..KILL_THRESHOLD {

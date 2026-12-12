@@ -8,6 +8,22 @@ use crate::sequence::SequenceRegistry;
 use crate::worker::protocol::{is_reserved_route, RouteDecl};
 use liteserver_proto::liteserver as pb;
 
+/// Filter out declarations that would shadow a system-reserved leaf.
+fn accept_routes(model_name: &str, version: &str, routes: Vec<RouteDecl>) -> Vec<RouteDecl> {
+    let mut accepted: Vec<RouteDecl> = Vec::with_capacity(routes.len());
+    for r in routes {
+        if is_reserved_route(&r.route) {
+            tracing::warn!(
+                model = %model_name, version = %version, route = %r.route,
+                "custom route rejected: collides with a system-reserved leaf"
+            );
+            continue;
+        }
+        accepted.push(r);
+    }
+    accepted
+}
+
 impl WorkerManager {
     /// Upsert custom @route declarations for a model version, received from the
     /// Python worker handshake. Routes colliding with a system-reserved leaf
@@ -15,20 +31,32 @@ impl WorkerManager {
     /// the inference / admin / streaming contract. Idempotent across workers of
     /// the same version (all run identical LitAPI code).
     pub async fn upsert_routes(&self, model_name: &str, version: &str, routes: Vec<RouteDecl>) {
-        let mut accepted: Vec<RouteDecl> = Vec::with_capacity(routes.len());
-        for r in routes {
-            if is_reserved_route(&r.route) {
-                tracing::warn!(
-                    model = %model_name, version = %version, route = %r.route,
-                    "custom route rejected: collides with a system-reserved leaf"
-                );
-                continue;
-            }
-            accepted.push(r);
-        }
+        let accepted = accept_routes(model_name, version, routes);
         let key = model_version_key(model_name, version);
         let mut guard = self.route_table.write().await;
         guard.insert(key, accepted);
+    }
+
+    /// Upsert routes only if the version is still alive, with the liveness
+    /// predicate evaluated under the route-table write lock. A respawn uses
+    /// this so an unload cannot flip the version's status between the check
+    /// and the insert and leave routes behind for a torn-down version.
+    /// Returns false when the route map was left untouched.
+    pub(super) async fn upsert_routes_if_alive(
+        &self,
+        model_name: &str,
+        version: &str,
+        routes: Vec<RouteDecl>,
+        alive: impl FnOnce() -> bool,
+    ) -> bool {
+        let accepted = accept_routes(model_name, version, routes);
+        let key = model_version_key(model_name, version);
+        let mut guard = self.route_table.write().await;
+        if !alive() {
+            return false;
+        }
+        guard.insert(key, accepted);
+        true
     }
 
     /// Custom routes declared for a model version (empty if none / unloaded).

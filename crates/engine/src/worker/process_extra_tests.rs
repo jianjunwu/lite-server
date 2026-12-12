@@ -195,6 +195,71 @@
         );
     }
 
+    // ===== Respawn aliveness + capability narrowing =====
+
+    fn registered_version(status: VersionStatus) -> crate::registry::ModelRegistry {
+        let registry = crate::registry::ModelRegistry::new();
+        registry
+            .register(
+                "m",
+                "1",
+                crate::config::ModelConfig::default(),
+                ModelType::LitAPI,
+                std::path::PathBuf::new(),
+            )
+            .unwrap();
+        registry.set_status("m", "1", status).unwrap();
+        registry
+    }
+
+    #[test]
+    fn respawn_target_requires_a_live_serving_generation() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let absent = crate::registry::ModelRegistry::new();
+        assert!(
+            !respawn_target_alive(&absent, &shutdown, "m", "1"),
+            "an absent version owns no slot to replace"
+        );
+
+        let ready = registered_version(VersionStatus::Ready);
+        assert!(respawn_target_alive(&ready, &shutdown, "m", "1"));
+
+        let impaired = registered_version(VersionStatus::Impaired);
+        assert!(respawn_target_alive(&impaired, &shutdown, "m", "1"));
+
+        let unloading = registered_version(VersionStatus::Unloading);
+        assert!(
+            !respawn_target_alive(&unloading, &shutdown, "m", "1"),
+            "an unload in progress must not be respawned into"
+        );
+
+        let failed = registered_version(VersionStatus::Failed);
+        assert!(!respawn_target_alive(&failed, &shutdown, "m", "1"));
+
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        assert!(!respawn_target_alive(&ready, &cancelled, "m", "1"));
+    }
+
+    #[test]
+    fn respawn_capabilities_can_only_narrow_the_version_set() {
+        use crate::domain::CapabilitySet;
+
+        // The pool advertises only stream; a replacement handshaking with the
+        // full set must not widen what the version advertises.
+        let mut current = CapabilitySet::none();
+        current.stream = true;
+        let widened = intersect_respawn_capabilities(Some(current), CapabilitySet::all());
+        assert_eq!(widened, current);
+        assert!(widened.stream && !widened.batch);
+
+        // The first handshake of a generation has no prior set to intersect.
+        assert_eq!(
+            intersect_respawn_capabilities(None, CapabilitySet::all()),
+            CapabilitySet::all()
+        );
+    }
+
     #[test]
     fn test_strip_level_prefix_all_levels() {
         assert_eq!(strip_level_prefix("[ERROR] boom"), "boom");
