@@ -150,7 +150,13 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
     # itself see one path: `v2/models/alpha/../beta/infer` must not pass the
     # whitelist for `alpha` while the instance is asked for `beta`, and
     # `.../versions/1/../2` must not skip the version-ownership rule.
-    tail = ownership.normalize_tail(tail)
+    try:
+        tail = ownership.normalize_tail(tail)
+    except ownership.InvalidPath:
+        # Query/fragment syntax hidden in the path would make the policy read
+        # a different path than the instance is asked for. Refuse rather than
+        # forward it as a query.
+        return JSONResponse({"error": "invalid_path"}, status_code=400)
 
     # Ownership policy: version/session-scoped authorization, run after
     # the auth guard has populated request.state.user. Inactive when the app

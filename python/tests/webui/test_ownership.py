@@ -16,7 +16,12 @@ from lite_server.webui.app import build_app
 from lite_server.webui.auth import UserStore
 from lite_server.webui.authdb import AuthDB
 from lite_server.webui.config import InstanceConfig
-from lite_server.webui.ownership import parse_model_mutation, parse_model_path
+from lite_server.webui.ownership import (
+    InvalidPath,
+    normalize_tail,
+    parse_model_mutation,
+    parse_model_path,
+)
 from lite_server.webui.proxy import _OPENAI_BODY_LIMIT
 from lite_server.webui.registry import InstanceStore
 
@@ -99,6 +104,94 @@ def test_parse_model_mutation_routes(tail, kind, model, version, sid):
 ])
 def test_parse_model_mutation_ignores_non_mutations(tail):
     assert parse_model_mutation(tail) is None
+
+
+# ===== encoded path delimiters =====
+
+@pytest.mark.parametrize("tail", [
+    # Uvicorn decodes %3F before Starlette sees the path, so the tail may
+    # carry a literal query separator.
+    "v2/repository/models/m/versions/1/upload?force=true",
+    "v2/models/m?force=true",
+    # The raw path may preserve the percent-encoded form instead.
+    "v2/repository/models/m/versions/1/upload%3Fforce=true",
+    "v2/models%3F",
+    "metrics%23",
+    # Double-encoded: one decode still leaves %3F syntax.
+    "v2/models/%253F",
+])
+def test_normalize_tail_rejects_encoded_delimiters(tail):
+    with pytest.raises(InvalidPath):
+        normalize_tail(tail)
+
+
+def test_encoded_upload_force_cannot_bypass_ownership(ctx, upstream):
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    op2 = client_for(ctx, "op2", "Operator-pass-2")
+    op1.post("/api/i/plain/v2/repository/models/m/versions/1/upload?load=false",
+             headers=CSRF, content=b"v1")
+    before = upstream.last_request
+
+    # A non-owner must not force-overwrite through a query spliced into the
+    # path: the policy would classify the tail without `force`, then the
+    # proxy would hand the instance `.../upload?force=true`.
+    res = op2.post(
+        "/api/i/plain/v2/repository/models/m/versions/1/upload%3Fforce=true",
+        headers=CSRF, content=b"attack")
+
+    assert res.status_code == 400
+    assert res.json() == {"error": "invalid_path"}
+    assert upstream.last_request is before, "rejected request must not reach the instance"
+    assert ctx.store.version_owner("plain", "m", "1") == "op1"
+
+
+def test_encoded_query_cannot_bypass_admin_only_batch_delete(ctx, upstream):
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    before = upstream.last_request
+
+    res = op1.request(
+        "DELETE", "/api/i/plain/v2/models/m/versions%3Fforce=true", headers=CSRF)
+
+    assert res.status_code == 400
+    assert res.json() == {"error": "invalid_path"}
+    assert upstream.last_request is before
+
+
+@pytest.mark.parametrize("path", ["v2/models%3F", "metrics%3F"])
+def test_encoded_query_cannot_bypass_whitelist(path, ctx, upstream):
+    # `v2/models%3F` skipped the list filter (unfiltered model list);
+    # `metrics%3F` skipped the admin-only guard.
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    before = upstream.last_request
+
+    res = op1.get(f"/api/i/plain/{path}")
+
+    assert res.status_code == 400
+    assert res.json() == {"error": "invalid_path"}
+    assert upstream.last_request is before
+
+
+def test_encoded_query_cannot_drive_another_users_upload_session(ctx, upstream):
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    op2 = client_for(ctx, "op2", "Operator-pass-2")
+    op1.post("/api/i/plain/v2/repository/models/m/versions/1/upload-sessions",
+             headers=CSRF, json={"files": [{"name": "w.bin", "size": 64}]})
+    before = upstream.last_request
+
+    chunk = ("/api/i/plain/v2/repository/models/m/versions/1/upload-sessions/"
+             "stub-session-id/files/0/chunks/0%3Fforce=true")
+    res = op2.put(chunk, headers=CSRF, content=b"x")
+    assert res.status_code == 400
+    assert res.json() == {"error": "invalid_path"}
+    assert upstream.last_request is before
+
+    complete = ("/api/i/plain/v2/repository/models/m/versions/1/upload-sessions/"
+                "stub-session-id/complete%3Fforce=true")
+    res = op2.post(complete, headers=CSRF)
+    assert res.status_code == 400
+    assert res.json() == {"error": "invalid_path"}
+    assert upstream.last_request is before
 
 
 # ===== session ownership =====

@@ -31,9 +31,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import unquote
 
 import httpx
 from fastapi.responses import JSONResponse
+
+
+class InvalidPath(ValueError):
+    """A proxied tail that resolves to path-delimiter syntax.
+
+    The policy layer cannot classify such a path the same way the instance
+    will receive it, so the proxy rejects it before forwarding.
+    """
 
 
 @dataclass(frozen=True)
@@ -68,6 +77,23 @@ _LIST_FILTERS: dict[str, list[tuple[str, str | None]]] = {
 _ADMIN_ONLY_TAILS = frozenset({"metrics", "v2/server/config"})
 
 
+# How many times a tail may be percent-decoded before we stop probing for
+# delimiter syntax. A request layer that decodes once turns `%3F` into `?`;
+# a second decoder turns `%253F` into `?` as well.
+_DECODE_PROBES = 3
+
+
+def _has_delimiter_syntax(tail: str) -> bool:
+    for _ in range(_DECODE_PROBES):
+        if "?" in tail or "#" in tail:
+            return True
+        decoded = unquote(tail)
+        if decoded == tail:
+            return False
+        tail = decoded
+    return "?" in tail or "#" in tail
+
+
 def normalize_tail(tail: str) -> str:
     """`tail` with dot segments resolved, percent-encoding preserved.
 
@@ -76,8 +102,21 @@ def normalize_tail(tail: str) -> str:
     `v2/models/alpha/../beta/infer` is served as `v2/models/beta/infer`; a
     policy read of the *raw* tail would authorize `alpha` and hand the
     instance `beta`.
+
+    Raises InvalidPath when the tail carries query/fragment syntax, literal
+    or percent-encoded, at any decode depth. The policy matches exact paths,
+    while the instance (or an intervening decoder) would split the suffix
+    into a query string, so the two would not agree on the request. Failing
+    closed keeps the path the policy reads and the path sent upstream the
+    same.
     """
-    return httpx.URL(f"http://instance.invalid/{tail}").raw_path.decode().lstrip("/")
+    url = httpx.URL(f"http://instance.invalid/{tail}")
+    normalized = url.raw_path.decode().lstrip("/")
+    # A literal `#` is moved into the fragment and dropped from raw_path; a
+    # literal `?` survives inside raw_path as a query separator.
+    if url.fragment or _has_delimiter_syntax(normalized):
+        raise InvalidPath("path contains query or fragment delimiters")
+    return normalized
 
 
 def parse_model_path(tail: str) -> str | None:
