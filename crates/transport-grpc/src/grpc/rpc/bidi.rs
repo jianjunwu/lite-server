@@ -739,14 +739,28 @@ impl GrpcService {
             let mut route_code = "OK";
 
             loop {
-                let chunk = match streaming::recv_chunk(
-                    &mut chunk_rx,
-                    stream_deadline,
-                    stream_idle,
-                    first_chunk_deadline,
-                )
-                .await
-                {
+                let chunk = match tokio::select! {
+                    biased;
+                    // The response body was dropped (client disconnected or
+                    // the session was torn down). Notice it immediately
+                    // instead of on the next chunk send or the idle budget: a
+                    // silent worker would otherwise park this forwarder in
+                    // recv_chunk, pinning the admission slot, in-flight guard,
+                    // and worker stream until a bound fires — never when idle
+                    // reclaim is disabled. The tail below reaps the incoming
+                    // forwarder, so it cannot leak on this path.
+                    _ = tx.closed() => {
+                        reason = crate::metrics::prometheus::StreamCloseReason::Cancel;
+                        route_code = "CANCELLED";
+                        break;
+                    }
+                    received = streaming::recv_chunk(
+                        &mut chunk_rx,
+                        stream_deadline,
+                        stream_idle,
+                        first_chunk_deadline,
+                    ) => received,
+                } {
                     Ok(Some(c)) => {
                         // The first frame arrived; the first-chunk bound no
                         // longer applies.

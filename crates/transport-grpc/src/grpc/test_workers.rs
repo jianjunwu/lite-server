@@ -134,6 +134,19 @@ pub(crate) fn spawn_error_worker(
     })
 }
 
+/// PAIR worker that accepts a stream Open (so the core registers the route)
+/// and then stays silent: it never produces a Chunk or Done. Used to prove a
+/// client disconnect is reclaimed without waiting for worker output.
+pub(crate) fn spawn_silent_stream_worker(endpoint: String) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let ctx = zmq::Context::new();
+        let s = ctx.socket(zmq::PAIR).expect("worker socket");
+        s.connect(&endpoint).expect("worker connect");
+        let _ = s.set_rcvtimeo(5000);
+        while s.recv_bytes(0).is_ok() {}
+    })
+}
+
 /// PAIR worker answering a stream Open with one Chunk + Done; other
 /// requests (e.g. the trailing Cancel) get a bare ack so the client's
 /// request/response exchange completes instead of hanging to timeout.
