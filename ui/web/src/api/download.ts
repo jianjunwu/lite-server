@@ -26,6 +26,26 @@ const PERSIST_EVERY_BYTES = 4 * 1024 * 1024;
 /** Fingerprint window: enough to tell two same-size partial files apart. */
 const PREFIX_HASH_LIMIT = 64 * 1024;
 
+/** The authenticated fallback keeps the whole package in memory as a Blob, so
+ * it is capped; larger artifacts need the streamed File System Access path. */
+const AUTHENTICATED_FALLBACK_LIMIT_BYTES = 1024 * 1024 * 1024;
+
+/** Save an in-memory response as a file through a temporary object URL. */
+function saveBlob(blob: Blob, fileName: string) {
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // Revoke after the click has been dispatched; revoking synchronously can
+  // cancel the download in some browsers. Capture the function now so a
+  // later global teardown cannot leave the URL allocated.
+  const revoke = URL.revokeObjectURL?.bind(URL);
+  if (revoke) setTimeout(() => revoke(objectUrl), 0);
+}
+
 export interface DownloadHandle {
   promise: Promise<{ fileName: string }>;
   abort: () => void;
@@ -109,39 +129,61 @@ export function downloadModelPackage(
   const url = `/api/i/${enc(instanceId)}/v2/repository/models/${enc(model)}/versions/${enc(version)}/download`;
 
   if (!canResumeDownload()) {
-    // Fallback: no resume and no cancel handle — the browser owns the
-    // anchor download. Preflight the URL so an HTTP error fails the task
-    // instead of silently navigating to an error page.
+    // Fallback: no resume and no cancel handle. A browser-side admin key
+    // cannot ride on an anchor navigation (it takes no headers), so when one
+    // is stored the package is fetched with the header and saved from a Blob.
+    // Without a key the browser-owned anchor download stays the cheapest path.
     const promise = (async (): Promise<{ fileName: string }> => {
+      const fileName = suggestedName(model, version);
       const headers: Record<string, string> = { 'x-requested-with': 'lite-ui' };
       const adminKey = getAdminKey(instanceId);
       if (adminKey) headers['x-admin-key'] = adminKey;
-      const preflight = async (init: RequestInit): Promise<Response> => {
+      const request = async (init: RequestInit): Promise<Response> => {
         try {
           return await fetch(url, { ...init, headers: { ...headers, ...init.headers } });
         } catch (err) {
           throw new ApiError(0, null, null, err instanceof Error ? err.message : 'network error');
         }
       };
-      let res = await preflight({ method: 'HEAD' });
-      if (!res.ok) {
-        // Some servers reject HEAD; a one-byte ranged GET is equivalent.
-        res = await preflight({ headers: { range: 'bytes=0-0' } });
-        if (res.ok) await res.body?.cancel().catch(() => {});
-      }
-      if (!res.ok) {
+      const fail = async (res: Response): Promise<never> => {
         const body = await res.json().catch(() => null);
         notifyBffUnauthorized(res.status, body);
         throw new ApiError(res.status, res.headers.get('x-request-id'), body, `HTTP ${res.status}`);
+      };
+
+      if (adminKey) {
+        const res = await request({ method: 'GET' });
+        if (!res.ok) await fail(res);
+        const declared = Number(res.headers.get('content-length') ?? 0);
+        if (declared > AUTHENTICATED_FALLBACK_LIMIT_BYTES) {
+          await res.body?.cancel().catch(() => {});
+          const limitMiB = Math.floor(AUTHENTICATED_FALLBACK_LIMIT_BYTES / (1024 * 1024));
+          throw new ApiError(
+            0,
+            null,
+            null,
+            `download is too large for the authenticated in-browser fallback (limit ${limitMiB} MiB)`,
+          );
+        }
+        saveBlob(await res.blob(), fileName);
+        return { fileName };
       }
+
+      let res = await request({ method: 'HEAD' });
+      if (!res.ok) {
+        // Some servers reject HEAD; a one-byte ranged GET is equivalent.
+        res = await request({ headers: { range: 'bytes=0-0' } });
+        if (res.ok) await res.body?.cancel().catch(() => {});
+      }
+      if (!res.ok) await fail(res);
 
       const a = document.createElement('a');
       a.href = url;
-      a.download = suggestedName(model, version);
+      a.download = fileName;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      return { fileName: suggestedName(model, version) };
+      return { fileName };
     })();
     return { promise, abort: () => {}, cancellable: false };
   }
@@ -349,4 +391,4 @@ export function downloadModelPackage(
 }
 
 /** Test-only surface. */
-export const __test__ = { storageKey };
+export const __test__ = { storageKey, AUTHENTICATED_FALLBACK_LIMIT_BYTES };

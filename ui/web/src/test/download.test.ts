@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { downloadModelPackage, __test__ } from '../api/download';
-import { ApiError } from '../api/client';
+import { ApiError, setAdminKey } from '../api/client';
 
 interface WriteRec {
   position: number;
@@ -405,6 +405,87 @@ describe('downloadModelPackage', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const ranged = (fetchMock.mock.calls[1][1] as RequestInit).headers as Record<string, string>;
     expect(ranged.range).toBe('bytes=0-0');
+    expect(click).toHaveBeenCalledTimes(1);
+    click.mockRestore();
+  });
+});
+
+describe('authenticated anchor fallback', () => {
+  function stubObjectUrls() {
+    const createObjectURL = vi.fn(() => 'blob:mock-package');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+    return { createObjectURL, revokeObjectURL };
+  }
+
+  it('should_fetch_with_the_browser_admin_key_instead_of_an_anonymous_anchor', async () => {
+    // No File System Access API: the fallback would normally be an anchor,
+    // which cannot attach headers. The BFF has no server-side key here, so an
+    // anchor navigation would 401 while the preflight (with the header) passed.
+    setAdminKey('prod', 'browser-key');
+    const payload = new Blob(['package-bytes']);
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(payload, {
+        status: 200,
+        headers: { etag: '"e1"', 'content-length': String(payload.size) },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { createObjectURL } = stubObjectUrls();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    const result = await handle.promise;
+
+    expect(result.fileName).toBe('m_v1.lma');
+    // One authenticated request carrying the header, not a header-less HEAD.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/versions/1/download');
+    expect((init?.method ?? 'GET')).toBe('GET');
+    expect((init?.headers as Record<string, string>)['x-admin-key']).toBe('browser-key');
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(handle.cancellable).toBe(false);
+    click.mockRestore();
+  });
+
+  it('should_reject_an_authenticated_fallback_above_the_size_cap', async () => {
+    setAdminKey('prod', 'browser-key');
+    const fetchMock = vi.fn(async () =>
+      new Response('x', {
+        status: 200,
+        headers: {
+          'content-length': String(__test__.AUTHENTICATED_FALLBACK_LIMIT_BYTES + 1),
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { createObjectURL } = stubObjectUrls();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await expect(handle.promise).rejects.toThrow(/too large/i);
+    await expect(handle.promise).rejects.toBeInstanceOf(ApiError);
+    // Never materialize an over-cap package as an in-memory Blob.
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+    click.mockRestore();
+  });
+
+  it('should_keep_the_anonymous_anchor_when_no_browser_admin_key_is_stored', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { createObjectURL } = stubObjectUrls();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('HEAD');
+    expect(createObjectURL).not.toHaveBeenCalled();
     expect(click).toHaveBeenCalledTimes(1);
     click.mockRestore();
   });
