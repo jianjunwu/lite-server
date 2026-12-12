@@ -186,6 +186,11 @@ message SingleResponse {
   map<string, string> headers = 3;
   int32 status_code = 4;
   string media_type = 5;
+  // Where the failure originated. Values: "model" = author-declared error
+  // (HTTPException); "internal" = unexpected exception in model code;
+  // "cancel" = cooperative cancellation / deadline; "worker" = infrastructure
+  // or malformed-response failure. Absent = legacy behavior.
+  optional string error_origin = 6;
 }
 
 message BatchResponse {
@@ -202,6 +207,8 @@ message BatchItemResponse {
   int32 status_code = 4;
   string media_type = 5;
   map<string, string> headers = 6;
+  // See SingleResponse.error_origin. Absent = legacy behavior.
+  optional string error_origin = 7;
 }
 
 message CBCompletedResponse {

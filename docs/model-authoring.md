@@ -1202,7 +1202,25 @@ See [examples/11_logging](../examples/11_logging/) for a runnable demo.
 
 ### Error Handling
 
-- Raise exceptions in `predict()` to signal errors — the server retries on a different worker
+The server classifies failures by where they originated; the class decides
+whether the request is retried and whether the worker is marked unhealthy.
+
+- **Author-declared error** — raise `HTTPException` (or a subclass) when the
+  message is meant for the caller. The status, message, code, param, and
+  headers are forwarded verbatim, and the worker is not marked unhealthy. A
+  429/502/503/504 is retried on another worker; any other status fails fast.
+- **Unexpected exception** — any other exception is treated as a bug in model
+  code. The client receives a sanitized 500 / gRPC `INTERNAL` (`service
+  temporarily unavailable`) and the request is **not** retried or scored
+  against the worker; the type, message, location, and a bounded full
+  traceback go to the server log. Raise `HTTPException` instead if the client
+  should see the text.
+- **Cancellation / deadline** — a cooperative cancel or an elapsed deadline
+  answers 504 and is never retried.
+- **Infrastructure failure** — a worker crash, malformed response, or
+  unsupported payload is the only class that scores the worker and triggers
+  the usual retry.
+
 - Use `before_decode_request()` for input validation — raise to reject early
 - Avoid bare `except:` — let unexpected errors propagate for debugging
 

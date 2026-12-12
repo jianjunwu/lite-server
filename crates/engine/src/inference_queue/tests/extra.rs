@@ -2,6 +2,7 @@ use super::*;
 use crate::inference_queue::recycle::record_dispatch_fields;
 
 mod cancel;
+mod error_origin;
 mod retry_recovery;
 mod seq_conflict;
 mod seq_lifecycle;

@@ -29,6 +29,7 @@ impl WorkerTransport for GateTransport {
                     .items
                     .into_iter()
                     .map(|item| pb::BatchItemResponse {
+                        error_origin: None,
                         uid: item.uid,
                         data: Bytes::from_static(b"ok"),
                         status: Some(ok_status.clone()),
@@ -48,6 +49,7 @@ impl WorkerTransport for GateTransport {
             _ => Ok(pb::Response {
                 uid: request.uid,
                 payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                    error_origin: None,
                     data: Bytes::from_static(b"ok"),
                     status: Some(ok_status),
                     status_code: 200,

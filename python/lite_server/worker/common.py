@@ -13,7 +13,7 @@ from typing import Any
 from lite_server import _json
 from lite_server.api import LitAPI
 from lite_server.context import Headers, RequestContext, RequestMeta
-from lite_server.exceptions import HTTPException
+from lite_server.exceptions import HTTPException, RequestCancelled
 from lite_server.pipeline import Pipeline, extract_response_meta
 
 # Single implementation lives in pipeline; re-exported under the
@@ -88,12 +88,14 @@ def _make_error_response(uid: str, message: str,
                          error_type: str | None = None,
                          code: str | None = None,
                          param: str | None = None,
-                         headers: dict[str, str] | None = None) -> Response:
+                         headers: dict[str, str] | None = None,
+                         origin: str | None = None) -> Response:
     # Default unexpected worker exceptions to a structured 500 server_error.
-    # Carrying the HTTP status code in Status.message lets the Rust side route
-    # these through ModelError (handlers.rs) so the client sees the real error
-    # instead of a sanitized WORKER_CRASHED. WorkerCrashed must be reserved for
-    # cases where the worker process is actually dead.
+    # The numeric HTTP status code in both Status.message and status_code lets
+    # the Rust side rebuild a model-level error, while ``origin`` tells it
+    # whether that detail may reach the client and whether retrying the
+    # identical request can help. WorkerCrashed stays reserved for cases where
+    # the worker process is actually dead.
     if status_code is None:
         status_code = 500
         if error_type is None:
@@ -113,9 +115,26 @@ def _make_error_response(uid: str, message: str,
     # Rust classifier keys on that field to forward a 4xx verbatim (no retry,
     # not counted as a worker error); ``Status.message`` alone left it at 0.
     single = SingleResponse(data=data, status=status, status_code=status_code)
+    if origin is not None:
+        single.error_origin = origin
     if headers:
         single.headers.update({str(k): str(v) for k, v in headers.items()})
     return Response(uid=uid, single=single)
+
+
+def _error_origin(exc: BaseException) -> str:
+    """Classify an exception for the core's retry/ejection policy.
+
+    Cancellation is cooperative control flow, an explicit ``HTTPException`` is
+    the author declaring the failure, and anything else is an unexpected
+    exception in model code. Infrastructure failures are classified at their
+    own call sites as ``"worker"``.
+    """
+    if isinstance(exc, RequestCancelled):
+        return "cancel"
+    if isinstance(exc, HTTPException):
+        return "model"
+    return "internal"
 
 
 def _merge_err_headers(ctx: RequestContext, e: Exception) -> dict[str, str] | None:
@@ -132,18 +151,34 @@ def _merge_err_headers(ctx: RequestContext, e: Exception) -> dict[str, str] | No
 def _format_exc_brief(exc: BaseException) -> str:
     """Exception type, message, and where it raised — on one short line.
 
-    Used for the default-level ERROR log so a failure can be located (the
-    deepest frame is almost always the user's model.py) WITHOUT dumping a
-    multi-line traceback: the Rust stderr forwarder splits on newlines, so a
-    multi-line traceback would explode one failure into many log events, and
-    a very long single line is not reliably forwarded either. The full
-    multi-line traceback is logged separately at DEBUG.
+    Used alongside :func:`_format_exc_full` so a failure can be located (the
+    deepest frame is almost always the user's model.py). The full traceback
+    stays separate because the Rust stderr forwarder splits on newlines: it is
+    newline-escaped and bounded before it joins the same single log event.
     """
     frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
     if frames:
         fr = frames[-1]
         return f"{type(exc).__name__}: {exc} @ {fr.filename}:{fr.lineno} in {fr.name}"
     return f"{type(exc).__name__}: {exc}"
+
+
+def _format_exc_full(exc: BaseException, limit: int = 8192) -> str:
+    """The full traceback as one bounded line.
+
+    Newlines are escaped as ``\\n`` because the Rust stderr forwarder splits
+    on newlines — an unescaped traceback would become many log events. The
+    result is truncated to *limit* characters so one pathological stack cannot
+    flood the log pipeline.
+    """
+    try:
+        text = traceback.format_exc()
+    except Exception:  # pragma: no cover - traceback formatting is robust
+        text = f"{type(exc).__name__}: {exc}"
+    text = text.rstrip("\n")
+    if len(text) > limit:
+        text = text[:limit] + "...<truncated>"
+    return text.replace("\n", "\\n")
 
 
 def _make_stream_error(stream_id: str, message: str,

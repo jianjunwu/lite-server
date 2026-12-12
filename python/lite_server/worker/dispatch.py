@@ -43,7 +43,9 @@ from lite_server.response import _run_background_task
 from lite_server.worker.cancel import CANCEL_REGISTRY
 from lite_server.worker.common import (
     _build_single_response,
+    _error_origin,
     _format_exc_brief,
+    _format_exc_full,
     _get_pipeline,
     _is_health_probe,
     _make_error_response,
@@ -282,6 +284,7 @@ async def _handle_request_in_context(lit_api: LitAPI, request: Request, socket,
                 status_code=504,
                 error_type="server_error",
                 code="deadline_exceeded",
+                origin="cancel",
             ).SerializeToString()
         )
         return
@@ -368,7 +371,9 @@ async def _handle_request_in_context(lit_api: LitAPI, request: Request, socket,
             response = _handle_file_changed(lit_api, uid, request.file_changed, log)
 
         else:
-            response = _make_error_response(uid, "Unsupported payload type")
+            response = _make_error_response(
+                uid, "Unsupported payload type", origin="worker"
+            )
 
     except HTTPException as e:
         log.warning("async request %s rejected: %s", uid, e.detail)
@@ -386,16 +391,23 @@ async def _handle_request_in_context(lit_api: LitAPI, request: Request, socket,
         response = _make_error_response(
             uid, e.detail, status_code=e.status_code, error_type=e.error_type,
             code=e.code, param=e.param, headers=hdrs or None,
+            origin=_error_origin(e),
         )
     except Exception as e:
-        # One short ERROR line: message + where it raised (deepest frame).
-        # A multi-line traceback would be split into many events by the Rust
-        # stderr forwarder (it splits on newlines), so we log only the locator.
-        log.error("async request %s failed: %s", uid, _format_exc_brief(e))
+        # One ERROR line: message + where it raised (deepest frame) plus the
+        # newline-escaped full traceback. The escape keeps the whole failure in
+        # one event for the Rust stderr forwarder, which splits on newlines.
+        log.error(
+            "async request %s failed: %s traceback=%s",
+            uid, _format_exc_brief(e), _format_exc_full(e),
+        )
         background = None
         collect_metrics(lit_api)
         hdrs = dict(getattr(e, "_response_headers", None) or {})
-        response = _make_error_response(uid, f"{type(e).__name__}: {e}", headers=hdrs or None)
+        response = _make_error_response(
+            uid, f"{type(e).__name__}: {e}", headers=hdrs or None,
+            origin="internal",
+        )
     finally:
         if registered_uid:
             CANCEL_REGISTRY.unregister(uid)
@@ -471,6 +483,7 @@ def _make_batch_item_error(item_uid: str, err: Exception,
         status=_make_status(False, str(status_code)),
         status_code=status_code,
     )
+    bir.error_origin = _error_origin(err)
     if headers:
         bir.headers.update(headers)
     return bir
@@ -545,7 +558,10 @@ async def _handle_batch_inner(pipe: Pipeline, uid: str, batch: BatchRequest,
             error_map[item.uid] = e
             continue
         except Exception as e:
-            log.warning("batch item %s preprocess failed: %s", item.uid, _format_exc_brief(e))
+            log.error(
+                "batch item %s preprocess failed: %s traceback=%s",
+                item.uid, _format_exc_brief(e), _format_exc_full(e),
+            )
             await pipe.run_on_error(ctx, e)
             err_headers_map[item.uid] = _merge_err_headers(ctx, e)
             error_map[item.uid] = e
@@ -574,7 +590,10 @@ async def _handle_batch_inner(pipe: Pipeline, uid: str, batch: BatchRequest,
                 if CANCEL_REGISTRY.is_cancelled(u):
                     error_map[u] = RequestCancelled()
         except Exception as e:
-            log.error("batch predict failed: %s", _format_exc_brief(e))
+            log.error(
+                "batch predict failed: %s traceback=%s",
+                _format_exc_brief(e), _format_exc_full(e),
+            )
             for u in decoded_uids:
                 await pipe.run_on_error(ctx_map[u], e)
                 err_headers_map[u] = _merge_err_headers(ctx_map[u], e)
@@ -589,7 +608,10 @@ async def _handle_batch_inner(pipe: Pipeline, uid: str, batch: BatchRequest,
                 # Cancellation is control flow; on_error must not run.
                 error_map[u] = result
             elif isinstance(result, Exception):
-                log.error("predict failed for %s: %s", u, _format_exc_brief(result))
+                log.error(
+                    "predict failed for %s: %s traceback=%s",
+                    u, _format_exc_brief(result), _format_exc_full(result),
+                )
                 await pipe.run_on_error(ctx_map[u], result)
                 err_headers_map[u] = _merge_err_headers(ctx_map[u], result)
                 error_map[u] = result
@@ -605,7 +627,10 @@ async def _handle_batch_inner(pipe: Pipeline, uid: str, batch: BatchRequest,
             error_map[item_uid] = e
             continue
         except Exception as e:
-            log.warning("batch item %s postprocess failed: %s", item_uid, _format_exc_brief(e))
+            log.error(
+                "batch item %s postprocess failed: %s traceback=%s",
+                item_uid, _format_exc_brief(e), _format_exc_full(e),
+            )
             await pipe.run_on_error(ctx, e)
             err_headers_map[item_uid] = _merge_err_headers(ctx, e)
             error_map[item_uid] = e

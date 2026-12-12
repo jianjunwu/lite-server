@@ -187,6 +187,50 @@ class TestInferenceModule:
         assert not hasattr(inference, "run_standard_loop")
 
 
+class TestSigtermHandler:
+    """_install_sigterm_handler routes SIGTERM into the teardown path."""
+
+    def test_installs_one_handler_that_raises_keyboard_interrupt(self, monkeypatch):
+        calls = []
+
+        def fake_signal(signum, handler):
+            calls.append((signum, handler))
+
+        monkeypatch.setattr(inference.signal, "signal", fake_signal)
+
+        assert inference._install_sigterm_handler() is True
+        assert len(calls) == 1, "exactly one SIGTERM handler must be installed"
+        signum, handler = calls[0]
+        assert signum == inference.signal.SIGTERM
+        with pytest.raises(KeyboardInterrupt):
+            handler(signum, None)
+
+    def test_no_install_off_the_main_thread(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            inference.signal, "signal", lambda signum, handler: calls.append(signum)
+        )
+        installed = []
+
+        def target():
+            installed.append(inference._install_sigterm_handler())
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        thread.join()
+        assert installed == [False]
+        assert calls == [], "signal.signal must not be called off the main thread"
+
+    def test_no_install_without_sigterm(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            inference.signal, "signal", lambda signum, handler: calls.append(signum)
+        )
+        monkeypatch.delattr(inference.signal, "SIGTERM", raising=False)
+        assert inference._install_sigterm_handler() is False
+        assert calls == []
+
+
 class TestWorkerMetadata:
     """inference.worker_metadata — handshake tensor declaration normalization."""
 
@@ -724,6 +768,117 @@ class TestOuterHandlerErrorTraceback:
         resp.ParseFromString(socket._msgs[0])
         assert resp.uid == "cb-err-1"
         assert resp.single.status.code == "Error"
+        assert resp.single.error_origin == "internal"
+
+
+class TestWorkerErrorOrigin:
+    """Every error frame carries where the failure originated, so the core can
+    retry and score workers without punishing a model bug."""
+
+    def test_value_error_is_internal_and_logs_an_escaped_traceback(self, caplog):
+        class BoomModel(LitAPI):
+            def predict(self, x):
+                raise ValueError("deterministic bug")
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="origin-internal",
+            single=SingleRequest(data=json.dumps({"input": 1}).encode()),
+        )
+        socket.inject(req.SerializeToString())
+
+        with caplog.at_level(logging.ERROR):
+            drive_loop(BoomModel(), socket)
+
+        # A deterministic model failure is answered once: no internal retry.
+        assert len(socket._msgs) == 1
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.single.status.message == "500"
+        assert resp.single.error_origin == "internal"
+
+        records = [
+            r for r in caplog.records
+            if r.levelno >= logging.ERROR and "ValueError" in r.getMessage()
+        ]
+        assert len(records) == 1, [r.getMessage() for r in caplog.records]
+        message = records[0].getMessage()
+        assert "traceback=" in message
+        assert "\n" not in message, "the traceback must stay one log event"
+        assert "\\n" in message, "the traceback newlines must be escaped"
+
+    def test_http_exception_is_model_origin(self):
+        from lite_server.exceptions import HTTPException
+
+        class RejectModel(LitAPI):
+            def predict(self, x):
+                raise HTTPException(422, "input too long")
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="origin-model",
+            single=SingleRequest(data=json.dumps({"input": 1}).encode()),
+        )
+        socket.inject(req.SerializeToString())
+        drive_loop(RejectModel(), socket)
+
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.single.status.message == "422"
+        assert resp.single.error_origin == "model"
+
+    def test_request_cancelled_is_cancel_origin(self):
+        from lite_server.exceptions import RequestCancelled
+
+        class CancelledModel(LitAPI):
+            def predict(self, x):
+                raise RequestCancelled()
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="origin-cancel",
+            single=SingleRequest(data=json.dumps({"input": 1}).encode()),
+        )
+        socket.inject(req.SerializeToString())
+        drive_loop(CancelledModel(), socket)
+
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.single.status.message == "504"
+        assert resp.single.error_origin == "cancel"
+
+    def test_batch_item_origins_follow_the_exception_kind(self):
+        from lite_server.exceptions import HTTPException, RequestCancelled
+
+        class MixedModel(LitAPI):
+            def predict(self, x):
+                kind = x["kind"]
+                if kind == "model":
+                    raise HTTPException(422, "bad input")
+                if kind == "cancel":
+                    raise RequestCancelled()
+                raise ValueError("bug")
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="origin-batch",
+            batch=BatchRequest(items=[
+                BatchItem(uid="model", data=json.dumps({"kind": "model"}).encode()),
+                BatchItem(uid="internal", data=json.dumps({"kind": "internal"}).encode()),
+                BatchItem(uid="cancel", data=json.dumps({"kind": "cancel"}).encode()),
+            ]),
+        )
+        socket.inject(req.SerializeToString())
+        drive_loop(MixedModel(), socket)
+
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        origins = {item.uid: item.error_origin for item in resp.batch.items}
+        assert origins == {
+            "model": "model",
+            "internal": "internal",
+            "cancel": "cancel",
+        }
 
 
 class TestCBLoopRemove:

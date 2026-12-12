@@ -83,6 +83,54 @@ fn d30_element_error(e: &AppError) -> pb::InferResponse {
     }
 }
 
+/// Whether a per-item worker failure must be sanitized before it reaches the
+/// batch client: an unexpected (`internal`) or infrastructure (`worker`)
+/// origin, and not an explicit 4xx (unary parity — a client-class status keeps
+/// its body even from an unexpected origin).
+fn batch_item_is_sanitized(item: &pb::BatchItemResponse) -> bool {
+    if !matches!(
+        item.error_origin.as_deref(),
+        Some("internal") | Some("worker")
+    ) {
+        return false;
+    }
+    !item
+        .status
+        .as_ref()
+        .and_then(|status| status.message.parse::<u16>().ok())
+        .is_some_and(|status| (400..500).contains(&status))
+}
+
+/// Replace an unexpected worker failure's detail with the static public
+/// message, keeping the item's error envelope shape. The detail stays in the
+/// server log.
+fn sanitize_batch_item(item: pb::BatchItemResponse) -> pb::BatchItemResponse {
+    let msg = item
+        .status
+        .as_ref()
+        .map(|status| status.message.clone())
+        .unwrap_or_default();
+    tracing::error!(worker_error = %msg, "worker batch item error");
+    let body = serde_json::json!({
+        "error": {
+            "type": "server_error",
+            "message": "service temporarily unavailable",
+            "code": "internal_error",
+            "param": serde_json::Value::Null,
+        }
+    });
+    pb::BatchItemResponse {
+        data: bytes::Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
+        status: Some(pb::Status {
+            code: "Error".to_string(),
+            message: "500".to_string(),
+        }),
+        status_code: 500,
+        headers: HashMap::new(),
+        ..item
+    }
+}
+
 /// Success element — Json serialized back to bytes; Binary passed
 /// through verbatim (InferResponse carries no per-item content-type field).
 ///
@@ -384,16 +432,23 @@ impl GrpcService {
                 let items: Vec<pb::InferResponse> = batch_resp
                     .items
                     .into_iter()
-                    .map(|item| pb::InferResponse {
-                        data: item.data,
-                        status: item.status,
-                        metrics: None,
-                        // Per-ELEMENT worker metadata. The direct
-                        // batch path used to drop these (it injected only the
-                        // deprecated, never-populated batch-level map); the
-                        // ensemble path already fills them, so both agree now.
-                        headers: response_headers_for_grpc(&item.headers),
-                        status_code: item.status_code,
+                    .map(|item| {
+                        let item = if batch_item_is_sanitized(&item) {
+                            sanitize_batch_item(item)
+                        } else {
+                            item
+                        };
+                        pb::InferResponse {
+                            data: item.data,
+                            status: item.status,
+                            metrics: None,
+                            // Per-ELEMENT worker metadata. The direct
+                            // batch path used to drop these (it injected only the
+                            // deprecated, never-populated batch-level map); the
+                            // ensemble path already fills them, so both agree now.
+                            headers: response_headers_for_grpc(&item.headers),
+                            status_code: item.status_code,
+                        }
                     })
                     .collect();
                 let response = Response::new(pb::BatchInferResponse { items });
@@ -686,5 +741,50 @@ mod tests {
         );
         assert_eq!(second.status_code, 0);
         assert!(second.headers.is_empty(), "elements are independent");
+    }
+
+    fn batch_error(status_code: i32, origin: Option<&str>) -> pb::BatchItemResponse {
+        pb::BatchItemResponse {
+            uid: "item-0".to_string(),
+            data: bytes::Bytes::from_static(
+                br#"{"error":{"type":"server_error","message":"secret detail"}}"#,
+            ),
+            status: Some(pb::Status {
+                code: "Error".to_string(),
+                message: status_code.to_string(),
+            }),
+            status_code,
+            error_origin: origin.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn internal_batch_item_is_sanitized() {
+        let item = batch_error(500, Some("internal"));
+        assert!(batch_item_is_sanitized(&item));
+        let item = sanitize_batch_item(item);
+        assert_eq!(item.status_code, 500);
+        assert_eq!(item.status.as_ref().unwrap().message, "500");
+        let body: serde_json::Value = serde_json::from_slice(&item.data).unwrap();
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["message"], "service temporarily unavailable");
+        assert!(!String::from_utf8_lossy(&item.data).contains("secret detail"));
+    }
+
+    #[test]
+    fn model_legacy_and_cancel_batch_items_pass_through() {
+        assert!(!batch_item_is_sanitized(&batch_error(500, Some("model"))));
+        assert!(!batch_item_is_sanitized(&batch_error(500, None)));
+        assert!(!batch_item_is_sanitized(&batch_error(504, Some("cancel"))));
+        assert!(batch_item_is_sanitized(&batch_error(502, Some("worker"))));
+    }
+
+    #[test]
+    fn explicit_4xx_batch_item_keeps_its_body() {
+        assert!(!batch_item_is_sanitized(&batch_error(
+            422,
+            Some("internal")
+        )));
     }
 }

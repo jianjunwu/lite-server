@@ -13,6 +13,7 @@ import inspect
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 import time
@@ -451,7 +452,11 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
                 request = Request()
                 request.ParseFromString(req_bytes)
             except Exception as e:
-                await socket.send(_make_error_response("", f"Protobuf parse: {e}").SerializeToString())
+                await socket.send(
+                    _make_error_response(
+                        "", f"Protobuf parse: {e}", origin="worker"
+                    ).SerializeToString()
+                )
                 continue
 
             if request.HasField("cancel"):
@@ -633,6 +638,32 @@ def _run_teardown(lit_api, log):
         pipe.close()
 
 
+def _install_sigterm_handler():
+    """Route SIGTERM into the KeyboardInterrupt teardown path.
+
+    The core stops workers with SIGTERM. Raising ``KeyboardInterrupt`` on the
+    main thread reuses the ``except KeyboardInterrupt`` arms in
+    :func:`worker_main`, so ``_run_teardown`` (``LitAPI.teardown`` plus the
+    lifecycle callbacks) runs instead of the interpreter exiting without it.
+
+    Returns ``True`` when a handler was installed. Platforms without SIGTERM
+    and calls from non-main threads keep the interpreter/default behavior;
+    ``signal.signal`` itself is also rejected off the main thread.
+    """
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is None or threading.current_thread() is not threading.main_thread():
+        return False
+
+    def _handle(_signum, _frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(sigterm, _handle)
+    except (ValueError, OSError):
+        return False
+    return True
+
+
 def worker_main():
     # Capture the server pid *before* anything else — model loading may take
     # many seconds and the server could die in that window.  When we reach
@@ -711,6 +742,10 @@ def worker_main():
         "metric_specs": specs,
         "custom_routes": custom_routes,
     })
+
+    # Installed after the model is loaded so the branch's teardown path is
+    # ready to run; one handler covers both the async and CB loops.
+    _install_sigterm_handler()
 
     if args.continuous_batching or config.get("continuous_batching", False):
         context = zmq.Context()

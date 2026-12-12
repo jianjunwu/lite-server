@@ -37,6 +37,8 @@ use super::Outbound;
 mod batch;
 mod bidi;
 mod cancel;
+#[cfg(test)]
+mod error_origin_tests;
 mod lifecycle;
 mod pending;
 mod stream;
@@ -707,6 +709,7 @@ fn ok_response(
                 .collect(),
             status_code: i32::from(response.status_code),
             media_type: response.media_type.unwrap_or_default(),
+            error_origin: None,
         })),
     }
 }
@@ -755,6 +758,7 @@ fn error_frame(uid: String, error: &BackendError, headers: Headers) -> pb::Respo
                 .collect(),
             status_code: i32::from(status_code),
             media_type: "application/json".to_string(),
+            error_origin: Some(error.error_origin().to_string()),
         })),
     }
 }
@@ -798,6 +802,7 @@ fn batch_item_ok(uid: String, response: worker_sdk::wire::WorkerResponse) -> pb:
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
+        error_origin: None,
     }
 }
 
@@ -832,6 +837,7 @@ fn batch_item_error(
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
+        error_origin: Some(error.error_origin().to_string()),
     }
 }
 

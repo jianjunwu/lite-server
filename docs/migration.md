@@ -39,6 +39,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M26 | 0.9.1 | Rust worker authoring API: `decode_request`/`predict` return `Result<StageOutcome<T>, BackendError>` (`Ok(x)` → `Ok(x.into())`); an `Early(WorkerResponse)` skips the remaining stages/hooks; `after_encode_response` takes `&mut RequestContext` and runs before ctx header merge; no protobuf/HTTP/gRPC schema change |
 | M27 | 0.9.3 | Prometheus metric prefix unified on `liteserver_` (see M27 below) |
 | M28 | 0.9.3 | Worker protocol v3 adds the unary cancel control frame; custom workers must advertise v3 to receive it (see M28 below) |
+| M29 | 0.9.3 | Worker error frames carry `error_origin`; an unexpected model exception is sanitized and no longer retried or scored, and a model-authored error is retried only for the transient statuses (see M29 below) |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -1128,3 +1129,39 @@ move to v3.
 
 **Wire impact:** additive protobuf field and an additive worker-protocol
 version; no HTTP or gRPC surface change.
+
+## M29 — Worker error origin classification (0.9.3)
+
+`SingleResponse.error_origin` (field 6) and `BatchItemResponse.error_origin`
+(field 7) let a worker say where a failure originated:
+
+- `"model"` — an author-declared `HTTPException` or typed backend error;
+- `"internal"` — an unexpected exception in model code;
+- `"cancel"` — cooperative cancellation or a deadline;
+- `"worker"` — an infrastructure or malformed-response failure.
+
+Absent means legacy behavior. The bundled Python worker and the Rust worker
+SDK stamp the field; a custom worker may leave it unset and is unaffected.
+
+The core's retry and outlier-ejection policy follows the origin:
+
+- a 4xx is still forwarded verbatim, unscored, and unretried;
+- `"model"` is forwarded verbatim and never scored; it is retried only for
+  429/502/503/504 and fails fast otherwise;
+- `"internal"` and `"cancel"` are never scored and never retried;
+- `"worker"` and an absent 5xx keep today's retry and scoring behavior.
+
+A batch scores the worker only when a failed item has origin `"worker"` or no
+origin; model/internal/cancel item failures leave worker health untouched.
+
+Rendering also changes for unexpected model exceptions: they are now
+sanitized to HTTP 500 / gRPC `INTERNAL` (streaming already did this), and the
+detail plus a full bounded traceback stays in the server log. A
+`ValueError`'s text no longer reaches the client; raise an `HTTPException` if
+the message is meant for the caller.
+
+**Who is affected:** clients that relied on raw `ValueError` text from unary
+or batch failures, and deployments where deterministic model exceptions
+previously ejected workers after the configured streak.
+
+**Wire impact:** additive protobuf fields; no HTTP or gRPC schema change.

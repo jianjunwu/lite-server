@@ -1400,12 +1400,10 @@ mod tests {
             uid: "req-1".to_string(),
             payload: Some(pb::response::Payload::Single(pb::SingleResponse {
                 data: Bytes::from_static(b"ok"),
-                headers: Default::default(),
                 status: Some(pb::Status {
                     code: "Ok".to_string(),
                     message: String::new(),
                 }),
-
                 ..Default::default()
             })),
             metrics: None,
@@ -1424,6 +1422,7 @@ mod tests {
         // must reach the caller's SingleResponse intact.
         let headers = std::collections::HashMap::from([("x-item".to_string(), "bad".to_string())]);
         let item = pb::BatchItemResponse {
+            error_origin: None,
             uid: "u1".to_string(),
             data: Bytes::from_static(b"{\"error\":\"bad\"}"),
             status: Some(pb::Status {

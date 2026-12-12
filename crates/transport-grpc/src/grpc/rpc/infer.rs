@@ -14,7 +14,7 @@ use crate::grpc::auth::{
 use crate::grpc::canary::canary_pin;
 use crate::grpc::error::{
     app_error_to_grpc_status, err, http_status_to_grpc_code, model_error_status,
-    try_parse_model_error, with_retry_after,
+    sanitized_unary_worker_status, try_parse_model_error, with_retry_after,
 };
 use crate::grpc::interceptor;
 use crate::grpc::metadata::response_headers_for_grpc;
@@ -415,6 +415,17 @@ impl GrpcService {
                             .as_ref()
                             .map(|s| s.message.clone())
                             .unwrap_or_default();
+                        let origin = single.error_origin.as_deref();
+                        let http_status = msg.parse::<u16>().ok();
+                        let client_class =
+                            matches!(http_status, Some(status) if (400..500).contains(&status));
+                        // Unexpected model exceptions and infrastructure
+                        // failures must not cross the client boundary; the
+                        // detail stays in the server log. Explicit 4xx stays
+                        // verbatim regardless of origin (unary HTTP parity).
+                        if !client_class && matches!(origin, Some("internal") | Some("worker")) {
+                            return Err(err(sanitized_unary_worker_status(&msg)));
+                        }
                         // If Status.message parses as u16, the worker signalled
                         // a model-level HTTPException with structured error in data.
                         if let Ok(http_status) = msg.parse::<u16>() {
@@ -431,6 +442,11 @@ impl GrpcService {
                                     format!("[model_error] {}", msg),
                                 )),
                             });
+                        }
+                        // A non-numeric cancellation keeps the deadline shape
+                        // rather than looking like an internal fault.
+                        if origin == Some("cancel") {
+                            return Err(err(Status::deadline_exceeded(msg)));
                         }
                         // Not a numeric status code — internal worker error.
                         Err(err(Status::internal(msg)))
@@ -622,6 +638,34 @@ mod tests {
     /// structured single, the bare "Timeout" status was
     /// `WorkerResponseStatus::Unknown` and fell into the success branch
     /// below, returning OK.
+    /// An unexpected model exception (`origin = internal`) must not reach a
+    /// unary gRPC client as raw exception text; it is the same static
+    /// WorkerCrashed status streaming returns, with the detail only in the log.
+    #[tokio::test]
+    async fn infer_internal_worker_error_is_sanitized() {
+        use crate::grpc::request_metrics_tests::{infer_request, ready_service_with_worker};
+        use crate::grpc::test_workers::{metric_test_endpoint, spawn_error_worker};
+        use crate::grpc::LiteServer;
+
+        let model = "infer_internal_err";
+        let endpoint = metric_test_endpoint(model);
+        let _worker = spawn_error_worker(endpoint.clone(), "internal");
+        let service = ready_service_with_worker(model, endpoint).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let status = service
+            .infer(infer_request(model, "1"))
+            .await
+            .expect_err("an internal worker failure must surface as an error");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(
+            !status.message().contains("secret detail"),
+            "internal detail must stay server-side, got {:?}",
+            status.message()
+        );
+        assert_eq!(status.message(), "service temporarily unavailable");
+    }
+
     #[tokio::test]
     async fn infer_worker_timeout_is_deadline_exceeded_not_ok() {
         let model = "infer_tout";

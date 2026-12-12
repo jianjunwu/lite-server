@@ -19,6 +19,12 @@ pub(crate) const ZMQ_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 /// starts only after the command is accepted, so a wedged actor must not park
 /// the caller before that point.
 const ZMQ_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on the deferred `FailAll` delivery when the actor command queue is
+/// momentarily full. The crash handler is synchronous and must not block on a
+/// flooded queue, but the fail-fast contract should not be dropped either: a
+/// drained queue within this window still releases every in-flight request
+/// immediately instead of leaving it to its timeout.
+const FAIL_ALL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(1);
 const STREAM_CHANNEL_SIZE: usize = 64;
 
 /// Send a command to the transport actor with an explicit enqueue bound.
@@ -31,6 +37,26 @@ async fn enqueue_command(
         .await
         .map_err(|_| AppError::Transport("ZMQ command queue is full".to_string()))?
         .map_err(|_| AppError::Transport("ZMQ command channel closed".to_string()))
+}
+
+/// Deliver a deferred `FailAll` once the actor command queue has room, bounded
+/// by `deadline`, then wake the actor. Best-effort: a queue that stays full
+/// (or closes) past the bound leaves in-flight requests to their own timeouts.
+async fn deliver_fail_all(
+    cmd_tx: mpsc::Sender<ZmqCommand>,
+    cmd: ZmqCommand,
+    wake: ActorWake,
+    deadline: Duration,
+) {
+    match tokio::time::timeout(deadline, cmd_tx.send(cmd)).await {
+        Ok(Ok(())) => wake.wake(),
+        Ok(Err(_)) => warn!(
+            "ZMQ fail_all deferred delivery dropped (command channel closed); in-flight requests fall back to timeouts"
+        ),
+        Err(_) => warn!(
+            "ZMQ fail_all deferred delivery timed out after {deadline:?} (command channel full); in-flight requests fall back to timeouts"
+        ),
+    }
 }
 
 /// Bound on the overflow-truncation delivery task.
@@ -133,6 +159,36 @@ pub struct WorkerZmqClient {
 struct ActorExit {
     done: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
+}
+
+/// Cloneable view of the actor wake mechanism. A detached delivery task (see
+/// [`WorkerZmqClient::fail_all`]) cannot borrow the client, so it needs its own
+/// handle to the wake socket and counters.
+#[derive(Clone)]
+struct ActorWake {
+    wake_tx: Option<std::sync::Arc<std::sync::Mutex<zmq::Socket>>>,
+    actor_asleep: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake_send_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ActorWake {
+    /// Interrupt the actor's blocking poll. Best-effort: a full wake pipe
+    /// means the actor is already awake, and a busy actor sees the command on
+    /// its current pass.
+    fn wake(&self) {
+        if !self.actor_asleep.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Some(wake) = &self.wake_tx {
+            // Poison recovery: a panic while holding the lock must not
+            // disable waking — matches ShutdownState's precedent.
+            let guard = wake.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.send(b"\0".as_ref(), zmq::DONTWAIT).is_ok() {
+                self.wake_send_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// libzmq's ipc listener unlinks an existing SOCKET file before
@@ -761,20 +817,34 @@ impl WorkerZmqClient {
     /// linger until their caller-side timeouts (request_timeout, else the
     /// `ZMQ_RESPONSE_TIMEOUT` backstop). The transport stays usable: the
     /// bound socket outlives the worker and a respawned peer reconnects to
-    /// it. Best-effort: a full/closed command channel (flood or teardown)
-    /// falls back to the timeout path with a warn.
+    /// it.
+    ///
+    /// A momentarily full command queue does not drop the fail-fast signal:
+    /// delivery is deferred on a detached task (bounded by
+    /// [`FAIL_ALL_DELIVERY_TIMEOUT`]). A closed queue, or one still full at
+    /// that bound, falls back to the caller's timeout path with a warning.
     pub fn fail_all(&self, reason: &str) {
-        match self.cmd_tx.try_send(ZmqCommand::FailAll {
+        let cmd = ZmqCommand::FailAll {
             reason: reason.to_string(),
-        }) {
+        };
+        match self.cmd_tx.try_send(cmd) {
             Ok(()) => self.wake_actor(),
-            Err(e) => warn!(
-                "ZMQ fail_all dropped ({}); in-flight requests fall back to timeouts",
-                match e {
-                    tokio::sync::mpsc::error::TrySendError::Full(_) => "command channel full",
-                    tokio::sync::mpsc::error::TrySendError::Closed(_) => "command channel closed",
-                }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => warn!(
+                "ZMQ fail_all dropped (command channel closed); in-flight requests fall back to timeouts"
             ),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) => {
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    warn!(
+                        "ZMQ fail_all dropped (command channel full, no runtime to defer on); in-flight requests fall back to timeouts"
+                    );
+                    return;
+                };
+                let cmd_tx = self.cmd_tx.clone();
+                let wake = self.actor_wake();
+                handle.spawn(async move {
+                    deliver_fail_all(cmd_tx, cmd, wake, FAIL_ALL_DELIVERY_TIMEOUT).await;
+                });
+            }
         }
     }
 
@@ -803,17 +873,15 @@ impl WorkerZmqClient {
     /// actor is busy draining (its current pass sees the command) — that
     /// saves a mutex acquisition + syscall per command under load.
     fn wake_actor(&self) {
-        if !self.actor_asleep.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        if let Some(wake) = &self.wake_tx {
-            // Poison recovery: a panic while holding the lock must not
-            // disable waking — matches ShutdownState's precedent.
-            let guard = wake.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.send(b"\0".as_ref(), zmq::DONTWAIT).is_ok() {
-                self.wake_send_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+        self.actor_wake().wake();
+    }
+
+    /// Clone the wake handles for a detached delivery task.
+    fn actor_wake(&self) -> ActorWake {
+        ActorWake {
+            wake_tx: self.wake_tx.clone(),
+            actor_asleep: self.actor_asleep.clone(),
+            wake_send_count: self.wake_send_count.clone(),
         }
     }
 }
@@ -1116,6 +1184,7 @@ fn error_response(uid: &str, message: &str) -> pb::Response {
     pb::Response {
         uid: uid.to_string(),
         payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+            error_origin: None,
             data: Default::default(),
             headers: HashMap::new(),
             status: Some(pb::Status {

@@ -1220,6 +1220,13 @@ headers, and `with_error_type` overrides the wire type — Python's
 class; a parseable `Retry-After` header upgrades it to
 `RetryClass::RetryAfter(secs)`.
 
+`error_origin()` reports where the failure originated, so the core's retry
+and outlier-scoring policy matches the Python worker: `deadline_exceeded` (and
+`cancelled`) is `"cancel"`, `internal` is `"internal"`, and every other
+constructor is `"model"`. The runtime stamps it onto the error frame; an
+author-declared 5xx is retried only for 429/502/503/504, and an internal
+failure is neither retried nor scored.
+
 ## Launch arguments
 
 When the core spawns a Rust worker it passes (`crates/engine/src/worker/launch.rs`):

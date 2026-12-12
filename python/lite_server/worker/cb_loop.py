@@ -48,7 +48,9 @@ from lite_server.proto import CBAddRequest, Request, Response, SingleResponse
 from lite_server.worker.cancel import CANCEL_REGISTRY
 from lite_server.worker.common import (
     _build_single_response,
+    _error_origin,
     _format_exc_brief,
+    _format_exc_full,
     _get_pipeline,
     _is_health_probe,
     _make_error_response,
@@ -147,12 +149,16 @@ class CBLoop:
                 self._drive(self.pipe.preprocess(ctx))
             except HTTPException as e:
                 self._drive(self.pipe.run_on_error(ctx, e))
-                err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e))
+                err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e), origin=_error_origin(e))
                 self._queue_frame(err_resp.SerializeToString())
                 return
             except Exception as e:
+                self.log.error(
+                    "cb add %s failed: %s traceback=%s",
+                    cb_add.uid, _format_exc_brief(e), _format_exc_full(e),
+                )
                 self._drive(self.pipe.run_on_error(ctx, e))
-                err_resp = _make_error_response(cb_add.uid, str(e), headers=_merge_err_headers(ctx, e))
+                err_resp = _make_error_response(cb_add.uid, str(e), headers=_merge_err_headers(ctx, e), origin="internal")
                 self._queue_frame(err_resp.SerializeToString())
                 return
             if ctx.early is not None:
@@ -170,12 +176,16 @@ class CBLoop:
             except HTTPException as e:
                 del self.active[cb_add.uid]
                 self._drive(self.pipe.run_on_error(ctx, e))
-                err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e))
+                err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e), origin=_error_origin(e))
                 self._queue_frame(err_resp.SerializeToString())
             except Exception as e:
+                self.log.error(
+                    "cb prefill failed for %s: %s traceback=%s",
+                    cb_add.uid, _format_exc_brief(e), _format_exc_full(e),
+                )
                 del self.active[cb_add.uid]
                 self._drive(self.pipe.run_on_error(ctx, e))
-                err_resp = _make_error_response(cb_add.uid, f"prefill failed: {e}", headers=_merge_err_headers(ctx, e))
+                err_resp = _make_error_response(cb_add.uid, f"prefill failed: {e}", headers=_merge_err_headers(ctx, e), origin="internal")
                 self._queue_frame(err_resp.SerializeToString())
 
     def _step_once(self):
@@ -212,15 +222,18 @@ class CBLoop:
                 self.log.warning("cb step rejected: %s", e.detail)
                 for state in list(self.active.values()):
                     self._drive(self.pipe.run_on_error(state.ctx, e))
-                    err_resp = _make_error_response(state.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(state.ctx, e))
+                    err_resp = _make_error_response(state.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(state.ctx, e), origin=_error_origin(e))
                     self._queue_frame(err_resp.SerializeToString())
                 self.active.clear()
                 return
             except Exception as e:
-                self.log.error("cb step error: %s", _format_exc_brief(e))
+                self.log.error(
+                    "cb step error: %s traceback=%s",
+                    _format_exc_brief(e), _format_exc_full(e),
+                )
                 for state in list(self.active.values()):
                     self._drive(self.pipe.run_on_error(state.ctx, e))
-                    err_resp = _make_error_response(state.uid, f"step failed: {e}", headers=_merge_err_headers(state.ctx, e))
+                    err_resp = _make_error_response(state.uid, f"step failed: {e}", headers=_merge_err_headers(state.ctx, e), origin="internal")
                     self._queue_frame(err_resp.SerializeToString())
                 self.active.clear()
                 return
@@ -241,6 +254,7 @@ class CBLoop:
                         self._queue_frame(_make_error_response(
                             state.uid, f"has_finished failed: {e}",
                             headers=_merge_err_headers(state.ctx, e),
+                            origin="internal",
                         ).SerializeToString())
                         continue
                 if finished:
@@ -265,12 +279,15 @@ class CBLoop:
                     except HTTPException as e:
                         self.log.warning("cb encode rejected for %s: %s", uid, e.detail)
                         self._drive(self.pipe.run_on_error(state.ctx, e))
-                        err_resp = _make_error_response(uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(state.ctx, e))
+                        err_resp = _make_error_response(uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(state.ctx, e), origin=_error_origin(e))
                         self._queue_frame(err_resp.SerializeToString())
                     except Exception as e:
-                        self.log.error("cb encode error for %s: %s", uid, _format_exc_brief(e))
+                        self.log.error(
+                            "cb encode error for %s: %s traceback=%s",
+                            uid, _format_exc_brief(e), _format_exc_full(e),
+                        )
                         self._drive(self.pipe.run_on_error(state.ctx, e))
-                        err_resp = _make_error_response(uid, f"encode failed: {e}", headers=_merge_err_headers(state.ctx, e))
+                        err_resp = _make_error_response(uid, f"encode failed: {e}", headers=_merge_err_headers(state.ctx, e), origin="internal")
                         self._queue_frame(err_resp.SerializeToString())
 
     # -- step thread --------------------------------------------------------

@@ -230,6 +230,22 @@ impl BackendError {
         self.retry_class().is_retryable()
     }
 
+    /// Where the failure originated, for the core's retry and outlier-ejection
+    /// policy.
+    ///
+    /// A deadline or cancellation maps to `"cancel"` (the caller's budget is
+    /// gone; it is not a model fault), an internal failure maps to
+    /// `"internal"` (unexpected backend state, not the request's fault), and
+    /// every author-declared class maps to `"model"`. The runtime stamps this
+    /// value onto the wire frame.
+    pub const fn error_origin(&self) -> &'static str {
+        match self.kind {
+            ErrorKind::DeadlineExceeded => "cancel",
+            ErrorKind::Internal => "internal",
+            _ => "model",
+        }
+    }
+
     /// Attach response headers to the error (for example `Retry-After`).
     #[must_use]
     pub fn with_headers(mut self, headers: Headers) -> Self {
@@ -455,6 +471,27 @@ mod tests {
         assert_eq!(err.error_type(), "model_error");
         assert_eq!(err.kind(), ErrorKind::ModelError);
         assert_eq!(err.headers().get("x-reason"), Some("test"));
+    }
+
+    #[test]
+    fn error_origin_maps_kind_to_core_policy() {
+        assert_eq!(
+            BackendError::deadline_exceeded("deadline elapsed").error_origin(),
+            "cancel"
+        );
+        assert_eq!(BackendError::cancelled().error_origin(), "cancel");
+        assert_eq!(BackendError::internal("boom").error_origin(), "internal");
+        for err in [
+            BackendError::bad_request("bad shape"),
+            BackendError::unauthorized("who"),
+            BackendError::forbidden("nope"),
+            BackendError::not_found("no such model"),
+            BackendError::unavailable("worker restarting"),
+            BackendError::not_implemented("bidi"),
+            BackendError::model_error(418, "teapot"),
+        ] {
+            assert_eq!(err.error_origin(), "model", "{err}");
+        }
     }
 
     #[test]

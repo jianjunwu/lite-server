@@ -40,6 +40,7 @@ pub(crate) fn spawn_ok_worker(endpoint: String) -> std::thread::JoinHandle<()> {
             let resp = pb::Response {
                 uid: req.uid,
                 payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                    error_origin: None,
                     data: Bytes::from_static(b"{\"ok\":true}"),
                     status: Some(pb::Status {
                         code: "Ok".to_string(),
@@ -76,12 +77,52 @@ pub(crate) fn spawn_status_code_worker(
             let resp = pb::Response {
                 uid: req.uid,
                 payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                    error_origin: None,
                     data: Bytes::from_static(b"{\"ok\":true}"),
                     status: Some(pb::Status {
                         code: "Ok".to_string(),
                         message: String::new(),
                     }),
                     status_code,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            if s.send(resp.encode_to_vec(), 0).is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// PAIR worker answering every unary request with a numeric-500 Error single
+/// stamped with `origin` and a structured body carrying a leaky detail.
+pub(crate) fn spawn_error_worker(
+    endpoint: String,
+    origin: &'static str,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let ctx = zmq::Context::new();
+        let s = ctx.socket(zmq::PAIR).expect("worker socket");
+        s.connect(&endpoint).expect("worker connect");
+        let _ = s.set_rcvtimeo(5000);
+        while let Ok(bytes) = s.recv_bytes(0) {
+            let req = match pb::Request::decode(bytes.as_slice()) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let resp = pb::Response {
+                uid: req.uid,
+                payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                    error_origin: Some(origin.to_string()),
+                    data: Bytes::from_static(
+                        br#"{"error":{"type":"server_error","message":"secret detail"}}"#,
+                    ),
+                    status: Some(pb::Status {
+                        code: "Error".to_string(),
+                        message: "500".to_string(),
+                    }),
+                    status_code: 500,
                     ..Default::default()
                 })),
                 ..Default::default()

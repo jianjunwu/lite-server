@@ -1346,7 +1346,7 @@ mod request_metrics_tests {
     }
 
     /// Registry (registered + ready) and queue (one worker client) for `model`.
-    async fn ready_service_with_worker(model: &str, endpoint: String) -> GrpcService {
+    pub(super) async fn ready_service_with_worker(model: &str, endpoint: String) -> GrpcService {
         let registry = Arc::new(ModelRegistry::new());
         registry
             .register(

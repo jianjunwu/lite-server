@@ -16,7 +16,10 @@ use axum::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::{error, Instrument};
+use tracing::Instrument;
+
+mod worker_error;
+use worker_error::worker_error;
 
 // ===== Inference =====
 
@@ -1065,81 +1068,6 @@ fn missing_usage(
         "{} version {} did not report {label} usage",
         resolved.model, resolved.version
     ))
-}
-
-/// Translate one error-shaped `SingleResponse` from a worker into the shared
-/// application error type. A numeric `Status.message` is a model-level
-/// `HTTPException` carrying a structured body; anything else is sanitized as a
-/// worker failure.
-fn worker_error(
-    single: pb::SingleResponse,
-    model_name: &str,
-    resolved_version: &str,
-    duration: f64,
-) -> AppError {
-    let data = if single.data.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_slice(&single.data).unwrap_or(json!({}))
-    };
-    let msg = single
-        .status
-        .as_ref()
-        .and_then(|status| {
-            if status.message.is_empty() {
-                None
-            } else {
-                Some(status.message.clone())
-            }
-        })
-        .unwrap_or_else(|| "unknown worker error".to_string());
-
-    if let Ok(http_status) = msg.parse::<u16>() {
-        let err_obj = data.get("error");
-        let error_type = err_obj
-            .and_then(|error| error.get("type"))
-            .and_then(|value| value.as_str())
-            .unwrap_or("model_error")
-            .to_string();
-        let error_message = err_obj
-            .and_then(|error| error.get("message"))
-            .and_then(|value| value.as_str())
-            .unwrap_or("model error")
-            .to_string();
-        let error_code = err_obj
-            .and_then(|error| error.get("code"))
-            .and_then(|value| value.as_str())
-            .map(str::to_string);
-        let error_param = err_obj
-            .and_then(|error| error.get("param"))
-            .and_then(|value| value.as_str())
-            .map(str::to_string);
-        let family = match http_status / 100 {
-            4 => "4xx",
-            _ => "5xx",
-        };
-        prometheus::record_request_end(model_name, resolved_version, family, duration);
-        return AppError::ModelError(Box::new(crate::error::ModelErrorData {
-            status_code: http_status,
-            error_type,
-            detail: error_message,
-            code: error_code,
-            param: error_param,
-            headers: if single.headers.is_empty() {
-                None
-            } else {
-                Some(single.headers.clone())
-            },
-        }));
-    }
-
-    error!(
-        worker_error = %msg,
-        duration_ms = %(duration * 1000.0) as u64,
-        "Worker returned error"
-    );
-    prometheus::record_request_end(model_name, resolved_version, "5xx", duration);
-    AppError::WorkerCrashed(msg)
 }
 
 /// Attach the OUTPUT step's worker response metadata to the

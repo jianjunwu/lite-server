@@ -177,6 +177,17 @@ fn sanitized_worker_status(message: &str) -> Status {
     app_error_to_grpc_status(&AppError::WorkerCrashed(message.to_string()))
 }
 
+/// Sanitize an unexpected worker exception on the unary face.
+///
+/// A worker that stamps `origin = internal` (or `worker`) is telling the core
+/// that the detail is not author-authored, so unary rendering withholds it
+/// exactly like the streaming path: the detail stays in the server log and the
+/// client receives the static `WorkerCrashed` status.
+pub(super) fn sanitized_unary_worker_status(message: &str) -> Status {
+    tracing::error!(worker_error = %message, "worker unary error");
+    app_error_to_grpc_status(&AppError::WorkerCrashed(message.to_string()))
+}
+
 /// Whether a gRPC status code is a client-class error. Mirrors the
 /// HTTP 4xx/5xx split in error.rs: client-class codes log at info, server
 /// faults at error. ResourceExhausted (429) is client-class so a saturated
@@ -752,6 +763,17 @@ mod audit_tests {
             "streaming must withhold the same detail as unary"
         );
         assert!(!status.message().contains("secret internal detail"));
+    }
+
+    #[test]
+    fn unary_internal_worker_error_is_sanitized() {
+        let status = super::sanitized_unary_worker_status("ValueError: secret detail");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(
+            status.message(),
+            AppError::WorkerCrashed("x".into()).client_message()
+        );
+        assert!(!status.message().contains("secret detail"));
     }
 
     #[test]

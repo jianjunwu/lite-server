@@ -86,8 +86,10 @@ fn no_routable_worker(message: &str) -> BatchError {
         worker_idx: None,
         code: "Error".to_string(),
         message: message.to_string(),
+        retryable: true,
         single: Some((
             pb::SingleResponse {
+                error_origin: None,
                 status: Some(pb::Status {
                     code: "Error".to_string(),
                     message: "503".to_string(),
@@ -283,8 +285,10 @@ pub(super) async fn do_send_batch(
             worker_idx: None,
             code: "Error".to_string(),
             message: "no workers available".to_string(),
+            retryable: true,
             single: Some((
                 pb::SingleResponse {
+                    error_origin: None,
                     status: Some(pb::Status {
                         code: "Error".to_string(),
                         message: "503".to_string(),
@@ -304,8 +308,10 @@ pub(super) async fn do_send_batch(
             worker_idx: None,
             code: "Error".to_string(),
             message: "all workers have exited".to_string(),
+            retryable: true,
             single: Some((
                 pb::SingleResponse {
+                    error_origin: None,
                     status: Some(pb::Status {
                         code: "Error".to_string(),
                         message: "503".to_string(),
@@ -489,6 +495,7 @@ pub(super) async fn do_send_batch(
                             worker_idx: Some(worker_idx),
                             code: "Error".to_string(),
                             message: "all batch items abandoned".to_string(),
+                            retryable: true,
                             single: None,
                         });
                     }
@@ -514,6 +521,23 @@ pub(super) async fn do_send_batch(
             // count the aggregate N times).
             match resp.payload {
                 Some(pb::response::Payload::Batch(batch_resp)) => {
+                    // Only a worker-origin (or legacy origin-less) failed item
+                    // is evidence the worker is sick. A model/internal/cancel
+                    // item is the request's outcome, so a batch of those keeps
+                    // the worker healthy even though not every item succeeded.
+                    let worker_failure = batch.iter().any(|queue_item| {
+                        match batch_resp
+                            .items
+                            .iter()
+                            .find(|item| item.uid == queue_item.uid)
+                        {
+                            None => true,
+                            Some(item) => {
+                                crate::worker::protocol::status_is_error(item.status.as_ref())
+                                    && matches!(item.error_origin.as_deref(), None | Some("worker"))
+                            }
+                        }
+                    });
                     let all_ok =
                         deliver_batch_responses(&mut *batch, batch_resp, resp.metrics, &|m| {
                             if !all_warmup {
@@ -523,23 +547,30 @@ pub(super) async fn do_send_batch(
 
                     inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
                     update_worker_saturation(model_name, version, inflight);
-                    if all_ok {
-                        outlier.record_success(worker_idx);
-                        debug!(model = %model_name, version = %version, worker_idx = worker_idx, "batch ok");
-                        Ok(worker_idx)
-                    } else {
+                    if worker_failure {
                         if outlier.record_error(worker_idx) {
                             prometheus::inc_worker_ejection(model_name, version);
                         }
-                        // Per-item responses (real errors included) were
-                        // already delivered above — nothing left to retry.
-                        Err(BatchError {
-                            worker_idx: Some(worker_idx),
-                            code: "Error".to_string(),
-                            message: "one or more batch items failed".to_string(),
-                            single: None,
-                        })
+                        debug!(
+                            model = %model_name,
+                            version = %version,
+                            worker_idx = worker_idx,
+                            all_ok,
+                            "batch delivered with worker-origin failures"
+                        );
+                    } else {
+                        outlier.record_success(worker_idx);
+                        debug!(
+                            model = %model_name,
+                            version = %version,
+                            worker_idx = worker_idx,
+                            all_ok,
+                            "batch delivered"
+                        );
                     }
+                    // Per-item responses (real errors included) were already
+                    // delivered above — every item is settled, so no retry.
+                    Ok(worker_idx)
                 }
                 Some(pb::response::Payload::Single(single_resp)) => {
                     let is_error =
@@ -564,22 +595,36 @@ pub(super) async fn do_send_batch(
                             worker_idx: Some(worker_idx),
                             code: "Error".to_string(),
                             message: "request-level error".to_string(),
+                            retryable: false,
                             single: None,
                         })
                     } else if is_error {
-                        // Worker-level failure: keep the item for retry on
-                        // another worker, carrying the worker's real response
-                        // for verbatim delivery if retries are exhausted.
+                        // Keep the item for a possible retry on another worker,
+                        // carrying the worker's real response for verbatim
+                        // delivery if retries are exhausted or skipped.
+                        let origin = single_resp.error_origin.as_deref();
+                        let worker_fault = matches!(origin, None | Some("worker"));
+                        // Author-declared transient statuses keep the retry
+                        // table; every other model/internal/cancel outcome is
+                        // deterministic for this request and fails fast.
+                        let retryable = match origin {
+                            Some("model") => {
+                                matches!(single_resp.status_code, 429 | 502 | 503 | 504)
+                            }
+                            Some("internal") | Some("cancel") => false,
+                            _ => true,
+                        };
                         let st = single_resp.status.clone().unwrap_or_default();
                         inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
                         update_worker_saturation(model_name, version, inflight);
-                        if outlier.record_error(worker_idx) {
+                        if worker_fault && outlier.record_error(worker_idx) {
                             prometheus::inc_worker_ejection(model_name, version);
                         }
                         Err(BatchError {
                             worker_idx: Some(worker_idx),
                             code: st.code,
                             message: st.message,
+                            retryable,
                             single: Some((single_resp, resp.metrics)),
                         })
                     } else {
@@ -617,6 +662,7 @@ pub(super) async fn do_send_batch(
                         worker_idx: Some(worker_idx),
                         code: "Error".to_string(),
                         message: "unexpected response type".to_string(),
+                        retryable: true,
                         single: None,
                     })
                 }
@@ -637,6 +683,7 @@ pub(super) async fn do_send_batch(
                     "request timeout".to_string(),
                     Some((
                         pb::SingleResponse {
+                            error_origin: None,
                             status: Some(pb::Status {
                                 code: "Error".to_string(),
                                 message: "504".to_string(),
@@ -659,6 +706,7 @@ pub(super) async fn do_send_batch(
                 worker_idx: Some(worker_idx),
                 code,
                 message,
+                retryable: true,
                 single,
             })
         }
@@ -779,6 +827,12 @@ pub(super) async fn send_batch_with_retry(
             Err(e) => {
                 if batch.is_empty() {
                     return; // per-item responses already delivered — nothing to retry
+                }
+                if !e.retryable {
+                    // A deterministic failure (model/internal/cancel) would
+                    // fail identically elsewhere; retrying only burns compute.
+                    fail_batch_items(&mut batch, &e);
+                    return;
                 }
                 // Only a real worker failure excludes that worker from the
                 // retry routing; synthetic routing errors name no worker and
