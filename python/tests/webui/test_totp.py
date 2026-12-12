@@ -3,6 +3,7 @@
 import hashlib
 import json
 import threading
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -13,6 +14,8 @@ import lite_server.webui.auth as auth_module
 from lite_server.webui.app import build_app
 from lite_server.webui.auth import (
     COOKIE_NAME,
+    LOCK_THRESHOLD,
+    LOCK_WINDOW,
     TOTP_CHALLENGE_MAX_ATTEMPTS,
     UserStore,
 )
@@ -241,3 +244,91 @@ def test_challenge_attempts_are_capped(ctx):
         for _ in range(TOTP_CHALLENGE_MAX_ATTEMPTS + 3)
     ]
     assert max(seen) == TOTP_CHALLENGE_MAX_ATTEMPTS, seen
+
+
+# ---- failures are counted across challenges (not just per challenge) ----
+#
+# A password that verifies used to clear the failure record before the second
+# factor ran. Combined with the per-challenge attempt budget, an attacker who
+# knows the password could start a fresh challenge every five guesses forever,
+# and the account/IP lockouts never engaged.
+
+def test_should_lock_account_after_repeated_totp_failures(ctx):
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    challenge = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    for _ in range(LOCK_THRESHOLD):
+        res = fresh.post("/api/auth/totp", headers=CSRF,
+                         json={"challenge": challenge, "code": "000000"})
+        assert res.status_code == 401
+    # The right password no longer helps: the account is locked.
+    res = login(fresh, "admin", "Admin-pass-1234")
+    assert res.status_code == 423
+    assert res.json()["error"] == "account_locked"
+    assert COOKIE_NAME not in fresh.cookies
+    fresh.close()
+
+
+def test_should_reject_old_challenge_once_account_locked(ctx):
+    """A challenge issued before the lock must not keep accepting guesses:
+    the second factor is re-checked against the account lock, not just the
+    per-challenge attempt budget."""
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    first = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    second = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    for _ in range(LOCK_THRESHOLD):
+        fresh.post("/api/auth/totp", headers=CSRF,
+                   json={"challenge": first, "code": "000000"})
+    since = (datetime.now(timezone.utc) - LOCK_WINDOW).isoformat()
+    assert len(ctx.store.failed_attempts(username="admin", since=since)) == LOCK_THRESHOLD
+
+    res = fresh.post("/api/auth/totp", headers=CSRF,
+                     json={"challenge": second, "code": pyotp.TOTP(secret).now()})
+    assert res.status_code == 423
+    assert res.json()["error"] == "account_locked"
+    assert "retryAfterSec" in res.json()
+    assert COOKIE_NAME not in fresh.cookies
+    # The blocked submission is neither verified nor recorded.
+    assert len(ctx.store.failed_attempts(username="admin", since=since)) == LOCK_THRESHOLD
+    fresh.close()
+
+
+def test_should_reject_old_challenge_once_ip_throttled(ctx, monkeypatch):
+    monkeypatch.setattr(auth_module, "IP_LOCK_THRESHOLD", 2)
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    first = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    second = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    for _ in range(2):
+        fresh.post("/api/auth/totp", headers=CSRF,
+                   json={"challenge": first, "code": "000000"})
+
+    res = fresh.post("/api/auth/totp", headers=CSRF,
+                     json={"challenge": second, "code": pyotp.TOTP(secret).now()})
+    assert res.status_code == 429
+    assert res.json()["error"] == "too_many_attempts"
+    assert "Retry-After" in res.headers
+    assert COOKIE_NAME not in fresh.cookies
+    fresh.close()
+
+
+def test_should_clear_failed_attempts_after_successful_totp(ctx):
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    challenge = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    for _ in range(2):
+        fresh.post("/api/auth/totp", headers=CSRF,
+                   json={"challenge": challenge, "code": "000000"})
+    since = (datetime.now(timezone.utc) - LOCK_WINDOW).isoformat()
+    assert len(ctx.store.failed_attempts(username="admin", since=since)) == 2
+
+    res = fresh.post("/api/auth/totp", headers=CSRF,
+                     json={"challenge": challenge, "code": pyotp.TOTP(secret).now()})
+    assert res.status_code == 200
+    assert ctx.store.failed_attempts(username="admin", since=since) == []
+    fresh.close()

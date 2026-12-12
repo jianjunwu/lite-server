@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import bcrypt
 import httpx
@@ -261,6 +262,25 @@ def test_should_reject_overlong_password_with_400_not_500(ctx):
     res = client.post("/api/users", headers=CSRF,
                       json={"username": "longpw", "password": "p" * 100, "role": "viewer"})
     assert res.status_code == 400
+
+
+def test_should_truncate_login_attempt_username_consistently(ctx):
+    # login_attempts is keyed by a username the login route never validates;
+    # a 64 KiB body could otherwise be persisted per row. The write and every
+    # query/delete must clip identically so lock counting stays consistent.
+    long_name = "q" * 1000
+    for _ in range(auth_module.LOCK_THRESHOLD):
+        ctx["store"].record_failed_attempt("127.0.0.1", long_name)
+    rows = ctx["store"]._db.query(
+        "SELECT username FROM login_attempts WHERE ip = ?", ("127.0.0.1",))
+    assert rows
+    assert all(len(r["username"]) == auth_module.LOGIN_ATTEMPT_FIELD_MAX for r in rows)
+
+    since = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+    assert len(ctx["store"].failed_attempts(username=long_name, since=since)) \
+        == auth_module.LOCK_THRESHOLD
+    ctx["store"].clear_failed_attempts(long_name)
+    assert ctx["store"].failed_attempts(username=long_name, since=since) == []
 
 
 def test_should_return_401_not_500_when_login_password_exceeds_bcrypt_limit(ctx):

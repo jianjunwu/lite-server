@@ -43,6 +43,14 @@ SESSION_OWNER_TTL = timedelta(hours=48)
 # read through a bounded stream: a chunked multi-GB payload must not be
 # buffered before authentication runs.
 AUTH_JSON_BODY_LIMIT = 64 * 1024
+# Audit fields often carry attacker-controlled input (a login username is
+# unvalidated). Clip them at the storage boundary so an oversized value cannot
+# bloat the audit table or the log sink.
+AUDIT_FIELD_MAX = 256
+# The login route never validates the username before storing it in
+# login_attempts; clip it to the same bound so one request cannot persist an
+# oversized row (valid usernames are at most 32 characters).
+LOGIN_ATTEMPT_FIELD_MAX = 256
 
 _logger = logging.getLogger("lite_server.webui.audit")
 
@@ -71,6 +79,22 @@ _STATUS_FOR = {"invalid": 400, "duplicate": 409, "not_found": 404, "forbidden": 
 
 def _now() -> str:
     return utcnow()
+
+
+def _clip_audit(value: str | None) -> str | None:
+    """Caps an audit field; these are unauthenticated inputs at the login
+    boundary, and the audit table has no retention sweep."""
+    if isinstance(value, str) and len(value) > AUDIT_FIELD_MAX:
+        return value[:AUDIT_FIELD_MAX]
+    return value
+
+
+def _clip_login_name(username: str) -> str:
+    """Clips the unvalidated login username. Writes, reads, and deletes all
+    go through this, so lock counting matches for an overlong name."""
+    if isinstance(username, str) and len(username) > LOGIN_ATTEMPT_FIELD_MAX:
+        return username[:LOGIN_ATTEMPT_FIELD_MAX]
+    return username
 
 
 def _hash(password: str) -> str:
@@ -294,12 +318,37 @@ class UserStore:
 
     # ---- registration and invites ----
 
+    @staticmethod
+    def _invite_usable(invite) -> bool:
+        return (invite is not None
+                and invite["revoked_at"] is None
+                and invite["use_count"] < invite["max_uses"]
+                and (invite["expires_at"] is None or invite["expires_at"] > _now()))
+
+    def _invite_precheck(self, raw: dict) -> None:
+        """Cheap gate before the expensive bcrypt hash: reject a missing,
+        unknown, expired, revoked, or exhausted invite. The transaction below
+        re-checks and consumes it, so this precheck is advisory (it closes no
+        race), but it stops an anonymous caller from burning a worker thread
+        per invalid request."""
+        if self.user_count() == 0:
+            return
+        code = raw.get("inviteCode")
+        if not isinstance(code, str) or not code:
+            raise AuthError("forbidden", "invite_required")
+        if not self._invite_usable(
+                self._db.query_one("SELECT * FROM invites WHERE code = ?", (code,))):
+            raise AuthError("invalid", "invalid_invite")
+
     def register(self, raw: dict) -> dict:
         """Public registration: open (first user becomes admin) when the store
         is empty, otherwise a valid invite code is required. The invite check,
         its consumption, and the user insert are one transaction."""
         username = self._validate_username(raw.get("username"))
         password = self._validate_password(raw.get("password"))
+        # Fail cheap checks before bcrypt: an invalid invite must not cost a
+        # cost-12 hash on an unauthenticated endpoint.
+        self._invite_precheck(raw)
         # bcrypt is ~250ms of CPU; hashing inside the transaction would hold
         # the store's global lock and stall every other request.
         password_hash = _hash(password)
@@ -314,9 +363,7 @@ class UserStore:
                 invite = conn.execute(
                     "SELECT * FROM invites WHERE code = ?", (code,)
                 ).fetchone()
-                if (invite is None or invite["revoked_at"] is not None
-                        or invite["use_count"] >= invite["max_uses"]
-                        or (invite["expires_at"] is not None and invite["expires_at"] <= _now())):
+                if not self._invite_usable(invite):
                     raise AuthError("invalid", "invalid_invite")
                 role = invite["role"]
                 conn.execute("UPDATE invites SET use_count = use_count + 1 WHERE code = ?", (code,))
@@ -458,7 +505,7 @@ class UserStore:
     def record_failed_attempt(self, ip: str | None, username: str) -> None:
         self._db.execute(
             "INSERT INTO login_attempts (ts, ip, username, success) VALUES (?, ?, ?, 0)",
-            (_now(), ip, username),
+            (_now(), ip, _clip_login_name(username)),
         )
         # Keep the table bounded; anything outside the window is irrelevant.
         cutoff = (datetime.now(timezone.utc) - LOCK_WINDOW).isoformat()
@@ -471,7 +518,7 @@ class UserStore:
             rows = self._db.query(
                 "SELECT ts FROM login_attempts WHERE username = ? AND success = 0 AND ts > ?"
                 " ORDER BY ts ASC",
-                (username, since),
+                (_clip_login_name(username), since),
             )
         else:
             rows = self._db.query(
@@ -482,13 +529,17 @@ class UserStore:
         return [r["ts"] for r in rows]
 
     def clear_failed_attempts(self, username: str) -> None:
-        self._db.execute("DELETE FROM login_attempts WHERE username = ?", (username,))
+        self._db.execute(
+            "DELETE FROM login_attempts WHERE username = ?", (_clip_login_name(username),))
 
     # ---- audit ----
 
     def record_audit(self, action: str, *, actor: str | None = None,
                      target: str | None = None, ip: str | None = None,
                      detail: dict | None = None) -> None:
+        actor = _clip_audit(actor)
+        target = _clip_audit(target)
+        ip = _clip_audit(ip)
         self._db.execute(
             "INSERT INTO audit (ts, actor, action, target, ip, detail) VALUES (?, ?, ?, ?, ?, ?)",
             (utcnow(), actor, action, target, ip,
@@ -859,6 +910,31 @@ def _finish_login(request: Request, store: UserStore, user: UserRecord) -> JSONR
     return response
 
 
+def _record_failed_login(store: UserStore, *, ip: str | None, username: str,
+                         since: str) -> None:
+    """Records one failed credential check (password or second factor).
+
+    The IP-throttle audit is written once, when the source first reaches the
+    threshold. The old code audited every 429 response, so an unauthenticated
+    client could grow the audit table without bound just by retrying."""
+    store.record_failed_attempt(ip, username)
+    if ip and len(store.failed_attempts(ip=ip, since=since)) == IP_LOCK_THRESHOLD:
+        store.record_audit("login_throttled", target=username or None, ip=ip)
+
+
+def _account_lock_response(failures: list[str], now: datetime) -> JSONResponse | None:
+    """Shared account-lock gate for the password and second-factor steps. A
+    challenge issued before the lock must not remain a way around it."""
+    if len(failures) < LOCK_THRESHOLD:
+        return None
+    oldest_of_last_five = datetime.fromisoformat(failures[-LOCK_THRESHOLD])
+    retry_after = max(1, int((oldest_of_last_five + LOCK_WINDOW - now).total_seconds()))
+    return JSONResponse(
+        {"error": "account_locked", "retryAfterSec": retry_after},
+        status_code=423,
+    )
+
+
 # Inference calls (unary/SSE) are open to viewers; everything else on the proxy
 # is admin-class and needs operator+. Matched against the URL path only —
 # query strings must never influence the exemption.
@@ -964,8 +1040,9 @@ def create_router(store: UserStore) -> APIRouter:
         window_start = (now - LOCK_WINDOW).isoformat()
 
         # IP throttle: sustained failures from one source, any account.
+        # Rejected requests are not audited here; the threshold crossing is
+        # recorded once in _record_failed_login.
         if ip and len(store.failed_attempts(ip=ip, since=window_start)) >= IP_LOCK_THRESHOLD:
-            store.record_audit("login_throttled", target=username or None, ip=ip)
             return JSONResponse(
                 {"error": "too_many_attempts"},
                 status_code=429,
@@ -975,29 +1052,27 @@ def create_router(store: UserStore) -> APIRouter:
         # Account lockout: exact per-account anti-bruteforce. Locked accounts
         # skip bcrypt entirely (the lock status is not a secret).
         if username:
-            failures = store.failed_attempts(username=username, since=window_start)
-            if len(failures) >= LOCK_THRESHOLD:
-                oldest_of_last_five = datetime.fromisoformat(failures[-LOCK_THRESHOLD])
-                retry_after = max(1, int((oldest_of_last_five + LOCK_WINDOW - now).total_seconds()))
-                return JSONResponse(
-                    {"error": "account_locked", "retryAfterSec": retry_after},
-                    status_code=423,
-                )
+            locked = _account_lock_response(
+                store.failed_attempts(username=username, since=window_start), now)
+            if locked is not None:
+                return locked
 
         # bcrypt at cost 12 blocks the event loop for ~250ms; run it off-loop.
         user = await anyio.to_thread.run_sync(store.verify, username, password) if username else None
         if user is None:
-            store.record_failed_attempt(ip, username)
+            _record_failed_login(store, ip=ip, username=username, since=window_start)
             store.record_audit("login_failure", target=username or None, ip=ip)
             if username and len(store.failed_attempts(username=username, since=window_start)) == LOCK_THRESHOLD:
                 store.record_audit("account_locked", target=username, ip=ip)
             return JSONResponse({"error": "invalid_credentials"}, status_code=401)
 
-        store.clear_failed_attempts(user.username)
         if user.totp_secret is not None:
-            # Password verified; the second factor gates the actual session.
+            # Password verified, but the second factor still gates the session:
+            # keep the failure record until TOTP succeeds, so guesses across
+            # freshly created challenges accumulate toward the account lock.
             challenge = store.create_challenge(user.username)
             return JSONResponse({"totpRequired": True, "challenge": challenge})
+        store.clear_failed_attempts(user.username)
         store.record_audit("login_success", actor=user.username, ip=ip)
         return _finish_login(request, store, user)
 
@@ -1011,16 +1086,36 @@ def create_router(store: UserStore) -> APIRouter:
         if challenge is None:
             return JSONResponse({"error": "invalid_challenge"}, status_code=401)
         username = challenge["username"]
+        now = datetime.now(timezone.utc)
+        window_start = (now - LOCK_WINDOW).isoformat()
+        # Re-check the lock state here, not only at password login: a challenge
+        # issued before the lock (or before the IP was throttled) must not stay
+        # valid. Blocked submissions are not verified and not recorded.
+        if ip and len(store.failed_attempts(ip=ip, since=window_start)) >= IP_LOCK_THRESHOLD:
+            return JSONResponse(
+                {"error": "too_many_attempts"},
+                status_code=429,
+                headers={"Retry-After": str(int(LOCK_WINDOW.total_seconds()))},
+            )
+        locked = _account_lock_response(
+            store.failed_attempts(username=username, since=window_start), now)
+        if locked is not None:
+            return locked
         user = store.get(username)
         verified = user is not None and user.totp_secret is not None and (
             pyotp.TOTP(user.totp_secret).verify(code, valid_window=1)
             or store.consume_backup_code(username, code)
         )
         if not verified:
+            # Count the guess against the account and source IP, not only the
+            # challenge: the password step no longer clears the record, so a
+            # fresh challenge cannot reset the lockout budget.
+            _record_failed_login(store, ip=ip, username=username, since=window_start)
             store.record_audit("totp_failure", target=username, ip=ip)
             if store.bump_challenge_attempts(challenge_id) >= TOTP_CHALLENGE_MAX_ATTEMPTS:
                 store.delete_challenge(challenge_id)
             return JSONResponse({"error": "invalid_code"}, status_code=401)
+        store.clear_failed_attempts(username)
         store.delete_challenge(challenge_id)
         store.record_audit("login_success", actor=username, ip=ip, detail={"secondFactor": True})
         return _finish_login(request, store, user)
