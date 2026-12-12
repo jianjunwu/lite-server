@@ -34,7 +34,7 @@ use health::GrpcHealthHandle;
 pub use health::{HealthReporter, ServingState};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::info;
@@ -88,16 +88,17 @@ pub struct WorkerManager {
     // same generation. Keyed separately from the upload/admin op locks: those
     // may be held across a call into this manager (delete_version holds the
     // version op lock while unloading), so reusing them here would deadlock.
-    // The lock map only grows; every entry is a single uncontended mutex once
-    // the lifecycle call returns.
-    lifecycle_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    // Entries are Weak so a released (model, version) does not pin its mutex
+    // forever; the map is swept once it crosses a size threshold, and an
+    // entry still held by an in-flight lifecycle call is never swept.
+    lifecycle_locks: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     // Serializes load/reload for one model. Those paths hold a version
     // lifecycle lock while evicting another version of the same model (LRU
     // `max_loaded_versions`), so two concurrent loads of different versions
     // could otherwise wait on each other's version locks. Acquired before the
     // per-version lock; unload only takes the version lock, so there is no
     // reverse edge.
-    model_lifecycle_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    model_lifecycle_locks: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     // Log level passed to Python workers
     log_level: String,
     // Interpreter used to spawn Python workers. Resolved once at construction

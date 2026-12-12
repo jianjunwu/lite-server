@@ -7,34 +7,53 @@ use serde_json::Value;
 use std::sync::Arc;
 use tracing::warn;
 
+/// Insertion-count threshold that triggers a sweep of dead (no-strong-ref)
+/// lock entries. Reaching it prunes released keys; keys still held are
+/// always retained, so a burst of live locks may temporarily exceed it.
+const OP_LOCK_PRUNE_THRESHOLD: usize = 256;
+
 /// Per-(model, version) mutex serializing directory-level mutations:
 /// the upload commit path's exists-check + commit + artifact housekeeping on
-/// one side, version deletion's unload + removal on the other. Entries are
-/// insert-ONLY: the key space is bounded by repo contents, and removing an
-/// entry would reintroduce the classic dashmap removal/waiter race (a
-/// waiter on the old Arc and a newcomer on a fresh Arc could enter the
-/// critical section together).
+/// one side, version deletion's unload + removal on the other. The map values
+/// are `Weak`, so a version that stops being mutated does not pin its mutex:
+/// released entries are swept once the map crosses `OP_LOCK_PRUNE_THRESHOLD`.
+/// Upgrade and install happen under the entry's shard lock, so a caller never
+/// sees a fresh `Arc` while another caller still holds the old one for the
+/// same key.
 ///
 /// Lock order everywhere: the per-model RwLock (below) first, then this
 /// version mutex — never the reverse.
-pub type VersionOpLocks = dashmap::DashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+pub type VersionOpLocks =
+    dashmap::DashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 /// Per-model RwLock serializing whole-model deletes against in-flight
 /// uploads of any of its versions: whole-model delete holds the WRITE guard
 /// across unload + directory removal + artifact sweeps, while uploads and
-/// version deletion hold a READ guard. Insert-only for the same dashmap
-/// removal/waiter reason as `VersionOpLocks`.
-type ModelOpLocks = dashmap::DashMap<String, Arc<tokio::sync::RwLock<()>>>;
+/// version deletion hold a READ guard. `Weak` values for the same reason as
+/// `VersionOpLocks`.
+type ModelOpLocks = dashmap::DashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>;
+
+/// Acquire (creating on first use) the RwLock for one model. Upgrade and
+/// install both happen under the entry's shard lock; once the map crosses
+/// the threshold, released entries are swept (live ones are kept).
+fn model_op_lock_in(locks: &ModelOpLocks, model: &str) -> Arc<tokio::sync::RwLock<()>> {
+    if locks.len() >= OP_LOCK_PRUNE_THRESHOLD {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let mut slot = locks.entry(model.to_string()).or_default();
+    if let Some(lock) = slot.upgrade() {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    *slot = Arc::downgrade(&lock);
+    lock
+}
 
 /// Clone the Arc'd RwLock for one model; the caller holds a read or write
 /// guard across its critical section.
 pub fn model_op_lock(model: &str) -> Arc<tokio::sync::RwLock<()>> {
     static LOCKS: std::sync::OnceLock<ModelOpLocks> = std::sync::OnceLock::new();
-    LOCKS
-        .get_or_init(dashmap::DashMap::new)
-        .entry(model.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
-        .clone()
+    model_op_lock_in(LOCKS.get_or_init(dashmap::DashMap::new), model)
 }
 
 pub fn version_op_locks() -> &'static VersionOpLocks {
@@ -42,13 +61,30 @@ pub fn version_op_locks() -> &'static VersionOpLocks {
     LOCKS.get_or_init(dashmap::DashMap::new)
 }
 
-/// Clone the Arc'd mutex for one (model, version) op; the caller holds the
-/// guard across its critical section.
-pub async fn version_op_lock(model: &str, version: &str) -> Arc<tokio::sync::Mutex<()>> {
-    version_op_locks()
+/// Acquire (creating on first use) the mutex for one (model, version) op;
+/// the caller holds the guard across its critical section.
+fn version_op_lock_in(
+    locks: &VersionOpLocks,
+    model: &str,
+    version: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    if locks.len() >= OP_LOCK_PRUNE_THRESHOLD {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let mut slot = locks
         .entry((model.to_string(), version.to_string()))
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+        .or_default();
+    if let Some(lock) = slot.upgrade() {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    *slot = Arc::downgrade(&lock);
+    lock
+}
+
+/// Clone the Arc'd mutex for one (model, version) op.
+pub async fn version_op_lock(model: &str, version: &str) -> Arc<tokio::sync::Mutex<()>> {
+    version_op_lock_in(version_op_locks(), model, version)
 }
 
 /// Auto-load an uploaded version (shared by both upload endpoints and the
@@ -840,5 +876,85 @@ mod tests {
             }
             other => panic!("expected validation error, got {other:?}"),
         }
+    }
+
+    /// While a (model, version) lock is held, lookups must reuse the same
+    /// allocation; after release a fresh one replaces the dead Weak.
+    #[tokio::test]
+    async fn version_op_lock_shares_arc_then_replaces_after_release() {
+        let locks = VersionOpLocks::new();
+        let first = version_op_lock_in(&locks, "m", "1");
+        let guard = first.clone().lock_owned().await;
+        let while_held = version_op_lock_in(&locks, "m", "1");
+        assert!(Arc::ptr_eq(&first, &while_held));
+
+        let weak_before = Arc::downgrade(&first);
+        drop(while_held);
+        drop(first);
+        drop(guard);
+        assert!(weak_before.upgrade().is_none());
+
+        let fresh = version_op_lock_in(&locks, "m", "1");
+        let stored = locks
+            .get(&("m".to_string(), "1".to_string()))
+            .and_then(|weak| weak.upgrade())
+            .expect("the fresh lock must be installed in the map");
+        assert!(Arc::ptr_eq(&fresh, &stored));
+    }
+
+    /// Concurrent callers of the same key share one lock even while it is
+    /// already held.
+    #[tokio::test]
+    async fn version_op_lock_concurrent_callers_share_one_arc() {
+        let locks = Arc::new(VersionOpLocks::new());
+        let first = version_op_lock_in(&locks, "m", "1");
+        let guard = first.clone().lock_owned().await;
+
+        let locks2 = locks.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let lock = version_op_lock_in(&locks2, "m", "1");
+            tx.send(Arc::as_ptr(&lock) as usize).unwrap();
+            let _guard = lock.lock_owned().await;
+        });
+
+        let waited = rx.await.unwrap();
+        assert_eq!(waited, Arc::as_ptr(&first) as usize);
+        assert!(!waiter.is_finished());
+        drop(guard);
+        waiter.await.unwrap();
+    }
+
+    /// A sweep triggered by many released model locks keeps a live one.
+    #[test]
+    fn model_op_lock_prune_keeps_held_entry() {
+        let locks = ModelOpLocks::new();
+        let held = model_op_lock_in(&locks, "held");
+        for i in 0..(OP_LOCK_PRUNE_THRESHOLD * 2) {
+            drop(model_op_lock_in(&locks, &format!("dead{i}")));
+        }
+        let len = locks.len();
+        assert!(
+            len <= OP_LOCK_PRUNE_THRESHOLD,
+            "released model op locks accumulated: {len} entries"
+        );
+        let again = model_op_lock_in(&locks, "held");
+        assert!(Arc::ptr_eq(&held, &again));
+    }
+
+    /// Historical (model, version) uploads/deletes must not accumulate lock
+    /// entries once their critical sections ended.
+    #[tokio::test]
+    async fn version_op_locks_do_not_grow_with_released_history() {
+        let model = format!("prune-version-{}", uuid::Uuid::new_v4());
+        for i in 0..(OP_LOCK_PRUNE_THRESHOLD * 3) {
+            drop(version_op_lock(&model, &i.to_string()).await);
+            drop(model_op_lock(&format!("{model}-{i}")));
+        }
+        let len = version_op_locks().len();
+        assert!(
+            len <= OP_LOCK_PRUNE_THRESHOLD * 2,
+            "released version op locks accumulated: {len} entries"
+        );
     }
 }

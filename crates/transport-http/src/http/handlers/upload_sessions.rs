@@ -49,6 +49,11 @@ fn default_chunk_size() -> u64 {
 const MAX_SESSION_FILES: usize = 1024;
 const MAX_ACTIVE_SESSIONS: usize = 8;
 
+/// Insertion-count threshold that triggers a sweep of dead (no-strong-ref)
+/// per-session lock entries. Reaching it prunes released sessions; a lock
+/// still held by an in-flight PUT/complete/DELETE is always retained.
+const COMPLETE_LOCK_PRUNE_THRESHOLD: usize = 256;
+
 // ===== Session meta (persisted as session.json in the staging dir) =====
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -195,12 +200,33 @@ async fn load_session(
 
 /// Per-staging-dir mutex serializing `complete` calls for one session
 /// (the loser sees state != uploading → 409), and the delete handler
-/// against an in-flight complete.
-fn complete_locks() -> &'static dashmap::DashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>> {
-    static LOCKS: std::sync::OnceLock<
-        dashmap::DashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>,
-    > = std::sync::OnceLock::new();
+/// against an in-flight complete. Values are `Weak`, so sessions that reached
+/// a terminal state do not pin their mutex; released entries are swept once
+/// the map crosses `COMPLETE_LOCK_PRUNE_THRESHOLD`.
+type CompleteLocks = dashmap::DashMap<std::path::PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>;
+
+fn complete_locks() -> &'static CompleteLocks {
+    static LOCKS: std::sync::OnceLock<CompleteLocks> = std::sync::OnceLock::new();
     LOCKS.get_or_init(dashmap::DashMap::new)
+}
+
+/// Acquire (creating on first use) the per-session mutex. Upgrade and
+/// install both happen under the entry's shard lock, so a newcomer can never
+/// get a fresh `Arc` while another request still holds the old one — which is
+/// why no explicit removal is needed on completion. `staging` must name the
+/// same session path for the lifetime of both critical sections.
+fn complete_lock(staging: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = complete_locks();
+    if locks.len() >= COMPLETE_LOCK_PRUNE_THRESHOLD {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let mut slot = locks.entry(staging.to_path_buf()).or_default();
+    if let Some(lock) = slot.upgrade() {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    *slot = Arc::downgrade(&lock);
+    lock
 }
 
 // ===== Handlers =====
@@ -453,10 +479,7 @@ pub async fn put_session_chunk(
     // Critical section: meta state check + the atomic rename. The body is
     // already on disk in our private temp, so a stalled/slow peer cannot
     // hold this lock.
-    let lock = complete_locks()
-        .entry(staging.clone())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone();
+    let lock = complete_lock(&staging);
     let _guard = lock.lock().await;
 
     // Re-read under the lock: the pre-lock state check was a TOCTOU against
@@ -521,10 +544,7 @@ pub async fn complete_upload_session(
     // the lock below — a concurrent complete may have advanced it).
     let (staging, _meta) = load_session(&state, &model_name, &version, &sid).await?;
 
-    let lock = complete_locks()
-        .entry(staging.clone())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone();
+    let lock = complete_lock(&staging);
     let _guard = lock.lock().await;
 
     // Re-read under the lock: a concurrent complete may have advanced state.
@@ -568,13 +588,11 @@ pub async fn complete_upload_session(
             let mut done = completing;
             done.state = SessionState::Completed;
             let _ = write_meta(&staging, &done).await;
-            // The entry is removed only after the session reached a
-            // terminal state — a waiter on the old Arc 404s on its meta
-            // re-read, so no two critical sections overlap (the dashmap
-            // removal/waiter race). Delete keeps its entry instead
-            // (insert-only — it races in-flight completes, not terminal
-            // ones).
-            complete_locks().remove(&staging);
+            // No lock-entry removal here: the map holds a Weak, so the entry
+            // becomes dead once this guard and any waiter's clone drop, and
+            // is swept on a later insertion. Removing it while a waiter still
+            // held the old Arc would let a newcomer create a second Arc for
+            // the same session and enter alongside that waiter.
             // The commit already moved the version dir out of staging;
             // chunks and the assembled artifacts are session residue.
             if let Err(e) = remove_completed_staging(&staging).await {
@@ -785,13 +803,11 @@ pub async fn delete_upload_session(
     let (staging, _meta) = load_session(&state, &model_name, &version, &sid).await?;
     // Serialize against an in-flight complete: it holds this per-session
     // lock across assemble + finalize, so the delete must wait for it
-    // rather than yanking the staging dir mid-commit. The lock entry is
-    // kept (insert-only) — removing it here would reintroduce the dashmap
-    // removal/waiter race (see the VersionOpLocks comment in files.rs).
-    let lock = complete_locks()
-        .entry(staging.clone())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone();
+    // rather than yanking the staging dir mid-commit. The Weak entry is
+    // swept later along with other released sessions; no explicit removal
+    // is needed (and removing while a waiter holds the old Arc would let a
+    // newcomer enter on a fresh one).
+    let lock = complete_lock(&staging);
     let _guard = lock.lock().await;
     // A complete that won the race already committed and removed the
     // staging dir — that is a successful delete outcome. A chunk PUT
