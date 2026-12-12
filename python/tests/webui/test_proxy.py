@@ -483,6 +483,42 @@ def test_buffered_model_upload_response_is_decoded_and_drops_length(auth_client,
     assert res.headers.get("content-length") == str(len(res.content))
 
 
+def test_filtered_list_read_failure_returns_502(auth_client, monkeypatch):
+    """A buffered list filter that dies mid-read must surface the same 502
+    envelope as the send phase, not a Starlette 500."""
+    auth_client.store.set_model_grant("viewer1", "plain", "alpha", "viewer")
+    auth_client.login("viewer1", "Viewer-pass-1234")
+
+    async def _boom(self):
+        raise httpx.ReadError("upstream read failed")
+
+    monkeypatch.setattr(httpx.Response, "aread", _boom)
+
+    res = auth_client.client.get("/api/i/plain/v2/models")
+
+    assert res.status_code == 502
+    assert res.json() == {"error": "instance_unreachable", "instance": "plain"}
+
+
+def test_buffered_mutation_read_failure_returns_502(auth_client, monkeypatch):
+    """The buffered init/batch-delete/model-upload branches share the same
+    read-failure mapping: an httpx read error is an unreachable instance."""
+    auth_client.login("admin", "Admin-pass-1234")
+
+    async def _boom(self):
+        raise httpx.ReadError("upstream read failed")
+
+    monkeypatch.setattr(httpx.Response, "aread", _boom)
+
+    res = auth_client.client.post(
+        "/api/i/plain/v2/repository/models/m/versions/1/upload-sessions",
+        headers=CSRF, json={"files": [{"name": "w.bin", "size": 64}]},
+    )
+
+    assert res.status_code == 502
+    assert res.json() == {"error": "instance_unreachable", "instance": "plain"}
+
+
 def test_streamed_response_keeps_content_encoding(auth_client, upstream):
     """The streaming path forwards raw bytes, so the encoding stays valid."""
     upstream.set_gzip()

@@ -263,6 +263,12 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
             and ownership.whitelist_active(store, inst_id, user)):
         try:
             raw = await upstream.aread()
+        except httpx.HTTPError:
+            # The headers arrived but the body read failed (reset, timeout,
+            # bad encoding). The send phase already maps this to a 502; a
+            # read failure is the same unreachable-instance condition.
+            return JSONResponse(
+                {"error": "instance_unreachable", "instance": inst_id}, status_code=502)
         finally:
             await upstream.aclose()
         if 200 <= upstream.status_code < 300:
@@ -286,6 +292,9 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
     if buffered:
         try:
             raw = await upstream.aread()
+        except httpx.HTTPError:
+            return JSONResponse(
+                {"error": "instance_unreachable", "instance": inst_id}, status_code=502)
         finally:
             await upstream.aclose()
         if 200 <= upstream.status_code < 300:
