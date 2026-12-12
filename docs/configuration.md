@@ -119,6 +119,8 @@ logging:
   level: info                  # Log level: trace, debug, info, warn, error. Runtime-adjustable
                                # for the Rust core via GET/POST /v2/logging (never persisted;
                                # a valid RUST_LOG locks the endpoint with 409)
+  format: text                 # text | json. Applies to stdout and both file sinks; json
+                               # emits one object per line for Loki/Elastic/CloudWatch.
   info_output: null            # Separate file for info-level logs
   error_output: null           # Separate file for error-level logs (error-only, not runtime-adjustable)
   rotation: none               # none, size, daily, hourly
@@ -175,6 +177,35 @@ alerts:
   queue_depth_critical: 500
   p99_ms_warning: 500
   p99_ms_critical: 2000
+  # Counter-derived rules read the /metrics/timeline fields.
+  error_ratio_warning: 0.05          # errors_per_s / max(qps, epsilon)
+  error_ratio_critical: 0.2
+  retries_per_s_warning: 1.0
+  retries_per_s_critical: 10.0
+  ejections_per_s_warning: 0.1
+  ejections_per_s_critical: 1.0
+  stream_errors_per_s_warning: 1.0
+  stream_errors_per_s_critical: 10.0
+  warmup_failures_per_s_warning: 0.01
+  warmup_failures_per_s_critical: 0.1
+  load_failures_per_s_warning: 0.01
+  load_failures_per_s_critical: 0.1
+  respawn_failures_per_s_warning: 0.01
+  respawn_failures_per_s_critical: 0.1
+  # Optional rules: 0 disables each threshold (both 0 = rule off).
+  worker_rss_mb_warning: 0
+  worker_rss_mb_critical: 0
+  ttft_p99_ms_warning: 0
+  ttft_p99_ms_critical: 0
+  tbt_p99_ms_warning: 0
+  tbt_p99_ms_critical: 0
+
+health:
+  # /readyz and the aggregate gRPC Health service "".
+  # any (default): one serving (Ready|Impaired) version is enough.
+  # all: every loaded version must be serving; a Pending/Loading/WarmingUp/
+  #      Failed/Degraded version makes the server not-ready.
+  readiness_policy: any
 
 rate_limit:
   max_buckets: 65536           # Max distinct rate-limit buckets (per IP/route key).
@@ -827,6 +858,7 @@ lite-server serve [flags]
 | `--model-repo` | Model repository path | `model_repository.path` |
 | `--timeout` | Global request timeout | `server.timeout` |
 | `--log-level` | Log level | `logging.level` |
+| `--log-format` | Log output format (text/json) | `logging.format` |
 | `--log-info-output` | Info log output file | `logging.info_output` |
 | `--log-error-output` | Error log output file | `logging.error_output` |
 | `--log-rotation` | Log rotation strategy (none/size/daily/hourly) | `logging.rotation` |

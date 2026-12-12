@@ -25,6 +25,25 @@ the metrics, the label semantics, the bucket changes, and the semantic notes
 | `liteserver_http_connections` | `transport` | Open HTTP connections (`transport`: `tcp`/`tls`/`uds`). Connection-level resource signal — idle keep-alive connections, TLS handshakes, and slowloris holds are visible here, not in request metrics. Not gated. |
 | `liteserver_callback_dispatch_dropped_total` | `reason` | Callback dispatches dropped by the concurrency cap (`reason="concurrency"`, 64 in-flight) or cut by `callbacks.timeout_secs` (`reason="timeout"`). Callbacks are fire-and-forget; this counter makes the loss visible. Not gated. |
 
+### Route, rejection, and worker-lifecycle metrics
+
+These families are additive (they do not change the existing request
+families). `route` is a bounded template from the router (`/v2/models/{model}/infer`,
+`/v1/chat/completions`, ...), never a raw path; `method`, status codes, and gRPC
+codes are likewise bounded.
+
+| Metric | Labels | Notes |
+|---|---|---|
+| `liteserver_http_requests_total` | `route, method, status` | Per-route RED count. `status` is the numeric HTTP status. |
+| `liteserver_http_request_duration_seconds` | `route, method` | Per-route end-to-end duration. |
+| `liteserver_grpc_requests_total` | `method, code` | Per-RPC RED count (`method`: Infer/BatchInfer/StreamInfer/BidiStream/DecoupledInfer). |
+| `liteserver_grpc_request_duration_seconds` | `method` | Per-RPC duration. |
+| `liteserver_requests_rejected_total` | `transport, reason` | Rejections before dispatch. `transport`: `http`/`grpc`; `reason` is a closed enum: `auth`, `rate_limit`, `not_ready`, `queue_full`, `max_inflight`, `max_connections`, `timeout`, `concurrency_limit`, `validation`, `other`. Streaming keeps its dedicated `stream_rejected_total`. |
+| `liteserver_worker_startup_duration_seconds` | `model, version` | Spawn + handshake time, including respawn warmup. |
+| `liteserver_worker_recycles_total` | `model, version, reason` | Rolling recycles (`reason="rolling_recycle"` today). |
+| `liteserver_worker_crashes_total` | `model, version` | Unexpected worker exits (not graceful kills/recycles). |
+| `liteserver_panics_total` | `site` | Contained panics (`http_unary`, `ws_writer`). A contained panic is a server bug, not a request error. |
+
 ### Process & build info
 
 | Metric | Labels | Notes |
@@ -39,7 +58,14 @@ the metrics, the label semantics, the bucket changes, and the semantic notes
 All process metrics refresh at scrape time inside `/metrics` (no background
 task). Unary early rejections (404/503/401/429/400 before queue dispatch)
 count toward `liteserver_requests_total`, as do ensemble unary top-level
-requests (one request = one count; sub-model steps are not counted).
+requests (one request = one count; sub-model steps are not counted); the
+rejection reason is counted separately in
+`liteserver_requests_rejected_total`.
+
+`GET /metrics` negotiates `application/openmetrics-text` (the response keeps
+the classic text payload plus the mandatory `# EOF` terminator) and gzip
+(`Content-Encoding: gzip`) when the client accepts it. The default remains
+Prometheus text.
 
 ### Worker memory
 
@@ -224,6 +250,23 @@ structured stream lifecycle logs (`stream opened` / `stream closed` with
 `stream cancelled by client`). Access-log latency for streaming should be
 read as first-byte time.
 
+Each access record carries `model`, `version`, `route` (bounded template),
+`method`, `path`, `status`, `client_ip`, `xff` (truncated), `request_id`,
+`trace_id` (empty unless OTel is enabled and the request has a valid trace),
+and `elapsed_ms`. Per-model logging is still gated by
+`policies.request_log`; the gRPC data plane relies on spans, route metrics,
+and stream lifecycle logs rather than an HTTP access line.
+
+### Log formats and correlation
+
+`logging.format: text` (default) emits the historical `[LEVEL]` text lines.
+`logging.format: json` (or `--log-format json`) emits one JSON object per
+event from stdout and both file sinks, preserving the same filters, rotation,
+and audit pinning. Python and Rust-native workers append
+`request_id=... trace_id=...` to their log lines from a request-scoped
+context (a contextvar in Python, a `request_context` tracing span in Rust), so
+worker logs join the originating request without extra plumbing.
+
 ### Control-plane audit (D27)
 
 Every control-plane **mutation** emits a structured audit record (HTTP admin
@@ -312,6 +355,11 @@ Each entry carries:
 | `cpu_percent` | `liteserver_process_cpu_seconds_total` delta | Process-wide, cumulative across cores — may exceed 100. The sampler refreshes process metrics itself, so no scraper is required. |
 | `retries_per_s` | `liteserver_retries_total` delta | Rated over the sample window. |
 | `ejections_per_s` | `liteserver_worker_ejections_total` delta | Rated over the sample window. |
+| `errors_per_s` | `liteserver_requests_total{status=4xx\|5xx}` delta | Error-request rate over the sample window; the `/alerts` error ratio divides it by `qps`. |
+| `stream_errors_per_s` | `liteserver_stream_errors_total` delta | Summed across `stream_kind` and `kind`, rated over the sample window. |
+| `warmup_failures_per_s` | `liteserver_model_warmup_total{status=failure\|timeout}` delta | Terminal warmup failures only (`success` excluded), rated over the sample window. |
+| `load_failures_per_s` | `liteserver_model_load_total{action=load,status=fail}` delta | Load failures (the label value is `fail`, not `failure`), rated over the sample window. |
+| `respawn_failures_per_s` | `liteserver_worker_respawn_failures_total` delta | Summed across `reason`, rated over the sample window. |
 
 Instances older than this schema omit the new fields entirely; clients must
 treat absent fields as "not supported by this instance version".
@@ -340,21 +388,34 @@ metrics:
 Memory cost is bounded by `timeline_max_points` × loaded versions; the ring
 is per model/version and reaped on unload.
 
-### `tokens_generated` semantics
+### Token accounting: approximate vs exact
 
-Python workers report `tokens_generated` in the Done-frame `Metrics` —
-an **approximation** equal to the per-stream output chunk count (no worker-side
-tokenizer; exact counting is a follow-up item). It is carried as a parameter
-to `collect_metrics`, **not** through the shared per-worker `_metric_values`
+`lite_server_tokens_generated_total` remains the **approximate** streaming
+counter: the per-stream output chunk count. It is carried as a parameter to
+`collect_metrics`, **not** through the shared per-worker `_metric_values`
 channel, so concurrent streams cannot cross-contaminate. Unary paths do not
-fill it (no chunk concept). Zero-chunk streams report 0 and the Rust
-`> 0` guard keeps `lite_server_tokens_generated_total` unexposed.
+fill it (no chunk concept). Zero-chunk streams report 0 and the Rust `> 0`
+guard keeps the series unexposed.
 
-`prefill_ms` / `decode_ms` are **not** filled by the worker in this release:
-prefill's TTFT definition differs from the Rust-side TTFT (two conflicting numbers),
-and decode includes downstream backpressure (ZMQ HWM blocking inflates the
-worker-side window). Both move to the tokenizer follow-up item together with
-exact token counting.
+Exact accounting is model-reported through optional fields on the same
+`Metrics` frame:
+
+| Metric | Labels | Notes |
+|---|---|---|
+| `lite_server_tokens_input_total` | `model, version` | Exact input tokens, when the model reports them. |
+| `lite_server_tokens_output_total` | `model, version` | Exact output tokens. Absent/zero means "not reported"; no value is fabricated. |
+| `liteserver_streaming_tpot_seconds` | `model, version, protocol` | Derived at stream close as `(duration - TTFT) / (output_tokens - 1)`; recorded only when at least two output tokens and a TTFT are known. |
+| `lite_server_kv_cache_utilization` | `model, version` | Latest model-reported KV utilization in `[0,1]`. The unlabeled GIE/EPP `{namespace}:kv_cache_utilization` gauge carries the maximum across models and stays NaN until a model reports. |
+
+Python: `lit_api.report_token_usage(input_tokens=None, output_tokens=None)` and
+`lit_api.report_kv_cache_utilization(value)`; typed OpenAI unary/streaming
+adapters mirror backend `usage` automatically. Rust: `MetricsHandle::report_token_usage`
+and `report_kv_cache_utilization`. A model that returns a `usage` object should
+not also report the same tokens, or the counters double-count.
+
+`prefill_ms` / `decode_ms` remain model-reported gauges (recorded only when
+positive); a model that can measure them may set them, but the core does not
+invent values.
 
 ### Accelerator metrics (vendor-neutral)
 
@@ -393,9 +454,11 @@ staleness. With no reports the array is empty (`[]`) — clients should show a
 "model has not reported" empty state, not an error. With the feature off the
 route is unmounted (404).
 
-`kv_cache_utilization` is deliberately untouched: device memory is **not** a
-KV-cache proxy, and the GIE gauge stays NaN until a model reports KV
-utilization explicitly.
+`kv_cache_utilization` is still not derived from device memory: the GIE gauge
+stays NaN until a model reports KV utilization explicitly through the worker
+metrics channel. The labeled `lite_server_kv_cache_utilization{model,version}`
+family exposes the per-model value; the GIE gauge carries the maximum across
+models for the per-instance autoscaler contract.
 
 ## OpenTelemetry
 
@@ -408,10 +471,14 @@ exemplar-ready metrics overlay is provided.
 
 Trace context reaches the Python worker via the existing `RequestMeta.headers`
 map (`traceparent` / `tracestate` / `baggage`). The worker **reads** the
-header to correlate logs/trace_id but **creates no span**. Distributed tracing
-therefore stops at the Rust boundary; end-to-end tracing into the worker is a
-follow-up (requires Python-side instrumentation). No protobuf change is
-needed — propagation rides the existing headers map.
+header to correlate logs and trace ids, and forwards the validated
+`traceparent`/`tracestate` plus the request id on `ServerProxy` loopback calls
+so custom routes and ensemble steps stay in the same trace. The worker still
+**creates no span**; end-to-end tracing into worker code remains a follow-up
+(requires Python-side instrumentation). No protobuf change is needed —
+propagation rides the existing headers map. The Rust-native worker applies the
+same model: a `request_context` span carries request/trace ids into its logs,
+without exporting a worker span.
 
 ### Two-level opt-in
 
