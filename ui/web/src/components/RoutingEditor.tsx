@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button, InputNumber, Space, Table, Tag } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { validateWeights } from '../api/mutations';
@@ -17,9 +17,19 @@ interface RoutingEditorProps {
 export function RoutingEditor({ model, versions, onClose }: RoutingEditorProps) {
   const { t } = useTranslation();
   const { apply, busy } = useApplyRouting(model);
-  const [weights, setWeights] = useState<Record<string, number>>(
-    Object.fromEntries(versions.map((v) => [v.version, v.weight])),
-  );
+  const weightsFrom = (vs: VersionInfo[]) =>
+    Object.fromEntries(vs.map((v) => [v.version, v.weight]));
+  const [weights, setWeights] = useState<Record<string, number>>(() => weightsFrom(versions));
+
+  // The same editor instance can survive a model switch on /models/:name, and
+  // the version list arrives from an async query. Resync the draft whenever
+  // the model or the server-side weights change, but not on every parent
+  // render or while the user is typing. The version/weight pairs are the
+  // stable identity of the baseline this draft diffs against.
+  const versionsKey = versions.map((v) => `${v.version}:${v.weight}`).join('|');
+  useEffect(() => {
+    setWeights(weightsFrom(versions));
+  }, [model, versionsKey]);
 
   const validation = validateWeights(weights);
   const before = Object.fromEntries(versions.map((v) => [v.version, v.weight]));

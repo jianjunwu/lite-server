@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App as AntdApp } from 'antd';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import '../i18n';
 import { ModelDetailPage } from '../pages/ModelDetailPage';
@@ -117,6 +117,41 @@ function renderPage(model = 'ghost', fetchImpl?: (url: string) => Response) {
           <Routes>
             <Route path="/models/:name" element={<ModelDetailPage />} />
             <Route path="/models/:name/versions/:version" element={<div>version detail probe</div>} />
+          </Routes>
+        </AntdApp>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
+/** Renders the page with a button that navigates to another model on the
+ * same /models/:name route, mirroring a GlobalSearch jump. */
+function renderNavigablePage(model = 'echo', other = 'other') {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: 'not found' }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    ),
+  );
+  function GoToOther() {
+    const navigate = useNavigate();
+    return (
+      <button onClick={() => navigate(`/models/${other}?i=prod`)}>go-other-model</button>
+    );
+  }
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <MemoryRouter initialEntries={[`/models/${model}?i=prod`]}>
+      <QueryClientProvider client={queryClient}>
+        <AntdApp>
+          <GoToOther />
+          <Routes>
+            <Route path="/models/:name" element={<ModelDetailPage />} />
           </Routes>
         </AntdApp>
       </QueryClientProvider>
@@ -509,6 +544,26 @@ describe('ModelDetailPage information architecture', () => {
     expect(screen.getByRole('tab', { name: 'Access' })).toBeTruthy();
     expect(screen.queryByRole('tab', { name: 'Workers' })).toBeNull();
     expect(screen.queryByRole('tab', { name: 'Compare' })).toBeNull();
+  });
+});
+
+describe('ModelDetailPage model switch', () => {
+  it('should_reset_page_local_state_when_navigating_to_another_model', async () => {
+    loadEcho();
+    renderNavigablePage('echo', 'other');
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Versions' }));
+    await waitFor(() =>
+      expect(document.querySelector('.ant-tabs-tab-active')?.textContent).toBe('Versions'),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'go-other-model' }));
+
+    // A different model on the same route must not inherit the previous
+    // model's selected tab (or any other page-local draft).
+    await waitFor(() =>
+      expect(document.querySelector('.ant-tabs-tab-active')?.textContent).toBe('Metrics'),
+    );
   });
 });
 

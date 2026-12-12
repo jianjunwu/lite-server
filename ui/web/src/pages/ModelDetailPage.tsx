@@ -77,6 +77,19 @@ export function ModelDetailPage() {
   const [selectedVersions, setSelectedVersions] = useState<string[]>([]);
   const { runLifecycle } = useLifecycleOp();
 
+  // A GlobalSearch jump between models reuses this component for the same
+  // /models/:name route, so every page-local draft would otherwise carry over
+  // (an open routing editor could even PUT the old model's weights to the new
+  // one). Reset them when the model or instance changes.
+  useEffect(() => {
+    setEditingRouting(false);
+    setUploadOpen(false);
+    setLoadOpen(false);
+    setLoadVersion('');
+    setTab('metrics');
+    setSelectedVersions([]);
+  }, [instanceId, name]);
+
   const chartColors = useChartColors();
   const neutrals = useNeutrals();
   const merged = useMergedVersions(instanceId, name);
