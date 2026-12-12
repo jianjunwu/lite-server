@@ -639,7 +639,7 @@ impl AlertEngine {
                     alerts.push(Alert {
                         model: snapshot.model.clone(),
                         version: snapshot.version.clone(),
-                        rule: "p99_latency".to_string(),
+                        rule: "p99_ms".to_string(),
                         message: format!(
                             "P99 latency {:.1}ms exceeds critical threshold {:.1}ms",
                             latest.p99_ms, self.thresholds.p99_ms_critical
@@ -653,7 +653,7 @@ impl AlertEngine {
                     alerts.push(Alert {
                         model: snapshot.model.clone(),
                         version: snapshot.version.clone(),
-                        rule: "p99_latency".to_string(),
+                        rule: "p99_ms".to_string(),
                         message: format!(
                             "P99 latency {:.1}ms exceeds warning threshold {:.1}ms",
                             latest.p99_ms, self.thresholds.p99_ms_warning

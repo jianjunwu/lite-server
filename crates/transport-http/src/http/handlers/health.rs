@@ -56,16 +56,39 @@ pub async fn readyz_handler(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// Startup: 503 while any version is Pending/Loading so slow model loads
-/// don't trip liveness (pair with K8s startupProbe.failureThreshold).
+/// Startup: 503 while any version is Pending/Loading/WarmingUp so slow model
+/// loads don't trip liveness (pair with K8s startupProbe.failureThreshold).
+///
+/// A version that terminated in `Failed` is no longer initializing, but it
+/// also never serves. If the failed load left nothing serving, report 503
+/// `failed` so a startup probe does not declare success while no traffic can
+/// be handled. When another version still serves, stay 200 `started` (with
+/// the failed versions listed) — a single failed sibling must not restart-loop
+/// a partially serving server.
 pub async fn startupz_handler(State(state): State<Arc<AppState>>) -> Response {
-    let pending = state.admin().startup_pending();
-    if pending.is_empty() {
-        (StatusCode::OK, Json(json!({"status": "started"}))).into_response()
+    let admin = state.admin();
+    let pending = admin.startup_pending();
+    if !pending.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "initializing", "pending": pending})),
+        )
+            .into_response();
+    }
+    let failed = admin.startup_failed();
+    if failed.is_empty() {
+        return (StatusCode::OK, Json(json!({"status": "started"}))).into_response();
+    }
+    if admin.readiness().serving {
+        (
+            StatusCode::OK,
+            Json(json!({"status": "started", "failed": failed})),
+        )
+            .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "initializing", "pending": pending})),
+            Json(json!({"status": "failed", "failed": failed})),
         )
             .into_response()
     }
@@ -283,5 +306,118 @@ pub async fn compare_versions_handler(
         None => Err(
             AppError::ModelNotFound(format!("No timeline data for model {}", model_name)).into(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod startupz_tests {
+    use super::*;
+    use crate::config::{Config, ModelConfig};
+    use crate::inference_queue::InferenceQueue;
+    use crate::registry::types::ModelType;
+    use crate::registry::ModelRegistry;
+    use crate::worker::WorkerManager;
+    use std::sync::atomic::AtomicBool;
+
+    fn test_state() -> Arc<AppState> {
+        let registry = Arc::new(ModelRegistry::new());
+        let queue = Arc::new(InferenceQueue::new());
+        let callback_runner = Arc::new(crate::callback::CallbackRunner::new());
+        let worker_manager = Arc::new(WorkerManager::new(
+            registry.clone(),
+            std::path::PathBuf::new(),
+            queue.clone(),
+            "warn".to_string(),
+            callback_runner.clone(),
+        ));
+        Arc::new(AppState::new(
+            registry,
+            worker_manager,
+            queue,
+            Config::default(),
+            std::path::PathBuf::new(),
+            callback_runner,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(crate::rate_limit::RateLimiter::default()),
+        ))
+    }
+
+    fn register(state: &AppState, model: &str, version: &str) {
+        state
+            .registry
+            .register(
+                model,
+                version,
+                ModelConfig::default(),
+                ModelType::LitAPI,
+                std::path::PathBuf::new(),
+            )
+            .unwrap();
+    }
+
+    async fn call(state: &Arc<AppState>) -> (StatusCode, Value) {
+        let resp = startupz_handler(State(state.clone())).await;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// Pending versions keep the probe 503 `initializing` regardless of any
+    /// failed sibling.
+    #[tokio::test]
+    async fn startupz_pending_is_initializing_503() {
+        let state = test_state();
+        register(&state, "slow", "1"); // stays Pending
+        register(&state, "bad", "1");
+        state.registry.mark_failed("bad", "1", "boom").unwrap();
+
+        let (status, body) = call(&state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "initializing");
+        assert_eq!(body["pending"], json!(["slow/1"]));
+    }
+
+    /// A failed load with nothing serving must not report startup success.
+    #[tokio::test]
+    async fn startupz_failed_with_nothing_serving_is_503() {
+        let state = test_state();
+        register(&state, "bad", "1");
+        state.registry.mark_failed("bad", "1", "boom").unwrap();
+
+        let (status, body) = call(&state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["failed"], json!(["bad/1"]));
+        assert!(body.get("pending").is_none());
+    }
+
+    /// A failed version next to a serving one keeps the probe green (no
+    /// restart loop), but reports the failure.
+    #[tokio::test]
+    async fn startupz_failed_with_serving_version_is_200() {
+        let state = test_state();
+        register(&state, "ok", "1");
+        state.registry.mark_ready("ok", "1").unwrap();
+        register(&state, "bad", "1");
+        state.registry.mark_failed("bad", "1", "boom").unwrap();
+
+        let (status, body) = call(&state).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "started");
+        assert_eq!(body["failed"], json!(["bad/1"]));
+    }
+
+    /// No pending and no failed versions keeps the historical response shape.
+    #[tokio::test]
+    async fn startupz_nothing_pending_or_failed_is_200_started() {
+        let state = test_state();
+        register(&state, "ok", "1");
+        state.registry.mark_ready("ok", "1").unwrap();
+
+        let (status, body) = call(&state).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "started");
+        assert!(body.get("failed").is_none());
+        assert!(body.get("pending").is_none());
     }
 }

@@ -64,6 +64,18 @@ impl AdminUseCase {
             .collect()
     }
 
+    /// /startupz failed list: versions that terminated in `Failed`, as
+    /// `name/version` labels.
+    #[must_use]
+    pub fn startup_failed(&self) -> Vec<String> {
+        self.registry
+            .server_status()
+            .failed()
+            .into_iter()
+            .map(|(name, version)| format!("{name}/{version}"))
+            .collect()
+    }
+
     /// /health summary: per-version entries grouped under their model.
     #[must_use]
     pub fn health_summary(&self) -> HealthSummary {
@@ -184,6 +196,20 @@ mod tests {
         assert!(readiness.serving);
         assert_eq!(readiness.serving_models, vec!["m1".to_string()]);
         assert_eq!(uc.startup_pending(), vec!["m2/1".to_string()]);
+    }
+
+    #[test]
+    fn startup_failed_lists_failed_versions_only() {
+        let registry = Arc::new(ModelRegistry::new());
+        register(&registry, "ok", "1");
+        registry.mark_ready("ok", "1").unwrap();
+        register(&registry, "bad", "1");
+        registry.mark_failed("bad", "1", "cuda oom").unwrap();
+        register(&registry, "slow", "1"); // stays Pending
+        let uc = use_case(registry);
+
+        assert_eq!(uc.startup_pending(), vec!["slow/1".to_string()]);
+        assert_eq!(uc.startup_failed(), vec!["bad/1".to_string()]);
     }
 
     #[test]

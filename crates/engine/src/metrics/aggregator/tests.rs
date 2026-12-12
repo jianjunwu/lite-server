@@ -248,6 +248,38 @@ async fn test_alerts_report_underscored_model_name() {
         .set(0.0);
 }
 
+/// The p99 alert's `rule` key must match the `p99_ms` key the WebUI uses to
+/// attach threshold lines to the latency chart; a different key silently drops
+/// every p99 threshold line from the rendered timeline.
+#[tokio::test]
+async fn test_p99_alert_rule_matches_ui_threshold_key() {
+    use crate::metrics::prometheus;
+    let _ = prometheus::register_metrics();
+    let agg = TimelineAggregator::new();
+    // 600ms p99 exceeds the default warning threshold (500ms).
+    agg.record_latency("p99_alert_model", "1", 0.6);
+    agg.record_latency("p99_alert_model", "1", 0.6);
+    agg.sample("p99_alert_model", "1").await;
+
+    let engine = AlertEngine::new(AlertThresholds::default());
+    let alerts = engine.evaluate(&agg).await;
+    let alert = alerts
+        .iter()
+        .find(|a| a.rule == "p99_ms")
+        .expect("p99 alert must use the p99_ms rule key");
+    assert_eq!(alert.severity, "warning");
+    assert!(
+        (alert.value - 600.0).abs() < 1.0,
+        "expected p99 ~600ms, got {}",
+        alert.value
+    );
+    assert!(
+        !alerts.iter().any(|a| a.rule == "p99_latency"),
+        "the legacy rule key must not be emitted"
+    );
+    agg.remove("p99_alert_model", "1").await;
+}
+
 /// compare-versions must match the full underscored model name.
 #[tokio::test]
 async fn test_compare_versions_matches_underscored_model() {
