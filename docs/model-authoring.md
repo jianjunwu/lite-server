@@ -662,6 +662,11 @@ async def embed_query(self, ctx):
   worker thread; async handlers should wrap them in `asyncio.to_thread`).
 - `inference.infer` is **async**. A sync handler can drive it with
   `asyncio.run(...)` (sync handlers run on a thread without a running loop).
+  Prefer an async handler for cross-model fan-out: when the core cancels a
+  route request, an in-flight `infer` call now aborts — the loopback
+  connection is torn down, so the sync `asyncio.run(...)` returns promptly
+  instead of waiting out the inference timeout, while the async form is
+  cancelled directly.
 - `metrics.query` is **synchronous** and suited to counters/gauges;
   histograms are exposed as separate `<name>_bucket` / `_sum` / `_count`
   samples.

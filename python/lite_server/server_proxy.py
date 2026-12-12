@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from lite_server import _json
-from lite_server.context import current_request
+from lite_server.context import current_request, current_route_cancel
 
 # Registry lookups should resolve fast; inference may legitimately take long
 # (LLM generation) — the Rust side still bounds it by server.timeout.
@@ -43,9 +43,45 @@ INFER_TIMEOUT_S = 600.0
 # starve every other ``asyncio.to_thread`` user, sync route handlers included.
 # Eight concurrent loopback calls cover typical route-level fan-out; the bound
 # caps how many slots a cancellation can hold until its abort lands.
-_INFER_EXECUTOR = ThreadPoolExecutor(
-    max_workers=8, thread_name_prefix="server-proxy-infer",
-)
+#
+# Created lazily and cleared by :func:`shutdown_infer_executor`, so worker
+# teardown can stop the pool without breaking a later in-process use.
+_INFER_EXECUTOR: ThreadPoolExecutor | None = None
+_INFER_EXECUTOR_LOCK = threading.Lock()
+
+# Poll interval for the route-cancel watcher. Small enough that a cancelled
+# request aborts promptly, large enough not to spin; the watcher's done event
+# lets it exit as soon as the call finishes normally.
+_CANCEL_POLL_INTERVAL_S = 0.05
+
+
+def _get_infer_executor() -> ThreadPoolExecutor:
+    """Return the process-global inference pool, creating it on first use."""
+    global _INFER_EXECUTOR
+    with _INFER_EXECUTOR_LOCK:
+        executor = _INFER_EXECUTOR
+        if executor is None:
+            executor = ThreadPoolExecutor(
+                max_workers=8, thread_name_prefix="server-proxy-infer",
+            )
+            _INFER_EXECUTOR = executor
+        return executor
+
+
+def shutdown_infer_executor() -> None:
+    """Stop the inference pool during worker teardown.
+
+    ``wait=False``/``cancel_futures=True`` bounds worker exit even if a
+    loopback call is still finishing. Idempotent, and the pool is recreated
+    lazily, so in-process tests can tear a worker down and still use the
+    proxy afterwards.
+    """
+    global _INFER_EXECUTOR
+    with _INFER_EXECUTOR_LOCK:
+        executor = _INFER_EXECUTOR
+        _INFER_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 class ServerProxyError(RuntimeError):
@@ -298,22 +334,65 @@ class InferenceProxy:
         if version is not None:
             path += f"/versions/{version}"
         url = f"{self._base_url}{path}/infer"
+        route_cancel = current_route_cancel()
+        if route_cancel is not None and route_cancel.is_cancelled():
+            raise asyncio.CancelledError()
         conn, request_path = _new_http_connection(url, timeout)
         propagation_headers = _propagation_headers()
         cancelled = threading.Event()
         loop = asyncio.get_running_loop()
         future = loop.run_in_executor(
-            _INFER_EXECUTOR, _infer_json_over_http,
+            _get_infer_executor(), _infer_json_over_http,
             conn, request_path, url, input_data, propagation_headers, cancelled,
         )
+        if route_cancel is None:
+            try:
+                return await future
+            except asyncio.CancelledError:
+                # The executor thread cannot be interrupted, but aborting the
+                # socket makes the blocking HTTP call return now.
+                cancelled.set()
+                _abort_http_connection(conn)
+                raise
+
+        # A route request was cancelled while a synchronous handler is blocked
+        # inside ``asyncio.run(infer(...))``: the outer task cancellation
+        # cannot reach this nested loop or the executor thread. Watch the
+        # route-cancel signal and abort the socket so both return promptly.
+        done = threading.Event()
+
+        def _watch_route_cancel() -> None:
+            while not done.wait(_CANCEL_POLL_INTERVAL_S):
+                if route_cancel.is_cancelled():
+                    cancelled.set()
+                    _abort_http_connection(conn)
+                    return
+
+        watcher = threading.Thread(
+            target=_watch_route_cancel,
+            name="server-proxy-cancel-watch",
+            daemon=True,
+        )
+        watcher.start()
         try:
-            return await future
+            result = await future
         except asyncio.CancelledError:
-            # The executor thread cannot be interrupted, but aborting the
-            # socket makes the blocking HTTP call return now.
             cancelled.set()
             _abort_http_connection(conn)
             raise
+        except ServerProxyError:
+            if route_cancel.is_cancelled():
+                # The abort above makes the blocking read fail; present the
+                # caller with cancellation rather than a transport error.
+                raise asyncio.CancelledError() from None
+            raise
+        finally:
+            # Let the watcher exit without polling forever; this also keeps
+            # it from outliving a normal completion.
+            done.set()
+        if route_cancel.is_cancelled():
+            raise asyncio.CancelledError()
+        return result
 
 
 class MetricsProxy:

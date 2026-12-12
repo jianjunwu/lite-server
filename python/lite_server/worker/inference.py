@@ -675,6 +675,11 @@ def _run_teardown(lit_api, log):
             pipe.trigger_lifecycle("after_teardown", lit_api)
     if pipe is not None:
         pipe.close()
+    # Bound worker exit: a route handler thread may still be finishing a
+    # loopback inference. Disposing the pool without waiting keeps shutdown
+    # from being held open by that in-flight request.
+    from lite_server.server_proxy import shutdown_infer_executor
+    shutdown_infer_executor()
 
 
 def _handle_sigterm(ready: threading.Event | None,

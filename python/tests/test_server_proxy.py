@@ -415,3 +415,163 @@ def test_http_error_body_is_closed_before_raising(monkeypatch, call):
         call()
     assert exc_info.value.status_code == 500
     assert body.closed_by_code, "the HTTPError response body was not closed"
+
+
+class TestInferenceRouteCancellation:
+    """A route request cancelled by the core must abort an in-flight loopback
+    inference instead of letting it run out the 600s inference timeout."""
+
+    @pytest.mark.asyncio
+    async def test_route_cancel_signal_allows_normal_completion(self, base_url):
+        from lite_server.context import RouteCancelSignal, route_cancel_scope
+
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        with route_cancel_scope(RouteCancelSignal()):
+            out = await srv.inference.infer("adder", {"input": 5})
+        assert out == {"output": 42}
+
+    @pytest.mark.asyncio
+    async def test_route_cancel_signal_aborts_inference(
+        self, hanging_server, monkeypatch,
+    ):
+        from lite_server.context import RouteCancelSignal, route_cancel_scope
+
+        aborted = []
+        real_abort = server_proxy._abort_http_connection
+
+        def _spy(conn):
+            aborted.append(conn)
+            real_abort(conn)
+
+        monkeypatch.setattr(server_proxy, "_abort_http_connection", _spy)
+
+        srv = ServerProxy.for_model(hanging_server, "pets", "1")
+        signal = RouteCancelSignal()
+        with route_cancel_scope(signal):
+            task = asyncio.create_task(
+                srv.inference.infer("adder", {"input": 5}, timeout=120)
+            )
+            assert await asyncio.to_thread(_HangingHandler.received.wait, 5), (
+                "the inference request never reached the loopback server"
+            )
+            signal.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+
+        assert aborted, (
+            "route cancellation never aborted the in-flight connection; the "
+            "executor thread stays pinned until the inference timeout"
+        )
+        assert await asyncio.to_thread(_HangingHandler.closed.wait, 5), (
+            "route cancellation left the loopback connection open"
+        )
+
+    @pytest.mark.asyncio
+    async def test_cancelled_sync_route_aborts_nested_asyncio_run(
+        self, hanging_server,
+    ):
+        """The documented sync-handler pattern is
+        ``asyncio.run(ctx.server.inference.infer(...))`` inside ``to_thread``.
+        Cancelling the route task cannot cancel that nested loop directly;
+        the route-cancel signal must stop the blocking HTTP call so the
+        handler thread exits promptly."""
+        import logging
+
+        from lite_server import Headers, LitAPI, RequestMeta, route
+        from lite_server.pipeline import Pipeline
+        from lite_server.proto import liteserver_pb2 as pb
+        from lite_server.worker.inference import (
+            _discover_routes,
+            _handle_route_call,
+        )
+
+        started = threading.Event()
+        finished = threading.Event()
+
+        class M(LitAPI):
+            def setup(self, device):
+                pass
+
+            def predict(self, x):
+                return x
+
+            @route.get("/fanout")
+            def fanout(self, ctx):
+                started.set()
+                try:
+                    # Short timeout keeps the pre-fix failure bounded: without
+                    # the route-cancel signal the thread would run this out.
+                    asyncio.run(
+                        ctx.server.inference.infer(
+                            "adder", {"input": 5}, timeout=10,
+                        )
+                    )
+                finally:
+                    finished.set()
+                return {"ok": True}
+
+        inst = M(max_batch_size=1, batch_timeout=0.0, stream=False)
+        _discover_routes(inst)
+        inst._route_pipeline = Pipeline.for_route([])
+        inst._server_proxy = ServerProxy.for_model(hanging_server, "pets", "1")
+
+        req = pb.Request(uid="route-sync-cancel")
+        req.meta.route = "/fanout"
+        req.meta.method = "GET"
+        req.route_call.data = b"{}"
+        meta = RequestMeta(
+            route="/fanout", headers=Headers(), client_ip="",
+            request_id="", timestamp_ns=0, method="GET",
+        )
+
+        task = asyncio.create_task(
+            _handle_route_call(
+                inst, "route-sync-cancel", req, meta, None,
+                logging.getLogger("test_route_cancel"),
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 5)
+        assert await asyncio.to_thread(_HangingHandler.received.wait, 5)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+        assert await asyncio.to_thread(finished.wait, 3), (
+            "the sync handler thread is still stuck in asyncio.run(infer); "
+            "worker shutdown would wait out INFER_TIMEOUT_S"
+        )
+        assert await asyncio.to_thread(_HangingHandler.closed.wait, 5)
+
+
+class TestInferExecutorLifecycle:
+    """The inference pool is process-global; teardown shuts it down once and
+    recreates it lazily so in-process tests can keep using the proxy."""
+
+    def test_shutdown_infer_executor_is_idempotent(self, monkeypatch):
+        calls = []
+
+        class _FakeExecutor:
+            def shutdown(self, *, wait=True, cancel_futures=False):
+                calls.append((wait, cancel_futures))
+
+        monkeypatch.setattr(server_proxy, "_INFER_EXECUTOR", _FakeExecutor())
+        server_proxy.shutdown_infer_executor()
+        server_proxy.shutdown_infer_executor()
+        assert calls == [(False, True)]
+
+    def test_worker_teardown_shuts_down_infer_executor(self, monkeypatch):
+        import logging
+
+        from lite_server import LitAPI
+        from lite_server.worker.inference import _run_teardown
+
+        calls = []
+
+        class _FakeExecutor:
+            def shutdown(self, *, wait=True, cancel_futures=False):
+                calls.append((wait, cancel_futures))
+
+        monkeypatch.setattr(server_proxy, "_INFER_EXECUTOR", _FakeExecutor())
+        _run_teardown(LitAPI(), logging.getLogger("test_teardown_executor"))
+        assert calls == [(False, True)]

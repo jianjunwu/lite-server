@@ -634,7 +634,10 @@ async def embed_query(self, ctx):
 - registry 方法是**同步**的（同步处理器运行在线程中，可直接调用；异步
   处理器请用 `asyncio.to_thread` 包装）。
 - `inference.infer` 是**异步**的。同步处理器可用 `asyncio.run(...)`
-  驱动（同步处理器所在线程没有运行中的事件循环）。
+  驱动（同步处理器所在线程没有运行中的事件循环）。跨模型扇出建议使用异步
+  处理器：核心取消路由请求时，进行中的 `infer` 调用现在会中止（loopback
+  连接被断开），同步 `asyncio.run(...)` 会立即返回而不是等到推理超时；
+  异步写法则可被直接取消。
 - `metrics.query` 是**同步**的，适合 counter/gauge 类指标；histogram
   以 `<name>_bucket` / `_sum` / `_count` 等独立样本暴露。
 - **禁止自推理。** 路由处理器本身占用着 worker，若 `infer` 调回同模型同

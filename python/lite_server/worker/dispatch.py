@@ -19,7 +19,9 @@ from lite_server.context import (
     Headers,
     RequestContext,
     RequestMeta,
+    RouteCancelSignal,
     request_context,
+    route_cancel_scope,
 )
 from lite_server.exceptions import HTTPException, RequestCancelled
 from lite_server.pipeline import (
@@ -115,11 +117,23 @@ async def _dispatch_route_call(
     else:
         body = _parse_json_payload(rc.data)
     ctx = RequestContext(meta=meta, request=body)
+    # Route requests are cancellable like the inference paths: the probe lets
+    # a handler observe the core's cancel, and the signal below carries that
+    # cancellation into a sync handler's worker thread.
+    ctx._cancel_check = lambda: CANCEL_REGISTRY.is_cancelled(uid)
     ctx.state["path_params"] = (
         dict(request.meta.path_params) if request.HasField("meta") else {}
     )
     ctx.server = getattr(lit_api, "_server_proxy", None)
-    await route_pipe.run_route(ctx, handler)
+    cancel_signal = RouteCancelSignal()
+    try:
+        with route_cancel_scope(cancel_signal):
+            await route_pipe.run_route(ctx, handler)
+    except asyncio.CancelledError:
+        # The handler thread (asyncio.to_thread) cannot be cancelled directly;
+        # signal it so a blocking loopback inference can abort its socket.
+        cancel_signal.cancel()
+        raise
     if isinstance(ctx.early, StreamingResponse):
         # Register BEFORE the start frame: a cancel arriving while the
         # handler yields must find the consuming task, not be dropped.

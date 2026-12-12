@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextvars
 import re
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -355,3 +356,63 @@ def request_context(meta: RequestMeta | None) -> Iterator[RequestSnapshot]:
         yield current_request()  # type: ignore[misc]
     finally:
         reset_request(token)
+
+
+# ---------------------------------------------------------------------------
+# Route cancellation
+# ---------------------------------------------------------------------------
+
+
+class RouteCancelSignal:
+    """One-way, thread-safe cancellation flag for a single route call.
+
+    The route task sets this when the core cancels the request. A synchronous
+    handler runs on an ``asyncio.to_thread`` worker, which copies the current
+    contextvars, so the handler thread sees the same signal and can abort
+    blocking loopback work that the outer task cancellation cannot reach.
+    """
+
+    __slots__ = ("_event",)
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+
+_route_cancel: contextvars.ContextVar[RouteCancelSignal | None] = (
+    contextvars.ContextVar("lite_server_route_cancel", default=None)
+)
+
+
+def bind_route_cancel(signal: RouteCancelSignal) -> contextvars.Token:
+    """Bind *signal* as the active route-cancel signal in this context."""
+    return _route_cancel.set(signal)
+
+
+def reset_route_cancel(token: contextvars.Token) -> None:
+    """Restore the context to its state before :func:`bind_route_cancel`."""
+    _route_cancel.reset(token)
+
+
+def current_route_cancel() -> RouteCancelSignal | None:
+    """The route-cancel signal bound in the current context, or None."""
+    return _route_cancel.get()
+
+
+@contextmanager
+def route_cancel_scope(signal: RouteCancelSignal) -> Iterator[RouteCancelSignal]:
+    """Bind *signal* for the duration of the ``with`` block.
+
+    The reset in ``finally`` only affects the task's own context; an executor
+    thread that copied the context keeps its own reference.
+    """
+    token = bind_route_cancel(signal)
+    try:
+        yield signal
+    finally:
+        reset_route_cancel(token)
