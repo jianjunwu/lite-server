@@ -1337,6 +1337,42 @@ class TestBidiSessionLifecycle:
         await inference.run_async_loop(BidiAPI(), sock, "test-model", log)
         assert closed == [True]
 
+    @pytest.mark.asyncio
+    async def test_shutdown_fires_on_stream_close_for_bidi(self):
+        """The shutdown sweep closes bidi sessions like any other cancel: the
+        on_close handler runs AND on_stream_close("cancel") fires exactly
+        once (mirroring decoupled and message-path cancellation)."""
+        calls = []
+        closed = []
+
+        class H(BidiStreamHandler):
+            def on_open(self, initial_data):
+                return None
+
+            def on_chunk(self, chunk):
+                return None
+
+            def on_close(self):
+                closed.append(True)
+
+        class BidiAPI(EchoAPI):
+            def bidi_stream(self):
+                return H()
+
+        api = BidiAPI()
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        api._pipeline = Pipeline.build(api, [])
+        api._pipeline._stream_hooks.append(recorder)
+
+        sock = _LoopSocket([_open_bytes("s-shutdown-hook")])
+        await inference.run_async_loop(api, sock, "test-model", log)
+
+        assert closed == [True]
+        assert calls == ["cancel"]
+
 
 # ---------------------------------------------------------------------------
 # Decoupled streaming (predict_decoupled / DecoupledInfer)
@@ -1583,6 +1619,98 @@ class TestDecoupledStreaming:
         # Past the would-be grace expiry: the disarmed timer must not fire.
         await asyncio.sleep(0.3)
         assert calls == ["cancel"], f"on_stream_close must fire exactly once, got {calls}"
+
+
+class TestBidiGraceCancel:
+    """Rolling-recycle eviction (cancel with grace_ms) must also reach a live
+    bidi session: the session is closed to in-flight chunks immediately and a
+    deferred hard close fires on_stream_close("cancel") once after the window,
+    unless the stream ended normally first."""
+
+    @staticmethod
+    def _fake_session(closed):
+        async def on_close(ctx):
+            closed.append(True)
+
+        ctx = RequestContext(
+            meta=RequestMeta(
+                route="/", headers=Headers(), client_ip="",
+                request_id="r-bidi", timestamp_ns=0,
+            ),
+            request={}, mode="bidi",
+        )
+        return inference._BidiSession(None, None, on_close, ctx)
+
+    @pytest.mark.asyncio
+    async def test_grace_cancel_defers_hard_close_and_fires_hook_once(self):
+        calls = []
+        closed = []
+        api = EchoAPI()
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        inference._get_pipeline(api)._stream_hooks.append(recorder)
+        session = self._fake_session(closed)
+        active = {"s-bg": session}
+        sock = AsyncSocket()
+
+        await inference._handle_stream_async(
+            api,
+            Request(stream=StreamRequest(
+                stream_id="s-bg",
+                cancel=StreamCancel(reason="recycle", grace_ms=20),
+            )),
+            sock, active, log,
+        )
+
+        # Immediate: in-flight chunk processing stops, but the session stays
+        # registered for the deferred hard close.
+        assert session.closed is True
+        assert active.get("s-bg") is session
+        assert calls == []
+
+        await asyncio.sleep(0.15)
+        assert calls == ["cancel"]
+        assert closed == [True]
+        assert "s-bg" not in active
+
+    @pytest.mark.asyncio
+    async def test_normal_close_before_expiry_disarms_deferred_hard_close(self):
+        calls = []
+        closed = []
+        api = EchoAPI()
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        inference._get_pipeline(api)._stream_hooks.append(recorder)
+        session = self._fake_session(closed)
+        active = {"s-bg": session}
+
+        await inference._handle_stream_async(
+            api,
+            Request(stream=StreamRequest(
+                stream_id="s-bg",
+                cancel=StreamCancel(reason="recycle", grace_ms=50),
+            )),
+            AsyncSocket(), active, log,
+        )
+        assert session.closed is True
+
+        # The model wraps up inside the window and the client closes normally.
+        await inference._handle_stream_async(
+            api,
+            Request(stream=StreamRequest(stream_id="s-bg", close=StreamClose())),
+            AsyncSocket(), active, log,
+        )
+        assert calls == ["done"]
+        assert closed == [True]
+
+        await asyncio.sleep(0.2)
+        assert calls == ["done"], (
+            "the deferred hard close fired after the session ended normally")
+        assert closed == [True]
 
 
 # ---------------------------------------------------------------------------

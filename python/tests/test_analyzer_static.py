@@ -7,6 +7,10 @@ configured fail severity, 2 = analysis itself failed → exception raised).
 """
 
 import json
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -568,6 +572,60 @@ class TestDeepMode:
         deep_warnings = [f for f in report.findings
                          if "deep" in f.message.lower()]
         assert len(deep_warnings) >= 1
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+    def test_deep_timeout_kills_spawned_grandchildren(self, tmp_path):
+        """The deep import runs model code in a subprocess. On timeout the
+        whole process group must die, not just the direct child — otherwise
+        a model that spawns worker processes leaves them orphaned."""
+        pid_file = tmp_path / "grandchild.pid"
+        src = (
+            "import subprocess, sys, time\n"
+            "from lite_server import LitAPI\n\n"
+            "grandchild = subprocess.Popen(\n"
+            "    [sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"with open({str(pid_file)!r}, 'w') as f:\n"
+            "    f.write(str(grandchild.pid))\n\n"
+            "def make_base():\n"
+            "    return LitAPI\n\n"
+            "Base = make_base()\n\n"
+            "class MyModel(Base):\n"
+            "    def predict(self, x): return x\n\n"
+            "time.sleep(60)\n"
+        )
+        _make_model(tmp_path, model_py=src)
+
+        report = StaticAnalyzer(tmp_path).analyze_model(
+            "test_model", deep=True, deep_timeout=1.0
+        )
+        assert any("timed out" in f.message for f in report.findings)
+
+        pid = int(pid_file.read_text())
+        deadline = time.time() + 5
+        while time.time() < deadline and _pid_running(pid):
+            time.sleep(0.05)
+        assert not _pid_running(pid), (
+            "the deep-import timeout left the model's spawned grandchild "
+            "running; only the direct child was killed"
+        )
+
+
+def _pid_running(pid: int) -> bool:
+    """True while *pid* exists and is not a zombie (POSIX)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=2,
+        )
+    except Exception:
+        return True
+    return "Z" not in out.stdout.strip()
 
 
 class TestKserveV2Profile:

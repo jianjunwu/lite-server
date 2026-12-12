@@ -230,6 +230,60 @@ class TestSigtermHandler:
         assert inference._install_sigterm_handler() is False
         assert calls == []
 
+    def test_signal_while_loading_is_latched_not_raised(self):
+        ready = threading.Event()
+        pending = threading.Event()
+
+        inference._handle_sigterm(ready, pending)
+
+        assert pending.is_set(), "a mid-load SIGTERM must be recorded"
+        assert not ready.is_set()
+
+    def test_signal_after_ready_raises(self):
+        ready = threading.Event()
+        ready.set()
+        pending = threading.Event()
+
+        with pytest.raises(KeyboardInterrupt):
+            inference._handle_sigterm(ready, pending)
+
+        assert not pending.is_set()
+
+    def test_pending_signal_after_load_tears_down_and_exits(self, tmp_path):
+        marker = tmp_path / "torn_down"
+
+        class _Model:
+            def teardown(self):
+                marker.write_text("ok")
+
+        ready = threading.Event()
+        pending = threading.Event()
+        pending.set()
+
+        with pytest.raises(SystemExit) as excinfo:
+            inference._honor_pending_sigterm(
+                ready, pending, _Model(), logging.getLogger("test"))
+
+        assert excinfo.value.code == 0
+        assert ready.is_set()
+        assert marker.read_text() == "ok"
+
+    def test_no_pending_signal_after_load_enters_serve_loop(self, tmp_path):
+        marker = tmp_path / "torn_down"
+
+        class _Model:
+            def teardown(self):
+                marker.write_text("unexpected")
+
+        ready = threading.Event()
+        pending = threading.Event()
+
+        inference._honor_pending_sigterm(
+            ready, pending, _Model(), logging.getLogger("test"))
+
+        assert ready.is_set()
+        assert not marker.exists()
+
 
 class TestWorkerMetadata:
     """inference.worker_metadata — handshake tensor declaration normalization."""
@@ -522,6 +576,50 @@ class TestLoadLitAPI:
             sys.modules.pop("callbacks", None)
             if saved is not None:
                 sys.modules["callbacks"] = saved
+
+    def test_teardown_runs_when_after_setup_raises(self, tmp_path, monkeypatch):
+        """``setup()`` completed, so a later load failure (after_setup here)
+        must still invoke ``teardown()`` — otherwise model-held resources
+        leak on every failed startup."""
+        marker = tmp_path / "torn-down"
+        model_py = tmp_path / "model.py"
+        model_py.write_text(textwrap.dedent(f'''
+            from lite_server import LitAPI
+
+            class MyModel(LitAPI):
+                def setup(self, device):
+                    pass
+
+                def teardown(self):
+                    with open({str(marker)!r}, "w") as f:
+                        f.write("yes")
+
+                def predict(self, x):
+                    return x
+        '''))
+
+        class BoomPipeline:
+            def __init__(self, api):
+                self.api = api
+
+            def trigger_lifecycle(self, name, *args):
+                if name == "after_setup":
+                    raise RuntimeError("after_setup boom")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            inference.Pipeline, "build",
+            lambda api, callbacks: BoomPipeline(api),
+        )
+
+        with pytest.raises(RuntimeError, match="after_setup boom"):
+            inference.load_litapi(str(model_py), {})
+
+        assert marker.exists(), (
+            "teardown must run after a post-setup load failure"
+        )
 
 
 # ---------------------------------------------------------------------------

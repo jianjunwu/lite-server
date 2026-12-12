@@ -454,6 +454,15 @@ async def _close_bidi_quietly(on_close, ctx, stream_id, log) -> Any:
         return None
 
 
+async def _finish_bidi_cancel(pipe, session: _BidiSession, stream_id: str,
+                              log: logging.Logger) -> None:
+    """Complete a deferred hard cancel: balance on_close, then the
+    on_stream_close hook — the same semantics as the immediate bidi cancel
+    (no terminal frame is sent)."""
+    await _close_bidi_quietly(session.on_close, session.ctx, stream_id, log)
+    await pipe.run_on_stream_close(session.ctx, "cancel")
+
+
 async def _send_bidi_final_chunk(
     lit_api, ctx: RequestContext, output: Any, stream_id: str, socket, log
 ) -> bool:
@@ -588,13 +597,38 @@ async def _handle_stream_async(
         elif action in ("close", "cancel"):
             # Grace cancel (rolling-recycle eviction): do NOT pop/fire — the
             # stream gets a window to wrap up and end itself with a normal Done.
-            # uni-stream: defer the task cancel; decoupled: flag sender.closing.
+            # uni-stream: defer the task cancel; decoupled: flag sender.closing;
+            # bidi: stop in-flight chunks now, hard-close after the window.
             if action == "cancel" and _grace_ms(stream_req.cancel) > 0:
                 grace_ms = _grace_ms(stream_req.cancel)
                 reason = stream_req.cancel.reason or "recycle"
                 entry = active_streams.get(stream_id)
                 if isinstance(entry, _DecoupledSession):
                     entry.sender.cancel(reason=reason, grace_ms=grace_ms)
+                elif isinstance(entry, _BidiSession):
+                    # A bidi session has no sender to flag; mark it closed so
+                    # a chunk/postprocess that resumes from an await drops its
+                    # late output instead of writing to a recycled stream.
+                    entry.closed = True
+                    pipe = _get_pipeline(lit_api)
+                    loop = asyncio.get_running_loop()
+
+                    def _deferred_bidi_cancel(
+                        sid=stream_id, session=entry, pipeline=pipe,
+                    ):
+                        # Normal close inside the window popped the session;
+                        # then the hard close must not fire a second hook.
+                        if active_streams.get(sid) is not session:
+                            return
+                        active_streams.pop(sid, None)
+                        _schedule_stream_close(
+                            _finish_bidi_cancel(pipeline, session, sid, log),
+                            log, sid, "grace cancel",
+                        )
+
+                    loop.call_later(grace_ms / 1000, _deferred_bidi_cancel)
+                    log.info("bidi stream %s grace-cancel (%s, %dms)",
+                             stream_id, reason, grace_ms)
                 elif isinstance(entry, asyncio.Task):
                     def _deferred_uni_cancel(sid=stream_id, task=entry):
                         active_streams.pop(sid, None)

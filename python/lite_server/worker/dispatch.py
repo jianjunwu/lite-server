@@ -198,6 +198,10 @@ async def _handle_chat(
     """
     request = ChatRequest.from_wire(_parse_json_payload(data))
     ctx = RequestContext(meta=meta)
+    # The uid was registered by the dispatcher; bind the cooperative cancel
+    # probe so the model sees the same ctx.cancelled() contract as the native
+    # unary path.
+    ctx._cancel_check = lambda: CANCEL_REGISTRY.is_cancelled(uid)
     response = await lit_api.chat(request, ctx)
     _report_response_usage(lit_api, response)
     return Response(
@@ -225,6 +229,8 @@ async def _handle_openai_typed(
     """
     request = request_type.from_wire(_parse_json_payload(data))
     ctx = RequestContext(meta=meta)
+    # Same cooperative cancel binding as chat / native unary.
+    ctx._cancel_check = lambda: CANCEL_REGISTRY.is_cancelled(uid)
     response = await getattr(lit_api, method)(request, ctx)
     _report_response_usage(lit_api, response)
     return Response(

@@ -20,8 +20,13 @@ the async ``inference.infer`` offloads the same way.
 from __future__ import annotations
 
 import asyncio
+import http.client
+import socket
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from lite_server import _json
@@ -31,6 +36,16 @@ from lite_server.context import current_request
 # (LLM generation) — the Rust side still bounds it by server.timeout.
 REGISTRY_TIMEOUT_S = 10.0
 INFER_TIMEOUT_S = 600.0
+
+# Cross-model inference gets its own bounded pool. Using the loop's default
+# executor would let cancelled calls (whose socket can only be torn down from
+# the loop) pin a thread for up to INFER_TIMEOUT_S, and enough of them would
+# starve every other ``asyncio.to_thread`` user, sync route handlers included.
+# Eight concurrent loopback calls cover typical route-level fan-out; the bound
+# caps how many slots a cancellation can hold until its abort lands.
+_INFER_EXECUTOR = ThreadPoolExecutor(
+    max_workers=8, thread_name_prefix="server-proxy-infer",
+)
 
 
 class ServerProxyError(RuntimeError):
@@ -110,6 +125,83 @@ def _request_text(url: str, *, timeout: float) -> str:
         ) from e
     except (urllib.error.URLError, OSError) as e:
         raise ServerProxyError(f"server unreachable at {url}: {e}") from e
+
+
+def _new_http_connection(url: str, timeout: float):
+    """Build a loopback HTTP connection plus the request path for *url*."""
+    parts = urllib.parse.urlsplit(url)
+    conn = http.client.HTTPConnection(
+        parts.hostname, parts.port or 80, timeout=timeout)
+    path = parts.path or "/"
+    if parts.query:
+        path = f"{path}?{parts.query}"
+    return conn, path
+
+
+def _abort_http_connection(conn: http.client.HTTPConnection) -> None:
+    """Tear the socket down from the event loop so a worker thread blocked in
+    ``getresponse()`` returns immediately instead of waiting out its timeout."""
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _infer_json_over_http(
+    conn: http.client.HTTPConnection,
+    path: str,
+    url: str,
+    payload: Any,
+    propagation_headers: dict[str, str],
+    cancelled: threading.Event,
+) -> Any:
+    """POST *payload* over *conn* and decode the JSON reply.
+
+    Same error contract as :func:`_request_json` (``ServerProxyError`` on HTTP
+    errors, unreachable peers, and non-JSON 2xx bodies). The explicit
+    connection exists so the awaiting task's cancellation can abort the
+    in-flight socket.
+    """
+    if cancelled.is_set():
+        raise ServerProxyError(f"inference request cancelled before send: {url}")
+    data = _json.dumps(payload)
+    # Captured on the loop thread: the executor thread has no request context.
+    headers = dict(propagation_headers)
+    headers["content-type"] = "application/json"
+    headers["content-length"] = str(len(data))
+    try:
+        conn.connect()
+        if cancelled.is_set():
+            raise ServerProxyError(f"inference request cancelled before send: {url}")
+        conn.request("POST", path, body=data, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read()
+    except (OSError, http.client.HTTPException) as e:
+        raise ServerProxyError(f"server unreachable at {url}: {e}") from e
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if not 200 <= resp.status < 300:
+        text = body.decode(errors="replace")[:500]
+        raise ServerProxyError(
+            f"server returned {resp.status} for {url}: {text}",
+            status_code=resp.status,
+        )
+    try:
+        return _json.loads(body)
+    except ValueError as e:
+        raise ServerProxyError(
+            f"server returned a non-JSON 2xx body for {url}: {body[:200]!r}",
+            status_code=resp.status,
+        ) from e
 
 
 def _parse_prometheus(text: str) -> List[tuple]:
@@ -195,8 +287,22 @@ class InferenceProxy:
         if version is not None:
             path += f"/versions/{version}"
         url = f"{self._base_url}{path}/infer"
-        return await asyncio.to_thread(
-            _request_json, url, payload=input_data, timeout=timeout)
+        conn, request_path = _new_http_connection(url, timeout)
+        propagation_headers = _propagation_headers()
+        cancelled = threading.Event()
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(
+            _INFER_EXECUTOR, _infer_json_over_http,
+            conn, request_path, url, input_data, propagation_headers, cancelled,
+        )
+        try:
+            return await future
+        except asyncio.CancelledError:
+            # The executor thread cannot be interrupted, but aborting the
+            # socket makes the blocking HTTP call return now.
+            cancelled.set()
+            _abort_http_connection(conn)
+            raise
 
 
 class MetricsProxy:

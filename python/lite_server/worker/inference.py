@@ -212,7 +212,18 @@ def _discover_routes(instance: LitAPI) -> None:
     instance._route_handlers = {p: (h, ms) for p, (h, ms) in handlers.items()}
 
 
-def load_litapi(model_py_path: str, config: dict, device: str = "cpu"):
+def _safe_teardown(lit_api, log: logging.Logger | None) -> None:
+    """Best-effort teardown; a teardown failure never masks the reason it was
+    invoked (load error or shutdown request)."""
+    logger = log or logging.getLogger(__name__)
+    try:
+        _run_teardown(lit_api, logger)
+    except BaseException as e:
+        logger.error("teardown failed: %s", _format_exc_brief(e))
+
+
+def load_litapi(model_py_path: str, config: dict, device: str = "cpu", *,
+                log: logging.Logger | None = None):
     model_dir = os.path.dirname(os.path.abspath(model_py_path))
 
     # Protect stdout during model module import and setup.
@@ -262,7 +273,15 @@ def load_litapi(model_py_path: str, config: dict, device: str = "cpu"):
 
         pipeline.trigger_lifecycle("before_setup", config, device)
         instance.setup(device)
-        pipeline.trigger_lifecycle("after_setup", instance)
+        # Attach before the post-setup steps so a teardown after a later
+        # failure can run lifecycle hooks as well as LitAPI.teardown().
+        instance._pipeline = pipeline
+        try:
+            pipeline.trigger_lifecycle("after_setup", instance)
+        except BaseException:
+            # setup() completed, so release whatever it acquired.
+            _safe_teardown(instance, log)
+            raise
 
     # Store pipeline on the instance for later use
     instance._pipeline = pipeline
@@ -270,9 +289,15 @@ def load_litapi(model_py_path: str, config: dict, device: str = "cpu"):
     # Discover @route handlers and build the shared route pipeline (reuses the
     # model's global callback chain; per-route callbacks are out of scope —
     # constraint #3, gateway concern).
-    _discover_routes(instance)
-    if instance._route_handlers:
-        instance._route_pipeline = Pipeline.for_route(callbacks)
+    try:
+        _discover_routes(instance)
+        if instance._route_handlers:
+            instance._route_pipeline = Pipeline.for_route(callbacks)
+    except BaseException:
+        # Same contract: after a successful setup, a route-discovery failure
+        # still tears the model down before propagating.
+        _safe_teardown(instance, log)
+        raise
 
     return instance
 
@@ -528,7 +553,13 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
     # per-session resources (on_close is exception-isolated).
     for sid, entry in list(active_streams.items()):
         if isinstance(entry, _BidiSession):
+            entry.closed = True
             await _close_bidi_quietly(entry.on_close, entry.ctx, sid, log)
+            # Mirror decoupled/uni shutdown: the stream is terminal, so the
+            # on_stream_close hook fires once with "cancel".
+            pipe = _get_pipeline(lit_api)
+            if pipe is not None:
+                await pipe.run_on_stream_close(entry.ctx, "cancel")
             active_streams.pop(sid, None)
         elif isinstance(entry, _DecoupledSession):
             # Signal the decoupled sender so the model's push loop can
@@ -638,13 +669,56 @@ def _run_teardown(lit_api, log):
         pipe.close()
 
 
-def _install_sigterm_handler():
+def _handle_sigterm(ready: threading.Event | None,
+                    pending: threading.Event | None) -> None:
+    """React to SIGTERM: record it while loading, interrupt once serving.
+
+    There is no safe teardown point mid-load, so a signal arriving before
+    *ready* is latched in *pending* instead of interrupting model setup. The
+    post-load check then tears down and exits rather than serving a worker the
+    core already asked to stop. Once ready, raising ``KeyboardInterrupt`` on
+    the main thread reuses the teardown arms in :func:`worker_main`.
+    """
+    if ready is not None and not ready.is_set():
+        if pending is not None:
+            pending.set()
+        return
+    raise KeyboardInterrupt
+
+
+def _honor_pending_sigterm(ready: threading.Event, pending: threading.Event,
+                           lit_api, log: logging.Logger) -> None:
+    """Make SIGTERM actionable after load and honor one received mid-load.
+
+    Sets *ready* so later signals interrupt the serve loop. If a signal was
+    latched while loading, runs a best-effort teardown and exits without
+    serving. A signal delivered between ``ready.set()`` and the latch check
+    raises ``KeyboardInterrupt``; treat that as the same stop request.
+    """
+    try:
+        ready.set()
+        stop_requested = pending.is_set()
+    except KeyboardInterrupt:
+        stop_requested = True
+    if not stop_requested:
+        return
+    log.info("SIGTERM received during model load; shutting down")
+    _safe_teardown(lit_api, log)
+    sys.exit(0)
+
+
+def _install_sigterm_handler(ready: threading.Event | None = None,
+                             pending: threading.Event | None = None):
     """Route SIGTERM into the KeyboardInterrupt teardown path.
 
     The core stops workers with SIGTERM. Raising ``KeyboardInterrupt`` on the
     main thread reuses the ``except KeyboardInterrupt`` arms in
     :func:`worker_main`, so ``_run_teardown`` (``LitAPI.teardown`` plus the
     lifecycle callbacks) runs instead of the interpreter exiting without it.
+
+    *ready* lets ``worker_main`` install the handler before model loading and
+    latch signals into *pending* until loading completes (see
+    :func:`_handle_sigterm`). ``None`` means always ready.
 
     Returns ``True`` when a handler was installed. Platforms without SIGTERM
     and calls from non-main threads keep the interpreter/default behavior;
@@ -655,7 +729,7 @@ def _install_sigterm_handler():
         return False
 
     def _handle(_signum, _frame):
-        raise KeyboardInterrupt
+        _handle_sigterm(ready, pending)
 
     try:
         signal.signal(sigterm, _handle)
@@ -681,15 +755,29 @@ def worker_main():
 
     log.info(f"Worker {args.worker_id} starting, device={args.device}, endpoint={args.endpoint}")
 
+    # Install early so SIGTERM during loading is not handled by the default
+    # handler (which would skip any teardown). Until the worker is ready the
+    # handler latches the request in sigterm_pending because there is no safe
+    # mid-load teardown point; the post-load check honors it.
+    sigterm_ready = threading.Event()
+    sigterm_pending = threading.Event()
+    _install_sigterm_handler(sigterm_ready, sigterm_pending)
+
+    lit_api = None
     try:
         config = load_model_config(args.config)
-        lit_api = load_litapi(args.model_py, config, device=args.device)
+        lit_api = load_litapi(args.model_py, config, device=args.device, log=log)
         # Inside the try: a malformed metadata() declaration fails the load
         # with the same error handshake as any other startup failure.
         declared_metadata = worker_metadata(lit_api)
         log.info("Model loaded successfully")
     except Exception as e:
         log.error(f"Failed to load model: {e}")
+        # load_litapi already tears down failures after setup(); metadata
+        # discovery happens here, so cover that case too. Never mask the
+        # original load error.
+        if lit_api is not None:
+            _safe_teardown(lit_api, log)
         print(json.dumps({
             "protocol_version": 3,
             "backend_kind": "python",
@@ -698,6 +786,10 @@ def worker_main():
             "message": str(e),
         }), flush=True)
         sys.exit(1)
+
+    # A SIGTERM during load was latched, not raised. Now that setup completed,
+    # honor it instead of serving a worker the core already asked to stop.
+    _honor_pending_sigterm(sigterm_ready, sigterm_pending, lit_api, log)
 
     # One ServerProxy per worker, shared by all @route calls (cheap: no I/O
     # at construction; queries go out lazily per call).
@@ -742,10 +834,6 @@ def worker_main():
         "metric_specs": specs,
         "custom_routes": custom_routes,
     })
-
-    # Installed after the model is loaded so the branch's teardown path is
-    # ready to run; one handler covers both the async and CB loops.
-    _install_sigterm_handler()
 
     if args.continuous_batching or config.get("continuous_batching", False):
         context = zmq.Context()

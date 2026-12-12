@@ -2,7 +2,9 @@
 @route handlers use to query the hosting server (registry + cross-model
 inference)."""
 
+import asyncio
 import json
+import socketserver
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -107,6 +109,59 @@ def base_url():
         httpd.server_close()
 
 
+class _HangingHandler(socketserver.BaseRequestHandler):
+    """Read one request then hold the response open until the client closes."""
+
+    received = threading.Event()
+    closed = threading.Event()
+
+    def handle(self):
+        self.request.settimeout(10)
+        buf = b""
+        try:
+            while b"\r\n\r\n" not in buf:
+                chunk = self.request.recv(65536)
+                if not chunk:
+                    type(self).closed.set()
+                    return
+                buf += chunk
+            head, _, body = buf.partition(b"\r\n\r\n")
+            length = 0
+            for line in head.split(b"\r\n")[1:]:
+                name, _, value = line.partition(b":")
+                if name.strip().lower() == b"content-length":
+                    length = int(value.strip())
+            while len(body) < length:
+                chunk = self.request.recv(65536)
+                if not chunk:
+                    type(self).closed.set()
+                    return
+                body += chunk
+            type(self).received.set()
+            # Never answer: a cancellable client must abort the socket.
+            while True:
+                if not self.request.recv(1024):
+                    type(self).closed.set()
+                    return
+        except OSError:
+            type(self).closed.set()
+
+
+@pytest.fixture
+def hanging_server():
+    _HangingHandler.received.clear()
+    _HangingHandler.closed.clear()
+    httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _HangingHandler)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 class TestRegistryProxy:
     def test_list_loaded_returns_models(self, base_url):
         srv = ServerProxy.for_model(base_url, "pets", "1")
@@ -174,6 +229,30 @@ class TestInferenceProxy:
         srv = ServerProxy.for_model(base_url, "pets", "1")
         with pytest.raises(ServerProxyError):
             await srv.inference.infer("adder", {"input": 5})
+
+    @pytest.mark.asyncio
+    async def test_cancelled_inference_aborts_the_inflight_request(
+        self, hanging_server,
+    ):
+        """Cancelling the awaiting task must tear down the loopback request
+        promptly instead of leaving it pinned until the 600s inference
+        timeout (which also starves the thread pool)."""
+        srv = ServerProxy.for_model(hanging_server, "pets", "1")
+        task = asyncio.create_task(
+            srv.inference.infer("adder", {"input": 5}, timeout=120)
+        )
+        assert await asyncio.to_thread(_HangingHandler.received.wait, 5), (
+            "the inference request never reached the loopback server"
+        )
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert await asyncio.to_thread(_HangingHandler.closed.wait, 5), (
+            "cancelled inference left the loopback connection open until its "
+            "timeout; the worker thread stays pinned"
+        )
 
 
 class TestMetricsProxy:

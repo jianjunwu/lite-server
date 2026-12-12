@@ -11,6 +11,15 @@ import logging
 
 from lite_server.api import LitAPI
 from lite_server.callbacks import Callback
+from lite_server.chat import (
+    ChatChoice,
+    ChatMessage,
+    ChatResponse,
+    ChatUsage,
+    CompletionChoice,
+    CompletionRequest,
+    CompletionResponse,
+)
 from lite_server.context import Headers, RequestMeta
 from lite_server.pipeline import Pipeline
 from lite_server.proto import (
@@ -189,3 +198,104 @@ def test_batch_cancel_spares_siblings_and_skips_predict():
     assert model.calls == 1, "the cancelled item must never invoke predict"
     assert not CANCEL_REGISTRY.is_cancelled("bc-1")
     assert not CANCEL_REGISTRY.is_cancelled("bc-2")
+
+
+def _typed_meta() -> RequestMeta:
+    return RequestMeta(
+        route="/v1/chat/completions",
+        headers=Headers({"content-type": "application/json"}),
+        client_ip="",
+        request_id="typed",
+        timestamp_ns=0,
+    )
+
+
+def test_typed_chat_dispatch_binds_cooperative_cancel_check():
+    """The typed OpenAI chat path builds its own RequestContext; the uid is
+    already in CANCEL_REGISTRY, so the ctx must expose it through
+    ``ctx.cancelled()`` exactly like the native unary path."""
+
+    class ChatModel(LitAPI):
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        async def chat(self, request, ctx=None):
+            self.seen.append(ctx.cancelled())
+            return ChatResponse(
+                id="chatcmpl-1",
+                created=1,
+                model=request.model,
+                choices=[ChatChoice(
+                    index=0,
+                    message=ChatMessage(role="assistant", content="ok"),
+                    finish_reason="stop",
+                )],
+                usage=ChatUsage.of(1, 1),
+            )
+
+    payload = json.dumps({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+    }).encode()
+
+    async def runner(cancelled: bool):
+        uid = "typed-chat-cancel"
+        model = ChatModel()
+        CANCEL_REGISTRY.register(uid)
+        if cancelled:
+            CANCEL_REGISTRY.cancel(uid)
+        try:
+            resp = await dispatch._handle_chat(model, uid, payload, _typed_meta())
+        finally:
+            CANCEL_REGISTRY.unregister(uid)
+        return resp, model
+
+    resp, model = asyncio.run(runner(True))
+    assert model.seen == [True]
+    assert resp.single.status.code == "Ok"
+
+    _, model = asyncio.run(runner(False))
+    assert model.seen == [False]
+
+
+def test_typed_completion_dispatch_binds_cooperative_cancel_check():
+    """Same contract for the typed completions/embeddings dispatcher."""
+
+    class CompletionModel(LitAPI):
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        async def completion(self, request, ctx=None):
+            self.seen.append(ctx.cancelled())
+            return CompletionResponse(
+                id="cmpl-1",
+                created=1,
+                model=request.model,
+                choices=[CompletionChoice(index=0, text="ok")],
+            )
+
+    payload = json.dumps({"model": "m", "prompt": "hi"}).encode()
+
+    async def runner(cancelled: bool):
+        uid = "typed-completion-cancel"
+        model = CompletionModel()
+        CANCEL_REGISTRY.register(uid)
+        if cancelled:
+            CANCEL_REGISTRY.cancel(uid)
+        try:
+            resp = await dispatch._handle_openai_typed(
+                model, uid, payload, _typed_meta(),
+                CompletionRequest, "completion",
+            )
+        finally:
+            CANCEL_REGISTRY.unregister(uid)
+        return resp, model
+
+    resp, model = asyncio.run(runner(True))
+    assert model.seen == [True]
+    assert resp.single.status.code == "Ok"
+
+    _, model = asyncio.run(runner(False))
+    assert model.seen == [False]
