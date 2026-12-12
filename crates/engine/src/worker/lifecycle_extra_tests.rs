@@ -238,3 +238,65 @@ async fn lifecycle_lock_serializes_the_same_version_only() {
         .expect("the queued holder must acquire after the first releases");
     queued.await.unwrap();
 }
+
+/// `shutdown` used to unload only keys present in `self.workers`. An
+/// ensemble version never enters that map (it spawns no workers), so its
+/// status coordinator kept ticking and its registry entry stayed Ready
+/// across teardown / an embedded re-run. Both must be reclaimed.
+#[tokio::test]
+async fn shutdown_reclaims_ensemble_status_coordinator_and_registry_entry() {
+    let tag = "ensshutdown";
+    let repo = std::env::temp_dir().join(format!(
+        "lite-server-ensshutdown-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let model_dir = repo.join(tag).join("1");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::write(
+        model_dir.join("config.yaml"),
+        "ensemble:\n  output: \"$a.output\"\n  steps:\n    - name: a\n      model: m1\n      version: \"1\"\n      inputs:\n        x: \"$request\"\n",
+    )
+    .unwrap();
+
+    let registry = Arc::new(ModelRegistry::new());
+    let wm = WorkerManager::new(
+        registry.clone(),
+        repo.clone(),
+        Arc::new(InferenceQueue::new()),
+        "error".to_string(),
+        Arc::new(CallbackRunner::new()),
+    )
+    .with_ensemble_plans(Arc::new(crate::ensemble::EnsemblePlanCache::new()));
+
+    let config = ModelConfig {
+        health_check_interval: 0.05,
+        ..Default::default()
+    };
+    wm.load_model(tag, "1", &config)
+        .await
+        .expect("valid ensemble must load");
+    assert_eq!(
+        registry.get(tag, Some("1")).unwrap().status,
+        VersionStatus::Ready,
+        "precondition: ensemble loaded Ready"
+    );
+    assert_eq!(
+        wm.status_coordinators.read().await.len(),
+        1,
+        "precondition: an ensemble status coordinator is running"
+    );
+
+    wm.shutdown().await;
+
+    assert!(
+        wm.status_coordinators.read().await.is_empty(),
+        "shutdown must reclaim every remaining status coordinator"
+    );
+    assert!(
+        registry.get(tag, Some("1")).is_none(),
+        "shutdown must unload the ensemble registry entry, not leave it Ready"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

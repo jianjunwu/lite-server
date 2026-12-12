@@ -465,6 +465,20 @@ impl WorkerManager {
         // until startup_timeout.
         self.shutdown_token.cancel();
         info!("Shutting down all workers");
+        // Stop every status coordinator up front. Their map is the only
+        // record of versions that own no workers — notably ensembles, which
+        // never enter `self.workers` and would otherwise keep ticking (and
+        // their registry entry Ready) past shutdown.
+        let coordinator_keys: Vec<String> = {
+            let mut coordinators = self.status_coordinators.write().await;
+            let keys = coordinators.keys().cloned().collect();
+            for handle in coordinators.values() {
+                handle.abort();
+            }
+            coordinators.clear();
+            keys
+        };
+
         let workers = self.workers.read().await;
         let keys: Vec<String> = workers.keys().cloned().collect();
         drop(workers);
@@ -472,6 +486,19 @@ impl WorkerManager {
         for key in keys {
             let (model_name, version) = parse_model_version_key(&key);
             if !model_name.is_empty() && !version.is_empty() {
+                let _ = self.unload_version(model_name, version).await;
+            }
+        }
+
+        // Worker-backed versions were unloaded above (and are no longer
+        // registered); anything a coordinator still points at is a version
+        // with no workers to unload, so run the same unload path for it.
+        for key in coordinator_keys {
+            let (model_name, version) = parse_model_version_key(&key);
+            if model_name.is_empty() || version.is_empty() {
+                continue;
+            }
+            if self.registry.get(model_name, Some(version)).is_some() {
                 let _ = self.unload_version(model_name, version).await;
             }
         }

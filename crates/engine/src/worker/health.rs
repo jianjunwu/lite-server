@@ -252,7 +252,7 @@ fn reconcile_version_status(
         Some(o) => mv
             .workers
             .iter()
-            .filter(|w| o.is_usable(w.worker_id.as_u32() as usize))
+            .filter(|w| o.is_usable_observed(w.worker_id.as_u32() as usize))
             .count(),
         None => total,
     };
@@ -368,12 +368,19 @@ impl WorkerManager {
         let registry = self.registry.clone();
         let outlier_states = self.outlier_states.clone();
         let grpc_health = self.grpc_health.clone();
+        let shutdown = self.shutdown_token.clone();
         let model = model_name.to_string();
         let ver = version.to_string();
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    // Defense in depth: shutdown also aborts this task, but a
+                    // token check guarantees no tick starts after teardown
+                    // even if the abort races the interval wakeup.
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                };
                 let outlier = {
                     let guard = outlier_states.read().await;
                     guard.get(&task_key).cloned()
