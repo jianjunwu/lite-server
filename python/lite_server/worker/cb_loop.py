@@ -44,7 +44,14 @@ from lite_server.context import (
 )
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import _adapt, _wrap_ctx_method, collect_metrics
-from lite_server.proto import CBAddRequest, Request, Response, SingleResponse
+from lite_server.proto import (
+    BatchItemResponse,
+    BatchResponse,
+    CBAddRequest,
+    Request,
+    Response,
+    SingleResponse,
+)
 from lite_server.worker.cancel import CANCEL_REGISTRY
 from lite_server.worker.common import (
     _build_single_response,
@@ -649,6 +656,31 @@ class CBLoop:
             if request.HasField("meta"):
                 cb_add.meta.CopyFrom(request.meta)
             self._enqueue_inbound(("add", cb_add))
+        elif request.HasField("batch"):
+            # Same-version cores dispatch single requests to CB workers, so
+            # this shape only arrives from a mixed-version core or a dispatch
+            # regression. A CB worker cannot consume protocol Batch items;
+            # answer each item explicitly so no waiter hangs until its
+            # deadline. "internal" origin keeps the core from scoring this as
+            # a sick worker and ejecting it (only None/"worker" count there).
+            message = (
+                "continuous-batching worker received a batch request; "
+                "the server must dispatch single requests"
+            )
+            resp = Response(
+                uid=request.uid,
+                batch=BatchResponse(items=[
+                    BatchItemResponse(
+                        uid=item.uid,
+                        data=b"",
+                        status=_make_status(False, message),
+                        status_code=501,
+                        error_origin="internal",
+                    )
+                    for item in request.batch.items
+                ]),
+            )
+            self._queue_frame(resp.SerializeToString(), wake=False)
         elif request.HasField("cb_remove"):
             self._enqueue_inbound(("remove", request.cb_remove.uid))
         elif request.HasField("cancel"):
