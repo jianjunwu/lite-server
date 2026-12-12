@@ -98,6 +98,96 @@ async fn unload_model(base: &str, model: &str, version: &str) {
         .await;
 }
 
+/// Overall budget for observing a hot reload. Generous on purpose: the
+/// watcher debounces events and a reload restarts the Python worker, whose
+/// import time is unpredictable on loaded CI runners.
+const HOT_RELOAD_DEADLINE: Duration = Duration::from_secs(120);
+
+/// Upper bound for one inference probe inside the hot-reload poll.
+const HOT_RELOAD_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll a hot-reload observable until inference returns `expected`, retrying
+/// transport errors and non-200 responses until `budget` elapses.
+///
+/// Each probe is bounded by the time left in the budget. A request queued
+/// behind a worker restart can otherwise block indefinitely (the model
+/// request timeout is disabled by default), so one stalled response must not
+/// be able to outlive the overall deadline. Returns the first matching body.
+async fn poll_infer_output(
+    client: &reqwest::Client,
+    url: &str,
+    expected: i64,
+    budget: Duration,
+) -> Option<Value> {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        // Headers and body are read under one timeout: a server that stalls
+        // mid-response must not escape the probe bound either.
+        let probe = async {
+            let resp = client
+                .post(url)
+                .json(&json!({"input": 5}))
+                .send()
+                .await
+                .ok()?;
+            if resp.status() != 200 {
+                return None;
+            }
+            resp.json::<Value>().await.ok()
+        };
+        match tokio::time::timeout(remaining.min(HOT_RELOAD_PROBE_TIMEOUT), probe).await {
+            Ok(Some(body)) if body["output"].as_i64() == Some(expected) => return Some(body),
+            _ => {}
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        sleep(remaining.min(Duration::from_millis(250))).await;
+    }
+}
+
+/// A probe that never responds must not stretch the poll past its overall
+/// budget: bounding each probe by the remaining budget is what keeps the
+/// deadline meaningful. Without that bound the first probe waits out the full
+/// per-probe timeout and this test fails on elapsed time (with no timeout at
+/// all it hangs).
+#[tokio::test]
+async fn test_hot_reload_poll_is_bounded_by_budget() {
+    // Accept connections but never read or answer, mimicking inference queued
+    // behind a worker that is still restarting.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hang = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let budget = Duration::from_millis(1500);
+    let started = tokio::time::Instant::now();
+    let result = poll_infer_output(
+        &reqwest::Client::new(),
+        &format!("http://{addr}/v2/models/test_model/infer"),
+        15,
+        budget,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    hang.abort();
+
+    assert!(result.is_none(), "a stalled probe cannot report an output");
+    assert!(
+        elapsed <= budget + Duration::from_secs(1),
+        "poll outlived its budget: {elapsed:?} > {budget:?}"
+    );
+}
+
 /// Connect a tonic channel to the server's announced TCP gRPC URL.
 #[cfg(unix)]
 async fn grpc_tcp_channel(grpc_url: &str) -> tonic::transport::Channel {
@@ -2363,7 +2453,6 @@ async fn test_infer_cors_success_and_rate_limit_error() {
 //
 
 #[tokio::test]
-#[ignore] // flaky on CI: filesystem watcher timeout on macOS runners
 async fn test_hot_reload() {
     let original = r#"from lite_server import LitAPI
 
@@ -2388,7 +2477,10 @@ class TestAPI(LitAPI):
 
     // Enable hot reload in config
     let config_yaml = repo_dst.join("test_model/1/config.yaml");
-    tokio::fs::write(&config_yaml, "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\nhot_reload: true\nhot_reload_interval: 1.0\n").await.unwrap();
+    // The debounce window is a server tunable (default 2.5s); a model-level
+    // key would be ignored, so leave it at the default and let the poll budget
+    // absorb the debounce plus the worker restart.
+    tokio::fs::write(&config_yaml, "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\nhot_reload: true\n").await.unwrap();
 
     let model_py = repo_dst.join("test_model/1/model.py");
     tokio::fs::write(&model_py, original).await.unwrap();
@@ -2414,28 +2506,15 @@ class TestAPI(LitAPI):
     // bytecode for a rapid same-length source edit.
     common::server_harness::write_preserving_mtime(&model_py, &modified);
 
-    // Poll until hot reload picks up the change (no fixed sleep)
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut reloaded = false;
-    while tokio::time::Instant::now() < deadline {
-        let resp = client
-            .post(format!("{}/v2/models/test_model/infer", base))
-            .json(&json!({"input": 5}))
-            .send()
-            .await
-            .unwrap();
-        if resp.status() == 200 {
-            let body: Value = resp.json().await.unwrap();
-            if body["output"] == 15 {
-                reloaded = true;
-                break;
-            }
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
+    // Poll until hot reload picks up the change. The deadline is generous and
+    // each probe is bounded, so a slow reload (watcher debounce + worker
+    // restart) on a loaded macOS runner cannot turn into a hang.
+    let infer_url = format!("{}/v2/models/test_model/infer", base);
+    let reloaded = poll_infer_output(&client, &infer_url, 15, HOT_RELOAD_DEADLINE).await;
     assert!(
-        reloaded,
-        "hot reload did not pick up model change within 30s"
+        reloaded.is_some(),
+        "hot reload did not pick up model change within {HOT_RELOAD_DEADLINE:?}\n--- server log tail ---\n{}",
+        server.log_tail(50)
     );
 }
 
@@ -2450,7 +2529,6 @@ class TestAPI(LitAPI):
 /// and would also produce the new output, so output alone can't
 /// distinguish the paths).
 #[tokio::test]
-#[ignore] // flaky on CI: filesystem watcher timeout on macOS runners
 async fn test_hot_reload_on_file_changed_hook_avoids_restart() {
     let model_py = r#"import os
 import uuid
@@ -2516,33 +2594,19 @@ class TestAPI(LitAPI):
         .await
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut refreshed = false;
-    while tokio::time::Instant::now() < deadline {
-        let resp = client
-            .post(format!("{}/v2/models/test_model/infer", base))
-            .json(&json!({"input": 5}))
-            .send()
-            .await
-            .unwrap();
-        if resp.status() == 200 {
-            let body: Value = resp.json().await.unwrap();
-            if body["output"] == 15 {
-                assert_eq!(
-                    body["boot"].as_str().unwrap(),
-                    boot_before,
-                    "output changed but boot id changed too — worker was restarted \
-                     instead of refreshed in-process via on_file_changed"
-                );
-                refreshed = true;
-                break;
-            }
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
-    assert!(
-        refreshed,
-        "on_file_changed hook did not pick up mult.txt change within 30s"
+    let infer_url = format!("{}/v2/models/test_model/infer", base);
+    let Some(body) = poll_infer_output(&client, &infer_url, 15, HOT_RELOAD_DEADLINE).await else {
+        panic!(
+            "on_file_changed hook did not pick up mult.txt change within {HOT_RELOAD_DEADLINE:?}\n\
+             --- server log tail ---\n{}",
+            server.log_tail(50)
+        );
+    };
+    assert_eq!(
+        body["boot"].as_str().unwrap(),
+        boot_before,
+        "output changed but boot id changed too — worker was restarted \
+         instead of refreshed in-process via on_file_changed"
     );
 }
 
