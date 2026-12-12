@@ -2385,11 +2385,11 @@ mod request_metrics_tests {
 
         let out = crate::metrics::prometheus::gather_metrics();
         assert!(
-            out.contains(r#"lite_server_prefill_ms{model="wm_infer",version="1"} 12.5"#),
+            out.contains(r#"liteserver_prefill_ms{model="wm_infer",version="1"} 12.5"#),
             "prefill missing: {out}"
         );
         assert!(
-            out.contains(r#"lite_server_tokens_generated_total{model="wm_infer",version="1"} 3"#),
+            out.contains(r#"liteserver_tokens_generated_total{model="wm_infer",version="1"} 3"#),
             "tokens missing: {out}"
         );
     }
@@ -2427,11 +2427,11 @@ mod request_metrics_tests {
 
         let out = crate::metrics::prometheus::gather_metrics();
         assert!(
-            out.contains(r#"lite_server_prefill_ms{model="wm_stream",version="1"} 9.5"#),
+            out.contains(r#"liteserver_prefill_ms{model="wm_stream",version="1"} 9.5"#),
             "prefill missing: {out}"
         );
         assert!(
-            out.contains(r#"lite_server_tokens_generated_total{model="wm_stream",version="1"} 2"#),
+            out.contains(r#"liteserver_tokens_generated_total{model="wm_stream",version="1"} 2"#),
             "tokens missing: {out}"
         );
     }
@@ -2469,11 +2469,11 @@ mod request_metrics_tests {
 
         let out = crate::metrics::prometheus::gather_metrics();
         assert!(
-            out.contains(r#"lite_server_prefill_ms{model="wm_dec",version="1"} 5.5"#),
+            out.contains(r#"liteserver_prefill_ms{model="wm_dec",version="1"} 5.5"#),
             "prefill missing: {out}"
         );
         assert!(
-            out.contains(r#"lite_server_tokens_generated_total{model="wm_dec",version="1"} 4"#),
+            out.contains(r#"liteserver_tokens_generated_total{model="wm_dec",version="1"} 4"#),
             "tokens missing: {out}"
         );
     }
@@ -2505,11 +2505,11 @@ mod request_metrics_tests {
 
         let out = crate::metrics::prometheus::gather_metrics();
         assert!(
-            out.contains(r#"lite_server_prefill_ms{model="wm_batch",version="1"} 7.5"#),
+            out.contains(r#"liteserver_prefill_ms{model="wm_batch",version="1"} 7.5"#),
             "prefill missing: {out}"
         );
         assert!(
-            out.contains(r#"lite_server_tokens_generated_total{model="wm_batch",version="1"} 1"#),
+            out.contains(r#"liteserver_tokens_generated_total{model="wm_batch",version="1"} 1"#),
             "tokens missing: {out}"
         );
     }

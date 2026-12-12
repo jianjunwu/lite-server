@@ -22,7 +22,7 @@
     },
     "crates/engine/src/metrics/prometheus.rs": {
       "expires": "0.10.0",
-      "lines": 3347,
+      "lines": 3341,
       "owner": "E7"
     },
     "crates/engine/src/worker/lifecycle.rs": {
@@ -92,7 +92,7 @@
     },
     "tests/integration_test.rs": {
       "expires": "0.10.0",
-      "lines": 6519,
+      "lines": 6518,
       "owner": "E6"
     },
     "tests/model_repository_test.rs": {

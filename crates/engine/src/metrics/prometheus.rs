@@ -10,6 +10,8 @@ use prometheus::{
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use super::naming::custom_family_name;
+
 lazy_static! {
     pub static ref REGISTRY: Registry = Registry::new();
 
@@ -346,14 +348,14 @@ lazy_static! {
     // existing record_stream_open/terminal model labels, aligning with the
     // label-cardinality constraint).
     pub static ref ENSEMBLE_STREAMING_ACTIVE: prometheus::IntGauge = prometheus::IntGauge::new(
-        "ensemble_streaming_active",
+        "liteserver_ensemble_streaming_active",
         "Number of concurrent streaming ensemble DAGs (semaphore in use)"
     ).unwrap();
 
     // Sub-model autoload wait for cold-start tracking.
     pub static ref ENSEMBLE_AUTOLOAD_WAIT: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_autoload_wait_seconds",
+            "liteserver_ensemble_autoload_wait_seconds",
             "Sub-model autoload wait duration for ensemble DAG steps"
         )
     ).unwrap();
@@ -361,7 +363,7 @@ lazy_static! {
     // Cumulative backpressure time on chain inter-hop channels.
     pub static ref ENSEMBLE_PIPELINE_CHANNEL_SATURATION: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_pipeline_channel_saturation_seconds",
+            "liteserver_ensemble_pipeline_channel_saturation_seconds",
             "Cumulative time a pipeline chain inter-hop channel was full"
         )
     ).unwrap();
@@ -369,7 +371,7 @@ lazy_static! {
     // Pipeline chain depth (streaming steps on the chain).
     pub static ref ENSEMBLE_PIPELINE_CHAIN_DEPTH: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_pipeline_chain_depth",
+            "liteserver_ensemble_pipeline_chain_depth",
             "Streaming steps on a pipeline chain"
         )
     ).unwrap();
@@ -377,13 +379,13 @@ lazy_static! {
     // Bidi upstream aggregation observability.
     pub static ref ENSEMBLE_BIDI_AGGREGATE_BYTES: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_bidi_aggregate_bytes",
+            "liteserver_ensemble_bidi_aggregate_bytes",
             "Bytes aggregated for a bidi ensemble request"
         )
     ).unwrap();
     pub static ref ENSEMBLE_BIDI_AGGREGATE_SECONDS: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_bidi_aggregate_seconds",
+            "liteserver_ensemble_bidi_aggregate_seconds",
             "Elapsed time aggregating a bidi ensemble request"
         )
     ).unwrap();
@@ -426,7 +428,7 @@ lazy_static! {
     /// tensor bodies.
     pub static ref HTTP_REQUEST_BODY_BYTES: HistogramVec = HistogramVec::new(
         HistogramOpts::new(
-            "lite_server_http_request_body_bytes",
+            "liteserver_http_request_body_bytes",
             "HTTP request body size in bytes by content-type and route"
         ).buckets(vec![
             1_024.0, 4_096.0, 16_384.0, 65_536.0, 262_144.0,
@@ -1857,7 +1859,7 @@ pub fn record_worker_metrics(
             let mut guard = CUSTOM_GAUGES.lock().unwrap_or_else(|e| e.into_inner());
             let gauge = guard.entry("prefill_ms".to_string()).or_insert_with(|| {
                 let g = GaugeVec::new(
-                    prometheus::Opts::new("lite_server_prefill_ms", "Prefill latency in ms"),
+                    prometheus::Opts::new("liteserver_prefill_ms", "Prefill latency in ms"),
                     &["model", "version"],
                 )
                 .unwrap();
@@ -1872,7 +1874,7 @@ pub fn record_worker_metrics(
             let mut guard = CUSTOM_GAUGES.lock().unwrap_or_else(|e| e.into_inner());
             let gauge = guard.entry("decode_ms".to_string()).or_insert_with(|| {
                 let g = GaugeVec::new(
-                    prometheus::Opts::new("lite_server_decode_ms", "Decode latency in ms"),
+                    prometheus::Opts::new("liteserver_decode_ms", "Decode latency in ms"),
                     &["model", "version"],
                 )
                 .unwrap();
@@ -1890,7 +1892,7 @@ pub fn record_worker_metrics(
                 .or_insert_with(|| {
                     let c = CounterVec::new(
                         prometheus::Opts::new(
-                            "lite_server_tokens_generated_total",
+                            "liteserver_tokens_generated_total",
                             "Total tokens generated",
                         ),
                         &["model", "version"],
@@ -1942,17 +1944,6 @@ fn is_valid_metric_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == ':')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
-}
-
-/// Registered family name for a declaration — the name the `Opts::new` /
-/// `HistogramOpts::new` calls below would otherwise build inline. `None` for an
-/// unknown metric type, which the worker counts in no per-type ordinal either.
-fn custom_family_name(name: &str, metric_type: &str) -> Option<String> {
-    match metric_type {
-        "gauge" | "histogram" => Some(format!("lite_server_{}", name)),
-        "counter" => Some(format!("lite_server_{}_total", name)),
-        _ => None,
-    }
 }
 
 /// Pre-register custom metric objects during model setup.
@@ -2547,17 +2538,17 @@ mod tests {
 
         let output = gather_metrics();
         assert!(
-            output.contains("lite_server_rcmr_gauge"),
+            output.contains("liteserver_rcmr_gauge"),
             "gauge missing: {}",
             output
         );
         assert!(
-            output.contains("lite_server_rcmr_counter_total"),
+            output.contains("liteserver_rcmr_counter_total"),
             "counter missing: {}",
             output
         );
         assert!(
-            output.contains("lite_server_rcmr_histogram"),
+            output.contains("liteserver_rcmr_histogram"),
             "histogram missing: {}",
             output
         );
@@ -2585,14 +2576,14 @@ mod tests {
 
         let output = gather_metrics();
         assert!(
-            output.contains("lite_server_rwmc_gauge"),
+            output.contains("liteserver_rwmc_gauge"),
             "custom gauge missing: {}",
             output
         );
     }
 
     /// Worker-reported
-    /// families (`lite_server_prefill_ms`/`decode_ms`/`tokens_generated_total`,
+    /// families (`liteserver_prefill_ms`/`decode_ms`/`tokens_generated_total`,
     /// created at :1055-1096) and pre-registered custom families
     /// (`register_custom_metrics` :1103-1160) are DELIBERATELY excluded from the
     /// `remove_version_metrics` purge list (:762-825, doc comment: "excluded:
@@ -2640,10 +2631,10 @@ mod tests {
         // the (model, version) label set.
         for family in REGISTRY.gather().iter() {
             let name = family.name();
-            let is_worker_family = name.starts_with("lite_server_prefill_ms")
-                || name.starts_with("lite_server_decode_ms")
-                || name.starts_with("lite_server_tokens_generated_total")
-                || name.starts_with("lite_server_purge_ev_custom");
+            let is_worker_family = name.starts_with("liteserver_prefill_ms")
+                || name.starts_with("liteserver_decode_ms")
+                || name.starts_with("liteserver_tokens_generated_total")
+                || name.starts_with("liteserver_purge_ev_custom");
             if !is_worker_family {
                 continue;
             }
@@ -2825,8 +2816,8 @@ mod tests {
             !REGISTRY
                 .gather()
                 .iter()
-                .any(|f| f.name() == "lite_server_m6b_gauge"),
-            "M6b: custom family lite_server_m6b_gauge still exported after unload — \
+                .any(|f| f.name() == "liteserver_m6b_gauge"),
+            "M6b: custom family liteserver_m6b_gauge still exported after unload — \
              family objects are never deregistered"
         );
     }
@@ -2946,7 +2937,7 @@ mod tests {
             !REGISTRY
                 .gather()
                 .iter()
-                .any(|f| f.name() == "lite_server_sharedfam_gauge"),
+                .any(|f| f.name() == "liteserver_sharedfam_gauge"),
             "shared family still exported in /metrics after both versions unloaded"
         );
     }
@@ -4375,7 +4366,7 @@ mod tests {
     /// Resource/observability assumption: a lazily-defined collector that is
     /// never registered is silently absent from /metrics gather() output.
     /// The ensemble streaming gauge and histograms must be exported
-    /// (`ensemble_streaming_active` observes the semaphore in-use count).
+    /// (`liteserver_ensemble_streaming_active` observes the semaphore in-use count).
     #[test]
     fn ensemble_batch01_metrics_are_registered() {
         let _ = register_metrics(); // AlreadyReg on repeat runs is fine
@@ -4385,10 +4376,10 @@ mod tests {
             .map(|f| f.name().to_string())
             .collect();
         for name in [
-            "ensemble_streaming_active",
-            "ensemble_autoload_wait_seconds",
-            "ensemble_bidi_aggregate_bytes",
-            "ensemble_bidi_aggregate_seconds",
+            "liteserver_ensemble_streaming_active",
+            "liteserver_ensemble_autoload_wait_seconds",
+            "liteserver_ensemble_bidi_aggregate_bytes",
+            "liteserver_ensemble_bidi_aggregate_seconds",
         ] {
             assert!(
                 registered.contains(name),

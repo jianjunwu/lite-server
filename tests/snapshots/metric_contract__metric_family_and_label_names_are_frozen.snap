@@ -2,13 +2,13 @@
 source: tests/metric_contract.rs
 expression: "contract.join(\"\\n\")"
 ---
-ensemble_autoload_wait_seconds []
-ensemble_bidi_aggregate_bytes []
-ensemble_bidi_aggregate_seconds []
-ensemble_pipeline_chain_depth []
-ensemble_pipeline_channel_saturation_seconds []
-ensemble_streaming_active []
 liteserver_draining []
+liteserver_ensemble_autoload_wait_seconds []
+liteserver_ensemble_bidi_aggregate_bytes []
+liteserver_ensemble_bidi_aggregate_seconds []
+liteserver_ensemble_pipeline_chain_depth []
+liteserver_ensemble_pipeline_channel_saturation_seconds []
+liteserver_ensemble_streaming_active []
 liteserver_info [version]
 liteserver_otel_export_failures_total []
 liteserver_otel_spans_ended_total []

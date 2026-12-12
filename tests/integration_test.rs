@@ -5763,7 +5763,7 @@ async fn test_unary_large_json_payload_8mb() {
     );
 }
 
-/// Metrics endpoint must expose `lite_server_http_request_body_bytes`
+/// Metrics endpoint must expose `liteserver_http_request_body_bytes`
 /// with `content_type="json"` and `content_type="raw"` labels.
 #[tokio::test]
 async fn test_unary_metrics_body_bytes() {
@@ -5799,8 +5799,8 @@ async fn test_unary_metrics_body_bytes() {
 
     // Histogram must be present.
     assert!(
-        metrics_text.contains("lite_server_http_request_body_bytes"),
-        "metrics must expose lite_server_http_request_body_bytes histogram\n{}",
+        metrics_text.contains("liteserver_http_request_body_bytes"),
+        "metrics must expose liteserver_http_request_body_bytes histogram\n{}",
         metrics_text.lines().take(5).collect::<Vec<_>>().join("\n")
     );
     // Both content_type labels must appear.
@@ -6709,13 +6709,12 @@ ensemble:
     );
 }
 
-/// Reads the `lite_server_http_request_body_bytes_count{content_type=...}` counter from /metrics;
+/// Reads the `liteserver_http_request_body_bytes_count{content_type=...}` counter from /metrics;
 /// returns 0 when the series is missing.
 fn body_bytes_count(body: &str, content_type: &str) -> u64 {
     let needle = format!("content_type=\"{content_type}\"");
     for line in body.lines() {
-        if line.starts_with("lite_server_http_request_body_bytes_count{") && line.contains(&needle)
-        {
+        if line.starts_with("liteserver_http_request_body_bytes_count{") && line.contains(&needle) {
             return line
                 .rsplit_once(' ')
                 .map(|(_, v)| v.trim().parse().unwrap_or(0))

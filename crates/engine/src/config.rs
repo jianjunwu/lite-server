@@ -707,7 +707,7 @@ pub struct FeaturesConfig {
     pub streaming_metrics: bool,
     /// Vendor-neutral accelerator metrics — mount GET /metrics/accelerator
     /// and record worker-reported readings into the
-    /// `lite_server_accelerator_*` families. Default true: the families are
+    /// `liteserver_accelerator_*` families. Default true: the families are
     /// server-fixed with cardinality-capped labels (unlike the worker-named
     /// custom_metrics, which stays opt-in) and there is no background sampler
     /// (unlike timeline) — zero cost until a model reports.

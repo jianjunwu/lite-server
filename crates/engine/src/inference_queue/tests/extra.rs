@@ -866,7 +866,7 @@ async fn batch_aggregate_metrics_are_recorded_once_not_per_item() {
     let series = output
         .lines()
         .find(|l| {
-            l.starts_with("lite_server_tokens_generated_total")
+            l.starts_with("liteserver_tokens_generated_total")
                 && l.contains("model=\"batch_metrics_once\"")
         })
         .unwrap_or_else(|| panic!("tokens_generated series must exist:\n{output}"));
@@ -909,7 +909,7 @@ async fn single_response_metrics_still_reach_the_waiter() {
     let output = crate::metrics::prometheus::gather_metrics();
     assert!(
         !output.lines().any(|l| {
-            l.starts_with("lite_server_tokens_generated_total")
+            l.starts_with("liteserver_tokens_generated_total")
                 && l.contains("model=\"single_metrics_waiter\"")
         }),
         "dispatch must not record single-response metrics; the waiter owns them"

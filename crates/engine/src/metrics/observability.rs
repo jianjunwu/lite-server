@@ -103,7 +103,7 @@ lazy_static! {
     // streaming-chunk counter.
     pub static ref TOKENS_INPUT_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
-            "lite_server_tokens_input_total",
+            "liteserver_tokens_input_total",
             "Total input tokens reported by the model"
         ),
         &["model", "version"]
@@ -111,7 +111,7 @@ lazy_static! {
 
     pub static ref TOKENS_OUTPUT_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
-            "lite_server_tokens_output_total",
+            "liteserver_tokens_output_total",
             "Total output tokens reported by the model"
         ),
         &["model", "version"]
@@ -132,7 +132,7 @@ lazy_static! {
     /// across models (the autoscaler contract is per-instance).
     pub static ref KV_CACHE_UTILIZATION: GaugeVec = GaugeVec::new(
         prometheus::Opts::new(
-            "lite_server_kv_cache_utilization",
+            "liteserver_kv_cache_utilization",
             "KV-cache utilization reported by the model (0-1)"
         ),
         &["model", "version"]
@@ -326,16 +326,16 @@ pub(crate) fn purge_version(model: &str, version: &str) {
                     "liteserver_worker_crashes_total" => {
                         let _ = WORKER_CRASHES_TOTAL.remove_label_values(&values);
                     }
-                    "lite_server_tokens_input_total" => {
+                    "liteserver_tokens_input_total" => {
                         let _ = TOKENS_INPUT_TOTAL.remove_label_values(&values);
                     }
-                    "lite_server_tokens_output_total" => {
+                    "liteserver_tokens_output_total" => {
                         let _ = TOKENS_OUTPUT_TOTAL.remove_label_values(&values);
                     }
                     "liteserver_streaming_tpot_seconds" => {
                         let _ = STREAMING_TPOT.remove_label_values(&values);
                     }
-                    "lite_server_kv_cache_utilization" => {
+                    "liteserver_kv_cache_utilization" => {
                         let _ = KV_CACHE_UTILIZATION.remove_label_values(&values);
                     }
                     _ => {}
@@ -352,13 +352,13 @@ pub(crate) fn purge_version(model: &str, version: &str) {
         &["model", "version", "reason"],
     );
     remove("liteserver_worker_crashes_total", &["model", "version"]);
-    remove("lite_server_tokens_input_total", &["model", "version"]);
-    remove("lite_server_tokens_output_total", &["model", "version"]);
+    remove("liteserver_tokens_input_total", &["model", "version"]);
+    remove("liteserver_tokens_output_total", &["model", "version"]);
     remove(
         "liteserver_streaming_tpot_seconds",
         &["model", "version", "protocol"],
     );
-    remove("lite_server_kv_cache_utilization", &["model", "version"]);
+    remove("liteserver_kv_cache_utilization", &["model", "version"]);
 
     let mut latest = KV_LATEST.lock().unwrap_or_else(|e| e.into_inner());
     latest.remove(&(model.to_string(), version.to_string()));

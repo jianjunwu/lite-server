@@ -46,7 +46,7 @@ pub struct TimelineEntry {
     /// STREAM_OUTPUT_BYTES_TOTAL summed across stream_kind, rated over the
     /// sample window (same delta pattern as qps).
     pub stream_bytes_per_s: f64,
-    /// lite_server_tokens_generated_total rate; null until the model reports
+    /// liteserver_tokens_generated_total rate; null until the model reports
     /// tokens via the worker callback channel.
     pub tokens_per_s: Option<f64>,
     /// RSS summed over the version's live workers, in MiB
@@ -379,7 +379,7 @@ impl TimelineAggregator {
         .unwrap_or(0.0);
         let tokens = counter_family_sum(
             families,
-            "lite_server_tokens_generated_total",
+            "liteserver_tokens_generated_total",
             model,
             version,
         );

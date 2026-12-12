@@ -5,10 +5,10 @@
 //! links a vendor SDK. Four fixed families with exactly two labels,
 //! `device` + `accel`:
 //!
-//! - `lite_server_accelerator_utilization_percent`
-//! - `lite_server_accelerator_memory_used_bytes`
-//! - `lite_server_accelerator_memory_total_bytes`
-//! - `lite_server_accelerator_temperature_celsius`
+//! - `liteserver_accelerator_utilization_percent`
+//! - `liteserver_accelerator_memory_used_bytes`
+//! - `liteserver_accelerator_memory_total_bytes`
+//! - `liteserver_accelerator_temperature_celsius`
 //!
 
 // Metric registration is const initialization; a malformed descriptor must
@@ -52,7 +52,7 @@ const MAX_LABEL_LEN: usize = 64;
 lazy_static! {
     pub static ref ACCELERATOR_UTILIZATION_PERCENT: GaugeVec = GaugeVec::new(
         prometheus::Opts::new(
-            "lite_server_accelerator_utilization_percent",
+            "liteserver_accelerator_utilization_percent",
             "Accelerator compute utilization (0-100), reported by model code"
         ),
         &["device", "accel"]
@@ -60,7 +60,7 @@ lazy_static! {
     .unwrap();
     pub static ref ACCELERATOR_MEMORY_USED_BYTES: GaugeVec = GaugeVec::new(
         prometheus::Opts::new(
-            "lite_server_accelerator_memory_used_bytes",
+            "liteserver_accelerator_memory_used_bytes",
             "Accelerator device memory in use (bytes), reported by model code"
         ),
         &["device", "accel"]
@@ -68,7 +68,7 @@ lazy_static! {
     .unwrap();
     pub static ref ACCELERATOR_MEMORY_TOTAL_BYTES: GaugeVec = GaugeVec::new(
         prometheus::Opts::new(
-            "lite_server_accelerator_memory_total_bytes",
+            "liteserver_accelerator_memory_total_bytes",
             "Accelerator device memory capacity (bytes), reported by model code"
         ),
         &["device", "accel"]
@@ -76,7 +76,7 @@ lazy_static! {
     .unwrap();
     pub static ref ACCELERATOR_TEMPERATURE_CELSIUS: GaugeVec = GaugeVec::new(
         prometheus::Opts::new(
-            "lite_server_accelerator_temperature_celsius",
+            "liteserver_accelerator_temperature_celsius",
             "Accelerator device temperature (Celsius), reported by model code"
         ),
         &["device", "accel"]
@@ -283,10 +283,10 @@ mod tests {
         record_readings(&[reading("0", "cuda")]);
         let text = crate::metrics::prometheus::gather_metrics();
         for name in [
-            "lite_server_accelerator_utilization_percent",
-            "lite_server_accelerator_memory_used_bytes",
-            "lite_server_accelerator_memory_total_bytes",
-            "lite_server_accelerator_temperature_celsius",
+            "liteserver_accelerator_utilization_percent",
+            "liteserver_accelerator_memory_used_bytes",
+            "liteserver_accelerator_memory_total_bytes",
+            "liteserver_accelerator_temperature_celsius",
         ] {
             let line = text
                 .lines()

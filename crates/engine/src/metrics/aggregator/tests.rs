@@ -404,7 +404,7 @@ async fn test_sample_records_extended_gauge_fields() {
 }
 
 /// tokens_per_s stays null until the model reports
-/// lite_server_tokens_generated_total via the worker callback channel.
+/// liteserver_tokens_generated_total via the worker callback channel.
 #[tokio::test]
 async fn test_sample_tokens_per_s_none_without_callback_report() {
     use crate::metrics::prometheus;
@@ -828,8 +828,8 @@ fn ensemble_pipeline_metrics_are_registered() {
         .map(|mf| mf.name().to_string())
         .collect();
     for name in [
-        "ensemble_pipeline_channel_saturation_seconds",
-        "ensemble_pipeline_chain_depth",
+        "liteserver_ensemble_pipeline_channel_saturation_seconds",
+        "liteserver_ensemble_pipeline_chain_depth",
     ] {
         assert!(names.iter().any(|n| n == name), "{name} must be registered");
     }
