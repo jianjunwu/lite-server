@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import os
 import socket
 import threading
 import urllib.error
@@ -53,6 +54,13 @@ _INFER_EXECUTOR_LOCK = threading.Lock()
 # request aborts promptly, large enough not to spin; the watcher's done event
 # lets it exit as soon as the call finishes normally.
 _CANCEL_POLL_INTERVAL_S = 0.05
+
+# The core injects a per-worker secret at spawn; loopback calls present it so
+# @route handlers keep working when access-control keys are configured. The
+# token is read per call, not cached at import, so a re-exec'd worker and
+# in-process tests see the current value.
+_WORKER_TOKEN_ENV = "LITESERVER_WORKER_TOKEN"
+_WORKER_TOKEN_HEADER = "x-lite-worker-token"
 
 
 def _get_infer_executor() -> ThreadPoolExecutor:
@@ -114,6 +122,27 @@ def _propagation_headers() -> dict[str, str]:
     return headers
 
 
+def _auth_headers() -> dict[str, str]:
+    """Worker credential for a loopback call, when the core provisioned one.
+
+    The token is a secret: it belongs only in this header and must never be
+    logged, placed in a URL/query, or embedded in an error message. An absent
+    or empty value means no credential (e.g. a worker started without
+    access-control keys), so the header is omitted entirely.
+    """
+    token = os.environ.get(_WORKER_TOKEN_ENV)
+    if not token:
+        return {}
+    return {_WORKER_TOKEN_HEADER: token}
+
+
+def _loopback_headers() -> dict[str, str]:
+    """Correlation plus worker-auth headers for a loopback call."""
+    headers = _propagation_headers()
+    headers.update(_auth_headers())
+    return headers
+
+
 def _request_json(url: str, *, payload: Any = None, timeout: float) -> Any:
     """JSON GET (payload=None) or POST over stdlib urllib.
 
@@ -122,7 +151,7 @@ def _request_json(url: str, *, payload: Any = None, timeout: float) -> Any:
     """
     data = None if payload is None else _json.dumps(payload)
     req = urllib.request.Request(url, data=data)
-    for key, value in _propagation_headers().items():
+    for key, value in _loopback_headers().items():
         req.add_header(key, value)
     if data is not None:
         req.add_header("content-type", "application/json")
@@ -155,7 +184,7 @@ def _request_json(url: str, *, payload: Any = None, timeout: float) -> Any:
 def _request_text(url: str, *, timeout: float) -> str:
     """Plain-text GET over stdlib urllib; same error policy as _request_json."""
     req = urllib.request.Request(url)
-    for key, value in _propagation_headers().items():
+    for key, value in _loopback_headers().items():
         req.add_header(key, value)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -338,7 +367,9 @@ class InferenceProxy:
         if route_cancel is not None and route_cancel.is_cancelled():
             raise asyncio.CancelledError()
         conn, request_path = _new_http_connection(url, timeout)
-        propagation_headers = _propagation_headers()
+        # Assembled on the loop thread, which owns the request context; the
+        # executor thread only needs the finished header dict.
+        propagation_headers = _loopback_headers()
         cancelled = threading.Event()
         loop = asyncio.get_running_loop()
         future = loop.run_in_executor(

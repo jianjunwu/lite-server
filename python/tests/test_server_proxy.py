@@ -384,6 +384,91 @@ class TestPropagationHeaders:
         assert headers["x-client-request-id"] == "req-42"
 
 
+class TestWorkerToken:
+    """The core injects a per-worker secret into the environment; every
+    loopback call must present it so ``@route`` handlers keep working when
+    access-control keys are configured. The token is a secret and must never
+    leak outside the dedicated header."""
+
+    _ENV = "LITESERVER_WORKER_TOKEN"
+    _HEADER = "x-lite-worker-token"
+    _TOKEN = "tok-123"
+
+    def test_registry_presents_worker_token(self, base_url, monkeypatch):
+        monkeypatch.setenv(self._ENV, self._TOKEN)
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        srv.registry.list_loaded()
+        assert _Handler.request_headers[-1][self._HEADER] == self._TOKEN
+
+    def test_metrics_presents_worker_token(self, base_url, monkeypatch):
+        monkeypatch.setenv(self._ENV, self._TOKEN)
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        srv.metrics.query("lite_server_uptime_seconds")
+        assert _Handler.request_headers[-1][self._HEADER] == self._TOKEN
+
+    @pytest.mark.asyncio
+    async def test_cross_model_inference_presents_worker_token(
+        self, base_url, monkeypatch,
+    ):
+        monkeypatch.setenv(self._ENV, self._TOKEN)
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        await srv.inference.infer("adder", {"input": 5})
+        assert _Handler.request_headers[-1][self._HEADER] == self._TOKEN
+
+    @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+    def test_absent_or_empty_token_sends_no_header(
+        self, base_url, monkeypatch, value,
+    ):
+        if value is None:
+            monkeypatch.delenv(self._ENV, raising=False)
+        else:
+            monkeypatch.setenv(self._ENV, value)
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        srv.registry.list_loaded()
+        srv.metrics.query("lite_server_uptime_seconds")
+        assert all(self._HEADER not in h for h in _Handler.request_headers)
+
+    @pytest.mark.asyncio
+    async def test_absent_token_sends_no_header_on_inference(
+        self, base_url, monkeypatch,
+    ):
+        monkeypatch.delenv(self._ENV, raising=False)
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        await srv.inference.infer("adder", {"input": 5})
+        assert self._HEADER not in _Handler.request_headers[-1]
+
+    def test_token_never_leaks_into_registry_error_text(
+        self, base_url, monkeypatch,
+    ):
+        monkeypatch.setenv(self._ENV, self._TOKEN)
+        _Handler.models_status = 500
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        with pytest.raises(ServerProxyError) as exc_info:
+            srv.registry.list_loaded()
+        assert self._TOKEN not in str(exc_info.value)
+
+    def test_token_never_leaks_into_metrics_error_text(
+        self, base_url, monkeypatch,
+    ):
+        monkeypatch.setenv(self._ENV, self._TOKEN)
+        _Handler.metrics_status = 500
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        with pytest.raises(ServerProxyError) as exc_info:
+            srv.metrics.query("lite_server_uptime_seconds")
+        assert self._TOKEN not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_token_never_leaks_into_inference_error_text(
+        self, base_url, monkeypatch,
+    ):
+        monkeypatch.setenv(self._ENV, self._TOKEN)
+        _Handler.infer_status = 500
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        with pytest.raises(ServerProxyError) as exc_info:
+            await srv.inference.infer("adder", {"input": 5})
+        assert self._TOKEN not in str(exc_info.value)
+
+
 class _TrackedBody(io.BytesIO):
     """File-like error body that records whether it was closed explicitly."""
 
