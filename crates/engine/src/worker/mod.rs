@@ -13,6 +13,7 @@ mod process;
 mod process_crash_tests;
 mod restart;
 mod routing;
+mod stderr;
 pub mod stream_port;
 mod win_job;
 

@@ -287,8 +287,8 @@ impl WorkerManager {
 
         // Tree supervision attaches before the worker can spawn descendants;
         // every error return below (and the load-error funnel dropping
-        // unregistered WorkerReadys) releases the job, and kill-on-job-close
-        // terminates the whole tree instead of just the direct child.
+        // unregistered WorkerReadys) releases the guard, which terminates the
+        // whole tree instead of just the direct child.
         let mut child = SupervisedChild::supervise(child, model_name, version, worker_id as u32);
 
         let stdout = child
@@ -821,9 +821,10 @@ impl WorkerManager {
         let spawn_result: Result<(Vec<WorkerInfo>, Vec<Arc<WorkerZmqClient>>), AppError> = async {
             // Phase 1 — concurrent spawn + handshake (startup_concurrency;
             // 1 = legacy serial). Each future owns its child: on the first
-            // error the `?` drops the stream (in-flight handshakes die via
-            // kill_on_drop) and the completed-but-unregistered WorkerReadys
-            // in `ready` die the same way.
+            // error the `?` drops the stream (in-flight handshakes die with
+            // their SupervisedChild drop: kill_on_drop for the direct child,
+            // the tree guard for descendants) and the completed-but-
+            // unregistered WorkerReadys in `ready` die the same way.
             let concurrency = model_config.startup_concurrency.unwrap_or(1).max(1);
             let mut handshakes = futures::stream::iter((0..total_workers).map(|worker_id| {
                 self.spawn_and_handshake(
@@ -1996,7 +1997,8 @@ impl WorkerManager {
 
         if let Some(mut procs) = procs {
             // Skip the stop request — trigger the monitor's SIGKILL path
-            // directly (kill_on_drop reaps the process group on drop).
+            // directly (the monitor signals the process group / Job Object,
+            // then reaps the direct child).
             for proc in procs.iter_mut() {
                 if let Some(tx) = proc.shutdown_tx.take() {
                     let _ = tx.send(());

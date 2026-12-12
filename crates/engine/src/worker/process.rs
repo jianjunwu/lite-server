@@ -442,8 +442,9 @@ pub(crate) fn crash_exit_handler_with_grace(
 /// `read_until(b'\n')` — a worker printing a huge object without a newline
 /// (tensor repr, minified JSON) made the host accumulate the entire line in
 /// RAM per worker. An overlong line is truncated to `cap` bytes plus a
-/// marker, and the remainder up to the newline is discarded so the next
-/// call starts at the next line. Returns Ok(0) on EOF.
+/// marker, and the remainder up to the newline is scanned and dropped
+/// through `fill_buf`/`consume`, so peak memory stays at the bounded prefix
+/// regardless of line length. Returns Ok(0) on EOF.
 pub(super) async fn read_stderr_line_bounded<R>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -461,17 +462,11 @@ where
         return Ok(0);
     }
     if !buf.ends_with(b"\n") {
-        // Overlong line: truncate, then discard through the newline.
+        // Overlong line: truncate, then drop the remainder without buffering
+        // it (a multi-MiB line must not be materialized just to find its end).
         buf.truncate(cap);
         buf.extend_from_slice(b"...[truncated]");
-        let mut scratch = Vec::new();
-        loop {
-            scratch.clear();
-            let m = reader.read_until(b'\n', &mut scratch).await?;
-            if m == 0 || scratch.ends_with(b"\n") {
-                break;
-            }
-        }
+        super::stderr::discard_through_newline(reader).await?;
     }
     Ok(n)
 }
@@ -513,10 +508,10 @@ pub(super) fn slot_occupied_by(
 // draining and other heterogeneous parts), assembled at one lifecycle site.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_worker_monitor(
-    // The child arrives bundled with its Windows process-tree guard: the
-    // monitor owns both so the Job Object is released only after the reap
-    // (a graceful stop's ZMQ teardown always completes first), and the kill
-    // arm below terminates the whole tree through it.
+    // The child arrives bundled with its process-tree guard (Unix process
+    // group / Windows Job Object): the monitor owns both so the guard is
+    // released only after the reap (a graceful stop's ZMQ teardown always
+    // completes first), and the kill arm below terminates the whole tree.
     SupervisedChild { mut child, job }: SupervisedChild,
     model_name: &str,
     version: &str,
@@ -611,16 +606,17 @@ pub(super) fn spawn_worker_monitor(
                     model = %model, version = %ver, worker_id,
                     "Shutting down worker process"
                 );
-                // Windows: kill the whole job (worker + descendants) first;
-                // no-op on Unix and when job assignment failed. The direct
+                // Kill the whole tree (Unix process group / Windows Job
+                // Object) first; no-op when the guard is absent. The direct
                 // child kill below stays as the universal fallback.
                 terminate_tree(job.as_ref());
                 let _ = child.kill().await;
                 WorkerExitKind::Killed
             }
         };
-        // Closing the job terminates any remaining descendants. Waiters must
-        // not observe the reap or the exit callback before the tree is gone.
+        // Closing the guard terminates any descendants the exited worker left
+        // behind (natural crash, OOM kill). Waiters must not observe the reap
+        // or the exit callback before the tree is gone.
         close_job(job);
         on_exit(kind);
 
@@ -1085,7 +1081,7 @@ impl WorkerManager {
 
         // Tree supervision attaches before the worker can spawn descendants;
         // every early return below (pipe/handshake/timeout failures) drops
-        // the bundle, and kill-on-job-close then terminates the whole tree
+        // the bundle, and releasing the guard then terminates the whole tree
         // instead of just the direct child.
         let mut child = SupervisedChild::supervise(child, model_name, version, worker_id);
 
@@ -2429,7 +2425,7 @@ mod tests {
     #[tokio::test]
     async fn read_stderr_line_bounded_caps_overlong_lines() {
         let cap = 64;
-        let huge = "x".repeat(1024 * 1024);
+        let huge = "x".repeat(4 * 1024 * 1024);
         let input = format!("{huge}\nshort line\nnext\n");
         let mut cursor = std::io::Cursor::new(input.into_bytes());
         let mut buf = Vec::new();
@@ -2437,7 +2433,7 @@ mod tests {
         let n = read_stderr_line_bounded(&mut cursor, &mut buf, cap)
             .await
             .unwrap();
-        assert!(n > 0);
+        assert_eq!(n, cap + 1, "the read stops one byte past the cap");
         assert!(
             buf.len() <= cap + b"...[truncated]".len(),
             "the buffered line must stay bounded, got {} bytes",

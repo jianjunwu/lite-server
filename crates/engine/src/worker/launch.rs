@@ -47,8 +47,9 @@ impl WorkerLaunchSpec {
             // (SIGINT) only reaches the server. Without this the workers catch
             // KeyboardInterrupt and start their own teardown, racing the
             // server's graceful shutdown ("exited unexpectedly", "ZMQ raw send
-            // error"). SIGKILL (kill_on_drop) crosses process groups, so orphan
-            // protection is intact.
+            // error"). The group also gives the tree guard a handle: it
+            // signals `-pid` to kill the worker and its descendants, which
+            // `kill_on_drop` (direct child only) cannot reach.
             cmd.process_group(0);
         }
         #[cfg(windows)]

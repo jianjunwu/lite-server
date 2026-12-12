@@ -270,3 +270,94 @@
         // Indented [ERROR] is stripped because trim() is applied first
         assert_eq!(strip_level_prefix("  [ERROR] indented"), "indented");
     }
+
+    /// An overlong line with no trailing newline must resynchronize at EOF
+    /// and report EOF on the next call instead of hanging.
+    #[tokio::test]
+    async fn read_stderr_line_bounded_overlong_then_eof() {
+        let cap = 8;
+        let mut cursor = std::io::Cursor::new(vec![b'a'; 4096]);
+        let mut buf = Vec::new();
+        let n = read_stderr_line_bounded(&mut cursor, &mut buf, cap)
+            .await
+            .unwrap();
+        assert_eq!(n, cap + 1);
+        assert!(buf.ends_with(b"...[truncated]"));
+        let n = read_stderr_line_bounded(&mut cursor, &mut buf, cap)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "EOF after an unterminated overlong line");
+    }
+
+    /// A natural exit must clean up descendants the dead worker left in its
+    /// process group: the monitor closes the tree guard after the reap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_cleans_up_descendants_after_natural_exit() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "lite-server-natural-tree-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+
+        // `sh` is the group leader; it forks a sleep, records its pid, and
+        // exits non-zero without reaping it — the crash shape that left the
+        // grandchild (dataloader/helper) orphaned.
+        let child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "sleep 300 & echo $! > '{}'; exit 1",
+                pid_file.display()
+            ))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()
+            .expect("spawn crashing tree");
+        let child = SupervisedChild::supervise(child, "test", "1", 0);
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let done_rx = spawn_worker_monitor(
+            child,
+            "test",
+            "1",
+            0,
+            shutdown_rx,
+            |_kind| {},
+            None,
+            Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("monitor must observe the natural exit")
+            .expect("completion channel dropped");
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid was recorded before the crash")
+            .trim()
+            .parse()
+            .expect("grandchild pid parses");
+        let gone = timeout(Duration::from_secs(10), async {
+            // SAFETY: signal 0 only probes existence.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok();
+        if !gone {
+            // SAFETY: best-effort cleanup of our own descendant.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            gone,
+            "grandchild pid {pid} survived the worker's natural exit"
+        );
+    }
