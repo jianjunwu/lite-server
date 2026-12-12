@@ -1151,11 +1151,11 @@ impl WorkerManager {
 
         let startup = WorkerHandshake::parse(ready_line.trim())
             .map_err(|e| match e {
-                HandshakeParseError::UnsupportedVersion(_) => AppError::Config(format!(
+                HandshakeParseError::Json { .. } => AppError::Internal(e.to_string()),
+                _ => AppError::Config(format!(
                     "worker {} for {} v{}: {}",
                     worker_id, model_name, version, e
                 )),
-                HandshakeParseError::Json { .. } => AppError::Internal(e.to_string()),
             })
             .inspect_err(|_| {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);

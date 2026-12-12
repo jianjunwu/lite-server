@@ -336,11 +336,11 @@ impl WorkerManager {
         let stdout = reader.into_inner();
 
         let startup = WorkerHandshake::parse(ready_line.trim()).map_err(|e| match e {
-            HandshakeParseError::UnsupportedVersion(version) => AppError::Config(format!(
+            HandshakeParseError::Json { .. } => AppError::Internal(e.to_string()),
+            _ => AppError::Config(format!(
                 "worker {} for {} v{}: {}",
                 worker_id, model_name, version, e
             )),
-            HandshakeParseError::Json { .. } => AppError::Internal(e.to_string()),
         })?;
         if startup.is_legacy() {
             warn!(

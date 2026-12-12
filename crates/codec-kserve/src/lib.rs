@@ -552,8 +552,9 @@ pub fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, CodecError> {
                 )
             })?;
             let content = s.as_bytes();
+            let len = checked_u32_len(content.len())?;
             let mut out = Vec::with_capacity(4 + content.len());
-            out.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(content);
             Ok(out)
         }
@@ -561,6 +562,19 @@ pub fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, CodecError> {
             "binary_data_output: unknown datatype {other}"
         ))),
     }
+}
+
+/// Narrow a byte length to the little-endian `u32` prefix that `BYTES`
+/// elements use in the binary tail.
+///
+/// The tail has no 64-bit length form, so a length that does not fit must
+/// fail rather than wrap and misalign every following element.
+fn checked_u32_len(len: usize) -> Result<u32, CodecError> {
+    u32::try_from(len).map_err(|_| {
+        CodecError::invalid(format!(
+            "binary_data_output: BYTES element length {len} exceeds the u32 prefix"
+        ))
+    })
 }
 
 fn boolish(v: &Value) -> bool {
@@ -805,6 +819,26 @@ mod tests {
         };
         assert_eq!(kserve.head, Bytes::from_static(head));
         assert_eq!(kserve.tail.as_deref(), Some(b"hi".as_slice()));
+    }
+
+    #[test]
+    fn checked_u32_len_accepts_the_maximum_and_rejects_overflow() {
+        assert_eq!(checked_u32_len(u32::MAX as usize).unwrap(), u32::MAX);
+        let err = checked_u32_len(u32::MAX as usize + 1).unwrap_err();
+        match err {
+            CodecError::Invalid(message) => {
+                assert!(message.contains("u32"), "unexpected message: {message}");
+            }
+            other => panic!("expected an invalid error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bytes_encoding_keeps_the_little_endian_length_prefix() {
+        assert_eq!(
+            encode_value("BYTES", &json!("hi")).unwrap(),
+            vec![2, 0, 0, 0, b'h', b'i']
+        );
     }
 
     #[test]
