@@ -1,6 +1,6 @@
 # Agent Note: Observability hardening (metrics, logs, health)
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -14,7 +14,7 @@ the worker created no spans and its loopback `ServerProxy` calls dropped the
 propagation headers. `/readyz` is satisfied by any one serving version, and the
 in-process alert engine only evaluates queue depth and p99 latency.
 
-## Proposal
+## Decision
 
 All metric additions are **additive**; existing family names and label sets are
 left untouched in this release.
@@ -53,34 +53,6 @@ left untouched in this release.
   additive timeline fields. The bundled Prometheus rules remain the durable
   alerting path; the in-process engine is the UI's live view, not a replacement
   for Alertmanager.
-
-## Acceptance criteria
-
-- Every new metric family uses a bounded label set and is registered at
-  startup; the metric contract snapshot is updated deliberately.
-- Route, rejection, worker lifecycle, token/TPOT, and KV metrics are exercised
-  by tests that fail if the recording point is removed.
-- `logging.format: json` emits one JSON object per line to stdout and both
-  file sinks, and the text format is byte-compatible with the previous output.
-- Worker logs in both Python and Rust-native runtimes show request and trace
-  ids for a bound request, and `ServerProxy` forwards the trace context.
-- `/readyz` follows `health.readiness_policy`; `/startupz` covers initializing,
-  failed-nothing-serving, and started-with-failure.
-- The alert engine fires each new rule at threshold and stays quiet below it;
-  the bundled Prometheus rules parse and reference only emitted metrics.
-
-## Risks
-
-- More series per model or route increase scrape size; the bounded templates
-  and closed enums are the mitigation.
-- Exact token reporting depends on model code; values are absent rather than
-  fabricated, so dashboards must treat absence as "not reported".
-- JSON logging changes line shape for operators; it is opt-in and defaults to
-  the existing text format.
-- Readiness `all` can make a partially loaded server unreachable; it is opt-in
-  and documented for single-model or strict deployments.
-- New worker protocol fields require both ends to tolerate absence; the
-  optional protobuf fields preserve compatibility with older workers.
 
 ## Alternatives considered
 
@@ -123,3 +95,14 @@ them, correlated worker logs, and a readiness policy that matches their
 deployment shape. The cost is one optional proto extension and a second
 encoder path in the logging initializer; absent values remain absent rather
 than defaulting to misleading zeros.
+
+
+## Verification
+
+- Metric, alert, health, logging, and worker tests run under default
+  parallelism; the full Rust suite, telemetry-feature suite, UI suite, Python
+  suite, clippy `-D warnings`, rustfmt, the metric-contract snapshot, and all
+  repository gates pass.
+- Route/rejection labels are exercised by transport tests; token/TPOT/KV paths
+  are exercised by engine and worker tests; the worker log ring is bounded and
+  covered by buffer and endpoint tests.
