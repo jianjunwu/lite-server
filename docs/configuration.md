@@ -985,11 +985,15 @@ logging:
 # model_repo/my_model/1/config.yaml
 stream: true
 continuous_batching: true
-max_batch_size: 4
+max_batch_size: 1
 batch_timeout: 0.05
 workers_per_device: 1
 request_timeout: 120.0
 ```
+
+For continuous-batching models the server dispatches one request per worker
+call; the worker schedules sequences internally, so `max_batch_size` does not
+drive queue-level batching (keep it at `1`).
 
 ### Rust backend (minimal)
 

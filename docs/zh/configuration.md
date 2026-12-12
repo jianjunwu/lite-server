@@ -739,11 +739,14 @@ logging:
 # model_repo/my_model/1/config.yaml
 stream: true
 continuous_batching: true
-max_batch_size: 4
+max_batch_size: 1
 batch_timeout: 0.05
 workers_per_device: 1
 request_timeout: 120.0
 ```
+
+continuous batching 模型下，服务器每次 worker 调用只下发一个请求；worker
+内部自行调度序列，因此 `max_batch_size` 不控制队列级批处理（保持为 `1`）。
 
 ### Rust backend（最小配置）
 
