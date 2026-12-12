@@ -102,7 +102,13 @@ def _request_json(url: str, *, payload: Any = None, timeout: float) -> Any:
                     status_code=resp.status,
                 ) from e
     except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")[:500]
+        try:
+            body = e.read().decode(errors="replace")[:500]
+        finally:
+            # HTTPError wraps a live socket; close it now instead of relying
+            # on GC, since the exception chain keeps it reachable for the rest
+            # of the handler.
+            e.close()
         raise ServerProxyError(
             f"server returned {e.code} for {url}: {body}", status_code=e.code
         ) from e
@@ -119,7 +125,12 @@ def _request_text(url: str, *, timeout: float) -> str:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode()
     except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")[:500]
+        try:
+            body = e.read().decode(errors="replace")[:500]
+        finally:
+            # See _request_json: do not let the exception chain pin the
+            # HTTPError's socket until GC.
+            e.close()
         raise ServerProxyError(
             f"server returned {e.code} for {url}: {body}", status_code=e.code
         ) from e

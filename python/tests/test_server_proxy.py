@@ -3,13 +3,17 @@
 inference)."""
 
 import asyncio
+import io
 import json
 import socketserver
 import threading
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+import lite_server.server_proxy as server_proxy
 from lite_server.context import Headers, RequestMeta, current_request, request_context
 from lite_server.server_proxy import ServerProxy, ServerProxyError
 
@@ -378,3 +382,36 @@ class TestPropagationHeaders:
         headers = _Handler.request_headers[-1]
         assert headers["traceparent"] == _TRACEPARENT
         assert headers["x-client-request-id"] == "req-42"
+
+
+class _TrackedBody(io.BytesIO):
+    """File-like error body that records whether it was closed explicitly."""
+
+    def __init__(self, data: bytes):
+        super().__init__(data)
+        self.closed_by_code = False
+
+    def close(self) -> None:
+        self.closed_by_code = True
+        super().close()
+
+
+@pytest.mark.parametrize("call", [
+    lambda: server_proxy._request_json("http://server/v2/models", timeout=1),
+    lambda: server_proxy._request_text("http://server/metrics", timeout=1),
+], ids=["json", "text"])
+def test_http_error_body_is_closed_before_raising(monkeypatch, call):
+    """The HTTPError response is a live socket; relying on GC keeps the
+    connection (and its buffer) alive for the rest of the handler."""
+    body = _TrackedBody(b'{"error": "boom"}')
+    error = urllib.error.HTTPError(
+        "http://server/", 500, "Server Error", {}, body)
+
+    def _raise(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise)
+    with pytest.raises(ServerProxyError) as exc_info:
+        call()
+    assert exc_info.value.status_code == 500
+    assert body.closed_by_code, "the HTTPError response body was not closed"
