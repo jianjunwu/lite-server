@@ -730,9 +730,10 @@ class AsyncModel(LitAPI):
 
 ### How It Works
 
-- **Fully-sync models** run inline on the event loop — zero adaptation overhead, same behavior as the pre-0.7 standard loop.
-- **When anything is async** (any model method or callback hook), sync model stages run on a single-thread executor: sync code never executes concurrently (thread-safety assumptions preserved) and never blocks the event loop.
+- **Sync model stages always run inline on the worker event loop** — zero adaptation overhead, same behavior as the pre-0.7 standard loop. Async stages await normally. Only sync generator consumption (stream paths) runs on a dedicated thread, and custom `@route` handlers are offloaded with `asyncio.to_thread`.
 - Batching, streaming, bidirectional streaming, and continuous batching all work with sync or async methods.
+
+> **Warning — long synchronous methods.** A synchronous `LitAPI` method runs inline on the worker event loop. While it runs, other requests are serialized and health-probe responses are delayed. Prefer `async def` for I/O-bound stages, or offload expensive synchronous work (for example with `asyncio.to_thread`) so the loop can stay responsive. Parent-death detection runs on a dedicated OS thread, so blocking the loop does not delay it.
 
 ## Continuous Batching (LLM)
 

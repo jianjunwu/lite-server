@@ -4727,7 +4727,8 @@ class TestFileChangedDispatch:
 class TestParentWatchpoint:
     """Workers must self-terminate when their parent (the server) dies, even
     in production (no LITESERVER_DIE_WITH_PARENT). Covers the two branches of
-    ``_start_parent_watchpoint``."""
+    the legacy asyncio-task ``_start_parent_watchpoint`` and pins that the
+    async loop itself uses the OS-thread variant."""
 
     # ── helpers ──────────────────────────────────────────────────────────
 
@@ -4819,6 +4820,49 @@ class TestParentWatchpoint:
                 logging.getLogger("test"), server_pid=42,
             )
         assert codes == [0]
+
+    def test_async_loop_starts_os_thread_watchpoint(self, monkeypatch):
+        """The async worker path must start the daemon-thread watchpoint, not
+        the asyncio-task one: a sync LitAPI method blocking the event loop
+        would otherwise delay orphan detection."""
+        calls = []
+
+        def fake_sync_start(log, server_pid=None, stop_event=None):
+            calls.append((server_pid, stop_event))
+            return object()
+
+        async def fail_async_start(*args, **kwargs):
+            raise AssertionError(
+                "run_async_loop must not use the asyncio-task watchpoint"
+            )
+
+        monkeypatch.setattr(
+            inference, "_start_parent_watchpoint_sync", fake_sync_start,
+        )
+        monkeypatch.setattr(
+            inference, "_start_parent_watchpoint", fail_async_start,
+        )
+
+        class Model(LitAPI):
+            def predict(self, x):
+                return x
+
+        stop = threading.Event()
+
+        async def runner():
+            task = asyncio.create_task(inference.run_async_loop(
+                Model(), AsyncMockSocket(), "test", log,
+                server_pid=4242, _watchpoint_stop=stop,
+            ))
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(runner())
+
+        assert calls == [(4242, stop)]
+        assert stop.is_set(), "loop exit must stop the watcher thread"
 
 
 class TestParentWatchpointSync:

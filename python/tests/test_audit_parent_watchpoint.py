@@ -16,6 +16,7 @@ that exact path.  The fix gives the sync variant the same ``log`` parameter
 and the same warning messages.  The test below pins the parity.
 """
 
+import asyncio
 import logging
 import os
 import threading
@@ -23,6 +24,7 @@ import time
 
 import pytest
 
+from lite_server.api import LitAPI
 from lite_server.worker import inference
 
 
@@ -99,3 +101,56 @@ class TestSyncWatcherMismatchObservability:
             "sync watcher must log 'server pid %s but parent is %s; server "
             "died during worker init' like the async twin"
         )
+
+
+class _AsyncSocket:
+    async def recv(self):
+        await asyncio.sleep(3600)
+
+    async def send(self, data):
+        pass
+
+
+class TestAsyncLoopUsesThreadWatchpoint:
+    """The async worker loop must use the OS-thread watcher: a synchronous
+    LitAPI method runs inline on the event loop, so an asyncio-task watcher
+    would stop ticking for as long as that method blocks."""
+
+    def test_run_async_loop_starts_sync_watcher(self, monkeypatch):
+        calls = []
+
+        def fake_sync_start(log, server_pid=None, stop_event=None):
+            calls.append((server_pid, stop_event))
+            return object()
+
+        async def fail_async_start(*args, **kwargs):
+            raise AssertionError(
+                "run_async_loop must not use the asyncio-task watchpoint"
+            )
+
+        monkeypatch.setattr(
+            inference, "_start_parent_watchpoint_sync", fake_sync_start,
+        )
+        monkeypatch.setattr(
+            inference, "_start_parent_watchpoint", fail_async_start,
+        )
+
+        class _Model(LitAPI):
+            pass
+
+        stop = threading.Event()
+
+        async def runner():
+            task = asyncio.create_task(inference.run_async_loop(
+                _Model(), _AsyncSocket(), "test", logging.getLogger("t"),
+                server_pid=4242, _watchpoint_stop=stop,
+            ))
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(runner())
+
+        assert calls == [(4242, stop)]
+        assert stop.is_set(), "loop exit must stop the watcher thread"

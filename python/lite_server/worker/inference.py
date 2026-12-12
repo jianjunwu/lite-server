@@ -276,14 +276,15 @@ def load_litapi(model_py_path: str, config: dict, device: str = "cpu"):
 
 
 def _start_parent_watchpoint(log: logging.Logger, server_pid=None):
-    """Best-effort 1Hz self-terminate if our parent (the server) dies.
+    """Test-only asyncio-task watchpoint, superseded by the OS-thread variant.
 
-    Production-default (was test-only, gated by LITESERVER_DIE_WITH_PARENT).
-    Covers SIGKILL / abort of the server — paths its own watchdog and
-    ``kill_on_drop`` cannot reach. ``os._exit`` is intentional: the ZMQ sockets
-    are dead once the server is gone, so graceful teardown would just hang.
-    Best-effort 1Hz — inference must yield to the asyncio loop for the tick to
-    fire. Returns the watcher task (caller holds the strong ref) or exits the
+    Production uses :func:`_start_parent_watchpoint_sync` on both the async
+    and continuous-batching worker paths: an asyncio task only ticks when the
+    event loop yields, so a synchronous ``LitAPI`` method running inline would
+    delay orphan detection. This variant is kept because the legacy tests pin
+    its ``server_pid`` semantics; new production code must not call it.
+
+    Returns the watcher task (caller holds the strong ref) or exits the
     process immediately if already orphaned at startup.
 
     *server_pid* is the pid of the server process captured when ``worker_main``
@@ -331,11 +332,14 @@ def _start_parent_watchpoint(log: logging.Logger, server_pid=None):
 
 
 def _start_parent_watchpoint_sync(log: logging.Logger, server_pid=None, stop_event=None):
-    """Daemon-thread variant of :func:`_start_parent_watchpoint` for use with
-    the synchronous CB loop.  Same semantics: compare *server_pid* against the
-    live ``getppid()``; return a started daemon thread that exits the process
-    if the parent ever changes.  See the async version for details on the
-    *server_pid* contract.
+    """Daemon-thread parent watchpoint used by both worker paths.
+
+    The async loop calls this instead of the legacy asyncio-task variant so a
+    synchronous ``LitAPI`` method blocking the event loop cannot delay orphan
+    detection.  Semantics: compare *server_pid* against the live ``getppid()``;
+    return a started daemon thread that exits the process if the parent ever
+    changes.  See :func:`_start_parent_watchpoint` for the *server_pid*
+    contract.
 
     *stop_event* is a test hook: when given, the 1 Hz tick waits on it and the
     thread returns cleanly once set — letting tests ``join()`` the thread
@@ -361,6 +365,12 @@ def _start_parent_watchpoint_sync(log: logging.Logger, server_pid=None, stop_eve
         while True:
             if stop_event is not None:
                 if stop_event.wait(1):
+                    return
+                # Re-check after the timed wait: a stop set while the wait
+                # timed out must win over the ppid comparison, so a test that
+                # is tearing its monkeypatches down can never leak this thread
+                # into a spurious os._exit.
+                if stop_event.is_set():
                     return
             else:
                 time.sleep(1)
@@ -404,20 +414,27 @@ def _track_task(pending_tasks: dict, active_streams: dict, uid: str, task: async
     task.add_done_callback(_on_done)
 
 
-async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.Logger, server_pid=None, _pending=None):
+async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.Logger, server_pid=None, _pending=None, _watchpoint_stop=None):
     """Handle single + batch + stream requests asynchronously.
 
     *_pending* is a test hook: when given, it replaces the loop's internal
-    pending-task map so tests can observe reaping. Production never passes
-    it (mirrors the ``stop_event`` hook on ``_start_parent_watchpoint_sync``).
+    pending-task map so tests can observe reaping. *_watchpoint_stop* is a
+    test hook forwarded to the OS-thread parent watchpoint so the thread can
+    be joined before monkeypatch teardown. Production passes neither (it
+    mirrors the ``stop_event`` hook on ``_start_parent_watchpoint_sync``).
     """
     pending_tasks: dict[str, asyncio.Task] = _pending if _pending is not None else {}
     active_streams: dict[str, asyncio.Task] = {}
 
     # Self-terminate if the server (our parent) dies — including SIGKILL, which
-    # the server's own watchdog can't catch. Production-default (was test-only).
-    # Hold a strong reference so the watcher task isn't garbage-collected.
-    _parent_watcher = _start_parent_watchpoint(log, server_pid=server_pid)
+    # the server's own watchdog can't catch. Run this on a daemon OS thread,
+    # not an asyncio task: a synchronous LitAPI method executes inline on this
+    # event loop, and a blocked loop must not delay orphan detection. The
+    # thread is started exactly once here; the CB path starts its own.
+    _watchpoint_stop = _watchpoint_stop if _watchpoint_stop is not None else threading.Event()
+    _parent_watcher = _start_parent_watchpoint_sync(
+        log, server_pid=server_pid, stop_event=_watchpoint_stop,
+    )
 
     cancelled = False
     try:
@@ -470,6 +487,11 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
         # Task cancelled (e.g. asyncio.run SIGINT shutdown): fall through to
         # the shutdown cleanup below instead of skipping it, then re-raise.
         cancelled = True
+    except BaseException:
+        # Any other escape (unexpected receiver failure) must not leak the
+        # watcher thread past this loop.
+        _watchpoint_stop.set()
+        raise
 
     # Cancel any pending tasks on shutdown
     for uid, t in list(pending_tasks.items()):
@@ -508,6 +530,10 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
             if pipe is not None:
                 await pipe.run_on_stream_close(entry.ctx, "cancel")
             active_streams.pop(sid, None)
+
+    # Stop the watchpoint thread on every loop exit (graceful stop, ETERM, or
+    # cancellation). In production this only runs during worker shutdown.
+    _watchpoint_stop.set()
 
     if cancelled:
         raise asyncio.CancelledError()
@@ -603,7 +629,7 @@ def _run_teardown(lit_api, log):
 def worker_main():
     # Capture the server pid *before* anything else — model loading may take
     # many seconds and the server could die in that window.  When we reach
-    # _start_parent_watchpoint we compare the live ppid against this snapshot
+    # _start_parent_watchpoint_sync we compare the live ppid against this snapshot
     # to decide whether we were orphaned during init.  Using a snapshot also
     # fixes the ppid==1 false-positive when lite-server itself is pid 1 in a
     # container (docker commit / docker run without --init).
@@ -698,8 +724,9 @@ def worker_main():
             # doesn't out-wait its sndtimeo racing a not-yet-connected peer.
             print(ready_payload, flush=True)
             log.info(f"Connected ZMQ PAIR to {args.endpoint}")
-            # Start the parent watcher as a daemon thread (CB is sync ZMQ —
-            # no asyncio event loop, so we can't use _start_parent_watchpoint).
+            # Start the parent watcher as a daemon thread. The async path uses
+            # the same OS-thread variant so a blocking sync LitAPI method
+            # cannot delay orphan detection there either.
             _watcher_thread = _start_parent_watchpoint_sync(log, server_pid)
             run_cb_loop(lit_api, socket, args.model_name, log)
         except KeyboardInterrupt:
