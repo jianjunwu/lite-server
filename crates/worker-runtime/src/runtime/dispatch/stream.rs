@@ -212,25 +212,43 @@ impl<B: Backend> RuntimeState<B> {
         let stream_id = stream_id.to_string();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(u64::from(grace_ms))).await;
-            {
-                let streams = state.streams.lock().unwrap_or_else(|e| e.into_inner());
-                // The kind check repeats at expiry: the open may have
-                // registered after the cancel frame (each frame runs in its
-                // own task), and a bidi session that appeared meanwhile keeps
-                // the same exemption.
-                if !matches!(
-                    streams.get(&stream_id),
-                    Some(
-                        ActiveStream::Uni { .. }
-                            | ActiveStream::Decoupled { .. }
-                            | ActiveStream::Route { .. }
-                    )
-                ) {
-                    return;
-                }
-            }
-            state.cancel_stream(&stream_id);
+            state.expire_grace_cancel(&stream_id).await;
         });
+    }
+
+    /// Apply a grace cancel once its window has elapsed.
+    ///
+    /// A bidi session that appeared during the window keeps the exemption; a
+    /// session of any other shape is cancelled now. If no session registered
+    /// yet but a non-bidi open is still in flight, mark that open cancelled so
+    /// it abandons when it reaches the table — a slow open must not survive a
+    /// grace cancel that expired first. Anything else (a stream that already
+    /// finished) is a late cancel and does nothing.
+    pub(super) async fn expire_grace_cancel(&self, stream_id: &str) {
+        let active = {
+            let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            match streams.get(stream_id) {
+                Some(ActiveStream::Bidi { .. }) => return,
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if active {
+            self.cancel_stream(stream_id);
+            return;
+        }
+        let pending_non_bidi = {
+            let opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(
+                opening.get(stream_id),
+                Some(OpeningMark::Pending { bidi: false })
+            )
+        };
+        if pending_non_bidi {
+            // Flips the mark to `Cancelled`; the open observes it atomically
+            // with registration and never starts the backend.
+            self.cancel_stream(stream_id);
+        }
     }
 
     pub(super) fn remove_stream(&self, stream_id: &str) {

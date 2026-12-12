@@ -165,3 +165,58 @@ async fn cancel_before_predict_fallback_never_runs_the_pipeline() {
     );
     assert_no_frame(&mut h.frames).await;
 }
+
+/// A grace cancel whose window expires before a non-bidi open registers must
+/// not be lost: the expiry marks the pending open cancelled, so the open
+/// abandons without starting the backend.
+#[tokio::test]
+async fn grace_cancel_expiry_cancels_a_pending_non_bidi_open() {
+    let mut h = harness();
+    let open = stream_request("s-grace", open_action(json!({}), false, false));
+    enqueue_stream_frame(&h, &open);
+
+    h.state.expire_grace_cancel("s-grace").await;
+
+    assert_eq!(
+        h.state
+            .opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("s-grace")
+            .copied(),
+        Some(OpeningMark::Cancelled),
+        "the expiry must leave a cancel for the in-flight open"
+    );
+
+    h.state.handle_stream(open, &h.outbound).await;
+
+    assert_eq!(
+        h.stream_predict_calls.load(Ordering::SeqCst),
+        0,
+        "a grace cancel that expired before registration must not start the backend"
+    );
+    assert_clean(&h, "s-grace");
+    assert_no_frame(&mut h.frames).await;
+}
+
+/// The grace window keeps its bidi exemption: an in-flight bidi open is not
+/// marked cancelled. The core evicts those sessions client-side.
+#[tokio::test]
+async fn grace_cancel_expiry_leaves_a_pending_bidi_open_alone() {
+    let h = harness();
+    let open = stream_request("s-bidi-grace", open_action(json!({}), false, true));
+    enqueue_stream_frame(&h, &open);
+
+    h.state.expire_grace_cancel("s-bidi-grace").await;
+
+    assert_eq!(
+        h.state
+            .opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("s-bidi-grace")
+            .copied(),
+        Some(OpeningMark::Pending { bidi: true }),
+        "a pending bidi open keeps its exemption"
+    );
+}

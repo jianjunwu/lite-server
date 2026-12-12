@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -33,6 +33,7 @@ fn test_state<B: Backend>(
         config: WorkerConfig::default(),
         streams: Mutex::new(HashMap::new()),
         inflight: Mutex::new(HashMap::new()),
+        cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
         cb: tokio::sync::Mutex::new(None),
@@ -368,4 +369,191 @@ async fn cancelling_one_batch_item_does_not_fail_its_sibling() {
             .is_empty(),
         "every per-item registration is reclaimed"
     );
+}
+
+/// Unary backend that counts `predict` calls and answers immediately, so a
+/// wrongly started pipeline completes instead of hanging the test.
+struct CountingProbe {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Backend for CountingProbe {
+    type Input = serde_json::Value;
+    type Output = serde_json::Value;
+    type BatchedInput = ();
+    type BatchedOutput = ();
+    const CAPABILITIES: CapabilitySet = CapabilitySet {
+        unary: true,
+        ..CapabilitySet::none()
+    };
+
+    async fn decode_request(
+        &self,
+        _request: InboundRequest,
+        _ctx: &RequestContext,
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(serde_json::Value::Null))
+    }
+
+    async fn predict(
+        &self,
+        _input: Self::Input,
+        _ctx: &RequestContext,
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(StageOutcome::Value(serde_json::json!({"ok": true})))
+    }
+
+    async fn encode_response(
+        &self,
+        output: Self::Output,
+        _ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        WorkerResponse::json(&output).map_err(|error| BackendError::internal(error.to_string()))
+    }
+}
+
+/// A cancel for a uid that has not registered yet must be remembered: the
+/// registration that follows returns an already-cancelled token.
+#[test]
+fn cancel_before_register_returns_a_cancelled_token() {
+    let state = test_state(
+        CountingProbe {
+            calls: Arc::new(AtomicUsize::new(0)),
+        },
+        Vec::new(),
+    );
+
+    assert!(
+        !state.cancel_inflight("early-token"),
+        "the uid was not in flight yet"
+    );
+    let token = state.register_inflight("early-token");
+    assert!(
+        token.is_cancelled(),
+        "the registration must observe the earlier cancel"
+    );
+
+    // The tombstone is consumed: replacing the entry starts a fresh token.
+    let fresh = state.register_inflight("early-token");
+    assert!(!fresh.is_cancelled());
+    assert_eq!(
+        tombstones(&state).len(),
+        0,
+        "registration consumes its tombstone"
+    );
+}
+
+/// End to end through `handle`: the cancel frame is dispatched first (as its
+/// own task can be), then the request arrives. The pipeline exits at its first
+/// stage boundary and the backend never runs.
+#[tokio::test]
+async fn cancel_before_registration_skips_the_pipeline() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = test_state(
+        CountingProbe {
+            calls: Arc::clone(&calls),
+        },
+        Vec::new(),
+    );
+    let (outbound, frames, _zmq) = crate::runtime::outbound::test_channel(8);
+
+    assert!(matches!(
+        state.handle(&outbound, cancel_request("early")).await,
+        Outcome::Consumed
+    ));
+    let single = single_of(state.handle(&outbound, single_request("early")).await);
+    assert_eq!(single.status_code, 504);
+    let body: serde_json::Value = serde_json::from_slice(&single.data).expect("error body JSON");
+    assert_eq!(body["error"]["code"], "cancelled");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no pipeline stage, including predict, may run"
+    );
+    assert!(
+        state
+            .inflight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty(),
+        "the guard reclaims the registration"
+    );
+    assert_eq!(
+        tombstones(&state).len(),
+        0,
+        "the request consumed the tombstone"
+    );
+    assert!(frames.try_recv().is_err(), "the unary reply stays in Outcome");
+}
+
+/// Tombstones expire and stay within their cap, so cancels for requests that
+/// already finished cannot grow the map.
+#[test]
+fn cancel_tombstones_expire_and_stay_bounded() {
+    let now = Instant::now();
+    let mut tombstones = CancelTombstones::default();
+
+    let expired_at = now
+        .checked_sub(TOMBSTONE_TTL + Duration::from_secs(1))
+        .expect("clock base");
+    tombstones.record("stale", expired_at);
+    assert!(
+        !tombstones.take("stale", now),
+        "an expired tombstone must not cancel a later registration"
+    );
+
+    let total = TOMBSTONE_CAPACITY + 64;
+    for index in 0..total {
+        // Distinct timestamps make the eviction order deterministic.
+        tombstones.record(
+            &format!("uid-{index}"),
+            now + Duration::from_micros(index as u64),
+        );
+    }
+    let latest = now + Duration::from_micros((total - 1) as u64);
+    assert_eq!(tombstones.len(), TOMBSTONE_CAPACITY);
+    assert!(
+        !tombstones.take("uid-0", latest),
+        "the oldest tombstones are evicted once the cap is reached"
+    );
+    assert!(
+        tombstones.take(&format!("uid-{}", total - 1), latest),
+        "the newest tombstone is retained"
+    );
+}
+
+/// A cancel for a request that already finished stays an observational no-op:
+/// it only leaves a bounded tombstone that nothing consumes.
+#[test]
+fn late_cancel_after_completion_is_a_noop() {
+    let state = test_state(
+        CountingProbe {
+            calls: Arc::new(AtomicUsize::new(0)),
+        },
+        Vec::new(),
+    );
+
+    {
+        let _registration = InflightRegistration::new(&state, "finished");
+        let _token = state.register_inflight("finished");
+        assert!(state.cancel_inflight("finished"));
+    }
+    // The registration is gone now; the late cancel finds nothing to flip.
+    assert!(!state.cancel_inflight("finished"));
+    assert!(
+        state
+            .inflight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    );
+    assert_eq!(tombstones(&state).len(), 1, "the late cancel is remembered");
+}
+
+fn tombstones<B: Backend>(state: &RuntimeState<B>) -> std::sync::MutexGuard<'_, CancelTombstones> {
+    state
+        .cancel_tombstones
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }

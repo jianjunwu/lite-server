@@ -526,6 +526,7 @@ mod tests {
             config: worker_sdk::context::WorkerConfig::default(),
             streams: std::sync::Mutex::new(HashMap::new()),
             inflight: std::sync::Mutex::new(HashMap::new()),
+            cancel_tombstones: Default::default(),
             pending_commands: std::sync::Mutex::new(HashMap::new()),
             opening: std::sync::Mutex::new(std::collections::HashMap::new()),
             cb: tokio::sync::Mutex::new(None),

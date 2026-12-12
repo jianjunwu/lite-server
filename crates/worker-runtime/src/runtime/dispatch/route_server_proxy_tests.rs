@@ -110,6 +110,7 @@ fn proxy_harness(
         config,
         streams: Mutex::new(HashMap::new()),
         inflight: Mutex::new(HashMap::new()),
+        cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
         cb: tokio::sync::Mutex::new(None),

@@ -31,7 +31,12 @@ from lite_server.proto import (
     SingleRequest,
 )
 from lite_server.worker import dispatch, inference
-from lite_server.worker.cancel import CANCEL_REGISTRY
+from lite_server.worker.cancel import (
+    CANCEL_REGISTRY,
+    CANCEL_TOMBSTONE_CAPACITY,
+    CANCEL_TOMBSTONE_TTL_S,
+    CancellationRegistry,
+)
 
 log = logging.getLogger("test_unary_cancel")
 
@@ -144,6 +149,37 @@ def test_cancel_frame_stops_request_at_boundary_and_loop_continues():
 def test_cancelling_an_unknown_uid_is_a_noop():
     assert CANCEL_REGISTRY.cancel("never-registered") is False
     assert CANCEL_REGISTRY.is_cancelled("never-registered") is False
+
+
+def test_cancel_before_register_is_remembered():
+    """The receive loop can dispatch a cancel frame before its request task
+    runs; the registration that follows must start cancelled."""
+    registry = CancellationRegistry()
+    assert registry.cancel("early") is False
+
+    event = registry.register("early")
+    assert event.is_set()
+    assert registry.is_cancelled("early") is True
+
+    registry.unregister("early")
+    assert registry.is_cancelled("early") is False
+
+
+def test_cancel_tombstones_are_bounded_and_expire():
+    now = [0.0]
+    registry = CancellationRegistry(clock=lambda: now[0])
+
+    registry.cancel("stale")
+    now[0] += CANCEL_TOMBSTONE_TTL_S + 1
+    assert not registry.register("stale").is_set(), "expired cancels do not apply"
+
+    for index in range(CANCEL_TOMBSTONE_CAPACITY * 2):
+        registry.cancel(f"unknown-{index}")
+    assert registry.tombstone_count() <= CANCEL_TOMBSTONE_CAPACITY
+
+    # The oldest records were evicted; the newest one still applies.
+    assert not registry.register("unknown-0").is_set()
+    assert registry.register(f"unknown-{CANCEL_TOMBSTONE_CAPACITY * 2 - 1}").is_set()
 
 
 def test_batch_cancel_spares_siblings_and_skips_predict():

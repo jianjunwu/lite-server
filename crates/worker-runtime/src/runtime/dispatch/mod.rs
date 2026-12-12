@@ -137,6 +137,11 @@ pub(crate) struct RuntimeState<B: Backend> {
     /// In-flight unary/batch requests keyed by request uid; a `Cancel` frame
     /// flips the token and the running pipeline races against it.
     pub(crate) inflight: Mutex<HashMap<String, Cancellation>>,
+    /// Cancels that arrived before their request registered. The request task
+    /// consumes its tombstone and starts already cancelled; entries are
+    /// bounded by age and count so late cancels for finished requests cannot
+    /// grow the map.
+    pub(crate) cancel_tombstones: Mutex<cancel::CancelTombstones>,
     /// Chunk/close frames that beat their open frame. The socket loop spawns
     /// each frame independently, so a fast client can deliver data before the
     /// open task registered its session; the open drains this queue.

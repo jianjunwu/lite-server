@@ -194,6 +194,7 @@ impl<B: Backend> WorkerBuilder<B> {
             config: config.clone(),
             streams: std::sync::Mutex::new(std::collections::HashMap::new()),
             inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cancel_tombstones: Default::default(),
             pending_commands: std::sync::Mutex::new(std::collections::HashMap::new()),
             opening: std::sync::Mutex::new(std::collections::HashMap::new()),
             cb: tokio::sync::Mutex::new(config.continuous_batching.then(CbState::default)),
