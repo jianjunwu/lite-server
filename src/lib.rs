@@ -419,8 +419,8 @@ fn serve(
 
     // The tokio runtime runs on a dedicated OS thread; the calling (Python)
     // thread blocks here in join() with the GIL released.
-    pyo3::Python::with_gil(|py| {
-        py.allow_threads(|| {
+    pyo3::Python::attach(|py| {
+        py.detach(|| {
             std::thread::Builder::new()
                 .name("lite-server-main".into())
                 .spawn(move || {
