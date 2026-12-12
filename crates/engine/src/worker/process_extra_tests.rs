@@ -361,3 +361,15 @@
             "grandchild pid {pid} survived the worker's natural exit"
         );
     }
+
+#[test]
+    fn should_report_reaped_when_done_channel_dropped() {
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        let mut proc = proc_with_done_rx(Some(rx));
+        assert!(
+            worker_already_reaped(&mut proc),
+            "a resolved-by-drop channel also means the process is gone"
+        );
+        assert!(proc.done_rx.is_none(), "dead channel is taken out");
+    }

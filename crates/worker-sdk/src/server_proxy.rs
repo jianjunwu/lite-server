@@ -41,6 +41,33 @@ const DEFAULT_REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 /// own request timeout.
 const DEFAULT_INFER_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Environment variable the core sets per worker process with a 256-bit
+/// loopback credential. It is never placed in argv, logs, or error bodies.
+pub const WORKER_TOKEN_ENV: &str = "LITESERVER_WORKER_TOKEN";
+/// Header carrying [`WORKER_TOKEN_ENV`] on loopback calls.
+pub const WORKER_TOKEN_HEADER: &str = "x-lite-worker-token";
+
+/// Where a [`ServerProxy`] finds its worker credential.
+#[derive(Clone, Debug)]
+enum WorkerTokenSource {
+    /// Read the process environment on every call, so a re-exec'd or
+    /// long-lived proxy observes the current value (production).
+    Environment,
+    /// Explicit value supplied through [`ServerProxy::with_worker_token`]
+    /// (tests, or a caller that already resolved the credential).
+    Fixed(Option<String>),
+}
+
+impl WorkerTokenSource {
+    fn resolve(&self) -> Option<String> {
+        let value = match self {
+            Self::Environment => std::env::var(WORKER_TOKEN_ENV).ok(),
+            Self::Fixed(value) => value.clone(),
+        };
+        value.filter(|token| !token.is_empty())
+    }
+}
+
 /// Loopback client over the core's `--server-http` base.
 #[derive(Clone, Debug)]
 pub struct ServerProxy {
@@ -61,6 +88,8 @@ pub struct ServerProxy {
     /// Trusted correlation headers applied to every loopback request. Only
     /// [`PROPAGATION_HEADERS`] survive construction.
     propagation: Headers,
+    /// Credential presented on every loopback call; see [`WorkerTokenSource`].
+    worker_token: WorkerTokenSource,
 }
 
 /// Model metadata returned by the loopback API.
@@ -104,7 +133,19 @@ impl ServerProxy {
             registry_timeout: DEFAULT_REGISTRY_TIMEOUT,
             infer_timeout: DEFAULT_INFER_TIMEOUT,
             propagation: Headers::new(),
+            worker_token: WorkerTokenSource::Environment,
         }
+    }
+
+    /// Override the worker credential resolved for loopback calls.
+    ///
+    /// Production uses [`WorkerTokenSource::Environment`] (the core's
+    /// per-worker variable, read per call); this builder lets tests pin a
+    /// value, or force `None` so the ambient environment cannot leak in.
+    #[must_use]
+    pub fn with_worker_token(mut self, token: Option<String>) -> Self {
+        self.worker_token = WorkerTokenSource::Fixed(token.filter(|t| !t.is_empty()));
+        self
     }
 
     /// Attach trusted correlation headers to every loopback call.
@@ -168,6 +209,7 @@ impl ServerProxy {
             registry_timeout: DEFAULT_REGISTRY_TIMEOUT,
             infer_timeout: DEFAULT_INFER_TIMEOUT,
             propagation: Headers::new(),
+            worker_token: WorkerTokenSource::Environment,
         }
     }
 
@@ -269,6 +311,12 @@ impl ServerProxy {
         // route handler's loopback traffic to the originating request.
         for (name, value) in self.propagation.iter() {
             builder = builder.header(name, value);
+        }
+        // The worker credential is added from its sole source, after the
+        // propagation filter, so a handler cannot smuggle a different value
+        // through the inbound headers. An absent/empty token sends nothing.
+        if let Some(token) = self.worker_token.resolve() {
+            builder = builder.header(WORKER_TOKEN_HEADER, token);
         }
         if body.is_some() {
             builder = builder.header("content-type", content_type);
@@ -635,16 +683,21 @@ lite_queue_depth 4.5
     #[tokio::test]
     async fn propagation_headers_are_applied_to_every_loopback_call() {
         let (base, mut captured) = serve_capturing_headers().await;
-        let proxy = ServerProxy::new(base).with_propagation([
-            ("x-request-id", "req-1"),
-            ("x-client-request-id", "req-1"),
-            (
-                "traceparent",
-                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            ),
-            ("tracestate", "vendor=one"),
-            ("x-untrusted", "must-not-forward"),
-        ]);
+        let proxy = ServerProxy::new(base)
+            .with_propagation([
+                ("x-request-id", "req-1"),
+                ("x-client-request-id", "req-1"),
+                (
+                    "traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                ),
+                ("tracestate", "vendor=one"),
+                ("x-untrusted", "must-not-forward"),
+                // A route handler must not be able to smuggle a different worker
+                // credential through the inbound header set.
+                ("x-lite-worker-token", "smuggled"),
+            ])
+            .with_worker_token(Some("proxy-token".to_string()));
 
         proxy.metrics().scrape().await.unwrap();
         let head = captured.recv().await.unwrap();
@@ -658,6 +711,68 @@ lite_queue_depth 4.5
         assert!(
             !head.contains("x-untrusted"),
             "only the trusted propagation names may cross the loopback: {head}"
+        );
+        assert!(
+            head.contains("x-lite-worker-token: proxy-token"),
+            "the proxy's own credential is sent: {head}"
+        );
+        assert!(
+            !head.contains("smuggled"),
+            "a propagation header must never override the worker credential: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_token_is_omitted_when_absent_or_empty() {
+        for label in ["absent", "empty"] {
+            let (base, mut captured) = serve_capturing_headers().await;
+            let token = if label == "empty" {
+                Some(String::new())
+            } else {
+                None
+            };
+            let proxy = ServerProxy::new(base).with_worker_token(token);
+
+            proxy.metrics().scrape().await.unwrap();
+            let head = captured.recv().await.unwrap();
+            assert!(
+                !head.contains("x-lite-worker-token"),
+                "an {label} token must send no credential header: {head}"
+            );
+        }
+    }
+
+    /// The production path (`new`) reads the variable per call, so a worker
+    /// that re-execs or sets it later is observed without rebuilding the
+    /// proxy. Serialized through a module-local lock because the environment
+    /// is process-global; the guard is intentionally held across awaits so no
+    /// other env-mutating test can interleave.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn worker_token_is_read_from_the_environment_per_call() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        std::env::set_var(WORKER_TOKEN_ENV, "env-token");
+        let (base, mut captured) = serve_capturing_headers().await;
+        let proxy = ServerProxy::new(base);
+        proxy.metrics().scrape().await.unwrap();
+        let head = captured.recv().await.unwrap();
+        assert!(
+            head.contains("x-lite-worker-token: env-token"),
+            "the environment credential must be sent: {head}"
+        );
+
+        std::env::remove_var(WORKER_TOKEN_ENV);
+        let (base, mut captured) = serve_capturing_headers().await;
+        let proxy = ServerProxy::new(base);
+        proxy.metrics().scrape().await.unwrap();
+        let head = captured.recv().await.unwrap();
+        assert!(
+            !head.contains("x-lite-worker-token"),
+            "an unset environment variable must send no credential header: {head}"
         );
     }
 

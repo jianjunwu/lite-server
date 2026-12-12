@@ -300,3 +300,17 @@ async fn shutdown_reclaims_ensemble_status_coordinator_and_registry_entry() {
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+    fn rewarm_fallback_budget_is_max_of_startup_timeout_and_300s() {
+        let small = crate::config::ModelConfig {
+            startup_timeout: 10.0,
+            ..Default::default()
+        };
+        assert_eq!(warmup_fallback_budget(&small), Duration::from_secs(300));
+        let large = crate::config::ModelConfig {
+            startup_timeout: 600.0,
+            ..Default::default()
+        };
+        assert_eq!(warmup_fallback_budget(&large), Duration::from_secs(600));
+    }

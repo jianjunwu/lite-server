@@ -45,6 +45,17 @@ use tracing::info;
 /// past server teardown. std Mutex: execute_hook is sync.
 pub type HookTasks = Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>;
 
+/// Fresh 256-bit loopback credential for one worker process. Two independent
+/// UUIDv4 values concatenated: a single UUIDv4 is 122 random bits, which this
+/// doubles without pulling in a second RNG dependency.
+pub(crate) fn new_worker_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
 pub struct WorkerManager {
     registry: Arc<ModelRegistry>,
     repo_path: PathBuf,
@@ -175,6 +186,10 @@ struct WorkerProcess {
     // TCP endpoint from the bound client instead.
     #[cfg_attr(windows, allow(dead_code))]
     endpoint: String,
+    /// Per-worker loopback credential handed to the process at spawn and
+    /// accepted only on the allowlisted read/infer paths. Removing this record
+    /// (unload, respawn, shutdown) revokes it.
+    server_token: String,
     shutdown_tx: Option<oneshot::Sender<()>>,
     /// Resolves once the worker process has been reaped. unload/shutdown must
     /// await this so no orphaned worker survives to steal the re-bound socket.
@@ -454,6 +469,62 @@ impl WorkerManager {
         self.outlier_states.write().await.insert(key, outlier);
     }
 
+    /// Test-only hook: register one live worker record carrying `token`
+    /// without spawning a process.
+    #[doc(hidden)]
+    pub async fn insert_worker_token_for_test(
+        &self,
+        model_name: &str,
+        version: &str,
+        token: impl Into<String>,
+    ) {
+        let key = model_version_key(model_name, version);
+        self.workers
+            .write()
+            .await
+            .entry(key)
+            .or_default()
+            .push(WorkerProcess {
+                worker_id: 0,
+                endpoint: String::new(),
+                server_token: token.into(),
+                shutdown_tx: None,
+                done_rx: None,
+                kill_timeout: Duration::ZERO,
+            });
+    }
+
+    /// Test-only hook: drop every worker record for a model version, which is
+    /// how unload/respawn revoke the worker tokens they carried.
+    #[doc(hidden)]
+    pub async fn remove_worker_records_for_test(&self, model_name: &str, version: &str) {
+        let key = model_version_key(model_name, version);
+        self.workers.write().await.remove(&key);
+    }
+
+    /// True when `token` matches the credential of any live worker AND the
+    /// request is on the worker allowlist. Called only after the transport has
+    /// confirmed the peer is loopback.
+    ///
+    /// Every live record is compared with a constant-time equality and the
+    /// results are OR-ed without short-circuiting, so neither an early match
+    /// nor an early miss is observable in timing. A removed record (unload,
+    /// respawn, shutdown) is no longer compared, which is the revocation path.
+    pub async fn validate_worker_token(&self, token: &str, method: &str, path: &str) -> bool {
+        if token.is_empty() || !crate::access_control::worker_token_allows(method, path) {
+            return false;
+        }
+        let workers = self.workers.read().await;
+        let mut matched = false;
+        for processes in workers.values() {
+            for process in processes {
+                matched |=
+                    crate::access_control::ct_eq(process.server_token.as_bytes(), token.as_bytes());
+            }
+        }
+        matched
+    }
+
     pub async fn shutdown(&self) {
         // Signal all worker monitors that we're in draining mode so they
         // suppress spurious "exited unexpectedly" errors during teardown.
@@ -705,5 +776,64 @@ mod tests {
         // This happens to work: "my_model" + "v1" → ["v1", "my_model"] ✓
         assert_eq!(parts2[0], "v1");
         assert_eq!(parts2[1], "my_model");
+    }
+
+    // ===== per-worker loopback token =====
+
+    #[test]
+    fn worker_tokens_are_non_empty_and_unique() {
+        let a = new_worker_token();
+        let b = new_worker_token();
+        assert_eq!(a.len(), 64, "two simple UUIDs must yield 256 bits of hex");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b, "a respawn must not reuse the previous token");
+    }
+
+    #[tokio::test]
+    async fn validate_worker_token_accepts_the_live_record_and_checks_the_allowlist() {
+        let wm = test_manager_with_repo(std::path::PathBuf::new());
+        wm.insert_worker_token_for_test("echo", "1", "live-token")
+            .await;
+
+        assert!(
+            wm.validate_worker_token("live-token", "GET", "/v2/models")
+                .await
+        );
+        assert!(
+            wm.validate_worker_token("live-token", "POST", "/v2/models/echo/infer")
+                .await
+        );
+        assert!(
+            !wm.validate_worker_token("live-token", "POST", "/v2/models/echo/reload")
+                .await,
+            "the token must not authorize admin mutations"
+        );
+        assert!(
+            !wm.validate_worker_token("wrong-token", "GET", "/v2/models")
+                .await
+        );
+        assert!(
+            !wm.validate_worker_token("", "GET", "/v2/models").await,
+            "an empty token never matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_worker_token_matches_any_live_worker_and_revokes_on_removal() {
+        let wm = test_manager_with_repo(std::path::PathBuf::new());
+        wm.insert_worker_token_for_test("a", "1", "token-a").await;
+        wm.insert_worker_token_for_test("b", "1", "token-b").await;
+
+        assert!(wm.validate_worker_token("token-a", "GET", "/metrics").await);
+        assert!(wm.validate_worker_token("token-b", "GET", "/metrics").await);
+
+        // Removing one record revokes only that token; the other worker keeps
+        // its capability.
+        wm.remove_worker_records_for_test("a", "1").await;
+        assert!(!wm.validate_worker_token("token-a", "GET", "/metrics").await);
+        assert!(wm.validate_worker_token("token-b", "GET", "/metrics").await);
+
+        wm.remove_worker_records_for_test("b", "1").await;
+        assert!(!wm.validate_worker_token("token-b", "GET", "/metrics").await);
     }
 }

@@ -413,15 +413,29 @@ async fn draining_gate(state: State<Arc<AtomicBool>>, request: Request, next: Ne
     next.run(request).await
 }
 
+/// HTTP header carrying the per-worker loopback credential.
+pub(crate) const WORKER_TOKEN_HEADER: &str = "x-lite-worker-token";
+
+/// Marker set on a request authenticated by a worker's loopback token. The
+/// handler layers key off this, never off the peer address alone.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerTokenAuth;
+
 /// Endpoint-class access control. Coarse gate inside observability (so a 401
 /// still carries x-request-id) and outside the handler.
 /// loopback is taken from the transport peer (ConnectInfo), NEVER from XFF
 /// (client-forgable); UDS / missing ConnectInfo → loopback.
 /// Stacks in front of the per-model `policies.auth` gate, which still runs in
 /// the handler.
+///
+/// A loopback request carrying a live worker token is admitted for the
+/// allowlisted read/infer paths without the endpoint-class key gate or the
+/// admin CSRF check: a model process is not a browser and must not receive
+/// admin credentials. The header is stripped before anything downstream so it
+/// cannot reach `RequestMeta`, logs, or another worker.
 async fn access_control_middleware(
-    State(ac): State<Arc<crate::access_control::AccessControl>>,
-    request: Request,
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let class = crate::access_control::classify_http_path(request.uri().path());
@@ -430,7 +444,31 @@ async fn access_control_middleware(
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip().is_loopback())
         .unwrap_or(true);
-    if !ac.check(
+    let presented = request
+        .headers()
+        .get(WORKER_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    if request.headers().contains_key(WORKER_TOKEN_HEADER) {
+        // Strip even when the token turns out invalid or its bytes do not
+        // decode as UTF-8: the credential is single-purpose and must never be
+        // forwarded or echoed downstream.
+        request.headers_mut().remove(WORKER_TOKEN_HEADER);
+    }
+    let worker_authorized = match presented.as_deref() {
+        Some(token) if is_loopback => {
+            state
+                .worker_manager
+                .validate_worker_token(token, request.method().as_str(), request.uri().path())
+                .await
+        }
+        _ => false,
+    };
+    if worker_authorized {
+        request.extensions_mut().insert(WorkerTokenAuth);
+        return next.run(request).await;
+    }
+    if !state.access_control.check(
         class,
         crate::callback::Protocol::Http,
         |name| {
@@ -444,7 +482,7 @@ async fn access_control_middleware(
     ) {
         return ApiError::from(AppError::Unauthorized("access denied".into())).into_response();
     }
-    if admin_request_is_cross_site(class, &ac, &request) {
+    if admin_request_is_cross_site(class, &state.access_control, &request) {
         tracing::warn!(
             path = %request.uri().path(),
             origin = ?request.headers().get(axum::http::header::ORIGIN),
@@ -720,7 +758,7 @@ pub async fn start_http_server(
     // x-request-id) and inside draining_gate (drain rejects before auth); does
     // not need RequestContext (uses the transport peer for loopback).
     let app = app.layer(axum::middleware::from_fn_with_state(
-        access_control.clone(),
+        shared.clone(),
         access_control_middleware,
     ));
 

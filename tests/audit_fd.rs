@@ -284,6 +284,7 @@ mod fd_b {
             RequestBody::Json(Bytes::from_static(b"{\"input\": 1}")),
             test_cx("f02", "10.0.0.1"),
             lite_server::request_context::ProtocolHint::default(),
+            false,
         )
         .await;
         let status = match result {
@@ -324,6 +325,7 @@ mod fd_b {
             RequestBody::Json(Bytes::from_static(b"{}")),
             test_cx("f03", "10.0.0.1"),
             lite_server::request_context::ProtocolHint::default(),
+            false,
         )
         .await;
 

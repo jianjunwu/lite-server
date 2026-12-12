@@ -367,6 +367,8 @@ async fn forward_legacy(
             body,
             cx.inner,
             crate::request_context::ProtocolHint::new(protocol),
+            // /v1/* is not in the worker allowlist: never a worker principal.
+            false,
         )
         .await
     }

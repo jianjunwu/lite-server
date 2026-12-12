@@ -647,6 +647,13 @@ Route handlers can query the hosting server over loopback HTTP:
 | `await ctx.server.inference.infer(model_name, input_data, version=None)` | Run inference on another model; returns the model's JSON output |
 | `ctx.server.metrics.query(name, **labels)` | Current value of a Prometheus metric (scrapes `/metrics`); `None` when absent |
 
+When `access_control` configures admin or inference keys, the core injects a
+per-worker loopback token so `ctx.server` keeps working without handing model
+code an admin credential. The token is accepted only from loopback peers and
+only for registry listing (`GET /v2/models`), metrics (`GET /metrics`), and
+cross-model inference (`POST /v2/models/{model}/infer`, including the
+versioned form); admin mutations still require the configured admin key.
+
 ```python
 @route.get("/models")
 def models(self, ctx):

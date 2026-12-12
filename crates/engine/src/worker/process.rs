@@ -1031,6 +1031,9 @@ impl WorkerManager {
         // silently ran with the server's CWD before they were unified).
         ensure_supported_backend(model_config.backend, model_name, version)
             .map_err(|error| AppError::Config(error.to_string()))?;
+        // The replacement gets its own credential; the old process's token was
+        // revoked when its WorkerProcess record was removed above.
+        let server_token = super::new_worker_token();
         let spec = match model_config.backend {
             crate::domain::BackendKind::Rust => {
                 // Same resolver as the initial spawn and repository discovery,
@@ -1048,6 +1051,7 @@ impl WorkerManager {
                     log_level: &self.log_level,
                     continuous_batching: model_config.continuous_batching,
                     server_http: self.server_http().as_deref(),
+                    server_token: &server_token,
                     startup_timeout: model_config.startup_timeout,
                 })
             }
@@ -1061,6 +1065,7 @@ impl WorkerManager {
                 log_level: &self.log_level,
                 continuous_batching: model_config.continuous_batching,
                 server_http: self.server_http().as_deref(),
+                server_token: &server_token,
                 startup_timeout: model_config.startup_timeout,
                 python_module_dir: Self::find_python_module_path(),
                 interpreter: self.python_interpreter(),
@@ -1393,6 +1398,7 @@ impl WorkerManager {
                 procs.push(WorkerProcess {
                     worker_id,
                     endpoint,
+                    server_token,
                     shutdown_tx: Some(shutdown_tx),
                     done_rx: Some(done_rx),
                     kill_timeout: Duration::from_secs_f32(model_config.worker_kill_timeout),
@@ -1579,6 +1585,7 @@ mod tests {
         WorkerProcess {
             worker_id: 0,
             endpoint: String::new(),
+            server_token: String::new(),
             shutdown_tx: None,
             done_rx,
             kill_timeout: Duration::from_secs(1),
@@ -1603,18 +1610,6 @@ mod tests {
             proc.done_rx.is_none(),
             "a completed oneshot panics when re-polled — it is taken out"
         );
-    }
-
-    #[test]
-    fn should_report_reaped_when_done_channel_dropped() {
-        let (tx, rx) = oneshot::channel::<()>();
-        drop(tx);
-        let mut proc = proc_with_done_rx(Some(rx));
-        assert!(
-            worker_already_reaped(&mut proc),
-            "a resolved-by-drop channel also means the process is gone"
-        );
-        assert!(proc.done_rx.is_none(), "dead channel is taken out");
     }
 
     #[test]

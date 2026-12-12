@@ -9,7 +9,7 @@ use crate::worker::protocol::WorkerResponseStatus;
 use crate::{error::AppError, http::api_error::ProtocolError};
 use crate::{metrics::prometheus, proto::liteserver as pb};
 use axum::{
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::HeaderMap,
     response::{IntoResponse, Json, Response},
 };
@@ -189,12 +189,13 @@ fn reject_ensemble_sequence_boundary(
 /// name or body, unknown/not-ready model, admission or policy rejection,
 /// worker/ensemble execution error) tagged with the negotiated protocol for
 /// rendering.
-pub async fn infer_handler(
+pub(crate) async fn infer_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     headers: HeaderMap,
     cx: HttpContext,
     hint: HttpProtocolHint,
+    token_auth: Option<Extension<crate::http::WorkerTokenAuth>>,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
     // CORS headers are attached by `cors_middleware` (no longer per-handler).
@@ -207,18 +208,20 @@ pub async fn infer_handler(
         body,
         cx.inner,
         hint.inner,
+        token_auth.is_some(),
     )
     .await
 }
 
 /// # Errors
 /// Same conditions as [`infer_handler`], plus an invalid explicit version.
-pub async fn infer_version_handler(
+pub(crate) async fn infer_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
     cx: HttpContext,
     hint: HttpProtocolHint,
+    token_auth: Option<Extension<crate::http::WorkerTokenAuth>>,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
     run_infer(
@@ -230,6 +233,7 @@ pub async fn infer_version_handler(
         body,
         cx.inner,
         hint.inner,
+        token_auth.is_some(),
     )
     .await
 }
@@ -244,12 +248,13 @@ pub async fn infer_version_handler(
 ///
 /// # Errors
 /// Same conditions as [`infer_handler`].
-pub async fn generate_handler(
+pub(crate) async fn generate_handler(
     State(state): State<Arc<AppState>>,
     Path(model_name): Path<String>,
     headers: HeaderMap,
     cx: HttpContext,
     hint: HttpProtocolHint,
+    token_auth: Option<Extension<crate::http::WorkerTokenAuth>>,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
     run_infer(
@@ -261,6 +266,7 @@ pub async fn generate_handler(
         body,
         cx.inner,
         hint.inner,
+        token_auth.is_some(),
     )
     .await
 }
@@ -268,12 +274,13 @@ pub async fn generate_handler(
 /// # Errors
 /// Same conditions as [`generate_handler`], plus an invalid explicit
 /// version.
-pub async fn generate_version_handler(
+pub(crate) async fn generate_version_handler(
     State(state): State<Arc<AppState>>,
     Path((model_name, version)): Path<(String, String)>,
     headers: HeaderMap,
     cx: HttpContext,
     hint: HttpProtocolHint,
+    token_auth: Option<Extension<crate::http::WorkerTokenAuth>>,
     ApiBody(body): ApiBody,
 ) -> Result<Response, ProtocolError> {
     run_infer(
@@ -285,6 +292,7 @@ pub async fn generate_version_handler(
         body,
         cx.inner,
         hint.inner,
+        token_auth.is_some(),
     )
     .await
 }
@@ -309,6 +317,7 @@ pub async fn run_infer(
     body: RequestBody,
     cx: RequestContext,
     hint: ProtocolHint,
+    worker_token: bool,
 ) -> Result<Response, ProtocolError> {
     // Early errors (validation, before envelope resolution) render with the
     // header pre-filter value.
@@ -350,6 +359,7 @@ pub async fn run_infer(
         None,
         sequence_start,
         sequence_end,
+        worker_token,
     )
     .await
     .map_err(|error| ProtocolError { error, protocol })?;
@@ -383,6 +393,9 @@ pub(crate) async fn run_openai_infer(
         Some(endpoint),
         None,
         None,
+        // /v1/* is outside the worker allowlist, so a worker token can never
+        // reach this path.
+        false,
     )
     .await
     .map_err(|error| ProtocolError { error, protocol })
@@ -401,6 +414,11 @@ async fn do_infer(
     openai_endpoint: Option<crate::application::ir::OpenAiEndpoint>,
     sequence_start: Option<bool>,
     sequence_end: Option<bool>,
+    // True when the request was authenticated by a worker's loopback token.
+    // The per-model `policies.auth` gate is skipped for those requests: the
+    // worker principal is distinct from a client API key and must not receive
+    // one.
+    worker_token_auth: bool,
 ) -> Result<Response, AppError> {
     let request_id = cx.request_id.clone();
     let protocol_label = crate::protocol::api_protocol_label(protocol);
@@ -440,7 +458,13 @@ async fn do_infer(
             match resolve_version(&state, &model_name, version, &headers).await {
                 Ok(v) => v,
                 Err(e) => {
-                    let e = auth_gate_for_unknown_model(&state, &headers, e);
+                    // A worker principal is already authenticated; do not
+                    // replace its resolution error with an API-key 401.
+                    let e = if worker_token_auth {
+                        e
+                    } else {
+                        auth_gate_for_unknown_model(&state, &headers, e)
+                    };
                     record_reject(false, &reject_version, &e);
                     return Err(e);
                 }
@@ -466,17 +490,21 @@ async fn do_infer(
         // (auth first, then rate limit).
         let infer = crate::application::infer_use_case::InferUseCase::new(state.inference_deps());
         let Some(mv) = infer.model_version(&model_name, Some(&resolved_version)) else {
-            let e = auth_gate_for_unknown_model(
-                &state,
-                &headers,
-                AppError::ModelNotFound(format!("{} version {}", model_name, resolved_version)),
-            );
+            let original =
+                AppError::ModelNotFound(format!("{} version {}", model_name, resolved_version));
+            let e = if worker_token_auth {
+                original
+            } else {
+                auth_gate_for_unknown_model(&state, &headers, original)
+            };
             record_reject(false, &resolved_version, &e);
             return Err(e);
         };
-        if let Err(e) = enforce_auth(mv.policies.auth.as_ref(), &headers) {
-            record_reject(true, &resolved_version, &e);
-            return Err(e);
+        if !worker_token_auth {
+            if let Err(e) = enforce_auth(mv.policies.auth.as_ref(), &headers) {
+                record_reject(true, &resolved_version, &e);
+                return Err(e);
+            }
         }
         if let Err(e) = enforce_rate_limit(
             &state,
@@ -1284,50 +1312,7 @@ mod d44_egress_tests {
 
 #[cfg(test)]
 mod audit_d44_metrics_tests {
-    //! The worker's `status_code` can override the
-    //! ensemble egress' HTTP status (`apply_step_meta`), so the metric family
-    //! must be read off the FINAL response — `Ok(_) => "2xx"` counted a 503
-    //! response as 2xx, putting the same worker metadata in a different family
-    //! than the direct path (inference.rs:489 / :612, which records
-    //! `status_family(single.status_code)` next to its own override).
-    //! Regression pin for the `finish` fix.
-
-    use super::*;
-
-    fn requests_total(model: &str, version: &str, family: &str) -> f64 {
-        prometheus::REQUESTS_TOTAL
-            .with_label_values(&[model, version, family])
-            .get()
-    }
-
-    #[test]
-    fn ensemble_worker_status_is_recorded_in_the_matching_family() {
-        let _ = prometheus::register_metrics();
-        let before_5xx = requests_total("audit_d44_fam", "1", "5xx");
-        let before_2xx = requests_total("audit_d44_fam", "1", "2xx");
-        let outcome = crate::ensemble::EnsembleOutcome::Unary(
-            crate::ensemble::EnsembleValue::Json(json!({"ok": true})),
-            Some(crate::ensemble::StepResponseMeta {
-                status_code: 503,
-                headers: Default::default(),
-            }),
-        );
-        let resp = ensemble_outcome_response("audit_d44_fam", "1", Instant::now(), outcome)
-            .expect("the JSON egress builds");
-        // The worker's status IS applied to the response …
-        assert_eq!(resp.status().as_u16(), 503);
-        // … so the recorded family must describe the response the client got.
-        assert_eq!(
-            requests_total("audit_d44_fam", "1", "5xx"),
-            before_5xx + 1.0,
-            "a 503 response must be counted as 5xx (direct-path parity)"
-        );
-        assert_eq!(
-            requests_total("audit_d44_fam", "1", "2xx"),
-            before_2xx,
-            "the same request must not also be counted as 2xx"
-        );
-    }
+    include!("inference_d44_metrics_tests.rs");
 }
 
 #[cfg(test)]

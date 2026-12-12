@@ -468,6 +468,7 @@ mod tests {
             vec![WorkerProcess {
                 worker_id: 0,
                 endpoint: String::new(),
+                server_token: String::new(),
                 shutdown_tx: None,
                 done_rx: None,
                 kill_timeout: Duration::from_secs(1),

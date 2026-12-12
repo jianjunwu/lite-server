@@ -9,6 +9,15 @@ fn test_state() -> Arc<AppState> {
     test_state_with_config(Config::default())
 }
 
+/// Same as [`test_state`] with a caller-provided access-control policy.
+fn test_state_with_access_control(ac: crate::access_control::AccessControl) -> Arc<AppState> {
+    let mut state = test_state_with_config(Config::default());
+    Arc::get_mut(&mut state)
+        .expect("a freshly built test state is uniquely owned")
+        .access_control = Arc::new(ac);
+    state
+}
+
 /// Same as [`test_state`] with a caller-provided config.
 fn test_state_with_config(config: Config) -> Arc<AppState> {
     use crate::callback::CallbackRunner;
@@ -386,11 +395,12 @@ include!("conn_count_tests.rs");
 /// from 127.0.0.1.
 #[tokio::test]
 async fn unconfigured_admin_rejects_a_cross_site_simple_post() {
-    let ac = Arc::new(crate::access_control::AccessControl::default());
+    let ac = crate::access_control::AccessControl::default();
     assert!(
         ac.admin_denies_non_loopback(),
         "precondition: the default policy is Unconfigured for admin, so loopback is the gate"
     );
+    let state = test_state_with_access_control(ac);
 
     // A real admin path, so `classify_http_path` yields EndpointClass::Admin.
     // The handler is a stub so this pins the middleware decision without
@@ -401,7 +411,7 @@ async fn unconfigured_admin_rejects_a_cross_site_simple_post() {
             axum::routing::post(|| async { "reached the admin handler" }),
         )
         .layer(axum::middleware::from_fn_with_state(
-            ac,
+            state,
             access_control_middleware,
         ));
 
@@ -439,14 +449,14 @@ async fn unconfigured_admin_rejects_a_cross_site_simple_post() {
 /// acting as a server-side proxy), must both still reach the handler.
 #[tokio::test]
 async fn admin_post_without_a_cross_site_origin_still_reaches_the_handler() {
-    let ac = Arc::new(crate::access_control::AccessControl::default());
+    let state = test_state_with_access_control(crate::access_control::AccessControl::default());
     let app = axum::Router::new()
         .route(
             "/v2/models/{model_name}/reload",
             axum::routing::post(|| async { "reached the admin handler" }),
         )
         .layer(axum::middleware::from_fn_with_state(
-            ac,
+            state,
             access_control_middleware,
         ));
 
@@ -494,13 +504,14 @@ async fn admin_post_from_a_configured_trusted_origin_passes_the_guard() {
     let mut ac = crate::access_control::AccessControl::default();
     ac.set_trusted_origins(&["https://console.example".to_string()])
         .expect("valid trusted origin parses");
+    let state = test_state_with_access_control(ac);
     let app = axum::Router::new()
         .route(
             "/v2/models/{model_name}/reload",
             axum::routing::post(|| async { "reached the admin handler" }),
         )
         .layer(axum::middleware::from_fn_with_state(
-            Arc::new(ac),
+            state,
             access_control_middleware,
         ));
 
@@ -553,6 +564,10 @@ async fn admin_post_from_a_configured_trusted_origin_passes_the_guard() {
         "an origin not on server.trusted_origins must still be rejected"
     );
 }
+
+// ===== Per-worker loopback token =====
+
+include!("tests_worker_token.rs");
 
 fn admission_app(cap: usize) -> (axum::Router, crate::admission::AdmissionCounter) {
     let admission = crate::admission::AdmissionCounter::new(cap);

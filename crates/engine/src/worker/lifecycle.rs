@@ -202,6 +202,8 @@ struct WorkerReady {
     worker_id: usize,
     device: String,
     endpoint: String,
+    /// Loopback credential injected into this process's environment.
+    server_token: String,
     /// Bundled with its Windows tree guard, which rides to the phase-2
     /// monitor; dropping the slot on any load error kills the whole tree.
     child: SupervisedChild,
@@ -245,6 +247,9 @@ impl WorkerManager {
             .await?;
 
         ensure_supported_backend(model_config.backend, model_name, version)?;
+        // A fresh credential per spawned process: a respawn must not inherit
+        // the token of the process it replaced.
+        let server_token = super::new_worker_token();
         let spec = match model_config.backend {
             crate::domain::BackendKind::Rust => {
                 // Shared resolver: discovery, this initial spawn, and
@@ -262,6 +267,7 @@ impl WorkerManager {
                     log_level: &self.log_level,
                     continuous_batching: model_config.continuous_batching,
                     server_http: self.server_http().as_deref(),
+                    server_token: &server_token,
                     startup_timeout: model_config.startup_timeout,
                 })
             }
@@ -275,6 +281,7 @@ impl WorkerManager {
                 log_level: &self.log_level,
                 continuous_batching: model_config.continuous_batching,
                 server_http: self.server_http().as_deref(),
+                server_token: &server_token,
                 startup_timeout: model_config.startup_timeout,
                 python_module_dir: Self::find_python_module_path(),
                 interpreter: self.python_interpreter(),
@@ -461,6 +468,7 @@ impl WorkerManager {
             worker_id,
             device,
             endpoint,
+            server_token,
             child,
             startup,
             prebound_client,
@@ -889,6 +897,7 @@ impl WorkerManager {
                 let WorkerReady {
                     device,
                     endpoint,
+                    server_token,
                     child,
                     startup,
                     prebound_client,
@@ -1022,6 +1031,7 @@ impl WorkerManager {
                     workers.entry(key.clone()).or_default().push(WorkerProcess {
                         worker_id: worker_id as u32,
                         endpoint,
+                        server_token,
                         shutdown_tx: Some(shutdown_tx),
                         done_rx: Some(done_rx),
                         kill_timeout: Duration::from_secs_f32(model_config.worker_kill_timeout),
@@ -2848,20 +2858,6 @@ class TestAPI(LitAPI):
             "the policy's own budget must fire inside run_warmup, got: {err}"
         );
         let _ = std::fs::remove_dir_all(&model_dir);
-    }
-
-    #[test]
-    fn rewarm_fallback_budget_is_max_of_startup_timeout_and_300s() {
-        let small = crate::config::ModelConfig {
-            startup_timeout: 10.0,
-            ..Default::default()
-        };
-        assert_eq!(warmup_fallback_budget(&small), Duration::from_secs(300));
-        let large = crate::config::ModelConfig {
-            startup_timeout: 600.0,
-            ..Default::default()
-        };
-        assert_eq!(warmup_fallback_budget(&large), Duration::from_secs(600));
     }
 
     // ===== LRU eviction tests =====

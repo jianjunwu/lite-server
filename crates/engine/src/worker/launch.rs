@@ -193,6 +193,9 @@ pub(crate) struct PythonWorkerParams<'a> {
     pub log_level: &'a str,
     pub continuous_batching: bool,
     pub server_http: Option<&'a str>,
+    /// Per-worker loopback credential; see
+    /// `crate::access_control::worker_token_allows`.
+    pub server_token: &'a str,
     pub startup_timeout: f32,
     /// Owned so callers can compute the module path inline without a separate
     /// binding (the file-size ratchet counts every non-comment line).
@@ -213,9 +216,12 @@ pub(crate) fn python_launch_spec(
     params: &PythonWorkerParams<'_>,
 ) -> Result<WorkerLaunchSpec, AppError> {
     WorkerLaunchSpec::builder(params.interpreter, python_worker_args(params))
-        .env(pythonpath_env(
-            params.python_module_dir.as_deref(),
-            std::env::var_os("PYTHONPATH").as_deref(),
+        .env(with_worker_token(
+            pythonpath_env(
+                params.python_module_dir.as_deref(),
+                std::env::var_os("PYTHONPATH").as_deref(),
+            ),
+            params.server_token,
         ))
         .cwd(params.model_dir.to_path_buf())
         .startup_timeout(Duration::from_secs_f32(params.startup_timeout))
@@ -242,6 +248,9 @@ pub(crate) struct RustWorkerParams<'a> {
     pub log_level: &'a str,
     pub continuous_batching: bool,
     pub server_http: Option<&'a str>,
+    /// Per-worker loopback credential; see
+    /// `crate::access_control::worker_token_allows`.
+    pub server_token: &'a str,
     pub startup_timeout: f32,
 }
 
@@ -259,6 +268,7 @@ pub(crate) fn rust_launch_spec(
         params.model_dir.join(params.executable),
         rust_worker_args(params),
     )
+    .env(with_worker_token(Vec::new(), params.server_token))
     .cwd(params.model_dir.to_path_buf())
     .startup_timeout(Duration::from_secs_f32(params.startup_timeout))
     .build()
@@ -344,6 +354,19 @@ fn python_worker_args(params: &PythonWorkerParams<'_>) -> Vec<OsString> {
     args
 }
 
+/// Append the per-worker loopback credential to the inherited environment.
+///
+/// The token is delivered through the environment, never argv, so it does not
+/// appear in process listings. A worker presents it only on the allowlisted
+/// loopback paths.
+fn with_worker_token(mut env: Vec<(OsString, OsString)>, token: &str) -> Vec<(OsString, OsString)> {
+    env.push((
+        OsString::from("LITESERVER_WORKER_TOKEN"),
+        OsString::from(token),
+    ));
+    env
+}
+
 /// Prepend the bundled module dir to `PYTHONPATH`, preserving an inherited
 /// value exactly as the 0.8 spawn path did.
 fn pythonpath_env(
@@ -378,6 +401,7 @@ mod tests {
             log_level: "info",
             continuous_batching: false,
             server_http: None,
+            server_token: "token-abc",
             startup_timeout: 30.0,
             python_module_dir: None,
             interpreter: std::ffi::OsStr::new("python3"),
@@ -480,8 +504,42 @@ mod tests {
             log_level: "info",
             continuous_batching: false,
             server_http: None,
+            server_token: "token-rust",
             startup_timeout: 15.0,
         }
+    }
+
+    fn env_value<'a>(spec: &'a WorkerLaunchSpec, name: &str) -> Option<&'a OsStr> {
+        spec.env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_os_str())
+    }
+
+    #[test]
+    fn python_and_rust_specs_carry_the_worker_token_in_the_environment() {
+        let model_dir = PathBuf::from("models").join("echo");
+        let python = python_launch_spec(&base_params(&model_dir)).unwrap();
+        assert_eq!(
+            env_value(&python, "LITESERVER_WORKER_TOKEN"),
+            Some(OsStr::new("token-abc")),
+            "the Python worker must receive its loopback credential through the environment"
+        );
+        assert!(
+            !python.args.iter().any(|arg| arg == "token-abc"),
+            "the token must never appear in argv"
+        );
+
+        let rust = rust_launch_spec(&rust_params(&model_dir)).unwrap();
+        assert_eq!(
+            env_value(&rust, "LITESERVER_WORKER_TOKEN"),
+            Some(OsStr::new("token-rust")),
+            "the Rust worker must receive its loopback credential through the environment"
+        );
+        assert!(
+            !rust.args.iter().any(|arg| arg == "token-rust"),
+            "the token must never appear in argv"
+        );
     }
 
     #[test]
@@ -497,7 +555,10 @@ mod tests {
             model_dir.join("bin/echo-worker").into_os_string()
         );
         assert_eq!(spec.cwd.as_deref(), Some(model_dir.as_path()));
-        assert!(spec.env.is_empty(), "Rust workers inherit no PYTHONPATH");
+        assert!(
+            !spec.env.iter().any(|(key, _)| key == "PYTHONPATH"),
+            "Rust workers inherit no PYTHONPATH"
+        );
         assert_eq!(spec.startup_timeout, Duration::from_secs_f32(15.0));
 
         let expected = vec![

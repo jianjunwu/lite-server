@@ -620,6 +620,13 @@ class PetsAPI(LitAPI):
 | `await ctx.server.inference.infer(model_name, input_data, version=None)` | 对另一个模型执行推理，返回模型的 JSON 输出 |
 | `ctx.server.metrics.query(name, **labels)` | 查询某个 Prometheus 指标的当前值（抓取 `/metrics`）；不存在时为 `None` |
 
+配置 `access_control` 的 admin 或 inference 密钥后，核心会为每个 worker 注入
+一个 loopback 令牌，使 `ctx.server` 仍可工作，同时不会把 admin 凭据交给模型
+代码。该令牌仅在 peer 为 loopback 且路径属于以下范围时被接受：模型列表
+（`GET /v2/models`）、指标抓取（`GET /metrics`）以及跨模型推理
+（`POST /v2/models/{model}/infer`，含带版本的形式）；admin 变更操作仍需要
+配置的 admin key。
+
 ```python
 @route.get("/models")
 def models(self, ctx):
