@@ -887,6 +887,14 @@ def _error(exc: AuthError) -> JSONResponse:
     return JSONResponse({"error": str(exc)}, status_code=_STATUS_FOR.get(exc.code, 500))
 
 
+def _invalid_code_response() -> JSONResponse:
+    """A missing, empty, or non-string second-factor code is a client error.
+
+    Rejecting it at the route boundary keeps it out of pyotp and the
+    backup-code hashing, where a non-string would surface as an HTTP 500."""
+    return JSONResponse({"error": "invalid_code"}, status_code=400)
+
+
 def _set_session_cookie(response: JSONResponse, request: Request, token: str) -> None:
     response.set_cookie(
         COOKIE_NAME,
@@ -1080,7 +1088,9 @@ def create_router(store: UserStore) -> APIRouter:
     async def totp_verify(request: Request):
         body = await _json_body(request)
         challenge_id = body.get("challenge") if isinstance(body.get("challenge"), str) else ""
-        code = body.get("code") or ""
+        code = body.get("code")
+        if not isinstance(code, str) or not code:
+            return _invalid_code_response()
         ip = _client_ip(request)
         challenge = store.get_challenge(challenge_id)
         if challenge is None:
@@ -1131,7 +1141,9 @@ def create_router(store: UserStore) -> APIRouter:
     @router.post("/api/auth/totp/confirm")
     async def totp_confirm(request: Request):
         username = request.state.user["username"]
-        code = (await _json_body(request)).get("code") or ""
+        code = (await _json_body(request)).get("code")
+        if not isinstance(code, str) or not code:
+            return _invalid_code_response()
         pending = store.totp_pending_secret(username)
         if pending is None or not pyotp.TOTP(pending).verify(code, valid_window=1):
             return JSONResponse({"error": "invalid_code"}, status_code=401)
@@ -1144,7 +1156,9 @@ def create_router(store: UserStore) -> APIRouter:
     @router.post("/api/auth/totp/disable")
     async def totp_disable(request: Request):
         username = request.state.user["username"]
-        code = (await _json_body(request)).get("code") or ""
+        code = (await _json_body(request)).get("code")
+        if not isinstance(code, str) or not code:
+            return _invalid_code_response()
         user = store.get(username)
         if user is None or user.totp_secret is None:
             return JSONResponse({"error": "totp_not_enabled"}, status_code=400)

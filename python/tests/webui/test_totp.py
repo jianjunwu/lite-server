@@ -332,3 +332,40 @@ def test_should_clear_failed_attempts_after_successful_totp(ctx):
     assert res.status_code == 200
     assert ctx.store.failed_attempts(username="admin", since=since) == []
     fresh.close()
+
+
+@pytest.mark.parametrize("bad_code", [123, {"a": 1}])
+def test_non_string_totp_login_code_is_a_client_error(ctx, bad_code):
+    """A non-string code must not reach pyotp/backup-code logic, where
+    `code.encode()` would surface as an HTTP 500."""
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    challenge = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    res = fresh.post("/api/auth/totp", headers=CSRF,
+                     json={"challenge": challenge, "code": bad_code})
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_code"
+    fresh.close()
+
+
+@pytest.mark.parametrize("bad_code", [123, {"a": 1}])
+def test_non_string_totp_confirm_code_is_a_client_error(ctx, bad_code):
+    secret = enroll(ctx.client)
+    res = ctx.client.post("/api/auth/totp/confirm", headers=CSRF,
+                          json={"code": bad_code})
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_code"
+    # The pending enrollment is untouched, so a real code still confirms it.
+    confirm(ctx.client, secret)
+
+
+@pytest.mark.parametrize("bad_code", [123, {"a": 1}])
+def test_non_string_totp_disable_code_is_a_client_error(ctx, bad_code):
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    res = ctx.client.post("/api/auth/totp/disable", headers=CSRF,
+                          json={"code": bad_code})
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_code"
+    assert ctx.client.get("/api/auth/me").json()["user"]["totpEnabled"] is True
