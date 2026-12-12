@@ -72,7 +72,7 @@
     },
     "crates/transport-http/src/http/handlers/stream.rs": {
       "expires": "0.10.0",
-      "lines": 4879,
+      "lines": 4875,
       "owner": "H8b"
     },
     "crates/transport-http/src/http/handlers/tests.rs": {
@@ -92,7 +92,7 @@
     },
     "tests/integration_test.rs": {
       "expires": "0.10.0",
-      "lines": 6660,
+      "lines": 6519,
       "owner": "E6"
     },
     "tests/model_repository_test.rs": {
