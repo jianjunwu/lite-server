@@ -220,3 +220,252 @@ async fn health_kill_slow_retry_fires_past_cap_once_interval_elapsed() {
         .expect("the slow retry must fire after the interval");
     assert_eq!(signal.reason, "health_check");
 }
+
+// ===== Circuit breaker: half-open probe exclusivity =====
+
+/// A half-open circuit must admit exactly ONE probe. The claim is explicit
+/// (`try_claim_dispatch`), so concurrent callers cannot both win it and a
+/// recovering worker does not receive the whole burst at once.
+#[test]
+fn try_claim_dispatch_admits_exactly_one_half_open_probe() {
+    let outlier = std::sync::Arc::new(OutlierState::with_config(1, &breaker_cfg()));
+    outlier.record_error(0); // eject, series 1
+    std::thread::sleep(Duration::from_millis(300)); // backoff elapsed
+
+    let threads = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let outlier = outlier.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                outlier.try_claim_dispatch(0)
+            })
+        })
+        .collect();
+    let claimed = handles
+        .into_iter()
+        .map(|h| h.join().expect("probe thread must not panic"))
+        .filter(|won| *won)
+        .count();
+    assert_eq!(
+        claimed, 1,
+        "exactly one caller may claim the half-open probe; every other \
+         caller must be refused"
+    );
+    assert!(
+        !outlier.try_claim_dispatch(0),
+        "the probe claim blocks further dispatch until success/failure/deadline"
+    );
+}
+
+/// `is_ejected` is a pure observe predicate now: no number of routing,
+/// pin-validation, or status reads may consume the single probe. This is the
+/// direct-pin regression: `try_submit` validates with `is_ejected`, then
+/// dispatch claims at the send decision.
+#[test]
+fn pure_reads_never_claim_the_half_open_probe() {
+    let outlier = OutlierState::with_config(1, &breaker_cfg());
+    outlier.record_error(0);
+    std::thread::sleep(Duration::from_millis(300)); // > 200ms base backoff
+
+    for _ in 0..4 {
+        assert!(
+            !outlier.is_ejected(0),
+            "pure read past the backoff reports the slot routable"
+        );
+        assert!(outlier.is_usable(0));
+        assert!(!outlier.is_ejected_observed(0));
+    }
+    assert!(
+        outlier.probe_deadline(0).is_none(),
+        "pure/observed reads must never claim the probe"
+    );
+
+    // Dispatch then wins the (still unclaimed) probe.
+    assert!(outlier.try_claim_dispatch(0), "dispatch claims the probe");
+    assert!(
+        outlier.probe_deadline(0).is_some(),
+        "the dispatch claim is recorded"
+    );
+    assert!(
+        !outlier.try_claim_dispatch(0),
+        "a second dispatch is refused while the probe is in flight"
+    );
+    // Pure reads still describe the slot as routable; only the claim
+    // arbitrates.
+    assert!(!outlier.is_ejected(0));
+    assert!(outlier.is_usable_observed(0));
+}
+
+/// A successful probe closes the circuit and clears the probe claim, so
+/// every subsequent dispatch is admitted (there is no ejection state left).
+#[test]
+fn half_open_success_clears_probe_claim() {
+    let outlier = OutlierState::with_config(1, &breaker_cfg());
+    outlier.record_error(0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        outlier.try_claim_dispatch(0),
+        "first caller claims the probe"
+    );
+    assert!(outlier.probe_deadline(0).is_some(), "probe claim recorded");
+
+    outlier.record_success(0);
+    assert_eq!(outlier.probe_deadline(0), None, "probe claim cleared");
+    for _ in 0..4 {
+        assert!(
+            outlier.try_claim_dispatch(0),
+            "closed circuit admits every dispatch"
+        );
+    }
+    assert_eq!(
+        outlier.workers[0].ejection_series.load(Ordering::Relaxed),
+        0,
+        "success resets the backoff series"
+    );
+}
+
+/// A failed probe re-opens the circuit immediately with a longer backoff
+/// and clears the probe claim (no stale "in flight" state survives).
+#[test]
+fn half_open_failure_reopens_and_clears_probe_claim() {
+    let outlier = OutlierState::with_config(1, &breaker_cfg());
+    outlier.record_error(0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        outlier.try_claim_dispatch(0),
+        "first caller claims the probe"
+    );
+    assert!(
+        !outlier.try_claim_dispatch(0),
+        "probe in flight refuses the rest"
+    );
+
+    assert!(
+        outlier.record_error(0),
+        "a failed probe is a new ejection event"
+    );
+    assert!(outlier.is_ejected(0), "circuit re-opened immediately");
+    assert_eq!(
+        outlier.probe_deadline(0),
+        None,
+        "the failed probe's claim must not survive into the Open state"
+    );
+    assert!(
+        !outlier.try_claim_dispatch(0),
+        "a fresh Open/backoff admits no trial yet"
+    );
+    assert_eq!(
+        outlier.workers[0].ejection_series.load(Ordering::Relaxed),
+        2,
+        "the failed probe doubles the backoff series"
+    );
+}
+
+/// A probe that is lost (cancelled request, dropped future) must not wedge
+/// the slot: once its deadline passes another caller may reclaim it.
+#[test]
+fn expired_half_open_probe_can_be_reclaimed() {
+    let outlier = OutlierState::with_config(1, &breaker_cfg());
+    outlier.record_error(0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        outlier.try_claim_dispatch(0),
+        "first caller claims the probe"
+    );
+    assert!(
+        !outlier.try_claim_dispatch(0),
+        "claim is held while in flight"
+    );
+
+    // The probe window is at least one second; wait it out.
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert!(
+        outlier.try_claim_dispatch(0),
+        "an expired probe claim is reclaimable so a lost probe cannot \
+         keep the worker ejected forever"
+    );
+    assert!(
+        !outlier.try_claim_dispatch(0),
+        "the reclaimed probe is again exclusive to one caller"
+    );
+}
+
+// ===== Observe-only reads (status/readiness must not claim the probe) =====
+
+/// A status-only read after the backoff must see the slot as usable without
+/// claiming the single half-open probe; only a dispatch claim may take it.
+#[test]
+fn observed_half_open_read_reports_usable_without_claiming_probe() {
+    let outlier = OutlierState::with_config(1, &breaker_cfg());
+    outlier.record_error(0);
+    std::thread::sleep(Duration::from_millis(300)); // > 200ms base backoff
+
+    assert!(
+        !outlier.is_ejected_observed(0),
+        "an observed read past the backoff reports the slot as usable"
+    );
+    assert!(
+        outlier.is_usable_observed(0),
+        "is_usable_observed mirrors is_ejected_observed for a live slot"
+    );
+    assert!(
+        outlier.probe_deadline(0).is_none(),
+        "an observed read must not claim the half-open probe"
+    );
+
+    // Dispatch is what claims: the first claim wins, the next is refused
+    // while the probe is in flight.
+    assert!(
+        outlier.try_claim_dispatch(0),
+        "the first dispatch claims and is allowed"
+    );
+    assert!(
+        outlier.probe_deadline(0).is_some(),
+        "dispatch records the probe claim"
+    );
+    assert!(
+        !outlier.try_claim_dispatch(0),
+        "a second dispatch is blocked by the in-flight probe"
+    );
+    assert!(
+        outlier.is_usable_observed(0),
+        "status reads stay usable while a probe is in flight"
+    );
+}
+
+/// Before the backoff expires an observed read reports the slot as ejected,
+/// and still must not mutate (or claim) anything.
+#[test]
+fn observed_open_read_reports_ejected_without_claiming_probe() {
+    let outlier = OutlierState::with_config(1, &breaker_cfg());
+    outlier.record_error(0); // ejected, backoff 200ms
+
+    assert!(
+        outlier.is_ejected_observed(0),
+        "an observed read inside the backoff reports the slot as ejected"
+    );
+    assert!(
+        !outlier.is_usable_observed(0),
+        "an observed usable read agrees while the circuit is Open"
+    );
+    assert!(
+        outlier.probe_deadline(0).is_none(),
+        "an observed read must not claim a probe"
+    );
+
+    assert!(
+        outlier.is_ejected(0),
+        "a pure read inside the backoff is still denied"
+    );
+    assert!(
+        !outlier.try_claim_dispatch(0),
+        "a claim inside the backoff is denied"
+    );
+    assert!(
+        outlier.probe_deadline(0).is_none(),
+        "a denied claim does not record a probe"
+    );
+}

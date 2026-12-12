@@ -134,6 +134,12 @@ fn wait_deadline(
 /// deadline, whichever comes first. On selection the inflight count is
 /// incremented BEFORE the caller sends: the recycle drain waits on that count,
 /// and re-checking after the increment closes the claim-vs-send race.
+///
+/// Selection reads the circuit purely; the chosen slot is claimed with
+/// [`OutlierState::try_claim_dispatch`] at the final send decision. A losing
+/// claim (another half-open probe is in flight) is treated like an ejected
+/// slot for the rest of this attempt: it joins the local avoid list and the
+/// loop re-picks, rather than sending a second probe.
 async fn await_routable_worker(
     batch: &mut Vec<QueueItem>,
     dispatch: &BatchDispatch,
@@ -143,6 +149,9 @@ async fn await_routable_worker(
     queue_timeout: Duration,
 ) -> Result<usize, BatchError> {
     let mut warned_invalid_pin = false;
+    // Workers that failed the final claim during this wait must not be
+    // re-picked: their circuit is open or another probe is already in flight.
+    let mut avoid: Vec<usize> = exclude.to_vec();
     // Anchor the replacement window at entry (see `wait_deadline`): sliding it
     // every poll would let the wait outlive the configured window.
     let replacement_deadline = Instant::now() + dispatch.replacement_wait_timeout;
@@ -177,7 +186,7 @@ async fn await_routable_worker(
                     && !dispatch.outlier.is_ejected(w)
                     && !dispatch.outlier.is_dead(w)
                     && !dispatch.outlier.is_recycling(w)
-                    && !exclude.contains(&w) =>
+                    && !avoid.contains(&w) =>
             {
                 Some(w)
             }
@@ -198,7 +207,7 @@ async fn await_routable_worker(
                 pick_worker(
                     inflight,
                     &dispatch.outlier,
-                    exclude,
+                    &avoid,
                     affinity,
                     dispatch.balance,
                 )
@@ -213,7 +222,7 @@ async fn await_routable_worker(
                 pick_worker(
                     inflight,
                     &dispatch.outlier,
-                    exclude,
+                    &avoid,
                     affinity,
                     dispatch.balance,
                 )
@@ -222,14 +231,23 @@ async fn await_routable_worker(
 
         if let Some(worker_idx) = chosen {
             inflight[worker_idx].fetch_add(1, Ordering::SeqCst);
-            // The claim may have landed between selection and the increment.
-            // Increment first, then verify: either the recycle drain observes
-            // our count (and waits for this batch), or we see the claim and
-            // back out without sending.
-            if !dispatch.outlier.is_recycling(worker_idx) && !dispatch.outlier.is_dead(worker_idx) {
+            // The recycle claim may have landed between selection and the
+            // increment. Increment first, then verify: either the recycle
+            // drain observes our count (and waits for this batch), or we see
+            // the claim and back out without sending.
+            if !dispatch.outlier.is_recycling(worker_idx)
+                && !dispatch.outlier.is_dead(worker_idx)
+                && dispatch.outlier.try_claim_dispatch(worker_idx)
+            {
                 return Ok(worker_idx);
             }
             inflight[worker_idx].fetch_sub(1, Ordering::SeqCst);
+            // Failed claim (open circuit or a probe already in flight) or a
+            // raced recycle/death: do not send, avoid the slot for the rest
+            // of this wait, and re-pick.
+            if !avoid.contains(&worker_idx) {
+                avoid.push(worker_idx);
+            }
         }
 
         // Recompute from the SURVIVING items: batchmates removed above

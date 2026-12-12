@@ -109,7 +109,7 @@ impl WorkerManager {
                     .filter(|w| {
                         outlier
                             .as_deref()
-                            .map(|o| o.is_usable(w.worker_id.as_u32() as usize))
+                            .map(|o| o.is_usable_observed(w.worker_id.as_u32() as usize))
                             .unwrap_or(true)
                     })
                     .count()

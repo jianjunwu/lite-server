@@ -1724,7 +1724,7 @@ mod tests {
         );
 
         std::thread::sleep(Duration::from_millis(300)); // > 200ms base → half-open
-        assert!(!outlier.is_ejected(0), "退避期满 → 半开（可试探）");
+        assert!(outlier.try_claim_dispatch(0), "trial claimable");
 
         // A failed half-open probe re-opens immediately (without waiting for
         // the threshold); series 1→2, so the backoff doubles.
@@ -1756,7 +1756,7 @@ mod tests {
             1
         );
         std::thread::sleep(Duration::from_millis(300));
-        assert!(!outlier.is_ejected(0)); // half-open
+        assert!(outlier.try_claim_dispatch(0), "claim the half-open trial");
 
         outlier.record_success(0); // probe succeeds → close + reset the series
         assert!(!outlier.is_ejected(0));
@@ -1794,8 +1794,8 @@ mod tests {
             assert!(outlier.is_ejected(0), "round {round}: must be ejected");
             std::thread::sleep(Duration::from_millis(expected_ms + 30));
             assert!(
-                !outlier.is_ejected(0),
-                "round {round}: after {expected_ms}ms+margin must be half-open (cap=120ms)"
+                outlier.try_claim_dispatch(0),
+                "round {round}: trial claimable after {expected_ms}ms (cap=120ms)"
             );
         }
     }
