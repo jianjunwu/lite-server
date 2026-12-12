@@ -1065,6 +1065,41 @@ async fn openai_chat_stream_fires_close_error_once_on_deadline() {
 }
 
 #[tokio::test]
+async fn openai_deadline_cut_close_hook_panic_does_not_double_send() {
+    let mut h = panic_harness_openai(
+        vec![Arc::new(PanicOnceClose {
+            panicked: Mutex::new(false),
+        })],
+        Some(Arc::new(PanicChat)),
+    );
+    let deadline_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as i64 + 50_000_000)
+        .unwrap_or_default();
+    let action = pb::stream_request::Action::Open(pb::StreamOpen {
+        data: Bytes::from(serde_json::to_vec(&json!({ "messages": [], "gate": "park" })).unwrap()),
+        meta: Some(pb::RequestMeta {
+            operation: Some("chat".to_string()),
+            deadline_unix_ns: Some(deadline_ns),
+            ..Default::default()
+        }),
+        decoupled: None,
+        bidi: None,
+    });
+    drive_socket_frame(&h, stream_request("t1", action)).await;
+
+    // The deadline cut shipped its terminal frame before the close hooks ran;
+    // a panic in `on_stream_close` must not be mistaken for a lost terminal
+    // and produce a second "backend panicked" frame.
+    let error = recv_stream_error(&mut h.frames).await;
+    assert_eq!(error["error"]["type"], "deadline_exceeded");
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Deadline);
+    assert_no_second_close(&mut h.closes).await;
+    assert_reclaimed(&h, "t1");
+    assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
 async fn openai_completion_stream_fires_close_once() {
     let mut h = panic_harness_openai(Vec::new(), Some(Arc::new(PanicChat)));
     drive_socket_frame(

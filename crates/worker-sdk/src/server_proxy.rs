@@ -8,6 +8,8 @@
 //! `ctx.server.registry` / `ctx.server.metrics` / `ctx.server.inference`
 //! views.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -18,6 +20,15 @@ use tokio::net::TcpStream;
 use crate::error::BackendError;
 use crate::scrape::{parse_prometheus_text, MetricSample};
 use crate::wire::{Headers, WorkerResponse};
+
+/// Python `server_proxy.REGISTRY_TIMEOUT_S` parity: registry and metrics
+/// lookups should resolve fast, so a wedged or queued core cannot park a
+/// route handler indefinitely.
+const DEFAULT_REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Python `server_proxy.INFER_TIMEOUT_S` parity: cross-model inference may
+/// legitimately take long (LLM generation); the core still bounds it by its
+/// own request timeout.
+const DEFAULT_INFER_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Loopback client over the core's `--server-http` base.
 #[derive(Clone, Debug)]
@@ -32,6 +43,10 @@ pub struct ServerProxy {
     /// operation fails fast with an actionable error instead of issuing a
     /// request against an empty base.
     available: bool,
+    /// Bounds registry/metrics calls; see [`DEFAULT_REGISTRY_TIMEOUT`].
+    registry_timeout: Duration,
+    /// Bounds cross-model inference; see [`DEFAULT_INFER_TIMEOUT`].
+    infer_timeout: Duration,
 }
 
 /// Model metadata returned by the loopback API.
@@ -72,7 +87,21 @@ impl ServerProxy {
             model: String::new(),
             version: None,
             available: true,
+            registry_timeout: DEFAULT_REGISTRY_TIMEOUT,
+            infer_timeout: DEFAULT_INFER_TIMEOUT,
         }
+    }
+
+    /// Override the per-call bounds. Registry and metrics share the first
+    /// value, cross-model inference uses the second (the same split Python's
+    /// `REGISTRY_TIMEOUT_S` / `INFER_TIMEOUT_S` constants expose). Kept as a
+    /// builder so tests can inject short bounds without changing
+    /// [`Self::new`].
+    #[must_use]
+    pub fn with_timeouts(mut self, registry: Duration, inference: Duration) -> Self {
+        self.registry_timeout = registry;
+        self.infer_timeout = inference;
+        self
     }
 
     /// Proxy for a worker that has no loopback base because the core did not
@@ -85,6 +114,8 @@ impl ServerProxy {
             model: String::new(),
             version: None,
             available: false,
+            registry_timeout: DEFAULT_REGISTRY_TIMEOUT,
+            infer_timeout: DEFAULT_INFER_TIMEOUT,
         }
     }
 
@@ -135,12 +166,19 @@ impl ServerProxy {
     }
 
     /// One HTTP request over a fresh loopback connection.
+    ///
+    /// Connect, response headers, and body are each bounded by `timeout`: a
+    /// core loopback that accepts the connection but never replies (overloaded,
+    /// queued, or wedged) must fail the route handler instead of parking it
+    /// indefinitely. Dropping the future on timeout drops the socket, so the
+    /// connection closes with it.
     async fn request(
         &self,
         method: &str,
         path: &str,
         body: Option<Bytes>,
         content_type: &str,
+        timeout: Duration,
     ) -> Result<HttpReply, BackendError> {
         let (authority, prefix) = split_base(&self.base)?;
         let uri = format!(
@@ -151,9 +189,16 @@ impl ServerProxy {
                 format!("/{path}")
             }
         );
-        let stream = TcpStream::connect(&authority).await.map_err(|error| {
-            BackendError::unavailable(format!("server proxy unreachable at {uri}: {error}"))
-        })?;
+        let stream = tokio::time::timeout(timeout, TcpStream::connect(&authority))
+            .await
+            .map_err(|_| {
+                BackendError::unavailable(format!(
+                    "server proxy timed out after {timeout:?} connecting to {uri}"
+                ))
+            })?
+            .map_err(|error| {
+                BackendError::unavailable(format!("server proxy unreachable at {uri}: {error}"))
+            })?;
         let io = TokioIo::new(stream);
         let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
             .await
@@ -175,9 +220,19 @@ impl ServerProxy {
             .body(Full::new(body.unwrap_or_default()))
             .map_err(|error| BackendError::internal(format!("server proxy request: {error}")))?;
 
-        let response: Response<Incoming> = sender.send_request(request).await.map_err(|error| {
-            BackendError::unavailable(format!("server proxy request to {uri} failed: {error}"))
-        })?;
+        let response: Response<Incoming> =
+            tokio::time::timeout(timeout, sender.send_request(request))
+                .await
+                .map_err(|_| {
+                    BackendError::unavailable(format!(
+                        "server proxy timed out after {timeout:?} waiting for a response from {uri}"
+                    ))
+                })?
+                .map_err(|error| {
+                    BackendError::unavailable(format!(
+                        "server proxy request to {uri} failed: {error}"
+                    ))
+                })?;
         let status = response.status();
         let media_type = response
             .headers()
@@ -190,10 +245,13 @@ impl ServerProxy {
                 value.to_str().unwrap_or_default().to_string(),
             )
         }));
-        let body = response
-            .into_body()
-            .collect()
+        let body = tokio::time::timeout(timeout, response.into_body().collect())
             .await
+            .map_err(|_| {
+                BackendError::unavailable(format!(
+                    "server proxy timed out after {timeout:?} reading the body from {uri}"
+                ))
+            })?
             .map_err(|error| BackendError::unavailable(format!("server proxy body: {error}")))?
             .to_bytes();
 
@@ -225,7 +283,10 @@ impl RegistryProxy<'_> {
     /// JSON shape.
     pub async fn list_loaded(&self) -> Result<Vec<ModelInfo>, BackendError> {
         self.proxy.ensure_available("registry.list_loaded")?;
-        let reply = self.proxy.request("GET", "/v2/models", None, "").await?;
+        let reply = self
+            .proxy
+            .request("GET", "/v2/models", None, "", self.proxy.registry_timeout)
+            .await?;
         let value: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|error| {
             BackendError::internal(format!(
                 "server_proxy.registry.list_loaded: invalid JSON: {error}"
@@ -276,7 +337,10 @@ impl MetricsProxy<'_> {
     /// non-2xx status.
     pub async fn scrape(&self) -> Result<Vec<MetricSample>, BackendError> {
         self.proxy.ensure_available("metrics.scrape")?;
-        let reply = self.proxy.request("GET", "/metrics", None, "").await?;
+        let reply = self
+            .proxy
+            .request("GET", "/metrics", None, "", self.proxy.registry_timeout)
+            .await?;
         Ok(parse_prometheus_text(&String::from_utf8_lossy(&reply.body)))
     }
 
@@ -340,7 +404,13 @@ impl InferenceProxy<'_> {
             None => format!("/v2/models/{model}/infer"),
         };
         let mut reply = proxy
-            .request("POST", &path, Some(body), "application/json")
+            .request(
+                "POST",
+                &path,
+                Some(body),
+                "application/json",
+                proxy.infer_timeout,
+            )
             .await?;
         let media_type = reply
             .media_type
@@ -377,6 +447,8 @@ fn split_base(base: &str) -> Result<(String, String), BackendError> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::error::ErrorKind;
 
@@ -521,6 +593,98 @@ lite_queue_depth 4.5
         );
         assert_eq!(samples[0].value, 12.0);
         assert!(samples[2].labels.is_empty());
+    }
+
+    /// Loopback server that accepts connections and then never reads or
+    /// answers: the client connects, sends, and then waits for a response
+    /// forever unless its own timeout fires.
+    async fn serve_silence() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Hold every accepted socket open without servicing it.
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// Loopback server that sends response headers promising a body, then
+    /// stalls without ever sending it.
+    async fn serve_headers_without_body() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 1024];
+                    let _ = socket.read(&mut chunk).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n")
+                        .await;
+                    // Keep the connection open with a body that never arrives.
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn registry_request_times_out_when_the_loopback_peer_never_responds() {
+        let proxy = ServerProxy::new(serve_silence().await)
+            .with_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), proxy.metrics().scrape())
+            .await
+            .expect("the loopback call must be bounded by its timeout, not hang");
+        let error = outcome.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(error.detail().contains("timed out"), "{}", error.detail());
+    }
+
+    #[tokio::test]
+    async fn inference_times_out_when_the_loopback_peer_never_responds() {
+        let proxy = ServerProxy::new(serve_silence().await)
+            .with_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            proxy.inference().infer("other", None, Bytes::new()),
+        )
+        .await
+        .expect("inference must be bounded by its timeout, not hang");
+        let error = outcome.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(error.detail().contains("timed out"), "{}", error.detail());
+    }
+
+    #[tokio::test]
+    async fn body_read_times_out_when_the_peer_stalls_mid_response() {
+        let proxy = ServerProxy::new(serve_headers_without_body().await)
+            .with_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), proxy.metrics().scrape())
+            .await
+            .expect("body collection must be bounded by its timeout, not hang");
+        let error = outcome.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(error.detail().contains("timed out"), "{}", error.detail());
+    }
+
+    #[tokio::test]
+    async fn short_timeouts_do_not_affect_a_prompt_response() {
+        let proxy = ServerProxy::new(serve_body(METRICS_BODY).await)
+            .with_timeouts(Duration::from_millis(500), Duration::from_millis(500));
+        let samples = proxy.metrics().scrape().await.unwrap();
+        assert_eq!(samples.len(), 3);
     }
 
     #[tokio::test]

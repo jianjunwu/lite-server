@@ -618,6 +618,13 @@ impl<B: Backend> RuntimeState<B> {
                     );
                     terminal.frame_sent = true;
                 }
+                // The deadline cut already put its terminal error frame on the
+                // wire inside `drive_openai_stream`; record it so a panicking
+                // `on_stream_close` cannot make containment ship a second
+                // terminal. A cancelled stream stays silent and unmarked.
+                if matches!(end, OpenAiStreamEnd::DeadlineCut) {
+                    terminal.frame_sent = true;
+                }
                 // Python `_consume_chat_stream` / `_consume_completion_stream`
                 // parity: `on_stream_close` fires exactly once on every exit
                 // of a started typed stream (the parse sits inside the
