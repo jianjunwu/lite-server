@@ -696,6 +696,101 @@ class TestUnpackAndValidatePathSafety:
             "a crafted manifest must not write outside the target directory"
 
 
+class TestManifestLayoutValidation:
+    """Manifest paths must stay inside the artifact's declared version layout.
+
+    A .lma is unpacked flat into the upload staging root and every top-level
+    directory is then moved into the model repository with swap semantics. A
+    version-1 artifact that lists ``2/model.py`` would therefore replace
+    version 2 without a force flag. Manifest paths are attacker-controlled
+    input, so the unpacker confines them to the layout the packer writes: a
+    version directory (bare or ``v``-prefixed) plus a few root files.
+    """
+
+    @staticmethod
+    def _artifact(tmp_path, version, files):
+        artifact = tmp_path / "artifact.lma"
+        manifest = {
+            "manifest_version": "1.0",
+            "name": "m",
+            "version": version,
+            "files": {
+                rel: {
+                    "size": len(content),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+                for rel, content in files.items()
+            },
+        }
+        with zipfile.ZipFile(artifact, "w") as zf:
+            zf.writestr("manifest.json", json.dumps(manifest))
+            for rel, content in files.items():
+                zf.writestr(rel, content)
+        return artifact
+
+    def test_accepts_bare_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"1/model.py": b"x"})
+        assert "1/model.py" in ModelUnpacker(artifact).validate().files
+
+    def test_accepts_v_prefixed_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"v1/model.py": b"x"})
+        assert "v1/model.py" in ModelUnpacker(artifact).validate().files
+
+    def test_accepts_nested_file_inside_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"1/pkg/model.py": b"x"})
+        assert "1/pkg/model.py" in ModelUnpacker(artifact).validate().files
+
+    def test_accepts_root_public_files(self, tmp_path):
+        artifact = self._artifact(
+            tmp_path,
+            "1",
+            {
+                "1/model.py": b"x",
+                "requirements.txt": b"torch\n",
+                "README.md": b"# m\n",
+                "readme.md": b"# m\n",
+            },
+        )
+        manifest = ModelUnpacker(artifact).validate()
+        assert "requirements.txt" in manifest.files
+
+    def test_rejects_foreign_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"2/model.py": b"x"})
+        with pytest.raises(ArtifactCorruptedError, match="version layout"):
+            ModelUnpacker(artifact).validate()
+
+    def test_rejects_arbitrary_root_file(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"evil_root.py": b"x"})
+        with pytest.raises(ArtifactCorruptedError, match="version layout"):
+            ModelUnpacker(artifact).validate()
+
+    def test_unpack_refuses_foreign_version_dir_without_writing(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"2/model.py": b"x"})
+        target = tmp_path / "extracted"
+        with pytest.raises(ArtifactCorruptedError, match="version layout"):
+            ModelUnpacker(artifact).unpack(target, prepend_name=False)
+        assert not (target / "2").exists()
+        assert not (target / "model.py").exists()
+
+    def test_unpack_and_validate_refuses_foreign_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"2/model.py": b"x"})
+        target = tmp_path / "extracted"
+        with pytest.raises(ArtifactCorruptedError, match="version layout"):
+            ModelUnpacker(artifact).unpack_and_validate(target, prepend_name=False)
+        assert not (target / "2").exists()
+
+    def test_unpack_still_accepts_valid_layout(self, tmp_path):
+        artifact = self._artifact(
+            tmp_path,
+            "1",
+            {"1/model.py": b"x", "requirements.txt": b"torch\n"},
+        )
+        target = tmp_path / "extracted"
+        ModelUnpacker(artifact).unpack(target, prepend_name=False)
+        assert (target / "1" / "model.py").read_text() == "x"
+        assert (target / "requirements.txt").read_text() == "torch\n"
+
+
 class TestArtifactCacheAudit:
     """Cache re-extraction must not serve stale files from a previous artifact."""
 

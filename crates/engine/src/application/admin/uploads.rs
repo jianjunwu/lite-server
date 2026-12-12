@@ -338,6 +338,17 @@ impl AdminUseCase {
             }
         }
 
+        // The Python unpacker confines manifest paths to the declared
+        // version layout, but `commit_staging` moves every top-level
+        // directory into the repository with swap semantics. Reject any
+        // staged entry that is not this version (or a known model-root
+        // file) before the overwrite guard can even be asked about it, so a
+        // crafted artifact cannot replace a sibling version as a side
+        // effect of uploading this one.
+        if has_lma {
+            validate_staging_layout(staging, &effective_version)?;
+        }
+
         // Overwrite guard + commit under the op locks. Lock order: the model
         // READ guard first (held to the end of the function, across the
         // auto-load below), then the version mutex — delete_model_core holds
@@ -623,6 +634,64 @@ async fn swap_dir_into(src: &std::path::Path, dst: &std::path::Path) -> Result<(
     }
 }
 
+/// Root files an artifact (or a raw upload) may stage at the staging root.
+/// `.lma` archives are the upload source itself, which `commit_staging`
+/// skips; they are allowed by suffix instead of by name.
+const STAGING_ROOT_FILES: &[&str] = &[
+    "manifest.json",
+    "requirements.txt",
+    "README.md",
+    "readme.md",
+];
+
+/// Reject staged content that does not match the artifact layout contract.
+///
+/// Top-level directories must be the expected version, bare or `v`-prefixed;
+/// top-level files must be a known model-root file or the staged `.lma`.
+///
+/// The Python unpacker confines manifest paths to this layout, but
+/// `commit_staging` moves every top-level directory into the model
+/// repository with swap semantics. Without this check, a manifest naming a
+/// sibling version (or a raw file staged under one) could replace it without
+/// `force`. This is defense in depth on the core side of the boundary.
+///
+/// # Errors
+///
+/// Returns [`AppError::Validation`] naming the first offending entry, or
+/// [`AppError::Io`] when the staging directory cannot be read.
+pub fn validate_staging_layout(
+    staging: &std::path::Path,
+    expected_version: &str,
+) -> Result<(), AppError> {
+    let prefixed = format!("v{expected_version}");
+    for entry in std::fs::read_dir(staging).map_err(AppError::Io)? {
+        let entry = entry.map_err(AppError::Io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_type = entry.file_type().map_err(AppError::Io)?;
+        let allowed = if file_type.is_dir() {
+            // Both spellings are legitimate: artifact content uses the
+            // manifest's normalized version dir, while a mixed raw upload
+            // may have staged its files under the raw URL spelling.
+            name == expected_version || name == prefixed
+        } else {
+            STAGING_ROOT_FILES.contains(&name.as_str()) || name.ends_with(".lma")
+        };
+        if !allowed {
+            let kind = if file_type.is_dir() {
+                "directory"
+            } else {
+                "file"
+            };
+            return Err(AppError::Validation(format!(
+                "artifact layout mismatch: unexpected {kind} '{name}' in upload staging \
+                 (expected the version directory '{expected_version}' or '{prefixed}', \
+                 a model-root file, or the .lma artifact)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Move all staged content into the model directory: directories become
 /// version dirs (swap semantics), files (manifest.json, requirements.txt)
 /// overwrite their model-root counterparts.
@@ -677,5 +746,99 @@ impl Drop for StagingGuard {
         crate::task_scope::spawn_observed("staging-cleanup", async move {
             let _ = tokio::fs::remove_dir_all(&path).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "lite-server-upload-layout-test-{tag}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn touch(path: &Path) {
+        std::fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn validate_staging_layout_rejects_foreign_version_dir() {
+        let dir = TempDir::new("foreign");
+        std::fs::create_dir(dir.path().join("2")).unwrap();
+
+        let err = validate_staging_layout(dir.path(), "1").unwrap_err();
+        match err {
+            AppError::Validation(msg) => assert!(msg.contains("'2'"), "message: {msg}"),
+            other => panic!("expected validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_staging_layout_rejects_foreign_v_prefixed_dir() {
+        let dir = TempDir::new("foreign-v");
+        std::fs::create_dir(dir.path().join("v2")).unwrap();
+
+        let err = validate_staging_layout(dir.path(), "1").unwrap_err();
+        assert!(matches!(err, AppError::Validation(ref msg) if msg.contains("'v2'")));
+    }
+
+    #[test]
+    fn validate_staging_layout_accepts_bare_and_v_prefixed_expected_dir() {
+        let dir = TempDir::new("expected");
+        std::fs::create_dir(dir.path().join("1")).unwrap();
+        std::fs::create_dir(dir.path().join("v1")).unwrap();
+
+        assert!(validate_staging_layout(dir.path(), "1").is_ok());
+    }
+
+    #[test]
+    fn validate_staging_layout_accepts_whitelisted_root_files_and_lma() {
+        let dir = TempDir::new("root-files");
+        for name in [
+            "manifest.json",
+            "requirements.txt",
+            "README.md",
+            "readme.md",
+        ] {
+            touch(&dir.path().join(name));
+        }
+        touch(&dir.path().join("model_v1.lma"));
+
+        assert!(validate_staging_layout(dir.path(), "1").is_ok());
+    }
+
+    #[test]
+    fn validate_staging_layout_rejects_arbitrary_root_file() {
+        let dir = TempDir::new("evil-root");
+        touch(&dir.path().join("evil_root.py"));
+
+        let err = validate_staging_layout(dir.path(), "1").unwrap_err();
+        match err {
+            AppError::Validation(msg) => {
+                assert!(msg.contains("'evil_root.py'"), "message: {msg}")
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
     }
 }

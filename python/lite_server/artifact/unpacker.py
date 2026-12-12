@@ -12,7 +12,7 @@ from typing import Callable, Optional, Tuple
 
 from lite_server import _json
 from lite_server.artifact.manifest import Manifest
-from lite_server.artifact.packer import _validate_name
+from lite_server.artifact.packer import _PUBLIC_FILE_NAMES, _validate_name
 
 
 class ArtifactCorruptedError(ValueError):
@@ -21,6 +21,38 @@ class ArtifactCorruptedError(ValueError):
 
 class SignatureInvalidError(ValueError):
     """Raised when signature verification fails."""
+
+
+def _validate_manifest_layout(manifest: Manifest) -> None:
+    """Reject manifest paths that do not match the artifact layout contract.
+
+    The packer writes ``<version_dir>/<rel>`` for model files (version_dir is
+    ``<version>`` or ``v<version>``) plus a few public files at the root. The
+    server unpacks a .lma flat into its upload staging root and then moves
+    every top-level directory into the model repository with swap semantics,
+    so a v1 artifact that lists ``2/model.py`` would silently replace version
+    2, and an arbitrary root file would overwrite a model-root file. Manifest
+    paths are attacker-controlled, so confine each one to the declared
+    version directory or the root-file whitelist before any bytes are read.
+    """
+    allowed_dirs = {manifest.version, f"v{manifest.version}"}
+    for rel_path in manifest.files:
+        rel = PurePosixPath(rel_path)
+        if (rel.is_absolute() or not rel_path or "\\" in rel_path
+                or any(part in ("", ".", "..") for part in rel.parts)):
+            raise ArtifactCorruptedError(f"Unsafe file path in manifest: {rel_path!r}")
+        if len(rel.parts) == 1:
+            if rel.parts[0] not in _PUBLIC_FILE_NAMES:
+                raise ArtifactCorruptedError(
+                    "Artifact file path outside the declared version layout: "
+                    f"{rel_path!r} is not a root public file"
+                )
+        elif rel.parts[0] not in allowed_dirs:
+            raise ArtifactCorruptedError(
+                "Artifact file path outside the declared version layout: "
+                f"{rel_path!r} is not under '{manifest.version}' "
+                f"or 'v{manifest.version}'"
+            )
 
 
 def _safe_out_path(extract_dir: Path, rel_path: str) -> Path:
@@ -94,6 +126,10 @@ class ModelUnpacker:
             manifest = Manifest.from_dict(_json.loads(manifest_raw))
             self.manifest = manifest
 
+            # Confine every declared path to the artifact's version layout
+            # before hashing or extracting anything.
+            _validate_manifest_layout(manifest)
+
             # Verify file checksums
             for rel_path, entry in manifest.files.items():
                 try:
@@ -144,8 +180,13 @@ class ModelUnpacker:
         target_dir = Path(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
 
+        # `_ensure_manifest()` validates checksums and the layout; re-check
+        # here so a caller that cached a manifest elsewhere is still bound by
+        # the layout contract before anything is written.
+        manifest = self._ensure_manifest()
+        _validate_manifest_layout(manifest)
+
         if prepend_name:
-            manifest = self._ensure_manifest()
             # manifest.name becomes a directory component: reject anything
             # that is not a plain identifier (path traversal guard).
             target_dir = target_dir / _validate_name(manifest.name)
@@ -165,7 +206,7 @@ class ModelUnpacker:
                 # out to this for repository auto-unpack and for untrusted
                 # uploads, and the worker puts the model dir on `sys.path`, so
                 # an unlisted `1/json.py` shadows a stdlib import and runs.
-                for rel_path, entry in self._ensure_manifest().files.items():
+                for rel_path, entry in manifest.files.items():
                     out_path = _safe_out_path(target_dir, rel_path)
                     out_path.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(rel_path) as src, open(out_path, "wb") as dst:
@@ -215,6 +256,8 @@ class ModelUnpacker:
             manifest_raw = zf.read("manifest.json").decode("utf-8")
             manifest = Manifest.from_dict(_json.loads(manifest_raw))
             self.manifest = manifest
+
+            _validate_manifest_layout(manifest)
 
             if prepend_name:
                 extract_dir = target_dir / _validate_name(manifest.name)
