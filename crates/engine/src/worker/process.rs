@@ -1,6 +1,9 @@
 //! Worker process management: child spawn/monitor/respawn, endpoint
 //! construction, and stderr capture/classification for crash diagnostics.
 
+use super::handshake::{
+    await_ready, exited_before_ready_message, line_too_long_message, ReadyOutcome,
+};
 use super::hooks::{execute_hook, policies_from_config};
 use super::launch::{
     ensure_supported_backend, python_launch_spec, rust_launch_spec, PythonWorkerParams,
@@ -1102,61 +1105,55 @@ impl WorkerManager {
 
         // Wait for "ready" signal
         let mut reader = BufReader::new(stdout);
-        let mut ready_line = String::new();
-        let n = match timeout(spec.startup_timeout, reader.read_line(&mut ready_line)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
+        let mut ready_line: Vec<u8> = Vec::new();
+        let context = format!("worker {worker_id} for {model_name} v{version}");
+        let outcome =
+            match await_ready(&mut reader, &mut ready_line, spec.startup_timeout, &context).await {
+                Ok(outcome) => outcome,
+                Err(AppError::InferenceTimeout(_)) => {
+                    let status = self.derive_spawn_failure_status(model_name, version, worker_id);
+                    self.set_version_status(model_name, version, status);
+                    // A replacement that hangs before ready leaves no trace in the
+                    // server log: its stderr is not streamed until the handshake
+                    // succeeds. Kill it first (so the pipe reaches EOF instead of
+                    // waiting out the drain deadline), retain the bounded stderr
+                    // tail, and attach it to the timeout so the operator can see
+                    // where the start got stuck.
+                    let _ = child.start_kill();
+                    let _ = timeout(
+                        Duration::from_secs_f32(model_config.worker_kill_timeout),
+                        child.wait(),
+                    )
+                    .await;
+                    let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
+                    return Err(AppError::InferenceTimeout(startup_timeout_message(
+                        &stderr_tail,
+                        &String::from_utf8_lossy(&ready_line),
+                    )));
+                }
+                Err(e) => {
+                    let status = self.derive_spawn_failure_status(model_name, version, worker_id);
+                    self.set_version_status(model_name, version, status);
+                    return Err(e);
+                }
+            };
+        let startup = match outcome {
+            ReadyOutcome::Ready(startup) => startup,
+            other => {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
                 self.set_version_status(model_name, version, status);
-                return Err(AppError::Io(e));
-            }
-            Err(_) => {
-                let status = self.derive_spawn_failure_status(model_name, version, worker_id);
-                self.set_version_status(model_name, version, status);
-                // A replacement that hangs before ready leaves no trace in the
-                // server log: its stderr is not streamed until the handshake
-                // succeeds. Kill it first (so the pipe reaches EOF instead of
-                // waiting out the drain deadline), retain the bounded stderr
-                // tail, and attach it to the timeout so the operator can see
-                // where the start got stuck.
-                let _ = child.start_kill();
-                let _ = timeout(
-                    Duration::from_secs_f32(model_config.worker_kill_timeout),
-                    child.wait(),
-                )
-                .await;
                 let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
-                return Err(AppError::InferenceTimeout(startup_timeout_message(
-                    &stderr_tail,
-                    &ready_line,
-                )));
+                let msg = match other {
+                    ReadyOutcome::ExitedBeforeReady => exited_before_ready_message(&stderr_tail),
+                    _ => line_too_long_message(&context, &stderr_tail),
+                };
+                return Err(AppError::WorkerCrashed(msg));
             }
         };
-        if n == 0 {
-            let status = self.derive_spawn_failure_status(model_name, version, worker_id);
-            self.set_version_status(model_name, version, status);
-            let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
-            let msg = if stderr_tail.trim().is_empty() {
-                "worker exited before ready".to_string()
-            } else {
-                format!("worker exited before ready: {stderr_tail}")
-            };
-            return Err(AppError::WorkerCrashed(msg));
-        }
+        // `into_inner` drops any stdout bytes the BufReader prefetched past the
+        // ready newline. The drain below only discards stdout, so dropping
+        // noise bytes is equivalent to reading them; the pipe is unaffected.
         let stdout = reader.into_inner();
-
-        let startup = WorkerHandshake::parse(ready_line.trim())
-            .map_err(|e| match e {
-                HandshakeParseError::Json { .. } => AppError::Internal(e.to_string()),
-                _ => AppError::Config(format!(
-                    "worker {} for {} v{}: {}",
-                    worker_id, model_name, version, e
-                )),
-            })
-            .inspect_err(|_| {
-                let status = self.derive_spawn_failure_status(model_name, version, worker_id);
-                self.set_version_status(model_name, version, status);
-            })?;
         if startup.is_legacy() {
             warn!(
                 model = %model_name,

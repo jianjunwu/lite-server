@@ -76,76 +76,165 @@ fn test_force_unload_version_cleans_registry_and_is_idempotent() {
     });
 }
 
-    /// Concurrent handshakes complete out of order, but registration must
-    /// stay index-aligned by worker_id (routing pins by Vec index).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_parallel_startup_preserves_worker_order() {
-        let (wm, registry, repo) = parallel_harness("order", 1, Some(2)).await;
+/// Concurrent handshakes complete out of order, but registration must
+/// stay index-aligned by worker_id (routing pins by Vec index).
+#[cfg(unix)]
+#[tokio::test]
+async fn test_parallel_startup_preserves_worker_order() {
+    let (wm, registry, repo) = parallel_harness("order", 1, Some(2)).await;
 
-        let workers = registry
-            .get("order", Some("1"))
-            .expect("version registered")
-            .workers;
-        assert_eq!(workers.len(), 2);
-        assert_eq!(workers[0].worker_id.as_u32(), 0, "slot 0 must be worker 0");
-        assert_eq!(workers[1].worker_id.as_u32(), 1, "slot 1 must be worker 1");
-        assert_eq!(
-            wm.get_zmq_clients("order", "1").await.map(|c| c.len()),
-            Some(2),
-            "one zmq client per worker, index-aligned"
-        );
+    let workers = registry
+        .get("order", Some("1"))
+        .expect("version registered")
+        .workers;
+    assert_eq!(workers.len(), 2);
+    assert_eq!(workers[0].worker_id.as_u32(), 0, "slot 0 must be worker 0");
+    assert_eq!(workers[1].worker_id.as_u32(), 1, "slot 1 must be worker 1");
+    assert_eq!(
+        wm.get_zmq_clients("order", "1").await.map(|c| c.len()),
+        Some(2),
+        "one zmq client per worker, index-aligned"
+    );
 
-        // Each worker that reached the ready handshake reports one startup
-        // duration sample.
-        let startup_samples = crate::metrics::prometheus::WORKER_STARTUP_DURATION
-            .with_label_values(&["order", "1"])
-            .get_sample_count();
-        assert!(
-            startup_samples >= 2,
-            "both ready workers must record a startup duration, got {startup_samples}"
-        );
+    // Each worker that reached the ready handshake reports one startup
+    // duration sample.
+    let startup_samples = crate::metrics::prometheus::WORKER_STARTUP_DURATION
+        .with_label_values(&["order", "1"])
+        .get_sample_count();
+    assert!(
+        startup_samples >= 2,
+        "both ready workers must record a startup duration, got {startup_samples}"
+    );
 
-        let _ = wm.unload_model("order", Some("1")).await;
-        let _ = std::fs::remove_dir_all(&repo);
+    let _ = wm.unload_model("order", Some("1")).await;
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// A fake worker process that emits a ready handshake and then idles.
+/// Used to drive the load path without a real Python worker.
+#[cfg(unix)]
+struct HandshakeLauncher;
+
+#[cfg(unix)]
+impl crate::worker::launch::WorkerLauncher for HandshakeLauncher {
+    fn command(&self, _spec: &crate::worker::launch::WorkerLaunchSpec) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("printf '%s\\n' '{\"status\":\"ready\",\"worker_id\":0}'; exec sleep 300");
+        cmd
     }
+}
 
-    /// The per-(model, version) lifecycle lock must admit exactly one holder
-    /// at a time, while a different version of the same model stays
-    /// independent.
-    #[tokio::test]
-    async fn lifecycle_lock_serializes_the_same_version_only() {
-        let wm = Arc::new(WorkerManager::new(
-            Arc::new(ModelRegistry::new()),
-            std::path::PathBuf::new(),
-            Arc::new(InferenceQueue::new()),
-            "debug".to_string(),
+/// A version must not be routable (Ready) before its inference queue is
+/// registered: the old no-warmup path marked Ready first and registered
+/// the queue afterwards, so a request in that window answered 503.
+#[cfg(unix)]
+#[tokio::test]
+async fn should_register_queue_before_marking_version_ready() {
+    let repo = std::env::temp_dir().join(format!("lite-server-queue-ready-{}", std::process::id()));
+    let model_dir = repo.join("qr").join("1");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    // The launcher substitutes the process, but load_model still requires
+    // model.py for a Python-backed model.
+    std::fs::write(model_dir.join("model.py"), "# substituted launcher\n").unwrap();
+
+    let registry = Arc::new(ModelRegistry::new());
+    let queue = Arc::new(InferenceQueue::new());
+    let wm = Arc::new(
+        WorkerManager::new(
+            registry.clone(),
+            repo.clone(),
+            queue.clone(),
+            "warn".to_string(),
             Arc::new(CallbackRunner::new()),
-        ));
+        )
+        .with_launcher(Arc::new(HandshakeLauncher)),
+    );
 
-        let guard = wm.lock_lifecycle("m", "1").await;
-        let wm_queued = wm.clone();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let entered_queued = entered.clone();
-        let queued = tokio::spawn(async move {
-            let _guard = wm_queued.lock_lifecycle("m", "1").await;
-            entered_queued.notify_one();
-        });
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    *super::lifecycle_test_hooks::READY_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(super::lifecycle_test_hooks::ReadyHook {
+        model: "qr".to_string(),
+        version: "1".to_string(),
+        reached: reached_tx,
+        release: release_rx,
+    });
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), entered.notified())
-                .await
-                .is_err(),
-            "a second holder entered the same (model, version) critical section"
-        );
+    let config = ModelConfig {
+        startup_timeout: 5.0,
+        worker_kill_timeout: 0.2,
+        ..Default::default()
+    };
+    let load_wm = wm.clone();
+    let load = tokio::spawn(async move { load_wm.load_model("qr", "1", &config).await });
 
-        let _other_version = tokio::time::timeout(Duration::from_secs(1), wm.lock_lifecycle("m", "2"))
+    timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .expect("load never reached the ready transition")
+        .expect("the ready hook was dropped without signalling");
+
+    assert!(
+        queue.has_queue("qr", "1"),
+        "the inference queue must be registered before the version can serve"
+    );
+    assert!(
+        !registry.is_ready("qr", Some("1")),
+        "the version must not be Ready while its queue is still being wired"
+    );
+
+    release_tx.send(()).unwrap();
+    load.await
+        .expect("load task panicked")
+        .expect("load should succeed");
+
+    assert!(
+        registry.is_ready("qr", Some("1")),
+        "the version becomes Ready once the queue exists"
+    );
+    assert!(queue.has_queue("qr", "1"));
+
+    let _ = wm.unload_model("qr", Some("1")).await;
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// The per-(model, version) lifecycle lock must admit exactly one holder
+/// at a time, while a different version of the same model stays
+/// independent.
+#[tokio::test]
+async fn lifecycle_lock_serializes_the_same_version_only() {
+    let wm = Arc::new(WorkerManager::new(
+        Arc::new(ModelRegistry::new()),
+        std::path::PathBuf::new(),
+        Arc::new(InferenceQueue::new()),
+        "debug".to_string(),
+        Arc::new(CallbackRunner::new()),
+    ));
+
+    let guard = wm.lock_lifecycle("m", "1").await;
+    let wm_queued = wm.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_queued = entered.clone();
+    let queued = tokio::spawn(async move {
+        let _guard = wm_queued.lock_lifecycle("m", "1").await;
+        entered_queued.notify_one();
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), entered.notified())
             .await
-            .expect("a different version is a different lifecycle scope");
+            .is_err(),
+        "a second holder entered the same (model, version) critical section"
+    );
 
-        drop(guard);
-        tokio::time::timeout(Duration::from_secs(2), entered.notified())
-            .await
-            .expect("the queued holder must acquire after the first releases");
-        queued.await.unwrap();
-    }
+    let _other_version = tokio::time::timeout(Duration::from_secs(1), wm.lock_lifecycle("m", "2"))
+        .await
+        .expect("a different version is a different lifecycle scope");
+
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("the queued holder must acquire after the first releases");
+    queued.await.unwrap();
+}

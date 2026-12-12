@@ -1,5 +1,6 @@
 pub mod protocol;
 
+mod handshake;
 mod health;
 mod hooks;
 pub mod interpreter;

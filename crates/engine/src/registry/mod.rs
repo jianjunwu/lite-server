@@ -633,22 +633,22 @@ impl ModelRegistry {
         self.ensemble_deps
             .remove(&Self::ensemble_deps_key(model_name, version));
 
-        // Step 1: Remove the version from the model entry
-        let mut should_remove_model = false;
-        {
-            let mut entry = match self.models.get_mut(model_name) {
-                Some(e) => e,
-                None => return Ok(()),
-            };
+        // Remove the version and, in the SAME shard critical section, the
+        // whole model entry when it was the last version. A conditional
+        // atomic deletion closes the old window between observing an empty
+        // entry (lock released) and removing it: a concurrent `register`
+        // inserting a new version there was silently erased.
+        //
+        // The strategy-weight key is dropped alongside the version —
+        // otherwise a dead key lingers in the weights map (a dirty read for
+        // direct weight readers).
+        #[cfg(test)]
+        removal_hook::pause_before_entry_removal(model_name);
+        self.models.remove_if_mut(model_name, |_name, entry| {
             entry.versions.remove(version);
-            // Drop the dead strategy-weight key alongside the version —
-            // otherwise the weights map keeps a stale entry for a version
-            // that no longer exists (a dirty read for direct weight readers).
             entry.weights.remove(version);
-            if entry.versions.is_empty() {
-                should_remove_model = true;
-            }
-        }
+            entry.versions.is_empty()
+        });
 
         // Step 2: Handle active version cleanup (no models lock held)
         let active_version = self.active_versions.get(model_name).map(|r| r.clone());
@@ -683,11 +683,6 @@ impl ModelRegistry {
                     self.active_versions.insert(model_name.to_string(), v);
                 }
             }
-        }
-
-        // Step 3: Remove the model entry entirely if no versions left
-        if should_remove_model {
-            self.models.remove(model_name);
         }
 
         Ok(())
@@ -864,5 +859,39 @@ fn ensure_load_completion_allowed(
     Ok(())
 }
 
+/// Test-only pause point immediately before the atomic conditional delete of
+/// an emptied model entry. A test arms it, registers a new version while
+/// `remove` is parked, and then checks that the new version survived.
+#[cfg(test)]
+mod removal_hook {
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::Mutex;
+
+    /// Armed by one test and matched by model name.
+    pub(super) struct Hook {
+        pub model: String,
+        pub reached: Sender<()>,
+        pub release: Receiver<()>,
+    }
+
+    pub(super) static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub(super) fn pause_before_entry_removal(model: &str) {
+        let hook = {
+            let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(h) if h.model == model => guard.take(),
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            let _ = hook.reached.send(());
+            let _ = hook.release.recv();
+        }
+    }
+}
+
+#[cfg(test)]
+mod removal_concurrency_tests;
 #[cfg(test)]
 mod tests;

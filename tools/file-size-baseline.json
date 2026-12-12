@@ -27,12 +27,12 @@
     },
     "crates/engine/src/worker/lifecycle.rs": {
       "expires": "0.10.0",
-      "lines": 4078,
+      "lines": 4075,
       "owner": "W10"
     },
     "crates/engine/src/worker/process.rs": {
       "expires": "0.10.0",
-      "lines": 2819,
+      "lines": 2807,
       "owner": "W10"
     },
     "crates/transport-grpc/src/grpc/admin.rs": {
