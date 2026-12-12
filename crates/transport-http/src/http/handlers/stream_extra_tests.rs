@@ -52,3 +52,39 @@
         assert_eq!(usage["choices"], serde_json::json!([]));
         assert_eq!(usage["usage"]["total_tokens"], 3);
     }
+
+    #[test]
+    fn b2_ct_normalization_missing_injects_octet_stream() {
+        let mut h = HeaderMap::new();
+        normalize_binary_first_frame_ct(&mut h, "m");
+        assert_eq!(ct_of(&h), "application/octet-stream");
+    }
+
+    #[test]
+    fn b2_ct_normalization_non_json_preserved() {
+        let mut h = ct_map("image/png");
+        normalize_binary_first_frame_ct(&mut h, "m");
+        assert_eq!(ct_of(&h), "image/png", "payload metadata must pass through");
+    }
+
+    #[test]
+    fn b2_ct_normalization_json_rewritten() {
+        for ct in ["application/json", "application/vnd.api+json"] {
+            let mut h = ct_map(ct);
+            normalize_binary_first_frame_ct(&mut h, "m");
+            assert_eq!(
+                ct_of(&h),
+                "application/octet-stream",
+                "JSON CT with a Binary frame is contradictory — frame type wins ({ct})"
+            );
+        }
+    }
+
+    #[test]
+    fn b2_body_kind_from_frame_type() {
+        assert_eq!(FirstFrame::Json("{}".to_string()).body_kind(), "json");
+        assert_eq!(
+            FirstFrame::Raw(bytes::Bytes::from_static(b"\x00")).body_kind(),
+            "raw"
+        );
+    }

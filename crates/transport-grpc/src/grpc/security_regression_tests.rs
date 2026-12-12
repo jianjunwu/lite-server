@@ -333,3 +333,153 @@ async fn should_return_unavailable_and_record_5xx_when_queue_full() {
         "queue-full/load-shedding must carry retry-after metadata"
     );
 }
+
+    // ===== handler tracing span =====
+
+    /// The handler creates an `inference` span whose fields match the HTTP
+    /// info_span! (model/version/request_id). A span-recording Layer is
+    /// set_default on a dedicated thread with its own current_thread runtime —
+    /// block_on polls on the same thread that holds the guard, so span creation
+    /// necessarily goes through that thread's scoped subscriber. tracing-test
+    /// was the suggested approach, but its attribute macro does not inject
+    /// `logs` on this toolchain, so an equivalent approach is used.
+    ///
+    /// Parallel-suite stability: tracing's callsite interest is a process-global
+    /// cache. When only ≤1 dispatch has ever been registered process-wide, the
+    /// `has_just_one` fast path applies — the first thread to execute this
+    /// callsite with NO subscriber (e.g. another parallel test's tokio worker)
+    /// caches the interest as NEVER via NoSubscriber, after which every thread's
+    /// `info_span!` macro short-circuits to `Span::none()` and the scoped
+    /// subscriber is never consulted (this previously caused ~50% false
+    /// negatives in this test). Fix: keep two live dispatches (anchor +
+    /// recorder) so the fast path is permanently disabled — any subsequent
+    /// interest rebuild then includes this test's dispatch (the default Layer
+    /// votes always, and merging differing votes yields at least SOMETIMES), and
+    /// the full rebuild triggered by `Dispatch::new` repairs a cache poisoned
+    /// before the test started. The anchor must outlive join (interest only
+    /// counts live dispatches).
+    #[test]
+    fn should_create_inference_span_with_fields() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::Visit;
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        #[derive(Default)]
+        struct FieldCollector(Vec<(String, String)>);
+        impl Visit for FieldCollector {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .push((field.name().to_string(), format!("{:?}", value)));
+            }
+        }
+
+        type Recorded = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
+        type Declared = Arc<Mutex<Vec<String>>>;
+        struct SpanLayer(Recorded, Declared);
+        impl<S: tracing::Subscriber> Layer<S> for SpanLayer {
+            fn on_new_span(
+                &self,
+                attrs: &tracing::span::Attributes<'_>,
+                _id: &tracing::span::Id,
+                _ctx: Context<'_, S>,
+            ) {
+                let mut collector = FieldCollector::default();
+                attrs.record(&mut collector);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((attrs.metadata().name().to_string(), collector.0));
+                // Declared field names include `Empty` fields (the GenAI usage
+                // slots), which the value visitor never sees.
+                let mut names: Vec<String> = attrs
+                    .metadata()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().to_string())
+                    .collect();
+                self.1.lock().unwrap().append(&mut names);
+            }
+        }
+
+        let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_thread = recorded.clone();
+        let declared: Declared = Arc::new(Mutex::new(Vec::new()));
+        let declared_thread = declared.clone();
+        // See the doc comment above: both dispatches are registered before the
+        // handler runs, ensuring `has_just_one` is false and the cache has been
+        // rebuilt with this test's always vote.
+        let _anchor = tracing::Dispatch::new(tracing_subscriber::registry().with(SpanLayer(
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        )));
+        let recording = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(SpanLayer(recorded_thread, declared_thread)),
+        );
+        testkit::test_tracing::ensure_always_on_subscriber();
+        let handle = std::thread::spawn(move || {
+            let _guard = tracing::dispatcher::set_default(&recording);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let service = build_service(
+                    Arc::new(ModelRegistry::new()),
+                    Arc::new(InferenceQueue::new()),
+                );
+                let mut req = infer_request("span_404", "");
+                req.metadata_mut()
+                    .insert("x-client-request-id", "span-rid".parse().unwrap());
+                let _ = service.infer(req).await;
+            });
+        });
+        handle.join().expect("span test thread must not panic");
+
+        let spans = recorded.lock().unwrap();
+        let inference = spans
+            .iter()
+            .find(|(name, _)| name == "inference")
+            .expect("inference span must be created");
+        let field = |key: &str| -> String {
+            inference
+                .1
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            field("model").contains("span_404"),
+            "span model field: {:?}",
+            inference.1
+        );
+        assert!(
+            field("request_id").contains("span-rid"),
+            "span request_id field: {:?}",
+            inference.1
+        );
+        // OTel GenAI semconv attributes (same keys as the HTTP inference
+        // span): operation, models, and the two usage slots.
+        assert!(
+            field("gen_ai.operation.name").contains("infer"),
+            "span gen_ai.operation.name field: {:?}",
+            inference.1
+        );
+        assert!(
+            field("gen_ai.request.model").contains("span_404"),
+            "span gen_ai.request.model field: {:?}",
+            inference.1
+        );
+        assert!(
+            field("gen_ai.response.model").contains("auto"),
+            "span gen_ai.response.model field: {:?}",
+            inference.1
+        );
+        let names = declared.lock().unwrap();
+        for key in ["gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"] {
+            assert!(
+                names.iter().any(|n| n == key),
+                "span must declare {key}: {names:?}"
+            );
+        }
+    }

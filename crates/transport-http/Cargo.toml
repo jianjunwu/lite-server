@@ -28,6 +28,9 @@ tower-service = "0.3"
 tower-http = { version = "0.6", features = ["compression-gzip", "timeout"] }
 form_urlencoded = "1.2"
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
+# /metrics gzip responses. Already in the dependency tree via tower-http's
+# compression-gzip feature, so this adds no new transitive crates.
+flate2 = "1"
 
 # async runtime / io
 tokio = { workspace = true }

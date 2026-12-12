@@ -4503,6 +4503,7 @@ dependencies = [
  "codec-openai",
  "dashmap",
  "engine",
+ "flate2",
  "form_urlencoded",
  "futures",
  "http",

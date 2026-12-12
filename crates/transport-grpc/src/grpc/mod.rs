@@ -231,6 +231,13 @@ impl LiteServer for GrpcService {
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            // Usage is recorded when the worker reports exact counts.
+            "gen_ai.operation.name" = "infer",
+            "gen_ai.request.model" = %model_label,
+            "gen_ai.response.model" = %span_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
             worker_id = tracing::field::Empty,
             attempt = tracing::field::Empty,
             // Recorded by canary_pin when a canary pin hits.
@@ -268,6 +275,7 @@ impl LiteServer for GrpcService {
                 .map(|r| r.get_ref().status_code)
                 .unwrap_or(0);
             record_grpc_request_end(
+                "Infer",
                 &model_label,
                 &version_label,
                 registered,
@@ -323,6 +331,13 @@ impl LiteServer for GrpcService {
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            // Usage is recorded when the worker reports exact counts.
+            "gen_ai.operation.name" = "infer",
+            "gen_ai.request.model" = %model_label,
+            "gen_ai.response.model" = %span_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
             worker_id = tracing::field::Empty,
             attempt = tracing::field::Empty,
             // Recorded by canary_pin when a canary pin hits.
@@ -369,6 +384,7 @@ impl LiteServer for GrpcService {
                 })
                 .unwrap_or(0);
             record_grpc_request_end(
+                "BatchInfer",
                 &model_label,
                 &version_label,
                 registered,
@@ -438,6 +454,12 @@ impl LiteServer for GrpcService {
             span_id = tracing::field::Empty,
             body_bytes,
             body_kind,
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            "gen_ai.operation.name" = "stream",
+            "gen_ai.request.model" = %model_label,
+            "gen_ai.response.model" = %span_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
             // Recorded inside the forward task (one span covers open→stream→close).
             stream_id = tracing::field::Empty,
         );
@@ -484,6 +506,11 @@ impl LiteServer for GrpcService {
                 grpc_code_to_status_family(s.code()),
                 start.elapsed().as_secs_f64(),
                 crate::grpc::error::grpc_stream_reject_reason(s.code()),
+            );
+            crate::metrics::prometheus::record_grpc_route(
+                "StreamInfer",
+                crate::grpc::error::grpc_code_label(s.code()),
+                start.elapsed().as_secs_f64(),
             );
         }
         echo_grpc_response_headers(result, &request_id, start)
@@ -545,6 +572,12 @@ impl LiteServer for GrpcService {
             span_id = tracing::field::Empty,
             body_bytes,
             body_kind,
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            "gen_ai.operation.name" = "stream",
+            "gen_ai.request.model" = %model_label,
+            "gen_ai.response.model" = %span_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
             // Recorded inside the forward task (one span covers open→stream→close).
             stream_id = tracing::field::Empty,
         );
@@ -591,6 +624,11 @@ impl LiteServer for GrpcService {
                 grpc_code_to_status_family(s.code()),
                 start.elapsed().as_secs_f64(),
                 crate::grpc::error::grpc_stream_reject_reason(s.code()),
+            );
+            crate::metrics::prometheus::record_grpc_route(
+                "DecoupledInfer",
+                crate::grpc::error::grpc_code_label(s.code()),
+                start.elapsed().as_secs_f64(),
             );
         }
         echo_grpc_response_headers(result, &request_id, start)
@@ -653,6 +691,11 @@ impl LiteServer for GrpcService {
                 grpc_code_to_status_family(s.code()),
                 start.elapsed().as_secs_f64(),
                 crate::grpc::error::grpc_stream_reject_reason(s.code()),
+            );
+            crate::metrics::prometheus::record_grpc_route(
+                "BidiStream",
+                crate::grpc::error::grpc_code_label(s.code()),
+                start.elapsed().as_secs_f64(),
             );
         }
         echo_grpc_response_headers(result, &request_id, start)
@@ -2168,118 +2211,6 @@ mod request_metrics_tests {
         assert!(
             md.get("x-processing-time-ms").is_some(),
             "x-processing-time-ms must be present on the error path"
-        );
-    }
-
-    // ===== handler tracing span =====
-
-    /// The handler creates an `inference` span whose fields match the HTTP
-    /// info_span! (model/version/request_id). A span-recording Layer is
-    /// set_default on a dedicated thread with its own current_thread runtime —
-    /// block_on polls on the same thread that holds the guard, so span creation
-    /// necessarily goes through that thread's scoped subscriber. tracing-test
-    /// was the suggested approach, but its attribute macro does not inject
-    /// `logs` on this toolchain, so an equivalent approach is used.
-    ///
-    /// Parallel-suite stability: tracing's callsite interest is a process-global
-    /// cache. When only ≤1 dispatch has ever been registered process-wide, the
-    /// `has_just_one` fast path applies — the first thread to execute this
-    /// callsite with NO subscriber (e.g. another parallel test's tokio worker)
-    /// caches the interest as NEVER via NoSubscriber, after which every thread's
-    /// `info_span!` macro short-circuits to `Span::none()` and the scoped
-    /// subscriber is never consulted (this previously caused ~50% false
-    /// negatives in this test). Fix: keep two live dispatches (anchor +
-    /// recorder) so the fast path is permanently disabled — any subsequent
-    /// interest rebuild then includes this test's dispatch (the default Layer
-    /// votes always, and merging differing votes yields at least SOMETIMES), and
-    /// the full rebuild triggered by `Dispatch::new` repairs a cache poisoned
-    /// before the test started. The anchor must outlive join (interest only
-    /// counts live dispatches).
-    #[test]
-    fn should_create_inference_span_with_fields() {
-        use std::sync::{Arc, Mutex};
-        use tracing::field::Visit;
-        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-        #[derive(Default)]
-        struct FieldCollector(Vec<(String, String)>);
-        impl Visit for FieldCollector {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0
-                    .push((field.name().to_string(), format!("{:?}", value)));
-            }
-        }
-
-        type Recorded = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
-        struct SpanLayer(Recorded);
-        impl<S: tracing::Subscriber> Layer<S> for SpanLayer {
-            fn on_new_span(
-                &self,
-                attrs: &tracing::span::Attributes<'_>,
-                _id: &tracing::span::Id,
-                _ctx: Context<'_, S>,
-            ) {
-                let mut collector = FieldCollector::default();
-                attrs.record(&mut collector);
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((attrs.metadata().name().to_string(), collector.0));
-            }
-        }
-
-        let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
-        let recorded_thread = recorded.clone();
-        // See the doc comment above: both dispatches are registered before the
-        // handler runs, ensuring `has_just_one` is false and the cache has been
-        // rebuilt with this test's always vote.
-        let _anchor = tracing::Dispatch::new(
-            tracing_subscriber::registry().with(SpanLayer(Arc::new(Mutex::new(Vec::new())))),
-        );
-        let recording =
-            tracing::Dispatch::new(tracing_subscriber::registry().with(SpanLayer(recorded_thread)));
-        testkit::test_tracing::ensure_always_on_subscriber();
-        let handle = std::thread::spawn(move || {
-            let _guard = tracing::dispatcher::set_default(&recording);
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let service = build_service(
-                    Arc::new(ModelRegistry::new()),
-                    Arc::new(InferenceQueue::new()),
-                );
-                let mut req = infer_request("span_404", "");
-                req.metadata_mut()
-                    .insert("x-client-request-id", "span-rid".parse().unwrap());
-                let _ = service.infer(req).await;
-            });
-        });
-        handle.join().expect("span test thread must not panic");
-
-        let spans = recorded.lock().unwrap();
-        let inference = spans
-            .iter()
-            .find(|(name, _)| name == "inference")
-            .expect("inference span must be created");
-        let field = |key: &str| -> String {
-            inference
-                .1
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default()
-        };
-        assert!(
-            field("model").contains("span_404"),
-            "span model field: {:?}",
-            inference.1
-        );
-        assert!(
-            field("request_id").contains("span-rid"),
-            "span request_id field: {:?}",
-            inference.1
         );
     }
 

@@ -801,6 +801,47 @@ async fn test_observability_middleware_sets_headers() {
     );
 }
 
+/// Every response goes through the outermost middleware, which records the
+/// route-level RED counter under the bounded template (never the raw
+/// model/version path).
+#[tokio::test]
+async fn test_observability_middleware_records_route_metrics() {
+    let template = "/v2/models/{model}/versions/{version}/infer";
+    let counter = || {
+        crate::metrics::prometheus::HTTP_ROUTE_REQUESTS_TOTAL
+            .with_label_values(&[template, "GET", "200"])
+    };
+    let before = counter().get();
+    let app = axum::Router::new()
+        .route(
+            "/v2/models/demo/versions/1/infer",
+            axum::routing::get(|| async { "ok" }),
+        )
+        .layer(axum::middleware::from_fn(observability_middleware));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v2/models/demo/versions/1/infer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        counter().get() >= before + 1.0,
+        "the route template counter must advance for a served request"
+    );
+    // The raw path with the concrete model/version must not become a series.
+    let out = crate::metrics::prometheus::gather_metrics();
+    assert!(
+        !out.contains("route=\"/v2/models/demo/versions/1/infer\""),
+        "raw paths must never reach a label value"
+    );
+}
+
 #[tokio::test]
 async fn test_x_client_request_id_propagation() {
     let app = axum::Router::new()

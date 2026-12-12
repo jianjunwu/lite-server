@@ -14,6 +14,14 @@ pub(super) fn inference_span(
         version = version.unwrap_or("auto"),
         request_id = %request_id,
         route = %route,
+        // OTel GenAI semconv (development stability; names live in
+        // engine::telemetry::genai_attrs). Usage is recorded by the handler
+        // when the worker reports exact counts.
+        "gen_ai.operation.name" = "infer",
+        "gen_ai.request.model" = %model,
+        "gen_ai.response.model" = version.unwrap_or("auto"),
+        "gen_ai.usage.input_tokens" = tracing::field::Empty,
+        "gen_ai.usage.output_tokens" = tracing::field::Empty,
         pinned_version = tracing::field::Empty,
         body_bytes = tracing::field::Empty,
         body_kind = tracing::field::Empty,

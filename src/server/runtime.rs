@@ -95,6 +95,7 @@ impl LiteServer {
         .with_custom_metrics(config.features.custom_metrics)
         .with_model_defaults(config.model_defaults.clone())
         .with_stream_channel_size(config.server.stream_channel_size)
+        .with_readiness_policy(config.health.readiness_policy)
         .with_ensemble_plans(ensemble_plans);
         if let Some(capacity) = streaming_capacity {
             wm = wm.with_streaming_capacity(capacity);

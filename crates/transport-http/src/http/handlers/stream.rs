@@ -1083,6 +1083,11 @@ async fn sse_infer_impl(
         // Per-stream chunk count (a close-log field, reported by the single
         // finalizer; not a metric).
         let mut chunks: u64 = 0;
+        // TPOT inputs: first-chunk latency and the exact output count from the
+        // terminal Done frame (both absent until observed; the funnel derives
+        // TPOT only when both are known).
+        let mut ttft_secs: Option<f64> = None;
+        let mut output_tokens: Option<u64> = None;
         // A typed chat stream that already emitted an in-band error must not
         // append a synthesized finish chunk or `[DONE]`.
         let mut chat_failed = false;
@@ -1194,7 +1199,9 @@ async fn sse_infer_impl(
                     chunks += 1;
                     if stream_metrics {
                         if first_chunk {
-                            prometheus::record_stream_ttft(&model_name, &resolved_version, "sse", open_time.elapsed().as_secs_f64());
+                            let ttft = open_time.elapsed().as_secs_f64();
+                            ttft_secs = Some(ttft);
+                            prometheus::record_stream_ttft(&model_name, &resolved_version, "sse", ttft);
                             first_chunk = false;
                         } else {
                             prometheus::record_stream_tbt(&model_name, &resolved_version, "sse", last_chunk_time.elapsed().as_secs_f64());
@@ -1306,6 +1313,12 @@ async fn sse_infer_impl(
                         None
                     } else {
                         prometheus::record_worker_metrics(&model_name, &resolved_version, done.metrics.as_ref());
+                        output_tokens = done
+                            .metrics
+                            .as_ref()
+                            .and_then(|m| m.output_tokens)
+                            .filter(|n| *n > 0)
+                            .map(|n| n as u64);
                         // Task D: terminal Done frame → InferenceResponse.
                         crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
                         // A non-empty pending tail here means the worker truncated
@@ -1407,6 +1420,8 @@ async fn sse_infer_impl(
             stream_metrics,
             output_bytes,
             chunks,
+            ttft_secs,
+            output_tokens,
         );
         // The streaming step's latency, measured at stream close.
         if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
@@ -1438,6 +1453,8 @@ async fn sse_infer_impl(
                 stream_metrics,
                 0,
                 0,
+                None,
+                None,
             );
             panic_cancel
                 .cancel(&panic_stream_id, panic_broadcast)
@@ -2717,6 +2734,10 @@ async fn handle_ws_stream(
         // Per-stream chunk count (a close-log field, reported by the single
         // finalizer; not a metric).
         let mut chunks: u64 = 0;
+        // TPOT inputs (see the SSE loop): first-chunk latency and the exact
+        // output count from the terminal Done frame.
+        let mut ttft_secs: Option<f64> = None;
+        let mut output_tokens: Option<u64> = None;
         // Server-initiated Ping keepalive ticker. interval_at delays the
         // first tick by one interval (tokio::time::interval fires immediately
         // otherwise, which would Ping on stream open). None = off (arm pends).
@@ -2830,7 +2851,9 @@ async fn handle_ws_stream(
                     chunks += 1;
                     if stream_metrics {
                         if first_chunk {
-                            prometheus::record_stream_ttft(&model_name, &resolved_version, "websocket", open_time.elapsed().as_secs_f64());
+                            let ttft = open_time.elapsed().as_secs_f64();
+                            ttft_secs = Some(ttft);
+                            prometheus::record_stream_ttft(&model_name, &resolved_version, "websocket", ttft);
                             first_chunk = false;
                         } else {
                             prometheus::record_stream_tbt(&model_name, &resolved_version, "websocket", last_chunk_time.elapsed().as_secs_f64());
@@ -2854,6 +2877,12 @@ async fn handle_ws_stream(
                 }
                 Some(pb::stream_response::Payload::Done(done)) => {
                     prometheus::record_worker_metrics(&model_name, &resolved_version, done.metrics.as_ref());
+                    output_tokens = done
+                        .metrics
+                        .as_ref()
+                        .and_then(|m| m.output_tokens)
+                        .filter(|n| *n > 0)
+                        .map(|n| n as u64);
                     // Task D: terminal Done frame → InferenceResponse.
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
                     match render_ws_frame(ws_protocol, ws_codec.stream_frames().end()) {
@@ -2915,6 +2944,8 @@ async fn handle_ws_stream(
             stream_metrics,
             output_bytes,
             chunks,
+            ttft_secs,
+            output_tokens,
         );
         // The streaming step's latency, measured at stream close.
         if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
@@ -2941,6 +2972,7 @@ async fn handle_ws_stream(
             // Writer panicked — still clean up the reader and worker. The
             // panic is recorded by the outer layer (Ok/Err are mutually
             // exclusive, preserving exactly-once).
+            prometheus::record_panic("ws_writer");
             prometheus::record_stream_terminal(
                 &panic_metrics_model,
                 &panic_metrics_version,
@@ -2952,6 +2984,8 @@ async fn handle_ws_stream(
                 stream_metrics,
                 0,
                 0,
+                None,
+                None,
             );
             drop(gone_tx);
             // Chain teardown broadcasts over every streaming step's
@@ -5346,42 +5380,6 @@ mod tests {
         h.get(axum::http::header::CONTENT_TYPE)
             .map(|v| v.to_str().unwrap_or("").to_string())
             .unwrap_or_default()
-    }
-
-    #[test]
-    fn b2_ct_normalization_missing_injects_octet_stream() {
-        let mut h = HeaderMap::new();
-        normalize_binary_first_frame_ct(&mut h, "m");
-        assert_eq!(ct_of(&h), "application/octet-stream");
-    }
-
-    #[test]
-    fn b2_ct_normalization_non_json_preserved() {
-        let mut h = ct_map("image/png");
-        normalize_binary_first_frame_ct(&mut h, "m");
-        assert_eq!(ct_of(&h), "image/png", "payload metadata must pass through");
-    }
-
-    #[test]
-    fn b2_ct_normalization_json_rewritten() {
-        for ct in ["application/json", "application/vnd.api+json"] {
-            let mut h = ct_map(ct);
-            normalize_binary_first_frame_ct(&mut h, "m");
-            assert_eq!(
-                ct_of(&h),
-                "application/octet-stream",
-                "JSON CT with a Binary frame is contradictory — frame type wins ({ct})"
-            );
-        }
-    }
-
-    #[test]
-    fn b2_body_kind_from_frame_type() {
-        assert_eq!(FirstFrame::Json("{}".to_string()).body_kind(), "json");
-        assert_eq!(
-            FirstFrame::Raw(bytes::Bytes::from_static(b"\x00")).body_kind(),
-            "raw"
-        );
     }
 
     // ===== HTTP streaming request-level counts + cancellation counts + per-worker dispatch =====

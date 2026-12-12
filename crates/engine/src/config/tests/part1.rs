@@ -340,6 +340,35 @@ fn alerts_config_defaults_match_legacy_hardcoded() {
     assert_eq!(cfg.alerts.queue_depth_critical, 500);
     assert_eq!(cfg.alerts.p99_ms_warning, 500.0);
     assert_eq!(cfg.alerts.p99_ms_critical, 2000.0);
+    // New rules ship with non-zero thresholds except the optional memory /
+    // stream-latency rules, whose 0 default means "disabled".
+    assert_eq!(cfg.alerts.error_ratio_warning, 0.05);
+    assert_eq!(cfg.alerts.error_ratio_critical, 0.2);
+    assert!(cfg.alerts.retries_per_s_warning > 0.0);
+    assert!(cfg.alerts.ejections_per_s_warning > 0.0);
+    assert!(cfg.alerts.stream_errors_per_s_warning > 0.0);
+    assert!(cfg.alerts.warmup_failures_per_s_warning > 0.0);
+    assert!(cfg.alerts.load_failures_per_s_warning > 0.0);
+    assert!(cfg.alerts.respawn_failures_per_s_warning > 0.0);
+    assert_eq!(cfg.alerts.worker_rss_mb_warning, 0.0);
+    assert_eq!(cfg.alerts.worker_rss_mb_critical, 0.0);
+    assert_eq!(cfg.alerts.ttft_p99_ms_warning, 0.0);
+    assert_eq!(cfg.alerts.ttft_p99_ms_critical, 0.0);
+    assert_eq!(cfg.alerts.tbt_p99_ms_warning, 0.0);
+    assert_eq!(cfg.alerts.tbt_p99_ms_critical, 0.0);
+}
+
+#[test]
+fn alerts_config_parses_expanded_thresholds() {
+    let cfg: Config = serde_yaml::from_str(
+        "alerts:\n  error_ratio_critical: 0.5\n  worker_rss_mb_warning: 2048\n  ttft_p99_ms_critical: 9000\n",
+    )
+    .expect("expanded alerts section must parse");
+    assert_eq!(cfg.alerts.error_ratio_critical, 0.5);
+    assert_eq!(cfg.alerts.worker_rss_mb_warning, 2048.0);
+    assert_eq!(cfg.alerts.ttft_p99_ms_critical, 9000.0);
+    // Unspecified thresholds keep their defaults.
+    assert_eq!(cfg.alerts.error_ratio_warning, 0.05);
 }
 
 /// `max_request_body_bytes: 0` rejects EVERY request body (HTTP 413
@@ -869,6 +898,7 @@ fn overridden_paths_cover_every_override_kind() {
         threads: Some(4),
         timeout: Some(10.0),
         log_level: Some("debug".to_string()),
+        log_format: Some("json".to_string()),
         log_info_output: Some("/tmp/i.log".to_string()),
         log_error_output: Some("/tmp/e.log".to_string()),
         log_rotation: Some("daily".to_string()),
@@ -894,6 +924,7 @@ fn overridden_paths_cover_every_override_kind() {
         "server.threads",
         "server.timeout",
         "logging.level",
+        "logging.format",
         "logging.info_output",
         "logging.error_output",
         "logging.rotation",
@@ -910,7 +941,7 @@ fn overridden_paths_cover_every_override_kind() {
     ] {
         assert!(paths.contains(expected), "missing cli path {expected}");
     }
-    assert_eq!(paths.len(), 19);
+    assert_eq!(paths.len(), 20);
 }
 
 #[test]

@@ -75,3 +75,37 @@ fn test_force_unload_version_cleans_registry_and_is_idempotent() {
         wm.force_unload_version("m", "1").await.unwrap();
     });
 }
+
+    /// Concurrent handshakes complete out of order, but registration must
+    /// stay index-aligned by worker_id (routing pins by Vec index).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_parallel_startup_preserves_worker_order() {
+        let (wm, registry, repo) = parallel_harness("order", 1, Some(2)).await;
+
+        let workers = registry
+            .get("order", Some("1"))
+            .expect("version registered")
+            .workers;
+        assert_eq!(workers.len(), 2);
+        assert_eq!(workers[0].worker_id.as_u32(), 0, "slot 0 must be worker 0");
+        assert_eq!(workers[1].worker_id.as_u32(), 1, "slot 1 must be worker 1");
+        assert_eq!(
+            wm.get_zmq_clients("order", "1").await.map(|c| c.len()),
+            Some(2),
+            "one zmq client per worker, index-aligned"
+        );
+
+        // Each worker that reached the ready handshake reports one startup
+        // duration sample.
+        let startup_samples = crate::metrics::prometheus::WORKER_STARTUP_DURATION
+            .with_label_values(&["order", "1"])
+            .get_sample_count();
+        assert!(
+            startup_samples >= 2,
+            "both ready workers must record a startup duration, got {startup_samples}"
+        );
+
+        let _ = wm.unload_model("order", Some("1")).await;
+        let _ = std::fs::remove_dir_all(&repo);
+    }

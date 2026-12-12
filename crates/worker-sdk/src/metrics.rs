@@ -60,6 +60,15 @@ struct MetricsState {
     specs: Vec<(String, MetricKind)>,
     values: Vec<Option<f64>>,
     tokens: u64,
+    /// Latest exact input token count; `None` means the model did not report
+    /// it, which must survive to the wire as absent.
+    input_tokens: Option<u64>,
+    /// Accumulated exact output token count; the latest report adds to it, so
+    /// a streaming model can report per chunk and the Done frame carries the
+    /// total. `None` means nothing was reported.
+    output_tokens: Option<u64>,
+    /// Latest model-reported KV-cache utilization in [0, 1].
+    kv_cache_utilization: Option<f32>,
     /// Latest reading per (device, accel); a `BTreeMap` so the wire order is
     /// deterministic regardless of report order.
     accelerator: BTreeMap<(String, String), AcceleratorReading>,
@@ -72,6 +81,12 @@ pub struct MetricsSnapshot {
     pub counters: Vec<(u32, f64)>,
     pub histograms: Vec<(u32, f64)>,
     pub tokens_generated: u64,
+    /// Exact input token count, when the model reported it.
+    pub input_tokens: Option<u64>,
+    /// Exact output token count, when the model reported it.
+    pub output_tokens: Option<u64>,
+    /// Model-reported KV-cache utilization in [0, 1], when reported.
+    pub kv_cache_utilization: Option<f32>,
     /// Latest reading per (device, accel), in deterministic (device, accel)
     /// order.
     pub accelerator: Vec<AcceleratorReading>,
@@ -83,6 +98,9 @@ impl MetricsSnapshot {
             && self.counters.is_empty()
             && self.histograms.is_empty()
             && self.tokens_generated == 0
+            && self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.kv_cache_utilization.is_none()
             && self.accelerator.is_empty()
     }
 }
@@ -128,6 +146,39 @@ impl MetricsHandle {
         state.tokens += count;
     }
 
+    /// Report exact token usage for the current request, mirroring Python.
+    ///
+    /// `input_tokens` keeps the latest value (models report it once per
+    /// request); `output_tokens` accumulates, so per-chunk reports add up to
+    /// the stream total. `None` leaves the slot unchanged, and absence is
+    /// preserved on the wire as "not reported" rather than a fabricated zero.
+    pub fn report_token_usage(&self, input_tokens: Option<u64>, output_tokens: Option<u64>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(input) = input_tokens {
+            state.input_tokens = Some(input);
+        }
+        if let Some(output) = output_tokens {
+            let total = state.output_tokens.unwrap_or(0).saturating_add(output);
+            state.output_tokens = Some(total);
+        }
+    }
+
+    /// Report the latest KV-cache utilization, clamped to [0, 1].
+    ///
+    /// Device-scoped like accelerator readings: the latest value rides the
+    /// next response's metrics and is drained then. `None` and NaN are
+    /// ignored.
+    pub fn report_kv_cache_utilization(&self, utilization: Option<f32>) {
+        let Some(value) = utilization else {
+            return;
+        };
+        if value.is_nan() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.kv_cache_utilization = Some(value.clamp(0.0, 1.0));
+    }
+
     /// Buffer the latest reading for its (device, accel) pair; the reading
     /// rides the next response's metrics. New pairs beyond
     /// [`MAX_ACCELERATOR_DEVICES`] are dropped (Python parity), while an
@@ -164,6 +215,9 @@ impl MetricsHandle {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut snapshot = MetricsSnapshot {
             tokens_generated: 0,
+            input_tokens: state.input_tokens.take(),
+            output_tokens: state.output_tokens.take(),
+            kv_cache_utilization: state.kv_cache_utilization.take(),
             accelerator: std::mem::take(&mut state.accelerator)
                 .into_values()
                 .collect(),
@@ -315,5 +369,63 @@ mod tests {
             .expect("dev-0 retained");
         assert_eq!(dev0.utilization_percent, Some(99.0));
         assert!(snapshot.accelerator.iter().all(|r| r.device != "dev-new"));
+    }
+
+    #[test]
+    fn exact_token_usage_keeps_input_latest_accumulates_output_and_drains() {
+        let metrics = MetricsHandle::new();
+        assert!(metrics.snapshot().is_empty());
+
+        metrics.report_token_usage(Some(7), Some(11));
+        metrics.report_token_usage(None, Some(4)); // output accumulates
+        metrics.report_token_usage(Some(9), None); // input keeps latest
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.input_tokens, Some(9));
+        assert_eq!(snapshot.output_tokens, Some(15));
+        assert!(
+            !snapshot.is_empty(),
+            "token usage makes the snapshot non-empty"
+        );
+
+        let drained = metrics.snapshot();
+        assert_eq!(drained.input_tokens, None);
+        assert_eq!(drained.output_tokens, None);
+        assert!(drained.is_empty(), "token usage is drained per snapshot");
+    }
+
+    #[test]
+    fn zero_output_tokens_is_presence_not_absence() {
+        let metrics = MetricsHandle::new();
+        metrics.report_token_usage(None, Some(0));
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.output_tokens, Some(0));
+        assert!(!snapshot.is_empty(), "a reported zero is still reported");
+    }
+
+    #[test]
+    fn kv_cache_utilization_is_clamped_and_none_or_nan_is_ignored() {
+        let metrics = MetricsHandle::new();
+        metrics.report_kv_cache_utilization(Some(1.5));
+        assert_eq!(metrics.snapshot().kv_cache_utilization, Some(1.0));
+
+        metrics.report_kv_cache_utilization(Some(-0.25));
+        assert_eq!(metrics.snapshot().kv_cache_utilization, Some(0.0));
+
+        metrics.report_kv_cache_utilization(None);
+        metrics.report_kv_cache_utilization(Some(f32::NAN));
+        assert!(metrics.snapshot().is_empty());
+    }
+
+    #[test]
+    fn kv_cache_utilization_is_latest_value_and_drains() {
+        let metrics = MetricsHandle::new();
+        metrics.report_kv_cache_utilization(Some(0.25));
+        metrics.report_kv_cache_utilization(Some(0.75));
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.kv_cache_utilization, Some(0.75));
+        assert_eq!(metrics.snapshot().kv_cache_utilization, None);
     }
 }

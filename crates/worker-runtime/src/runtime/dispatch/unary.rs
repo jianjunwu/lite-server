@@ -88,9 +88,13 @@ impl<B: Backend> RuntimeState<B> {
         let response = match operation {
             "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
                 Ok(request) => adapter.chat(request, &ctx).await.and_then(|response| {
-                    serde_json::to_vec(&response).map_err(|error| {
-                        BackendError::internal(format!("serialize chat response: {error}"))
-                    })
+                    encode_with_usage(
+                        &ctx,
+                        &response,
+                        response.usage.map(|usage| usage.prompt_tokens),
+                        response.usage.map(|usage| usage.completion_tokens),
+                        "chat",
+                    )
                 }),
                 Err(error) => Err(invalid(error)),
             },
@@ -99,11 +103,13 @@ impl<B: Backend> RuntimeState<B> {
                     .completion(request, &ctx)
                     .await
                     .and_then(|response| {
-                        serde_json::to_vec(&response).map_err(|error| {
-                            BackendError::internal(format!(
-                                "serialize completion response: {error}"
-                            ))
-                        })
+                        encode_with_usage(
+                            &ctx,
+                            &response,
+                            response.usage.map(|usage| usage.prompt_tokens),
+                            response.usage.map(|usage| usage.completion_tokens),
+                            "completion",
+                        )
                     }),
                 Err(error) => Err(invalid(error)),
             },
@@ -112,9 +118,13 @@ impl<B: Backend> RuntimeState<B> {
                     .embeddings(request, &ctx)
                     .await
                     .and_then(|response| {
-                        serde_json::to_vec(&response).map_err(|error| {
-                            BackendError::internal(format!("serialize embedding response: {error}"))
-                        })
+                        encode_with_usage(
+                            &ctx,
+                            &response,
+                            response.usage.map(|usage| usage.prompt_tokens),
+                            None,
+                            "embedding",
+                        )
                     }),
                 Err(error) => Err(invalid(error)),
             },
@@ -124,7 +134,7 @@ impl<B: Backend> RuntimeState<B> {
             Ok(bytes) => ok_response(
                 uid,
                 worker_sdk::wire::WorkerResponse::new(Bytes::from(bytes), 200),
-                None,
+                pb_metrics(&self.metrics),
             ),
             Err(error) => error_response(uid, &error),
         }
@@ -363,6 +373,27 @@ fn server_proxy(
         None => worker_sdk::server_proxy::ServerProxy::unavailable(),
     };
     proxy.for_model(config.model.clone(), config.version.clone())
+}
+
+/// Serialize a typed OpenAI response and mirror its exact token usage into
+/// the shared metrics channel, so the core can record model-reported counts
+/// instead of estimates. Reporting after a successful encode keeps a failed
+/// response from leaving usage buffered for the next request. Python's chat
+/// adapters report usage at the same assembly point.
+fn encode_with_usage<T: serde::Serialize>(
+    ctx: &RequestContext,
+    response: &T,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+    label: &str,
+) -> Result<Vec<u8>, BackendError> {
+    let bytes = serde_json::to_vec(response)
+        .map_err(|error| BackendError::internal(format!("serialize {label} response: {error}")))?;
+    ctx.metrics.report_token_usage(
+        prompt_tokens.map(u64::from),
+        completion_tokens.map(u64::from),
+    );
+    Ok(bytes)
 }
 
 #[cfg(test)]

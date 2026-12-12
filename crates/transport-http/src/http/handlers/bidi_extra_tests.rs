@@ -178,3 +178,53 @@
             }
         })
     }
+
+    #[test]
+    fn bidi_is_json_missing_ct_is_true() {
+        assert!(bidi_initial_data_is_json(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn bidi_is_json_framing_ct_is_true() {
+        assert!(bidi_initial_data_is_json(&ct_header(
+            "application/x-lite-bidi"
+        )));
+    }
+
+    #[test]
+    fn bidi_is_json_framing_ct_with_params_is_true() {
+        assert!(bidi_initial_data_is_json(&ct_header(
+            "application/x-lite-bidi; charset=utf-8"
+        )));
+    }
+
+    #[test]
+    fn bidi_is_json_application_json_is_true() {
+        assert!(bidi_initial_data_is_json(&ct_header("application/json")));
+    }
+
+    #[test]
+    fn bidi_is_json_suffix_json_is_true() {
+        assert!(bidi_initial_data_is_json(&ct_header(
+            "application/vnd.api+json"
+        )));
+    }
+
+    #[test]
+    fn bidi_is_json_image_png_is_false() {
+        assert!(!bidi_initial_data_is_json(&ct_header("image/png")));
+    }
+
+    #[test]
+    fn bidi_is_json_octet_stream_is_false() {
+        assert!(!bidi_initial_data_is_json(&ct_header(
+            "application/octet-stream"
+        )));
+    }
+
+    #[test]
+    fn bidi_is_json_malformed_ct_is_false() {
+        assert!(!bidi_initial_data_is_json(&ct_header(
+            "not-a-valid/content-type!!!"
+        )));
+    }

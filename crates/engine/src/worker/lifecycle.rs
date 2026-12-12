@@ -269,6 +269,9 @@ impl WorkerManager {
             }),
         }?;
 
+        // Startup duration is measured from process spawn to the ready
+        // handshake, so it reflects what an operator waits for.
+        let startup_started = std::time::Instant::now();
         let child = self.launcher.command(&spec)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -360,6 +363,12 @@ impl WorkerManager {
             Ok(())
         };
         not_ready?;
+
+        crate::metrics::prometheus::record_worker_startup(
+            model_name,
+            version,
+            startup_started.elapsed().as_secs_f64(),
+        );
 
         info!(
             "Worker {} for {} v{} ready (pid={:?})",
@@ -3425,30 +3434,6 @@ class TestAPI(LitAPI):
         );
 
         let _ = wm.unload_model("serial", Some("1")).await;
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    /// Concurrent handshakes complete out of order, but registration must
-    /// stay index-aligned by worker_id (routing pins by Vec index).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_parallel_startup_preserves_worker_order() {
-        let (wm, registry, repo) = parallel_harness("order", 1, Some(2)).await;
-
-        let workers = registry
-            .get("order", Some("1"))
-            .expect("version registered")
-            .workers;
-        assert_eq!(workers.len(), 2);
-        assert_eq!(workers[0].worker_id.as_u32(), 0, "slot 0 must be worker 0");
-        assert_eq!(workers[1].worker_id.as_u32(), 1, "slot 1 must be worker 1");
-        assert_eq!(
-            wm.get_zmq_clients("order", "1").await.map(|c| c.len()),
-            Some(2),
-            "one zmq client per worker, index-aligned"
-        );
-
-        let _ = wm.unload_model("order", Some("1")).await;
         let _ = std::fs::remove_dir_all(&repo);
     }
 

@@ -1126,3 +1126,40 @@ fn validation_error_names_the_offending_field() {
     assert_eq!(err.field(), Some("server.timeout"));
     assert!(err.to_string().contains("server.timeout"), "{err}");
 }
+
+#[test]
+fn logging_format_defaults_to_text_and_parses_json() {
+    assert_eq!(Config::default().logging.format, LogFormat::Text);
+    let parsed: Config = serde_yaml::from_str("logging:\n  format: json\n").unwrap();
+    assert_eq!(parsed.logging.format, LogFormat::Json);
+    assert!(
+        serde_yaml::from_str::<Config>("logging:\n  format: logfmt\n").is_err(),
+        "unknown log formats must fail fast at parse time"
+    );
+}
+
+#[test]
+fn cli_log_format_override_wins() {
+    let mut cfg = Config::default();
+    cfg.apply_overrides(&CliOverrides {
+        log_format: Some("json".to_string()),
+        ..CliOverrides::default()
+    });
+    assert_eq!(cfg.logging.format, LogFormat::Json);
+
+    cfg.apply_overrides(&CliOverrides {
+        log_format: Some("text".to_string()),
+        ..CliOverrides::default()
+    });
+    assert_eq!(cfg.logging.format, LogFormat::Text);
+}
+
+#[test]
+fn readiness_policy_defaults_to_any_and_parses_all() {
+    assert_eq!(
+        Config::default().health.readiness_policy,
+        ReadinessPolicy::Any
+    );
+    let parsed: Config = serde_yaml::from_str("health:\n  readiness_policy: all\n").unwrap();
+    assert_eq!(parsed.health.readiness_policy, ReadinessPolicy::All);
+}

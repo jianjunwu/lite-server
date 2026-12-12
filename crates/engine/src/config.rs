@@ -28,9 +28,11 @@ macro_rules! config_bail {
 }
 
 mod builder;
+mod observability;
 mod tls;
 
 pub use builder::ServerConfigBuilder;
+pub use observability::*;
 pub use tls::TlsSettings;
 
 /// Default global cap on concurrent inference requests. High enough that
@@ -72,6 +74,8 @@ pub struct Config {
     /// /alerts evaluation thresholds. `features.alerts` stays the
     /// on/off switch; defaults preserve the legacy hardcoded values.
     pub alerts: AlertsConfig,
+    /// Health-probe semantics (`/readyz`, gRPC health).
+    pub health: HealthConfig,
 }
 
 /// Bounds for model-callback dispatch. Dispatch is
@@ -91,29 +95,6 @@ pub struct CallbacksConfig {
 impl Default for CallbacksConfig {
     fn default() -> Self {
         Self { timeout_secs: 30.0 }
-    }
-}
-
-/// /alerts evaluation thresholds (queue depth + p99 latency).
-/// `features.alerts` remains the on/off switch — this section only tunes the
-/// values. Defaults = the legacy hardcoded AlertThresholds.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AlertsConfig {
-    pub queue_depth_warning: i64,
-    pub queue_depth_critical: i64,
-    pub p99_ms_warning: f64,
-    pub p99_ms_critical: f64,
-}
-
-impl Default for AlertsConfig {
-    fn default() -> Self {
-        Self {
-            queue_depth_warning: 100,
-            queue_depth_critical: 500,
-            p99_ms_warning: 500.0,
-            p99_ms_critical: 2000.0,
-        }
     }
 }
 
@@ -661,6 +642,8 @@ impl Default for RateLimitConfig {
 #[serde(default)]
 pub struct LoggingConfig {
     pub level: String,
+    /// `text` (default) or `json`; applies to stdout and both file sinks.
+    pub format: LogFormat,
     pub info_output: Option<String>,
     pub error_output: Option<String>,
     /// Rotation strategy: "none", "size", "daily", "hourly"
@@ -677,6 +660,7 @@ impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
             level: "info".to_string(),
+            format: LogFormat::Text,
             info_output: None,
             error_output: None,
             rotation: "none".to_string(),
@@ -1786,6 +1770,8 @@ pub struct CliOverrides {
     pub threads: Option<usize>,
     pub timeout: Option<f32>,
     pub log_level: Option<String>,
+    /// `text` or `json` (validated by the CLI layer).
+    pub log_format: Option<String>,
     pub log_info_output: Option<String>,
     pub log_error_output: Option<String>,
     pub log_rotation: Option<String>,
@@ -1824,6 +1810,9 @@ impl CliOverrides {
         }
         if self.log_level.is_some() {
             out.insert("logging.level".to_string());
+        }
+        if self.log_format.is_some() {
+            out.insert("logging.format".to_string());
         }
         if self.log_info_output.is_some() {
             out.insert("logging.info_output".to_string());
@@ -1883,6 +1872,13 @@ impl Config {
         }
         if let Some(ref l) = cli.log_level {
             self.logging.level = l.clone();
+        }
+        if let Some(ref f) = cli.log_format {
+            self.logging.format = if f.eq_ignore_ascii_case("json") {
+                LogFormat::Json
+            } else {
+                LogFormat::Text
+            };
         }
         if let Some(ref p) = cli.log_info_output {
             self.logging.info_output = Some(p.clone());

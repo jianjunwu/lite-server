@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use prost::Message;
+use tracing::Instrument;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
@@ -480,8 +481,12 @@ fn socket_loop<B: Backend>(
                 // gets an explicit internal error and the worker keeps serving
                 // (the supervisor owns crash/respawn for process-level faults).
                 use futures::FutureExt;
+                // Correlate every log line emitted while handling this frame
+                // with the originating request/trace (see LevelPrefix).
+                let span = request_context_span(request.meta.as_ref());
                 let outcome = std::panic::AssertUnwindSafe(state.handle(&outbound, request))
                     .catch_unwind()
+                    .instrument(span)
                     .await;
                 match outcome {
                     Ok(Outcome::Reply(response)) => outbound.send(response.encode_to_vec()),
@@ -558,8 +563,75 @@ where
     ) -> std::fmt::Result {
         write!(writer, "[{}] ", event.metadata().level().as_str())?;
         ctx.field_format().format_fields(writer.by_ref(), event)?;
+        // Request correlation: the dispatch entry wraps each request in a
+        // `request_context` span. Append its non-empty fields so worker logs
+        // join the originating request/trace without every call site passing
+        // ids explicitly.
+        if let Some(current) = ctx.lookup_current() {
+            for span in current.scope() {
+                if span.name() != "request_context" {
+                    continue;
+                }
+                if let Some(fields) = span
+                    .extensions()
+                    .get::<tracing_subscriber::fmt::FormattedFields<N>>()
+                {
+                    let ids: Vec<&str> = fields
+                        .as_str()
+                        .split_whitespace()
+                        .filter(|kv| !kv.ends_with('='))
+                        .collect();
+                    if !ids.is_empty() {
+                        write!(writer, " {}", ids.join(" "))?;
+                    }
+                }
+                break;
+            }
+        }
         writeln!(writer)
     }
+}
+
+/// Build the per-request correlation span from the wire metadata.
+///
+/// The trace id is the W3C `traceparent` trace segment; malformed or all-zero
+/// values are dropped (the same W3C rule the core applies). An absent id
+/// renders as an empty field, which the formatter filters out.
+fn request_context_span(meta: Option<&pb::RequestMeta>) -> tracing::Span {
+    let request_id = meta.map(|m| m.request_id.as_str()).unwrap_or("");
+    let trace_id = meta
+        .and_then(|m| m.headers.get("traceparent"))
+        .and_then(|value| traceparent_trace_id(value))
+        .unwrap_or("");
+    tracing::info_span!(
+        "request_context",
+        request_id = %request_id,
+        trace_id = %trace_id,
+    )
+}
+
+/// Extract the 32-hex trace id from a valid W3C `traceparent`.
+fn traceparent_trace_id(value: &str) -> Option<&str> {
+    let mut parts = value.trim().split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some()
+        || version.len() != 2
+        || trace_id.len() != 32
+        || parent_id.len() != 16
+        || flags.len() != 2
+        || !version.chars().all(|c| c.is_ascii_hexdigit())
+        || !trace_id.chars().all(|c| c.is_ascii_hexdigit())
+        || !parent_id.chars().all(|c| c.is_ascii_hexdigit())
+        || !flags.chars().all(|c| c.is_ascii_hexdigit())
+        || trace_id.chars().all(|c| c == '0')
+        || parent_id.chars().all(|c| c == '0')
+    {
+        return None;
+    }
+    Some(trace_id)
 }
 
 /// Convenience for the reference backend: translate a method string.
@@ -678,6 +750,36 @@ mod tests {
         assert!(
             cb_loop_unexpected_exit(None).is_none(),
             "non-CB workers have no step loop to watch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod correlation_tests {
+    use super::traceparent_trace_id;
+
+    #[test]
+    fn traceparent_trace_id_accepts_valid_header() {
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let header = format!("00-{trace}-00f067aa0ba902b7-01");
+        assert_eq!(traceparent_trace_id(&header), Some(trace));
+    }
+
+    #[test]
+    fn traceparent_trace_id_rejects_invalid_headers() {
+        assert!(traceparent_trace_id("").is_none());
+        assert!(traceparent_trace_id("00-short-00f067aa0ba902b7-01").is_none());
+        assert!(traceparent_trace_id(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"
+        )
+        .is_none());
+        assert!(
+            traceparent_trace_id("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+                .is_none()
+        );
+        assert!(
+            traceparent_trace_id("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+                .is_none()
         );
     }
 }

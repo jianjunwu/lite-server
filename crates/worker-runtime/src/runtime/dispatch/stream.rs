@@ -543,13 +543,16 @@ impl<B: Backend> RuntimeState<B> {
 
                 // Python parity for the typed loops: a chunk error is followed by
                 // Done, while a cancelled or deadline-cut stream emits nothing more.
-                // The typed Done carries no metrics (Python sends a bare
-                // `_make_stream_done`), so custom metrics stay buffered for the next
-                // inference response.
+                // The Done carries whatever the stream reported (usage is mirrored
+                // from the chunks, custom metrics drain the shared handle), so the
+                // core can record exact counts.
                 if matches!(end, OpenAiStreamEnd::Completed | OpenAiStreamEnd::Failed)
                     && !cancellation.is_cancelled()
                 {
-                    out.send(stream_done_frame(&sid, None).encode_to_vec());
+                    out.send(
+                        stream_done_frame(&sid, pb_stream_metrics(&self.metrics, 0))
+                            .encode_to_vec(),
+                    );
                     terminal.frame_sent = true;
                 }
                 // Python `_consume_chat_stream` / `_consume_completion_stream`
@@ -951,6 +954,23 @@ enum OpenAiStreamEnd {
     DeadlineCut,
 }
 
+/// Exact token usage a typed OpenAI chunk may carry.
+trait ChunkUsage {
+    fn usage(&self) -> Option<worker_protocol::ChatUsage>;
+}
+
+impl ChunkUsage for worker_protocol::ChatChunk {
+    fn usage(&self) -> Option<worker_protocol::ChatUsage> {
+        self.usage
+    }
+}
+
+impl ChunkUsage for worker_protocol::CompletionChunk {
+    fn usage(&self) -> Option<worker_protocol::ChatUsage> {
+        self.usage
+    }
+}
+
 /// Drive one typed OpenAI chunk stream (`chat`/`completions`).
 ///
 /// Cancellation and the deadline are checked between chunks, and the wait
@@ -959,7 +979,11 @@ enum OpenAiStreamEnd {
 /// a terminal condition are ready together: the chunk is taken first, then
 /// the checks decide whether it may ship (a cancelled stream never ships;
 /// the chunk that crosses the deadline ships before the cut).
-async fn drive_openai_stream<T: serde::Serialize>(
+///
+/// Usage attached to any chunk (providers usually put it on the terminal
+/// chunk) is mirrored into the shared handle, so the Done frame reports
+/// exact totals; output reports accumulate across chunks.
+async fn drive_openai_stream<T: serde::Serialize + ChunkUsage>(
     mut stream: futures::stream::BoxStream<'_, Result<T, BackendError>>,
     ctx: &RequestContext,
     stream_id: &str,
@@ -985,7 +1009,15 @@ async fn drive_openai_stream<T: serde::Serialize>(
         }
         match item {
             Ok(chunk) => match serde_json::to_vec(&chunk) {
-                Ok(bytes) => out.send(stream_chunk_bytes(stream_id, bytes).encode_to_vec()),
+                Ok(bytes) => {
+                    if let Some(usage) = chunk.usage() {
+                        ctx.metrics.report_token_usage(
+                            Some(u64::from(usage.prompt_tokens)),
+                            Some(u64::from(usage.completion_tokens)),
+                        );
+                    }
+                    out.send(stream_chunk_bytes(stream_id, bytes).encode_to_vec());
+                }
                 Err(error) => {
                     out.send(
                         stream_error_response(

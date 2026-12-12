@@ -557,6 +557,7 @@ pub fn register_metrics() -> Result<(), prometheus::Error> {
     REGISTRY.register(Box::new(STREAM_DURATION_SECONDS.clone()))?;
     REGISTRY.register(Box::new(STREAM_OUTPUT_BYTES_TOTAL.clone()))?;
     REGISTRY.register(Box::new(STREAM_REJECTED_TOTAL.clone()))?;
+    super::observability::register(&REGISTRY)?;
     REGISTRY.register(Box::new(INFERENCE_DURATION.clone()))?;
     REGISTRY.register(Box::new(BATCH_SIZE.clone()))?;
     REGISTRY.register(Box::new(HEALTH_CHECK_TOTAL.clone()))?;
@@ -677,11 +678,12 @@ pub fn register_gie_metrics(namespace: &str) -> Result<(), prometheus::Error> {
     REGISTRY.register(Box::new(queued.clone()))?;
     let kv = prometheus::Gauge::new(
         format!("{}:kv_cache_utilization", namespace),
-        "GIE/EPP KVCacheUtilization: NaN — lite-server has no KV-cache concept (N/A)",
+        "GIE/EPP KVCacheUtilization: max across models (NaN until a model reports)",
     )?;
     kv.set(f64::NAN);
-    REGISTRY.register(Box::new(kv))?;
+    REGISTRY.register(Box::new(kv.clone()))?;
     guard.insert(namespace.to_string(), queued);
+    super::observability::register_gie_kv(namespace, kv);
     Ok(())
 }
 
@@ -967,6 +969,19 @@ pub fn record_request_end(model: &str, version: &str, status: &str, duration_sec
     // feature). Exemplar-ready plumbing; opentelemetry_sdk 0.30 stubs exemplars.
     crate::telemetry::record_request_duration(status, duration_secs);
 }
+
+// Observability families and their recording helpers live in a sibling
+// module so this file stays under the size ratchet; re-exported here so
+// callers keep the single `metrics::prometheus` path.
+use super::observability::derive_tpot;
+pub use super::observability::{
+    record_grpc_route, record_http_route, record_kv_cache_utilization, record_panic,
+    record_request_rejection, record_stream_tpot, record_token_usage, record_worker_crash,
+    record_worker_recycle, record_worker_startup, GRPC_ROUTE_DURATION, GRPC_ROUTE_REQUESTS_TOTAL,
+    HTTP_ROUTE_DURATION, HTTP_ROUTE_REQUESTS_TOTAL, KV_CACHE_UTILIZATION, PANICS_TOTAL,
+    REQUESTS_REJECTED_TOTAL, STREAMING_TPOT, TOKENS_INPUT_TOTAL, TOKENS_OUTPUT_TOTAL,
+    WORKER_CRASHES_TOTAL, WORKER_RECYCLES_TOTAL, WORKER_STARTUP_DURATION,
+};
 
 /// Constant label for reject-path recording when the requested (model,
 /// version) never resolved to a registry entry:
@@ -1399,6 +1414,7 @@ pub fn remove_version_metrics(model: &str, version: &str) {
     for g in guard.values() {
         let _ = g.remove_label_values(&[model, version]);
     }
+    super::observability::purge_version(model, version);
     // Worker-reported dynamic families (prefill_ms / decode_ms /
     // tokens_generated_total + worker gauges/counters/histograms) and the
     // pre-registered custom metric objects. Only the (model, version) SERIES
@@ -1724,7 +1740,10 @@ impl StreamCloseReason {
 /// field, not a metric label; the WS writer panic arm passes 0 because it is
 /// unknown at panic time, same as output_bytes). `family` is supplied by the
 /// caller: HTTP uses `reason.status_family()`, while gRPC Error frames
-/// override it with their grpc code mapping (existing semantics). Exactly-once
+/// override it with their grpc code mapping (existing semantics). `ttft_secs`
+/// and `output_tokens` are the stream's first-chunk latency and the exact
+/// output count from the terminal Done frame; when both are known (and at
+/// least two output tokens were produced), the funnel derives TPOT. Exactly-once
 /// is guaranteed by the single funnel at the end of the task.
 #[allow(clippy::too_many_arguments)] // metrics funnel API: parameters are labels/event fields; struct-izing would change every call site
 pub fn record_stream_terminal(
@@ -1738,6 +1757,8 @@ pub fn record_stream_terminal(
     streaming_metrics: bool,
     output_bytes: u64,
     chunks: u64,
+    ttft_secs: Option<f64>,
+    output_tokens: Option<u64>,
 ) {
     let duration_secs = open_time.elapsed().as_secs_f64();
     record_request_end(model, version, family, duration_secs);
@@ -1781,6 +1802,17 @@ pub fn record_stream_terminal(
             STREAM_OUTPUT_BYTES_TOTAL
                 .with_label_values(&[model, version, stream_kind])
                 .inc_by(output_bytes as f64);
+        }
+        // Per-output-token decode latency: total stream duration minus the
+        // first-token latency, amortized over the tokens decoded after the
+        // first. Both inputs come from the wire (worker Done usage and the
+        // adapter's first-chunk timestamp); when either is absent no value is
+        // fabricated. The subtraction is guarded because a client-cancelled
+        // stream can close before the recorded TTFT.
+        if let (Some(ttft_secs), Some(output_tokens)) = (ttft_secs, output_tokens) {
+            if let Some(tpot_secs) = derive_tpot(duration_secs, ttft_secs, output_tokens) {
+                record_stream_tpot(model, version, protocol, tpot_secs);
+            }
         }
         record_stream_close(model, version, protocol);
     }
@@ -1871,6 +1903,20 @@ pub fn record_worker_metrics(
             counter
                 .with_label_values(&[model, version])
                 .inc_by(m.tokens_generated as f64);
+        }
+        // Exact usage reported by the model's tokenizer or backend. The proto
+        // fields are optional: absent means "not reported", so a missing or
+        // non-positive count is skipped rather than fabricated as zero.
+        let input_tokens = m.input_tokens.filter(|n| *n > 0).unwrap_or(0) as u64;
+        let output_tokens = m.output_tokens.filter(|n| *n > 0).unwrap_or(0) as u64;
+        if input_tokens > 0 || output_tokens > 0 {
+            record_token_usage(model, version, input_tokens, output_tokens);
+        }
+        if let Some(utilization) = m.kv_cache_utilization {
+            // Zero is a real reading (an empty cache) and must reset the
+            // gauge; the recorder clamps to [0,1] and rejects non-finite
+            // values.
+            record_kv_cache_utilization(model, version, utilization as f64);
         }
         // Device-scoped accelerator readings ride the same piggyback
         // channel but are NOT (model, version) tagged — the neutral families
@@ -2468,6 +2514,7 @@ mod tests {
             counters: vec![],
             histograms: vec![],
             accelerator: vec![],
+            ..Default::default()
         };
         let m = Some(&metrics);
 
@@ -2533,6 +2580,7 @@ mod tests {
             counters: vec![],
             histograms: vec![],
             accelerator: vec![],
+            ..Default::default()
         };
         record_worker_metrics("rwmc_model", "1", Some(&metrics));
 
@@ -2573,6 +2621,7 @@ mod tests {
                 counters: vec![],
                 histograms: vec![],
                 accelerator: vec![],
+                ..Default::default()
             }),
         );
         // Pre-registered custom family path (worker-local gauge ordinal 0).
@@ -3065,6 +3114,7 @@ mod tests {
             counters: vec![],
             histograms: vec![],
             accelerator: vec![],
+            ..Default::default()
         };
 
         // Must NOT panic — the poisoned lock is recovered via into_inner().
@@ -3093,6 +3143,7 @@ mod tests {
             counters: vec![],
             histograms: vec![],
             accelerator: vec![],
+            ..Default::default()
         };
 
         let model = "b1_single_m";
@@ -3165,64 +3216,6 @@ mod tests {
     }
 
     // ===== GIE/EPP metric semantic alignment =====
-
-    #[test]
-    fn should_expose_total_queued_requests_under_configured_namespace() {
-        register_gie_metrics("gie_p21a").unwrap();
-        let model = "gie_q_model";
-        let version = "1";
-        inc_queue_depth(model, version);
-        let output = gather_metrics();
-        assert!(
-            output
-                .contains("gie_p21a:total_queued_requests{model=\"gie_q_model\",version=\"1\"} 1"),
-            "GIE TotalQueuedRequests gauge missing or wrong value: {}",
-            output
-        );
-    }
-
-    #[test]
-    fn should_mirror_queue_depth_inc_and_dec_into_gie_gauge() {
-        register_gie_metrics("gie_p21b").unwrap();
-        let model = "gie_m_model";
-        let version = "1";
-        inc_queue_depth(model, version);
-        inc_queue_depth(model, version);
-        dec_queue_depth(model, version);
-        let guard = GIE_TOTAL_QUEUED_REQUESTS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let gauge = guard.get("gie_p21b").expect("gie_p21b gauge registered");
-        assert_eq!(gauge.with_label_values(&[model, version]).get(), 1.0);
-    }
-
-    #[test]
-    fn should_expose_kv_cache_utilization_as_nan() {
-        // lite-server has no KV-cache concept — report N/A (NaN).
-        register_gie_metrics("gie_p21c").unwrap();
-        let output = gather_metrics();
-        assert!(
-            output.contains("gie_p21c:kv_cache_utilization NaN"),
-            "KVCacheUtilization must be exposed as NaN (N/A): {}",
-            output
-        );
-    }
-
-    #[test]
-    fn should_reject_invalid_metric_namespace() {
-        assert!(
-            register_gie_metrics("").is_err(),
-            "empty namespace must be rejected"
-        );
-        assert!(
-            register_gie_metrics("9bad").is_err(),
-            "leading digit must be rejected"
-        );
-        assert!(
-            register_gie_metrics("bad-name").is_err(),
-            "dash must be rejected"
-        );
-    }
 
     #[test]
     fn should_accept_liteserver_and_vllm_namespaces() {
@@ -3310,6 +3303,8 @@ mod tests {
             false,
             0,
             0,
+            None,
+            None,
         );
         let after = REQUESTS_TOTAL
             .with_label_values(&[model, version, "2xx"])
@@ -3347,6 +3342,8 @@ mod tests {
             true,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_CANCELLED_TOTAL
@@ -3397,6 +3394,8 @@ mod tests {
             false,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_CANCELLED_TOTAL
@@ -3440,6 +3439,8 @@ mod tests {
             false,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             REQUESTS_TOTAL
@@ -3469,6 +3470,8 @@ mod tests {
             false,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             REQUESTS_TOTAL
@@ -4095,6 +4098,8 @@ mod tests {
             true,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_ERRORS_TOTAL
@@ -4130,6 +4135,8 @@ mod tests {
                 true,
                 0,
                 0,
+                None,
+                None,
             );
             assert_eq!(
                 STREAM_ERRORS_TOTAL
@@ -4163,6 +4170,8 @@ mod tests {
             true,
             42,
             3,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_DURATION_SECONDS
@@ -4209,6 +4218,8 @@ mod tests {
             false,
             7,
             1,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_ERRORS_TOTAL
@@ -4336,6 +4347,8 @@ mod tests {
                 true,
                 7,
                 3,
+                None,
+                None,
             );
         });
 

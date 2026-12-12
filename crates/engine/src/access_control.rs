@@ -15,6 +15,9 @@ use crate::error::AppError;
 use std::sync::Arc;
 use subtle::{Choice, ConstantTimeEq};
 
+mod route;
+pub use route::route_template;
+
 /// Endpoint class for access-control decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointClass {

@@ -109,6 +109,7 @@ fn worker_status_family(status_code: i32) -> &'static str {
 /// `InferResponse`/`BatchInferResponse`, so the family comes from it when
 /// present, mirroring the HTTP side (`status_family(single.status_code)`).
 pub(super) fn record_grpc_request_end<T>(
+    method: &str,
     model: &str,
     version: &str,
     registered: bool,
@@ -120,10 +121,18 @@ pub(super) fn record_grpc_request_end<T>(
         Ok(_) => worker_status_family(worker_status_code),
         Err(s) => grpc_code_to_status_family(s.code()),
     };
+    let code = match result {
+        Ok(_) => "OK",
+        Err(s) => super::error::grpc_code_label(s.code()),
+    };
+    let elapsed = start.elapsed().as_secs_f64();
+    // Route-level RED: method is the closed RPC-name set, code the fixed gRPC
+    // status table.
+    crate::metrics::prometheus::record_grpc_route(method, code, elapsed);
     // Unresolved pairs record under a constant
     // label — their series would otherwise be permanent.
     let (m, v) = crate::metrics::prometheus::reject_labels(registered, model, version);
-    crate::metrics::prometheus::record_request_end(m, v, family, start.elapsed().as_secs_f64());
+    crate::metrics::prometheus::record_request_end(m, v, family, elapsed);
 }
 
 /// Headers that must not be set by user code (RFC 7230 §6.1 hop-by-hop headers
@@ -161,10 +170,39 @@ pub(super) fn response_headers_for_grpc(
 
 #[cfg(test)]
 mod audit_tests {
-    //! Regression evidence: the span's request_id source `metadata_request_id`
-    //! must apply the same `is_valid_request_id` validation as the
-    //! interceptor→finalize chain, so the span's request_id matches the echoed
-    //! x-request-id / RequestMeta.request_id.
+    /// Unary completion records route-level RED under the closed RPC-name and
+    /// status-code labels.
+    #[test]
+    fn record_grpc_request_end_records_route_red() {
+        use super::record_grpc_request_end;
+        use std::time::Instant;
+        use tonic::Status;
+
+        let counter = |code: &str| {
+            crate::metrics::prometheus::GRPC_ROUTE_REQUESTS_TOTAL
+                .with_label_values(&["Infer", code])
+        };
+        let ok_before = counter("OK").get();
+        let ok: Result<(), Status> = Ok(());
+        record_grpc_request_end("Infer", "m", "1", true, Instant::now(), &ok, 200);
+        assert!(
+            counter("OK").get() >= ok_before + 1.0,
+            "a successful Infer must count under code=OK"
+        );
+
+        let err_before = counter("UNAVAILABLE").get();
+        let err: Result<(), Status> = Err(Status::unavailable("down"));
+        record_grpc_request_end("Infer", "m", "1", true, Instant::now(), &err, 0);
+        assert!(
+            counter("UNAVAILABLE").get() >= err_before + 1.0,
+            "a failed Infer must count under its gRPC code"
+        );
+    }
+
+    // Regression evidence: the span's request_id source `metadata_request_id`
+    // must apply the same `is_valid_request_id` validation as the
+    // interceptor→finalize chain, so the span's request_id matches the echoed
+    // x-request-id / RequestMeta.request_id.
     use super::metadata_request_id;
     use crate::grpc::interceptor::finalize_context;
     use std::collections::HashMap;

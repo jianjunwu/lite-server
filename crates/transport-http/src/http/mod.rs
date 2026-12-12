@@ -264,6 +264,15 @@ async fn observability_middleware(mut request: Request, next: Next) -> Response 
         "http.response.status_code",
         response.status().as_u16() as i64,
     );
+    // Route-level RED for every response, including health/admin, rejections,
+    // and fallback 404s. `record_http_route` normalizes the raw path to the
+    // bounded route template, so cardinality is fixed by the router.
+    crate::metrics::prometheus::record_http_route(
+        &path,
+        method.as_str(),
+        response.status().as_u16(),
+        start.elapsed().as_secs_f64(),
+    );
 
     // Overwrite headers — middleware is the authoritative source for these.
     if let Ok(v) = HeaderValue::from_str(request_id.as_str()) {
@@ -335,6 +344,9 @@ async fn admission_middleware(
                 cap = admission.cap(),
                 "admission rejected: inference at max_inflight cap"
             );
+            // This rejection short-circuits before any handler, so the
+            // centralized AppError render path never sees it.
+            crate::metrics::prometheus::record_request_rejection("http", "max_inflight");
             let mut resp = (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "max_inflight capacity reached",
@@ -381,6 +393,10 @@ async fn draining_gate(state: State<Arc<AtomicBool>>, request: Request, next: Ne
             "/livez" | "/readyz" | "/startupz" | "/health" | "/v2/health/live" | "/v2/health/ready"
         );
         if !is_probe {
+            // Short-circuits before any handler; counted here for parity with
+            // the centralized error path (a draining server is transiently
+            // not ready).
+            crate::metrics::prometheus::record_request_rejection("http", "not_ready");
             let mut response = (StatusCode::SERVICE_UNAVAILABLE, "server draining").into_response();
             response
                 .headers_mut()

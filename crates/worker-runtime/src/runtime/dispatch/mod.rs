@@ -1023,6 +1023,13 @@ fn snapshot_metrics(snapshot: worker_sdk::metrics::MetricsSnapshot) -> pb::Metri
         counters: values(snapshot.counters),
         histograms: values(snapshot.histograms),
         tokens_generated: snapshot.tokens_generated.min(i32::MAX as u64) as i32,
+        input_tokens: snapshot
+            .input_tokens
+            .map(|tokens| tokens.min(i32::MAX as u64) as i32),
+        output_tokens: snapshot
+            .output_tokens
+            .map(|tokens| tokens.min(i32::MAX as u64) as i32),
+        kv_cache_utilization: snapshot.kv_cache_utilization,
         accelerator: snapshot
             .accelerator
             .into_iter()
@@ -1157,5 +1164,37 @@ mod tests {
         };
         let body: serde_json::Value = serde_json::from_slice(&single.data).unwrap();
         assert_eq!(body["error"]["param"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn snapshot_metrics_preserves_optional_token_and_kv_presence() {
+        let snapshot = worker_sdk::metrics::MetricsSnapshot {
+            input_tokens: Some(12),
+            output_tokens: Some(34),
+            kv_cache_utilization: Some(0.75),
+            ..worker_sdk::metrics::MetricsSnapshot::default()
+        };
+        let metrics = snapshot_metrics(snapshot);
+        assert_eq!(metrics.input_tokens, Some(12));
+        assert_eq!(metrics.output_tokens, Some(34));
+        assert_eq!(metrics.kv_cache_utilization, Some(0.75));
+
+        // Absent stays absent — the core must not see fabricated zeros.
+        let bare = snapshot_metrics(worker_sdk::metrics::MetricsSnapshot::default());
+        assert_eq!(bare.input_tokens, None);
+        assert_eq!(bare.output_tokens, None);
+        assert_eq!(bare.kv_cache_utilization, None);
+    }
+
+    #[test]
+    fn snapshot_metrics_saturates_token_counts_to_i32() {
+        let snapshot = worker_sdk::metrics::MetricsSnapshot {
+            input_tokens: Some(u64::MAX),
+            output_tokens: Some(u64::MAX),
+            ..worker_sdk::metrics::MetricsSnapshot::default()
+        };
+        let metrics = snapshot_metrics(snapshot);
+        assert_eq!(metrics.input_tokens, Some(i32::MAX));
+        assert_eq!(metrics.output_tokens, Some(i32::MAX));
     }
 }

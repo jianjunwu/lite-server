@@ -391,6 +391,11 @@ pub(crate) fn crash_exit_handler_with_grace(
                 return;
             }
         }
+        // Count only genuine crashes; a supervisor kill or the clean unload
+        // path is an expected exit, not a failure.
+        if matches!(kind, WorkerExitKind::Crash) {
+            crate::metrics::prometheus::record_worker_crash(&model_name, &version);
+        }
         if let Some(c) = &fail_client {
             c.fail_all(reason);
         }
@@ -1050,6 +1055,9 @@ impl WorkerManager {
             }),
         }?;
 
+        // Startup duration is measured from process spawn to the ready
+        // handshake, so it reflects what an operator waits for.
+        let startup_started = std::time::Instant::now();
         let child = self
             .launcher
             .command(&spec)
@@ -1166,6 +1174,12 @@ impl WorkerManager {
                 worker_id, startup.message
             )));
         }
+
+        crate::metrics::prometheus::record_worker_startup(
+            model_name,
+            version,
+            startup_started.elapsed().as_secs_f64(),
+        );
 
         self.registry
             .set_capabilities(model_name, version, startup.capabilities);
@@ -1512,6 +1526,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::process::Command;
 
+    include!("process_extra_tests.rs");
+
     /// Command built through the launch spec, so the process-group and
     /// kill_on_drop guards below exercise the production `to_command`.
     fn test_command(script: &str) -> Command {
@@ -1770,158 +1786,6 @@ mod tests {
     /// immediately (monitor → on_exit(Crash) → fail_all) — ZMQ PAIR has no
     /// peer-disconnect event, so without this they hang until their
     /// caller-side timeouts (up to the 300s backstop).
-    #[tokio::test]
-    async fn test_monitor_crash_fails_inflight_requests() {
-        use crate::transport::zmq::WorkerZmqClient;
-        use liteserver_proto::liteserver as pb;
-
-        // Fake worker peer: connects and stays silent so in-flight entries
-        // stay registered. rcvtimeo-bounded so the thread exits at teardown.
-        #[cfg(unix)]
-        let endpoint = {
-            let sock = std::env::temp_dir()
-                .join(format!("lite-monitor-failall-{}.sock", std::process::id()));
-            let _ = std::fs::remove_file(&sock);
-            format!("ipc://{}", sock.display())
-        };
-        #[cfg(windows)]
-        let endpoint = format!("tcp://127.0.0.1:{}", 37000 + std::process::id() % 1000);
-        let ep = endpoint.clone();
-        let worker = std::thread::spawn(move || {
-            let ctx = zmq::Context::new();
-            let s = ctx.socket(zmq::PAIR).unwrap();
-            s.connect(&ep).unwrap();
-            let _ = s.set_rcvtimeo(5000);
-            loop {
-                match s.recv_bytes(0) {
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-            }
-        });
-
-        let client = std::sync::Arc::new(WorkerZmqClient::new(endpoint));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // One in-flight unary with a 30s timeout — fail_all, not the
-        // timeout, must resolve it.
-        let req = pb::Request {
-            uid: "crash-inflight".to_string(),
-            meta: None,
-            payload: Some(pb::request::Payload::Single(pb::SingleRequest {
-                data: bytes::Bytes::from_static(b"{}"),
-            })),
-        };
-        let inflight = tokio::spawn({
-            let c = client.clone();
-            async move { c.send_with_timeout(req, Duration::from_secs(30)).await }
-        });
-        tokio::time::sleep(Duration::from_millis(150)).await;
-
-        // Child that crashes (exit 1) right away.
-        #[cfg(unix)]
-        let child = tokio::process::Command::new("false")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        #[cfg(windows)]
-        let child = tokio::process::Command::new("cmd")
-            .args(["/c", "exit", "1"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-
-        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let observed_c = observed.clone();
-        // The production crash closure: fail_all + mark_dead + Stopped.
-        let outlier = std::sync::Arc::new(crate::inference_queue::OutlierState::new(1));
-        let registry = std::sync::Arc::new(crate::registry::ModelRegistry::new());
-        registry
-            .register(
-                "test_model",
-                "1",
-                crate::config::ModelConfig::default(),
-                crate::registry::types::ModelType::LitAPI,
-                std::path::PathBuf::new(),
-            )
-            .unwrap();
-        registry
-            .set_workers(
-                "test_model",
-                "1",
-                vec![crate::registry::types::WorkerInfo {
-                    worker_id: 0.into(),
-                    device: "cpu:0".to_string(),
-                    endpoint: String::new(),
-                    pid: Some(12345),
-                    status: crate::registry::types::WorkerStatus::Ready,
-                    capacity: None,
-                }],
-            )
-            .unwrap();
-        let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let done_rx = spawn_worker_monitor(
-            SupervisedChild::unsupervised(child),
-            "test_model",
-            "1",
-            0,
-            shutdown_rx,
-            {
-                let handler = crash_exit_handler(
-                    Some(client.clone()),
-                    Some(outlier.clone()),
-                    registry.clone(),
-                    "test_model".to_string(),
-                    "1".to_string(),
-                    0,
-                    None,
-                );
-                move |kind| {
-                    *observed_c.lock().unwrap() = Some(kind);
-                    handler(kind);
-                }
-            },
-            None,
-            Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new())),
-            Arc::new(AtomicBool::new(false)),
-        );
-
-        timeout(Duration::from_secs(5), done_rx)
-            .await
-            .expect("monitor did not observe the crash")
-            .expect("completion channel dropped");
-
-        let resp = timeout(Duration::from_secs(3), inflight)
-            .await
-            .expect("in-flight request was not released after the crash")
-            .expect("inflight task panicked")
-            .expect("send failed");
-        match resp.payload {
-            Some(pb::response::Payload::Single(single)) => {
-                assert_eq!(single.status.unwrap().code, "Error");
-            }
-            other => panic!("expected Single error, got {:?}", other),
-        }
-        assert_eq!(*observed.lock().unwrap(), Some(WorkerExitKind::Crash));
-        // Crash bookkeeping: the slot is dead for routing and the registry
-        // entry no longer shows the dead process as Ready.
-        assert!(
-            outlier.is_dead(0),
-            "crash must mark the worker slot dead for routing"
-        );
-        let w = &registry
-            .get("test_model", Some("1"))
-            .expect("model still registered")
-            .workers[0];
-        assert_eq!(w.status, crate::registry::types::WorkerStatus::Stopped);
-        assert_eq!(w.pid, None, "the dead pid must be cleared");
-
-        drop(client);
-        let _ = worker.join();
-    }
-
     /// A zero-status exit reports Clean (in-flight cleanup is left to the
     /// unload path's client drop — no spurious fail_all on graceful stops).
     #[tokio::test]

@@ -511,6 +511,14 @@
     ],
     [
       "engine::metrics",
+      "engine::access_control"
+    ],
+    [
+      "engine::metrics",
+      "engine::config"
+    ],
+    [
+      "engine::metrics",
       "engine::telemetry"
     ],
     [
@@ -752,6 +760,10 @@
     [
       "lite_server_worker_protocol",
       "worker_protocol"
+    ],
+    [
+      "logging",
+      "engine"
     ],
     [
       "logging",

@@ -35,6 +35,7 @@
 //! (opentelemetry-rust #2715) and never stalling shutdown.
 
 pub mod genai_attrs;
+pub use genai_attrs::trace_id_str;
 
 use crate::config::TelemetryConfig;
 // Re-exported so transport adapters can name `extract_*` return types without

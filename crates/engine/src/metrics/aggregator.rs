@@ -6,6 +6,8 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
+pub use super::alerts::{Alert, AlertEngine, AlertThresholds};
+
 // Max data points per model timeline (ring buffer capacity):
 // these are the DEFAULTS; runtime values come from `metrics.*` config via
 // `TimelineAggregator::configure`.
@@ -57,11 +59,22 @@ pub struct TimelineEntry {
     pub retries_per_s: f64,
     /// WORKER_EJECTIONS_TOTAL rate over the sample window.
     pub ejections_per_s: f64,
+    /// REQUESTS_TOTAL{status=4xx|5xx} rate over the sample window.
+    pub errors_per_s: f64,
+    /// STREAM_ERRORS_TOTAL rate summed across `stream_kind` and `kind`.
+    pub stream_errors_per_s: f64,
+    /// MODEL_WARMUP_TOTAL{status=failure|timeout} rate over the sample
+    /// window.
+    pub warmup_failures_per_s: f64,
+    /// MODEL_LOAD_TOTAL{action=load,status=fail} rate over the sample window.
+    pub load_failures_per_s: f64,
+    /// WORKER_RESPAWN_FAILURES_TOTAL rate summed across `reason`.
+    pub respawn_failures_per_s: f64,
 }
 
 /// Last-seen counter values per key, the rate baselines for the counter-
-/// derived timeline fields (stream bytes / tokens / retries / ejections).
-/// QPS keeps its own last_counts/last_check pair (pre-existing).
+/// derived timeline fields. QPS keeps its own last_counts/last_check pair
+/// (pre-existing).
 #[derive(Clone, Copy, Default)]
 struct CounterBaseline {
     stream_bytes: f64,
@@ -69,6 +82,25 @@ struct CounterBaseline {
     tokens: Option<f64>,
     retries: f64,
     ejections: f64,
+    errors: f64,
+    stream_errors: f64,
+    warmup_failures: f64,
+    load_failures: f64,
+    respawn_failures: f64,
+}
+
+/// Counter-derived rates for one timeline entry (one struct instead of a
+/// nine-element tuple at the call site).
+struct CounterRates {
+    stream_bytes_per_s: f64,
+    tokens_per_s: Option<f64>,
+    retries_per_s: f64,
+    ejections_per_s: f64,
+    errors_per_s: f64,
+    stream_errors_per_s: f64,
+    warmup_failures_per_s: f64,
+    load_failures_per_s: f64,
+    respawn_failures_per_s: f64,
 }
 
 /// Tick-level sampling context: the per-tick work — sysinfo refresh,
@@ -356,8 +388,46 @@ impl TimelineAggregator {
             &super::prometheus::WORKER_EJECTIONS_TOTAL,
             &[model, version],
         );
+        // Error requests are the 4xx/5xx status families of REQUESTS_TOTAL.
+        let errors = read_counter(&super::prometheus::REQUESTS_TOTAL, &[model, version, "4xx"])
+            + read_counter(&super::prometheus::REQUESTS_TOTAL, &[model, version, "5xx"]);
+        // The remaining families carry extra labels (stream_kind/kind,
+        // status, action/reason), so sum every matching series from the
+        // gathered families instead of enumerating label combinations.
+        let stream_errors = counter_family_sum_filtered(
+            families,
+            "liteserver_stream_errors_total",
+            model,
+            version,
+            &[],
+        )
+        .unwrap_or(0.0);
+        let warmup_failures = counter_family_sum_filtered(
+            families,
+            "liteserver_model_warmup_total",
+            model,
+            version,
+            &[("status", &["failure", "timeout"][..])],
+        )
+        .unwrap_or(0.0);
+        let load_failures = counter_family_sum_filtered(
+            families,
+            "liteserver_model_load_total",
+            model,
+            version,
+            &[("action", &["load"][..]), ("status", &["fail"][..])],
+        )
+        .unwrap_or(0.0);
+        let respawn_failures = counter_family_sum_filtered(
+            families,
+            "liteserver_worker_respawn_failures_total",
+            model,
+            version,
+            &[],
+        )
+        .unwrap_or(0.0);
 
-        let (stream_bytes_per_s, tokens_per_s, retries_per_s, ejections_per_s) = {
+        let rates = {
             let mut last = self.last_counters.lock().await;
             let prev = last.get(&key).copied();
             // First sample after the counter already advanced (model served
@@ -370,16 +440,26 @@ impl TimelineAggregator {
                 tokens,
                 retries,
                 ejections,
+                errors,
+                stream_errors,
+                warmup_failures,
+                load_failures,
+                respawn_failures,
             });
             let rate = |cur: f64, base: f64| round((cur - base).max(0.0) / elapsed, 2);
-            let result = (
-                rate(stream_bytes, baseline.stream_bytes),
+            let rates = CounterRates {
+                stream_bytes_per_s: rate(stream_bytes, baseline.stream_bytes),
                 // The rate exists only while the token counter series does;
                 // the first sample after it appears is the baseline (0.0).
-                tokens.map(|t| rate(t, baseline.tokens.unwrap_or(t))),
-                rate(retries, baseline.retries),
-                rate(ejections, baseline.ejections),
-            );
+                tokens_per_s: tokens.map(|t| rate(t, baseline.tokens.unwrap_or(t))),
+                retries_per_s: rate(retries, baseline.retries),
+                ejections_per_s: rate(ejections, baseline.ejections),
+                errors_per_s: rate(errors, baseline.errors),
+                stream_errors_per_s: rate(stream_errors, baseline.stream_errors),
+                warmup_failures_per_s: rate(warmup_failures, baseline.warmup_failures),
+                load_failures_per_s: rate(load_failures, baseline.load_failures),
+                respawn_failures_per_s: rate(respawn_failures, baseline.respawn_failures),
+            };
             last.insert(
                 key.clone(),
                 CounterBaseline {
@@ -387,9 +467,14 @@ impl TimelineAggregator {
                     tokens,
                     retries,
                     ejections,
+                    errors,
+                    stream_errors,
+                    warmup_failures,
+                    load_failures,
+                    respawn_failures,
                 },
             );
-            result
+            rates
         };
 
         // Process-wide CPU rate computed once per tick (begin_tick) and
@@ -407,12 +492,17 @@ impl TimelineAggregator {
             worker_saturation,
             ttft_p99_ms,
             tbt_p99_ms,
-            stream_bytes_per_s,
-            tokens_per_s,
+            stream_bytes_per_s: rates.stream_bytes_per_s,
+            tokens_per_s: rates.tokens_per_s,
             rss_mb,
             cpu_percent,
-            retries_per_s,
-            ejections_per_s,
+            retries_per_s: rates.retries_per_s,
+            ejections_per_s: rates.ejections_per_s,
+            errors_per_s: rates.errors_per_s,
+            stream_errors_per_s: rates.stream_errors_per_s,
+            warmup_failures_per_s: rates.warmup_failures_per_s,
+            load_failures_per_s: rates.load_failures_per_s,
+            respawn_failures_per_s: rates.respawn_failures_per_s,
         };
 
         {
@@ -554,124 +644,6 @@ lazy_static! {
 }
 
 // ---------------------------------------------------------------------------
-// Alerts
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Serialize)]
-pub struct Alert {
-    pub model: String,
-    pub version: String,
-    pub rule: String,
-    pub message: String,
-    pub severity: String, // warning | critical
-    pub timestamp: f64,
-    pub value: f64,
-    pub threshold: f64,
-}
-
-pub struct AlertEngine {
-    thresholds: AlertThresholds,
-}
-
-#[derive(Clone, Copy)]
-pub struct AlertThresholds {
-    pub queue_depth_warning: i64,
-    pub queue_depth_critical: i64,
-    pub p99_ms_warning: f64,
-    pub p99_ms_critical: f64,
-}
-
-impl Default for AlertThresholds {
-    fn default() -> Self {
-        Self {
-            queue_depth_warning: 100,
-            queue_depth_critical: 500,
-            p99_ms_warning: 500.0,
-            p99_ms_critical: 2000.0,
-        }
-    }
-}
-
-impl AlertEngine {
-    pub fn new(thresholds: AlertThresholds) -> Self {
-        Self { thresholds }
-    }
-
-    pub async fn evaluate(&self, timeline: &TimelineAggregator) -> Vec<Alert> {
-        let mut alerts = Vec::new();
-        let now = now_secs();
-
-        for snapshot in timeline.all_snapshots().await {
-            if let Some(latest) = snapshot.entries.last() {
-                // Queue depth alerts
-                if latest.queue_depth >= self.thresholds.queue_depth_critical {
-                    alerts.push(Alert {
-                        model: snapshot.model.clone(),
-                        version: snapshot.version.clone(),
-                        rule: "queue_depth".to_string(),
-                        message: format!(
-                            "Queue depth {} exceeds critical threshold {}",
-                            latest.queue_depth, self.thresholds.queue_depth_critical
-                        ),
-                        severity: "critical".to_string(),
-                        timestamp: now,
-                        value: latest.queue_depth as f64,
-                        threshold: self.thresholds.queue_depth_critical as f64,
-                    });
-                } else if latest.queue_depth >= self.thresholds.queue_depth_warning {
-                    alerts.push(Alert {
-                        model: snapshot.model.clone(),
-                        version: snapshot.version.clone(),
-                        rule: "queue_depth".to_string(),
-                        message: format!(
-                            "Queue depth {} exceeds warning threshold {}",
-                            latest.queue_depth, self.thresholds.queue_depth_warning
-                        ),
-                        severity: "warning".to_string(),
-                        timestamp: now,
-                        value: latest.queue_depth as f64,
-                        threshold: self.thresholds.queue_depth_warning as f64,
-                    });
-                }
-
-                // P99 latency alerts
-                if latest.p99_ms >= self.thresholds.p99_ms_critical {
-                    alerts.push(Alert {
-                        model: snapshot.model.clone(),
-                        version: snapshot.version.clone(),
-                        rule: "p99_ms".to_string(),
-                        message: format!(
-                            "P99 latency {:.1}ms exceeds critical threshold {:.1}ms",
-                            latest.p99_ms, self.thresholds.p99_ms_critical
-                        ),
-                        severity: "critical".to_string(),
-                        timestamp: now,
-                        value: latest.p99_ms,
-                        threshold: self.thresholds.p99_ms_critical,
-                    });
-                } else if latest.p99_ms >= self.thresholds.p99_ms_warning {
-                    alerts.push(Alert {
-                        model: snapshot.model.clone(),
-                        version: snapshot.version.clone(),
-                        rule: "p99_ms".to_string(),
-                        message: format!(
-                            "P99 latency {:.1}ms exceeds warning threshold {:.1}ms",
-                            latest.p99_ms, self.thresholds.p99_ms_warning
-                        ),
-                        severity: "warning".to_string(),
-                        timestamp: now,
-                        value: latest.p99_ms,
-                        threshold: self.thresholds.p99_ms_warning,
-                    });
-                }
-            }
-        }
-
-        alerts
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Version Compare
 // ---------------------------------------------------------------------------
 
@@ -745,7 +717,7 @@ impl VersionComparator {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn now_secs() -> f64 {
+pub(super) fn now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -818,6 +790,39 @@ fn counter_family_sum(
             total += m.get_counter().value();
             found = true;
         }
+    }
+    found.then_some(total)
+}
+
+/// Sum a counter family's series for one (model, version), requiring every
+/// filter label to carry one of the allowed values. An empty filter list sums
+/// across whatever extra labels the family carries. None when no series
+/// matched at all (the caller maps that to a zero rate).
+fn counter_family_sum_filtered(
+    families: &[prometheus::proto::MetricFamily],
+    name: &str,
+    model: &str,
+    version: &str,
+    filters: &[(&str, &[&str])],
+) -> Option<f64> {
+    let family = families.iter().find(|mf| mf.name() == name)?;
+    let mut total = 0.0;
+    let mut found = false;
+    'series: for m in family.get_metric() {
+        if !labels_match(m, model, version) {
+            continue;
+        }
+        for (label, allowed) in filters {
+            let matched = m
+                .get_label()
+                .iter()
+                .any(|l| l.name() == *label && allowed.contains(&l.value()));
+            if !matched {
+                continue 'series;
+            }
+        }
+        total += m.get_counter().value();
+        found = true;
     }
     found.then_some(total)
 }

@@ -4,6 +4,10 @@
 #![allow(clippy::expect_used)]
 
 fn main() {
+    // The proto lives outside this package, so Cargo cannot infer the
+    // dependency. Without this directive a proto edit does not rebuild the
+    // generated Rust and consumers silently compile against stale messages.
+    println!("cargo:rerun-if-changed=../../src/proto/liteserver.proto");
     tonic_build::configure()
         .build_server(false)
         .build_client(false)

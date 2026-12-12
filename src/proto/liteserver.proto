@@ -268,11 +268,21 @@ message AcceleratorReading {
 message Metrics {
   float prefill_ms = 1;
   float decode_ms = 2;
+  // Approximate streaming output-chunk count. Kept for backward compatibility;
+  // exact accounting travels in input_tokens/output_tokens when the model
+  // reports it.
   int32 tokens_generated = 3;
   repeated MetricValue gauges = 4;
   repeated MetricValue counters = 5;
   repeated MetricValue histograms = 6;
   repeated AcceleratorReading accelerator = 7;
+  // Exact token usage, when the model can count it (tokenizer or backend
+  // usage). Absent means "not reported" — the core must not fabricate values.
+  optional int32 input_tokens = 8;
+  optional int32 output_tokens = 9;
+  // Model-reported KV-cache utilization in [0,1]; absent means "not
+  // reported" (the GIE gauge stays NaN).
+  optional float kv_cache_utilization = 10;
 }
 
 // ===== gRPC Service =====

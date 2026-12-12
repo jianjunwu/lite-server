@@ -14,6 +14,22 @@
 
 #![allow(dead_code)] // reserved naming surface; consumed as OTel stabilizes
 
+use opentelemetry::trace::TraceContextExt;
+use opentelemetry::Context;
+
+/// Hex trace id of `cx`, or an empty string when the context carries no valid
+/// span (telemetry disabled or an unsampled/invalid parent). Transport
+/// adapters use this for log correlation without a direct opentelemetry
+/// dependency.
+pub fn trace_id_str(cx: &Context) -> String {
+    let span_context = cx.span().span_context().clone();
+    if span_context.is_valid() {
+        span_context.trace_id().to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// Top-level namespace prefix.
 pub const NAMESPACE: &str = "gen_ai";
 

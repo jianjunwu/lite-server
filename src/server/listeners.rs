@@ -13,7 +13,6 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::grpc::{bind_grpc_listener, GrpcListener};
 use crate::http::HttpListener;
-use crate::metrics::prometheus;
 use tracing::info;
 
 /// The enabled listeners, bound ahead of the initial model load.
@@ -127,12 +126,30 @@ pub async fn serve_metrics(listener: tokio::net::TcpListener) -> Result<(), AppE
 
     let app = axum::Router::new().route(
         "/metrics",
-        axum::routing::get(|| async {
-            let body = prometheus::gather_metrics();
-            axum::response::Response::builder()
-                .header("content-type", "text/plain; charset=utf-8")
-                .body(body)
-                .expect("metrics response: builder should not fail with string body")
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            // Same negotiation as the main-port handler: OpenMetrics text when
+            // requested, gzip when the client accepts it.
+            let accept = headers.get("accept").and_then(|v| v.to_str().ok());
+            let accept_encoding = headers.get("accept-encoding").and_then(|v| v.to_str().ok());
+            match crate::http::handlers::encode_metrics(accept, accept_encoding) {
+                Ok(encoded) => {
+                    let mut builder = axum::response::Response::builder()
+                        .header("content-type", encoded.content_type);
+                    if let Some(encoding) = encoded.content_encoding {
+                        builder = builder
+                            .header("content-encoding", encoding)
+                            .header("vary", "accept-encoding");
+                    }
+                    builder
+                        .body(axum::body::Body::from(encoded.body))
+                        .expect("metrics response: static headers and a body cannot fail")
+                }
+                Err(_) => {
+                    let mut response = axum::response::Response::new(axum::body::Body::empty());
+                    *response.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                    response
+                }
+            }
         }),
     );
 

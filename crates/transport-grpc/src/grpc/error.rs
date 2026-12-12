@@ -224,9 +224,55 @@ pub(super) fn grpc_stream_reject_reason(code: tonic::Code) -> &'static str {
     }
 }
 
+/// Canonical gRPC status-code label for the route RED `code` label. The set
+/// is the fixed gRPC code table, so cardinality is bounded.
+pub(crate) fn grpc_code_label(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "CANCELLED",
+        tonic::Code::Unknown => "UNKNOWN",
+        tonic::Code::InvalidArgument => "INVALID_ARGUMENT",
+        tonic::Code::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        tonic::Code::NotFound => "NOT_FOUND",
+        tonic::Code::AlreadyExists => "ALREADY_EXISTS",
+        tonic::Code::PermissionDenied => "PERMISSION_DENIED",
+        tonic::Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+        tonic::Code::FailedPrecondition => "FAILED_PRECONDITION",
+        tonic::Code::Aborted => "ABORTED",
+        tonic::Code::OutOfRange => "OUT_OF_RANGE",
+        tonic::Code::Unimplemented => "UNIMPLEMENTED",
+        tonic::Code::Internal => "INTERNAL",
+        tonic::Code::Unavailable => "UNAVAILABLE",
+        tonic::Code::DataLoss => "DATA_LOSS",
+        tonic::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+/// Map a gRPC status code to the closed rejection-reason label set. Capacity
+/// and transient conditions are separated so operators can tell a throttled
+/// client from an unauthenticated or malformed request.
+pub(crate) fn grpc_rejection_reason(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Unauthenticated | tonic::Code::PermissionDenied => "auth",
+        tonic::Code::ResourceExhausted => "rate_limit",
+        tonic::Code::Unavailable => "not_ready",
+        tonic::Code::DeadlineExceeded => "timeout",
+        tonic::Code::InvalidArgument
+        | tonic::Code::OutOfRange
+        | tonic::Code::FailedPrecondition => "validation",
+        _ => "other",
+    }
+}
+
 /// Log a gRPC error status with graded severity, then return it (parity
 /// with HTTP error.rs:256-270 — gRPC handlers previously logged nothing).
+/// Also the centralized rejection counter: every error status assembled by a
+/// handler flows through here.
 pub(crate) fn err(status: Status) -> Status {
+    crate::metrics::prometheus::record_request_rejection(
+        "grpc",
+        grpc_rejection_reason(status.code()),
+    );
     if is_client_class(status.code()) {
         tracing::info!(
             code = ?status.code(),
@@ -738,5 +784,54 @@ mod audit_tests {
             "backend does not support streaming".to_string(),
         ));
         assert_eq!(status.code(), tonic::Code::Unimplemented);
+    }
+
+    /// The route RED `code` label must be a fixed string per status; tonic's
+    /// `Code` has no stable string representation of its own.
+    #[test]
+    fn grpc_code_label_is_canonical() {
+        assert_eq!(super::grpc_code_label(tonic::Code::Ok), "OK");
+        assert_eq!(
+            super::grpc_code_label(tonic::Code::DeadlineExceeded),
+            "DEADLINE_EXCEEDED"
+        );
+        assert_eq!(
+            super::grpc_code_label(tonic::Code::ResourceExhausted),
+            "RESOURCE_EXHAUSTED"
+        );
+        assert_eq!(
+            super::grpc_code_label(tonic::Code::Unauthenticated),
+            "UNAUTHENTICATED"
+        );
+    }
+
+    #[test]
+    fn grpc_rejection_reason_maps_the_closed_set() {
+        let cases = [
+            (tonic::Code::Unauthenticated, "auth"),
+            (tonic::Code::PermissionDenied, "auth"),
+            (tonic::Code::ResourceExhausted, "rate_limit"),
+            (tonic::Code::Unavailable, "not_ready"),
+            (tonic::Code::DeadlineExceeded, "timeout"),
+            (tonic::Code::InvalidArgument, "validation"),
+            (tonic::Code::Internal, "other"),
+        ];
+        for (code, want) in cases {
+            assert_eq!(super::grpc_rejection_reason(code), want, "code {code:?}");
+        }
+    }
+
+    #[test]
+    fn err_records_the_rejection_counter() {
+        let counter = || {
+            crate::metrics::prometheus::REQUESTS_REJECTED_TOTAL.with_label_values(&["grpc", "auth"])
+        };
+        let before = counter().get();
+        let status = super::err(tonic::Status::permission_denied("nope"));
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert!(
+            counter().get() >= before + 1.0,
+            "auth failures must increment the grpc rejection counter"
+        );
     }
 }

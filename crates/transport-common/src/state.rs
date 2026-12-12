@@ -98,12 +98,7 @@ impl AppState {
         let repo_path = engine::config::resolve_repo_path(repo_path);
         let admission = AdmissionCounter::new(config.server.max_inflight);
         // Thresholds from config.alerts (defaults = legacy hardcoded).
-        let alert_thresholds = AlertThresholds {
-            queue_depth_warning: config.alerts.queue_depth_warning,
-            queue_depth_critical: config.alerts.queue_depth_critical,
-            p99_ms_warning: config.alerts.p99_ms_warning,
-            p99_ms_critical: config.alerts.p99_ms_critical,
-        };
+        let alert_thresholds = AlertThresholds::from(&config.alerts);
         let inference = Arc::new(InferenceDeps::new(
             registry.clone(),
             worker_manager.clone(),

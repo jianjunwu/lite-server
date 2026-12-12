@@ -829,6 +829,10 @@ async fn h2_bidi_entry_impl(
                     // Per-stream chunk count (a close-log field, reported by the
                     // single finalizer; not a metric).
                     let mut chunks: u64 = 0;
+                    // TPOT inputs: first-chunk latency and the exact output
+                    // count from the terminal Done frame.
+                    let mut ttft_secs: Option<f64> = None;
+                    let mut output_tokens: Option<u64> = None;
 
                     loop {
                         let chunk = match source.recv(stream_deadline, stream_idle).await {
@@ -896,11 +900,13 @@ async fn h2_bidi_entry_impl(
                                 chunks += 1;
                                 if stream_metrics {
                                     if first_chunk {
+                                        let ttft = open_time.elapsed().as_secs_f64();
+                                        ttft_secs = Some(ttft);
                                         prometheus::record_stream_ttft(
                                             &metrics_model,
                                             &metrics_version,
                                             "http2",
-                                            open_time.elapsed().as_secs_f64(),
+                                            ttft,
                                         );
                                         first_chunk = false;
                                     } else {
@@ -964,6 +970,12 @@ async fn h2_bidi_entry_impl(
                                     &metrics_version,
                                     done.metrics.as_ref(),
                                 );
+                                output_tokens = done
+                                    .metrics
+                                    .as_ref()
+                                    .and_then(|m| m.output_tokens)
+                                    .filter(|n| *n > 0)
+                                    .map(|n| n as u64);
                                 let frame = match render_h2_frame(
                                     bidi_protocol,
                                     &stream_id_out,
@@ -1005,6 +1017,8 @@ async fn h2_bidi_entry_impl(
                         stream_metrics,
                         output_bytes,
                         chunks,
+                        ttft_secs,
+                        output_tokens,
                     );
                     // The streaming step's latency, measured at stream close.
                     if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
@@ -1046,6 +1060,8 @@ async fn h2_bidi_entry_impl(
                         stream_metrics,
                         0,
                         0,
+                        None,
+                        None,
                     );
                     panic_cancel.cancel(&panic_stream_id).await;
                     if let Some(h) = panic_violation_abort {
@@ -1838,56 +1854,6 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(axum::http::header::CONTENT_TYPE, val.parse().unwrap());
         h
-    }
-
-    #[test]
-    fn bidi_is_json_missing_ct_is_true() {
-        assert!(bidi_initial_data_is_json(&HeaderMap::new()));
-    }
-
-    #[test]
-    fn bidi_is_json_framing_ct_is_true() {
-        assert!(bidi_initial_data_is_json(&ct_header(
-            "application/x-lite-bidi"
-        )));
-    }
-
-    #[test]
-    fn bidi_is_json_framing_ct_with_params_is_true() {
-        assert!(bidi_initial_data_is_json(&ct_header(
-            "application/x-lite-bidi; charset=utf-8"
-        )));
-    }
-
-    #[test]
-    fn bidi_is_json_application_json_is_true() {
-        assert!(bidi_initial_data_is_json(&ct_header("application/json")));
-    }
-
-    #[test]
-    fn bidi_is_json_suffix_json_is_true() {
-        assert!(bidi_initial_data_is_json(&ct_header(
-            "application/vnd.api+json"
-        )));
-    }
-
-    #[test]
-    fn bidi_is_json_image_png_is_false() {
-        assert!(!bidi_initial_data_is_json(&ct_header("image/png")));
-    }
-
-    #[test]
-    fn bidi_is_json_octet_stream_is_false() {
-        assert!(!bidi_initial_data_is_json(&ct_header(
-            "application/octet-stream"
-        )));
-    }
-
-    #[test]
-    fn bidi_is_json_malformed_ct_is_false() {
-        assert!(!bidi_initial_data_is_json(&ct_header(
-            "not-a-valid/content-type!!!"
-        )));
     }
 
     /// With server.timeout disabled (<=0), the first-LPM-frame wait falls back

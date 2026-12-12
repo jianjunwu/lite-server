@@ -71,10 +71,29 @@ async fn access_log_middleware(
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().chars().take(64).collect::<String>());
+    // Correlation ids live in the request extensions (filled by the outer
+    // observability/context stack). The trace id is only present when OTel is
+    // enabled; empty otherwise, so shippers never see a bogus all-zero id.
+    let (request_id, trace_id) = request
+        .extensions()
+        .get::<crate::request_context::RequestContext>()
+        .map(|cx| {
+            (
+                cx.request_id.as_str().to_string(),
+                crate::telemetry::trace_id_str(&cx.trace_cx),
+            )
+        })
+        .unwrap_or_default();
+    let version = resolved.clone().unwrap_or_default();
+    let route = crate::access_control::route_template(&path);
     let start = Instant::now();
     let response = next.run(request).await;
     info!(
         model = %model,
+        version = %version,
+        request_id = %request_id,
+        trace_id = %trace_id,
+        route,
         method = %method,
         path = %path,
         status = response.status().as_u16(),

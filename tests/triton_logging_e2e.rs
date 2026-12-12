@@ -427,6 +427,7 @@ async fn init_reloads_the_live_filters_and_re_serve_reuses_the_control() {
 
     let (guard, control) = lite_server::logging::init(
         "info",
+        lite_server::config::LogFormat::Text,
         Some(info_path.to_str().unwrap()),
         Some(error_path.to_str().unwrap()),
         "none",
@@ -437,8 +438,17 @@ async fn init_reloads_the_live_filters_and_re_serve_reuses_the_control() {
     );
     let control = control.expect("the first init installs the subscriber and yields a control");
 
-    let (_guard2, control2) =
-        lite_server::logging::init("warn", None, None, "none", 1, 1, false, None);
+    let (_guard2, control2) = lite_server::logging::init(
+        "warn",
+        lite_server::config::LogFormat::Text,
+        None,
+        None,
+        "none",
+        1,
+        1,
+        false,
+        None,
+    );
     let control2 = control2.expect("re-serve must still report a control");
     assert!(
         std::sync::Arc::ptr_eq(&control, &control2),

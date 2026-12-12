@@ -1,3 +1,4 @@
+use engine::config::LogFormat;
 use std::fs::{rename, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -137,6 +138,7 @@ fn build_filter(level: &str, rust_log: Option<&str>) -> (EnvFilter, bool) {
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     level: &str,
+    format: LogFormat,
     info_output: Option<&str>,
     error_output: Option<&str>,
     rotation: &str,
@@ -165,95 +167,116 @@ pub fn init(
         std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref(),
     );
 
-    // stdout layer (always)
-    let stdout_layer = fmt::layer().with_target(true).with_thread_ids(true);
+    // The text and JSON encoders have different concrete layer types, so the
+    // whole composition is expanded once per encoding. Everything else —
+    // filters, reload handles, writers, guards — is identical.
+    macro_rules! install {
+        ($make_layer:expr) => {{
+            let stdout_layer = ($make_layer)().with_target(true).with_thread_ids(true);
 
-    // The main filter is reloadable so `/v2/logging` can adjust verbosity at
-    // runtime; the reload handle is erased into the control's closure.
-    let (main_filter_layer, main_handle) = tracing_subscriber::reload::Layer::new(filter.clone());
-    let main_reload: Box<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync> =
-        Box::new(move |new_filter| main_handle.reload(new_filter).map_err(|e| e.to_string()));
+            // The main filter is reloadable so `/v2/logging` can adjust
+            // verbosity at runtime; the reload handle is erased into the
+            // control's closure.
+            let (main_filter_layer, main_handle) =
+                tracing_subscriber::reload::Layer::new(filter.clone());
+            let main_reload: Box<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync> =
+                Box::new(move |new_filter| {
+                    main_handle.reload(new_filter).map_err(|e| e.to_string())
+                });
 
-    let mut info_guard = None;
-    // The info-file sink rides its own reloadable copy of the filter, mutated
-    // in place per update; `RuntimeLogControl` moves it together with the
-    // main filter.
-    let (info_layer, info_reload) = if let Some(path) = info_output {
-        match create_writer(path, rotation, max_size, backup_count, include_hostname) {
-            Ok((writer, guard)) => {
-                info_guard = Some(guard);
-                let (layer, handle) = tracing_subscriber::reload::Layer::new(
-                    fmt::layer()
-                        .with_writer(writer)
-                        .with_ansi(false)
-                        .with_filter(filter),
-                );
-                // `Handle::reload` cannot swap a `Filtered` layer wholesale —
-                // the replacement would carry no registered FilterId and
-                // panic on first use (tracing#1629). Mutate the filter in
-                // place instead, which keeps the registration.
-                let reload: Box<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync> =
-                    Box::new(move |new_filter| {
-                        handle
-                            .modify(|layer| *layer.filter_mut() = new_filter)
-                            .map_err(|e| e.to_string())
-                    });
-                (Some(layer), Some(reload))
-            }
-            Err(e) => {
-                eprintln!("Failed to create info log file '{}': {}", path, e);
+            let mut info_guard = None;
+            // The info-file sink rides its own reloadable copy of the filter,
+            // mutated in place per update; `RuntimeLogControl` moves it
+            // together with the main filter.
+            let (info_layer, info_reload) = if let Some(path) = info_output {
+                match create_writer(path, rotation, max_size, backup_count, include_hostname) {
+                    Ok((writer, guard)) => {
+                        info_guard = Some(guard);
+                        let (layer, handle) = tracing_subscriber::reload::Layer::new(
+                            ($make_layer)()
+                                .with_writer(writer)
+                                .with_ansi(false)
+                                .with_filter(filter),
+                        );
+                        // `Handle::reload` cannot swap a `Filtered` layer
+                        // wholesale — the replacement would carry no registered
+                        // FilterId and panic on first use (tracing#1629).
+                        // Mutate the filter in place instead, which keeps the
+                        // registration.
+                        let reload: Box<dyn Fn(EnvFilter) -> Result<(), String> + Send + Sync> =
+                            Box::new(move |new_filter| {
+                                handle
+                                    .modify(|layer| *layer.filter_mut() = new_filter)
+                                    .map_err(|e| e.to_string())
+                            });
+                        (Some(layer), Some(reload))
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to create info log file '{}': {}", path, e);
+                        (None, None)
+                    }
+                }
+            } else {
                 (None, None)
-            }
-        }
-    } else {
-        (None, None)
-    };
+            };
 
-    let mut error_guard = None;
-    // The error file is NOT reloadable: it stays error-only whatever the
-    // runtime level becomes.
-    let error_filter = EnvFilter::new("error");
-    let error_layer = if let Some(path) = error_output {
-        match create_writer(path, rotation, max_size, backup_count, include_hostname) {
-            Ok((writer, guard)) => {
-                error_guard = Some(guard);
-                Some(
-                    fmt::layer()
-                        .with_writer(writer)
-                        .with_ansi(false)
-                        .with_filter(error_filter),
-                )
-            }
-            Err(e) => {
-                eprintln!("Failed to create error log file '{}': {}", path, e);
+            let mut error_guard = None;
+            // The error file is NOT reloadable: it stays error-only whatever
+            // the runtime level becomes.
+            let error_filter = EnvFilter::new("error");
+            let error_layer = if let Some(path) = error_output {
+                match create_writer(path, rotation, max_size, backup_count, include_hostname) {
+                    Ok((writer, guard)) => {
+                        error_guard = Some(guard);
+                        Some(
+                            ($make_layer)()
+                                .with_writer(writer)
+                                .with_ansi(false)
+                                .with_filter(error_filter),
+                        )
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to create error log file '{}': {}", path, e);
+                        None
+                    }
+                }
+            } else {
                 None
-            }
-        }
-    } else {
-        None
-    };
+            };
 
-    // The OTel layer is `Layer<Registry>` (a boxed trait object), so it
-    // must ride INNERMOST — applied to the bare registry before the fmt layers
-    // (which are `Layer<S>` for any subscriber and adapt on top). When telemetry
-    // is off, a no-op `Identity` layer keeps the subscriber type uniform.
-    use tracing_subscriber::layer::Identity;
-    let otel: crate::telemetry::BoxedLayer =
-        otel_layer.unwrap_or_else(|| Box::new(Identity::new()));
-    // Idempotent: the tracing global subscriber is a process singleton.
-    // `.init()` panics on a second call, which would crash a process that calls
-    // serve() again (e.g. stop_server() then restart, or an embedder re-entering
-    // serve after a graceful stop). A failed try_init means the global
-    // subscriber was already taken — by our own first install (re-serve,
-    // handled above) or by an embedder's external subscriber.
-    let installed = tracing_subscriber::registry()
-        .with(otel)
-        .with(main_filter_layer)
-        .with(stdout_layer)
-        .with(info_layer)
-        .with(error_layer)
-        .try_init()
-        .is_ok();
+            // The OTel layer is `Layer<Registry>` (a boxed trait object), so
+            // it rides INNERMOST — applied to the bare registry before the fmt
+            // layers. When telemetry is off, a no-op `Identity` layer keeps the
+            // subscriber type uniform.
+            use tracing_subscriber::layer::Identity;
+            let otel: crate::telemetry::BoxedLayer =
+                otel_layer.unwrap_or_else(|| Box::new(Identity::new()));
+            // Idempotent: the tracing global subscriber is a process
+            // singleton. `.init()` panics on a second call, which would crash a
+            // process that calls serve() again (re-serve, or an embedder
+            // re-entering serve after a graceful stop). A failed try_init means
+            // the global subscriber was already taken — by our own first
+            // install (handled above) or by an embedder's external subscriber.
+            let installed = tracing_subscriber::registry()
+                .with(otel)
+                .with(main_filter_layer)
+                .with(stdout_layer)
+                .with(info_layer)
+                .with(error_layer)
+                .try_init()
+                .is_ok();
+            (installed, main_reload, info_reload, info_guard, error_guard)
+        }};
+    }
+
+    let (installed, main_reload, info_reload, info_guard, error_guard) = match format {
+        LogFormat::Text => install!(fmt::layer),
+        LogFormat::Json => install!(|| fmt::layer()
+            .json()
+            .flatten_event(true)
+            .with_current_span(false)
+            .with_span_list(true)),
+    };
 
     // The control reports the configured level when it is a plain level
     // token; an exotic configured value (one EnvFilter accepted lossily)
@@ -759,7 +782,17 @@ mod tests {
     #[serial_test::serial(logging_init)]
     fn init_under_an_external_subscriber_yields_no_control() {
         testkit::test_tracing::ensure_always_on_subscriber();
-        let (_guard, control) = init("info", None, None, "none", 1, 1, false, None);
+        let (_guard, control) = init(
+            "info",
+            LogFormat::Text,
+            None,
+            None,
+            "none",
+            1,
+            1,
+            false,
+            None,
+        );
         assert!(
             control.is_none(),
             "an externally owned global subscriber must yield no control"

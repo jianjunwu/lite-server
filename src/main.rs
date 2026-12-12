@@ -44,6 +44,10 @@ enum Commands {
         #[arg(long)]
         log_level: Option<String>,
 
+        /// Log output format: text, json
+        #[arg(long, value_parser = ["text", "json"])]
+        log_format: Option<String>,
+
         /// Info log file path
         #[arg(long)]
         log_info_output: Option<String>,
@@ -185,6 +189,7 @@ fn main() {
             threads,
             timeout,
             log_level,
+            log_format,
             log_info_output,
             log_error_output,
             log_rotation,
@@ -223,6 +228,7 @@ fn main() {
                 threads,
                 timeout,
                 log_level: log_level.clone(),
+                log_format,
                 log_info_output,
                 log_error_output,
                 log_rotation,
@@ -289,6 +295,7 @@ fn main() {
             };
             let (_log_guard, log_control) = lite_server::logging::init(
                 &cfg.logging.level,
+                cfg.logging.format,
                 cfg.logging.info_output.as_deref(),
                 cfg.logging.error_output.as_deref(),
                 &cfg.logging.rotation,

@@ -107,5 +107,11 @@ pub(super) async fn recycle_worker(
             "Recycle respawn signal dropped; releasing the claim"
         );
         dispatch.outlier.release_recycle(worker_idx);
+    } else {
+        crate::metrics::prometheus::record_worker_recycle(
+            &dispatch.model_name,
+            &dispatch.version,
+            "rolling_recycle",
+        );
     }
 }

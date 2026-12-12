@@ -322,10 +322,27 @@ fn completion_chunk(text: &str) -> worker_protocol::CompletionChunk {
 impl worker_backend::chat::ChatBackend for OpenAiProbe {
     fn chat<'a>(
         &'a self,
-        _request: ChatRequest,
+        request: ChatRequest,
         _ctx: &'a RequestContext,
     ) -> worker_backend::chat::OpenAiFuture<'a, worker_protocol::ChatResponse> {
-        async { Err(BackendError::not_implemented("chat")) }.boxed()
+        async move {
+            let usage = request
+                .extra
+                .get("usage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                .then(|| worker_protocol::ChatUsage::new(3, 5));
+            Ok(worker_protocol::ChatResponse {
+                id: "chatcmpl-1".to_string(),
+                object: "chat.completion".to_string(),
+                created: 1,
+                model: "echo".to_string(),
+                choices: Vec::new(),
+                usage,
+                extra: serde_json::Map::new(),
+            })
+        }
+        .boxed()
     }
 
     fn chat_stream<'a>(
@@ -348,6 +365,13 @@ impl worker_backend::chat::ChatBackend for OpenAiProbe {
                         token.cancelled().await;
                         Some((Ok(chat_chunk("late")), (2, gate, token, note)))
                     }
+                    1 if gate == "usage" => Some((
+                        Ok(worker_protocol::ChatChunk {
+                            usage: Some(worker_protocol::ChatUsage::new(3, 5)),
+                            ..chat_chunk("done")
+                        }),
+                        (2, gate, token, note),
+                    )),
                     1 if gate == "park" => {
                         futures::future::pending::<()>().await;
                         None

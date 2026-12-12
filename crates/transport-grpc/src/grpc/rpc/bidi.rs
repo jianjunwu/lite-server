@@ -268,6 +268,12 @@ impl GrpcService {
             span_id = tracing::field::Empty,
             body_bytes = initial_data.len() as i64,
             body_kind = crate::grpc::payload::body_kind_label(&headers),
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            "gen_ai.operation.name" = "stream",
+            "gen_ai.request.model" = %model_name,
+            "gen_ai.response.model" = %resolved_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
         );
         // Link the bidi inference span to the inbound trace (single
         // extract — reuses the interceptor's RequestContext.trace_cx).
@@ -719,6 +725,12 @@ impl GrpcService {
             let mut output_bytes: u64 = 0;
             // Per-stream chunk count (a close-time log field, reported once at close, not a metric).
             let mut chunks: u64 = 0;
+            // TPOT inputs: TTFT is known at the first chunk, the exact output
+            // token count only at the worker's Done frame.
+            let mut ttft_secs: Option<f64> = None;
+            let mut output_tokens: Option<u64> = None;
+            // Route-level RED status; terminal branches override it from "OK".
+            let mut route_code = "OK";
 
             loop {
                 let chunk = match streaming::recv_chunk(&mut chunk_rx, stream_deadline, stream_idle)
@@ -731,6 +743,7 @@ impl GrpcService {
                         // killed worker is distinguishable from a clean EOF.
                         reason = crate::metrics::prometheus::StreamCloseReason::WorkerEof;
                         stream_family = "5xx";
+                        route_code = "UNAVAILABLE";
                         let _ = tokio::time::timeout(
                             streaming::TERMINAL_SEND_TIMEOUT,
                             tx.send(Err(Status::unavailable("worker exited mid-stream"))),
@@ -746,6 +759,7 @@ impl GrpcService {
                             "bidi stream closed: deadline/idle elapsed"
                         );
                         stream_family = "5xx";
+                        route_code = "DEADLINE_EXCEEDED";
                         // A mid-stream reclaim — deadline OR idle
                         // — is terminal: an Err item ends the tonic stream
                         // (nothing may follow).
@@ -775,7 +789,9 @@ impl GrpcService {
                         chunks += 1;
                         if stream_metrics {
                             if first_chunk {
-                                crate::metrics::prometheus::record_stream_ttft(&metrics_model, &metrics_version, "grpc", open_time.elapsed().as_secs_f64());
+                                let ttft = open_time.elapsed().as_secs_f64();
+                                ttft_secs = Some(ttft);
+                                crate::metrics::prometheus::record_stream_ttft(&metrics_model, &metrics_version, "grpc", ttft);
                                 first_chunk = false;
                             } else {
                                 crate::metrics::prometheus::record_stream_tbt(&metrics_model, &metrics_version, "grpc", last_chunk_time.elapsed().as_secs_f64());
@@ -791,6 +807,7 @@ impl GrpcService {
                             None => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Protocol;
                                 stream_family = "5xx";
+                                route_code = "INTERNAL";
                                 break;
                             }
                         };
@@ -803,14 +820,17 @@ impl GrpcService {
                             }
                             streaming::SendOutcome::Sent(Err(_)) => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Cancel;
+                                route_code = "CANCELLED";
                                 break;
                             }
                             streaming::SendOutcome::Deadline => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Deadline;
+                                route_code = "DEADLINE_EXCEEDED";
                                 break;
                             }
                             streaming::SendOutcome::Idle => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Idle;
+                                route_code = "DEADLINE_EXCEEDED";
                                 break;
                             }
                         }
@@ -819,6 +839,7 @@ impl GrpcService {
                         reason = crate::metrics::prometheus::StreamCloseReason::Error;
                         let grpc_err = stream_error_status(&e.message);
                         stream_family = grpc_code_to_status_family(grpc_err.code());
+                        route_code = crate::grpc::error::grpc_code_label(grpc_err.code());
                         // Terminal: tonic's encode layer stops polling at the
                         // first Err item, so nothing may follow it on this
                         // channel (stream_infer / decoupled parity).
@@ -846,9 +867,16 @@ impl GrpcService {
                             None => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Protocol;
                                 stream_family = "5xx";
+                                route_code = "INTERNAL";
                                 break;
                             }
                         };
+                        output_tokens = done
+                            .metrics
+                            .as_ref()
+                            .and_then(|m| m.output_tokens)
+                            .filter(|n| *n > 0)
+                            .map(|n| n as u64);
                         reason = crate::metrics::prometheus::StreamCloseReason::Done;
                         // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.
                         let _ = tokio::time::timeout(
@@ -877,6 +905,13 @@ impl GrpcService {
                 stream_metrics,
                 output_bytes,
                 chunks,
+                ttft_secs,
+                output_tokens,
+            );
+            crate::metrics::prometheus::record_grpc_route(
+                "BidiStream",
+                route_code,
+                start.elapsed().as_secs_f64(),
             );
             // Streaming-step latency, measured at stream close.
             if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
@@ -931,6 +966,13 @@ impl GrpcService {
                     stream_metrics,
                     0,
                     0,
+                    None,
+                    None,
+                );
+                crate::metrics::prometheus::record_grpc_route(
+                    "BidiStream",
+                    "INTERNAL",
+                    panic_start.elapsed().as_secs_f64(),
                 );
                 if is_ensemble {
                     crate::ensemble::cancel_chain(
