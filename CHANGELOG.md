@@ -7,6 +7,32 @@ are `v0.9.0-rc0`, `v0.9.0-rc1`, and `v0.9.0-rc2`.
 
 ## [Unreleased]
 
+### Added
+
+- Chinese mirrors for [docs/observability.md](docs/observability.md) and
+  [docs/protocol.md](docs/protocol.md).
+- `tools/check_workspace.py` now fails when the `miraserver` version in
+  `uv.lock` drifts from `Cargo.toml` / `pyproject.toml`.
+
+### Changed
+
+- CI runs the real Rust and pytest suites on every push to `main` and on the
+  nightly schedule, not only on pull requests and release tags.
+- Dependencies: `axum` is unified on 0.8, `prometheus` is on 0.14, and `pyo3`
+  is on 0.30. The lockfile refresh resolves the unsound/yanked crates and the
+  protobuf, prometheus, and pyo3 advisories, so `cargo audit` no longer
+  ignores any advisory.
+- Example runner readiness probes use `127.0.0.1` and a proxy-free opener so
+  macOS system proxies cannot hijack loopback requests.
+
+### Fixed
+
+- A bidi stream cancel that arrives before the session registers now aborts
+  the session instead of leaking it until the client disconnects.
+- Hot reload integration tests are no longer ignored. Each probe is bounded by
+  the remaining deadline, so a stalled inference cannot mask a reload failure,
+  and the bytecode-invalidation regression assertion now runs in normal CI.
+
 ## [0.9.2] — 2026-12-11
 
 Triton/KServe parity, sequence lifecycle enforcement, read-only CLI probes,
