@@ -27,8 +27,15 @@ use bytes::Bytes;
 /// Render a neutral codec response as an HTTP response.
 pub(crate) fn render_protocol_response(response: ProtocolResponse) -> Response {
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK);
+    // The content type is authoritative in one place: a single `content-type`
+    // header here means JSON and raw bodies cannot end up with duplicates.
+    let content_type: Option<&str> = response.media_type.as_deref().or(match &response.body {
+        ProtocolBody::Bytes { media_type, .. } => media_type.as_deref(),
+        ProtocolBody::Json(_) => Some("application/json"),
+        ProtocolBody::Empty => None,
+    });
     let builder = apply_headers(Response::builder().status(status), &response.headers);
-    let builder = match &response.media_type {
+    let builder = match content_type {
         Some(media_type) => builder.header(header::CONTENT_TYPE, media_type),
         None => builder,
     };
@@ -195,17 +202,12 @@ fn finish(
     body: ProtocolBody,
     fallback_status: StatusCode,
 ) -> Response {
+    // Content type is resolved by the caller; never add it here.
     let (builder, body) = match body {
         ProtocolBody::Empty => (builder, Body::empty()),
-        ProtocolBody::Bytes { bytes, media_type } => {
-            let builder = match media_type {
-                Some(media_type) => builder.header(header::CONTENT_TYPE, media_type),
-                None => builder,
-            };
-            (builder, Body::from(bytes))
-        }
+        ProtocolBody::Bytes { bytes, .. } => (builder, Body::from(bytes)),
         ProtocolBody::Json(value) => (
-            builder.header(header::CONTENT_TYPE, "application/json"),
+            builder,
             Body::from(serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec())),
         ),
     };
@@ -290,6 +292,80 @@ mod tests {
             sse_error_value(ClientProtocol::OpenAi, Some(structured.clone()), "ignored"),
             serde_json::json!({"error": structured})
         );
+    }
+
+    #[tokio::test]
+    async fn response_media_type_is_written_once() {
+        let mut response =
+            ProtocolResponse::new(200, ProtocolBody::Json(serde_json::json!({"output": 1})));
+        response.media_type = Some("application/json; charset=utf-8".to_string());
+        let rendered = render_protocol_response(response);
+
+        let values: Vec<_> = rendered
+            .headers()
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0], "application/json; charset=utf-8");
+    }
+
+    #[tokio::test]
+    async fn body_media_type_is_written_once_without_response_media_type() {
+        let response = ProtocolResponse {
+            status: 200,
+            headers: ProtocolHeaders::default(),
+            media_type: None,
+            body: ProtocolBody::Bytes {
+                bytes: Bytes::from_static(b"raw"),
+                media_type: Some("application/octet-stream".to_string()),
+            },
+        };
+        let rendered = render_protocol_response(response);
+
+        let values: Vec<_> = rendered
+            .headers()
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0], "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn json_defaults_to_one_application_json_header() {
+        let response =
+            ProtocolResponse::new(200, ProtocolBody::Json(serde_json::json!({"output": 1})));
+        let rendered = render_protocol_response(response);
+
+        let values: Vec<_> = rendered
+            .headers()
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0], "application/json");
+    }
+
+    #[tokio::test]
+    async fn response_media_type_wins_over_body_media_type_without_duplicating() {
+        let mut response = ProtocolResponse::new(
+            200,
+            ProtocolBody::Bytes {
+                bytes: Bytes::from_static(b"raw"),
+                media_type: Some("application/octet-stream".to_string()),
+            },
+        );
+        response.media_type = Some("application/octet-stream".to_string());
+        let rendered = render_protocol_response(response);
+
+        let values: Vec<_> = rendered
+            .headers()
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0], "application/octet-stream");
     }
 
     #[tokio::test]
