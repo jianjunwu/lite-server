@@ -848,6 +848,7 @@ class TestServeArgs:
             "threads": 4,
             "timeout": 60.0,
             "log_level": "debug",
+            "log_format": "json",
             "log_info_output": "/tmp/info.log",
             "log_error_output": "/tmp/error.log",
             "log_rotation": "daily",
@@ -890,6 +891,7 @@ class TestServeArgs:
         assert called_with["respawn_max_retries"] == 4
         assert called_with["hook_http_timeout"] == 7.0
         assert called_with["shutdown_stream_grace_ms"] == 0
+        assert called_with["log_format"] == "json"
         assert "transport" not in called_with
 
 

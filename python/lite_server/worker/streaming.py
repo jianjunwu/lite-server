@@ -38,6 +38,7 @@ from lite_server.worker.common import (
     _make_stream_error,
     _meta_from_proto,
     _parse_json_payload,
+    _report_response_usage,
 )
 
 def _serialize_route_chunk(item) -> bytes:
@@ -667,17 +668,22 @@ async def _consume_chat_stream(
         if inspect.isawaitable(stream):
             stream = await stream
         async for chunk in stream:
+            # A backend may attach Usage to one chunk (or every chunk); mirror
+            # it so the Done frame carries exact input/output tokens.
+            _report_response_usage(lit_api, chunk)
             await socket.send(
                 _make_stream_chunk(
                     stream_id, _json.dumps(chunk.to_wire()), is_final=False
                 ).SerializeToString()
             )
-        await socket.send(_make_stream_done(stream_id).SerializeToString())
+        metrics = collect_metrics(lit_api)
+        await socket.send(_make_stream_done(stream_id, metrics).SerializeToString())
         await pipe.run_on_stream_close(ctx, "done")
     except asyncio.CancelledError:
         await pipe.run_on_stream_close(ctx, "cancel")
         raise
     except HTTPException as e:
+        collect_metrics(lit_api)
         log.warning("chat stream %s rejected: %s", stream_id, e.detail)
         await socket.send(
             _make_stream_error(
@@ -688,6 +694,7 @@ async def _consume_chat_stream(
         await socket.send(_make_stream_done(stream_id).SerializeToString())
         await pipe.run_on_stream_close(ctx, "error")
     except Exception as e:
+        collect_metrics(lit_api)
         log.error("chat stream %s failed: %s", stream_id, _format_exc_brief(e))
         await socket.send(
             _make_stream_error(
@@ -725,17 +732,20 @@ async def _consume_completion_stream(
         if inspect.isawaitable(stream):
             stream = await stream
         async for chunk in stream:
+            _report_response_usage(lit_api, chunk)
             await socket.send(
                 _make_stream_chunk(
                     stream_id, _json.dumps(chunk.to_wire()), is_final=False
                 ).SerializeToString()
             )
-        await socket.send(_make_stream_done(stream_id).SerializeToString())
+        metrics = collect_metrics(lit_api)
+        await socket.send(_make_stream_done(stream_id, metrics).SerializeToString())
         await pipe.run_on_stream_close(ctx, "done")
     except asyncio.CancelledError:
         await pipe.run_on_stream_close(ctx, "cancel")
         raise
     except HTTPException as e:
+        collect_metrics(lit_api)
         log.warning("completion stream %s rejected: %s", stream_id, e.detail)
         await socket.send(
             _make_stream_error(
@@ -746,6 +756,7 @@ async def _consume_completion_stream(
         await socket.send(_make_stream_done(stream_id).SerializeToString())
         await pipe.run_on_stream_close(ctx, "error")
     except Exception as e:
+        collect_metrics(lit_api)
         log.error("completion stream %s failed: %s", stream_id, _format_exc_brief(e))
         await socket.send(
             _make_stream_error(

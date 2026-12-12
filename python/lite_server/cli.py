@@ -27,6 +27,9 @@ def main(argv=None):
     serve_parser.add_argument("--model-repo", help="Model repository path")
     serve_parser.add_argument("--timeout", type=float, help="Request timeout")
     serve_parser.add_argument("--log-level", help="Log level")
+    serve_parser.add_argument(
+        "--log-format", choices=["text", "json"], help="Log output format"
+    )
     serve_parser.add_argument("--log-info-output", help="Info log file path")
     serve_parser.add_argument("--log-error-output", help="Error log file path")
     serve_parser.add_argument("--log-rotation", help="Log rotation: none, size, daily, hourly")
@@ -475,6 +478,7 @@ def _cmd_serve(args):
             threads=args.threads,
             timeout=args.timeout,
             log_level=args.log_level,
+            log_format=args.log_format,
             log_info_output=args.log_info_output,
             log_error_output=args.log_error_output,
             log_rotation=args.log_rotation,

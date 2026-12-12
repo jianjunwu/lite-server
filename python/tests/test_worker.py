@@ -1285,6 +1285,49 @@ class TestAsyncLoop:
         assert body["choices"][0]["message"]["content"] == "ok"
         assert body["usage"]["total_tokens"] == 3
 
+    def test_typed_chat_usage_is_reported_on_the_response_metrics(self):
+        from lite_server.chat import (
+            ChatAPI,
+            ChatChoice,
+            ChatMessage,
+            ChatResponse,
+            ChatUsage,
+        )
+
+        class ChatModel(ChatAPI, LitAPI):
+            async def chat(self, request, ctx=None):
+                return ChatResponse(
+                    id="chatcmpl-2",
+                    created=1,
+                    model=request.model,
+                    choices=[ChatChoice(
+                        index=0,
+                        message=ChatMessage(role="assistant", content="ok"),
+                        finish_reason="stop",
+                    )],
+                    usage=ChatUsage.of(5, 7),
+                )
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="chat-usage",
+            single=SingleRequest(data=json.dumps({
+                "model": "echo",
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode()),
+        )
+        req.meta.operation = "chat"
+        socket.inject(req.SerializeToString())
+        drive_loop(ChatModel(), socket)
+
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.HasField("metrics")
+        assert resp.metrics.HasField("input_tokens")
+        assert resp.metrics.input_tokens == 5
+        assert resp.metrics.HasField("output_tokens")
+        assert resp.metrics.output_tokens == 7
+
     def test_typed_completion_and_embedding_dispatch(self):
         from lite_server.chat import (
             CompletionAPI,
@@ -1697,6 +1740,56 @@ class TestAsyncLoop:
         done = Response()
         done.ParseFromString(socket._msgs[2])
         assert done.stream.HasField("done")
+
+    def test_typed_chat_stream_usage_lands_on_done_metrics(self):
+        from lite_server.chat import (
+            ChatAPI,
+            ChatChunk,
+            ChatChunkChoice,
+            ChatDelta,
+            ChatUsage,
+        )
+
+        class ChatStreamModel(ChatAPI, LitAPI):
+            async def chat_stream(self, request, ctx=None):
+                yield ChatChunk(
+                    id="backend",
+                    created=1,
+                    model=request.model,
+                    choices=[ChatChunkChoice(
+                        index=0, delta=ChatDelta(content="a")
+                    )],
+                )
+                # OpenAI-style usage-only terminal chunk.
+                yield ChatChunk(
+                    id="backend",
+                    created=1,
+                    model=request.model,
+                    usage=ChatUsage.of(4, 6),
+                )
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="chat-stream-usage",
+            stream=StreamRequest(stream_id="csu", open=StreamOpen(data=json.dumps({
+                "model": "echo",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode())),
+        )
+        req.stream.open.meta.operation = "chat"
+        socket.inject(req.SerializeToString())
+        drive_loop(ChatStreamModel(), socket)
+
+        assert len(socket._msgs) == 3
+        done = Response()
+        done.ParseFromString(socket._msgs[2])
+        assert done.stream.HasField("done")
+        metrics = done.stream.done.metrics
+        assert metrics.HasField("input_tokens")
+        assert metrics.input_tokens == 4
+        assert metrics.HasField("output_tokens")
+        assert metrics.output_tokens == 6
 
     def test_async_stream_with_sync_generator(self):
         class SyncStreamModel(LitAPI):

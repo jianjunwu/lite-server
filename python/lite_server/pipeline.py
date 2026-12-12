@@ -401,6 +401,11 @@ def collect_metrics(lit_api: LitAPI, tokens_generated: int | None = None) -> Met
     Accelerator readings are drained in the same swap: latest-per-device,
     so an idle model (no responses to piggyback on) simply keeps its buffer
     until traffic resumes — it cannot grow without bound.
+
+    Exact token usage and KV-cache utilization are drained in the same
+    swap. They are emitted with protobuf optional presence only when the
+    model actually reported them; absence is preserved (the core must not
+    fabricate zeros).
     """
     with lit_api._metric_lock:
         values = getattr(lit_api, "_metric_values", None) or []
@@ -408,6 +413,15 @@ def collect_metrics(lit_api: LitAPI, tokens_generated: int | None = None) -> Met
         accel_readings = list(getattr(lit_api, "_accelerator_readings", {}).values())
         if accel_readings:
             lit_api._accelerator_readings = {}
+        input_tokens = getattr(lit_api, "_reported_input_tokens", None)
+        output_tokens = getattr(lit_api, "_reported_output_tokens", None)
+        kv_cache_utilization = getattr(lit_api, "_kv_cache_utilization", None)
+        if hasattr(lit_api, "_reported_input_tokens"):
+            lit_api._reported_input_tokens = None
+        if hasattr(lit_api, "_reported_output_tokens"):
+            lit_api._reported_output_tokens = None
+        if hasattr(lit_api, "_kv_cache_utilization"):
+            lit_api._kv_cache_utilization = None
     specs = lit_api._metric_specs
     gauges, counters, histograms = [], [], []
     for mid, val in values:
@@ -421,10 +435,28 @@ def collect_metrics(lit_api: LitAPI, tokens_generated: int | None = None) -> Met
             elif spec.metric_type == "histogram":
                 histograms.append(mv)
     accelerator = [AcceleratorReading(**r) for r in accel_readings]
-    if not gauges and not counters and not histograms and not tokens_generated and not accelerator:
+    has_token_usage = input_tokens is not None or output_tokens is not None
+    if (
+        not gauges
+        and not counters
+        and not histograms
+        and not tokens_generated
+        and not accelerator
+        and not has_token_usage
+        and kv_cache_utilization is None
+    ):
         return None
+    # Optional proto fields: set only what was reported so presence survives.
+    optional: dict[str, int | float] = {}
+    if input_tokens is not None:
+        optional["input_tokens"] = input_tokens
+    if output_tokens is not None:
+        optional["output_tokens"] = output_tokens
+    if kv_cache_utilization is not None:
+        optional["kv_cache_utilization"] = kv_cache_utilization
     return Metrics(gauges=gauges, counters=counters, histograms=histograms,
-                   tokens_generated=tokens_generated or 0, accelerator=accelerator)
+                   tokens_generated=tokens_generated or 0, accelerator=accelerator,
+                   **optional)
 
 
 # ---------------------------------------------------------------------------

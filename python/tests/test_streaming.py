@@ -2181,6 +2181,49 @@ class TestStreamTokensGenerated:
         assert metrics.tokens_generated == 4
 
     @pytest.mark.asyncio
+    async def test_reported_token_usage_accumulates_on_done(self):
+        """A model reporting per-chunk output tokens yields the exact total on
+        the Done frame, next to the approximate tokens_generated chunk count."""
+
+        class UsageAPI(EchoAPI):
+            def stream_predict(self, x):
+                self.report_token_usage(input_tokens=7)
+                for i in range(3):
+                    self.report_token_usage(output_tokens=2)
+                    yield {"chunk": i}
+
+        sock = AsyncSocket()
+        await inference._handle_stream_open_async(
+            UsageAPI(), _stream_req("s-usage", b'{"prompt": "go"}'), sock, {}, log
+        )
+        done = await sock.wait_for(lambda r: _is_done(r, "s-usage"))
+        metrics = done[0].stream.done.metrics
+        assert metrics is not None
+        assert metrics.HasField("input_tokens")
+        assert metrics.input_tokens == 7
+        assert metrics.HasField("output_tokens")
+        assert metrics.output_tokens == 6
+        # Approximation is unchanged for backward compatibility.
+        assert metrics.tokens_generated == 3
+
+    @pytest.mark.asyncio
+    async def test_zero_chunk_stream_does_not_fabricate_token_usage(self):
+        class EmptyAPI(EchoAPI):
+            def stream_predict(self, x):
+                return
+                yield  # never executed
+
+        sock = AsyncSocket()
+        await inference._handle_stream_open_async(
+            EmptyAPI(), _stream_req("s-nousage"), sock, {}, log
+        )
+        done = await sock.wait_for(lambda r: _is_done(r, "s-nousage"))
+        m = done[0].stream.done.metrics
+        assert m is None or (
+            not m.HasField("input_tokens") and not m.HasField("output_tokens")
+        )
+
+    @pytest.mark.asyncio
     async def test_on_close_encode_failure_does_not_inflate_tokens_generated(self):
         """Regression: when a bidi on_close final chunk fails to encode and is
         isolated by _send_bidi_final_chunk (the frame is never actually sent),

@@ -50,6 +50,7 @@ from lite_server.worker.common import (
     _merge_err_headers,
     _meta_from_proto,
     _parse_json_payload,
+    _report_response_usage,
 )
 from lite_server.worker.streaming import _send_route_stream
 
@@ -195,12 +196,14 @@ async def _handle_chat(
     request = ChatRequest.from_wire(_parse_json_payload(data))
     ctx = RequestContext(meta=meta)
     response = await lit_api.chat(request, ctx)
+    _report_response_usage(lit_api, response)
     return Response(
         uid=uid,
         single=SingleResponse(
             data=_json.dumps(response.to_wire()),
             status=_make_status(True),
         ),
+        metrics=collect_metrics(lit_api),
     )
 
 
@@ -220,12 +223,14 @@ async def _handle_openai_typed(
     request = request_type.from_wire(_parse_json_payload(data))
     ctx = RequestContext(meta=meta)
     response = await getattr(lit_api, method)(request, ctx)
+    _report_response_usage(lit_api, response)
     return Response(
         uid=uid,
         single=SingleResponse(
             data=_json.dumps(response.to_wire()),
             status=_make_status(True),
         ),
+        metrics=collect_metrics(lit_api),
     )
 
 

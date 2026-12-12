@@ -180,6 +180,15 @@ class LitAPI:
         # Latest accelerator reading per (device, accel); drained into the
         # next response's Metrics proto (see report_accelerator_metrics).
         self._accelerator_readings: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        # Exact token usage reported by the model (see report_token_usage).
+        # Input keeps the latest value (reported once per request); output
+        # accumulates per-chunk reports into a request/stream total. Both ride
+        # the next response's Metrics proto and are drained with it.
+        self._reported_input_tokens: int | None = None
+        self._reported_output_tokens: int | None = None
+        # Latest model-reported KV-cache utilization in [0, 1]; device-scoped
+        # like accelerator readings, drained into the next Metrics proto.
+        self._kv_cache_utilization: float | None = None
 
     @property
     def logger(self) -> logging.Logger:
@@ -322,6 +331,56 @@ class LitAPI:
         """
         with self._metric_lock:
             self._metric_values.append((metric_id, value))
+
+    def report_token_usage(
+        self,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+    ) -> None:
+        """Report exact token usage for the current request or stream.
+
+        Request/stream-scoped like :meth:`report_metric`: the values ride the
+        Metrics proto of the response (or the stream's Done frame) and are
+        drained when it is collected.
+
+        ``input_tokens`` keeps the latest value — models report it once per
+        request. ``output_tokens`` accumulates, so a streaming model may call
+        this per chunk and the Done frame carries the total. ``None`` and
+        negative values are ignored; absence means "not reported" and the core
+        never fabricates a value.
+
+        Thread-safe: shares ``_metric_lock`` with the other metric reports.
+
+        Args:
+            input_tokens: Prompt/input token count, or None to leave unchanged.
+            output_tokens: Generated token count for this chunk/request.
+        """
+        with self._metric_lock:
+            if input_tokens is not None and input_tokens >= 0:
+                self._reported_input_tokens = int(input_tokens)
+            if output_tokens is not None and output_tokens >= 0:
+                base = self._reported_output_tokens or 0
+                self._reported_output_tokens = base + int(output_tokens)
+
+    def report_kv_cache_utilization(self, value: float | None) -> None:
+        """Report the latest KV-cache utilization as a fraction in [0, 1].
+
+        Device-scoped, not request-scoped: like accelerator readings, the
+        latest value rides the next response's Metrics proto and is drained
+        when collected. Values are clamped to [0, 1]; ``None`` and NaN are
+        ignored. Thread-safe: shares ``_metric_lock``.
+
+        Args:
+            value: KV-cache utilization (used capacity / capacity).
+        """
+        if value is None:
+            return
+        utilization = float(value)
+        if utilization != utilization:  # NaN — no meaningful reading
+            return
+        utilization = min(1.0, max(0.0, utilization))
+        with self._metric_lock:
+            self._kv_cache_utilization = utilization
 
     def flush_metrics(self):
         """Immediately collect and clear the metric buffer.

@@ -8,6 +8,7 @@ of the worker package — ``inference`` / ``dispatch`` / ``streaming`` /
 
 import json
 import traceback
+from typing import Any
 
 from lite_server import _json
 from lite_server.api import LitAPI
@@ -42,6 +43,28 @@ def _get_pipeline(lit_api: LitAPI) -> Pipeline:
     return pipe
 
 
+
+
+def _report_response_usage(lit_api: LitAPI, response: Any) -> None:
+    """Mirror a typed OpenAI response's Usage into the worker metrics channel.
+
+    A backend that returns ``usage`` (``prompt_tokens`` / ``completion_tokens``
+    on chat/completion responses, ``prompt_tokens`` on embeddings) has already
+    counted tokens; report them as exact input/output usage so the core can
+    export them. Responses without a Usage object contribute nothing — absence
+    stays absence. A model that reports usage explicitly should not also attach
+    a Usage object to the same response.
+    """
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return
+    report = getattr(lit_api, "report_token_usage", None)
+    if report is None:  # ChatAPI-only test doubles keep working
+        return
+    report(
+        input_tokens=getattr(usage, "prompt_tokens", None),
+        output_tokens=getattr(usage, "completion_tokens", None),
+    )
 
 
 def _make_status(ok: bool, message: str = "") -> Status:
