@@ -21,6 +21,17 @@ use crate::error::BackendError;
 use crate::scrape::{parse_prometheus_text, MetricSample};
 use crate::wire::{Headers, WorkerResponse};
 
+/// Correlation headers copied from the inbound request onto every loopback
+/// call, mirroring Python `server_proxy._propagation_headers`. Only these
+/// names may cross the loopback boundary: the builder filters against this
+/// list so a handler can never forward arbitrary client headers.
+pub const PROPAGATION_HEADERS: [&str; 4] = [
+    "x-request-id",
+    "x-client-request-id",
+    "traceparent",
+    "tracestate",
+];
+
 /// Python `server_proxy.REGISTRY_TIMEOUT_S` parity: registry and metrics
 /// lookups should resolve fast, so a wedged or queued core cannot park a
 /// route handler indefinitely.
@@ -47,6 +58,9 @@ pub struct ServerProxy {
     registry_timeout: Duration,
     /// Bounds cross-model inference; see [`DEFAULT_INFER_TIMEOUT`].
     infer_timeout: Duration,
+    /// Trusted correlation headers applied to every loopback request. Only
+    /// [`PROPAGATION_HEADERS`] survive construction.
+    propagation: Headers,
 }
 
 /// Model metadata returned by the loopback API.
@@ -89,7 +103,44 @@ impl ServerProxy {
             available: true,
             registry_timeout: DEFAULT_REGISTRY_TIMEOUT,
             infer_timeout: DEFAULT_INFER_TIMEOUT,
+            propagation: Headers::new(),
         }
+    }
+
+    /// Attach trusted correlation headers to every loopback call.
+    ///
+    /// Callers hand over the current request's request id and W3C trace
+    /// context; the filter against [`PROPAGATION_HEADERS`] is the security
+    /// boundary, so an inbound header set can be passed as-is and only those
+    /// names travel. Duplicate names keep the last value.
+    #[must_use]
+    pub fn with_propagation<I, K, V>(mut self, headers: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (name, value) in headers {
+            let name = name.into();
+            if !PROPAGATION_HEADERS
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+            {
+                continue;
+            }
+            let value = value.into();
+            if let Some(existing) = pairs
+                .iter_mut()
+                .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+            {
+                existing.1 = value;
+            } else {
+                pairs.push((name, value));
+            }
+        }
+        self.propagation = Headers::from_pairs(pairs);
+        self
     }
 
     /// Override the per-call bounds. Registry and metrics share the first
@@ -116,6 +167,7 @@ impl ServerProxy {
             available: false,
             registry_timeout: DEFAULT_REGISTRY_TIMEOUT,
             infer_timeout: DEFAULT_INFER_TIMEOUT,
+            propagation: Headers::new(),
         }
     }
 
@@ -213,6 +265,11 @@ impl ServerProxy {
             .method(method)
             .uri(&uri)
             .header("host", authority.as_str());
+        // Trusted correlation travels on every call so the core can tie a
+        // route handler's loopback traffic to the originating request.
+        for (name, value) in self.propagation.iter() {
+            builder = builder.header(name, value);
+        }
         if body.is_some() {
             builder = builder.header("content-type", content_type);
         }
@@ -535,6 +592,87 @@ lite_requests_total{model=\"echo\",version=\"1\"} 12
 lite_requests_total{model=\"other\",version=\"2\"} 3
 lite_queue_depth 4.5
 ";
+
+    /// Loopback server that reports the lowercased request head for every call
+    /// and then answers with an empty 200, so a test can inspect the exact
+    /// headers the proxy sent.
+    async fn serve_capturing_headers() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let sender = sender.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => {
+                                request.extend_from_slice(&chunk[..read]);
+                                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = sender.send(String::from_utf8_lossy(&request).to_lowercase());
+                    let response = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\
+                                    content-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{address}"), receiver)
+    }
+
+    #[tokio::test]
+    async fn propagation_headers_are_applied_to_every_loopback_call() {
+        let (base, mut captured) = serve_capturing_headers().await;
+        let proxy = ServerProxy::new(base).with_propagation([
+            ("x-request-id", "req-1"),
+            ("x-client-request-id", "req-1"),
+            (
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            ),
+            ("tracestate", "vendor=one"),
+            ("x-untrusted", "must-not-forward"),
+        ]);
+
+        proxy.metrics().scrape().await.unwrap();
+        let head = captured.recv().await.unwrap();
+        assert!(head.contains("x-request-id: req-1"), "{head}");
+        assert!(head.contains("x-client-request-id: req-1"), "{head}");
+        assert!(
+            head.contains("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            "{head}"
+        );
+        assert!(head.contains("tracestate: vendor=one"), "{head}");
+        assert!(
+            !head.contains("x-untrusted"),
+            "only the trusted propagation names may cross the loopback: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_without_propagation_sends_no_correlation_headers() {
+        let (base, mut captured) = serve_capturing_headers().await;
+        let proxy = ServerProxy::new(base);
+
+        proxy.metrics().scrape().await.unwrap();
+        let head = captured.recv().await.unwrap();
+        assert!(!head.contains("x-request-id"), "{head}");
+        assert!(!head.contains("x-client-request-id"), "{head}");
+        assert!(!head.contains("traceparent"), "{head}");
+        assert!(!head.contains("tracestate"), "{head}");
+    }
 
     #[tokio::test]
     async fn query_metric_returns_the_first_matching_sample() {

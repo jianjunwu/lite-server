@@ -292,12 +292,13 @@ impl<B: Backend> RuntimeState<B> {
             body,
             meta: meta.clone(),
         };
+        let server = server_proxy(&self.config, &meta);
         let route_ctx = worker_sdk::route::RouteContext {
             meta,
             path_params: route_request.path_params.clone(),
             query: route_request.query.clone(),
             headers: route_request.headers.clone(),
-            server: server_proxy(&self.config),
+            server,
             metrics: self.metrics.clone(),
             cancellation: cancellation.clone(),
             state: ctx.state.clone(),
@@ -437,15 +438,38 @@ impl<B: Backend> Drop for RouteRegistration<'_, B> {
 ///
 /// Without `--server-http` there is no core address to dial: hand the handler
 /// an explicitly unavailable proxy that fails fast with an actionable error,
-/// not an empty base that only fails once a request is attempted.
+/// not an empty base that only fails once a request is attempted. The proxy
+/// carries the current request's correlation context so cross-model loopback
+/// calls join the originating trace and request id.
 fn server_proxy(
     config: &worker_sdk::context::WorkerConfig,
+    meta: &worker_sdk::wire::RequestMeta,
 ) -> worker_sdk::server_proxy::ServerProxy {
     let proxy = match config.server_http_base.as_deref() {
         Some(base) => worker_sdk::server_proxy::ServerProxy::new(base),
         None => worker_sdk::server_proxy::ServerProxy::unavailable(),
     };
-    proxy.for_model(config.model.clone(), config.version.clone())
+    proxy
+        .for_model(config.model.clone(), config.version.clone())
+        .with_propagation(propagation_headers(meta))
+}
+
+/// Correlation headers forwarded onto a route handler's loopback calls. Both
+/// request-id names carry the resolved id (matching Python); the W3C context
+/// comes from the wire headers the core already injected for the active span.
+fn propagation_headers(meta: &worker_sdk::wire::RequestMeta) -> Vec<(String, String)> {
+    let mut headers = Vec::with_capacity(4);
+    if !meta.request_id.is_empty() {
+        let request_id = meta.request_id.clone();
+        headers.push(("x-request-id".to_string(), request_id.clone()));
+        headers.push(("x-client-request-id".to_string(), request_id));
+    }
+    for name in ["traceparent", "tracestate"] {
+        if let Some(value) = meta.headers.get(name) {
+            headers.push((name.to_string(), value.to_string()));
+        }
+    }
+    headers
 }
 
 /// Serialize a typed OpenAI response and mirror its exact token usage into

@@ -170,6 +170,101 @@ async fn route_server_proxy_is_available_with_server_http() {
     assert!(!error.contains("--server-http"), "{error}");
 }
 
+/// Loopback listener that reports the lowercased request head for every call
+/// and answers the registry listing with an empty model set.
+async fn serve_listing_and_capture() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            request.extend_from_slice(&chunk[..read]);
+                            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = sender.send(String::from_utf8_lossy(&request).to_lowercase());
+                let body = r#"{"models":[]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{address}"), receiver)
+}
+
+#[tokio::test]
+async fn route_proxy_forwards_the_current_request_correlation_context() {
+    let (base, mut captured) = serve_listing_and_capture().await;
+    let config = worker_sdk::context::WorkerConfig {
+        server_http_base: Some(base),
+        ..worker_sdk::context::WorkerConfig::default()
+    };
+    let h = proxy_harness(Vec::new(), config);
+
+    let mut meta = route_meta(
+        "GET",
+        "/probe/server",
+        &[
+            (
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            ),
+            ("tracestate", "vendor=one"),
+            ("x-untrusted", "must-not-forward"),
+        ],
+    );
+    meta.request_id = "rid-7".to_string();
+    let outcome = h
+        .state
+        .handle_route(
+            "route-uid".to_string(),
+            Some(&meta),
+            pb::SingleRequest {
+                data: Bytes::new(),
+            },
+            &h.outbound,
+        )
+        .await;
+    let single = single_of(outcome);
+    let body = single_body(&single);
+    assert_eq!(body["available"], serde_json::json!(true));
+
+    let head = captured.recv().await.expect("the registry call is captured");
+    assert!(head.contains("x-request-id: rid-7"), "{head}");
+    assert!(head.contains("x-client-request-id: rid-7"), "{head}");
+    assert!(head.contains("tracestate: vendor=one"), "{head}");
+    assert!(
+        head.contains(
+            "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        ),
+        "{head}"
+    );
+    assert!(
+        !head.contains("x-untrusted"),
+        "client headers outside the propagation set must not cross: {head}"
+    );
+}
+
 #[tokio::test]
 async fn route_handler_sees_state_inserted_by_callbacks() {
     let h = proxy_harness(
