@@ -22,7 +22,11 @@ from lite_server.pipeline import Pipeline
 from lite_server.proto import Request, Response, StreamCancel, StreamRequest
 from lite_server.response import StreamingResponse
 from lite_server.worker import inference
-from lite_server.worker.streaming import _close_stream_source, _consume_stream
+from lite_server.worker.streaming import (
+    _close_stream_source,
+    _consume_stream,
+    _send_route_stream,
+)
 
 log = logging.getLogger("test_stream_close_hardening")
 
@@ -305,6 +309,7 @@ class TestRouteStreamCancellation:
                 self.closed = False
                 self.in_next = threading.Event()
                 self.release = threading.Event()
+                self.closed_event = threading.Event()
 
             def __iter__(self):
                 return self
@@ -319,6 +324,7 @@ class TestRouteStreamCancellation:
 
             def close(self):
                 self.closed = True
+                self.closed_event.set()
 
         source = BlockingSyncIterator()
         calls = []
@@ -352,6 +358,9 @@ class TestRouteStreamCancellation:
         assert task.done()
         assert active == {}
         assert calls == ["cancel"]
+        # close() is queued behind the in-flight next() on the generator
+        # thread, so it runs only after the iterator returns.
+        assert await asyncio.to_thread(source.closed_event.wait, 2)
         assert source.closed
 
 
@@ -451,6 +460,124 @@ class TestRouteStreamTerminalUniqueness:
         assert active == {}
 
     @pytest.mark.asyncio
+    async def test_sync_route_iterator_next_and_close_share_gen_thread(self):
+        """Sync ``next()`` and ``close()`` must run on the same generator
+        thread. Pulling ``next()`` on the default executor and ``close()`` on
+        the lite-gen thread races the same generator (CPython raises
+        ``generator already executing``), so consume on the pipeline's single
+        generator thread. A cancel must also return without waiting for the
+        blocked ``next()``.
+        """
+        class ThreadedIterator:
+            def __init__(self):
+                self.next_thread = None
+                self.close_thread = None
+                self.in_next = threading.Event()
+                self.release = threading.Event()
+                self.first = True
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self.next_thread = threading.current_thread()
+                if self.first:
+                    self.first = False
+                    return {"n": 1}
+                self.in_next.set()
+                self.release.wait(5)
+                raise StopIteration
+
+            def close(self):
+                self.close_thread = threading.current_thread()
+
+        source = ThreadedIterator()
+        inst = _make_route_instance(
+            lambda self, ctx: StreamingResponse(content=source)
+        )
+        ctx = RequestContext(meta=_route_meta(), request={})
+        sock = AsyncSocket()
+        task = asyncio.create_task(
+            _send_route_stream(
+                sock, "rs-thread", StreamingResponse(content=source), ctx,
+                inst._route_pipeline, log, lit_api=inst,
+            )
+        )
+        await sock.wait_for(
+            lambda r: r.HasField("stream") and r.stream.HasField("chunk")
+        )
+        assert await asyncio.to_thread(source.in_next.wait, 2)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        source.release.set()
+
+        for _ in range(200):
+            if source.close_thread is not None:
+                break
+            await asyncio.sleep(0.01)
+
+        assert source.next_thread is not None
+        assert source.close_thread is source.next_thread, (
+            f"next() ran on {source.next_thread.name}, close() on "
+            f"{source.close_thread.name}"
+        )
+        assert source.next_thread.name.startswith("lite-gen")
+        inst._route_pipeline.close()
+
+    @pytest.mark.asyncio
+    async def test_sync_route_generator_finally_runs_on_gen_thread(self):
+        """A cancelled sync generator's ``finally`` must execute on the
+        lite-gen thread, not on a default-executor thread that races close().
+        """
+        record = {}
+        in_next = threading.Event()
+        release = threading.Event()
+
+        def content():
+            try:
+                yield {"n": 1}
+                in_next.set()
+                release.wait(5)
+                yield {"n": 2}
+            finally:
+                record["thread"] = threading.current_thread()
+
+        source = content()
+        inst = _make_route_instance(
+            lambda self, ctx: StreamingResponse(content=source)
+        )
+        ctx = RequestContext(meta=_route_meta(), request={})
+        sock = AsyncSocket()
+        task = asyncio.create_task(
+            _send_route_stream(
+                sock, "rs-finally", StreamingResponse(content=source), ctx,
+                inst._route_pipeline, log, lit_api=inst,
+            )
+        )
+        await sock.wait_for(
+            lambda r: r.HasField("stream") and r.stream.HasField("chunk")
+        )
+        assert await asyncio.to_thread(in_next.wait, 2)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        release.set()
+
+        for _ in range(200):
+            if "thread" in record:
+                break
+            await asyncio.sleep(0.01)
+
+        assert "thread" in record
+        assert record["thread"].name.startswith("lite-gen"), (
+            f"generator finally ran on {record['thread'].name}"
+        )
+        inst._route_pipeline.close()
+
+    @pytest.mark.asyncio
     async def test_error_route_stream_sends_no_done_and_one_error_hook(self):
         closed = threading.Event()
         calls = []
@@ -479,3 +606,112 @@ class TestRouteStreamTerminalUniqueness:
         assert calls == ["error"]
         assert active == {}
         assert await asyncio.to_thread(closed.wait, 2)
+
+
+# ---------------------------------------------------------------------------
+# Route requests drain the shared metric buffer on every terminal path
+# ---------------------------------------------------------------------------
+
+def _make_metrics_route_instance(handler):
+    class M(LitAPI):
+        def setup(self, device):
+            pass
+
+        def predict(self, x):
+            return x
+
+    M.events = route.get("/events")(handler)
+    inst = M(max_batch_size=1, batch_timeout=0.0, stream=False)
+    inst.gauge_id = inst.register_metric("g", "gauge")
+    inference._discover_routes(inst)
+    inst._route_pipeline = Pipeline.for_route([])
+    return inst
+
+
+def _route_request_body(uid: str, body: bytes) -> Request:
+    req = Request(uid=uid)
+    req.meta.route = "/events"
+    req.meta.method = "GET"
+    req.route_call.data = body
+    return req
+
+
+class TestRouteMetricDrain:
+    @pytest.mark.asyncio
+    async def test_route_success_carries_metrics_and_next_request_is_clean(self):
+        def handler(self, ctx):
+            if ctx.request.get("report"):
+                self.report_metric(self.gauge_id, 7.0)
+            return {"ok": True}
+
+        inst = _make_metrics_route_instance(handler)
+        sock = AsyncSocket()
+
+        await inference._handle_request_async(
+            inst, _route_request_body("r1", b'{"report": true}'),
+            sock, log,
+        )
+        first = sock.sent[-1]
+        assert len(first.metrics.gauges) == 1
+        assert first.metrics.gauges[0].value == 7.0
+
+        await inference._handle_request_async(
+            inst, _route_request_body("r2", b"{}"), sock, log,
+        )
+        second = sock.sent[-1]
+        assert list(second.metrics.gauges) == []
+        assert inst._metric_values == []
+
+    @pytest.mark.asyncio
+    async def test_route_stream_done_carries_metrics(self):
+        def handler(self, ctx):
+            async def gen():
+                self.report_metric(self.gauge_id, 3.0)
+                yield {"n": 1}
+
+            return StreamingResponse(content=gen())
+
+        inst = _make_metrics_route_instance(handler)
+        sock = AsyncSocket()
+        await inference._handle_request_async(
+            inst, _route_request("rs-done"), sock, log, active_streams={},
+        )
+
+        done = [
+            f for f in _frames(sock) if f.stream.HasField("done")
+        ][0]
+        assert len(done.stream.done.metrics.gauges) == 1
+        assert done.stream.done.metrics.gauges[0].value == 3.0
+        assert inst._metric_values == []
+
+    @pytest.mark.asyncio
+    async def test_cancelled_route_stream_discards_metrics(self):
+        def handler(self, ctx):
+            async def gen():
+                self.report_metric(self.gauge_id, 5.0)
+                yield {"n": 1}
+                await asyncio.sleep(60)
+                yield {"n": 2}
+
+            return StreamingResponse(content=gen())
+
+        inst = _make_metrics_route_instance(handler)
+        sock = AsyncSocket()
+        active = {}
+        task = asyncio.create_task(
+            inference._handle_request_async(
+                inst, _route_request("rs-cancel"), sock, log,
+                active_streams=active,
+            )
+        )
+        await sock.wait_for(
+            lambda r: r.HasField("stream") and r.stream.HasField("chunk")
+        )
+        await inference._handle_stream_async(
+            inst, _cancel_request("rs-cancel"), sock, active, log
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert active == {}
+        assert inst._metric_values == []

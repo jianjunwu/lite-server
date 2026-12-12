@@ -43,7 +43,7 @@ from lite_server.context import (
     request_context,
 )
 from lite_server.exceptions import HTTPException
-from lite_server.pipeline import _adapt, _wrap_ctx_method
+from lite_server.pipeline import _adapt, _wrap_ctx_method, collect_metrics
 from lite_server.proto import CBAddRequest, Request, Response, SingleResponse
 from lite_server.worker.cancel import CANCEL_REGISTRY
 from lite_server.worker.common import (
@@ -143,12 +143,14 @@ class CBLoop:
             remaining_ms = ctx.deadline_remaining_ms()
             if remaining_ms is not None and remaining_ms <= 0:
                 self.log.info("cb add %s skipped: deadline already passed", cb_add.uid)
+                collect_metrics(self.lit_api)
                 return
             try:
                 ctx.request = _parse_json_payload(cb_add.data)
                 self._drive(self.pipe.preprocess(ctx))
             except HTTPException as e:
                 self._drive(self.pipe.run_on_error(ctx, e))
+                collect_metrics(self.lit_api)
                 err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e), origin=_error_origin(e))
                 self._queue_frame(err_resp.SerializeToString())
                 return
@@ -158,6 +160,7 @@ class CBLoop:
                     cb_add.uid, _format_exc_brief(e), _format_exc_full(e),
                 )
                 self._drive(self.pipe.run_on_error(ctx, e))
+                collect_metrics(self.lit_api)
                 err_resp = _make_error_response(cb_add.uid, str(e), headers=_merge_err_headers(ctx, e), origin="internal")
                 self._queue_frame(err_resp.SerializeToString())
                 return
@@ -176,6 +179,7 @@ class CBLoop:
             except HTTPException as e:
                 del self.active[cb_add.uid]
                 self._drive(self.pipe.run_on_error(ctx, e))
+                collect_metrics(self.lit_api)
                 err_resp = _make_error_response(cb_add.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(ctx, e), origin=_error_origin(e))
                 self._queue_frame(err_resp.SerializeToString())
             except Exception as e:
@@ -185,6 +189,7 @@ class CBLoop:
                 )
                 del self.active[cb_add.uid]
                 self._drive(self.pipe.run_on_error(ctx, e))
+                collect_metrics(self.lit_api)
                 err_resp = _make_error_response(cb_add.uid, f"prefill failed: {e}", headers=_merge_err_headers(ctx, e), origin="internal")
                 self._queue_frame(err_resp.SerializeToString())
 
@@ -205,6 +210,10 @@ class CBLoop:
             for uid in expired:
                 self.active.pop(uid, None)
                 self.log.info("cb sequence %s dropped: deadline reached", uid)
+            if expired:
+                # Expired sequences terminate without a response frame; drain
+                # the shared buffer so their reports cannot reach a later one.
+                collect_metrics(self.lit_api)
             ready = [s for s in self.active.values() if s.prefilled]
         if not ready:
             return
@@ -224,6 +233,7 @@ class CBLoop:
                     self._drive(self.pipe.run_on_error(state.ctx, e))
                     err_resp = _make_error_response(state.uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(state.ctx, e), origin=_error_origin(e))
                     self._queue_frame(err_resp.SerializeToString())
+                collect_metrics(self.lit_api)
                 self.active.clear()
                 return
             except Exception as e:
@@ -235,6 +245,7 @@ class CBLoop:
                     self._drive(self.pipe.run_on_error(state.ctx, e))
                     err_resp = _make_error_response(state.uid, f"step failed: {e}", headers=_merge_err_headers(state.ctx, e), origin="internal")
                     self._queue_frame(err_resp.SerializeToString())
+                collect_metrics(self.lit_api)
                 self.active.clear()
                 return
 
@@ -250,6 +261,7 @@ class CBLoop:
                     except Exception as e:
                         self.log.error("cb has_finished error for %s: %s", state.uid, _format_exc_brief(e))
                         self._drive(self.pipe.run_on_error(state.ctx, e))
+                        collect_metrics(self.lit_api)
                         self.active.pop(state.uid, None)
                         self._queue_frame(_make_error_response(
                             state.uid, f"has_finished failed: {e}",
@@ -279,6 +291,7 @@ class CBLoop:
                     except HTTPException as e:
                         self.log.warning("cb encode rejected for %s: %s", uid, e.detail)
                         self._drive(self.pipe.run_on_error(state.ctx, e))
+                        collect_metrics(self.lit_api)
                         err_resp = _make_error_response(uid, e.detail, status_code=e.status_code, error_type=e.error_type, code=e.code, param=e.param, headers=_merge_err_headers(state.ctx, e), origin=_error_origin(e))
                         self._queue_frame(err_resp.SerializeToString())
                     except Exception as e:
@@ -287,6 +300,7 @@ class CBLoop:
                             uid, _format_exc_brief(e), _format_exc_full(e),
                         )
                         self._drive(self.pipe.run_on_error(state.ctx, e))
+                        collect_metrics(self.lit_api)
                         err_resp = _make_error_response(uid, f"encode failed: {e}", headers=_merge_err_headers(state.ctx, e), origin="internal")
                         self._queue_frame(err_resp.SerializeToString())
 
@@ -302,6 +316,9 @@ class CBLoop:
             # uid (already completed / never added) is a no-op.
             state = self.active.pop(payload, None)
             if state is not None:
+                # Removed sequences never produce a response frame; discard
+                # their buffered metrics so they cannot leak to a later one.
+                collect_metrics(self.lit_api)
                 with request_context(state.ctx.meta):
                     self.log.info("cb sequence %s removed by server", payload)
         elif kind == "file_changed":

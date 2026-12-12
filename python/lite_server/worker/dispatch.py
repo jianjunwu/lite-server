@@ -129,7 +129,7 @@ async def _dispatch_route_call(
                 active_streams[uid] = task
         try:
             await _send_route_stream(socket, uid, ctx.early, ctx, route_pipe, log,
-                                     active_streams=active_streams)
+                                     active_streams=active_streams, lit_api=lit_api)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -142,14 +142,19 @@ async def _dispatch_route_call(
             if active_streams is not None:
                 active_streams.pop(uid, None)
         return None, None
-    return _build_route_response(uid, ctx), ctx.background
+    return _build_route_response(uid, ctx, lit_api), ctx.background
 
 
-def _build_route_response(uid: str, ctx: RequestContext) -> Response:
+def _build_route_response(uid: str, ctx: RequestContext,
+                          lit_api: LitAPI | None = None) -> Response:
     """Encode a route handler's result (ctx.early / ctx.response) as a
     ``SingleResponse``. Mirrors how inference packs SingleResponse, but the
     route handler's ``Response`` (status_code / media_type / headers) is
     honored directly rather than extracted from header conventions.
+
+    ``lit_api`` lets the success path carry the request-scoped metrics the
+    handler reported (``report_metric``). It is optional for callers that
+    only encode a context (e.g. unit tests) and have no worker buffer.
     """
     from lite_server.response import Response as LiteResponse
 
@@ -184,7 +189,8 @@ def _build_route_response(uid: str, ctx: RequestContext) -> Response:
     )
     for k, v in headers.items():
         single.headers[str(k)] = str(v)
-    return Response(uid=uid, single=single)
+    metrics = collect_metrics(lit_api) if lit_api is not None else None
+    return Response(uid=uid, single=single, metrics=metrics)
 
 
 async def _handle_chat(

@@ -2700,3 +2700,96 @@ class TestStreamSourceClose:
             "cancelled route stream must aclose() its content generator"
         )
         pipe.close()
+
+
+# ---------------------------------------------------------------------------
+# Abandoned / failed streams drain the shared metric buffer
+# ---------------------------------------------------------------------------
+
+class MetricStreamAPI(LitAPI):
+    def setup(self, device):
+        pass
+
+    def predict(self, x):
+        return x
+
+
+def _metric_stream_ctx(deadline_past: bool = False) -> RequestContext:
+    return RequestContext(
+        meta=RequestMeta(
+            route="/", headers=Headers(), client_ip="", request_id="r1",
+            timestamp_ns=0,
+            deadline_unix_ns=(time.time_ns() - 1 if deadline_past else None),
+        ),
+        request={},
+        mode="stream",
+    )
+
+
+class TestStreamMetricDrain:
+    """Values reported before a stream is cancelled, fails, or is cut by a
+    deadline must be discarded — never carried into the next request."""
+
+    def _setup(self, deadline_past: bool = False):
+        api = MetricStreamAPI()
+        api.gauge_id = api.register_metric("g", "gauge")
+        pipe = Pipeline.build(api, [])
+        ctx = _metric_stream_ctx(deadline_past=deadline_past)
+        ctx.input = {}
+        return api, pipe, ctx
+
+    @pytest.mark.asyncio
+    async def test_cancelled_stream_drains_metrics(self):
+        api, pipe, ctx = self._setup()
+
+        async def gen():
+            api.report_metric(api.gauge_id, 1.0)
+            yield {"n": 1}
+            await asyncio.sleep(60)
+            yield {"n": 2}
+
+        sock = AsyncSocket()
+        task = asyncio.create_task(
+            inference._consume_stream(api, pipe, gen(), "s-mcancel", sock, log, ctx)
+        )
+        await sock.wait_for(
+            lambda r: r.HasField("stream") and r.stream.HasField("chunk")
+        )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert api._metric_values == []
+        pipe.close()
+
+    @pytest.mark.asyncio
+    async def test_failed_stream_drains_metrics(self):
+        api, pipe, ctx = self._setup()
+
+        async def gen():
+            api.report_metric(api.gauge_id, 1.0)
+            yield {"n": 1}
+            raise ValueError("boom")
+
+        sock = AsyncSocket()
+        await inference._consume_stream(api, pipe, gen(), "s-merr", sock, log, ctx)
+
+        assert any(_is_error(r, "s-merr") for r in sock.sent)
+        assert api._metric_values == []
+        pipe.close()
+
+    @pytest.mark.asyncio
+    async def test_deadline_cut_stream_drains_metrics(self):
+        api, pipe, ctx = self._setup(deadline_past=True)
+
+        async def gen():
+            api.report_metric(api.gauge_id, 1.0)
+            yield {"n": 1}
+            yield {"n": 2}
+
+        sock = AsyncSocket()
+        await inference._consume_stream(api, pipe, gen(), "s-mdl", sock, log, ctx)
+
+        assert any(_is_error(r, "s-mdl") for r in sock.sent)
+        assert api._metric_values == []
+        pipe.close()

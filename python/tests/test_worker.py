@@ -5243,3 +5243,105 @@ class TestParentWatchpointSync:
         assert t is not None
         assert t.is_alive()
         assert exited == []
+
+
+# ---------------------------------------------------------------------------
+# CB terminal paths drain the shared metric buffer
+# ---------------------------------------------------------------------------
+
+class _MetricCBModel(LitAPI):
+    def setup(self, device):
+        pass
+
+    def predict(self, x):
+        return x
+
+    def prefill(self, uid, decoded_input):
+        pass
+
+    def step(self, active_sequences):
+        return [None for _ in active_sequences]
+
+    def has_finished(self, uid, token, generated_sequence):
+        return True
+
+    def encode_response(self, output):
+        return {"out": output}
+
+
+def _metric_cb_loop(*, deadline_past: bool = False):
+    from lite_server.worker import cb_loop as cb_module
+
+    api = _MetricCBModel()
+    api.gauge_id = api.register_metric("g", "gauge")
+    cb = cb_module.CBLoop(api, SyncMockSocket(), log)
+    ctx = RequestContext(
+        meta=RequestMeta(
+            route="", headers=Headers(), client_ip="", request_id="cb1",
+            timestamp_ns=0,
+            deadline_unix_ns=(time.time_ns() - 1 if deadline_past else None),
+        ),
+        request={},
+        mode="cb",
+    )
+    return api, cb, cb_module, ctx
+
+
+class TestCBMetricDrain:
+    def test_removed_sequence_discards_metrics(self):
+        from lite_server.context import CBSequence
+
+        api, cb, _, ctx = _metric_cb_loop()
+        try:
+            cb.active["cb-rm"] = CBSequence("cb-rm", ctx)
+            api.report_metric(api.gauge_id, 1.0)
+
+            cb._handle_inbound(("remove", "cb-rm"))
+
+            assert "cb-rm" not in cb.active
+            assert api._metric_values == []
+        finally:
+            cb._close_loop()
+
+    def test_expired_sequence_discards_metrics(self):
+        from lite_server.context import CBSequence
+
+        api, cb, _, ctx = _metric_cb_loop(deadline_past=True)
+        try:
+            seq = CBSequence("cb-exp", ctx)
+            seq.prefilled = True
+            cb.active["cb-exp"] = seq
+            api.report_metric(api.gauge_id, 1.0)
+
+            cb._step_once()
+
+            assert "cb-exp" not in cb.active
+            assert api._metric_values == []
+        finally:
+            cb._close_loop()
+
+    def test_has_finished_failure_discards_metrics(self):
+        from lite_server.context import CBSequence
+
+        api, cb, _, ctx = _metric_cb_loop()
+
+        async def step(active):
+            return ["tok" for _ in active]
+
+        async def has_finished(uid, token, generated_sequence, ctx=None):
+            raise RuntimeError("finished boom")
+
+        cb.step_fn = step
+        cb.has_finished = has_finished
+        try:
+            seq = CBSequence("cb-hf", ctx)
+            seq.prefilled = True
+            cb.active["cb-hf"] = seq
+            api.report_metric(api.gauge_id, 1.0)
+
+            cb._step_once()
+
+            assert "cb-hf" not in cb.active
+            assert api._metric_values == []
+        finally:
+            cb._close_loop()

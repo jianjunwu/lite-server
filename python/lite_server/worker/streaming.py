@@ -127,14 +127,17 @@ def _payload_content_type(headers: Headers) -> str:
 
 async def _send_route_stream(socket, stream_id: str, resp, ctx: RequestContext,
                              pipe, log: logging.Logger, *,
-                             active_streams: dict | None = None) -> None:
+                             active_streams: dict | None = None,
+                             lit_api: LitAPI | None = None) -> None:
     """Stream a route handler's ``StreamingResponse`` over the worker channel.
 
     Frame sequence mirrors inference streaming, prefixed with a ``start``
     frame carrying the handler-chosen HTTP metadata (status / headers /
     media_type) so the Rust side can build the response head before the
-    first body chunk. Sync iterators are pulled via ``asyncio.to_thread``
-    so a slow ``next()`` never blocks the worker loop.
+    first body chunk. Sync iterators are pulled on the pipeline's single
+    generator thread (``pipe.run_blocking``) so a slow ``next()`` never blocks
+    the worker loop and ``close()`` is serialized after it rather than racing
+    the same generator from another thread.
 
     Terminal contract: exactly one of Done (normal), Error (failure), or
     neither (cancel) goes out, and ``on_stream_close`` fires exactly once
@@ -182,10 +185,9 @@ async def _send_route_stream(socket, stream_id: str, resp, ctx: RequestContext,
                         .SerializeToString())
             else:
                 it = iter(content)
-                sentinel = object()
                 while True:
-                    item = await asyncio.to_thread(next, it, sentinel)
-                    if item is sentinel:
+                    item = await pipe.run_blocking(_next_or_sentinel, it)
+                    if item is _SENTINEL:
                         break
                     await socket.send(
                         _make_stream_chunk(stream_id, _serialize_route_chunk(item))
@@ -213,7 +215,8 @@ async def _send_route_stream(socket, stream_id: str, resp, ctx: RequestContext,
         # Normal end: deregister BEFORE the terminal frame. A cancel that
         # races this point finds no session and cannot fire a second hook.
         _reclaim()
-        await socket.send(_make_stream_done(stream_id).SerializeToString())
+        metrics = collect_metrics(lit_api) if lit_api is not None else None
+        await socket.send(_make_stream_done(stream_id, metrics).SerializeToString())
         await _fire_close("done")
         await _run_background_task(getattr(resp, "background", None), log)
     except asyncio.CancelledError:
@@ -230,6 +233,11 @@ async def _send_route_stream(socket, stream_id: str, resp, ctx: RequestContext,
         await _fire_close("error")
     finally:
         _reclaim()
+        # Every terminal exit drains the shared metric buffer. The normal
+        # path already collected the values into the Done frame; cancel and
+        # error exits discard them so they cannot leak into a later request.
+        if lit_api is not None:
+            collect_metrics(lit_api)
         _close_stream_source(content, pipe, log, stream_id)
 
 
@@ -531,6 +539,7 @@ async def _handle_stream_error(
     """
     custom = await pipe.run_on_error(ctx, exc)
     if custom is not None:
+        # _send_stream_early collects the buffer into the graceful Done frame.
         await _send_stream_early(socket, stream_id, custom, lit_api)
     else:
         if detail is None:
@@ -542,6 +551,9 @@ async def _handle_stream_error(
     if extra_cleanup is not None:
         await extra_cleanup()
     await pipe.run_on_stream_close(ctx, "error")
+    # A terminal error has no other metrics carrier; after the close hook runs,
+    # discard whatever was reported so it cannot leak into the next request.
+    collect_metrics(lit_api)
 
 
 def _grace_ms(cancel) -> int:
@@ -1325,6 +1337,9 @@ async def _consume_stream(
         # (fire-and-forget: awaiting close behind a blocked next() on
         # the single lite-gen thread would wedge this task).
         await pipe.run_on_stream_close(ctx, "cancel")
+        # Cancelled streams emit no terminal metrics carrier; discard the
+        # buffer after the close hook so it cannot leak into a later request.
+        collect_metrics(lit_api)
         raise
     except HTTPException as e:
         log.warning("stream_predict rejected for %s: %s", stream_id, e.detail)
@@ -1351,6 +1366,9 @@ async def _consume_stream(
         await socket.send(_make_stream_error(
             stream_id, "deadline exceeded", error_type="deadline_exceeded").SerializeToString())
         await pipe.run_on_stream_close(ctx, "error")
+        # No terminal metrics carrier on a cut stream; drain after the close
+        # hook so the values cannot leak into a later request.
+        collect_metrics(lit_api)
         return
     metrics = collect_metrics(lit_api, tokens_generated=stats["chunks"])
     await socket.send(_make_stream_done(stream_id, metrics).SerializeToString())
