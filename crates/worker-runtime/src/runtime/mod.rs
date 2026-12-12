@@ -197,6 +197,7 @@ impl<B: Backend> WorkerBuilder<B> {
             cancel_tombstones: Default::default(),
             pending_commands: std::sync::Mutex::new(std::collections::HashMap::new()),
             opening: std::sync::Mutex::new(std::collections::HashMap::new()),
+            grace_tasks: Default::default(),
             cb: tokio::sync::Mutex::new(config.continuous_batching.then(CbState::default)),
             openai: self.openai,
         });
@@ -213,17 +214,47 @@ impl<B: Backend> WorkerBuilder<B> {
             .join()
             .map_err(|_| WorkerError::Transport("socket thread panicked".to_string()))??;
 
-        // Teardown needs `&mut B`; unwrap the last owners. Streams may still
-        // hold clones; they are cancelled at process exit, so a failed unwrap
-        // only skips teardown.
-        if let Some(state) = Arc::into_inner(state) {
-            if let Some(backend) = Arc::into_inner(state.backend) {
-                let mut backend = backend.into_inner();
-                handle.block_on(dispatch::teardown(
-                    &mut backend,
-                    state.callbacks.as_slice(),
-                    &state.config,
-                    &state.metrics,
+        // Teardown needs `&mut B`. The socket loop cancels and joins every
+        // task that can hold a clone, so the unwrap normally succeeds. If a
+        // task still lingers, run teardown through the shared backend write
+        // lock with a bounded wait instead of silently skipping it: the
+        // backend stays reachable by design, and process exit must not hang
+        // on a wedged request.
+        match Arc::try_unwrap(state) {
+            Ok(owned) => {
+                let RuntimeState {
+                    backend,
+                    callbacks,
+                    config,
+                    metrics,
+                    ..
+                } = owned;
+                match Arc::try_unwrap(backend) {
+                    Ok(backend) => {
+                        let mut backend = backend.into_inner();
+                        handle.block_on(dispatch::teardown(
+                            &mut backend,
+                            callbacks.as_slice(),
+                            &config,
+                            &metrics,
+                        ));
+                    }
+                    Err(backend) => {
+                        handle.block_on(teardown_through_lock(
+                            &backend,
+                            callbacks.as_slice(),
+                            &config,
+                            &metrics,
+                        ));
+                    }
+                }
+            }
+            Err(shared) => {
+                handle.block_on(teardown_through_lock(
+                    &shared.backend,
+                    shared.callbacks.as_slice(),
+                    &shared.config,
+                    &shared.metrics,
                 ));
             }
         }
@@ -241,6 +272,31 @@ impl<B: Backend> WorkerBuilder<B> {
 /// failures from running the worker.
 pub fn run<B: Backend>(backend: B) -> Result<(), WorkerError> {
     WorkerBuilder::new(backend).run()
+}
+
+/// How long the defense teardown path waits for the backend lock before
+/// giving up, so a request task that ignores cancellation cannot hang exit.
+const TEARDOWN_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Run backend teardown through the shared backend write lock.
+///
+/// The normal path unwraps the uniquely owned backend and calls teardown with
+/// `&mut B`. When a task that outlived the receive loop still owns a handle,
+/// the backend itself is still reachable through the lock, so teardown can
+/// run without ownership. The bounded acquisition keeps a stuck read guard
+/// from blocking process exit.
+async fn teardown_through_lock<B: Backend>(
+    backend: &tokio::sync::RwLock<B>,
+    callbacks: &[Arc<dyn Callback<B>>],
+    config: &WorkerConfig,
+    metrics: &MetricsHandle,
+) {
+    match tokio::time::timeout(TEARDOWN_LOCK_TIMEOUT, backend.write()).await {
+        Ok(mut backend) => dispatch::teardown(&mut *backend, callbacks, config, metrics).await,
+        Err(_) => tracing::warn!(
+            "backend lock still held after stop; skipping teardown to keep exit bounded"
+        ),
+    }
 }
 
 async fn setup_backend<B: Backend>(
@@ -293,6 +349,12 @@ fn build_handshake<B: Backend>(
         })
         .collect();
     let mut capabilities = B::CAPABILITIES.with_unary_fallbacks();
+    // The legacy parser derives these flags from the declared lists, and the
+    // core trusts the handshake: a backend that declares a route (or a metric)
+    // without flipping the flag would register an endpoint that always 404s.
+    // Preserve an explicit declaration and derive the rest from the lists.
+    capabilities.custom_routes |= !custom_routes.is_empty();
+    capabilities.custom_metrics |= !metric_specs.is_empty();
     if let Some(openai) = openai {
         capabilities.openai = openai.chat_capabilities();
     }
@@ -521,16 +583,40 @@ fn socket_loop<B: Backend>(
             break;
         }
     }
-    while let Ok(bytes) = outbound_rx.try_recv() {
-        let _ = socket.send(&bytes, 0);
+    // Reclaim every task that can hold a `RuntimeState` clone before
+    // `run_with_args` unwraps the state for teardown:
+    // - abort and join the per-frame tasks (uni/typed/route streams and any
+    //   request still running),
+    // - cancel the detached decoupled/bidi sessions so their drivers run the
+    //   cancellation tail,
+    // - abort the grace-cancel sleeps, which hold a clone for their window,
+    // - abort the continuous-batching step loop.
+    for task in pending.drain(..) {
+        task.abort();
+        let _ = handle.block_on(task);
     }
-
-    // The step loop has no shutdown signal of its own: abort it and wait for
-    // the drop so its `RuntimeState` clone releases before `run_with_args`
-    // unwraps the state for teardown (a live clone skips teardown entirely).
+    state.cancel_all_streams();
+    state.abort_grace_tasks(&handle);
     if let Some(task) = cb_task {
         task.abort();
         let _ = handle.block_on(task);
+    }
+
+    // Detached session drivers unwind asynchronously after the token flips.
+    // Wait a bounded time for them to drop their clones, flushing any
+    // terminal frames meanwhile. Two strong references are the baseline for
+    // this shutdown (`run_with_args` plus this thread).
+    let session_deadline = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < session_deadline && Arc::strong_count(&state) > 2 {
+        while let Ok(bytes) = outbound_rx.try_recv() {
+            let _ = socket.send(&bytes, 0);
+        }
+        zmq::poll(&mut [wake_rx.as_poll_item(zmq::POLLIN)], 10).ok();
+        while wake_rx.recv_bytes(zmq::DONTWAIT).is_ok() {}
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    while let Ok(bytes) = outbound_rx.try_recv() {
+        let _ = socket.send(&bytes, 0);
     }
 
     result
@@ -711,6 +797,72 @@ mod tests {
 
         let error = build_error_handshake(0, "setup failed");
         assert_eq!(error.protocol_version, WORKER_PROTOCOL_VERSION_V3);
+    }
+
+    /// Declares a custom route while leaving the capability flags at their
+    /// defaults; the handshake must derive the flag from the declaration.
+    struct RouteOnly;
+
+    impl Backend for RouteOnly {
+        type Input = ();
+        type Output = ();
+        type BatchedInput = ();
+        type BatchedOutput = ();
+        const CAPABILITIES: CapabilitySet = CapabilitySet {
+            unary: true,
+            ..CapabilitySet::none()
+        };
+
+        async fn decode_request(
+            &self,
+            request: InboundRequest,
+            ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<StageOutcome<Self::Input>, BackendError> {
+            UnaryOnly.decode_request(request, ctx).await
+        }
+
+        async fn predict(
+            &self,
+            input: Self::Input,
+            ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<StageOutcome<Self::Output>, BackendError> {
+            UnaryOnly.predict(input, ctx).await
+        }
+
+        async fn encode_response(
+            &self,
+            output: Self::Output,
+            ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<WorkerResponse, BackendError> {
+            UnaryOnly.encode_response(output, ctx).await
+        }
+
+        fn routes(&self) -> Vec<worker_sdk::route::RouteDef> {
+            vec![worker_sdk::route::RouteDef {
+                method: Method::Get,
+                path: "/probe",
+            }]
+        }
+    }
+
+    #[test]
+    fn handshake_derives_custom_capabilities_from_declarations() {
+        let metrics = MetricsHandle::new();
+        let handshake = build_handshake(&RouteOnly, None, 0, WorkerMetadata::default(), &metrics);
+        assert!(
+            handshake.capabilities.custom_routes,
+            "a declared route must set the capability the core gates registration on"
+        );
+        assert!(
+            !handshake.capabilities.custom_metrics,
+            "no registered metric means no custom-metrics capability"
+        );
+        assert_eq!(handshake.custom_routes.len(), 1);
+
+        // A registered metric sets the custom-metrics flag the same way.
+        let _ = metrics.register_metric("probe", worker_sdk::metrics::MetricKind::Counter);
+        let handshake = build_handshake(&RouteOnly, None, 0, WorkerMetadata::default(), &metrics);
+        assert!(handshake.capabilities.custom_metrics);
     }
 
     #[test]

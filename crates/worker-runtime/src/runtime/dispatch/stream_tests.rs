@@ -148,6 +148,15 @@ impl Backend for Probe {
                 }
             }
             "token" => ctx.cancellation.cancelled().await,
+            // Keeps producing past any reasonable deadline, deliberately
+            // ignoring the cancellation token: only a deadline check in the
+            // driver loop can cut it.
+            "trickle" => {
+                for index in 0..100u64 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let _ = sender.send(json!({ "trickle": index })).await;
+                }
+            }
             _ => {}
         }
         // Best-effort tail: after a forced cancel the sender is closed and
@@ -474,6 +483,7 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
         cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
+        grace_tasks: Default::default(),
         cb: tokio::sync::Mutex::new(None),
         openai: Some(Arc::new(OpenAiProbe {
             drops: drop_tx,

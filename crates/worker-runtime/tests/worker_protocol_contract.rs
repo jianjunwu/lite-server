@@ -903,6 +903,78 @@ fn fake_core_cb_worker_runs_teardown_on_stop() {
     remove_ipc(ipc_path);
 }
 
+#[test]
+fn fake_core_stop_tears_down_a_live_decoupled_stream() {
+    let context = zmq::Context::new();
+    let BoundPair {
+        endpoint,
+        socket,
+        ipc_path,
+    } = bind_pair(&context, "contract");
+    socket.set_rcvtimeo(10_000).expect("rcv timeout");
+    let marker = temp_file("live-teardown-marker");
+    let _ = std::fs::remove_file(&marker);
+    let marker_str = marker.display().to_string();
+    let mut worker = spawn_worker_opts(
+        &endpoint,
+        &socket,
+        &[],
+        &[("ECHO_TEARDOWN_MARKER", marker_str.as_str())],
+    );
+
+    // A model-controlled stream that holds its sender open and never closes.
+    // Its driver task outlives the open frame and keeps a `RuntimeState`
+    // clone, so stop must cancel and reap it before unwrapping the state;
+    // otherwise backend teardown is skipped.
+    send(
+        &socket,
+        pb::Request {
+            uid: "live-decoupled-open".to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Stream(pb::StreamRequest {
+                stream_id: "live-decoupled".to_string(),
+                action: Some(pb::stream_request::Action::Open(pb::StreamOpen {
+                    data: Bytes::from_static(br#"{"decoupled_hold":true}"#),
+                    meta: Some(pb::RequestMeta::default()),
+                    decoupled: Some(true),
+                    bidi: None,
+                })),
+            })),
+        },
+    );
+    // The first chunk proves the session registered and is holding.
+    loop {
+        let response = recv(&socket);
+        let Some(pb::response::Payload::Stream(stream)) = response.payload else {
+            panic!("expected a stream frame, got {:?}", response.payload);
+        };
+        if matches!(stream.payload, Some(pb::stream_response::Payload::Chunk(_))) {
+            break;
+        }
+    }
+
+    send(
+        &socket,
+        pb::Request {
+            uid: "stop".to_string(),
+            meta: None,
+            payload: Some(pb::request::Payload::Stop(pb::StopRequest {})),
+        },
+    );
+    let status = worker
+        .child
+        .wait_timeout(Duration::from_secs(10))
+        .expect("wait for worker exit");
+    assert!(status.success(), "worker must stop cleanly");
+    assert!(
+        marker.exists(),
+        "backend teardown must run even when a live stream still holds state"
+    );
+
+    let _ = std::fs::remove_file(&marker);
+    remove_ipc(ipc_path);
+}
+
 trait WaitTimeout {
     fn wait_timeout(&mut self, timeout: Duration) -> std::io::Result<std::process::ExitStatus>;
 }

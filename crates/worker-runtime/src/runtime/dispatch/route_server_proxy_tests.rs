@@ -113,6 +113,7 @@ fn proxy_harness(
         cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
+        grace_tasks: Default::default(),
         cb: tokio::sync::Mutex::new(None),
         openai: None,
     });

@@ -18,7 +18,7 @@ use crate::pb::liteserver as pb;
 use worker_backend::backend::Backend;
 use worker_backend::callbacks::{Callback, StreamCloseReason};
 use worker_sdk::context::{
-    Cancellation, ChangeContext, ChangeOutcome, RequestContext, RequestMode, TeardownContext,
+    Cancellation, ChangeContext, ChangeOutcome, RequestContext, RequestMode,
 };
 use worker_sdk::error::BackendError;
 use worker_sdk::metrics::{AcceleratorReading, MetricsHandle};
@@ -41,11 +41,13 @@ mod cancel;
 mod error_origin_tests;
 mod lifecycle;
 mod pending;
+mod shutdown;
 mod stream;
 mod unary;
 
 pub(crate) use cancel::InflightRegistration;
 pub(crate) use pending::{FlushPending, PendingCommands, PENDING_OVERFLOW_MESSAGE};
+pub(crate) use shutdown::teardown;
 
 /// One open stream, keyed by the core's stream id.
 pub(crate) enum ActiveStream {
@@ -156,6 +158,10 @@ pub(crate) struct RuntimeState<B: Backend> {
     /// cleared when the session registers and on every open failure/close
     /// path.
     pub(crate) opening: Mutex<HashMap<String, OpeningMark>>,
+    /// Deferred grace-cancel sleeps. Each holds a `RuntimeState` clone for the
+    /// whole grace window, so a stop aborts them instead of letting the clone
+    /// outlive the receive loop and block teardown.
+    pub(crate) grace_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// `None` unless the worker was launched in continuous-batching mode.
     pub(crate) cb: tokio::sync::Mutex<Option<CbState<B::Input>>>,
     /// Typed OpenAI adapter; `None` when the worker serves inference only.
@@ -244,29 +250,6 @@ impl<B: Backend> RuntimeState<B> {
                 &BackendError::bad_request("request has no payload"),
             )),
         }
-    }
-}
-
-/// Run the lifecycle teardown sequence while the builder still owns `B`.
-pub(crate) async fn teardown<B: Backend>(
-    backend: &mut B,
-    callbacks: &[Arc<dyn Callback<B>>],
-    config: &worker_sdk::context::WorkerConfig,
-    metrics: &MetricsHandle,
-) {
-    for callback in callbacks {
-        callback.before_teardown(backend).await;
-    }
-    let mut ctx = TeardownContext {
-        config: &config.settings,
-        worker: config,
-        metrics,
-    };
-    if let Err(error) = backend.teardown(&mut ctx).await {
-        tracing::warn!(%error, "backend teardown failed");
-    }
-    for callback in callbacks {
-        callback.after_teardown(backend).await;
     }
 }
 

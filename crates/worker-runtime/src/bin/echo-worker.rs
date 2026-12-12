@@ -9,6 +9,8 @@
 mod bidi_probe;
 #[path = "echo-worker/cb_probe.rs"]
 mod cb_probe;
+#[path = "echo-worker/decoupled_hold.rs"]
+mod decoupled_hold;
 #[path = "echo-worker/early_return_probe.rs"]
 mod early_return_probe;
 #[path = "echo-worker/stdout_probe.rs"]
@@ -480,19 +482,10 @@ impl Backend for Echo {
     async fn predict_decoupled(
         &self,
         input: Self::Input,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         sender: ResponseSender<Self::Output>,
     ) -> Result<(), BackendError> {
-        // `{"decoupled": n}` controls the pushed chunk count.
-        let count = input
-            .get("decoupled")
-            .and_then(Value::as_u64)
-            .unwrap_or(3)
-            .min(64) as usize;
-        for index in 0..count {
-            sender.send(json!({ "chunk": index })).await?;
-        }
-        sender.close().await
+        decoupled_hold::predict_decoupled(self, input, ctx, sender).await
     }
 
     fn bidi_stream(

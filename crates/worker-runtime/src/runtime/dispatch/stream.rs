@@ -210,10 +210,16 @@ impl<B: Backend> RuntimeState<B> {
         }
         let state = Arc::clone(self);
         let stream_id = stream_id.to_string();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(u64::from(grace_ms))).await;
             state.expire_grace_cancel(&stream_id).await;
         });
+        // Track the sleep so a stop can abort it; it holds a state clone for
+        // the whole window otherwise. Finished handles are dropped eagerly so
+        // a long-lived worker does not accumulate them.
+        let mut tasks = self.grace_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
     }
 
     /// Apply a grace cancel once its window has elapsed.
@@ -778,6 +784,11 @@ impl<B: Backend> RuntimeState<B> {
                     let mut reason = StreamCloseReason::Done;
                     let mut error: Option<BackendError> = None;
                     let mut predict_done = false;
+                    // A spent deadline ends the stream with the same terminal
+                    // error frame the uni/typed shapes emit; the model may
+                    // keep pushing (even ignoring cancellation), so the loop
+                    // itself must enforce it.
+                    let mut deadline_cut = false;
                     // Per-stream emitted-chunk count for the Done metrics (never the
                     // shared handle — concurrent streams must not misattribute).
                     let mut tokens_generated = 0u64;
@@ -790,6 +801,11 @@ impl<B: Backend> RuntimeState<B> {
                     // sender clones. Chunks queued behind a terminal decision are
                     // dropped.
                     loop {
+                        if deadline_passed(&ctx.meta) {
+                            deadline_cut = true;
+                            reason = StreamCloseReason::Deadline;
+                            break;
+                        }
                         if cancellation.is_cancelled() {
                             reason = StreamCloseReason::Cancel;
                             break;
@@ -797,6 +813,11 @@ impl<B: Backend> RuntimeState<B> {
                         tokio::select! {
                             _ = cancellation.cancelled() => {
                                 reason = StreamCloseReason::Cancel;
+                                break;
+                            }
+                            _ = wait_for_deadline(&ctx.meta) => {
+                                deadline_cut = true;
+                                reason = StreamCloseReason::Deadline;
                                 break;
                             }
                             result = &mut predict, if !predict_done => {
@@ -881,8 +902,16 @@ impl<B: Backend> RuntimeState<B> {
                     }
 
                     // The model must not keep streaming after a terminal decision.
+                    if deadline_cut {
+                        // Release any model-held sender clone the same way a
+                        // cancel does; the predict task is aborted below.
+                        cancellation.cancel();
+                    }
                     predict.abort();
-                    if reason == StreamCloseReason::Cancel {
+                    if deadline_cut {
+                        out.send(stream_deadline_error_frame(&sid).encode_to_vec());
+                        terminal.frame_sent = true;
+                    } else if reason == StreamCloseReason::Cancel {
                         // A cancelled stream emits no terminal frame.
                     } else if let Some(error) = &error {
                         out.send(stream_error_response(sid.clone(), error).encode_to_vec());
@@ -1126,4 +1155,5 @@ mod tests {
     include!("stream_panic_tests.rs");
     include!("stream_overflow_tests.rs");
     include!("stream_cancel_race_tests.rs");
+    include!("stream_deadline_tests.rs");
 }

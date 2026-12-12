@@ -143,6 +143,7 @@ fn cb_step_harness(rows: Arc<Mutex<Vec<StepRow>>>) -> Arc<RuntimeState<CbStepBac
         cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
+        grace_tasks: Default::default(),
         cb: tokio::sync::Mutex::new(Some(CbState::default())),
         openai: None,
     })
@@ -428,6 +429,7 @@ fn cb_panic_step_harness() -> Arc<RuntimeState<CbPanicStepBackend>> {
         cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
+        grace_tasks: Default::default(),
         cb: tokio::sync::Mutex::new(Some(CbState::default())),
         openai: None,
     })

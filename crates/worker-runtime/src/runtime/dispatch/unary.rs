@@ -529,6 +529,7 @@ mod tests {
             cancel_tombstones: Default::default(),
             pending_commands: std::sync::Mutex::new(HashMap::new()),
             opening: std::sync::Mutex::new(std::collections::HashMap::new()),
+            grace_tasks: Default::default(),
             cb: tokio::sync::Mutex::new(None),
             openai: None,
         }
