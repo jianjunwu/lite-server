@@ -279,14 +279,16 @@ struct TritonBinaryParams {
 /// Σ `inputs[].parameters.binary_data_size` structural validation.
 ///
 /// The declared order is also the tail-slicing order. Negative/float/non-numeric
-/// sizes fail deserialization; overflow, duplicate names, a sized input without
-/// a name, and an input with neither `data` nor a size are all 400s.
+/// sizes fail deserialization; overflow, duplicate names across *any* inputs,
+/// a sized input without a name, an input with neither `data` nor a size, and
+/// an input declaring both `data` and `binary_data_size` are all 400s.
 ///
 /// # Errors
 ///
 /// Returns a client-facing message when the head is not valid JSON, an input
-/// declares neither `data` nor `binary_data_size`, a sized input has no
-/// `name`, an input name is duplicated, or the size sum overflows `u64`.
+/// declares neither `data` nor `binary_data_size` or declares both, a sized
+/// input has no `name`, any two named inputs share a name, or the size sum
+/// overflows `u64`.
 pub fn triton_binary_tail_sum(json_head: &[u8]) -> Result<u64, String> {
     let head: TritonBinaryHead =
         serde_json::from_slice(json_head).map_err(|e| format!("invalid JSON head: {e}"))?;
@@ -294,15 +296,22 @@ pub fn triton_binary_tail_sum(json_head: &[u8]) -> Result<u64, String> {
     let mut total: u64 = 0;
     for input in &head.inputs {
         let size = input.parameters.as_ref().and_then(|p| p.binary_data_size);
+        if input.data.is_some() && size.is_some() {
+            return Err("input cannot declare both data and binary_data_size".to_string());
+        }
         if input.data.is_none() && size.is_none() {
             return Err("input must declare data or binary_data_size".to_string());
         }
+        // The name set spans every input, not just sized ones: a data-only
+        // entry can otherwise shadow a sized entry (or another data entry).
+        if let Some(name) = input.name {
+            if !seen.insert(name) {
+                return Err(format!("duplicate input name: {name}"));
+            }
+        }
         let Some(size) = size else { continue };
-        let Some(name) = input.name else {
+        if input.name.is_none() {
             return Err("input with binary_data_size must declare name".to_string());
-        };
-        if !seen.insert(name) {
-            return Err(format!("duplicate input name: {name}"));
         }
         total = total
             .checked_add(size)
@@ -794,6 +803,34 @@ mod tests {
         assert!(triton_binary_tail_sum(duplicate)
             .unwrap_err()
             .contains("duplicate"));
+    }
+
+    #[test]
+    fn triton_head_dedupes_every_named_input_and_rejects_ambiguous_entries() {
+        // Data-only inputs bypassed the binary-size check and slipped through
+        // duplicates; the name set now spans every input.
+        let duplicate_data_only = br#"{"inputs":[
+            {"name":"a","data":[1]},
+            {"name":"a","data":[2]}
+        ]}"#;
+        assert!(triton_binary_tail_sum(duplicate_data_only)
+            .unwrap_err()
+            .contains("duplicate"));
+
+        // A sized input and a data-only input may not share a name either.
+        let duplicate_mixed = br#"{"inputs":[
+            {"name":"a","parameters":{"binary_data_size":1}},
+            {"name":"a","data":[1]}
+        ]}"#;
+        assert!(triton_binary_tail_sum(duplicate_mixed)
+            .unwrap_err()
+            .contains("duplicate"));
+
+        // `data` and `binary_data_size` on one input are mutually exclusive.
+        let both = br#"{"inputs":[
+            {"name":"a","data":[1],"parameters":{"binary_data_size":1}}
+        ]}"#;
+        assert!(triton_binary_tail_sum(both).unwrap_err().contains("both"));
     }
 
     #[test]
