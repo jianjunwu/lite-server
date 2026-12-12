@@ -6,8 +6,12 @@ use tower::ServiceExt;
 
 /// Minimal AppState for fallback tests (empty registry / no workers).
 fn test_state() -> Arc<AppState> {
+    test_state_with_config(Config::default())
+}
+
+/// Same as [`test_state`] with a caller-provided config.
+fn test_state_with_config(config: Config) -> Arc<AppState> {
     use crate::callback::CallbackRunner;
-    use crate::config::Config;
     use crate::inference_queue::InferenceQueue;
     use crate::rate_limit::RateLimiter;
     use crate::registry::ModelRegistry;
@@ -27,12 +31,45 @@ fn test_state() -> Arc<AppState> {
         registry,
         worker_manager,
         inference_queue,
-        Config::default(),
+        config,
         PathBuf::new(),
         callback_runner,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         Arc::new(RateLimiter::new(1024)),
     ))
+}
+
+/// Register a ready model with one declared custom route. No worker is
+/// needed: the body is read (and rejected) before dispatch.
+async fn test_state_with_custom_route(config: Config) -> Arc<AppState> {
+    use crate::config::ModelConfig;
+    use crate::registry::types::ModelType;
+    use crate::worker::protocol::RouteDecl;
+    let state = test_state_with_config(config);
+    state
+        .registry
+        .register(
+            "m",
+            "1",
+            ModelConfig::default(),
+            ModelType::LitAPI,
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+    state.registry.mark_ready("m", "1").unwrap();
+    state.registry.activate_version("m", "1").unwrap();
+    state
+        .worker_manager
+        .upsert_routes(
+            "m",
+            "1",
+            vec![RouteDecl {
+                route: "/custom/echo".to_string(),
+                methods: vec!["POST".to_string()],
+            }],
+        )
+        .await;
+    state
 }
 
 #[tokio::test]
@@ -768,6 +805,75 @@ async fn test_method_not_allowed_standardized_body() {
     assert_eq!(body["error"]["type"], "method_not_allowed");
     assert_eq!(body["error"]["code"], "method_not_allowed");
     assert_eq!(body["error"]["param"], serde_json::Value::Null);
+}
+
+/// The custom-route body cap follows `server.max_request_body_bytes`, not a
+/// hardcoded constant: lowering the knob must bound custom routes too, and the
+/// 413 must report the configured cap.
+#[tokio::test]
+async fn custom_route_body_limit_uses_configured_max_request_body_bytes() {
+    let mut config = Config::default();
+    config.server.max_request_body_bytes = Some(64);
+    let state = test_state_with_custom_route(config).await;
+    let app = axum::Router::new()
+        .fallback(route_fallback)
+        .with_state(state);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/models/m/custom/echo")
+                .body(Body::from(vec![0u8; 65]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body_bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    // The KServe error carries the message, which embeds the configured cap.
+    assert!(
+        body["error"].as_str().is_some_and(|m| m.contains("64")),
+        "413 must name the configured max_request_body_bytes; got {body}"
+    );
+}
+
+/// A non-limit body read failure (corrupt gzip after decompression, body idle
+/// timeout) is the client's request being unusable — it must map to a 4xx,
+/// matching the matched-route extractors, not a 500.
+#[tokio::test]
+async fn custom_route_body_read_failure_maps_to_4xx() {
+    let state = test_state_with_custom_route(Config::default()).await;
+    let app = axum::Router::new()
+        .fallback(route_fallback)
+        .with_state(state);
+
+    let failing_body = Body::from_stream(futures::stream::iter(vec![Err::<
+        bytes::Bytes,
+        std::io::Error,
+    >(std::io::Error::other(
+        "corrupt gzip stream",
+    ))]));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/models/m/custom/echo")
+                .body(failing_body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "a non-limit body read failure must be a 4xx, not a 500"
+    );
 }
 
 // ===== observability middleware tests =====

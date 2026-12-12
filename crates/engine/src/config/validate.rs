@@ -314,6 +314,10 @@ impl Config {
             "server.stream_first_chunk_timeout_secs",
             self.server.stream_first_chunk_timeout_secs,
         )?;
+        check_duration_secs(
+            "server.decoupled_idle_timeout_secs",
+            self.server.decoupled_idle_timeout_secs,
+        )?;
         // A PING-ack timeout without an interval never fires (no PINGs
         // are sent) — warn, don't fail (the interval is the master switch).
         if self.server.http2_keepalive_interval_secs.is_none()

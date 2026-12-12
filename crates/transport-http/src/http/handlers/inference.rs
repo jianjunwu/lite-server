@@ -783,14 +783,9 @@ async fn do_infer(
                                 }
                             }
                         };
-                        let status = if single.status_code > 0 {
-                            u16::try_from(single.status_code)
-                                .ok()
-                                .filter(|status| axum::http::StatusCode::from_u16(*status).is_ok())
-                                .unwrap_or(200)
-                        } else {
-                            200
-                        };
+                        let status = validated_worker_status(single.status_code)
+                            .map(|status| status.as_u16())
+                            .unwrap_or(200);
                         let output = crate::application::ir::InferOutput {
                             meta: resolved.envelope.meta.clone(),
                             status,
@@ -839,11 +834,8 @@ async fn do_infer(
                             &single.media_type
                         };
                         let mut builder = Response::builder().header("content-type", content_type);
-                        if single.status_code > 0 {
-                            use axum::http::StatusCode;
-                            if let Ok(sc) = StatusCode::from_u16(single.status_code as u16) {
-                                builder = builder.status(sc);
-                            }
+                        if let Some(sc) = validated_worker_status(single.status_code) {
+                            builder = builder.status(sc);
                         }
                         let builder = inject_response_headers(builder, &single.headers);
                         builder
@@ -1029,6 +1021,14 @@ async fn run_openai_unary_dispatch(
     Ok(crate::http::protocol_adapter::render_protocol_response(
         encoded,
     ))
+}
+
+/// Validate a worker-supplied status code. A value outside the HTTP status
+/// range (or outside `u16`) is dropped rather than truncated — `65940 as u16`
+/// wraps to 404 and would emit a misleading status.
+fn validated_worker_status(code: i32) -> Option<axum::http::StatusCode> {
+    let code = u16::try_from(code).ok()?;
+    axum::http::StatusCode::from_u16(code).ok()
 }
 
 fn decode_typed_response<T: serde::de::DeserializeOwned>(
@@ -1329,3 +1329,6 @@ mod audit_d44_metrics_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod worker_status_code_tests;

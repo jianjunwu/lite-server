@@ -7,9 +7,7 @@
 
 use super::inference::{build_request_meta, resolve_version};
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
-use crate::application::stream_port::{
-    BidiStreamOpen, StreamRecvElapsed, WorkerStreamHandle, WorkerStreamSession,
-};
+use crate::application::stream_port::{BidiStreamOpen, StreamRecvElapsed, WorkerStreamHandle};
 use crate::http::context::{HttpContext, HttpProtocolHint};
 use crate::http::protocol_adapter::{h2_error_frame, render_h2_frame};
 use crate::http::state::AppState;
@@ -32,6 +30,10 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
+
+mod forward_source;
+
+use forward_source::BidiSource;
 
 /// Content-Type for the LPM bidi response stream.
 const BIDI_CONTENT_TYPE: &str = "application/x-lite-bidi";
@@ -64,36 +66,6 @@ async fn send_frame_bounded(
             crate::streaming::send_bounded(deadline, idle, tx.send(frame)).await,
             crate::streaming::SendOutcome::Sent(Ok(()))
         ),
-    }
-}
-
-/// One frame source for the bidi forward loop.
-///
-/// The direct worker path is the application's `WorkerStreamSession`; the
-/// ensemble path keeps the DAG executor's receiver. Both yield the same
-/// worker frames, so the rendering loop is unchanged.
-enum BidiSource {
-    Direct(Box<dyn WorkerStreamSession>),
-    Ensemble(mpsc::Receiver<pb::StreamResponse>),
-}
-
-impl BidiSource {
-    async fn recv(
-        &mut self,
-        deadline: Option<std::time::Instant>,
-        idle: Option<std::time::Duration>,
-        first_chunk_deadline: Option<std::time::Instant>,
-    ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed> {
-        match self {
-            Self::Direct(session) => session.recv(deadline, idle, first_chunk_deadline).await,
-            Self::Ensemble(rx) => streaming::recv_chunk(rx, deadline, idle, first_chunk_deadline)
-                .await
-                .map_err(|elapsed| match elapsed {
-                    streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
-                    streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
-                    streaming::RecvElapsed::FirstChunk => StreamRecvElapsed::FirstChunk,
-                }),
-        }
     }
 }
 
@@ -841,10 +813,24 @@ async fn h2_bidi_entry_impl(
                     let mut output_tokens: Option<u64> = None;
 
                     loop {
-                        let chunk = match source
-                            .recv(stream_deadline, stream_idle, first_chunk_deadline)
-                            .await
-                        {
+                        let chunk = tokio::select! {
+                            biased;
+                            // The response body was dropped (client
+                            // disconnected): the receiver side of `tx` is
+                            // gone, so stop waiting on a quiet worker and hit
+                            // the cancel teardown instead of parking until
+                            // the next frame send / idle deadline.
+                            _ = tx.closed() => {
+                                reason = prometheus::StreamCloseReason::Cancel;
+                                break;
+                            }
+                            received = source.recv(
+                                stream_deadline,
+                                stream_idle,
+                                first_chunk_deadline,
+                            ) => received,
+                        };
+                        let chunk = match chunk {
                             Ok(Some(c)) => {
                                 // The first frame arrived; the first-chunk
                                 // bound no longer applies.
@@ -1199,6 +1185,7 @@ mod test_support;
 #[cfg(test)]
 mod tests {
     include!("bidi_extra_tests.rs");
+    include!("bidi_disconnect_tests.rs");
     include!("bidi_security_tests.rs");
 
     use super::*;

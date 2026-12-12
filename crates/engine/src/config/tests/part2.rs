@@ -753,6 +753,28 @@ fn test_negative_float_tunable_is_rejected_at_config_boundary() {
 }
 
 #[test]
+fn decoupled_idle_timeout_secs_is_validated_before_duration_conversion() {
+    // `server.decoupled_idle_timeout_secs` reaches `Duration::from_secs_f32`
+    // in the gRPC startup path; an infinite/negative value panics there. It
+    // must be rejected at the config boundary like every other duration.
+    let mut cfg = Config::default();
+    cfg.server.decoupled_idle_timeout_secs = f32::INFINITY;
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("decoupled_idle_timeout_secs"),
+        "validation should name the offending field; got: {err}"
+    );
+
+    cfg.server.decoupled_idle_timeout_secs = -1.0;
+    assert!(cfg.validate().is_err());
+
+    // 0 means "disabled" and stays valid.
+    cfg.server.decoupled_idle_timeout_secs = 0.0;
+    assert!(cfg.validate().is_ok());
+    assert!(Config::default().validate().is_ok());
+}
+
+#[test]
 fn model_config_rejects_devices_zero_to_avoid_spawn_loop_panic() {
     // `devices: 0` passes ModelConfig::validate() today,
     // but worker/lifecycle.rs:247 computes `worker_id % devices` inside the

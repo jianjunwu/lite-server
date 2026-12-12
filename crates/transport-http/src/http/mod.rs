@@ -144,10 +144,14 @@ pub(crate) async fn route_fallback(
         Err(e) => return fallback_err(e),
     };
 
-    let body = match axum::body::to_bytes(body, ROUTE_BODY_LIMIT).await {
+    // Custom-route bodies share the configured request-body cap (None = no
+    // limit). This is the same knob the matched-route extractors honor, so
+    // lowering it must bound custom routes too.
+    let body_limit = state.config.server.max_request_body_bytes;
+    let body = match axum::body::to_bytes(body, body_limit.unwrap_or(usize::MAX)).await {
         Ok(b) => b,
         // An over-limit body is 413, not a generic 500.
-        Err(e) => return fallback_err(map_route_body_error(e)),
+        Err(e) => return fallback_err(map_route_body_error(e, body_limit)),
     };
 
     match crate::http::handlers::dispatch_custom_route(
@@ -168,26 +172,27 @@ pub(crate) async fn route_fallback(
     }
 }
 
-/// Map a `to_bytes` failure on the custom-route body read — an
-/// over-limit body (`LengthLimitError` in the source chain) is
-/// `PayloadTooLarge` (413); anything else stays a 500.
-fn map_route_body_error(e: axum::Error) -> AppError {
+/// Map a `to_bytes` failure on the custom-route body read — an over-limit
+/// body (`LengthLimitError` in the source chain) is `PayloadTooLarge` (413)
+/// reporting the configured cap; anything else is a client-side body-read
+/// failure (corrupt gzip after decompression, body idle timeout) and maps to
+/// `InvalidRequestBody` (400), matching the matched-route extractors rather
+/// than surfacing an internal error.
+fn map_route_body_error(e: axum::Error, max_size: Option<usize>) -> AppError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
     while let Some(s) = source {
         if s.is::<http_body_util::LengthLimitError>() {
-            return AppError::PayloadTooLarge {
-                max_size: ROUTE_BODY_LIMIT,
-                actual_size: None,
-            };
+            if let Some(max_size) = max_size {
+                return AppError::PayloadTooLarge {
+                    max_size,
+                    actual_size: None,
+                };
+            }
         }
         source = s.source();
     }
-    AppError::Internal("failed to read request body".into())
+    AppError::InvalidRequestBody("failed to read request body".into())
 }
-
-/// Max request body size for custom-route dispatch (mirrors a typical JSON body
-/// cap). Inference uses its own ApiJson extractor limit.
-const ROUTE_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
 /// Fallback for unmatched methods on matched routes — standardized 405 body.
 /// Protocol-aware like route_fallback (KServe flat body on /v2/ paths).

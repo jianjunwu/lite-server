@@ -30,6 +30,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 
+mod ws_terminal;
+
 /// The stream-rejection reason label for an early exit. The ensemble executor
 /// no longer records a rejection itself — one request is counted once, at this
 /// adapter layer (which owns the request-level outcome) — so the informative
@@ -1121,6 +1123,16 @@ async fn sse_infer_impl(
 
         loop {
             let chunk = match tokio::select! {
+                biased;
+                // The response body was dropped (client disconnected). Notice
+                // it immediately instead of on the next chunk send or
+                // keepalive tick: with keepalive and idle both disabled the
+                // recv arm would park forever and pin the admission slot,
+                // in-flight guard, and worker permit.
+                _ = event_tx.closed() => {
+                    reason = prometheus::StreamCloseReason::Cancel;
+                    break;
+                }
                 c = source.recv(stream_deadline, stream_idle, first_chunk_deadline) => c,
                 _ = async {
                     match &mut ka_ticker {
@@ -1659,40 +1671,8 @@ pub async fn ws_decoupled_version_handler(
     })
 }
 
-/// WS error frame + close (the connection already upgraded — there is no
-/// HTTP status code; the error JSON is the client contract). Contractual
-/// close codes: unsupported-combination/protocol 1003, over-limit 1009,
-/// server-side 1011; the error JSON is `{error:{code,message}}`.
-async fn ws_send_error(sink: &mut futures::stream::SplitSink<WebSocket, Message>, e: &AppError) {
-    let code: u16 = match e {
-        AppError::PayloadTooLarge { .. } => 1009,
-        AppError::InvalidRequestBody(_)
-        | AppError::Validation(_)
-        | AppError::InvalidQueryParam(_)
-        | AppError::UnsupportedMediaType(_) => 1003,
-        _ => 1011,
-    };
-    // The close reason distinguishes deadline from
-    // idle — InferenceTimeout rides the literal "deadline" (its legacy
-    // error_code "timeout" collapsed the two); IdleTimeout's error_code is
-    // already "idle_timeout".
-    let reason: &str = match e {
-        AppError::InferenceTimeout(_) => "deadline",
-        _ => e.error_code(),
-    };
-    let _ = sink
-        .send(ws_coded_error_frame(e.error_code(), &e.to_string()))
-        .await;
-    let _ = sink
-        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-            code,
-            reason: reason.to_string().into(),
-        })))
-        .await;
-}
-
 /// A pre-dispatch early reject must honor the same close contract as
-/// [`ws_send_error`] — an `{error:{code,message}}`
+/// [`ws_terminal::send_error`] — an `{error:{code,message}}`
 /// frame, then a coded Close — on the not-yet-split socket. Code attribution
 /// follows the early-reject semantics: client-class causes (unknown
 /// model/version, client silence, a Close/garbage first frame, auth /
@@ -2243,7 +2223,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         };
@@ -2267,7 +2247,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         };
@@ -2302,7 +2282,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
             if !decoupled {
@@ -2368,7 +2348,7 @@ async fn handle_ws_stream(
                                     ws_start.elapsed().as_secs_f64(),
                                     "early_reject",
                                 );
-                                ws_send_error(&mut ws_sink, &e).await;
+                                ws_terminal::send_error(&mut ws_sink, &e).await;
                                 return;
                             }
                             last_data_activity = std::time::Instant::now();
@@ -2382,7 +2362,7 @@ async fn handle_ws_stream(
                                     ws_start.elapsed().as_secs_f64(),
                                     "early_reject",
                                 );
-                                ws_send_error(&mut ws_sink, &e).await;
+                                ws_terminal::send_error(&mut ws_sink, &e).await;
                                 return;
                             }
                             last_data_activity = std::time::Instant::now();
@@ -2415,7 +2395,7 @@ async fn handle_ws_stream(
                                 .unwrap_or(false);
                             // Aggregation idle/deadline timeout closes with 1011
                             // + {error:{code,message}} — route through
-                            // ws_send_error like every other error path. Idle
+                            // ws_terminal::send_error like every other error path. Idle
                             // constructs IdleTimeout so the close reason
                             // (idle_timeout) is distinguishable from deadline.
                             let e = if deadline_fired {
@@ -2425,7 +2405,7 @@ async fn handle_ws_stream(
                             } else {
                                 AppError::IdleTimeout("bidi aggregation idle timeout".to_string())
                             };
-                            ws_send_error(&mut ws_sink, &e).await;
+                            ws_terminal::send_error(&mut ws_sink, &e).await;
                             return;
                         }
                     }
@@ -2449,7 +2429,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         };
@@ -2511,7 +2491,7 @@ async fn handle_ws_stream(
                 let err = AppError::InvalidRequestBody(
                     "ensemble DAG has no streaming step; use a unary endpoint".to_string(),
                 );
-                ws_send_error(&mut ws_sink, &err).await;
+                ws_terminal::send_error(&mut ws_sink, &err).await;
                 return;
             }
             Err(e) => {
@@ -2522,7 +2502,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     reject_reason(&e),
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         }
@@ -2559,7 +2539,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         }
@@ -2805,9 +2785,9 @@ async fn handle_ws_stream(
                         // after the aggregation trigger / data on a
                         // decoupled stream) closes with 1003 +
                         // {error:{code,message}} — same contract as every
-                        // other WS error, via ws_send_error.
+                        // other WS error, via ws_terminal::send_error.
                         let e = AppError::InvalidRequestBody(msg);
-                        ws_send_error(&mut ws_sink, &e).await;
+                        ws_terminal::send_error(&mut ws_sink, &e).await;
                     }
                     break;
                 }
@@ -2986,8 +2966,9 @@ async fn handle_ws_stream(
                 open_time.elapsed().as_secs_f64(),
             );
         }
-        // Close the sink gracefully (moved here so main doesn't need ws_sink).
-        let _ = ws_sink.close().await;
+        // Close the sink gracefully; bounded so a peer that stopped reading
+        // cannot wedge the teardown while the guards are still held.
+        ws_terminal::close(&mut ws_sink).await;
         // drop(gone_rx) is implicit when the closure exits
         stream_id_for_writer
     }

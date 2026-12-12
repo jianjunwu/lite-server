@@ -37,7 +37,7 @@
     },
     "crates/transport-grpc/src/grpc/admin.rs": {
       "expires": "0.10.0",
-      "lines": 2893,
+      "lines": 2890,
       "owner": "H15"
     },
     "crates/transport-grpc/src/grpc/mod.rs": {
@@ -52,7 +52,7 @@
     },
     "crates/transport-http/src/http/handlers/bidi.rs": {
       "expires": "0.10.0",
-      "lines": 1692,
+      "lines": 1679,
       "owner": "H8b"
     },
     "crates/transport-http/src/http/handlers/config.rs": {
@@ -67,12 +67,12 @@
     },
     "crates/transport-http/src/http/handlers/inference.rs": {
       "expires": "0.10.0",
-      "lines": 1068,
+      "lines": 1066,
       "owner": "H8a"
     },
     "crates/transport-http/src/http/handlers/stream.rs": {
       "expires": "0.10.0",
-      "lines": 4835,
+      "lines": 4818,
       "owner": "H8b"
     },
     "crates/transport-http/src/http/handlers/tests.rs": {

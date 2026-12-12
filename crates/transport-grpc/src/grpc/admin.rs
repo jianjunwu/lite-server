@@ -28,6 +28,8 @@ use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+mod upload_receive;
+
 pub use pb::admin_server::{Admin, AdminServer};
 
 pub struct GrpcAdminService {
@@ -707,13 +709,12 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::UploadModelResponse>, Status> {
         let cx = req.extensions().get::<RequestContext>().cloned();
         let mut stream = req.into_inner();
+        let receive_timeout = upload_receive::receive_timeout(&self.app_state);
 
         // Loose-field wire: the FIRST message carries the metadata;
         // every subsequent message carries file content.
-        let first = stream
-            .message()
-            .await
-            .map_err(|e| to_status(AppError::Transport(format!("read upload stream: {}", e))))?
+        let first = upload_receive::recv_message(&mut stream, receive_timeout)
+            .await?
             .ok_or_else(|| to_status(AppError::Validation("empty upload stream".to_string())))?;
         // Reject file content on the metadata message outright — silently
         // dropping it would corrupt the upload without any error signal.
@@ -757,11 +758,7 @@ impl Admin for GrpcAdminService {
         let mut closed: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut lma_count = 0usize;
 
-        while let Some(msg) = stream
-            .message()
-            .await
-            .map_err(|e| to_status(AppError::Transport(format!("read upload stream: {}", e))))?
-        {
+        while let Some(msg) = upload_receive::recv_message(&mut stream, receive_timeout).await? {
             let file_name = msg.file_name.clone();
             if file_name.is_empty() {
                 return Err(to_status(AppError::InvalidRequestBody(
@@ -1147,6 +1144,8 @@ mod tests {
     use crate::registry::ModelRegistry;
     use crate::worker::WorkerManager;
     use std::sync::atomic::AtomicBool;
+
+    mod upload_timeout;
 
     /// A two-version registry (v1, v2) both Ready; v1 active. For outlier-backed
     /// ModelHealth tests pass `with_queue=true` to register a queue.
