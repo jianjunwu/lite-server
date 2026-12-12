@@ -44,6 +44,11 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
     def _send_json(self, payload: bytes, status: int = 200):
         self.send_response(status)
         self.send_header("content-type", "application/json")
+        if getattr(self.server, "gzip_mode", False):
+            # Simulate an instance (or its reverse proxy) that compresses
+            # responses regardless of Accept-Encoding.
+            payload = gzip.compress(payload)
+            self.send_header("content-encoding", "gzip")
         self.send_header("content-length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -112,21 +117,13 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
                 "failed": [{"version": v, "error": "version is locked"}
                            for v in requested if v == "bad"],
             }).encode()
-            self.send_response(200)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_json(payload)
             return
         if self.path.endswith("/upload-sessions") and self.command == "POST":
             # Chunked-upload session init: the instance returns a small JSON
             # with the new session id (201 Created).
             payload = json.dumps({"session_id": "stub-session-id", "chunk_size": 64}).encode()
-            self.send_response(201)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_json(payload, status=201)
             return
         if self.path == "/v2/models/m/versions/1/config" and self.command in ("GET", "PATCH"):
             # Config PATCH waits for a synchronous model reload on the
@@ -153,11 +150,7 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
                 {"name": "beta", "version": "1", "status": "ready",
                  "model_type": "LitAPI", "workers": 1},
             ]}).encode()
-            self.send_response(200)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_json(payload)
             return
         if self.path == "/v2/repository/index" and self.command == "POST":
             # On-disk scan, shaped like the instance handler.
@@ -247,6 +240,7 @@ class UpstreamServer:
     def __init__(self):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _UpstreamHandler)
         self.httpd.last_request = None
+        self.httpd.gzip_mode = False
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.base_url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -254,6 +248,10 @@ class UpstreamServer:
     @property
     def last_request(self):
         return self.httpd.last_request
+
+    def set_gzip(self, enabled: bool = True) -> None:
+        """Compress every JSON response (advertising content-encoding)."""
+        self.httpd.gzip_mode = enabled
 
     def stop(self):
         self.httpd.shutdown()

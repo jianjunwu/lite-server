@@ -85,6 +85,18 @@ def _bad_request(detail: str) -> JSONResponse:
     return JSONResponse({"error": "invalid_request", "detail": detail}, status_code=400)
 
 
+def _decoded_response_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Headers for a buffered response whose body `aread()` already decoded.
+
+    Keeping the upstream `content-encoding` would tell the browser to decode
+    the already-decoded bytes a second time. The stale length is dropped too
+    (hop-by-hop stripping normally removes it, but be explicit here)."""
+    return {
+        k: v for k, v in headers.items()
+        if k.lower() not in ("content-encoding", "content-length")
+    }
+
+
 async def _read_openai_model(
         request: Request) -> tuple[bytes | None, str | None, JSONResponse | None]:
     """Buffers a bounded OpenAI request body to read its `model` field.
@@ -245,7 +257,8 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
                 raw = json.dumps(payload).encode()
             except ValueError:
                 pass  # non-JSON list response passes through untouched
-        return Response(content=raw, status_code=upstream.status_code, headers=headers)
+        return Response(content=raw, status_code=upstream.status_code,
+                        headers=_decoded_response_headers(headers))
 
     # Two responses the proxy must see in full: session init (the session id
     # becomes an ownership record) and batch version delete (per-version
@@ -278,7 +291,8 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
                 ownership.record_success(store, inst_id, user, mutation,
                                          request.method,
                                          deleted_versions=deleted_versions)
-        return Response(content=raw, status_code=upstream.status_code, headers=headers)
+        return Response(content=raw, status_code=upstream.status_code,
+                        headers=_decoded_response_headers(headers))
 
     if (mutation is not None and store is not None and user is not None
             and 200 <= upstream.status_code < 300):

@@ -39,6 +39,10 @@ BACKUP_CODE_COUNT = 8
 # BFF) would leak ownership rows forever. 48h outlives the instance's own
 # 24h staging-dir sweep, so a row never dies before the session it guards.
 SESSION_OWNER_TTL = timedelta(hours=48)
+# Auth endpoints are reachable without a session, so their JSON bodies are
+# read through a bounded stream: a chunked multi-GB payload must not be
+# buffered before authentication runs.
+AUTH_JSON_BODY_LIMIT = 64 * 1024
 
 _logger = logging.getLogger("lite_server.webui.audit")
 
@@ -771,9 +775,44 @@ def _session_id(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+class RequestBodyTooLarge(Exception):
+    """Raised when an auth request body exceeds AUTH_JSON_BODY_LIMIT."""
+
+
 async def _json_body(request: Request) -> dict:
+    """Read a small JSON object from an unauthenticated request.
+
+    The body is streamed and capped instead of materialized with
+    ``request.json()``: these routes run before any session check, so an
+    unbounded body would let an anonymous client exhaust BFF memory.
+    Malformed bodies still map to ``{}``; an oversized body raises
+    RequestBodyTooLarge (mapped to 413 at the app layer)."""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > AUTH_JSON_BODY_LIMIT:
+                raise RequestBodyTooLarge
+        except ValueError:
+            # Malformed length: fall through to the streaming cap.
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
     try:
-        body = await request.json()
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > AUTH_JSON_BODY_LIMIT:
+                raise RequestBodyTooLarge
+            chunks.append(chunk)
+    except RequestBodyTooLarge:
+        raise
+    except Exception:
+        # A broken transport or client disconnect is treated like an empty
+        # body, matching the previous request.json() fallback.
+        return {}
+
+    try:
+        body = json.loads(b"".join(chunks))
     except Exception:
         return {}
     return body if isinstance(body, dict) else {}

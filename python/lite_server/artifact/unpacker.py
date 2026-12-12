@@ -23,6 +23,62 @@ class SignatureInvalidError(ValueError):
     """Raised when signature verification fails."""
 
 
+# The manifest is small by contract. Reading it through the same bounded
+# stream as members keeps a crafted archive from materializing an
+# arbitrarily large manifest before it can be rejected.
+_MANIFEST_MAX_BYTES = 1024 * 1024
+_CHUNK_SIZE = 65536
+
+
+def _read_manifest_bytes(zf: zipfile.ZipFile) -> bytes:
+    """Read manifest.json in fixed-size chunks, bounded by the cap."""
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open("manifest.json") as src:
+        while chunk := src.read(_CHUNK_SIZE):
+            total += len(chunk)
+            if total > _MANIFEST_MAX_BYTES:
+                raise ArtifactCorruptedError(
+                    "manifest.json exceeds the "
+                    f"{_MANIFEST_MAX_BYTES}-byte limit"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _hash_member(zf: zipfile.ZipFile, rel_path: str, entry) -> None:
+    """Stream-hash one member and check it against the manifest.
+
+    A small deflate zip bomb expands fully in RAM under ``zf.read()`` before
+    any size cap can run, so the member is consumed in fixed-size chunks and
+    never materialized whole. Checksum is compared before the declared size
+    to keep the existing error precedence.
+    """
+    try:
+        src = zf.open(rel_path)
+    except KeyError:
+        raise ArtifactCorruptedError(f"File missing in artifact: {rel_path}")
+    digest = hashlib.sha256()
+    written = 0
+    with src:
+        while chunk := src.read(_CHUNK_SIZE):
+            written += len(chunk)
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    if actual != entry.sha256:
+        raise ArtifactCorruptedError(
+            f"Checksum mismatch for {rel_path}: "
+            f"expected {entry.sha256[:16]}..., got {actual[:16]}..."
+        )
+    # Declared size is a separate (unhashed) field: verify it against the
+    # bytes actually shipped.
+    if written != entry.size:
+        raise ArtifactCorruptedError(
+            f"Size mismatch for {rel_path}: manifest declares "
+            f"{entry.size} bytes, archive holds {written}"
+        )
+
+
 def _validate_manifest_layout(manifest: Manifest) -> None:
     """Reject manifest paths that do not match the artifact layout contract.
 
@@ -122,7 +178,7 @@ class ModelUnpacker:
             raise FileNotFoundError(f"Artifact not found: {self.artifact_path}")
 
         with zipfile.ZipFile(self.artifact_path, "r") as zf:
-            manifest_raw = zf.read("manifest.json").decode("utf-8")
+            manifest_raw = _read_manifest_bytes(zf).decode("utf-8")
             manifest = Manifest.from_dict(_json.loads(manifest_raw))
             self.manifest = manifest
 
@@ -130,25 +186,9 @@ class ModelUnpacker:
             # before hashing or extracting anything.
             _validate_manifest_layout(manifest)
 
-            # Verify file checksums
+            # Verify file checksums in a streaming pass.
             for rel_path, entry in manifest.files.items():
-                try:
-                    content = zf.read(rel_path)
-                except KeyError:
-                    raise ArtifactCorruptedError(f"File missing in artifact: {rel_path}")
-                actual = hashlib.sha256(content).hexdigest()
-                if actual != entry.sha256:
-                    raise ArtifactCorruptedError(
-                        f"Checksum mismatch for {rel_path}: "
-                        f"expected {entry.sha256[:16]}..., got {actual[:16]}..."
-                    )
-                # Declared size is a separate (unhashed) field: verify it
-                # against the bytes actually shipped.
-                if len(content) != entry.size:
-                    raise ArtifactCorruptedError(
-                        f"Size mismatch for {rel_path}: manifest declares "
-                        f"{entry.size} bytes, archive holds {len(content)}"
-                    )
+                _hash_member(zf, rel_path, entry)
 
             # Verify signature (recompute HMAC over manifest without signature field)
             if verify_key and manifest.signature:
@@ -253,7 +293,7 @@ class ModelUnpacker:
             raise FileNotFoundError(f"Artifact not found: {self.artifact_path}")
 
         with zipfile.ZipFile(self.artifact_path, "r") as zf:
-            manifest_raw = zf.read("manifest.json").decode("utf-8")
+            manifest_raw = _read_manifest_bytes(zf).decode("utf-8")
             manifest = Manifest.from_dict(_json.loads(manifest_raw))
             self.manifest = manifest
 

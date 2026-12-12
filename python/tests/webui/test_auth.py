@@ -1,5 +1,6 @@
 """Local-account auth: login, cookie sessions, RBAC, password policy."""
 
+import asyncio
 import sqlite3
 
 import bcrypt
@@ -8,7 +9,7 @@ import pytest
 
 import lite_server.webui.auth as auth_module
 from lite_server.webui.app import build_app
-from lite_server.webui.auth import UserStore
+from lite_server.webui.auth import RequestBodyTooLarge, UserStore, _json_body
 from lite_server.webui.config import InstanceStore
 
 
@@ -372,3 +373,58 @@ def test_should_reject_new_password_equal_to_old(ctx):
     res = client.post("/api/auth/change-password", headers=CSRF, json={
         "currentPassword": "boot-pass-1", "newPassword": "boot-pass-1"})
     assert res.status_code == 400
+
+
+# ===== bounded auth request bodies =====
+#
+# /api/auth/login|register|totp are reachable without a session. Reading the
+# whole body before authentication lets a chunked multi-GB payload exhaust
+# BFF memory, so the reader is bounded and rejects oversized bodies up front.
+
+def test_should_reject_oversized_login_body_with_413_before_verifying(ctx, monkeypatch):
+    verified = []
+    monkeypatch.setattr(ctx["store"], "verify",
+                        lambda *args, **kwargs: verified.append(args))
+
+    res = ctx["client"].post(
+        "/api/auth/login",
+        headers={**CSRF, "content-type": "application/json"},
+        content=b"x" * (1024 * 1024),
+    )
+
+    assert res.status_code == 413
+    assert res.json() == {"error": "request_body_too_large"}
+    assert verified == [], "an oversized body must not reach password verification"
+
+
+def test_should_cap_streamed_auth_body_without_content_length():
+    class StreamRequest:
+        headers = {}
+
+        async def stream(self):
+            yield b"a" * (32 * 1024)
+            yield b"b" * (40 * 1024)  # total exceeds the 64 KiB cap
+            raise AssertionError("the reader must stop once the cap is exceeded")
+
+    with pytest.raises(RequestBodyTooLarge):
+        asyncio.run(_json_body(StreamRequest()))
+
+
+def test_should_still_parse_a_normal_auth_body():
+    class StreamRequest:
+        headers = {"content-length": "27"}
+
+        async def stream(self):
+            yield b'{"username": "alice", "x": 1}'
+
+    assert asyncio.run(_json_body(StreamRequest())) == {"username": "alice", "x": 1}
+
+
+def test_should_map_malformed_auth_body_to_empty_dict():
+    class StreamRequest:
+        headers = {}
+
+        async def stream(self):
+            yield b"{not json"
+
+    assert asyncio.run(_json_body(StreamRequest())) == {}

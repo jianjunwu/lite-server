@@ -21,6 +21,7 @@ from lite_server.artifact import (
     _should_ignore,
 )
 from lite_server.artifact.packer import _validate_version, _validate_name, _resolve_version_dir
+from lite_server.artifact import unpacker as unpacker_module
 
 
 class TestShouldIgnore:
@@ -575,6 +576,134 @@ class TestModelUnpacker:
         unpacker = ModelUnpacker(sizeless)
         with pytest.raises(ArtifactCorruptedError, match="Size mismatch"):
             unpacker.unpack(tmp_path / "extracted", prepend_name=False)
+
+
+class _BoundedMember:
+    """Zip member that refuses an unbounded read(size=None)."""
+
+    def __init__(self, payload: bytes):
+        self._payload = payload
+        self._pos = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, size=None):
+        if size is None:
+            raise AssertionError("validate() must not call read() without a size")
+        chunk = self._payload[self._pos:self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+
+class _BoundedZip:
+    """Minimal ZipFile stand-in whose `read()` is forbidden outright."""
+
+    def __init__(self, members: dict[str, bytes]):
+        self._members = members
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, name=None, pwd=None):
+        raise AssertionError(
+            "validate() must stream members via open(), never ZipFile.read()")
+
+    def open(self, name, pwd=None):
+        if name not in self._members:
+            raise KeyError(name)
+        return _BoundedMember(self._members[name])
+
+
+class TestValidateStreamsMembers:
+    """validate() must hash in chunks instead of materializing every member.
+
+    A small deflate zip bomb expands fully in RAM under `zf.read()` before
+    the post-unpack size cap can run; validation therefore streams each
+    member (and the manifest) in fixed-size chunks.
+    """
+
+    @staticmethod
+    def _install(monkeypatch, members: dict[str, bytes]):
+        monkeypatch.setattr(
+            unpacker_module.zipfile, "ZipFile", lambda *a, **k: _BoundedZip(members))
+
+    def _manifest_entry(self, payload: bytes) -> dict:
+        return {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+
+    def test_validate_streams_every_member(self, tmp_path, monkeypatch):
+        payload = b"x" * (3 * 65536 + 7)  # several chunks
+        manifest = {
+            "manifest_version": "1.0", "name": "m", "version": "1",
+            "files": {"1/model.py": self._manifest_entry(payload)},
+        }
+        self._install(monkeypatch, {
+            "manifest.json": json.dumps(manifest).encode(),
+            "1/model.py": payload,
+        })
+        artifact = tmp_path / "fake.lma"
+        artifact.write_bytes(b"")
+
+        parsed = ModelUnpacker(artifact).validate()
+
+        assert "1/model.py" in parsed.files
+
+    def test_validate_rejects_size_mismatch_while_streaming(self, tmp_path, monkeypatch):
+        payload = b"y" * 100
+        entry = {"size": 10, "sha256": hashlib.sha256(payload).hexdigest()}
+        manifest = {
+            "manifest_version": "1.0", "name": "m", "version": "1",
+            "files": {"1/model.py": entry},
+        }
+        self._install(monkeypatch, {
+            "manifest.json": json.dumps(manifest).encode(),
+            "1/model.py": payload,
+        })
+        artifact = tmp_path / "fake.lma"
+        artifact.write_bytes(b"")
+
+        with pytest.raises(ArtifactCorruptedError, match="Size mismatch"):
+            ModelUnpacker(artifact).validate()
+
+    def test_validate_rejects_checksum_mismatch(self, tmp_path, monkeypatch):
+        payload = b"z" * 100
+        entry = {"size": len(payload), "sha256": "0" * 64}
+        manifest = {
+            "manifest_version": "1.0", "name": "m", "version": "1",
+            "files": {"1/model.py": entry},
+        }
+        self._install(monkeypatch, {
+            "manifest.json": json.dumps(manifest).encode(),
+            "1/model.py": payload,
+        })
+        artifact = tmp_path / "fake.lma"
+        artifact.write_bytes(b"")
+
+        with pytest.raises(ArtifactCorruptedError, match="Checksum mismatch"):
+            ModelUnpacker(artifact).validate()
+
+    def test_validate_bounds_the_manifest(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(unpacker_module, "_MANIFEST_MAX_BYTES", 64)
+        payload = b"x"
+        manifest = {
+            "manifest_version": "1.0", "name": "m", "version": "1",
+            "files": {"1/model.py": self._manifest_entry(payload)},
+        }
+        self._install(monkeypatch, {
+            "manifest.json": json.dumps(manifest).encode() * 4,
+            "1/model.py": payload,
+        })
+        artifact = tmp_path / "fake.lma"
+        artifact.write_bytes(b"")
+
+        with pytest.raises(ArtifactCorruptedError, match="manifest.json"):
+            ModelUnpacker(artifact).validate()
 
 
 class TestArtifactCache:

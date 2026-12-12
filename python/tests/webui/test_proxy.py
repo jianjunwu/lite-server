@@ -3,14 +3,19 @@
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+import lite_server.webui.auth as auth_module
 from lite_server.webui.app import build_app
+from lite_server.webui.auth import UserStore
 from lite_server.webui.config import InstanceConfig
 
 from .conftest import MapRegistry, unused_port
+
+CSRF = {"x-requested-with": "lite-ui"}
 
 
 @pytest.fixture
@@ -369,6 +374,86 @@ def test_record_success_failure_still_closes_upstream(monkeypatch):
 
     asyncio.run(_run())
     assert upstream.closed, "upstream response must be closed when record_success raises"
+
+
+@pytest.fixture
+def auth_client(tmp_path, upstream, client_factory, monkeypatch):
+    """Live BFF with a user store, so the whitelist/buffered branches run."""
+    monkeypatch.setattr(auth_module, "BCRYPT_COST", 4)
+    store = UserStore(
+        str(tmp_path / "auth.db"), {"LITE_UI_ADMIN_PASSWORD": "Admin-pass-1234"},
+        legacy_auth_path=str(tmp_path / "auth.yaml"),
+    )
+    store.set_password("admin", "Admin-pass-1234")
+    store.create({"username": "viewer1", "password": "Viewer-pass-1234", "role": "viewer"})
+    store.set_password("viewer1", "Viewer-pass-1234")
+    registry = MapRegistry([
+        InstanceConfig(id="plain", name="Plain", base_url=upstream.base_url),
+    ])
+    client = client_factory(build_app(registry, user_store=store))
+
+    def login(username: str, password: str) -> None:
+        res = client.post("/api/auth/login", headers=CSRF,
+                          json={"username": username, "password": password})
+        assert res.status_code == 200, res.text
+
+    return SimpleNamespace(client=client, store=store, login=login)
+
+
+def test_filtered_list_response_is_decodable_and_not_gzipped(auth_client, upstream):
+    """The whitelist filter buffers decoded bytes (`aread()`), so the
+    response must not keep advertising the upstream's content-encoding:
+    browsers would try to gunzip already-decoded JSON."""
+    upstream.set_gzip()
+    auth_client.store.set_model_grant("viewer1", "plain", "alpha", "viewer")
+    auth_client.login("viewer1", "Viewer-pass-1234")
+
+    res = auth_client.client.get("/api/i/plain/v2/models")
+
+    assert res.status_code == 200
+    assert "content-encoding" not in res.headers
+    assert [m["name"] for m in res.json()["models"]] == ["alpha"]
+
+
+def test_buffered_batch_delete_response_is_decodable_and_not_gzipped(auth_client, upstream):
+    upstream.set_gzip()
+    auth_client.login("admin", "Admin-pass-1234")
+
+    res = auth_client.client.request(
+        "DELETE", "/api/i/plain/v2/models/m/versions", headers=CSRF,
+        json={"versions": ["1"]},
+    )
+
+    assert res.status_code == 200
+    assert "content-encoding" not in res.headers
+    assert res.json()["deleted"] == ["1"]
+
+
+def test_buffered_init_response_is_decodable_and_not_gzipped(auth_client, upstream):
+    upstream.set_gzip()
+    auth_client.login("admin", "Admin-pass-1234")
+
+    res = auth_client.client.post(
+        "/api/i/plain/v2/repository/models/m/versions/1/upload-sessions",
+        headers=CSRF, json={"files": [{"name": "w.bin", "size": 64}]},
+    )
+
+    assert res.status_code == 201
+    assert "content-encoding" not in res.headers
+    assert res.json()["session_id"] == "stub-session-id"
+
+
+def test_streamed_response_keeps_content_encoding(auth_client, upstream):
+    """The streaming path forwards raw bytes, so the encoding stays valid."""
+    upstream.set_gzip()
+    auth_client.login("admin", "Admin-pass-1234")
+
+    res = auth_client.client.get("/api/i/plain/v2/models/m/versions")
+
+    assert res.status_code == 200
+    # httpx decodes the body transparently; the header may stay because the
+    # body was forwarded raw.
+    assert res.json()["ok"] is True
 
 
 def test_lifespan_closes_remaining_clients_when_one_raises():

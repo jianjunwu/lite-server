@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
 
@@ -71,6 +72,11 @@ def build_app(registry, *, web_dist=None, user_store=None, auth_enabled: bool = 
               stream_max_connections: int = 500) -> FastAPI:
     app = FastAPI(lifespan=_lifespan)
     app.state.registry = registry
+
+    @app.exception_handler(auth_module.RequestBodyTooLarge)
+    async def _request_body_too_large(request, exc):
+        return JSONResponse({"error": "request_body_too_large"}, status_code=413)
+
     # trust_env=False: instance forwarding must not honor system/env proxy
     # settings (the Node BFF's undici client does not either).
     # Three clients: bounded for unary calls, long-timeout for config PATCH,
