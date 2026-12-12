@@ -192,10 +192,15 @@ pub(crate) async fn convert_response(
     let body = axum::body::to_bytes(resp.into_body(), CONVERT_BODY_LIMIT)
         .await
         .map_err(|e| AppError::Internal(format!("read worker response: {e}")))?;
-    let value: Value = serde_json::from_slice(&body).map_err(|_| {
-        AppError::InvalidRequestBody(
-            "binary_data_output requested but response is not a KServe envelope".to_string(),
-        )
+    // These failures originate in the worker's response, so they are server
+    // faults (500), not client errors. The serde/codec detail is logged but
+    // never echoed to the client.
+    let value: Value = serde_json::from_slice(&body).map_err(|error| {
+        tracing::warn!(
+            %error,
+            "worker binary_data_output response is not a KServe envelope"
+        );
+        AppError::Internal("worker response is not a KServe envelope".to_string())
     })?;
 
     let headers =
@@ -205,7 +210,12 @@ pub(crate) async fn convert_response(
                 value.to_str().unwrap_or("").to_string(),
             )
         }));
-    let neutral = encode_binary_output(&value, req, status.as_u16(), headers)?;
+    let neutral = encode_binary_output(&value, req, status.as_u16(), headers).map_err(|error| {
+        tracing::warn!(%error, "worker binary_data_output response conversion failed");
+        AppError::Internal(
+            "worker response could not be converted to binary tensor output".to_string(),
+        )
+    })?;
     Ok(render_protocol_response(neutral))
 }
 
@@ -697,8 +707,23 @@ mod tests {
         assert_eq!(head["outputs"][1]["parameters"]["binary_data_size"], 4);
     }
 
+    /// Assert a worker-response conversion failure is a server-side 500 whose
+    /// client message does not echo the serde/codec detail.
+    fn assert_internal_500(result: Result<Response, AppError>, detail: &str) {
+        let Err(error) = result else {
+            panic!("worker response conversion failure must be a 500");
+        };
+        let canonical = error.into_canonical();
+        assert_eq!(canonical.status().as_u16(), 500);
+        assert!(
+            !canonical.message().contains(detail),
+            "client message leaked detail {detail:?}: {}",
+            canonical.message()
+        );
+    }
+
     #[tokio::test]
-    async fn test_binary_output_non_envelope_400() {
+    async fn test_binary_output_non_envelope_500() {
         let r = req(
             r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true}}"#,
         );
@@ -707,14 +732,13 @@ mod tests {
             &r,
         )
         .await;
-        assert!(
-            matches!(resp, Err(AppError::InvalidRequestBody(_))),
-            "非信封 worker 输出 + flag → 400 明确报错"
-        );
+        // A worker that ignores the requested shape is a server-side fault,
+        // not a malformed client request.
+        assert_internal_500(resp, "expected");
     }
 
     #[tokio::test]
-    async fn test_binary_output_missing_datatype_400() {
+    async fn test_binary_output_missing_datatype_500() {
         let r = req(
             r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true}}"#,
         );
@@ -726,7 +750,7 @@ mod tests {
             &r,
         )
         .await;
-        assert!(matches!(resp, Err(AppError::InvalidRequestBody(_))));
+        assert_internal_500(resp, "missing datatype");
     }
 
     #[tokio::test]
@@ -845,8 +869,8 @@ mod tests {
         )
         .await;
         match resp {
-            Err(AppError::InvalidRequestBody(_)) => {}
-            Err(other) => panic!("expected InvalidRequestBody 400, got {other:?}"),
+            Err(AppError::Internal(_)) => {}
+            Err(other) => panic!("expected Internal 500, got {other:?}"),
             Ok(resp) => {
                 let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
                     .await
@@ -854,7 +878,7 @@ mod tests {
                 let head_len: usize = resp_header_len(&body);
                 let head: Value = serde_json::from_slice(&body[..head_len]).unwrap();
                 panic!(
-                    "unwritable binary_data_size must 400; got 200 with head missing size: {head}"
+                    "unwritable binary_data_size must 500; got 200 with head missing size: {head}"
                 );
             }
         }
