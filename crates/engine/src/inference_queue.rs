@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+mod batch;
 mod budget;
 mod guards;
 use budget::check_worker_budget;
@@ -45,21 +46,6 @@ pub fn model_version_key(model: &str, version: &str) -> String {
 pub fn parse_model_version_key(key: &str) -> (&str, &str) {
     let mut parts = key.splitn(2, '\x00');
     (parts.next().unwrap_or(""), parts.next().unwrap_or(""))
-}
-
-/// Protocol-level batch size the dispatch queue may assemble.
-///
-/// A continuous-batching worker runs its own scheduler and only understands
-/// `Single` requests; a protocol `Batch` frame is silently dropped and the
-/// caller hangs until timeout. Collapse the queue batch to one so every
-/// dispatch is a single request and the worker's internal batching does the
-/// grouping.
-fn effective_max_batch_size(config: &ModelConfig) -> usize {
-    if config.continuous_batching {
-        1
-    } else {
-        config.max_batch_size
-    }
 }
 
 /// A single item waiting in the inference queue.
@@ -342,16 +328,6 @@ impl InferenceQueue {
         let max_queue_size = config.max_queue_size.max(1);
         let (tx, rx) = priority_channel(max_queue_size);
 
-        let max_batch = effective_max_batch_size(config);
-        if config.continuous_batching && config.max_batch_size > 1 {
-            warn!(
-                model = %model_name,
-                version = %version,
-                max_batch_size = config.max_batch_size,
-                "continuous_batching is enabled: the queue dispatches one request per worker call \
-                 and the worker batches sequences internally, so max_batch_size is ignored"
-            );
-        }
         let batch_timeout = Duration::from_secs_f64(config.batch_timeout as f64);
         let adaptive = config.adaptive_batching;
         let min_timeout = Duration::from_secs_f64(config.min_batch_timeout as f64);
@@ -428,7 +404,7 @@ impl InferenceQueue {
         let handle = tokio::spawn(batch_collector(
             rx,
             BatchTunables {
-                max_batch_size: max_batch,
+                max_batch_size: batch::effective_max_batch_size(config),
                 base_timeout: batch_timeout,
                 adaptive,
                 min_timeout,
@@ -476,7 +452,7 @@ impl InferenceQueue {
             model = %model_name,
             version = %version,
             workers = worker_count,
-            max_batch = max_batch,
+            max_batch = batch::max_batch_size_for(model_name, version, config),
             "model registered"
         );
     }
@@ -754,35 +730,6 @@ mod tests {
 
     mod extra;
     mod kill_retry;
-
-    // ===== Batch sizing tests =====
-
-    /// Continuous-batching workers add single requests to their own internal
-    /// sequence scheduler; they cannot consume a protocol-level Batch. The
-    /// effective queue batch size must therefore collapse to one.
-    #[test]
-    fn effective_max_batch_size_forces_single_under_continuous_batching() {
-        let cb = ModelConfig {
-            continuous_batching: true,
-            max_batch_size: 4,
-            ..Default::default()
-        };
-        assert_eq!(effective_max_batch_size(&cb), 1);
-
-        let regular = ModelConfig {
-            continuous_batching: false,
-            max_batch_size: 4,
-            ..Default::default()
-        };
-        assert_eq!(effective_max_batch_size(&regular), 4);
-
-        let cb_single = ModelConfig {
-            continuous_batching: true,
-            max_batch_size: 1,
-            ..Default::default()
-        };
-        assert_eq!(effective_max_batch_size(&cb_single), 1);
-    }
 
     // ===== Picker tests =====
 
