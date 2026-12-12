@@ -519,6 +519,14 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
                     _handle_request_async(lit_api, request, socket, log,
                                           active_streams)
                 )
+                # A route call registers its (possible) stream under the
+                # request uid, but this task has not run yet. Register it
+                # synchronously here — before the loop reads the next frame —
+                # so a StreamCancel the receive loop handles inline finds the
+                # task instead of being silently dropped. The done callback
+                # and the route path's finally reclaim the alias.
+                if request.HasField("route_call"):
+                    active_streams[request.uid] = task
                 _track_task(pending_tasks, active_streams, request.uid, task, log)
     except asyncio.CancelledError:
         # Task cancelled (e.g. asyncio.run SIGINT shutdown): fall through to

@@ -65,23 +65,13 @@ impl<B: Backend> RuntimeState<B> {
         // session started now would never be reclaimed. If registration wins,
         // the cancel finds the entry and flips the token, which the check
         // below observes before any user code runs.
-        let cancelled_before_registration = {
-            let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            let mut opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
-            let cancelled = matches!(opening.get(&stream_id), Some(OpeningMark::Cancelled));
-            opening.remove(&stream_id);
-            if !cancelled {
-                streams.insert(
-                    stream_id.clone(),
-                    ActiveStream::Bidi {
-                        cancellation: cancellation.clone(),
-                        commands: commands_tx.clone(),
-                    },
-                );
-            }
-            cancelled
-        };
-        if cancelled_before_registration {
+        if !self.register_stream(
+            &stream_id,
+            ActiveStream::Bidi {
+                cancellation: cancellation.clone(),
+                commands: commands_tx.clone(),
+            },
+        ) {
             // No session ever opened, so no close hooks run either. The
             // cancel already cleared the pending queue; drop the receivers
             // with the abandoned open.

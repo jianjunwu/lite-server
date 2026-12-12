@@ -137,7 +137,14 @@ impl<B: Backend> RuntimeState<B> {
                 // any unknown id so a later chunk reports the explicit error
                 // instead of queueing behind a marker that will never
                 // register.
-                if matches!(opening.get(stream_id), Some(OpeningMark::Pending)) {
+                // Only a bidi open buffers chunk/close frames. A pending
+                // non-bidi open keeps the unknown-id behavior: its queued
+                // chunk still reports the explicit error and its close is a
+                // quiet no-op, matching the pre-registration order.
+                if matches!(
+                    opening.get(stream_id),
+                    Some(OpeningMark::Pending { bidi: true })
+                ) {
                     StreamFrameTarget::Opening
                 } else {
                     StreamFrameTarget::Unknown
@@ -146,9 +153,39 @@ impl<B: Backend> RuntimeState<B> {
         }
     }
 
-    /// Forget an in-flight open mark: the open resolved to a non-bidi shape,
-    /// failed before registering, or its session registered (the stream
-    /// table is the liveness signal from then on).
+    /// Register an active session for `stream_id` unless a cancel already won
+    /// the race against the open.
+    ///
+    /// Every open shape registers through here in one critical section under
+    /// the runtime's lock order (`streams` then `opening`), the same order
+    /// [`Self::cancel_stream`] and `frame_target` use. The socket thread marks
+    /// every open in flight before the per-frame tasks race, so this is the
+    /// point where the open either claims its session or observes an earlier
+    /// cancel. Returns `false` when the open must abandon without running
+    /// backend code; the mark is consumed either way.
+    pub(super) fn register_stream(&self, stream_id: &str, stream: ActiveStream) -> bool {
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let mut opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+        let cancelled = matches!(opening.remove(stream_id), Some(OpeningMark::Cancelled));
+        if cancelled {
+            return false;
+        }
+        streams.insert(stream_id.to_string(), stream);
+        true
+    }
+
+    /// Consume an in-flight open mark without registering a session. Used by
+    /// opens that never enter the stream table (the predict-once fallback).
+    pub(super) fn take_opening(&self, stream_id: &str) -> Option<OpeningMark> {
+        self.opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id)
+    }
+
+    /// Forget an in-flight open mark: the open resolved to a shape that never
+    /// registers, failed before registering, or its session registered (the
+    /// stream table is the liveness signal from then on).
     pub(super) fn remove_opening(&self, stream_id: &str) {
         self.opening
             .lock()
@@ -213,9 +250,9 @@ impl<B: Backend> RuntimeState<B> {
         if let Some(operation) = meta.operation.clone() {
             if matches!(operation.as_str(), "chat" | "completions") {
                 // A typed operation never becomes a bidi session: drop any
-                // frames and the in-flight mark queued under this id.
+                // buffered frames. The in-flight mark stays until the typed
+                // open registers (consuming it) or rejects without one.
                 self.take_pending_commands(&stream_id);
-                self.remove_opening(&stream_id);
                 self.open_openai_stream(stream_id, operation, open.data, meta, outbound)
                     .await;
                 return;
@@ -241,9 +278,11 @@ impl<B: Backend> RuntimeState<B> {
 
         if !open.bidi.unwrap_or(false) {
             // Chunk frames are only meaningful for a bidi session; anything
-            // buffered for a uni or decoupled open is dropped.
+            // buffered for a uni or decoupled open is dropped. The in-flight
+            // mark stays until the shape either registers (consuming it) or
+            // resolves without a session (the fallback consumes it) — deleting
+            // it here would let an earlier cancel be missed.
             self.take_pending_commands(&stream_id);
-            self.remove_opening(&stream_id);
         }
         if open.decoupled.unwrap_or(false) {
             self.open_decoupled(stream_id, request, outbound).await;
@@ -261,21 +300,26 @@ impl<B: Backend> RuntimeState<B> {
             // that declares streaming but ships the unsupported default is
             // advertised-but-broken — that error must surface, not fall
             // back.
+            //
+            // The fallback never registers a session, so consume the mark
+            // here; an earlier cancel must suppress the run entirely.
+            if matches!(self.take_opening(&stream_id), Some(OpeningMark::Cancelled)) {
+                return;
+            }
             self.open_predict_fallback(stream_id, request, outbound)
                 .await;
             return;
         }
 
         let cancellation = Cancellation::default();
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                stream_id.clone(),
-                ActiveStream::Uni {
-                    cancellation: cancellation.clone(),
-                },
-            );
+        if !self.register_stream(
+            &stream_id,
+            ActiveStream::Uni {
+                cancellation: cancellation.clone(),
+            },
+        ) {
+            return;
+        }
 
         let mut terminal = StreamTerminal::default();
         let mut ctx = self.request_context(request.meta.clone());
@@ -461,6 +505,8 @@ impl<B: Backend> RuntimeState<B> {
         outbound: &Outbound,
     ) {
         let Some(adapter) = self.openai.clone() else {
+            // No session will ever register: consume the in-flight mark.
+            self.remove_opening(&stream_id);
             outbound.send(
                 stream_error_response(
                     stream_id,
@@ -471,15 +517,14 @@ impl<B: Backend> RuntimeState<B> {
             return;
         };
         let cancellation = Cancellation::default();
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                stream_id.clone(),
-                ActiveStream::Uni {
-                    cancellation: cancellation.clone(),
-                },
-            );
+        if !self.register_stream(
+            &stream_id,
+            ActiveStream::Uni {
+                cancellation: cancellation.clone(),
+            },
+        ) {
+            return;
+        }
         let mut terminal = StreamTerminal::default();
         let mut ctx = self.request_context(meta);
         ctx.mode = RequestMode::Stream;
@@ -617,15 +662,14 @@ impl<B: Backend> RuntimeState<B> {
         outbound: &Outbound,
     ) {
         let cancellation = Cancellation::default();
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                stream_id.clone(),
-                ActiveStream::Decoupled {
-                    cancellation: cancellation.clone(),
-                },
-            );
+        if !self.register_stream(
+            &stream_id,
+            ActiveStream::Decoupled {
+                cancellation: cancellation.clone(),
+            },
+        ) {
+            return;
+        }
 
         let state = Arc::clone(self);
         let out = outbound.clone();
@@ -1056,4 +1100,5 @@ mod tests {
     include!("stream_bidi_open_tests.rs");
     include!("stream_panic_tests.rs");
     include!("stream_overflow_tests.rs");
+    include!("stream_cancel_race_tests.rs");
 }

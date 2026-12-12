@@ -204,6 +204,10 @@ impl<B: Backend> RuntimeState<B> {
         // exit path.
         let cancellation = self.register_inflight(&uid);
         let _registration = InflightRegistration::new(self, &uid);
+        // The socket thread marks a route call in flight under its uid before
+        // this task runs. The guard reclaims that mark on every exit before
+        // the route registers its stream (the registration consumes it).
+        let _opening = OpeningRegistration::new(self, &uid);
         // Body decoding precedes every callback (Python parity): a malformed
         // JSON body is a 400 with no callback involvement.
         let payload = match route_payload(&route.data, &meta.headers) {
@@ -227,15 +231,18 @@ impl<B: Backend> RuntimeState<B> {
         // an RAII guard reclaim the stream entry on every exit, including a
         // panic.
         ctx.cancellation = cancellation.clone();
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                uid.clone(),
-                ActiveStream::Route {
-                    cancellation: cancellation.clone(),
-                },
-            );
+        // A StreamCancel can win the race against this registration (the
+        // receive loop handles it inline while this route call runs in its
+        // own task). Abandon quietly in that case: the core already dropped
+        // the stream, so no handler, callbacks, or reply run.
+        if !self.register_stream(
+            &uid,
+            ActiveStream::Route {
+                cancellation: cancellation.clone(),
+            },
+        ) {
+            return Outcome::Consumed;
+        }
         let _registration = RouteRegistration {
             state: self,
             uid: uid.clone(),
@@ -388,6 +395,28 @@ impl<B: Backend> RuntimeState<B> {
                 Outcome::Reply(error_response_with_ctx(uid, &error, &ctx))
             }
         }
+    }
+}
+
+/// Removes an in-flight open mark on drop for a route call that exits before
+/// registering its stream (deadline, malformed body, or a panic).
+struct OpeningRegistration<'a, B: Backend> {
+    state: &'a RuntimeState<B>,
+    uid: String,
+}
+
+impl<'a, B: Backend> OpeningRegistration<'a, B> {
+    fn new(state: &'a RuntimeState<B>, uid: &str) -> Self {
+        Self {
+            state,
+            uid: uid.to_string(),
+        }
+    }
+}
+
+impl<B: Backend> Drop for OpeningRegistration<'_, B> {
+    fn drop(&mut self) {
+        self.state.remove_opening(&self.uid);
     }
 }
 

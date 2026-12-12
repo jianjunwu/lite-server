@@ -76,18 +76,21 @@ impl ActiveStream {
     }
 }
 
-/// State of an accepted bidi open whose session has not registered yet.
+/// State of an accepted stream open whose session has not registered yet.
 ///
-/// The socket thread marks every accepted bidi open synchronously, before the
-/// per-frame tasks race, so this is the only in-order decision point. A cancel
-/// and the open's registration both take the `streams` lock and then this map,
-/// so whichever runs first decides the session: a cancel that wins leaves
+/// The socket thread marks every accepted stream open (and every route call,
+/// whose uid is the stream id) synchronously, before the per-frame tasks race,
+/// so this is the only in-order decision point. A cancel and the open's
+/// registration both take the `streams` lock and then this map, so whichever
+/// runs first decides the session: a cancel that wins leaves
 /// [`OpeningMark::Cancelled`], and a registration that wins clears the mark and
 /// is then found by the cancel, which flips the session token.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OpeningMark {
-    /// The open task is still running; chunk/close frames queue behind it.
-    Pending,
+    /// The open task is still running. Only a bidi open buffers overtaking
+    /// chunk/close frames; for every other shape they keep the unknown-id
+    /// behavior (an explicit error for a chunk, a quiet drop for a close).
+    Pending { bidi: bool },
     /// A cancel reached the runtime before the open registered. The open must
     /// abandon without starting user code when it reaches the stream table.
     Cancelled,
@@ -138,14 +141,15 @@ pub(crate) struct RuntimeState<B: Backend> {
     /// each frame independently, so a fast client can deliver data before the
     /// open task registered its session; the open drains this queue.
     pub(crate) pending_commands: Mutex<HashMap<String, PendingCommands>>,
-    /// Bidi opens the socket thread accepted whose session has not registered
-    /// yet. A chunk for a pending open queues behind it; a chunk for any other
-    /// unknown id is an explicit "bidi stream not found" error (Python
-    /// parity), never a silent buffer. A cancel that arrives while the open is
-    /// in flight leaves [`OpeningMark::Cancelled`] here, which the open
-    /// observes atomically with registration so the session never starts. The
-    /// mark is cleared when the session registers and on every open
-    /// failure/close path.
+    /// Stream opens the socket thread accepted whose session has not registered
+    /// yet, plus the route calls that will register under their request uid. A
+    /// chunk for a pending bidi open queues behind it; a chunk for any other
+    /// unknown id is an explicit "bidi stream not found" error (Python parity),
+    /// never a silent buffer. A cancel that arrives while the open is in flight
+    /// leaves [`OpeningMark::Cancelled`] here, which the open observes
+    /// atomically with registration so the session never starts. The mark is
+    /// cleared when the session registers and on every open failure/close
+    /// path.
     pub(crate) opening: Mutex<HashMap<String, OpeningMark>>,
     /// `None` unless the worker was launched in continuous-batching mode.
     pub(crate) cb: tokio::sync::Mutex<Option<CbState<B::Input>>>,

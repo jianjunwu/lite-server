@@ -355,6 +355,76 @@ class TestRouteStreamCancellation:
         assert source.closed
 
 
+_YIELD = object()
+
+
+class _ReceiveOrderSocket:
+    """Scripted receive loop that preserves the worker's frame order.
+
+    Frames are returned without yielding to the event loop, so a route-call
+    task created for one frame is still unscheduled when the next (cancel)
+    frame is handled inline. ``_YIELD`` hands one scheduling slice to the
+    loop, letting an uncancelled task run.
+    """
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.sent: list[Response] = []
+
+    async def recv(self):
+        import zmq
+
+        while True:
+            if not self.script:
+                raise zmq.ZMQError(zmq.ETERM)
+            item = self.script.pop(0)
+            if item is _YIELD:
+                await asyncio.sleep(0.05)
+                continue
+            return item
+
+    async def send(self, data: bytes):
+        resp = Response()
+        resp.ParseFromString(data)
+        self.sent.append(resp)
+
+
+def _route_call_bytes(uid: str, path: str = "/events") -> bytes:
+    req = Request(uid=uid)
+    req.meta.route = path
+    req.meta.method = "GET"
+    req.route_call.data = b"{}"
+    return req.SerializeToString()
+
+
+class TestRouteCallCancelRace:
+    @pytest.mark.asyncio
+    async def test_cancel_before_the_route_task_runs_never_invokes_handler(self):
+        calls: list[str] = []
+
+        def handler(self, ctx):
+            calls.append("handler")
+            return {"ok": True}
+
+        inst = _make_route_instance(handler)
+        uid = "route-race"
+        sock = _ReceiveOrderSocket([
+            _route_call_bytes(uid),
+            _cancel_request(uid).SerializeToString(),
+            _YIELD,
+        ])
+
+        await inference.run_async_loop(inst, sock, "test-model", log)
+
+        assert calls == [], (
+            "a cancel the receive loop handled before the route task ran "
+            "must be delivered to that task, not dropped"
+        )
+        assert not any(
+            r.HasField("single") and r.uid == uid for r in sock.sent
+        ), "the cancelled route call must not send a unary reply"
+
+
 class TestRouteStreamTerminalUniqueness:
     @pytest.mark.asyncio
     async def test_normal_route_stream_sends_one_done_and_one_done_hook(self):
