@@ -12,7 +12,9 @@
 //! A socket left behind by an unclean exit of this user still connects
 //! refused, which is the only case that authorizes deletion.
 
+#[cfg(unix)]
 use engine::error::AppError;
+#[cfg(unix)]
 use std::path::Path;
 
 #[cfg(unix)]
@@ -35,6 +37,24 @@ fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// Filesystem identity of the socket that was probed. A listener that binds
+/// again at the same path gets a new inode, so comparing this pair across the
+/// probe → delete window detects a replacement another instance made.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn socket_identity(metadata: &std::fs::Metadata) -> SocketIdentity {
+    SocketIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    }
+}
+
 /// The ownership decision, separated from metadata so it can be unit-tested
 /// without a second uid.
 #[cfg(unix)]
@@ -50,6 +70,57 @@ fn verify_owner(file_uid: u32, current: u32, path: &Path, label: &str) -> Result
         )));
     }
     Ok(())
+}
+
+/// Delete the probed socket only if the path still names the same socket.
+///
+/// The liveness probe and the delete are not atomic: another instance can
+/// remove the stale entry and bind a fresh listener at the same path in
+/// between. Re-stat immediately before deleting and refuse when the path is
+/// gone (nothing to delete), is no longer a socket, or names a different
+/// `(dev, ino)` — the object we probed is not the object we would remove.
+#[cfg(unix)]
+async fn remove_same_socket(
+    path: &Path,
+    expected: SocketIdentity,
+    label: &str,
+) -> Result<(), AppError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        // Another cleanup removed the stale entry first; the path is already
+        // clear, which is the outcome this function exists to produce.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(AppError::Config(format!(
+                "failed to re-inspect {} UDS {} before removal: {}",
+                label,
+                path.display(),
+                e
+            )))
+        }
+    };
+    if !metadata.file_type().is_socket() {
+        return Err(AppError::Config(format!(
+            "refusing to remove {} UDS {}: the path is no longer a socket",
+            label,
+            path.display()
+        )));
+    }
+    if socket_identity(&metadata) != expected {
+        return Err(AppError::Config(format!(
+            "refusing to remove {} UDS {}: it was replaced between the stale probe and removal",
+            label,
+            path.display()
+        )));
+    }
+    tokio::fs::remove_file(path).await.map_err(|e| {
+        AppError::Config(format!(
+            "failed to remove stale {} UDS {}: {}",
+            label,
+            path.display(),
+            e
+        ))
+    })
 }
 
 /// Remove a pre-existing socket at `path` only when it is provably stale and
@@ -94,6 +165,9 @@ pub async fn remove_stale_uds(path: &str, label: &str) -> Result<(), AppError> {
         )));
     }
     verify_owner(metadata.uid(), current_uid(), path, label)?;
+    // Captured before the probe: the delete re-stats and refuses if the path
+    // no longer names this socket (another instance may have rebound it).
+    let identity = socket_identity(&metadata);
 
     // Probe asynchronously and with a bound: a successful connect means a live
     // listener, a refused connect is the stale-socket signature, and anything
@@ -107,14 +181,7 @@ pub async fn remove_stale_uds(path: &str, label: &str) -> Result<(), AppError> {
         ))),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-            tokio::fs::remove_file(path).await.map_err(|e| {
-                AppError::Config(format!(
-                    "failed to remove stale {} UDS {}: {}",
-                    label,
-                    path.display(),
-                    e
-                ))
-            })
+            remove_same_socket(path, identity, label).await
         }
         Ok(Err(e)) => Err(AppError::Config(format!(
             "refusing to remove {} UDS {}: cannot determine whether it is stale ({})",
@@ -224,5 +291,82 @@ mod tests {
             verify_owner(1000, 1001, path, "test").expect_err("a different uid must be refused");
         assert!(matches!(err, AppError::Config(_)), "got {err:?}");
         assert!(verify_owner(1001, 1001, path, "test").is_ok());
+    }
+
+    /// Identity comparison is the guard against the probe/delete race: the
+    /// same path bound to a different inode (or on a different filesystem)
+    /// is a different socket and must not authorize the delete.
+    #[cfg(unix)]
+    #[test]
+    fn socket_identity_distinguishes_inode_and_device() {
+        let captured = SocketIdentity { dev: 7, ino: 42 };
+        assert_eq!(captured, SocketIdentity { dev: 7, ino: 42 });
+        assert_ne!(
+            captured,
+            SocketIdentity { dev: 7, ino: 43 },
+            "a rebind produces a new inode at the same path"
+        );
+        assert_ne!(
+            captured,
+            SocketIdentity { dev: 8, ino: 42 },
+            "the same inode number on another filesystem is not the same socket"
+        );
+    }
+
+    /// Regression: another instance can bind a fresh socket at the path
+    /// between our stale probe and the delete. Replacing the entry (a rename
+    /// over the captured path) changes the inode, so the delete must refuse
+    /// and leave the new listener in place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacing_the_socket_between_capture_and_removal_is_refused() {
+        let captured_path = temp_sock("replace-original");
+        let replacement_path = temp_sock("replace-new");
+        let _original =
+            std::os::unix::net::UnixListener::bind(&captured_path).expect("bind original");
+        let captured =
+            socket_identity(&std::fs::symlink_metadata(&captured_path).expect("stat original"));
+
+        let _replacement =
+            std::os::unix::net::UnixListener::bind(&replacement_path).expect("bind replacement");
+        std::fs::rename(&replacement_path, &captured_path).expect("replace path");
+        let current =
+            socket_identity(&std::fs::symlink_metadata(&captured_path).expect("stat replacement"));
+        assert_ne!(current, captured, "fixture must replace the inode");
+
+        let err = remove_same_socket(&captured_path, captured, "test")
+            .await
+            .expect_err("a socket replaced after the probe must never be deleted");
+        assert!(matches!(err, AppError::Config(_)), "got {err:?}");
+        assert!(
+            std::fs::symlink_metadata(&captured_path).is_ok(),
+            "the replacement socket must survive"
+        );
+
+        let _ = std::fs::remove_file(&captured_path);
+    }
+
+    /// A path replaced by a non-socket between capture and removal is not the
+    /// object we probed, so the delete must refuse even though the identity
+    /// cannot be compared as sockets.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacing_the_socket_with_a_regular_file_is_refused() {
+        let path = temp_sock("replace-file");
+        {
+            let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        }
+        let captured = socket_identity(&std::fs::symlink_metadata(&path).expect("stat original"));
+
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"unrelated").expect("write replacement");
+
+        let err = remove_same_socket(&path, captured, "test")
+            .await
+            .expect_err("a non-socket replacement must never be deleted");
+        assert!(matches!(err, AppError::Config(_)), "got {err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"unrelated");
+
+        let _ = std::fs::remove_file(&path);
     }
 }
