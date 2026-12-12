@@ -119,7 +119,11 @@
     "detailReady_other": "{{count}} 个版本中 {{ready}} 个就绪",
     "detailActive": "{{version}} 活跃",
     "detailWorkers_one": "{{count}} 个 worker",
-    "detailWorkers_other": "{{count}} 个 worker"
+    "detailWorkers_other": "{{count}} 个 worker",
+    "lastFailure": {
+      "title": "最近失败",
+      "none": "暂无失败记录"
+    }
   },
   "metrics": {
     "title": "指标",
@@ -491,7 +495,9 @@
   },
   "versions": {
     "ofTraffic": "{{weight}}% 流量",
-    "loadedSince": "已加载 {{age}}"
+    "loadedSince": "已加载 {{age}}",
+    "lastFailure": "最近失败",
+    "noLastFailure": "暂无失败记录"
   },
   "modelConfig": {
     "title": "配置",
@@ -606,6 +612,14 @@
         "title": "模型",
         "empty": "暂无已加载模型",
         "counts": "{{versions}} 版本 · {{workers}} Worker"
+      },
+      "drift": {
+        "title": "仓库漂移",
+        "configuredMissing": "已配置但磁盘缺失",
+        "onDiskUnconfigured": "磁盘存在但未配置",
+        "ensembleReferenced": "被 ensemble 引用",
+        "empty": "配置与磁盘仓库一致。",
+        "unsupported": "该实例不支持此功能(不可达、缺少 admin key 或版本过旧)。"
       }
     },
     "config": {

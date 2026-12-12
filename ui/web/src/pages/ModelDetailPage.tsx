@@ -11,7 +11,7 @@ import { useTranslation } from 'react-i18next';
 import { useInstance } from '../context/InstanceContext';
 import { useInstanceLink } from '../context/useInstanceLink';
 import { useCanInstance } from '../context/useEffectiveRole';
-import { useAlerts, useInstanceName, useMergedModels, useMergedVersions, useTimelineAll } from '../api/hooks';
+import { useAlerts, useHealthSummary, useInstanceName, useMergedModels, useMergedVersions, useTimelineAll } from '../api/hooks';
 import type { TimelineEntry } from '../api/types';
 import { ChartCard } from '../components/ChartCard';
 import { EChart } from '../components/EChart';
@@ -28,12 +28,14 @@ import { UploadDrawer } from '../components/UploadDrawer';
 import { useLifecycleOp } from '../components/useLifecycleOp';
 import { buildTimelineOption, fieldState, stepForRange, trimToRange, type ThresholdLine } from '../components/timelineChart';
 import {
+  alertRuleMatches,
   METRIC_GROUP_ORDER,
   METRIC_GROUPS,
   RANGE_LABEL,
   RANGE_SECONDS,
   REFRESH_KEY,
   loadRefresh,
+  type AlertRule,
   type MetricGroupKey,
   type RangeKey,
 } from '../components/metricsGroups';
@@ -100,6 +102,13 @@ export function ModelDetailPage() {
   // metrics tab — the old model-level useTimeline is gone.
   const timelineAllQuery = useTimelineAll(instanceId, merged.hasLoaded && !paused ? refreshMs : false, step);
   const alertsQuery = useAlerts(instanceId, paused ? false : 10_000);
+  const healthQuery = useHealthSummary(instanceId);
+
+  // Per-version failure reasons from /health (`last_failure` is set on a
+  // failed/degraded version and cleared once it becomes ready again).
+  const versionFailures = (healthQuery.data?.models.find((m) => m.name === name)?.versions ?? []).filter(
+    (v) => v.last_failure,
+  );
 
   // Coverage arrives with the first response; a picked range that exceeds it
   // falls back to 'all' (never disabled). Reset on instance change — a
@@ -183,11 +192,13 @@ export function ModelDetailPage() {
     });
   }, [latest, t]);
 
-  // Alert threshold lines for the p99/queue charts (migrated).
-  const thresholdsFor = (rule: 'p99_ms' | 'queue_depth'): ThresholdLine[] => {
+  // Alert threshold lines for the p99/queue charts (migrated). The p99 rule
+  // matches both its current and legacy backend names; dedupe by
+  // severity+threshold so a renamed alert never draws the same line twice.
+  const thresholdsFor = (rule: AlertRule): ThresholdLine[] => {
     const seen = new Map<string, ThresholdLine>();
     (alertsQuery.data?.alerts ?? [])
-      .filter((a) => a.rule === rule && a.model === name)
+      .filter((a) => alertRuleMatches(a.rule, rule) && a.model === name)
       .forEach((a) => {
         seen.set(`${a.severity}:${a.threshold}`, {
           value: a.threshold,
@@ -385,6 +396,25 @@ export function ModelDetailPage() {
                     </Button>
                   </div>
                 )}
+                <Card size="small" title={t('models.lastFailure.title')} loading={healthQuery.isLoading}>
+                  {versionFailures.length === 0 ? (
+                    <Typography.Text type="secondary">{t('models.lastFailure.none')}</Typography.Text>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: SPACE[2] }}>
+                      {versionFailures.map((v) => (
+                        <div
+                          key={v.version}
+                          style={{ display: 'flex', alignItems: 'baseline', gap: SPACE[3], flexWrap: 'wrap' }}
+                        >
+                          <span style={dataTextStyle}>{v.version}</span>
+                          <Typography.Text type="danger" style={{ wordBreak: 'break-word' }}>
+                            {v.last_failure}
+                          </Typography.Text>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </Card>
                 <Row gutter={[SPACE[3], SPACE[3]]}>
                   {versions.map((v) => (
                     <Col xs={24} md={12} xl={8} key={v.version}>

@@ -123,7 +123,11 @@
     "detailReady_other": "{{ready}} of {{count}} versions ready",
     "detailActive": "{{version}} active",
     "detailWorkers_one": "{{count}} worker",
-    "detailWorkers_other": "{{count}} workers"
+    "detailWorkers_other": "{{count}} workers",
+    "lastFailure": {
+      "title": "Last failure",
+      "none": "No recorded failures"
+    }
   },
   "metrics": {
     "title": "Metrics",
@@ -496,7 +500,9 @@
   },
   "versions": {
     "ofTraffic": "{{weight}}% of traffic",
-    "loadedSince": "loaded {{age}} ago"
+    "loadedSince": "loaded {{age}} ago",
+    "lastFailure": "Last failure",
+    "noLastFailure": "No recorded failure"
   },
   "modelConfig": {
     "title": "Configuration",
@@ -611,6 +617,14 @@
         "title": "Models",
         "empty": "No models loaded",
         "counts": "{{versions}} versions · {{workers}} workers"
+      },
+      "drift": {
+        "title": "Repository drift",
+        "configuredMissing": "Configured but missing on disk",
+        "onDiskUnconfigured": "On disk but unconfigured",
+        "ensembleReferenced": "in ensemble",
+        "empty": "Configuration and the on-disk repository are in sync.",
+        "unsupported": "Not available on this instance (unreachable, no admin key, or predates this feature)."
       }
     },
     "config": {

@@ -74,6 +74,25 @@ export interface RepoIndexResponse {
   models: RepoIndexEntry[];
 }
 
+/** GET /v2/repository/drift — configured versions absent on disk. */
+export interface DriftMissingEntry {
+  model: string;
+  version: string;
+}
+
+/** On-disk versions nothing references, with retire-decision hints. */
+export interface DriftDiskEntry {
+  model: string;
+  version: string;
+  size_bytes: number;
+  ensemble_referenced: boolean;
+}
+
+export interface RepositoryDriftResponse {
+  configured_missing: DriftMissingEntry[];
+  on_disk_unconfigured: DriftDiskEntry[];
+}
+
 export interface VersionsResponse {
   name: string;
   active_version: string | null;

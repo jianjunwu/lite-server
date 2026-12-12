@@ -5,12 +5,14 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import '../i18n';
 import { VersionDetailPage } from '../pages/VersionDetailPage';
+import type { HealthSummary } from '../api/types';
 
 let mockTimeline: {
   data: { model: string; version: string; entries: Record<string, unknown>[] } | undefined;
   isLoading: boolean;
   error: Error | null;
 } = { data: undefined, isLoading: false, error: null };
+let mockHealthSummary: HealthSummary | undefined;
 
 vi.mock('../api/hooks', () => ({
   useInstanceName: () => 'Prod',
@@ -33,6 +35,7 @@ vi.mock('../api/hooks', () => ({
   }),
   useModelReady: () => ({ data: { ready: true } }),
   useModelHealth: () => ({ data: { healthy_workers: 1, total_workers: 2, workers: [] }, isLoading: false }),
+  useHealthSummary: () => ({ data: mockHealthSummary, isLoading: false }),
   useTimeline: () => mockTimeline,
 }));
 
@@ -75,6 +78,7 @@ function renderPage() {
 
 afterEach(() => {
   mockTimeline = { data: undefined, isLoading: false, error: null };
+  mockHealthSummary = undefined;
 });
 
 describe('VersionDetailPage stat row', () => {
@@ -102,5 +106,31 @@ describe('VersionDetailPage stat row', () => {
   it('should_render_dashes_when_no_timeline_point_is_available', () => {
     renderPage();
     expect(screen.getAllByText('-').length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('VersionDetailPage last failure', () => {
+  const healthWith = (lastFailure: string | null): HealthSummary => ({
+    status: 'not_ready',
+    models: [
+      {
+        name: 'echo',
+        active_version: 'v1',
+        versions: [{ version: 'v1', status: 'failed', workers: 0, loaded_at: null, last_failure: lastFailure }],
+      },
+    ],
+  });
+
+  it('should_render_the_last_failure_reason_for_this_version', () => {
+    mockHealthSummary = healthWith('worker exited during warmup');
+    renderPage();
+    expect(screen.getByText('Last failure')).toBeTruthy();
+    expect(screen.getByText('worker exited during warmup')).toBeTruthy();
+  });
+
+  it('should_show_a_clear_empty_state_when_the_version_has_no_failure', () => {
+    mockHealthSummary = healthWith(null);
+    renderPage();
+    expect(screen.getByText('No recorded failure')).toBeTruthy();
   });
 });

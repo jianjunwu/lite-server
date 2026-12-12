@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { useInstance } from '../context/InstanceContext';
 import { useInstanceLink } from '../context/useInstanceLink';
 import { useCanInstance } from '../context/useEffectiveRole';
-import { useInstanceName, useMergedVersions, useModelHealth, useModelReady, useTimeline } from '../api/hooks';
+import { useHealthSummary, useInstanceName, useMergedVersions, useModelHealth, useModelReady, useTimeline } from '../api/hooks';
 import { useModelConfig } from '../api/config';
 import { ConfigEditor } from '../components/config/ConfigEditor';
 import { StatusBadge } from '../components/StatusBadge';
@@ -38,6 +38,10 @@ export function VersionDetailPage() {
   const isLoaded = info?.loaded !== false;
   const readyQuery = useModelReady(instanceId, name, version, isLoaded);
   const healthQuery = useModelHealth(instanceId, name, version, isLoaded);
+  const summaryQuery = useHealthSummary(instanceId);
+  const lastFailure = summaryQuery.data?.models
+    .find((m) => m.name === name)
+    ?.versions.find((v) => v.version === version)?.last_failure;
   const timelineQuery = useTimeline(instanceId, name, version, 5_000, isLoaded);
   // Editing pauses the config poll so a refresh can't clobber the draft.
   const [configEditing, setConfigEditing] = useState(false);
@@ -140,6 +144,16 @@ export function VersionDetailPage() {
             ) : null}
           </Descriptions.Item>
         </Descriptions>
+      </Card>
+
+      <Card size="small" title={t('versions.lastFailure')} loading={summaryQuery.isLoading}>
+        {lastFailure ? (
+          <Typography.Text type="danger" style={{ wordBreak: 'break-word' }}>
+            {lastFailure}
+          </Typography.Text>
+        ) : (
+          <Typography.Text type="secondary">{t('versions.noLastFailure')}</Typography.Text>
+        )}
       </Card>
 
       {/* Version config view + edit — visible for unloaded versions

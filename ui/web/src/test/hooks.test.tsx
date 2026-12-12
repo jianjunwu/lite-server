@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useMergedModels, useRepoIndex, useVersions } from '../api/hooks';
+import { useMergedModels, useRepoIndex, useRepositoryDrift, useVersions } from '../api/hooks';
 
 function wrapper({ children }: { children: ReactNode }) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -56,6 +56,33 @@ describe('useRepoIndex', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(String(url)).toContain('/api/i/prod/v2/repository/index');
     expect((init as RequestInit).method).toBe('POST');
+  });
+});
+
+describe('useRepositoryDrift', () => {
+  it('should_get_the_instance_scoped_drift_report', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      json({
+        configured_missing: [{ model: 'echo', version: 'v2' }],
+        on_disk_unconfigured: [],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(() => useRepositoryDrift('prod'), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/api/i/prod/v2/repository/drift');
+    // GET: the report is read-only.
+    expect((init as RequestInit).method).toBeUndefined();
+    expect(result.current.data?.configured_missing).toHaveLength(1);
+  });
+
+  it('should_not_fetch_when_inactive_for_non_admin_viewers', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    renderHook(() => useRepositoryDrift('prod', 10_000, false), { wrapper });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

@@ -11,6 +11,7 @@ import type {
   ModelList,
   ReadyResponse,
   RepoIndexResponse,
+  RepositoryDriftResponse,
   ServerInfo,
   TimelineAllResponse,
   TimelineSnapshot,
@@ -86,6 +87,23 @@ export function useRepoIndex(instanceId: string | null) {
     queryFn: () => apiFetch<RepoIndexResponse>(instanceId!, '/v2/repository/index', { method: 'POST' }),
     enabled: instanceId !== null,
     refetchInterval: 10_000,
+    retry: 1,
+  });
+}
+
+/** Config-vs-disk drift report (read-only): versions configured but absent
+ * on disk, and disk versions nothing references. Admin-gated on the instance,
+ * hence the `active` switch so viewers never poll it. */
+export function useRepositoryDrift(
+  instanceId: string | null,
+  refetchInterval: number | false = 10_000,
+  active = true,
+) {
+  return useQuery({
+    queryKey: [instanceId, 'repository-drift'],
+    queryFn: () => apiFetch<RepositoryDriftResponse>(instanceId!, '/v2/repository/drift'),
+    enabled: instanceId !== null && active,
+    refetchInterval,
     retry: 1,
   });
 }

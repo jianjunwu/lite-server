@@ -5,11 +5,11 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ApiError, apiFetch } from '../api/client';
-import { useHealthSummary, useInstances, useModels, useServerInfo, useTimelineAll } from '../api/hooks';
+import { useHealthSummary, useInstances, useModels, useRepositoryDrift, useServerInfo, useTimelineAll } from '../api/hooks';
 import { useServerConfig } from '../api/config';
 import { roleAtLeast } from '../api/auth';
 import { useAuth } from '../context/AuthContext';
-import type { ModelListItem } from '../api/types';
+import type { ModelListItem, RepositoryDriftResponse } from '../api/types';
 import { PageHeader } from '../components/PageHeader';
 import { AcceleratorPanel } from '../components/AcceleratorPanel';
 import { ModelGlyph } from '../components/ModelGlyph';
@@ -17,6 +17,7 @@ import { StatNum } from '../components/StatNum';
 import { StatusBadge } from '../components/StatusBadge';
 import { UploadDrawer } from '../components/UploadDrawer';
 import { groupServerConfig, sourceTagColor } from '../components/config/serverConfigSchema';
+import { formatBytes } from '../components/format';
 import { useNeutrals } from '../context/ThemeModeContext';
 import { MONO_FONT, TYPE, dataTextStyle } from '../theme';
 import { SPACE } from '../tokens';
@@ -142,6 +143,92 @@ function tabLabel(icon: React.ReactNode, text: string) {
   );
 }
 
+/** Config↔disk drift: counts plus the model/version rows behind them.
+ * Compact by design — the report is a decision aid, not a work queue. */
+function DriftSection({ data }: { data?: RepositoryDriftResponse }) {
+  const { t } = useTranslation();
+  const neutrals = useNeutrals();
+  const missing = data?.configured_missing ?? [];
+  const unconfigured = data?.on_disk_unconfigured ?? [];
+  const inSync = missing.length === 0 && unconfigured.length === 0;
+
+  const heading = (text: string) => (
+    <div
+      style={{
+        fontSize: TYPE.eyebrow,
+        fontWeight: 600,
+        textTransform: 'uppercase',
+        letterSpacing: '0.08em',
+        color: neutrals.textSecondary,
+        marginBottom: SPACE[2],
+      }}
+    >
+      {text}
+    </div>
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: SPACE[4] }}>
+      <div style={{ display: 'flex', gap: SPACE[7], flexWrap: 'wrap' }}>
+        <StatNum label={t('instance.detail.drift.configuredMissing')} value={missing.length} />
+        <StatNum label={t('instance.detail.drift.onDiskUnconfigured')} value={unconfigured.length} />
+      </div>
+      {inSync ? (
+        <Typography.Text type="secondary">{t('instance.detail.drift.empty')}</Typography.Text>
+      ) : (
+        <Row gutter={[SPACE[5], SPACE[4]]}>
+          <Col xs={24} md={12}>
+            {heading(t('instance.detail.drift.configuredMissing'))}
+            {missing.length === 0 ? (
+              <Typography.Text type="secondary">-</Typography.Text>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: SPACE[2] }}>
+                {missing.map((e) => (
+                  <span
+                    key={`${e.model}/${e.version}`}
+                    style={{ ...dataTextStyle, fontSize: TYPE.secondary }}
+                  >
+                    {e.model} / {e.version}
+                  </span>
+                ))}
+              </div>
+            )}
+          </Col>
+          <Col xs={24} md={12}>
+            {heading(t('instance.detail.drift.onDiskUnconfigured'))}
+            {unconfigured.length === 0 ? (
+              <Typography.Text type="secondary">-</Typography.Text>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: SPACE[2] }}>
+                {unconfigured.map((e) => (
+                  <div
+                    key={`${e.model}/${e.version}`}
+                    style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: SPACE[3] }}
+                  >
+                    <span style={{ ...dataTextStyle, fontSize: TYPE.secondary }}>
+                      {e.model} / {e.version}
+                    </span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: SPACE[2] }}>
+                      {e.ensemble_referenced && (
+                        <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                          {t('instance.detail.drift.ensembleReferenced')}
+                        </Tag>
+                      )}
+                      <span style={{ fontSize: TYPE.secondary, color: neutrals.textSecondary }}>
+                        {formatBytes(e.size_bytes)}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Col>
+        </Row>
+      )}
+    </div>
+  );
+}
+
 /** Instance detail page. The instance comes from the :id
  * route param and is fixed for the whole page — links out pin ?i={id}. */
 export function InstanceDetailPage() {
@@ -162,9 +249,12 @@ export function InstanceDetailPage() {
     instance?.effective_role ?? user?.role ?? 'viewer',
     'operator',
   );
+  // Drift is an admin-only report; viewers skip the poll entirely.
+  const isAdmin = roleAtLeast(instance?.effective_role ?? user?.role ?? 'viewer', 'admin');
   const infoQuery = useServerInfo(id);
   const modelsQuery = useModels(id);
   const healthQuery = useHealthSummary(id);
+  const driftQuery = useRepositoryDrift(id, 10_000, isAdmin);
   const timelineQuery = useTimelineAll(id, 5_000, LATEST_POINT_STEP);
   const livez = useProbe(id, 'livez');
   const readyz = useProbe(id, 'readyz');
@@ -327,6 +417,18 @@ export function InstanceDetailPage() {
                     ))}
                   </div>
                 </Card>
+
+                {isAdmin && (
+                  <Card size="small" title={t('instance.detail.drift.title')} loading={driftQuery.isLoading}>
+                    {driftQuery.isError ? (
+                      <Typography.Text type="secondary">
+                        {t('instance.detail.drift.unsupported')}
+                      </Typography.Text>
+                    ) : (
+                      <DriftSection data={driftQuery.data} />
+                    )}
+                  </Card>
+                )}
 
                 <Card size="small" title={t('instance.detail.models.title')} loading={modelsQuery.isLoading}>
                   {modelEntries.length === 0 ? (
