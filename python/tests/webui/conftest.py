@@ -125,6 +125,23 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
             payload = json.dumps({"session_id": "stub-session-id", "chunk_size": 64}).encode()
             self._send_json(payload, status=201)
             return
+        if (self.command == "POST"
+                and self.path.startswith("/v2/repository/models/")):
+            # Model-level upload: the instance reads the manifest and returns
+            # the version it committed in a small JSON response.
+            segs = self.path.strip("/").split("/")
+            if len(segs) == 5 and segs[:3] == ["v2", "repository", "models"] \
+                    and segs[4] == "upload":
+                model = segs[3]
+                if model == "boom":
+                    payload = json.dumps({"success": False, "error": "boom"}).encode()
+                    self._send_json(payload, status=500)
+                    return
+                body = {"success": True, "model": model}
+                if model != "noversion":
+                    body["version"] = "3"
+                self._send_json(json.dumps(body).encode())
+                return
         if self.path == "/v2/models/m/versions/1/config" and self.command in ("GET", "PATCH"):
             # Config PATCH waits for a synchronous model reload on the
             # instance, which can far exceed the unary read timeout.
@@ -225,6 +242,20 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def do_HEAD(self):
+        # HEAD carries the response headers (notably content-length) but no
+        # body, which is exactly the size signal the UI needs for downloads.
+        self.server.last_request = {
+            "headers": {k.lower(): v for k, v in self.headers.items()},
+            "body": "",
+            "url": self.path,
+        }
+        payload = json.dumps({"ok": True, "url": self.path}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
 
     do_GET = _record_and_route
     do_POST = _record_and_route

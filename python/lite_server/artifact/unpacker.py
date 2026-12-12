@@ -161,6 +161,23 @@ def _copy_verified(src, dst, declared_size: int, rel_path: str) -> int:
     return written
 
 
+def _verify_manifest_signature(manifest_raw: bytes, manifest: Manifest,
+                               verify_key: bytes) -> None:
+    """Verify the HMAC over the manifest, failing closed.
+
+    A configured verification key accepts only a *valid* signature. Skipping
+    an unsigned manifest would let anyone downgrade a signed-artifact policy
+    to no check by deleting the `signature` field."""
+    if not manifest.signature:
+        raise SignatureInvalidError("Artifact is not signed")
+    manifest_dict = _json.loads(manifest_raw)
+    manifest_dict.pop("signature", None)
+    canonical = json.dumps(manifest_dict, sort_keys=True, separators=(",", ":"))
+    expected = hmac.new(verify_key, canonical.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, manifest.signature):
+        raise SignatureInvalidError("Artifact signature verification failed")
+
+
 class ModelUnpacker:
     """Unpack and validate a .lma artifact."""
 
@@ -191,13 +208,8 @@ class ModelUnpacker:
                 _hash_member(zf, rel_path, entry)
 
             # Verify signature (recompute HMAC over manifest without signature field)
-            if verify_key and manifest.signature:
-                manifest_dict = _json.loads(manifest_raw)
-                manifest_dict.pop("signature", None)
-                canonical = json.dumps(manifest_dict, sort_keys=True, separators=(",", ":"))
-                expected = hmac.new(verify_key, canonical.encode(), hashlib.sha256).hexdigest()
-                if not hmac.compare_digest(expected, manifest.signature):
-                    raise SignatureInvalidError("Artifact signature verification failed")
+            if verify_key is not None:
+                _verify_manifest_signature(manifest_raw, manifest, verify_key)
 
         return manifest
 
@@ -299,6 +311,12 @@ class ModelUnpacker:
 
             _validate_manifest_layout(manifest)
 
+            # Signature first: nothing may be written for an artifact whose
+            # manifest does not authenticate, and an unsigned manifest is not
+            # acceptable when a verification key is configured.
+            if verify_key is not None:
+                _verify_manifest_signature(manifest_raw, manifest, verify_key)
+
             if prepend_name:
                 extract_dir = target_dir / _validate_name(manifest.name)
             else:
@@ -311,7 +329,10 @@ class ModelUnpacker:
                 except KeyError:
                     raise ArtifactCorruptedError(f"File missing in artifact: {rel_path}")
 
-                # Single pass: stream-read, hash, and write
+                # Single pass: stream-read, hash, and write. The declared
+                # size bounds the write: a member that ships more bytes than
+                # the manifest declares is aborted before the excess is
+                # written (see `_copy_verified`).
                 h = hashlib.sha256()
                 written = 0
                 out_path = _safe_out_path(extract_dir, rel_path)
@@ -319,6 +340,11 @@ class ModelUnpacker:
                 with zf.open(info) as src, open(out_path, "wb") as dst:
                     while chunk := src.read(65536):
                         written += len(chunk)
+                        if written > entry.size:
+                            raise ArtifactCorruptedError(
+                                f"Size mismatch for {rel_path}: manifest declares "
+                                f"{entry.size} bytes, archive holds more"
+                            )
                         h.update(chunk)
                         dst.write(chunk)
 
@@ -335,15 +361,6 @@ class ModelUnpacker:
                         f"Size mismatch for {rel_path}: manifest declares "
                         f"{entry.size} bytes, archive holds {written}"
                     )
-
-            # Verify signature
-            if verify_key and manifest.signature:
-                manifest_dict = _json.loads(manifest_raw)
-                manifest_dict.pop("signature", None)
-                canonical = json.dumps(manifest_dict, sort_keys=True, separators=(",", ":"))
-                expected = hmac.new(verify_key, canonical.encode(), hashlib.sha256).hexdigest()
-                if not hmac.compare_digest(expected, manifest.signature):
-                    raise SignatureInvalidError("Artifact signature verification failed")
 
         return manifest, extract_dir
 

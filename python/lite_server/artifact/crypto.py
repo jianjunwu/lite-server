@@ -7,11 +7,22 @@ import secrets
 from pathlib import Path
 
 
+def _load_key(key_path: Path) -> bytes:
+    """Load an existing signing key. Never creates one.
+
+    Verification uses this: a missing key file is a configuration error, not
+    a reason to mint a fresh key (which would reject every correctly signed
+    artifact and silently accept the new key's signatures in its place)."""
+    if not key_path.exists():
+        raise FileNotFoundError(f"signing key not found: {key_path}")
+    _restrict(key_path)
+    return bytes.fromhex(key_path.read_text().strip())
+
+
 def _load_or_create_key(key_path: Path) -> bytes:
-    """Load signing key from disk or generate a new 32-byte key."""
+    """Load signing key from disk, generating a new 32-byte key if absent."""
     if key_path.exists():
-        _restrict(key_path)
-        return bytes.fromhex(key_path.read_text().strip())
+        return _load_key(key_path)
     key_path.parent.mkdir(parents=True, exist_ok=True)
     key = secrets.token_bytes(32)
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

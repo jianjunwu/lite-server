@@ -44,3 +44,11 @@ def ctx(tmp_path, live):
 def test_unknown_api_get_returns_json_404_not_spa_html(ctx):
     res = ctx.get("/api/definitely-not-a-route")
     assert res.status_code == 404, res.text[:200]
+
+
+def test_bare_api_path_returns_json_404_not_spa_html(ctx):
+    """`/api` (no trailing slash) is an API path too: it must not fall
+    through to the SPA shell as a 200 HTML page."""
+    res = ctx.get("/api")
+    assert res.status_code == 404, res.text[:200]
+    assert res.headers["content-type"].startswith("application/json")

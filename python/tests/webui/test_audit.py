@@ -107,6 +107,20 @@ def test_should_serve_audit_entries_to_admin(ctx):
     assert any(e["action"] == "login_success" for e in entries)
 
 
+def test_audit_failure_does_not_turn_a_committed_mutation_into_a_500(ctx, monkeypatch):
+    """The mutation already committed upstream; a failing audit insert must
+    be logged and swallowed, not escape the middleware as a 500."""
+    login(ctx.client, "admin", "Admin-pass-1234")
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("audit store gone")
+
+    monkeypatch.setattr(ctx.store, "record_audit", _boom)
+    res = ctx.client.post("/api/i/plain/v2/models/m/infer", headers=CSRF,
+                          json={"input": 1})
+    assert res.status_code == 200, res.text
+
+
 @pytest.fixture
 def audit_logger_cleanup():
     yield

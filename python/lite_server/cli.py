@@ -2676,21 +2676,22 @@ def _cmd_pack(args):
 
 def _cmd_unpack(args):
     """Unpack artifact with optional signature verification."""
-    from lite_server.artifact import ModelUnpacker, _load_or_create_key
+    from lite_server.artifact import ModelUnpacker, _load_key
 
     artifact_path = Path(args.artifact)
     if not artifact_path.exists():
         _logger.error("Artifact not found: %s", artifact_path)
         return 1
 
-    # Load verification key if configured
+    # Load verification key if configured. Verification must never mint a
+    # key, so a missing configured key file is an error.
     verify_key = None
     key_env = os.environ.get("LITE_SERVER_SIGN_KEY")
-    if key_env:
-        verify_key = _load_or_create_key(Path(key_env))
 
     unpacker = ModelUnpacker(artifact_path)
     try:
+        if key_env:
+            verify_key = _load_key(Path(key_env))
         manifest = unpacker.validate(verify_key=verify_key)
         if args.expect_version is not None:
             # The packer always normalizes the version by stripping a leading

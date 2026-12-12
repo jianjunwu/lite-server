@@ -498,13 +498,17 @@ class TestModelUnpacker:
         assert (target / "my_model" / "1" / "config.yaml").read_text() == "stream: true\n"
 
     def test_unpack_and_validate_detects_corruption(self, artifact, tmp_path):
-        """Single-pass: corrupted file must be detected during extraction."""
+        """Single-pass: corrupted file must be detected during extraction.
+
+        The replacement is the same length as the original so this pins the
+        checksum check rather than the (now earlier) over-size abort.
+        """
         tampered = tmp_path / "tampered.lma"
         with zipfile.ZipFile(artifact, "r") as src:
             with zipfile.ZipFile(tampered, "w") as dst:
                 for info in src.infolist():
                     if info.filename == "1/model.py":
-                        dst.writestr(info, "tampered content")
+                        dst.writestr(info, "tampered_data!")
                     else:
                         dst.writestr(info, src.read(info.filename))
 
@@ -526,6 +530,85 @@ class TestModelUnpacker:
         unpacker = ModelUnpacker(tmp_path / "missing.lma")
         with pytest.raises(FileNotFoundError):
             unpacker.validate()
+
+    # ===== fail-closed signature verification =====
+    #
+    # A configured verification key means "only signed artifacts are
+    # acceptable". An unsigned manifest used to skip the check entirely, and
+    # `unpack_and_validate` verified only after writing every member.
+
+    def test_validate_rejects_unsigned_artifact_when_key_configured(self, artifact):
+        key = b"secret_key_32_bytes_long_12345678"
+        with pytest.raises(SignatureInvalidError):
+            ModelUnpacker(artifact).validate(verify_key=key)
+
+    def test_unpack_and_validate_rejects_unsigned_artifact_when_key_configured(
+            self, artifact, tmp_path):
+        key = b"secret_key_32_bytes_long_12345678"
+        with pytest.raises(SignatureInvalidError):
+            ModelUnpacker(artifact).unpack_and_validate(
+                tmp_path / "extracted", verify_key=key)
+
+    def test_unpack_and_validate_verifies_signature_before_writing(self, artifact, tmp_path):
+        key = b"secret_key_32_bytes_long_12345678"
+        signed = ModelPacker(
+            artifact.parent.parent / "my_model", version="1"
+        ).pack(artifact.parent, sign_key=key)
+        target = tmp_path / "extracted"
+        with pytest.raises(SignatureInvalidError):
+            ModelUnpacker(signed).unpack_and_validate(
+                target, verify_key=b"wrong_key_32_bytes_long_123456789",
+                prepend_name=False)
+        assert list(target.iterdir()) == [], (
+            "no member may be written before the manifest signature verifies")
+
+    def test_unpack_and_validate_bounds_an_over_declared_member(self, artifact, tmp_path):
+        """A member larger than its declared size must be aborted while
+        streaming: the declared size is the input to the server's size cap."""
+        lying = tmp_path / "size-lie.lma"
+        with zipfile.ZipFile(artifact, "r") as src:
+            manifest = json.loads(src.read("manifest.json").decode("utf-8"))
+            for entry in manifest["files"].values():
+                entry["size"] = 1
+            with zipfile.ZipFile(lying, "w") as dst:
+                dst.writestr("manifest.json", json.dumps(manifest))
+                for info in src.infolist():
+                    if info.filename != "manifest.json":
+                        dst.writestr(info, src.read(info.filename))
+
+        target = tmp_path / "extracted"
+        with pytest.raises(ArtifactCorruptedError, match="Size mismatch"):
+            ModelUnpacker(lying).unpack_and_validate(target, prepend_name=False)
+
+        written = [p for p in target.rglob("*") if p.is_file()]
+        assert written, "the extraction should have started before aborting"
+        assert all(p.stat().st_size <= 1 for p in written), (
+            "the unpack wrote more bytes than the manifest declared: "
+            + ", ".join(f"{p.name}={p.stat().st_size}" for p in written))
+
+    def test_missing_verification_key_file_is_an_error(self, tmp_path):
+        from lite_server.artifact import _load_key
+        key_path = tmp_path / "missing.key"
+        with pytest.raises(FileNotFoundError):
+            _load_key(key_path)
+        assert not key_path.exists()
+
+    def test_cli_unpack_missing_key_file_fails_without_creating_it(
+            self, artifact, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from lite_server import cli
+
+        key_path = tmp_path / "missing.key"
+        monkeypatch.setenv("LITE_SERVER_SIGN_KEY", str(key_path))
+        args = SimpleNamespace(
+            artifact=str(artifact),
+            target_dir=str(tmp_path / "extracted"),
+            expect_version=None,
+            flat=True,
+        )
+        assert cli._cmd_unpack(args) == 1
+        assert not key_path.exists(), "verification must never generate a key"
 
     # ===== declared-size verification (zip-bomb cap input) =====
     #

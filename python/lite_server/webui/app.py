@@ -40,9 +40,10 @@ class _SpaFiles(StaticFiles):
             return await super().get_response(path, scope)
         except StarletteHTTPException as exc:
             # API paths must surface a real 404 (JSON via FastAPI's handler),
-            # never the SPA shell.
+            # never the SPA shell. The bare `api` path (no trailing slash) is
+            # an API path too.
             if (exc.status_code == 404 and scope["method"] == "GET"
-                    and not path.startswith("api/")):
+                    and path != "api" and not path.startswith("api/")):
                 return await super().get_response("index.html", scope)
             raise
 
@@ -118,16 +119,25 @@ def build_app(registry, *, web_dist=None, user_store=None, auth_enabled: bool = 
                     and request.url.path.startswith("/api/")
                     and not request.url.path.startswith("/api/auth/")):
                 user = getattr(request.state, "user", None)
-                user_store.record_audit(
-                    "http_mutation",
-                    actor=user.get("username") if user else None,
-                    ip=request.client.host if request.client else None,
-                    detail={
-                        "method": request.method,
-                        "path": request.url.path,
-                        "status": response.status_code,
-                    },
-                )
+                # The mutation already committed upstream. An audit-store
+                # failure must not turn that success into a 500 for the
+                # caller, so it is logged and swallowed.
+                try:
+                    user_store.record_audit(
+                        "http_mutation",
+                        actor=user.get("username") if user else None,
+                        ip=request.client.host if request.client else None,
+                        detail={
+                            "method": request.method,
+                            "path": request.url.path,
+                            "status": response.status_code,
+                        },
+                    )
+                except Exception:
+                    _logger.warning(
+                        "audit recording failed for %s %s",
+                        request.method, request.url.path, exc_info=True,
+                    )
             return response
 
     app.include_router(registry_module.create_router(registry))

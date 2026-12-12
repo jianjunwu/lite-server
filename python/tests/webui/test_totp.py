@@ -1,5 +1,8 @@
 """TOTP two-factor auth: enrollment, login challenge, backup codes, admin reset."""
 
+import hashlib
+import json
+import threading
 from types import SimpleNamespace
 
 import httpx
@@ -8,7 +11,11 @@ import pytest
 
 import lite_server.webui.auth as auth_module
 from lite_server.webui.app import build_app
-from lite_server.webui.auth import COOKIE_NAME, UserStore
+from lite_server.webui.auth import (
+    COOKIE_NAME,
+    TOTP_CHALLENGE_MAX_ATTEMPTS,
+    UserStore,
+)
 from lite_server.webui.config import InstanceStore
 
 
@@ -175,3 +182,62 @@ def test_should_require_csrf_header_on_totp_verify(ctx):
     res = fresh.post("/api/auth/totp", json={"challenge": challenge, "code": "000000"})
     assert res.status_code == 403
     fresh.close()
+
+
+# ---- atomic TOTP state transitions (store-level) ----
+
+def _seed_backup_code(store: UserStore, username: str, code: str) -> None:
+    digest = hashlib.sha256(code.encode()).hexdigest()
+    store._db.execute(
+        "UPDATE users SET backup_codes = ? WHERE username = ?",
+        (json.dumps([digest]), username),
+    )
+
+
+def test_backup_code_cannot_be_consumed_twice(ctx):
+    _seed_backup_code(ctx.store, "admin", "abcd1234")
+    assert ctx.store.consume_backup_code("admin", "abcd1234") is True
+    assert ctx.store.consume_backup_code("admin", "abcd1234") is False
+
+
+def test_concurrent_backup_code_consumption_succeeds_once(ctx):
+    """Two submissions of the same backup code must not both win.
+
+    The pre-fix implementation read the list, removed the hash, and wrote it
+    back as separate statements; the barrier below forces both readers to
+    observe the same list so the old code consumes it twice.
+    """
+    code = "deadbeef"
+    _seed_backup_code(ctx.store, "admin", code)
+
+    barrier = threading.Barrier(2)
+    real_query_one = ctx.store._db.query_one
+
+    def synchronized_query_one(sql, params=()):
+        row = real_query_one(sql, params)
+        if "SELECT backup_codes" in sql:
+            barrier.wait(timeout=5)
+        return row
+
+    ctx.store._db.query_one = synchronized_query_one
+    results: list[bool] = []
+
+    def consume() -> None:
+        results.append(ctx.store.consume_backup_code("admin", code))
+
+    threads = [threading.Thread(target=consume) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert results.count(True) == 1, results
+
+
+def test_challenge_attempts_are_capped(ctx):
+    challenge = ctx.store.create_challenge("admin")
+    seen = [
+        ctx.store.bump_challenge_attempts(challenge)
+        for _ in range(TOTP_CHALLENGE_MAX_ATTEMPTS + 3)
+    ]
+    assert max(seen) == TOTP_CHALLENGE_MAX_ATTEMPTS, seen

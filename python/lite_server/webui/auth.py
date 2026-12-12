@@ -724,20 +724,23 @@ class UserStore:
         )
 
     def consume_backup_code(self, username: str, code: str) -> bool:
-        """Single-use backup codes, stored as sha256 hashes only."""
-        row = self._db.query_one("SELECT backup_codes FROM users WHERE username = ?", (username,))
-        if row is None or not row["backup_codes"]:
-            return False
-        hashes: list[str] = json.loads(row["backup_codes"])
+        """Single-use backup codes, stored as sha256 hashes only.
+
+        The match and the removal are one conditional UPDATE. A separate
+        read-modify-write lets two concurrent submissions observe the same
+        code and both write back a list missing it, so both succeed."""
         digest = hashlib.sha256(code.encode()).hexdigest()
-        if digest not in hashes:
-            return False
-        hashes.remove(digest)
-        self._db.execute(
-            "UPDATE users SET backup_codes = ? WHERE username = ?",
-            (json.dumps(hashes), username),
+        cur = self._db.execute(
+            "UPDATE users"
+            " SET backup_codes = ("
+            "   SELECT json_group_array(value) FROM json_each(users.backup_codes)"
+            "   WHERE value != ?)"
+            " WHERE username = ?"
+            " AND EXISTS ("
+            "   SELECT 1 FROM json_each(users.backup_codes) WHERE value = ?)",
+            (digest, username, digest),
         )
-        return True
+        return cur.rowcount > 0
 
     # ---- second-factor login challenges ----
 
@@ -759,12 +762,19 @@ class UserStore:
         )
 
     def bump_challenge_attempts(self, challenge_id: str) -> int:
-        self._db.execute(
-            "UPDATE login_challenges SET attempts = attempts + 1 WHERE id = ?", (challenge_id,)
-        )
-        row = self._db.query_one(
-            "SELECT attempts FROM login_challenges WHERE id = ?", (challenge_id,)
-        )
+        """Increments within the attempt budget in one conditional UPDATE.
+
+        A read-modify-write lets concurrent submissions each pass the limit
+        check and extend the budget past TOTP_CHALLENGE_MAX_ATTEMPTS."""
+        with self._db.transaction() as conn:
+            conn.execute(
+                "UPDATE login_challenges SET attempts = attempts + 1"
+                " WHERE id = ? AND attempts < ?",
+                (challenge_id, TOTP_CHALLENGE_MAX_ATTEMPTS),
+            )
+            row = conn.execute(
+                "SELECT attempts FROM login_challenges WHERE id = ?", (challenge_id,)
+            ).fetchone()
         return row["attempts"] if row else TOTP_CHALLENGE_MAX_ATTEMPTS
 
     def delete_challenge(self, challenge_id: str) -> None:

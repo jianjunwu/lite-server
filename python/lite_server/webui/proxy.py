@@ -260,11 +260,13 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
         return Response(content=raw, status_code=upstream.status_code,
                         headers=_decoded_response_headers(headers))
 
-    # Two responses the proxy must see in full: session init (the session id
-    # becomes an ownership record) and batch version delete (per-version
-    # results decide which ownership rows to drop). Both are small JSON, so
-    # these are the only non-streamed paths.
-    buffered = (mutation is not None and mutation.kind in ("init", "batch_delete")
+    # Three responses the proxy must see in full, all small JSON: session
+    # init (the session id becomes an ownership record), batch version delete
+    # (per-version results decide which ownership rows to drop), and a
+    # model-level upload (the returned version becomes the caller's ownership
+    # record). These are the only non-streamed paths.
+    buffered = (mutation is not None
+                and mutation.kind in ("init", "batch_delete", "model_upload")
                 and store is not None and user is not None)
     if buffered:
         try:
@@ -280,7 +282,7 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
                     session_id = None
                 ownership.record_success(store, inst_id, user, mutation,
                                          request.method, session_id=session_id)
-            else:
+            elif mutation.kind == "batch_delete":
                 deleted_versions = None
                 try:
                     parsed = json.loads(raw).get("deleted")
@@ -291,6 +293,19 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
                 ownership.record_success(store, inst_id, user, mutation,
                                          request.method,
                                          deleted_versions=deleted_versions)
+            else:
+                # A response without a usable version leaves the version
+                # unowned (admin-only reclaim), never guessed.
+                version = None
+                try:
+                    parsed = json.loads(raw).get("version")
+                    if isinstance(parsed, str) and parsed:
+                        version = parsed
+                except (ValueError, AttributeError):
+                    version = None
+                if version is not None:
+                    ownership.record_success(store, inst_id, user, mutation,
+                                             request.method, version=version)
         return Response(content=raw, status_code=upstream.status_code,
                         headers=_decoded_response_headers(headers))
 
@@ -304,6 +319,15 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
             # connection-pool slot — close the response before propagating.
             await upstream.aclose()
             raise
+
+    # The raw stream below forwards byte-identical bytes, so an upstream
+    # content-length still describes the browser payload. It is the UI's
+    # download-progress signal and a HEAD response's only size signal. The
+    # buffered/decoded branches above return before this point and keep the
+    # length stripped, since it would describe the pre-decode bytes.
+    content_length = upstream.headers.get("content-length")
+    if content_length is not None:
+        headers["content-length"] = content_length
 
     async def body_iter():
         try:

@@ -278,11 +278,13 @@ def _require_version_owner(store, inst_id: str, mutation: Mutation,
 
 def record_success(store, inst_id: str, user: dict, mutation: Mutation,
                    method: str, session_id: str | None = None,
-                   deleted_versions: list[str] | None = None) -> None:
-    """Post-2xx bookkeeping. `session_id` is set only for init and
-    `deleted_versions` only for batch delete (both parsed from the instance
-    response by the proxy). Model-level uploads are skipped: their version
-    is only known to the instance."""
+                   deleted_versions: list[str] | None = None,
+                   version: str | None = None) -> None:
+    """Post-2xx bookkeeping. `session_id` is set only for init,
+    `deleted_versions` only for batch delete, and `version` only for a
+    model-level upload (all parsed from the instance response by the proxy;
+    a model-level upload's version is unknown until the instance reads the
+    manifest)."""
     username = user.get("username", "")
     if mutation.kind == "init" and method == "POST" and session_id:
         store.record_session_owner(inst_id, session_id, mutation.model,
@@ -291,6 +293,8 @@ def record_success(store, inst_id: str, user: dict, mutation: Mutation,
         store.record_version_owner(inst_id, mutation.model, mutation.version, username)
         if mutation.kind == "complete":
             store.remove_session_owner(inst_id, mutation.session_id)
+    elif mutation.kind == "model_upload" and method == "POST" and version:
+        store.record_version_owner(inst_id, mutation.model, version, username)
     elif mutation.kind in ("delete", "session") and method == "DELETE":
         if mutation.kind == "delete":
             store.remove_version_owner(inst_id, mutation.model, mutation.version)

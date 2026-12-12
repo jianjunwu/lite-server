@@ -143,6 +143,32 @@ def test_upload_2xx_records_version_owner(ctx):
     assert ctx.store.version_owner("plain", "m", "1") == "op1"
 
 
+def test_model_upload_2xx_records_version_owner(ctx):
+    """A model-level upload returns the version the instance committed; the
+    first committer must own it so it can later force-overwrite/delete."""
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    res = op1.post("/api/i/plain/v2/repository/models/m/upload",
+                   headers=CSRF, content=b"artifact-bytes")
+    assert res.status_code == 200
+    assert ctx.store.version_owner("plain", "m", "3") == "op1"
+
+
+def test_model_upload_non_2xx_records_nothing(ctx):
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    res = op1.post("/api/i/plain/v2/repository/models/boom/upload",
+                   headers=CSRF, content=b"artifact-bytes")
+    assert res.status_code == 500
+    assert ctx.store.version_owner("plain", "boom", "3") is None
+
+
+def test_model_upload_without_version_records_nothing(ctx):
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    res = op1.post("/api/i/plain/v2/repository/models/noversion/upload",
+                   headers=CSRF, content=b"artifact-bytes")
+    assert res.status_code == 200
+    assert ctx.store.version_owner("plain", "noversion", "3") is None
+
+
 def test_force_overwrite_requires_version_owner(ctx):
     op1 = client_for(ctx, "op1", "Operator-pass-1")
     op2 = client_for(ctx, "op2", "Operator-pass-2")

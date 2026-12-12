@@ -49,6 +49,22 @@ def test_should_forward_get_with_query_and_return_upstream_response(client):
     assert res.headers["x-request-id"] == "req-123"
 
 
+def test_streamed_response_forwards_upstream_content_length(client):
+    """The raw streaming path forwards byte-identical bytes, so the upstream
+    content-length stays valid and is the UI's only download-progress signal."""
+    res = client.get("/api/i/plain/v2/models/m/versions")
+    assert res.status_code == 200
+    assert res.headers.get("content-length") == str(len(res.content))
+
+
+def test_head_response_forwards_upstream_content_length(client):
+    """HEAD has no body; content-length is its only size signal."""
+    res = client.head("/api/i/plain/v2/models")
+    assert res.status_code == 200
+    assert "content-length" in res.headers
+    assert int(res.headers["content-length"]) > 0
+
+
 def test_should_return_404_for_unknown_instance(client):
     res = client.get("/api/i/nope/v2/models")
     assert res.status_code == 404
@@ -412,6 +428,9 @@ def test_filtered_list_response_is_decodable_and_not_gzipped(auth_client, upstre
 
     assert res.status_code == 200
     assert "content-encoding" not in res.headers
+    # Any length here must describe the decoded body, never the upstream's
+    # compressed length.
+    assert res.headers.get("content-length") == str(len(res.content))
     assert [m["name"] for m in res.json()["models"]] == ["alpha"]
 
 
@@ -426,6 +445,7 @@ def test_buffered_batch_delete_response_is_decodable_and_not_gzipped(auth_client
 
     assert res.status_code == 200
     assert "content-encoding" not in res.headers
+    assert res.headers.get("content-length") == str(len(res.content))
     assert res.json()["deleted"] == ["1"]
 
 
@@ -440,7 +460,27 @@ def test_buffered_init_response_is_decodable_and_not_gzipped(auth_client, upstre
 
     assert res.status_code == 201
     assert "content-encoding" not in res.headers
+    assert res.headers.get("content-length") == str(len(res.content))
     assert res.json()["session_id"] == "stub-session-id"
+
+
+def test_buffered_model_upload_response_is_decoded_and_drops_length(auth_client, upstream):
+    """The model-level upload response is buffered to read the committed
+    version, so the decoded bytes must not carry the upstream length."""
+    upstream.set_gzip()
+    auth_client.login("admin", "Admin-pass-1234")
+
+    res = auth_client.client.post(
+        "/api/i/plain/v2/repository/models/m/upload", headers=CSRF,
+        content=b"artifact-bytes",
+    )
+
+    assert res.status_code == 200
+    assert res.json()["version"] == "3"
+    assert "content-encoding" not in res.headers
+    # The upstream length described gzip bytes; the buffered response's
+    # length must describe its own (decoded) body instead.
+    assert res.headers.get("content-length") == str(len(res.content))
 
 
 def test_streamed_response_keeps_content_encoding(auth_client, upstream):
